@@ -2138,8 +2138,12 @@ base_url = "https://meta.internal./api"
                 denied_loopback_ports: vec![19000],
                 loopback_port: None,
                 loopback_targets: Vec::new(),
-                corp_ca_pem: Some(b"-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----\n".to_vec()),
-                combined_ca_pem: Some(b"-----BEGIN CERTIFICATE-----\nCOMBINED\n-----END CERTIFICATE-----\n".to_vec()),
+                corp_ca_pem: Some(
+                    b"-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----\n".to_vec(),
+                ),
+                combined_ca_pem: Some(
+                    b"-----BEGIN CERTIFICATE-----\nCOMBINED\n-----END CERTIFICATE-----\n".to_vec(),
+                ),
                 redaction_values: vec!["gw-secret".into()],
             }),
         })
@@ -2147,7 +2151,9 @@ base_url = "https://meta.internal./api"
 
         // Whole `~/.codex` dir must NOT be readable under an external gateway.
         assert!(!prep.readable.contains(&codex_dir));
-        assert!(!prep.readable.contains(&canonicalize_best_effort(&codex_dir)));
+        assert!(!prep
+            .readable
+            .contains(&canonicalize_best_effort(&codex_dir)));
         // Omitted files are marked unreadable and absent from ephemeral CODEX_HOME.
         for omitted in ["auth.json", "config.toml", "models_cache.json"] {
             assert!(prep.unreadable.contains(&codex_dir.join(omitted)));
@@ -2158,7 +2164,9 @@ base_url = "https://meta.internal./api"
         assert!(prep.allowed_hosts.contains(&"gw.corp.internal".to_string()));
         assert!(prep.allowed_hosts.contains(&"auth.openai.com".to_string()));
         assert!(!prep.allowed_hosts.contains(&"api.openai.com".to_string()));
-        assert!(!prep.allowed_hosts.contains(&"personal.example.com".to_string()));
+        assert!(!prep
+            .allowed_hosts
+            .contains(&"personal.example.com".to_string()));
         assert!(prep.denied_hosts.contains("api.openai.com"));
         assert!(prep.denied_hosts.contains("chatgpt.com"));
         // Session-local CA bundles are protected and exported via TLS env vars.

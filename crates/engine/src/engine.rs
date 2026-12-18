@@ -5099,8 +5099,7 @@ impl Engine {
         } else {
             ConfigLayerRawRead::Absent
         };
-        let (_, machine_cfg) =
-            parse_config_layer_raw(&machine, machine_path, ConfigScope::Machine);
+        let (_, machine_cfg) = parse_config_layer_raw(&machine, machine_path, ConfigScope::Machine);
         let (_, org_cfg) =
             parse_config_layer_raw(&organization, org_path, ConfigScope::Organization);
         let (_, person_cfg) = parse_config_layer_raw(&person, person_path, ConfigScope::Person);
@@ -5604,10 +5603,7 @@ impl Engine {
                     u8::from(is_remote)
                 );
                 let fp = binary_fingerprint(Path::new(codex.binary), &path_var);
-                if let Some(cached) = self
-                    .model_discovery_cache
-                    .get_live(&cache_key, fp.as_ref())
-                {
+                if let Some(cached) = self.model_discovery_cache.get_live(&cache_key, fp.as_ref()) {
                     cached
                 } else if !allow_live_probe {
                     self.model_discovery_cache
@@ -5670,7 +5666,9 @@ impl Engine {
                                             provider_id,
                                             Some(pcfg),
                                         )
-                                        .map_err(|m| ProtocolError::invalid("unknown_provider", m))?;
+                                        .map_err(|m| {
+                                            ProtocolError::invalid("unknown_provider", m)
+                                        })?;
                                         Ok(decl)
                                     });
                                 match precheck {
@@ -5737,7 +5735,8 @@ impl Engine {
                                                             None
                                                         };
                                                         let mut private_endpoints = BTreeSet::new();
-                                                        let mut external_non_loopback_private_endpoints =
+                                                        let mut
+                                                        external_non_loopback_private_endpoints =
                                                             BTreeSet::new();
                                                         let mut allowed_public_endpoints =
                                                             BTreeSet::new();
@@ -5951,9 +5950,8 @@ impl Engine {
                         .hosts
                         .into_iter()
                         .filter(|host| {
-                            !suppressed.contains(
-                                &crate::exec_loop::gateway::normalize_gateway_host(host),
-                            )
+                            !suppressed
+                                .contains(&crate::exec_loop::gateway::normalize_gateway_host(host))
                         })
                         .map(|host| {
                             if host
@@ -6093,8 +6091,7 @@ impl Engine {
                     column: None,
                 },
                 message: violation.message.clone(),
-                fix: "remove the conflicting provider entry from `.yunta/config.yaml`"
-                    .to_string(),
+                fix: "remove the conflicting provider entry from `.yunta/config.yaml`".to_string(),
                 remediation: Some(RemediationAction::EditConfig {
                     scope: "project".to_string(),
                 }),
@@ -6416,7 +6413,8 @@ impl Engine {
                                             is_remote,
                                         )
                                     {
-                                        let rule = err.rule.unwrap_or_else(|| "gateway_ca_bundle".into());
+                                        let rule =
+                                            err.rule.unwrap_or_else(|| "gateway_ca_bundle".into());
                                         errors.push(format!("[{rule}] {}", err.fix));
                                         issues.push(PreflightIssue {
                                             kind: PreflightIssueKind::GatewayUnavailable {
@@ -8215,9 +8213,9 @@ impl Engine {
                 {
                     if !ext_gw.suppressed_builtin_hosts.is_empty() {
                         effective_declaration.hosts.retain(|h| {
-                            !ext_gw.suppressed_builtin_hosts.contains(
-                                &crate::exec_loop::gateway::normalize_gateway_host(h),
-                            )
+                            !ext_gw
+                                .suppressed_builtin_hosts
+                                .contains(&crate::exec_loop::gateway::normalize_gateway_host(h))
                         });
                     }
                     match ext_gw.access {
@@ -8308,26 +8306,25 @@ impl Engine {
             if let Some(live_proxy) = self.load_config_scoped(allow_person).upstream_proxy {
                 proxy_cfg.upstream_proxy = Some(live_proxy);
             }
-            let proxy_res =
-                crate::exec_loop::confinement::bind_session_proxy_with_gateway_extras(
-                    &sess_dir,
-                    crate::exec_loop::confinement::proxy_password()?,
-                    Some(&effective_declaration),
-                    Some(&yunta_domain::workflow::NetworkSpec::None),
-                    &proxy_cfg,
-                    &[],
-                    &crate::exec_loop::confinement::SessionProxyGatewayExtras {
-                        extra_private_endpoints: &extra_private_endpoints,
-                        external_non_loopback_private_endpoints:
-                            &external_non_loopback_private_endpoints,
-                        extra_public_endpoints: &extra_public_endpoints,
-                        extra_denied_hosts: &extra_denied_hosts,
-                        denied_loopback_ports: &denied_ports,
-                    },
-                    self.external_sandbox,
-                    active_policy.as_ref(),
-                )
-                .await;
+            let proxy_res = crate::exec_loop::confinement::bind_session_proxy_with_gateway_extras(
+                &sess_dir,
+                crate::exec_loop::confinement::proxy_password()?,
+                Some(&effective_declaration),
+                Some(&yunta_domain::workflow::NetworkSpec::None),
+                &proxy_cfg,
+                &[],
+                &crate::exec_loop::confinement::SessionProxyGatewayExtras {
+                    extra_private_endpoints: &extra_private_endpoints,
+                    external_non_loopback_private_endpoints:
+                        &external_non_loopback_private_endpoints,
+                    extra_public_endpoints: &extra_public_endpoints,
+                    extra_denied_hosts: &extra_denied_hosts,
+                    denied_loopback_ports: &denied_ports,
+                },
+                self.external_sandbox,
+                active_policy.as_ref(),
+            )
+            .await;
             match proxy_res {
                 Ok(p) => proxy = p,
                 Err(err) => {
@@ -18274,8 +18271,7 @@ fn collect_referenced_runners_for_workflows(
                         for r in &a.runners {
                             out.insert(r.clone());
                         }
-                    } else if let Some(rn) = a.runner.as_ref().or(cur_wf.defaults.runner.as_ref())
-                    {
+                    } else if let Some(rn) = a.runner.as_ref().or(cur_wf.defaults.runner.as_ref()) {
                         out.insert(rn.clone());
                     } else if let Some(seed) = default_seed() {
                         out.insert(seed);

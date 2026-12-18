@@ -4358,16 +4358,12 @@ impl FactoryWorkspaceView {
                         theme.tone_success_bg(),
                         theme.tone_success_fg(),
                     ),
-                    GatewayStatusState::Dynamic => (
-                        "dynamic",
-                        theme.tone_info_bg(),
-                        theme.tone_info_fg(),
-                    ),
-                    GatewayStatusState::Invalid => (
-                        "invalid",
-                        theme.tone_danger_bg(),
-                        theme.tone_danger_fg(),
-                    ),
+                    GatewayStatusState::Dynamic => {
+                        ("dynamic", theme.tone_info_bg(), theme.tone_info_fg())
+                    }
+                    GatewayStatusState::Invalid => {
+                        ("invalid", theme.tone_danger_bg(), theme.tone_danger_fg())
+                    }
                     GatewayStatusState::PolicyDenied => (
                         "policy denied",
                         theme.tone_danger_bg(),

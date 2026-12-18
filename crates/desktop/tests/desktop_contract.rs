@@ -7938,9 +7938,10 @@ fn providers_view_renders_gateway_metadata_and_gateway_unavailable_preflight(
                         inputs: Vec::new(),
                     })
                     .unwrap()),
-                    Method::WorkflowList | Method::RunList | Method::ProjectList | Method::DecisionList => {
-                        Ok(json!({ "items": [], "next_cursor": null }))
-                    }
+                    Method::WorkflowList
+                    | Method::RunList
+                    | Method::ProjectList
+                    | Method::DecisionList => Ok(json!({ "items": [], "next_cursor": null })),
                     _ => Ok(json!({ "ok": true })),
                 }
             })

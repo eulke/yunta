@@ -411,15 +411,16 @@ pub fn wrap_with_bin(
     }
 
     for (source, target) in &confinement.readonly_file_overlays {
-        let src_meta = std::fs::symlink_metadata(source).map_err(|err| SandboxError::Unavailable {
-            backend: "bwrap",
-            reason: format!(
-                "readonly overlay source `{}` cannot be inspected: {err}",
-                source.display()
-            ),
-            remediation: "ensure the session overlay file exists as a regular non-symlink file"
-                .to_string(),
-        })?;
+        let src_meta =
+            std::fs::symlink_metadata(source).map_err(|err| SandboxError::Unavailable {
+                backend: "bwrap",
+                reason: format!(
+                    "readonly overlay source `{}` cannot be inspected: {err}",
+                    source.display()
+                ),
+                remediation: "ensure the session overlay file exists as a regular non-symlink file"
+                    .to_string(),
+            })?;
         if src_meta.file_type().is_symlink() || !src_meta.file_type().is_file() {
             return Err(SandboxError::Unavailable {
                 backend: "bwrap",
@@ -501,7 +502,8 @@ pub fn wrap_with_bin(
     }
 
     // Validate pinned loopback endpoints up front (fail closed if missing helper or socket).
-    let mut pinned_forwards: Vec<(u16, PathBuf)> = Vec::with_capacity(confinement.pinned_loopback.len());
+    let mut pinned_forwards: Vec<(u16, PathBuf)> =
+        Vec::with_capacity(confinement.pinned_loopback.len());
     for ep in &confinement.pinned_loopback {
         if ep.port == 0 {
             return Err(SandboxError::Unavailable {

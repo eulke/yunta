@@ -3157,21 +3157,22 @@ nodes:
         let mut gw_app = seeded_app();
         let _ = gw_app.apply_news(News::ProvidersLoaded(vec![
             yunta_protocol::views::ProviderStatusView {
-            id: "claude-corp".into(),
-            binary: "claude".into(),
-            available: true,
-            hosts: Vec::new(),
-            loopback_ipc: false,
-            runner_models: Default::default(),
-            gateway: Some(yunta_protocol::views::ProviderGatewayStatusView {
-                id: "corp".into(),
-                origin: Some("http://127.0.0.1:18787".into()),
-                access: yunta_domain::config::GatewayAccess::Private,
-                direct_egress: false,
-                state: yunta_protocol::views::GatewayStatusState::PolicyDenied,
-                detail: Some("forbidden by policy".into()),
-            }),
-        }]));
+                id: "claude-corp".into(),
+                binary: "claude".into(),
+                available: true,
+                hosts: Vec::new(),
+                loopback_ipc: false,
+                runner_models: Default::default(),
+                gateway: Some(yunta_protocol::views::ProviderGatewayStatusView {
+                    id: "corp".into(),
+                    origin: Some("http://127.0.0.1:18787".into()),
+                    access: yunta_domain::config::GatewayAccess::Private,
+                    direct_egress: false,
+                    state: yunta_protocol::views::GatewayStatusState::PolicyDenied,
+                    detail: Some("forbidden by policy".into()),
+                }),
+            },
+        ]));
         gw_app.handle_key(KeyEvent::plain(KeyCode::Char('7')), false);
         let prov_txt = assert_exact_grid_geometry(&mut gw_app, 100, 28, &uni);
         assert!(

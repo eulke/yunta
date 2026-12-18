@@ -9,9 +9,9 @@
 
 pub use yunta_provider_catalog::KnownCli;
 
-use std::collections::{BTreeMap, BTreeSet};
 #[cfg(feature = "full")]
 use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet};
 #[cfg(feature = "full")]
 use std::net::IpAddr;
 
@@ -24,8 +24,8 @@ use crate::environment::{
     DEFAULT_ENV_MAX_TTL_SECS, DEFAULT_SERVICE_READINESS_TIMEOUT_SECS,
 };
 use crate::id::{
-    ByteSize, CommandName, DurationSpec, EnvName, GatewayId, McpServerName, ProviderId,
-    RunnerName, SecretName, SkillName, SourceId,
+    ByteSize, CommandName, DurationSpec, EnvName, GatewayId, McpServerName, ProviderId, RunnerName,
+    SecretName, SkillName, SourceId,
 };
 use crate::ingestion::{
     IngestionRouteMatch, IngestionRouteRule, WorkItemPriority, WorkItemSource, MAX_ADOPTION_LEVEL,
@@ -1666,8 +1666,8 @@ pub fn parse_and_validate_gateway_url(
         .filter(|&p| p > 0)
         .ok_or_else(|| "gateway URL requires a valid port in 1..=65535".to_string())?;
 
-    let host_parsed =
-        url::Host::parse(raw_host).map_err(|e| format!("invalid gateway host `{raw_host}`: {e}"))?;
+    let host_parsed = url::Host::parse(raw_host)
+        .map_err(|e| format!("invalid gateway host `{raw_host}`: {e}"))?;
     let (host, ip) = match host_parsed {
         url::Host::Domain(d) => {
             let norm = d.trim_end_matches('.').to_ascii_lowercase();
@@ -1680,10 +1680,8 @@ pub fn parse_and_validate_gateway_url(
         url::Host::Ipv6(v6) => (v6.to_string(), Some(IpAddr::V6(v6))),
     };
 
-    if matches!(
-        host.as_str(),
-        "metadata.google.internal" | "metadata.goog"
-    ) || host.ends_with(".metadata.google.internal")
+    if matches!(host.as_str(), "metadata.google.internal" | "metadata.goog")
+        || host.ends_with(".metadata.google.internal")
         || host.ends_with(".metadata.goog")
     {
         return Err(format!(
@@ -1717,8 +1715,8 @@ pub fn parse_and_validate_gateway_url(
             false
         }
         GatewayAccess::Private => {
-            let looks_loopback = is_localhost_domain
-                || ip.is_some_and(crate::rag::is_any_loopback_ip);
+            let looks_loopback =
+                is_localhost_domain || ip.is_some_and(crate::rag::is_any_loopback_ip);
             if looks_loopback {
                 if !crate::rag::is_canonical_loopback_host(&host) {
                     return Err(format!(
@@ -1944,9 +1942,9 @@ fn parse_gateway_config(node: &YamlNode, scope: ConfigScope) -> Result<GatewayCo
         },
         None => GatewayAccess::Public,
     };
-    let url_node = map.get("url").ok_or_else(|| {
-        YamlError::at("missing-key", node.span, "gateway requires `url`", None)
-    })?;
+    let url_node = map
+        .get("url")
+        .ok_or_else(|| YamlError::at("missing-key", node.span, "gateway requires `url`", None))?;
     let url = parse_gateway_url_node(&url_node.1, access)?;
     let ca_bundle = match map.get("ca_bundle") {
         Some((_, c)) => {
@@ -2053,7 +2051,9 @@ fn parse_provider_config(node: &YamlNode, scope: ConfigScope) -> Result<Provider
     let map = node.as_mapping("provider")?;
     reject_unknown_keys(
         map,
-        &["cli", "acp", "command", "hosts", "env", "secrets", "gateway"],
+        &[
+            "cli", "acp", "command", "hosts", "env", "secrets", "gateway",
+        ],
         "provider",
     )?;
     let cli = map
@@ -4591,9 +4591,7 @@ pub fn validate_provider_gateway_binding(
         if !is_valid_gateway_path(path) {
             return Err(ConfigGatewayIssue {
                 rule: "invalid_gateway_path",
-                message: format!(
-                    "provider `{pid}` sets invalid `gateway.path` `{path}`"
-                ),
+                message: format!("provider `{pid}` sets invalid `gateway.path` `{path}`"),
                 fix: Some("use a leading-`/` path without `..`, `?`, `#`, or `@`".to_string()),
             });
         }
@@ -4713,7 +4711,9 @@ pub fn validate_effective_config_gateways(
             None => ProviderId::parse(runner_name.as_str()).map_err(|e| ConfigGatewayIssue {
                 rule: "unknown_provider",
                 message: format!("runner `{runner_name}` is not a valid provider id: {e}"),
-                fix: Some("declare the runner under `runners:` or use a valid provider id".to_string()),
+                fix: Some(
+                    "declare the runner under `runners:` or use a valid provider id".to_string(),
+                ),
             })?,
         };
         if let Some(v) = config
@@ -5820,35 +5820,80 @@ providers:
     #[test]
     fn gateway_url_validation_enforces_access_userinfo_query_and_loopback_rules() {
         // Userinfo, query, and fragments rejected unconditionally.
-        assert!(parse_and_validate_gateway_url("https://user:pass@gw.example.com", GatewayAccess::Public).is_err());
-        assert!(parse_and_validate_gateway_url("https://gw.example.com?token=1", GatewayAccess::Public).is_err());
-        assert!(parse_and_validate_gateway_url("https://gw.example.com#frag", GatewayAccess::Public).is_err());
-        assert!(parse_and_validate_gateway_url("http://127.0.0.1:18787?foo=1", GatewayAccess::Private).is_err());
+        assert!(parse_and_validate_gateway_url(
+            "https://user:pass@gw.example.com",
+            GatewayAccess::Public
+        )
+        .is_err());
+        assert!(parse_and_validate_gateway_url(
+            "https://gw.example.com?token=1",
+            GatewayAccess::Public
+        )
+        .is_err());
+        assert!(parse_and_validate_gateway_url(
+            "https://gw.example.com#frag",
+            GatewayAccess::Public
+        )
+        .is_err());
+        assert!(parse_and_validate_gateway_url(
+            "http://127.0.0.1:18787?foo=1",
+            GatewayAccess::Private
+        )
+        .is_err());
 
         // Public rejects private, loopback, .local, metadata; permits non-443 public ports.
-        assert!(parse_and_validate_gateway_url("https://10.0.0.5:8443", GatewayAccess::Public).is_err());
-        assert!(parse_and_validate_gateway_url("http://127.0.0.1:18787", GatewayAccess::Public).is_err());
-        assert!(parse_and_validate_gateway_url("https://gw.local:8443", GatewayAccess::Public).is_err());
-        assert!(parse_and_validate_gateway_url("https://metadata.google.internal", GatewayAccess::Public).is_err());
-        let pub_custom = parse_and_validate_gateway_url("https://gw.example.com:8443/api", GatewayAccess::Public).unwrap();
+        assert!(
+            parse_and_validate_gateway_url("https://10.0.0.5:8443", GatewayAccess::Public).is_err()
+        );
+        assert!(
+            parse_and_validate_gateway_url("http://127.0.0.1:18787", GatewayAccess::Public)
+                .is_err()
+        );
+        assert!(
+            parse_and_validate_gateway_url("https://gw.local:8443", GatewayAccess::Public).is_err()
+        );
+        assert!(parse_and_validate_gateway_url(
+            "https://metadata.google.internal",
+            GatewayAccess::Public
+        )
+        .is_err());
+        let pub_custom = parse_and_validate_gateway_url(
+            "https://gw.example.com:8443/api",
+            GatewayAccess::Public,
+        )
+        .unwrap();
         assert_eq!(pub_custom.port, 8443);
         assert!(!pub_custom.is_loopback);
 
         // Private accepts canonical loopback & RFC1918 & RFC8215 NAT64, rejects 127.0.0.2 & metadata.
-        let lo4 = parse_and_validate_gateway_url("http://127.0.0.1:18787", GatewayAccess::Private).unwrap();
+        let lo4 = parse_and_validate_gateway_url("http://127.0.0.1:18787", GatewayAccess::Private)
+            .unwrap();
         assert!(lo4.is_loopback);
-        let lo6 = parse_and_validate_gateway_url("http://[::1]:18787", GatewayAccess::Private).unwrap();
+        let lo6 =
+            parse_and_validate_gateway_url("http://[::1]:18787", GatewayAccess::Private).unwrap();
         assert!(lo6.is_loopback);
         assert_eq!(lo6.host, "::1");
         assert_eq!(lo6.origin, "http://[::1]:18787");
-        assert!(parse_and_validate_gateway_url("http://127.0.0.2:18787", GatewayAccess::Private)
-            .unwrap_err()
-            .contains("unsupported_loopback_host"));
-        assert!(parse_and_validate_gateway_url("http://foo.localhost:18787", GatewayAccess::Private)
-            .unwrap_err()
-            .contains("unsupported_loopback_host"));
-        assert!(parse_and_validate_gateway_url("http://169.254.169.254", GatewayAccess::Private).is_err());
-        assert!(parse_and_validate_gateway_url("http://[64:ff9b:1::10.0.0.5]:8443", GatewayAccess::Private).is_ok());
+        assert!(
+            parse_and_validate_gateway_url("http://127.0.0.2:18787", GatewayAccess::Private)
+                .unwrap_err()
+                .contains("unsupported_loopback_host")
+        );
+        assert!(parse_and_validate_gateway_url(
+            "http://foo.localhost:18787",
+            GatewayAccess::Private
+        )
+        .unwrap_err()
+        .contains("unsupported_loopback_host"));
+        assert!(
+            parse_and_validate_gateway_url("http://169.254.169.254", GatewayAccess::Private)
+                .is_err()
+        );
+        assert!(parse_and_validate_gateway_url(
+            "http://[64:ff9b:1::10.0.0.5]:8443",
+            GatewayAccess::Private
+        )
+        .is_ok());
 
         // Codex default API path join.
         assert_eq!(
@@ -5935,7 +5980,9 @@ providers:
         let resolved = resolve_layers(&[machine, org, person, project]);
         // Machine pinned `corp` gateway and `CORP_TOK`.
         assert_eq!(
-            resolved.secrets.get(&SecretName::parse("CORP_TOK").unwrap()),
+            resolved
+                .secrets
+                .get(&SecretName::parse("CORP_TOK").unwrap()),
             Some(&SecretSource::Env("MACHINE_TOKEN".to_string()))
         );
         assert_eq!(
@@ -5988,7 +6035,8 @@ providers:
             .gateway_violations
             .iter()
             .any(|v| v.project_scoped && v.provider.as_str() == "sneaky"));
-        let err = validate_effective_config_gateways(&resolved, Some(&BTreeSet::new())).unwrap_err();
+        let err =
+            validate_effective_config_gateways(&resolved, Some(&BTreeSet::new())).unwrap_err();
         assert_eq!(err.rule, "config_project_provider_bypasses_gateway");
 
         // JSON round-trip preserves `cli_gateway_bindings`, `source_scope`, and lookup behavior.
@@ -6130,7 +6178,9 @@ providers:
         .unwrap();
         let cfg = resolve_layers(&[cfg_layer]);
         assert_eq!(
-            validate_effective_config_gateways(&cfg, None).unwrap_err().rule,
+            validate_effective_config_gateways(&cfg, None)
+                .unwrap_err()
+                .rule,
             "unsupported_claude_auth_env"
         );
 

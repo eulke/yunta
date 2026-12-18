@@ -675,8 +675,7 @@ pub async fn bind_session_proxy_with_gateway_extras(
             allowed_public_endpoints.insert((norm, *port));
         }
     }
-    let has_extra_endpoints =
-        !private_endpoints.is_empty() || !allowed_public_endpoints.is_empty();
+    let has_extra_endpoints = !private_endpoints.is_empty() || !allowed_public_endpoints.is_empty();
 
     match network_spec {
         Some(NetworkSpec::None) => {
@@ -1182,7 +1181,11 @@ pub(crate) fn canonicalize_with_existing_ancestor(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-pub(crate) fn is_safe_readable_override(candidate: &Path, host_home: &Path, data_dir: &Path) -> bool {
+pub(crate) fn is_safe_readable_override(
+    candidate: &Path,
+    host_home: &Path,
+    data_dir: &Path,
+) -> bool {
     if candidate
         .to_string_lossy()
         .chars()

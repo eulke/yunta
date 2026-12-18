@@ -3084,12 +3084,14 @@ async fn run_assigned_session(
                 }
             }
             let strip_keychain = gateway_cred.is_some()
-                || external_gateway
-                    .as_ref()
-                    .is_some_and(|g| g.strip_keychain);
+                || external_gateway.as_ref().is_some_and(|g| g.strip_keychain);
             let isolation_extras = if strip_keychain {
-                prepare_gateway_credential_isolation(&mut effective_declaration, &host_home, &sess_dir)
-                    .await?
+                prepare_gateway_credential_isolation(
+                    &mut effective_declaration,
+                    &host_home,
+                    &sess_dir,
+                )
+                .await?
             } else {
                 GatewayIsolationExtras::default()
             };
@@ -3129,7 +3131,8 @@ async fn run_assigned_session(
                 &inv.mcp_hosts,
                 &SessionProxyGatewayExtras {
                     extra_private_endpoints: &extra_private_endpoints,
-                    external_non_loopback_private_endpoints: &external_non_loopback_private_endpoints,
+                    external_non_loopback_private_endpoints:
+                        &external_non_loopback_private_endpoints,
                     extra_public_endpoints: &extra_public_endpoints,
                     extra_denied_hosts: &extra_denied_hosts,
                     denied_loopback_ports: &denied_ports,
@@ -3150,8 +3153,9 @@ async fn run_assigned_session(
             let mut pinned_loopback: Vec<yunta_sandbox::confinement::PinnedLoopbackEndpoint> =
                 Vec::new();
             #[cfg(target_os = "linux")]
-            let mut loopback_bridges: Vec<yunta_sandbox::loopback_bridge::LoopbackBridge> =
-                Vec::new();
+            let mut loopback_bridges: Vec<
+                yunta_sandbox::loopback_bridge::LoopbackBridge,
+            > = Vec::new();
             #[cfg(all(unix, not(target_os = "linux")))]
             let loopback_bridges: Vec<yunta_sandbox::loopback_bridge::LoopbackBridge> = Vec::new();
             if let Some(ref ext_gw) = external_gateway {
@@ -3202,12 +3206,10 @@ async fn run_assigned_session(
                     }
                     #[cfg(not(target_os = "linux"))]
                     {
-                        pinned_loopback.push(
-                            yunta_sandbox::confinement::PinnedLoopbackEndpoint {
-                                port: ext_gw.parsed_url.port,
-                                socket_path: None,
-                            },
-                        );
+                        pinned_loopback.push(yunta_sandbox::confinement::PinnedLoopbackEndpoint {
+                            port: ext_gw.parsed_url.port,
+                            socket_path: None,
+                        });
                     }
                 }
             }
@@ -3255,8 +3257,12 @@ async fn run_assigned_session(
                 }
             };
 
-            confinement.unreadable.extend(isolation_extras.extra_unreadable);
-            confinement.protected.extend(isolation_extras.extra_protected);
+            confinement
+                .unreadable
+                .extend(isolation_extras.extra_unreadable);
+            confinement
+                .protected
+                .extend(isolation_extras.extra_protected);
             confinement
                 .readonly_file_overlays
                 .extend(isolation_extras.readonly_file_overlays);

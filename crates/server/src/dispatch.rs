@@ -2582,19 +2582,21 @@ impl Dispatcher {
                         .policy
                         .active_policy()
                         .or_else(|| target_engine.active_policy());
-                    let gw_issues =
-                        yunta_engine::exec_loop::gateway::probe_preflight_gateways(
-                            &cfg,
-                            &probe_runners,
-                            effective_pol.as_ref(),
-                            &target_engine.all_denied_loopback_ports(),
-                            builtin_hook.as_deref(),
-                            target_engine.is_external_sandbox(),
-                            auth.remote,
-                        )
-                        .await;
+                    let gw_issues = yunta_engine::exec_loop::gateway::probe_preflight_gateways(
+                        &cfg,
+                        &probe_runners,
+                        effective_pol.as_ref(),
+                        &target_engine.all_denied_loopback_ports(),
+                        builtin_hook.as_deref(),
+                        target_engine.is_external_sandbox(),
+                        auth.remote,
+                    )
+                    .await;
                     for issue in gw_issues {
-                        let dup = report.issues.iter().any(|existing| existing.kind == issue.kind);
+                        let dup = report
+                            .issues
+                            .iter()
+                            .any(|existing| existing.kind == issue.kind);
                         if !dup {
                             let code = match &issue.kind {
                                 PreflightIssueKind::PolicyDenied { rule } => rule.as_str(),
@@ -2894,7 +2896,8 @@ impl Dispatcher {
                         "`limit` must be at least 1 when specified",
                     ));
                 }
-                let (mut items, has_more) = eng.events_for_run_page(&p.run_id, after_seq, p.limit)?;
+                let (mut items, has_more) =
+                    eng.events_for_run_page(&p.run_id, after_seq, p.limit)?;
                 if auth.remote {
                     for ev in &mut items {
                         if let yunta_domain::event::EventBody::RunCreated { config, .. } =

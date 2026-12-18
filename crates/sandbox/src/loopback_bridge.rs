@@ -54,7 +54,7 @@ impl LoopbackBridge {
     ///
     /// Rejects `port == 0`, empty `targets`, any non-loopback target address, and any port
     /// present in `denied_loopback_ports`. Falls back to a private `0700` temporary directory
-    /// when `session_dir/gw-<port>.sock` reaches [`MAX_UNIX_SOCKET_PATH_BYTES`].
+    /// when `session_dir/gw-<port>.sock` reaches `MAX_UNIX_SOCKET_PATH_BYTES`.
     pub fn bind(
         session_dir: &Path,
         port: u16,
@@ -358,7 +358,10 @@ mod tests {
         let err_non_lo = LoopbackBridge::bind(
             tmp.path(),
             8080,
-            vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)), 8080)],
+            vec![SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)),
+                8080,
+            )],
             &[],
             None,
         )

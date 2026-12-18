@@ -305,10 +305,7 @@ async fn open_claude(mut spec: SessionSpec) -> Result<Session, ProviderError> {
                 "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST".to_string(),
                 "1".to_string(),
             );
-            let injected_upper = gw
-                .injected_auth_env
-                .as_deref()
-                .map(str::to_ascii_uppercase);
+            let injected_upper = gw.injected_auth_env.as_deref().map(str::to_ascii_uppercase);
             spec.confinement.env.retain(|k, _| {
                 let ku = k.to_ascii_uppercase();
                 if injected_upper.as_deref() == Some(ku.as_str()) {
@@ -1384,7 +1381,10 @@ json.dump({{'args': args, 'env': dict(os.environ), 'settings': settings_content,
         env.insert("ANTHROPIC_AUTH_TOKEN".into(), "gw-tok".into());
         env.insert("ANTHROPIC_API_KEY".into(), "personal-key".into());
         env.insert("CLAUDE_CODE_OAUTH_TOKEN".into(), "personal-oauth".into());
-        env.insert("ANTHROPIC_CUSTOM_HEADERS".into(), "x-api-key: personal".into());
+        env.insert(
+            "ANTHROPIC_CUSTOM_HEADERS".into(),
+            "x-api-key: personal".into(),
+        );
         env.insert("CLAUDE_CODE_USE_BEDROCK".into(), "1".into());
         env.insert("CLAUDE_CODE_USE_MANTLE".into(), "1".into());
         env.insert("CLAUDE_CODE_USE_CUSTOM_FUTURE".into(), "1".into());
@@ -1460,7 +1460,8 @@ json.dump({{'args': args, 'env': dict(os.environ), 'settings': settings_content,
             "expected clean fake-claude exit, got events: {events:?}"
         );
 
-        let dumped: Value = serde_json::from_str(&std::fs::read_to_string(&dump_file).unwrap()).unwrap();
+        let dumped: Value =
+            serde_json::from_str(&std::fs::read_to_string(&dump_file).unwrap()).unwrap();
         let args: Vec<String> = dumped["args"]
             .as_array()
             .unwrap()
@@ -1470,15 +1471,24 @@ json.dump({{'args': args, 'env': dict(os.environ), 'settings': settings_content,
         let extra_idx = args.iter().position(|a| a == "project").unwrap();
         let user_idx = args.iter().rposition(|a| a == "user").unwrap();
         let settings_idx = args.iter().rposition(|a| a == "--settings").unwrap();
-        assert!(user_idx > extra_idx, "--setting-sources user must follow extra_args");
-        assert!(settings_idx > extra_idx, "--settings must follow extra_args");
+        assert!(
+            user_idx > extra_idx,
+            "--setting-sources user must follow extra_args"
+        );
+        assert!(
+            settings_idx > extra_idx,
+            "--settings must follow extra_args"
+        );
         assert_eq!(dumped["mode"].as_u64(), Some(0o600));
         assert_eq!(dumped["settings"]["apiKeyHelper"].as_str(), Some(""));
         assert_eq!(
             dumped["env"]["CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST"].as_str(),
             Some("1")
         );
-        assert_eq!(dumped["env"]["ANTHROPIC_AUTH_TOKEN"].as_str(), Some("gw-tok"));
+        assert_eq!(
+            dumped["env"]["ANTHROPIC_AUTH_TOKEN"].as_str(),
+            Some("gw-tok")
+        );
         assert!(dumped["env"].get("ANTHROPIC_API_KEY").is_none());
         assert!(dumped["env"].get("CLAUDE_CODE_OAUTH_TOKEN").is_none());
         assert!(dumped["env"].get("ANTHROPIC_CUSTOM_HEADERS").is_none());
@@ -1547,7 +1557,9 @@ json.dump({{'args': args, 'env': dict(os.environ), 'settings': settings_content,
         let dumped_run: Value =
             serde_json::from_str(&std::fs::read_to_string(&dump_file).unwrap()).unwrap();
         assert!(dumped_run["settings"].is_null());
-        assert!(!sess_run_auth.join(CLAUDE_GATEWAY_SETTINGS_FILENAME).exists());
+        assert!(!sess_run_auth
+            .join(CLAUDE_GATEWAY_SETTINGS_FILENAME)
+            .exists());
 
         // 3. `loads: run` with `auth: None` (non-secret) writes non-secret `--settings`, does NOT
         //    set `CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST`, omits `apiKeyHelper`, preserves
@@ -1712,11 +1724,8 @@ json.dump({{'args': args, 'env': dict(os.environ), 'settings': settings_content,
                 .unwrap();
             }
             if let Some(cj) = claude_json {
-                std::fs::write(
-                    home.join(".claude.json"),
-                    serde_json::to_vec(&cj).unwrap(),
-                )
-                .unwrap();
+                std::fs::write(home.join(".claude.json"), serde_json::to_vec(&cj).unwrap())
+                    .unwrap();
             }
             let mut env: BTreeMap<String, String> = BTreeMap::new();
             env.insert("HOME".into(), home.to_string_lossy().into_owned());
@@ -1769,8 +1778,11 @@ json.dump({{'args': args, 'env': dict(os.environ), 'settings': settings_content,
                 if blank_helper {
                     obj.insert("apiKeyHelper".into(), Value::String(String::new()));
                 }
-                std::fs::write(&settings_file, serde_json::to_vec(&Value::Object(obj)).unwrap())
-                    .unwrap();
+                std::fs::write(
+                    &settings_file,
+                    serde_json::to_vec(&Value::Object(obj)).unwrap(),
+                )
+                .unwrap();
                 args.push("--settings".into());
                 args.push(settings_file.to_string_lossy().into_owned());
             }
@@ -1808,9 +1820,21 @@ json.dump({{'args': args, 'env': dict(os.environ), 'settings': settings_content,
                 .unwrap();
             let reqs = captured.lock().unwrap().clone();
             let first = reqs.first().expect("gateway must receive request");
-            assert!(first.contains("authorization: bearer gw-bearer-1"), "got: {first}");
-            for leaked in ["leak-helper", "leak-key", "leak-oauth", "leak-custom", "leak-primary"] {
-                assert!(!first.contains(leaked), "leaked `{leaked}` in headers: {first}");
+            assert!(
+                first.contains("authorization: bearer gw-bearer-1"),
+                "got: {first}"
+            );
+            for leaked in [
+                "leak-helper",
+                "leak-key",
+                "leak-oauth",
+                "leak-custom",
+                "leak-primary",
+            ] {
+                assert!(
+                    !first.contains(leaked),
+                    "leaked `{leaked}` in headers: {first}"
+                );
             }
         }
 
@@ -1843,7 +1867,10 @@ json.dump({{'args': args, 'env': dict(os.environ), 'settings': settings_content,
             let first = reqs.first().expect("gateway must receive request");
             assert!(first.contains("x-api-key: gw-apikey-2"), "got: {first}");
             for leaked in ["leak-helper", "leak-bearer", "leak-oauth", "leak-primary"] {
-                assert!(!first.contains(leaked), "leaked `{leaked}` in headers: {first}");
+                assert!(
+                    !first.contains(leaked),
+                    "leaked `{leaked}` in headers: {first}"
+                );
             }
         }
 
@@ -1909,7 +1936,10 @@ json.dump({{'args': args, 'env': dict(os.environ), 'settings': settings_content,
                 .await
                 .unwrap();
             let reqs = captured.lock().unwrap().clone();
-            assert!(!reqs.is_empty(), "non-secret --settings must keep traffic on gateway");
+            assert!(
+                !reqs.is_empty(),
+                "non-secret --settings must keep traffic on gateway"
+            );
         }
 
         // Case 5: `loads: run` + active auth with readable `~/.claude.json` (`strip_keychain: false`).
@@ -1938,7 +1968,10 @@ json.dump({{'args': args, 'env': dict(os.environ), 'settings': settings_content,
             let first = reqs
                 .first()
                 .expect("managed-by-host must keep loads:run on gateway");
-            assert!(first.contains("authorization: bearer gw-run-tok"), "got: {first}");
+            assert!(
+                first.contains("authorization: bearer gw-run-tok"),
+                "got: {first}"
+            );
             assert!(!first.contains("leak-primary"), "got: {first}");
         }
 

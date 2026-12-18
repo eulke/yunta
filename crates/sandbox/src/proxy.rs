@@ -590,7 +590,11 @@ async fn handle_proxy_request(
         .iter()
         .any(|p| normalize_host_for_match(p) == normalized_host);
     let allow_private = is_private_endpoint || is_private_host;
-    if !validate_port_policy(is_connect, target.port, allow_private || is_allowed_public_endpoint) {
+    if !validate_port_policy(
+        is_connect,
+        target.port,
+        allow_private || is_allowed_public_endpoint,
+    ) {
         record_denied(&stats);
         return text_response(
             StatusCode::FORBIDDEN,

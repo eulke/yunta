@@ -56,7 +56,7 @@ A **runner** names a job so a workflow can ask for `builder` without naming a pa
 
 When your environment routes Claude Code, Codex, or ACP sessions through a local loopback proxy or an internal corporate gateway, declare the gateway in `~/.yunta/config.yaml` (personal scope) or an organization/machine layer—never in repository `.yunta/config.yaml`:
 
-```yaml config=person
+```yaml
 version: 1
 gateways:
   corp:

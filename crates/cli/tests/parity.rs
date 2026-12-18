@@ -77,7 +77,7 @@ nodes:
         std::fs::create_dir_all(proj.join(".yunta")).unwrap();
         std::fs::write(
             proj.join(".yunta/config.yaml"),
-            "version: 1\nrunners:\n  builder:\n    provider: codex\n    model: gpt-5.3-codex\n",
+            "version: 1\nrunners:\n  builder:\n    provider: codex\n    model: gpt-5.3-codex\n  reviewer:\n    provider: claude\n",
         )
         .unwrap();
         std::fs::write(proj.join("README.md"), "parity repo\n").unwrap();

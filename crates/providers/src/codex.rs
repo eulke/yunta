@@ -1918,7 +1918,9 @@ mod tests {
     #[tokio::test]
     async fn codex_gateway_thread_resume_accepts_matching_provider_and_rejects_mismatch() {
         use crate::declaration::ProviderDeclaration;
-        use crate::port::{CodexGatewayOverride, DefaultPolicyBroker, ProviderRuntime, SessionSpec};
+        use crate::port::{
+            CodexGatewayOverride, DefaultPolicyBroker, ProviderRuntime, SessionSpec,
+        };
         use std::collections::BTreeMap;
         use std::os::unix::fs::PermissionsExt as _;
         use tempfile::TempDir;

@@ -1030,9 +1030,21 @@ mod tests {
             allow_personal_private_gateways: true,
             ..OrgPolicy::default()
         };
-        assert!(!org_forbid.clamp_lower(&lower_allow).allow_personal_private_gateways);
-        assert!(!lower_allow.clamp_lower(&org_forbid).allow_personal_private_gateways);
-        assert!(lower_allow.clamp_lower(&OrgPolicy::default()).allow_personal_private_gateways);
+        assert!(
+            !org_forbid
+                .clamp_lower(&lower_allow)
+                .allow_personal_private_gateways
+        );
+        assert!(
+            !lower_allow
+                .clamp_lower(&org_forbid)
+                .allow_personal_private_gateways
+        );
+        assert!(
+            lower_allow
+                .clamp_lower(&OrgPolicy::default())
+                .allow_personal_private_gateways
+        );
 
         // Default `true` is omitted from serialized JSON so pre-existing bundles signed without
         // this field keep identical canonical JSON and valid Ed25519 signatures.

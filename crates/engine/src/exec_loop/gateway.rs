@@ -22,9 +22,7 @@ use yunta_protocol::views::{
     GatewayStatusState, PreflightIssue, PreflightIssueKind, ProviderGatewayStatusView,
     RemediationAction,
 };
-use yunta_providers::claude::{
-    CLAUDE_CLOUD_PROVIDER_SWITCHES, CLAUDE_COMPETING_CREDENTIAL_ENVS,
-};
+use yunta_providers::claude::{CLAUDE_CLOUD_PROVIDER_SWITCHES, CLAUDE_COMPETING_CREDENTIAL_ENVS};
 use yunta_providers::codex::{deterministic_codex_gateway_key, BUILTIN_CODEX_GATEWAY_KEY};
 use yunta_providers::declaration::{ProviderDeclaration, ProviderKind};
 use yunta_providers::port::{ClaudeGatewaySettings, CodexGatewayOverride};
@@ -468,17 +466,16 @@ pub async fn resolve_provider_gateway(
 }
 
 /// Checks whether `canon_candidate` matches any `permissions.read_deny` rule (prefix or leaf-glob).
-fn matches_read_deny(
-    canon_candidate: &Path,
-    read_deny: &[String],
-    host_home: &Path,
-) -> bool {
+fn matches_read_deny(canon_candidate: &Path, read_deny: &[String], host_home: &Path) -> bool {
     for raw_deny in read_deny {
         let expanded = super::confinement::expand_home_path(raw_deny, host_home);
         let has_leaf_glob = expanded
             .file_name()
             .and_then(|n| n.to_str())
-            .is_some_and(|s| s.chars().any(|c| matches!(c, '*' | '?' | '[' | ']' | '{' | '}')));
+            .is_some_and(|s| {
+                s.chars()
+                    .any(|c| matches!(c, '*' | '?' | '[' | ']' | '{' | '}'))
+            });
         if has_leaf_glob {
             if let (Some(deny_parent), Some(leaf_pat)) = (
                 expanded.parent(),
@@ -543,7 +540,17 @@ pub fn validate_ca_bundle_path_sync(
         };
         ProtocolError::invalid("gateway_ca_bundle_invalid", msg)
     })?;
-    check_ca_bundle_safety(&canon, &meta, config, host_home, data_dir, project_root, tree, raw, is_remote)?;
+    check_ca_bundle_safety(
+        &canon,
+        &meta,
+        config,
+        host_home,
+        data_dir,
+        project_root,
+        tree,
+        raw,
+        is_remote,
+    )?;
     Ok(canon)
 }
 
@@ -633,7 +640,17 @@ pub async fn prepare_session_ca_bundle(
         };
         ProtocolError::invalid("gateway_ca_bundle_invalid", msg)
     })?;
-    check_ca_bundle_safety(&canon, &meta, config, host_home, data_dir, project_root, tree, raw, is_remote)?;
+    check_ca_bundle_safety(
+        &canon,
+        &meta,
+        config,
+        host_home,
+        data_dir,
+        project_root,
+        tree,
+        raw,
+        is_remote,
+    )?;
 
     let corp_bytes = tokio::fs::read(&canon).await.map_err(|err| {
         let msg = if is_remote {
@@ -709,7 +726,9 @@ fn readonly_cert_permissions() -> std::fs::Permissions {
 /// Applies a staged [`PreparedCaBundle`] to `confinement` (`protected` + standard TLS env vars).
 pub fn apply_ca_bundle_to_confinement(bundle: &PreparedCaBundle, confinement: &mut Confinement) {
     confinement.protected.push(bundle.corp_ca_path.clone());
-    confinement.protected.push(bundle.combined_bundle_path.clone());
+    confinement
+        .protected
+        .push(bundle.combined_bundle_path.clone());
     let corp_str = bundle.corp_ca_path.to_string_lossy().into_owned();
     let combined_str = bundle.combined_bundle_path.to_string_lossy().into_owned();
     confinement
@@ -760,7 +779,17 @@ pub async fn load_ca_bundle_pem_strings(
         };
         ProtocolError::invalid("gateway_ca_bundle_invalid", msg)
     })?;
-    check_ca_bundle_safety(&canon, &meta, config, host_home, data_dir, project_root, tree, raw, is_remote)?;
+    check_ca_bundle_safety(
+        &canon,
+        &meta,
+        config,
+        host_home,
+        data_dir,
+        project_root,
+        tree,
+        raw,
+        is_remote,
+    )?;
     let corp_bytes = tokio::fs::read(&canon).await.map_err(|err| {
         let msg = if is_remote {
             "gateway `ca_bundle` could not be read".to_string()
@@ -1030,8 +1059,7 @@ pub fn static_provider_gateway_status(
                 detail: Some(format!("undeclared gateway secret `{}`", auth.secret)),
             });
         }
-        if decl.kind == ProviderKind::Claude
-            && pcfg.is_some_and(|p| p.launch_command().is_empty())
+        if decl.kind == ProviderKind::Claude && pcfg.is_some_and(|p| p.launch_command().is_empty())
         {
             if let Some(ref env_name) = auth.env {
                 if !matches!(
@@ -1044,9 +1072,7 @@ pub fn static_provider_gateway_status(
                         access: gw.access,
                         direct_egress: gw.direct_egress,
                         state: GatewayStatusState::Invalid,
-                        detail: Some(format!(
-                            "unsupported Claude auth env `{env_name}`"
-                        )),
+                        detail: Some(format!("unsupported Claude auth env `{env_name}`")),
                     });
                 }
             }
@@ -1206,8 +1232,11 @@ pub async fn probe_preflight_gateways(
                     let mut reachable = false;
                     for addr in &resolved.loopback_targets {
                         if matches!(
-                            tokio::time::timeout(probe_timeout, tokio::net::TcpStream::connect(*addr))
-                                .await,
+                            tokio::time::timeout(
+                                probe_timeout,
+                                tokio::net::TcpStream::connect(*addr)
+                            )
+                            .await,
                             Ok(Ok(_))
                         ) {
                             reachable = true;
@@ -1254,8 +1283,9 @@ pub async fn probe_preflight_gateways(
                     issues.push(PreflightIssue {
                         kind: PreflightIssueKind::PolicyDenied { rule },
                         message: err.fix,
-                        fix: "update gateway configuration or contact an organization administrator"
-                            .to_string(),
+                        fix:
+                            "update gateway configuration or contact an organization administrator"
+                                .to_string(),
                         remediation: None,
                     });
                 } else {
@@ -1363,39 +1393,29 @@ mod tests {
         let decl = ProviderDeclaration::resolve_checked("claude", Some(&pcfg)).unwrap();
 
         // 1. `resolve_auth = false` never runs `auth.secret` exec helper.
-        let resolved_no_auth = resolve_provider_gateway(
-            &pcfg,
-            &decl,
-            &cfg,
-            None,
-            &[9999],
-            false,
-            false,
-            false,
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let resolved_no_auth =
+            resolve_provider_gateway(&pcfg, &decl, &cfg, None, &[9999], false, false, false)
+                .await
+                .unwrap()
+                .unwrap();
         assert!(resolved_no_auth.auth.is_none());
-        assert!(!marker.exists(), "resolve_auth=false must never execute secret helper");
-        assert_eq!(resolved_no_auth.effective_base_url, "http://127.0.0.1:18787");
+        assert!(
+            !marker.exists(),
+            "resolve_auth=false must never execute secret helper"
+        );
+        assert_eq!(
+            resolved_no_auth.effective_base_url,
+            "http://127.0.0.1:18787"
+        );
         assert!(resolved_no_auth
             .suppressed_builtin_hosts
             .contains("api.anthropic.com"));
 
         // 2. Denied loopback port fails closed with `gateway_port_forbidden`.
-        let port_err = resolve_provider_gateway(
-            &pcfg,
-            &decl,
-            &cfg,
-            None,
-            &[18787],
-            false,
-            false,
-            false,
-        )
-        .await
-        .unwrap_err();
+        let port_err =
+            resolve_provider_gateway(&pcfg, &decl, &cfg, None, &[18787], false, false, false)
+                .await
+                .unwrap_err();
         assert_eq!(port_err.rule.as_deref(), Some("gateway_port_forbidden"));
 
         // 3. `allow_personal_private_gateways = false` rejects personal private gateway.
@@ -1403,18 +1423,10 @@ mod tests {
             allow_personal_private_gateways: false,
             ..OrgPolicy::default()
         };
-        let pol_err = resolve_provider_gateway(
-            &pcfg,
-            &decl,
-            &cfg,
-            Some(&pol),
-            &[],
-            false,
-            false,
-            false,
-        )
-        .await
-        .unwrap_err();
+        let pol_err =
+            resolve_provider_gateway(&pcfg, &decl, &cfg, Some(&pol), &[], false, false, false)
+                .await
+                .unwrap_err();
         assert_eq!(
             pol_err.rule.as_deref(),
             Some("policy_personal_private_gateway_denied")
@@ -1438,19 +1450,11 @@ mod tests {
         assert_eq!(deny_err.rule.as_deref(), Some("policy_host_denied"));
 
         // 5. `resolve_auth = true` runs `auth.secret` exec helper and returns token.
-        let resolved_auth = resolve_provider_gateway(
-            &pcfg,
-            &decl,
-            &cfg,
-            None,
-            &[],
-            false,
-            true,
-            false,
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let resolved_auth =
+            resolve_provider_gateway(&pcfg, &decl, &cfg, None, &[], false, true, false)
+                .await
+                .unwrap()
+                .unwrap();
         assert!(marker.exists());
         let auth = resolved_auth.auth.unwrap();
         assert_eq!(auth.env_var, "ANTHROPIC_AUTH_TOKEN");
@@ -1493,7 +1497,10 @@ mod tests {
 
         let mut conf = dummy_confinement(&tree);
         apply_ca_bundle_to_confinement(&prepared, &mut conf);
-        assert!(conf.readable.is_empty(), "host CA path must never enter readable");
+        assert!(
+            conf.readable.is_empty(),
+            "host CA path must never enter readable"
+        );
         assert!(conf.protected.contains(&prepared.corp_ca_path));
         assert!(conf.protected.contains(&prepared.combined_bundle_path));
         assert_eq!(
@@ -1520,7 +1527,10 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert_eq!(tree_err.rule.as_deref(), Some("gateway_ca_bundle_forbidden"));
+        assert_eq!(
+            tree_err.rule.as_deref(),
+            Some("gateway_ca_bundle_forbidden")
+        );
 
         // Reject CA bundle matching leaf-glob `read_deny`.
         let mut deny_cfg = Config::default();
@@ -1540,7 +1550,10 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert_eq!(deny_err.rule.as_deref(), Some("gateway_ca_bundle_forbidden"));
+        assert_eq!(
+            deny_err.rule.as_deref(),
+            Some("gateway_ca_bundle_forbidden")
+        );
 
         // Reject non-PEM file.
         let not_pem = certs_dir.join("not-pem.txt");
@@ -1658,7 +1671,10 @@ mod tests {
             false,
         )
         .await;
-        assert!(up_issues.is_empty(), "live listener must pass preflight: {up_issues:?}");
+        assert!(
+            up_issues.is_empty(),
+            "live listener must pass preflight: {up_issues:?}"
+        );
         assert!(!secret_marker.exists());
         drop(listener);
     }

@@ -597,12 +597,12 @@ const EXEC_SOURCE_STDERR_CHUNK_BYTES: usize = 1024;
 /// Resolves a host-side [`SecretSource`] (`env`, `file`, or `exec`) asynchronously with strict
 /// timeout and byte limits, without leaking `stdout` in error messages.
 ///
-/// - `File` expands `~/` via [`expand_tilde`], opens with `O_NONBLOCK` on Unix (following
+/// - `File` expands `~/` via `expand_tilde`, opens with `O_NONBLOCK` on Unix (following
 ///   Kubernetes Secret and dotfile symlinks while rejecting FIFOs without blocking), verifies
 ///   a regular file, and enforces `max_bytes`.
 /// - `Exec` spawns `tokio::process::Command` with `kill_on_drop(true)`, reads `stdout` bounded
 ///   to `max_bytes + 1` (aborting immediately on overflow), and drains `stderr` to EOF while
-///   retaining at most [`MAX_EXEC_SOURCE_STDERR_BYTES`].
+///   retaining at most `MAX_EXEC_SOURCE_STDERR_BYTES`.
 pub async fn resolve_source_bounded_async(
     source: &SecretSource,
     timeout: std::time::Duration,
@@ -626,7 +626,9 @@ pub async fn resolve_source_bounded_async(
         SecretSource::File(path) => {
             let expanded = expand_tilde(path);
             let display_path = expanded.display().to_string();
-            let fut = tokio::task::spawn_blocking(move || read_bounded_regular_file(&expanded, max_bytes));
+            let fut = tokio::task::spawn_blocking(move || {
+                read_bounded_regular_file(&expanded, max_bytes)
+            });
             match tokio::time::timeout(timeout, fut).await {
                 Ok(Ok(res)) => res,
                 Ok(Err(join_err)) => Err(format!(
@@ -667,13 +669,17 @@ pub async fn resolve_source_bounded_async(
             let run = async move {
                 let read_stdout = async move {
                     let mut buf = Vec::new();
-                    let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX).saturating_add(1);
+                    let limit = u64::try_from(max_bytes)
+                        .unwrap_or(u64::MAX)
+                        .saturating_add(1);
                     stdout_pipe
                         .take(limit)
                         .read_to_end(&mut buf)
                         .await
                         .map_err(|e| {
-                            format!("failed reading stdout from host source helper `{prog_name}`: {e}")
+                            format!(
+                                "failed reading stdout from host source helper `{prog_name}`: {e}"
+                            )
                         })?;
                     if buf.len() > max_bytes {
                         return Err(format!(
@@ -695,8 +701,8 @@ pub async fn resolve_source_bounded_async(
                                     let room = MAX_EXEC_SOURCE_STDERR_BYTES - kept.len();
                                     let take = n.min(room);
                                     if let Some(slice) = chunk.get(..take) {
-                                    kept.extend_from_slice(slice);
-                                }
+                                        kept.extend_from_slice(slice);
+                                    }
                                 }
                             }
                             Err(_) => break,
@@ -771,7 +777,9 @@ fn read_bounded_regular_file(path: &Path, max_bytes: usize) -> Result<String, St
         ));
     }
     let mut buf = Vec::new();
-    let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX).saturating_add(1);
+    let limit = u64::try_from(max_bytes)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
     file.take(limit)
         .read_to_end(&mut buf)
         .map_err(|e| format!("cannot read host source file `{}`: {e}", path.display()))?;
@@ -1102,7 +1110,8 @@ mod tests {
                 &SecretSource::Exec(vec![
                     "python3".into(),
                     "-c".into(),
-                    "import sys; sys.stdout.write('SECRET_MARKER_' + 'a'*500); sys.stdout.flush()".into(),
+                    "import sys; sys.stdout.write('SECRET_MARKER_' + 'a'*500); sys.stdout.flush()"
+                        .into(),
                 ]),
                 Duration::from_secs(5),
                 64,

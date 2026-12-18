@@ -133,7 +133,9 @@ pub(crate) fn resolve_runner_chain(
             let pid = ProviderId::parse(rn.as_str()).map_err(|_| {
                 ProtocolError::invalid(
                     "unknown_provider",
-                    format!("runner `{rn}` is not a configured runner or valid provider identifier"),
+                    format!(
+                        "runner `{rn}` is not a configured runner or valid provider identifier"
+                    ),
                 )
             })?;
             let display_name = if seeded_default_runner {

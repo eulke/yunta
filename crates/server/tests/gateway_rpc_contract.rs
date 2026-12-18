@@ -165,7 +165,8 @@ nodes:
         )
         .unwrap(),
     );
-    let disp = Arc::new(Dispatcher::new(engine.clone(), data.join("d.sock"), "admin".into()).unwrap());
+    let disp =
+        Arc::new(Dispatcher::new(engine.clone(), data.join("d.sock"), "admin".into()).unwrap());
 
     let local_admin = AuthContext::local_admin("alice".into());
     let remote_admin = AuthContext::remote_principal("bob".into(), Role::Admin, None);

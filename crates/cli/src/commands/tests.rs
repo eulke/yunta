@@ -2114,7 +2114,15 @@ async fn doctor_box_provider_and_gateway_status_readiness() {
     });
     let tx_box = RecordingTransport::with_responses(vec![Ok(box_resp)]);
     let out_box = run_cli_with_context(
-        &argv(&["doctor", "--box", "--provider", "claude", "--", "echo", "ok"]),
+        &argv(&[
+            "doctor",
+            "--box",
+            "--provider",
+            "claude",
+            "--",
+            "echo",
+            "ok",
+        ]),
         &tx_box,
         StreamContext::non_tty(),
     )
