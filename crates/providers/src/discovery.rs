@@ -670,6 +670,7 @@ pub async fn discover_codex_models_confined(
     let has_network_targets = !allowed_hosts.is_empty()
         || gw_cfg.is_some_and(|g| {
             !g.private_endpoints.is_empty()
+                || !g.external_non_loopback_private_endpoints.is_empty()
                 || !g.allowed_public_endpoints.is_empty()
                 || g.loopback_port.is_some()
         });
@@ -755,18 +756,21 @@ pub async fn discover_codex_models_confined(
     let denied_loopback_ports: BTreeSet<u16> = gw_cfg
         .map(|g| g.denied_loopback_ports.iter().copied().collect())
         .unwrap_or_default();
+    let mut private_endpoints = gw_cfg
+        .map(|g| g.private_endpoints.clone())
+        .unwrap_or_default();
+    let external_non_loopback_private_endpoints = gw_cfg
+        .map(|g| g.external_non_loopback_private_endpoints.clone())
+        .unwrap_or_default();
+    private_endpoints.extend(external_non_loopback_private_endpoints.iter().cloned());
     let proxy_cfg = ProxyConfig {
         token,
         allowed_hosts: allowed_hosts.into_iter().collect(),
         denied_hosts,
         allow_open_public: false,
         private_hosts: BTreeSet::new(),
-        private_endpoints: gw_cfg
-            .map(|g| g.private_endpoints.clone())
-            .unwrap_or_default(),
-        external_non_loopback_private_endpoints: gw_cfg
-            .map(|g| g.external_non_loopback_private_endpoints.clone())
-            .unwrap_or_default(),
+        private_endpoints,
+        external_non_loopback_private_endpoints,
         allowed_public_endpoints: gw_cfg
             .map(|g| g.allowed_public_endpoints.clone())
             .unwrap_or_default(),
@@ -1133,9 +1137,19 @@ fn prepare_codex_discovery(input: &CodexDiscoveryInput) -> Result<PreparedCodexD
             {
                 set.insert(gw);
             }
+            let ceiling_none = input
+                .policy
+                .as_ref()
+                .is_some_and(|p| p.network_ceiling == NetworkCeiling::None);
+            let builtin_codex_hosts: BTreeSet<String> = KnownCli::Codex
+                .profile()
+                .hosts
+                .iter()
+                .map(|h| normalize_hostname(h))
+                .collect();
             for h in &g.extra_trusted_hosts {
                 let norm = normalize_hostname(h);
-                if !norm.is_empty() {
+                if !norm.is_empty() && (!ceiling_none || builtin_codex_hosts.contains(&norm)) {
                     set.insert(norm);
                 }
             }
@@ -2175,5 +2189,162 @@ base_url = "https://meta.internal./api"
         assert!(prep.extra_env.contains_key("REQUESTS_CA_BUNDLE"));
         assert!(prep.extra_env.contains_key("CURL_CA_BUNDLE"));
         assert_eq!(prep.protected.len(), 2);
+
+        // Under `OrgPolicy.network_ceiling == NetworkCeiling::None` with `direct_egress: false`,
+        // non-builtin `extra_trusted_hosts` must be filtered out while built-in Codex hosts stay.
+        let restrictive = yunta_domain::policy::OrgPolicy {
+            network_ceiling: NetworkCeiling::None,
+            ..Default::default()
+        };
+        let prep_none = prepare_codex_discovery(&CodexDiscoveryInput {
+            home: home.clone(),
+            path_var: bin_dir.to_string_lossy().into_owned(),
+            program_override: None,
+            extra_args: Vec::new(),
+            extra_readable: Vec::new(),
+            extra_unreadable: Vec::new(),
+            helper_binary: None,
+            external_sandbox: false,
+            policy: Some(restrictive),
+            gateway_host: None,
+            upstream_proxy: None,
+            gateway: Some(CodexGatewayDiscoveryConfig {
+                codex_override: CodexGatewayOverride {
+                    provider_key: "yunta_gw_test".into(),
+                    base_url: "https://gw.corp.internal:8443/api".into(),
+                    env_key: Some("OPENAI_API_KEY".into()),
+                },
+                env: BTreeMap::new(),
+                direct_egress: false,
+                strip_keychain: true,
+                extra_trusted_hosts: vec![
+                    "auth.openai.com".into(),
+                    "non-builtin.extra.example".into(),
+                ],
+                suppressed_builtin_hosts: vec!["api.openai.com".into()],
+                private_endpoints: BTreeSet::new(),
+                external_non_loopback_private_endpoints: BTreeSet::from([(
+                    "gw.corp.internal".into(),
+                    8443,
+                )]),
+                allowed_public_endpoints: BTreeSet::new(),
+                denied_loopback_ports: Vec::new(),
+                loopback_port: None,
+                loopback_targets: Vec::new(),
+                corp_ca_pem: None,
+                combined_ca_pem: None,
+                redaction_values: Vec::new(),
+            }),
+        })
+        .expect("prepare restrictive policy gateway discovery");
+        assert!(prep_none
+            .allowed_hosts
+            .contains(&"auth.openai.com".to_string()));
+        assert!(!prep_none
+            .allowed_hosts
+            .contains(&"non-builtin.extra.example".to_string()));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn discover_codex_models_confined_admits_external_non_loopback_private_endpoints() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let bin_dir = tmp.path().join("bin");
+        std::fs::create_dir_all(home.join(".codex")).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        // Fake `codex` app-server responder: proves BOTH halves of external non-loopback private
+        // gateway discovery:
+        // 1. `discover_codex_models_confined` does not abort early with "no permitted hosts".
+        // 2. The bound `EgressProxy` admits `CONNECT ai-gateway.corp.internal:8443` past policy/allowlist
+        //    (failing only at upstream DNS with 502, NOT 403 Forbidden), while still rejecting an
+        //    unrelated host with 403 Forbidden.
+        let fake_codex = bin_dir.join("codex");
+        let script = r#"#!/usr/bin/env python3
+import base64, json, os, socket, sys
+from urllib.parse import urlparse
+
+proxy_url = os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY")
+assert proxy_url, "missing proxy env"
+u = urlparse(proxy_url)
+auth = base64.b64encode(f"{u.username}:{u.password}".encode()).decode()
+
+def connect_status(host_port):
+    s = socket.create_connection((u.hostname, u.port), timeout=3)
+    req = f"CONNECT {host_port} HTTP/1.1\r\nHost: {host_port}\r\nProxy-Authorization: Basic {auth}\r\n\r\n"
+    s.sendall(req.encode())
+    line = s.recv(4096).decode("utf-8", "replace").splitlines()[0]
+    s.close()
+    return line
+
+gw_status = connect_status("ai-gateway.corp.internal:8443")
+assert "403" not in gw_status, f"private gateway endpoint was rejected by proxy: {gw_status}"
+other_status = connect_status("api.openai.com:443")
+assert "403" in other_status, f"suppressed host should be rejected with 403: {other_status}"
+
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"serverInfo": {"name": "fake"}}}), flush=True)
+    elif method == "model/list":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"data": [{"id": "corp-gpt-5", "isDefault": True}]}}), flush=True)
+        break
+"#;
+        std::fs::write(&fake_codex, script).unwrap();
+        std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sys_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
+        let out = discover_codex_models_confined(CodexDiscoveryInput {
+            home,
+            path_var: format!("{}:{sys_path}", bin_dir.display()),
+            program_override: Some(fake_codex),
+            extra_args: Vec::new(),
+            extra_readable: Vec::new(),
+            extra_unreadable: Vec::new(),
+            helper_binary: None,
+            external_sandbox: true,
+            policy: None,
+            gateway_host: None,
+            upstream_proxy: None,
+            gateway: Some(CodexGatewayDiscoveryConfig {
+                codex_override: CodexGatewayOverride {
+                    provider_key: "yunta_gw_nonlo".into(),
+                    base_url: "https://ai-gateway.corp.internal:8443/api".into(),
+                    env_key: Some("OPENAI_API_KEY".into()),
+                },
+                env: BTreeMap::from([("OPENAI_API_KEY".into(), "gw-secret".into())]),
+                direct_egress: false,
+                strip_keychain: true,
+                extra_trusted_hosts: Vec::new(),
+                suppressed_builtin_hosts: vec!["api.openai.com".into(), "chatgpt.com".into()],
+                private_endpoints: BTreeSet::new(),
+                external_non_loopback_private_endpoints: BTreeSet::from([(
+                    "ai-gateway.corp.internal".into(),
+                    8443,
+                )]),
+                allowed_public_endpoints: BTreeSet::new(),
+                denied_loopback_ports: Vec::new(),
+                loopback_port: None,
+                loopback_targets: Vec::new(),
+                corp_ca_pem: None,
+                combined_ca_pem: None,
+                redaction_values: vec!["gw-secret".into()],
+            }),
+        })
+        .await;
+
+        assert_eq!(
+            out.source,
+            DiscoverySource::Live,
+            "external non-loopback private endpoint with direct_egress=false must reach probe; note={:?}",
+            out.note
+        );
+        assert_eq!(out.default_model.as_deref(), Some("corp-gpt-5"));
+        assert_eq!(out.models, vec!["corp-gpt-5".to_string()]);
     }
 }

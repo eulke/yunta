@@ -569,6 +569,7 @@ async fn handle_proxy_request(
     let is_private_endpoint = cfg
         .private_endpoints
         .iter()
+        .chain(cfg.external_non_loopback_private_endpoints.iter())
         .any(|(h, p)| *p == target.port && normalize_host_for_match(h) == normalized_host);
     let is_allowed_public_endpoint = cfg
         .allowed_public_endpoints
@@ -944,7 +945,9 @@ async fn validate_upstream_target_ssrf(
         || lower.ends_with(".localhost")
         || lower.ends_with(".local")
         || lower == "metadata.google.internal"
+        || lower.ends_with(".metadata.google.internal")
         || lower == "metadata.goog"
+        || lower.ends_with(".metadata.goog")
     {
         return Err((
             StatusCode::FORBIDDEN,
@@ -2417,6 +2420,19 @@ mod tests {
         );
         assert!(
             validate_upstream_target_ssrf("[::ffff:93.184.216.34]", 443, &cfg.denied_hosts)
+                .await
+                .is_err()
+        );
+        // 8. Metadata subdomains are rejected symmetrically with exact metadata hosts.
+        assert!(validate_upstream_target_ssrf(
+            "sub.metadata.google.internal",
+            80,
+            &cfg.denied_hosts
+        )
+        .await
+        .is_err());
+        assert!(
+            validate_upstream_target_ssrf("sub.metadata.goog", 80, &cfg.denied_hosts)
                 .await
                 .is_err()
         );

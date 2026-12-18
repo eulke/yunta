@@ -212,6 +212,8 @@ describe("ProvidersPage", () => {
     expect(screen.getByText("http://127.0.0.1:18787")).toBeTruthy();
     expect(screen.getByText("Configured")).toBeTruthy();
     expect(screen.getByText("Policy denied")).toBeTruthy();
+    expect(screen.getByText("unavailable")).toBeTruthy();
+    expect(screen.queryByText("dynamic (resolved at launch)")).toBeNull();
     expect(
       screen.getByText("personal private gateways are disabled by organization policy"),
     ).toBeTruthy();

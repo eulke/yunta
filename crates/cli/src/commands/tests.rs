@@ -2161,22 +2161,40 @@ async fn doctor_box_provider_and_gateway_status_readiness() {
         items: Vec::new(),
     })
     .unwrap();
-    let providers = serde_json::to_value(vec![ProviderStatusView {
-        id: "claude-corp".into(),
-        binary: "claude".into(),
-        available: true,
-        hosts: Vec::new(),
-        loopback_ipc: false,
-        runner_models: Default::default(),
-        gateway: Some(ProviderGatewayStatusView {
-            id: "corp".into(),
-            origin: Some("http://127.0.0.1:18787".into()),
-            access: GatewayAccess::Private,
-            direct_egress: false,
-            state: GatewayStatusState::PolicyDenied,
-            detail: Some("forbidden by policy".into()),
-        }),
-    }])
+    let providers = serde_json::to_value(vec![
+        ProviderStatusView {
+            id: "claude-corp".into(),
+            binary: "claude".into(),
+            available: true,
+            hosts: Vec::new(),
+            loopback_ipc: false,
+            runner_models: Default::default(),
+            gateway: Some(ProviderGatewayStatusView {
+                id: "corp".into(),
+                origin: Some("http://127.0.0.1:18787".into()),
+                access: GatewayAccess::Private,
+                direct_egress: false,
+                state: GatewayStatusState::PolicyDenied,
+                detail: Some("forbidden by policy".into()),
+            }),
+        },
+        ProviderStatusView {
+            id: "codex-broken".into(),
+            binary: "codex".into(),
+            available: true,
+            hosts: Vec::new(),
+            loopback_ipc: false,
+            runner_models: Default::default(),
+            gateway: Some(ProviderGatewayStatusView {
+                id: "missing-gw".into(),
+                origin: None,
+                access: GatewayAccess::Public,
+                direct_egress: false,
+                state: GatewayStatusState::Invalid,
+                detail: Some("gateway not defined".into()),
+            }),
+        },
+    ])
     .unwrap();
     let config = serde_json::to_value(WorkflowCheckView {
         ok: true,
@@ -2200,6 +2218,13 @@ async fn doctor_box_provider_and_gateway_status_readiness() {
             .stdout
             .contains("gateway\tclaude-corp\tcorp\tpolicy_denied\thttp://127.0.0.1:18787"),
         "expected gateway TSV row in stdout: {}",
+        out_doc.stdout
+    );
+    assert!(
+        out_doc
+            .stdout
+            .contains("gateway\tcodex-broken\tmissing-gw\tinvalid\tunavailable"),
+        "expected invalid gateway with no origin to render `unavailable`, got: {}",
         out_doc.stdout
     );
 }

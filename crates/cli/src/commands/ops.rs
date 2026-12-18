@@ -447,12 +447,18 @@ pub(super) async fn handle_doctor(
                         yunta_protocol::views::GatewayStatusState::Invalid => "invalid",
                         yunta_protocol::views::GatewayStatusState::PolicyDenied => "policy_denied",
                     };
+                    let fallback_origin = match gw.state {
+                        yunta_protocol::views::GatewayStatusState::Dynamic => "dynamic",
+                        _ => "unavailable",
+                    };
                     out.push_str(&super::tsv_line(&[
                         "gateway".to_string(),
                         provider.id.clone(),
                         gw.id.clone(),
                         state.to_string(),
-                        gw.origin.clone().unwrap_or_else(|| "dynamic".to_string()),
+                        gw.origin
+                            .clone()
+                            .unwrap_or_else(|| fallback_origin.to_string()),
                     ]));
                 }
             }

@@ -1576,7 +1576,10 @@ fn provider_status_table(providers: &[ProviderStatusView]) -> Block {
                         GatewayAccess::Public => "public",
                         GatewayAccess::Private => "private",
                     };
-                    let origin = gw.origin.as_deref().unwrap_or("dynamic");
+                    let origin = gw.origin.as_deref().unwrap_or(match gw.state {
+                        GatewayStatusState::Dynamic => "dynamic",
+                        _ => "unavailable",
+                    });
                     let (gw_tone, gw_state) = match gw.state {
                         GatewayStatusState::Configured => (Tone::Success, "configured"),
                         GatewayStatusState::Dynamic => (Tone::Info, "dynamic"),

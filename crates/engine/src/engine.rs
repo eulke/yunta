@@ -5653,6 +5653,17 @@ impl Engine {
                                     .iter()
                                     .find(|v| v.project_scoped)
                                     .map(|v| ProtocolError::refused(&v.rule, v.message.clone()))
+                                    .or_else(|| {
+                                        cfg.gateway_violations
+                                            .iter()
+                                            .find(|v| {
+                                                !v.project_scoped
+                                                    && v.provider.as_str() == provider_id
+                                            })
+                                            .map(|v| {
+                                                ProtocolError::invalid(&v.rule, v.message.clone())
+                                            })
+                                    })
                                     .map_or(Ok(()), Err)
                                     .and_then(|()| {
                                         if let Some(ref pol) = active_policy {
@@ -6350,8 +6361,12 @@ impl Engine {
                             errors.push(format!("[{}] {}", issue.rule, issue.message));
                             issues.push(PreflightIssue {
                                 kind: PreflightIssueKind::GatewayUnavailable {
-                                    provider: "provider".to_string(),
-                                    gateway: issue.rule.to_string(),
+                                    provider: issue
+                                        .provider
+                                        .unwrap_or_else(|| "provider".to_string()),
+                                    gateway: issue
+                                        .gateway
+                                        .unwrap_or_else(|| issue.rule.to_string()),
                                 },
                                 message: issue.message,
                                 fix: issue.fix.unwrap_or_else(|| {
@@ -8264,13 +8279,11 @@ impl Engine {
                                     },
                                 );
                             } else {
-                                let denied_set: BTreeSet<u16> =
-                                    denied_ports.iter().copied().collect();
                                 let bridge = yunta_sandbox::loopback_bridge::LoopbackBridge::bind(
                                     &sess_dir,
                                     ext_gw.parsed_url.port,
                                     ext_gw.loopback_targets.clone(),
-                                    &denied_set,
+                                    &denied_ports,
                                     None,
                                 )
                                 .map_err(|e| {
@@ -10190,7 +10203,12 @@ impl Engine {
         if let Some(org) = self.active_policy() {
             self.validate_run_continuation_policy_with_org(&params.run_id, &state, &org)?;
             if let Some(ref ovr) = params.runner_override {
-                validate_runner_override_against_policy(ovr.as_str(), &state.config, &org)?;
+                validate_runner_override_against_policy(
+                    ovr.as_str(),
+                    &state.config,
+                    &org,
+                    self.is_remote_mode(),
+                )?;
             }
         }
         if let Some(amount) = params.grant_tokens {
@@ -10421,14 +10439,17 @@ impl Engine {
     ) -> Result<RunView, ProtocolError> {
         let cfg = self.load_config();
         let active_org = self.active_policy();
-        if params.runner_override.is_some() || active_org.is_some() {
-            let state = self.load_existing_run_state(&params.run_id)?;
-            validate_runner_override_gateways(&state.config, params.runner_override.as_ref())?;
-            if let Some(ref org) = active_org {
-                self.validate_run_continuation_policy_with_org(&params.run_id, &state, org)?;
-                if let Some(ref ovr) = params.runner_override {
-                    validate_runner_override_against_policy(ovr.as_str(), &state.config, org)?;
-                }
+        let state = self.load_existing_run_state(&params.run_id)?;
+        validate_runner_override_gateways(&state.config, params.runner_override.as_ref())?;
+        if let Some(ref org) = active_org {
+            self.validate_run_continuation_policy_with_org(&params.run_id, &state, org)?;
+            if let Some(ref ovr) = params.runner_override {
+                validate_runner_override_against_policy(
+                    ovr.as_str(),
+                    &state.config,
+                    org,
+                    self.is_remote_mode(),
+                )?;
             }
         }
         let mut batch = Vec::new();
@@ -17749,8 +17770,9 @@ fn validate_policy_for_run_with_recorded(
     use yunta_domain::policy::NetworkCeiling;
     use yunta_domain::workflow::NetworkSpec;
 
+    let is_remote = !allow_person;
     for runner_name in runner_overrides.values() {
-        validate_runner_override_against_policy(runner_name.as_str(), cfg, policy)?;
+        validate_runner_override_against_policy(runner_name.as_str(), cfg, policy, is_remote)?;
     }
 
     if policy.sandbox_external_forbid && external_sandbox {
@@ -17931,21 +17953,33 @@ fn validate_policy_for_run_with_recorded(
                     for fb in &rc.fallback {
                         runner_queue.push_back(fb.to_string());
                     }
+                    let effective_provider = cfg
+                        .resolve_provider_config(&rc.provider)
+                        .ok()
+                        .flatten()
+                        .map(|(cid, _)| cid.as_str())
+                        .unwrap_or(rc.provider.as_str());
                     if let Err((rule, msg)) =
-                        policy.check_provider_and_model(rc.provider.as_str(), rc.model.as_deref())
+                        policy.check_provider_and_model(effective_provider, rc.model.as_deref())
                     {
                         return Err(ProtocolError::new(ErrorCode::Refused, Some(rule), msg));
                     }
-                    enforce_provider_gateway_policy(&rc.provider, cfg, policy)?;
+                    enforce_provider_gateway_policy(&rc.provider, cfg, policy, is_remote)?;
                     continue;
                 }
             }
             // Bare-provider runner names (for example `--runner codex`) fail closed against policy.
-            if let Err((rule, msg)) = policy.check_provider_and_model(&rn, None) {
+            let bare_pid = yunta_domain::id::ProviderId::parse(&rn).ok();
+            let effective_provider = bare_pid
+                .as_ref()
+                .and_then(|pid| cfg.resolve_provider_config(pid).ok().flatten())
+                .map(|(cid, _)| cid.as_str())
+                .unwrap_or(rn.as_str());
+            if let Err((rule, msg)) = policy.check_provider_and_model(effective_provider, None) {
                 return Err(ProtocolError::new(ErrorCode::Refused, Some(rule), msg));
             }
-            if let Ok(pid) = yunta_domain::id::ProviderId::parse(&rn) {
-                enforce_provider_gateway_policy(&pid, cfg, policy)?;
+            if let Some(pid) = bare_pid {
+                enforce_provider_gateway_policy(&pid, cfg, policy, is_remote)?;
             }
         }
     }
@@ -18110,6 +18144,7 @@ fn validate_runner_override_against_policy(
     runner_name: &str,
     cfg: &Config,
     policy: &OrgPolicy,
+    is_remote: bool,
 ) -> Result<(), ProtocolError> {
     let mut queue = std::collections::VecDeque::from([runner_name.to_string()]);
     let mut seen: BTreeSet<String> = BTreeSet::new();
@@ -18122,20 +18157,32 @@ fn validate_runner_override_against_policy(
                 for fb in &rc.fallback {
                     queue.push_back(fb.to_string());
                 }
+                let effective_provider = cfg
+                    .resolve_provider_config(&rc.provider)
+                    .ok()
+                    .flatten()
+                    .map(|(cid, _)| cid.as_str())
+                    .unwrap_or(rc.provider.as_str());
                 if let Err((rule, msg)) =
-                    policy.check_provider_and_model(rc.provider.as_str(), rc.model.as_deref())
+                    policy.check_provider_and_model(effective_provider, rc.model.as_deref())
                 {
                     return Err(ProtocolError::new(ErrorCode::Refused, Some(rule), msg));
                 }
-                enforce_provider_gateway_policy(&rc.provider, cfg, policy)?;
+                enforce_provider_gateway_policy(&rc.provider, cfg, policy, is_remote)?;
                 continue;
             }
         }
-        if let Err((rule, msg)) = policy.check_provider_and_model(&rn, None) {
+        let bare_pid = yunta_domain::id::ProviderId::parse(&rn).ok();
+        let effective_provider = bare_pid
+            .as_ref()
+            .and_then(|pid| cfg.resolve_provider_config(pid).ok().flatten())
+            .map(|(cid, _)| cid.as_str())
+            .unwrap_or(rn.as_str());
+        if let Err((rule, msg)) = policy.check_provider_and_model(effective_provider, None) {
             return Err(ProtocolError::new(ErrorCode::Refused, Some(rule), msg));
         }
-        if let Ok(pid) = yunta_domain::id::ProviderId::parse(&rn) {
-            enforce_provider_gateway_policy(&pid, cfg, policy)?;
+        if let Some(pid) = bare_pid {
+            enforce_provider_gateway_policy(&pid, cfg, policy, is_remote)?;
         }
     }
     Ok(())
@@ -18145,6 +18192,7 @@ fn enforce_provider_gateway_policy(
     pid: &yunta_domain::id::ProviderId,
     cfg: &Config,
     policy: &OrgPolicy,
+    is_remote: bool,
 ) -> Result<(), ProtocolError> {
     if let Ok(Some((_, pcfg))) = cfg.resolve_provider_config(pid) {
         if let Some(ref gw_ref) = pcfg.gateway {
@@ -18160,7 +18208,7 @@ fn enforce_provider_gateway_policy(
                     gw,
                     parsed.as_ref(),
                     policy,
-                    false,
+                    is_remote,
                 )?;
             }
         }

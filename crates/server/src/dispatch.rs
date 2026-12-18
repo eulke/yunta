@@ -584,9 +584,7 @@ impl Dispatcher {
         // all Unix platforms so an abrupt crash never leaves session gateway settings on disk.
         #[cfg(unix)]
         {
-            yunta_providers::claude::sweep_stale_claude_gateway_settings(
-                &engine.data_dir().join("r"),
-            );
+            yunta_providers::claude::sweep_stale_claude_gateway_settings(engine.data_dir());
         }
         // Warm the process-wide sandbox backend probe once at dispatcher startup so the
         // first `daemon.status` RPC never blocks an async worker spawning OS probe commands.
@@ -2899,11 +2897,20 @@ impl Dispatcher {
                 let (mut items, has_more) =
                     eng.events_for_run_page(&p.run_id, after_seq, p.limit)?;
                 if auth.remote {
+                    let dynamic_gws = dynamic_gateway_ids_for_run(&eng, &p.run_id);
                     for ev in &mut items {
-                        if let yunta_domain::event::EventBody::RunCreated { config, .. } =
-                            &mut ev.body
-                        {
-                            **config = config.redacted_for_remote_wire();
+                        match &mut ev.body {
+                            yunta_domain::event::EventBody::RunCreated { config, .. } => {
+                                **config = config.redacted_for_remote_wire();
+                            }
+                            yunta_domain::event::EventBody::SessionOpened {
+                                gateway: Some(label),
+                                ..
+                            } => {
+                                *label =
+                                    redact_session_gateway_label_for_remote(label, &dynamic_gws);
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -2921,7 +2928,16 @@ impl Dispatcher {
                     &p.run_id,
                     "read receipt for run",
                 )?;
-                to_val(eng.get_receipt(&p.run_id)?)
+                let mut receipt = eng.get_receipt(&p.run_id)?;
+                if auth.remote {
+                    let dynamic_gws = dynamic_gateway_ids_for_run(&eng, &p.run_id);
+                    for s in &mut receipt.sessions {
+                        if let Some(ref mut label) = s.gateway {
+                            *label = redact_session_gateway_label_for_remote(label, &dynamic_gws);
+                        }
+                    }
+                }
+                to_val(receipt)
             }
             "run.stats" => {
                 let p: RunStatsParams = parse_params(params)?;
@@ -9328,6 +9344,55 @@ fn load_remote_workflow_draft_view_sync(
         inputs,
         gates,
     }))
+}
+
+fn dynamic_gateway_ids_for_run(
+    eng: &yunta_engine::engine::Engine,
+    run_id: &RunId,
+) -> std::collections::BTreeSet<String> {
+    let Ok((first_page, _)) = eng.events_for_run_page(run_id, 0, Some(1)) else {
+        return std::collections::BTreeSet::new();
+    };
+    first_page
+        .into_iter()
+        .find_map(|ev| match ev.body {
+            yunta_domain::event::EventBody::RunCreated { config, .. } => Some(
+                config
+                    .gateways
+                    .iter()
+                    .filter(|(_, gw)| {
+                        !matches!(gw.url, yunta_domain::config::GatewayUrl::Literal(_))
+                    })
+                    .map(|(gid, _)| gid.to_string())
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+fn redact_session_gateway_label_for_remote(
+    label: &str,
+    dynamic_gateways: &std::collections::BTreeSet<String>,
+) -> String {
+    let Some((id, rest)) = label.split_once(" (") else {
+        return label.to_string();
+    };
+    let is_builtin = id == "yunta-server";
+    if !is_builtin && !dynamic_gateways.contains(id) {
+        return label.to_string();
+    }
+    let trimmed = rest.trim_end_matches(')');
+    let access = trimmed
+        .rsplit_once(", ")
+        .map(|(_, a)| a.trim())
+        .filter(|a| !a.is_empty());
+    match (is_builtin, access) {
+        (true, Some(a)) => format!("{id} ({a})"),
+        (true, None) => id.to_string(),
+        (false, Some(a)) => format!("{id} (dynamic, {a})"),
+        (false, None) => format!("{id} (dynamic)"),
+    }
 }
 
 fn to_val<T: Serialize>(v: T) -> Result<Value, ProtocolError> {

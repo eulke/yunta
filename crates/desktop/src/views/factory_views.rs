@@ -4370,10 +4370,10 @@ impl FactoryWorkspaceView {
                         theme.tone_danger_fg(),
                     ),
                 };
-                let origin = gw
-                    .origin
-                    .as_deref()
-                    .unwrap_or("dynamic (resolved at launch)");
+                let origin = gw.origin.as_deref().unwrap_or(match gw.state {
+                    GatewayStatusState::Dynamic => "dynamic (resolved at launch)",
+                    _ => "unavailable",
+                });
                 let mut gw_box = div()
                     .pt(theme.space(surco_tokens::Space::Xs))
                     .border_t_1()

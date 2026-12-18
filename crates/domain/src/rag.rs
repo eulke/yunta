@@ -275,11 +275,11 @@ fn is_metadata_v4(v4: Ipv4Addr) -> bool {
     (o[0] == 169 && o[1] == 254) || o == [100, 100, 100, 200]
 }
 
-/// Returns `true` if `v4` is unconditionally forbidden (`0.0.0.0/8`, `169.254.0.0/16`, or
-/// `100.100.100.200/32`).
+/// Returns `true` if `v4` is unconditionally forbidden (`0.0.0.0/8`, `169.254.0.0/16`,
+/// `100.100.100.200/32`, multicast `224.0.0.0/4`, or broadcast `255.255.255.255`).
 #[must_use]
 fn is_forbidden_v4(v4: Ipv4Addr) -> bool {
-    v4.octets()[0] == 0 || is_metadata_v4(v4)
+    v4.octets()[0] == 0 || is_metadata_v4(v4) || v4.is_multicast() || v4.is_broadcast()
 }
 
 /// Extracts an embedded IPv4 address from fixed-offset IPv4-in-IPv6 prefixes:
@@ -332,15 +332,17 @@ fn local_nat64_embedded_v4s(v6: Ipv6Addr) -> Option<[Ipv4Addr; 4]> {
 
 /// Returns `true` if `ip` is unconditionally forbidden across all network access modes,
 /// including unspecified (`0.0.0.0/8`, `::/128`), link-local (`169.254.0.0/16`, `fe80::/10`),
-/// cloud metadata (`100.100.100.200/32`, `fd00:ec2::254/128`), and embedded IPv4-in-IPv6
-/// encodings (IPv4-mapped, retired IPv4-compatible, IPv4-translated, 6to4, well-known NAT64,
-/// and RFC 8215 local-use NAT64 metadata/unspecified smuggling).
+/// multicast (`224.0.0.0/4`, `ff00::/8`), broadcast (`255.255.255.255`), cloud metadata
+/// (`100.100.100.200/32`, `fd00:ec2::254/128`), and embedded IPv4-in-IPv6 encodings (IPv4-mapped,
+/// retired IPv4-compatible, IPv4-translated, 6to4, well-known NAT64, and RFC 8215 local-use NAT64
+/// metadata/unspecified smuggling).
 #[must_use]
 pub fn is_unconditionally_forbidden_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_forbidden_v4(v4),
         IpAddr::V6(v6) => {
             if v6.is_unspecified()
+                || v6.is_multicast()
                 || (v6.segments()[0] & 0xffc0) == 0xfe80
                 || v6 == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
             {
@@ -728,10 +730,17 @@ mod tests {
         assert!(!is_unconditionally_forbidden_ip(parse("127.0.0.1")));
         assert!(!is_unconditionally_forbidden_ip(parse("10.0.0.5")));
 
-        // IPv6 directly forbidden.
+        // IPv6 directly forbidden (including multicast) and IPv4 multicast/broadcast.
         assert!(is_unconditionally_forbidden_ip(parse("::")));
         assert!(is_unconditionally_forbidden_ip(parse("fe80::1")));
         assert!(is_unconditionally_forbidden_ip(parse("fd00:ec2::254")));
+        assert!(is_unconditionally_forbidden_ip(parse("ff02::1")));
+        assert!(is_unconditionally_forbidden_ip(parse("224.0.0.1")));
+        assert!(is_unconditionally_forbidden_ip(parse("255.255.255.255")));
+        assert!(is_unconditionally_forbidden_ip(parse("::ffff:224.0.0.1")));
+        assert!(is_unconditionally_forbidden_ip(parse(
+            "::ffff:255.255.255.255"
+        )));
         assert!(!is_unconditionally_forbidden_ip(parse("::1")));
         assert!(!is_unconditionally_forbidden_ip(parse("fd12:3456::1")));
 

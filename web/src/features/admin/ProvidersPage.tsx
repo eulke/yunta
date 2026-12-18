@@ -34,7 +34,8 @@ function ProviderGatewayBlock({ gateway }: { gateway: ProviderGatewayStatusView 
       <p className="text-caption text-ink-muted break-words">
         Origin:{" "}
         <span className="font-mono text-ink-body break-all">
-          {gateway.origin ?? "dynamic (resolved at launch)"}
+          {gateway.origin ??
+            (gateway.state === "dynamic" ? "dynamic (resolved at launch)" : "unavailable")}
         </span>
       </p>
       {gateway.detail ? (

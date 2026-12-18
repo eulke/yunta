@@ -2576,28 +2576,31 @@ mod tests {
         .is_err());
 
         // Symlinked `.claude.json` pointing to a regular file canonicalizes cleanly to its target.
-        let dotfile = td.path().join("dotfiles/claude.json");
-        std::fs::create_dir_all(dotfile.parent().unwrap()).unwrap();
-        std::fs::write(&dotfile, r#"{"primaryApiKey":"dot-secret"}"#).unwrap();
-        let link_claude_json = home.join(".claude-link.json");
-        std::os::unix::fs::symlink(&dotfile, &link_claude_json).unwrap();
-        let symlink_overlay = Confinement {
-            readonly_file_overlays: vec![(stub.clone(), link_claude_json)],
-            ..base
-        };
-        let wrapped_sym = wrap_with_bin(
-            &symlink_overlay,
-            Path::new("/bin/true"),
-            &[],
-            DevProcMode::FreshDevProc,
-            PathBuf::from("/usr/bin/bwrap"),
-        )
-        .unwrap();
-        let canon_dotfile = std::fs::canonicalize(&dotfile).unwrap();
-        assert!(wrapped_sym.args.windows(3).any(|w| {
-            w[0] == "--ro-bind"
-                && w[1] == canon_stub.to_string_lossy()
-                && w[2] == canon_dotfile.to_string_lossy()
-        }));
+        #[cfg(unix)]
+        {
+            let dotfile = td.path().join("dotfiles/claude.json");
+            std::fs::create_dir_all(dotfile.parent().unwrap()).unwrap();
+            std::fs::write(&dotfile, r#"{"primaryApiKey":"dot-secret"}"#).unwrap();
+            let link_claude_json = home.join(".claude-link.json");
+            std::os::unix::fs::symlink(&dotfile, &link_claude_json).unwrap();
+            let symlink_overlay = Confinement {
+                readonly_file_overlays: vec![(stub.clone(), link_claude_json)],
+                ..base
+            };
+            let wrapped_sym = wrap_with_bin(
+                &symlink_overlay,
+                Path::new("/bin/true"),
+                &[],
+                DevProcMode::FreshDevProc,
+                PathBuf::from("/usr/bin/bwrap"),
+            )
+            .unwrap();
+            let canon_dotfile = std::fs::canonicalize(&dotfile).unwrap();
+            assert!(wrapped_sym.args.windows(3).any(|w| {
+                w[0] == "--ro-bind"
+                    && w[1] == canon_stub.to_string_lossy()
+                    && w[2] == canon_dotfile.to_string_lossy()
+            }));
+        }
     }
 }

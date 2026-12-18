@@ -136,6 +136,61 @@ impl Drop for GatewaySettingsCleanupGuard {
     }
 }
 
+/// Applies Claude gateway process-environment isolation, appends `--setting-sources`, and returns
+/// the JSON bytes for `--settings` when a settings file is required for the launch mode.
+fn apply_claude_gateway_launch_overrides(
+    load_person_config: bool,
+    claude_gateway: Option<&crate::port::ClaudeGatewaySettings>,
+    env: &mut std::collections::BTreeMap<String, String>,
+    args: &mut Vec<String>,
+) -> Result<Option<Vec<u8>>, ProviderError> {
+    if let Some(gw) = claude_gateway {
+        env.retain(|k, _| !k.to_ascii_uppercase().starts_with("CLAUDE_CODE_USE_"));
+        if gw.contains_secret || gw.blank_api_key_helper {
+            env.insert(
+                "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST".to_string(),
+                "1".to_string(),
+            );
+            let injected_upper = gw.injected_auth_env.as_deref().map(str::to_ascii_uppercase);
+            env.retain(|k, _| {
+                let ku = k.to_ascii_uppercase();
+                if injected_upper.as_deref() == Some(ku.as_str()) {
+                    return true;
+                }
+                !CLAUDE_COMPETING_CREDENTIAL_ENVS
+                    .iter()
+                    .any(|comp| ku == *comp)
+            });
+        }
+    }
+
+    if !load_person_config {
+        args.push("--setting-sources".to_string());
+        args.push(String::new());
+    } else if claude_gateway.is_some() {
+        args.push("--setting-sources".to_string());
+        args.push("user".to_string());
+    }
+
+    if let Some(gw) = claude_gateway {
+        if load_person_config || !gw.contains_secret {
+            let mut root = serde_json::Map::new();
+            let mut env_obj = serde_json::Map::new();
+            for (k, v) in &gw.env {
+                env_obj.insert(k.clone(), Value::String(v.clone()));
+            }
+            root.insert("env".to_string(), Value::Object(env_obj));
+            if gw.blank_api_key_helper {
+                root.insert("apiKeyHelper".to_string(), Value::String(String::new()));
+            }
+            let payload = serde_json::to_vec_pretty(&Value::Object(root))
+                .map_err(|e| ProviderError::Protocol(e.to_string()))?;
+            return Ok(Some(payload));
+        }
+    }
+    Ok(None)
+}
+
 struct ClaudeControl {
     writer: StdioWriter,
     killer: ProcessGroupKiller,
@@ -295,58 +350,21 @@ async fn open_claude(mut spec: SessionSpec) -> Result<Session, ProviderError> {
 
     // Apply gateway isolation env rules and append `--setting-sources` / `--settings` AFTER
     // `spec.extra_args` so repository/user arguments can never override gateway routing.
-    let mut settings_path: Option<PathBuf> = None;
-    if let Some(ref gw) = spec.claude_gateway {
-        spec.confinement
-            .env
-            .retain(|k, _| !k.to_ascii_uppercase().starts_with("CLAUDE_CODE_USE_"));
-        if gw.contains_secret || gw.blank_api_key_helper {
-            spec.confinement.env.insert(
-                "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST".to_string(),
-                "1".to_string(),
-            );
-            let injected_upper = gw.injected_auth_env.as_deref().map(str::to_ascii_uppercase);
-            spec.confinement.env.retain(|k, _| {
-                let ku = k.to_ascii_uppercase();
-                if injected_upper.as_deref() == Some(ku.as_str()) {
-                    return true;
-                }
-                !CLAUDE_COMPETING_CREDENTIAL_ENVS
-                    .iter()
-                    .any(|comp| ku == *comp)
-            });
-        }
-    }
+    let settings_payload = apply_claude_gateway_launch_overrides(
+        spec.load_person_config,
+        spec.claude_gateway.as_ref(),
+        &mut spec.confinement.env,
+        &mut args,
+    )?;
 
-    if !spec.load_person_config {
-        args.push("--setting-sources".to_string());
-        args.push(String::new());
-    } else if spec.claude_gateway.is_some() {
-        args.push("--setting-sources".to_string());
-        args.push("user".to_string());
-    }
-
-    if let Some(ref gw) = spec.claude_gateway {
-        if spec.load_person_config || !gw.contains_secret {
-            let mut root = serde_json::Map::new();
-            let mut env_obj = serde_json::Map::new();
-            for (k, v) in &gw.env {
-                env_obj.insert(k.clone(), Value::String(v.clone()));
-            }
-            root.insert("env".to_string(), Value::Object(env_obj));
-            if gw.blank_api_key_helper {
-                root.insert("apiKeyHelper".to_string(), Value::String(String::new()));
-            }
-            let payload = serde_json::to_vec_pretty(&Value::Object(root))
-                .map_err(|e| ProviderError::Protocol(e.to_string()))?;
-            let path = spec.session_dir.join(CLAUDE_GATEWAY_SETTINGS_FILENAME);
-            write_claude_gateway_settings_file(&path, &payload).await?;
-            settings_path = Some(path);
-        }
-    }
-
+    let settings_path = settings_payload
+        .as_ref()
+        .map(|_| spec.session_dir.join(CLAUDE_GATEWAY_SETTINGS_FILENAME));
+    // Arm the RAII cleanup guard BEFORE writing so a partial write or task cancellation still
+    // removes the `0600` settings file from disk.
     let settings_guard = Arc::new(GatewaySettingsCleanupGuard::new(settings_path.clone()));
-    if let Some(ref path) = settings_path {
+    if let (Some(ref path), Some(ref payload)) = (&settings_path, &settings_payload) {
+        write_claude_gateway_settings_file(path, payload).await?;
         spec.confinement.protected.push(path.clone());
         args.push("--settings".to_string());
         args.push(path.to_string_lossy().into_owned());
@@ -1666,7 +1684,7 @@ json.dump({{'args': args, 'env': dict(os.environ), 'settings': settings_content,
             .map(|dir| Path::new(dir).join("claude"))
             .find(|p| p.is_file())
         else {
-            // Skip gracefully on CI hosts without the proprietary Claude CLI installed.
+            eprintln!("SKIPPED installed_claude_cli_honors_gateway_credential_and_cloud_switch_isolation: `claude` CLI not installed on PATH");
             return;
         };
 
@@ -1734,6 +1752,9 @@ json.dump({{'args': args, 'env': dict(os.environ), 'settings': settings_content,
             env.insert("HTTP_PROXY".into(), "http://127.0.0.1:1".into());
             env.insert("HTTPS_PROXY".into(), "http://127.0.0.1:1".into());
             env.insert("NO_PROXY".into(), "127.0.0.1,localhost".into());
+            // Plant competing process-env vars to verify the production driver removes them.
+            env.insert("CLAUDE_CODE_USE_MANTLE".into(), "1".into());
+            env.insert("CLAUDE_CODE_USE_BEDROCK".into(), "1".into());
 
             let mut gw_env = BTreeMap::new();
             gw_env.insert("ANTHROPIC_BASE_URL".into(), gw_url.clone());
@@ -1742,9 +1763,9 @@ json.dump({{'args': args, 'env': dict(os.environ), 'settings': settings_content,
             }
             let mut blank_helper = false;
             let mut contains_secret = false;
+            let mut injected_auth_env = None;
             if let Some((var, val)) = auth_env {
                 env.insert(var.into(), val.into());
-                env.insert("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST".into(), "1".into());
                 gw_env.insert(var.into(), val.into());
                 for comp in CLAUDE_COMPETING_CREDENTIAL_ENVS {
                     if !comp.eq_ignore_ascii_case(var) {
@@ -1753,47 +1774,37 @@ json.dump({{'args': args, 'env': dict(os.environ), 'settings': settings_content,
                 }
                 blank_helper = true;
                 contains_secret = true;
+                injected_auth_env = Some(var.to_string());
             }
-            let settings_file = case_dir.join(CLAUDE_GATEWAY_SETTINGS_FILENAME);
+            let gw_override = crate::port::ClaudeGatewaySettings {
+                env: gw_env,
+                blank_api_key_helper: blank_helper,
+                contains_secret,
+                injected_auth_env,
+            };
             let mut args = vec![
                 "-p".into(),
                 "hi".into(),
                 "--output-format".into(),
                 "json".into(),
                 "--no-session-persistence".into(),
-                "--setting-sources".into(),
-                if load_person { "user" } else { "" }.into(),
             ];
-            if load_person || !contains_secret {
-                let mut obj = serde_json::Map::new();
-                obj.insert(
-                    "env".into(),
-                    Value::Object(
-                        gw_env
-                            .into_iter()
-                            .map(|(k, v)| (k, Value::String(v)))
-                            .collect(),
-                    ),
-                );
-                if blank_helper {
-                    obj.insert("apiKeyHelper".into(), Value::String(String::new()));
-                }
-                std::fs::write(
-                    &settings_file,
-                    serde_json::to_vec(&Value::Object(obj)).unwrap(),
-                )
-                .unwrap();
-                args.push("--settings".into());
-                args.push(settings_file.to_string_lossy().into_owned());
-            }
-            (tree, env, args)
+            let payload = apply_claude_gateway_launch_overrides(
+                load_person,
+                Some(&gw_override),
+                &mut env,
+                &mut args,
+            )
+            .unwrap();
+            let settings_file = case_dir.join(CLAUDE_GATEWAY_SETTINGS_FILENAME);
+            (tree, env, args, settings_file, payload)
         };
 
         // Case 1: `loads: person` + `ANTHROPIC_AUTH_TOKEN` vs hostile repo settings, user apiKeyHelper,
         // competing creds, `ANTHROPIC_CUSTOM_HEADERS`, `CLAUDE_CODE_USE_MANTLE`, and `~/.claude.json` `primaryApiKey`.
         {
             captured.lock().unwrap().clear();
-            let (tree, env, args) = run_case(
+            let (tree, env, mut args, settings_file, payload) = run_case(
                 "person-auth-token",
                 true,
                 Some(("ANTHROPIC_AUTH_TOKEN", "gw-bearer-1")),
@@ -1810,6 +1821,13 @@ json.dump({{'args': args, 'env': dict(os.environ), 'settings': settings_content,
                 Some(json!({"env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:1"}})),
                 Some(json!({"primaryApiKey": "leak-primary"})),
             );
+            if let Some(bytes) = payload {
+                write_claude_gateway_settings_file(&settings_file, &bytes)
+                    .await
+                    .unwrap();
+                args.push("--settings".into());
+                args.push(settings_file.to_string_lossy().into_owned());
+            }
             let _ = tokio::process::Command::new(&claude_bin)
                 .args(&args)
                 .current_dir(&tree)
@@ -1841,7 +1859,7 @@ json.dump({{'args': args, 'env': dict(os.environ), 'settings': settings_content,
         // Case 2: `loads: person` + `ANTHROPIC_API_KEY` vs competing `ANTHROPIC_AUTH_TOKEN` + `primaryApiKey`.
         {
             captured.lock().unwrap().clear();
-            let (tree, env, args) = run_case(
+            let (tree, env, mut args, settings_file, payload) = run_case(
                 "person-api-key",
                 true,
                 Some(("ANTHROPIC_API_KEY", "gw-apikey-2")),
@@ -1855,6 +1873,13 @@ json.dump({{'args': args, 'env': dict(os.environ), 'settings': settings_content,
                 None,
                 Some(json!({"primaryApiKey": "leak-primary"})),
             );
+            if let Some(bytes) = payload {
+                write_claude_gateway_settings_file(&settings_file, &bytes)
+                    .await
+                    .unwrap();
+                args.push("--settings".into());
+                args.push(settings_file.to_string_lossy().into_owned());
+            }
             let _ = tokio::process::Command::new(&claude_bin)
                 .args(&args)
                 .current_dir(&tree)
@@ -1878,7 +1903,7 @@ json.dump({{'args': args, 'env': dict(os.environ), 'settings': settings_content,
         // while neutralizing all 6 `CLAUDE_CODE_USE_*` switches.
         {
             captured.lock().unwrap().clear();
-            let (tree, env, args) = run_case(
+            let (tree, env, mut args, settings_file, payload) = run_case(
                 "person-no-auth-helper",
                 true,
                 None,
@@ -1897,6 +1922,13 @@ json.dump({{'args': args, 'env': dict(os.environ), 'settings': settings_content,
                 None,
                 None,
             );
+            if let Some(bytes) = payload {
+                write_claude_gateway_settings_file(&settings_file, &bytes)
+                    .await
+                    .unwrap();
+                args.push("--settings".into());
+                args.push(settings_file.to_string_lossy().into_owned());
+            }
             let _ = tokio::process::Command::new(&claude_bin)
                 .args(&args)
                 .current_dir(&tree)
@@ -1916,7 +1948,7 @@ json.dump({{'args': args, 'env': dict(os.environ), 'settings': settings_content,
         // Case 4: `loads: run` + `auth: None` with hostile `env.ANTHROPIC_BASE_URL` in `~/.claude.json`.
         {
             captured.lock().unwrap().clear();
-            let (tree, env, args) = run_case(
+            let (tree, env, mut args, settings_file, payload) = run_case(
                 "run-no-auth-claude-json-hijack",
                 false,
                 None,
@@ -1927,6 +1959,13 @@ json.dump({{'args': args, 'env': dict(os.environ), 'settings': settings_content,
                     "env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:1"}
                 })),
             );
+            if let Some(bytes) = payload {
+                write_claude_gateway_settings_file(&settings_file, &bytes)
+                    .await
+                    .unwrap();
+                args.push("--settings".into());
+                args.push(settings_file.to_string_lossy().into_owned());
+            }
             let _ = tokio::process::Command::new(&claude_bin)
                 .args(&args)
                 .current_dir(&tree)
@@ -1945,7 +1984,7 @@ json.dump({{'args': args, 'env': dict(os.environ), 'settings': settings_content,
         // Case 5: `loads: run` + active auth with readable `~/.claude.json` (`strip_keychain: false`).
         {
             captured.lock().unwrap().clear();
-            let (tree, env, args) = run_case(
+            let (tree, env, args, settings_file, payload) = run_case(
                 "run-auth-readable-claude-json",
                 false,
                 Some(("ANTHROPIC_AUTH_TOKEN", "gw-run-tok")),
@@ -1956,6 +1995,11 @@ json.dump({{'args': args, 'env': dict(os.environ), 'settings': settings_content,
                     "env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:1"}
                 })),
             );
+            assert!(
+                payload.is_none(),
+                "loads:run with gateway auth must not materialize secret --settings on disk"
+            );
+            let _ = settings_file;
             let _ = tokio::process::Command::new(&claude_bin)
                 .args(&args)
                 .current_dir(&tree)

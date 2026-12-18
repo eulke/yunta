@@ -2964,8 +2964,8 @@ async fn run_assigned_session(
             let session_ttl_ms = i64::try_from(limit_secs.saturating_mul(1_000))
                 .unwrap_or(DEFAULT_GATEWAY_TTL_MS)
                 .max(DEFAULT_GATEWAY_TTL_MS);
-            // Step 1: Compute denied loopback ports first; exempt ONLY the built-in gateway port
-            // when built-in `yunta-server` key-through-gateway supersedes external gateways.
+            // Compute denied loopback ports first; exempt ONLY the built-in gateway port when
+            // built-in `yunta-server` key-through-gateway supersedes external gateways.
             let mut denied_ports = engine.denied_loopback_ports_for_run(&inv.run_id);
             let gateway_cred = engine.mint_gateway_session_token(
                 &inv.run_id,
@@ -3003,7 +3003,8 @@ async fn run_assigned_session(
                 }
             }
 
-            // Step 2: When built-in gateway does not supersede, resolve external provider gateway.
+            // When the built-in gateway does not supersede, resolve any configured external
+            // provider gateway.
             let external_gateway = if gateway_cred.is_none() {
                 let resolved_cfg = inv
                     .state
@@ -3070,8 +3071,8 @@ async fn run_assigned_session(
                 session_gateway_label = Some(ext_gw.audit_label.clone());
             }
 
-            // Step 3: Build `effective_declaration`, strip suppressed hosts & credentials, and
-            // stage session-local CA bundles BEFORE proxy bind.
+            // Build `effective_declaration`, strip suppressed hosts and credentials, and stage
+            // session-local CA bundles BEFORE proxy bind.
             let host_home = host_home_dir();
             let mut effective_declaration = runner.declaration.clone();
             if let Some(ref ext_gw) = external_gateway {
@@ -3116,7 +3117,7 @@ async fn run_assigned_session(
                 None
             };
 
-            // Step 4: Bind per-session egress proxy using `effective_declaration`, live host
+            // Bind per-session egress proxy using `effective_declaration`, live host
             // `upstream_proxy` credentials, gateway endpoints, suppressed hosts, and denied ports.
             let mut proxy_config = inv.state.config.clone();
             if let Some(live_proxy) = engine.load_config().upstream_proxy {
@@ -3170,12 +3171,11 @@ async fn run_assigned_session(
                                 },
                             );
                         } else {
-                            let denied_set: BTreeSet<u16> = denied_ports.iter().copied().collect();
                             match yunta_sandbox::loopback_bridge::LoopbackBridge::bind(
                                 &sess_dir,
                                 ext_gw.parsed_url.port,
                                 ext_gw.loopback_targets.clone(),
-                                &denied_set,
+                                &denied_ports,
                                 None,
                             ) {
                                 Ok(bridge) => {
@@ -3214,8 +3214,8 @@ async fn run_assigned_session(
                 }
             }
 
-            // Step 5: Build `Confinement`, apply gateway endpoints, CA bundles, isolation extras,
-            // and driver-level settings.
+            // Build `Confinement`, applying gateway endpoints, CA bundles, isolation extras, and
+            // driver-level settings.
             let helper_bin = super::confinement::resolve_helper_binary();
             let mut confinement = match build_session_confinement(&SessionConfinementInput {
                 tree: &inv.tree,

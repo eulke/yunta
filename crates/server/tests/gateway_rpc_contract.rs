@@ -29,6 +29,7 @@ use yunta_protocol::rpc::{RpcId, RpcRequest};
 use yunta_protocol::views::{Page, PreflightIssueKind, PreflightReport, WorkflowCheckView};
 use yunta_server::auth::AuthContext;
 use yunta_server::dispatch::Dispatcher;
+use yunta_store::traits::EventStore as _;
 use yunta_workspace::git::HermeticGit;
 
 fn fixed_clock() -> Clock {
@@ -165,8 +166,27 @@ nodes:
         )
         .unwrap(),
     );
+    // Plant a stale `claude-gateway-settings.json` under the real session layout
+    // `<data_dir>/r/<run>/s/<session>/` BEFORE constructing `Dispatcher::new` to verify that
+    // daemon startup sweeps orphaned secret-bearing settings files.
+    let stale_settings_dir = data.join("r/stale-run/s/sess-1");
+    std::fs::create_dir_all(&stale_settings_dir).unwrap();
+    let stale_settings =
+        stale_settings_dir.join(yunta_providers::claude::CLAUDE_GATEWAY_SETTINGS_FILENAME);
+    std::fs::write(
+        &stale_settings,
+        r#"{"env":{"ANTHROPIC_AUTH_TOKEN":"leaked"}}"#,
+    )
+    .unwrap();
+    assert!(stale_settings.exists());
+
     let disp =
         Arc::new(Dispatcher::new(engine.clone(), data.join("d.sock"), "admin".into()).unwrap());
+    #[cfg(unix)]
+    assert!(
+        !stale_settings.exists(),
+        "Dispatcher::new must sweep `<data_dir>/r/<run>/s/<session>/claude-gateway-settings.json`"
+    );
 
     let local_admin = AuthContext::local_admin("alice".into());
     let remote_admin = AuthContext::remote_principal("bob".into(), Role::Admin, None);
@@ -246,6 +266,142 @@ nodes:
     assert_eq!(
         created_dyn.url,
         yunta_domain::config::GatewayUrl::File("<redacted>".into())
+    );
+
+    // 2b. Remote `run.events` also redacts dynamic and built-in `SessionOpened.gateway` origins
+    //     while keeping literal gateway origins visible and keeping full labels visible locally.
+    let sess_run_id = yunta_domain::id::RunId::from_parts(1_760_000_000_500, 99);
+    let seq1 = yunta_domain::id::Seq::new(1).unwrap();
+    let recorded_cfg = engine.load_config();
+    engine
+        .store_arc()
+        .append(&Event {
+            run: sess_run_id.clone(),
+            seq: seq1,
+            at: Timestamp::from_millis(1_760_000_000_500),
+            actor: yunta_domain::event::Actor::engine(),
+            body: EventBody::RunCreated {
+                project: yunta_domain::id::ProjectId::example(),
+                workflow: yunta_domain::id::WorkflowName::parse("agent-wf").unwrap(),
+                workflow_digest: yunta_domain::id::Digest::of_bytes(b"agent-wf"),
+                config: Box::new(recorded_cfg),
+                base_sha: "0000000000000000000000000000000000000000".to_string(),
+                inputs: BTreeMap::new(),
+                given_gates: BTreeMap::new(),
+                runner_overrides: BTreeMap::new(),
+                ask_always: false,
+                work_item_fingerprint: None,
+                effective_level: None,
+                spend_project: None,
+                merge_repair_item_id: None,
+                workflow_pack: None,
+                workflow_pack_digest: None,
+            },
+        })
+        .unwrap();
+    engine
+        .store_arc()
+        .append(&Event {
+            run: sess_run_id.clone(),
+            seq: seq1.next(),
+            at: Timestamp::from_millis(1_760_000_001_000),
+            actor: yunta_domain::event::Actor::engine(),
+            body: EventBody::SessionOpened {
+                session: yunta_domain::id::SessionId::from_parts(1_760_000_001_000, 1),
+                task: None,
+                node: yunta_domain::id::NodePath::parse("work").unwrap(),
+                visit: 1,
+                provider: yunta_domain::id::ProviderId::parse("claude").unwrap(),
+                model: "sonnet".into(),
+                resume_handle: None,
+                requested_model: None,
+                review_role: None,
+                runner_name: None,
+                gateway: Some("dyn (https://secret-internal.corp:8443, private)".into()),
+            },
+        })
+        .unwrap();
+    engine
+        .store_arc()
+        .append(&Event {
+            run: sess_run_id.clone(),
+            seq: seq1.next().next(),
+            at: Timestamp::from_millis(1_760_000_002_000),
+            actor: yunta_domain::event::Actor::engine(),
+            body: EventBody::SessionOpened {
+                session: yunta_domain::id::SessionId::from_parts(1_760_000_002_000, 2),
+                task: None,
+                node: yunta_domain::id::NodePath::parse("work").unwrap(),
+                visit: 2,
+                provider: yunta_domain::id::ProviderId::parse("claude").unwrap(),
+                model: "sonnet".into(),
+                resume_handle: None,
+                requested_model: None,
+                review_role: None,
+                runner_name: None,
+                gateway: Some("yunta-server (http://127.0.0.1:41234, private)".into()),
+            },
+        })
+        .unwrap();
+    let remote_sess_page: Page<Event> = serde_json::from_value(
+        rpc_call(
+            &disp,
+            &remote_admin,
+            "run.events",
+            json!(RunEventsParams {
+                run_id: sess_run_id.clone(),
+                cursor: Some("1".into()),
+                limit: Some(50),
+            }),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let remote_gw_labels: Vec<String> = remote_sess_page
+        .items
+        .iter()
+        .filter_map(|ev| match &ev.body {
+            EventBody::SessionOpened { gateway, .. } => gateway.clone(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        remote_gw_labels,
+        vec![
+            "dyn (dynamic, private)".to_string(),
+            "yunta-server (private)".to_string(),
+        ]
+    );
+    let local_sess_page: Page<Event> = serde_json::from_value(
+        rpc_call(
+            &disp,
+            &local_admin,
+            "run.events",
+            json!(RunEventsParams {
+                run_id: sess_run_id,
+                cursor: Some("1".into()),
+                limit: Some(50),
+            }),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let local_gw_labels: Vec<String> = local_sess_page
+        .items
+        .iter()
+        .filter_map(|ev| match &ev.body {
+            EventBody::SessionOpened { gateway, .. } => gateway.clone(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        local_gw_labels,
+        vec![
+            "dyn (https://secret-internal.corp:8443, private)".to_string(),
+            "yunta-server (http://127.0.0.1:41234, private)".to_string(),
+        ]
     );
 
     // 3. `run.preflight` asynchronously probes local loopback gateway and reports GatewayUnavailable.

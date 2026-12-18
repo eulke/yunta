@@ -190,8 +190,6 @@ impl Drop for CodexControl {
     }
 }
 
-/// Formats one Codex CLI `-c key=value` override using [`toml::Value`] so paths
-/// with quotes, spaces, or backslashes serialize as valid TOML literals.
 /// Stable Codex `model_provider` key used for `yunta-server`'s built-in key-through-gateway.
 pub const BUILTIN_CODEX_GATEWAY_KEY: &str = "yunta_gw_builtin";
 
@@ -258,6 +256,8 @@ pub fn append_codex_gateway_args(args: &mut Vec<String>, gw: &crate::port::Codex
     }
 }
 
+/// Formats one Codex CLI `-c key=value` override using [`toml::Value`] so paths
+/// with quotes, spaces, or backslashes serialize as valid TOML literals.
 fn format_codex_toml_override(key: &str, value: toml::Value) -> String {
     format!("{key}={value}")
 }

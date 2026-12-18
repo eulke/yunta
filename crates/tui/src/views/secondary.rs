@@ -1155,7 +1155,10 @@ fn render_provider_catalog_detail(
                 GatewayAccess::Public => "public",
                 GatewayAccess::Private => "private",
             };
-            let origin = gw.origin.as_deref().unwrap_or("dynamic");
+            let origin = gw.origin.as_deref().unwrap_or(match gw.state {
+                GatewayStatusState::Dynamic => "dynamic",
+                _ => "unavailable",
+            });
             let (state_label, state_tone) = match gw.state {
                 GatewayStatusState::Configured => ("configured", Tone::Success),
                 GatewayStatusState::Dynamic => ("dynamic", Tone::Info),

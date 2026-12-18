@@ -19,6 +19,7 @@ use yunta_engine::engine::{Clock, Engine};
 use yunta_forge::port::InMemoryForge;
 use yunta_protocol::methods::{PreflightMode, RunRequest, RunResumeParams};
 use yunta_protocol::views::{GatewayStatusState, PreflightIssueKind};
+use yunta_store::traits::EventStore as _;
 use yunta_workspace::git::HermeticGit;
 
 fn fixed_clock() -> Clock {
@@ -541,4 +542,106 @@ providers:
     accept_gw.abort();
     accept_other.abort();
     accept_daemon.abort();
+}
+
+#[tokio::test]
+async fn resume_run_validates_gateways_even_without_runner_override_or_org_policy() {
+    let tmp = TempDir::new().unwrap();
+    let project = tmp.path().join("project");
+    let person = tmp.path().join("person");
+    let data = tmp.path().join("data");
+    let scratch = tmp.path().join("scratch");
+    std::fs::create_dir_all(project.join(".yunta/workflows")).unwrap();
+    std::fs::create_dir_all(&person).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&scratch).unwrap();
+    std::fs::write(project.join("README.md"), "# repo\n").unwrap();
+    std::fs::write(project.join(".yunta/config.yaml"), "version: 1\n").unwrap();
+    std::fs::write(
+        project.join(".yunta/workflows/smoke.yaml"),
+        "version: 1\nname: smoke\nnodes:\n  check:\n    kind: check\n    cmd: \"true\"\n",
+    )
+    .unwrap();
+    init_git_repo(&project, &scratch);
+
+    let engine = Engine::open(
+        project.clone(),
+        person,
+        data,
+        Arc::new(InMemoryForge::new()),
+        fixed_clock(),
+        true,
+    )
+    .unwrap();
+    assert!(engine.active_policy().is_none());
+
+    // Record a run whose `RunCreated.config` contains a `project_scoped` gateway violation
+    // and mark it stopped; `resume_run` with `runner_override: None` and no active OrgPolicy
+    // must still fail closed with `config_project_provider_bypasses_gateway`.
+    let run_id = yunta_domain::id::RunId::example();
+    let mut bad_cfg = yunta_domain::config::Config::default();
+    bad_cfg
+        .gateway_violations
+        .push(yunta_domain::config::ConfigGatewayViolation {
+            rule: "config_project_provider_bypasses_gateway".to_string(),
+            provider: yunta_domain::id::ProviderId::parse("claude").unwrap(),
+            message: "project provider `claude` cannot override trusted gateway".to_string(),
+            project_scoped: true,
+        });
+    let seq1 = yunta_domain::id::Seq::new(1).unwrap();
+    engine
+        .store_arc()
+        .append(&yunta_domain::event::Event {
+            run: run_id.clone(),
+            seq: seq1,
+            at: Timestamp::from_millis(1_760_000_000_000),
+            actor: yunta_domain::event::Actor::engine(),
+            body: yunta_domain::event::EventBody::RunCreated {
+                project: yunta_domain::id::ProjectId::example(),
+                workflow: yunta_domain::id::WorkflowName::parse("smoke").unwrap(),
+                workflow_digest: yunta_domain::id::Digest::of_bytes(b"smoke"),
+                config: Box::new(bad_cfg),
+                base_sha: "0000000000000000000000000000000000000000".to_string(),
+                inputs: BTreeMap::new(),
+                given_gates: BTreeMap::new(),
+                runner_overrides: BTreeMap::new(),
+                ask_always: false,
+                work_item_fingerprint: None,
+                effective_level: None,
+                spend_project: None,
+                merge_repair_item_id: None,
+                workflow_pack: None,
+                workflow_pack_digest: None,
+            },
+        })
+        .unwrap();
+    engine
+        .store_arc()
+        .append(&yunta_domain::event::Event {
+            run: run_id.clone(),
+            seq: seq1.next(),
+            at: Timestamp::from_millis(1_760_000_001_000),
+            actor: yunta_domain::event::Actor::engine(),
+            body: yunta_domain::event::EventBody::RunStopped {
+                reason: yunta_domain::event::StopReason::Person,
+            },
+        })
+        .unwrap();
+
+    let err = engine
+        .resume_run(
+            &RunResumeParams {
+                run_id,
+                grant_tokens: None,
+                runner_override: None,
+                delegated_actor: None,
+            },
+            yunta_domain::event::Actor::engine(),
+        )
+        .await
+        .expect_err("resume_run must enforce gateway validation even with no override or policy");
+    assert_eq!(
+        err.rule.as_deref(),
+        Some("config_project_provider_bypasses_gateway")
+    );
 }

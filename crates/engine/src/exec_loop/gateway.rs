@@ -267,6 +267,25 @@ pub async fn resolve_provider_gateway(
         ));
     };
 
+    // Validate static provider/gateway invariants BEFORE spawning any dynamic URL or secret
+    // source helper (covers `path`, `base_url_env`, `ca_bundle`, `secrets` presence, `auth.env`,
+    // and the built-in Claude `auth.env` allowlist).
+    let static_validation = match ProviderId::parse(&decl.id) {
+        Ok(pid) => yunta_domain::config::validate_provider_gateway_binding(config, &pid, pcfg),
+        Err(_) => yunta_domain::config::validate_gateway_definition(config, &gw_ref.id, gw),
+    };
+    if let Err(issue) = static_validation {
+        let msg = if is_remote && issue.rule == "invalid_gateway_ca_bundle" {
+            format!(
+                "gateway `{}` has an invalid `ca_bundle` configuration",
+                gw_ref.id
+            )
+        } else {
+            issue.message
+        };
+        return Err(ProtocolError::invalid(issue.rule, msg));
+    }
+
     // Enforce static OrgPolicy rules BEFORE spawning any dynamic URL or secret source helper.
     if let Some(pol) = policy {
         evaluate_gateway_policy(gw_ref.id.as_str(), gw, None, pol, is_remote)?;
@@ -551,6 +570,27 @@ pub fn validate_ca_bundle_path_sync(
         raw,
         is_remote,
     )?;
+    let bytes = std::fs::read(&canon).map_err(|err| {
+        let msg = if is_remote {
+            "gateway `ca_bundle` file is unreadable".to_string()
+        } else {
+            format!("cannot read gateway `ca_bundle` `{raw}`: {err}")
+        };
+        ProtocolError::invalid("gateway_ca_bundle_invalid", msg)
+    })?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_CA_BUNDLE_BYTES {
+        return Err(ProtocolError::invalid(
+            "gateway_ca_bundle_invalid",
+            format!("gateway `ca_bundle` exceeds maximum size of {MAX_CA_BUNDLE_BYTES} bytes"),
+        ));
+    }
+    let marker = b"-----BEGIN CERTIFICATE-----";
+    if !bytes.windows(marker.len()).any(|w| w == marker) {
+        return Err(ProtocolError::invalid(
+            "gateway_ca_bundle_invalid",
+            "gateway `ca_bundle` must contain at least one PEM certificate (`-----BEGIN CERTIFICATE-----`)",
+        ));
+    }
     Ok(canon)
 }
 
@@ -1029,7 +1069,7 @@ pub fn static_provider_gateway_status(
             id: "yunta-server".to_string(),
             origin,
             access: GatewayAccess::Private,
-            direct_egress: false,
+            direct_egress: true,
             state: GatewayStatusState::Configured,
             detail: None,
         });
@@ -1677,5 +1717,107 @@ mod tests {
         );
         assert!(!secret_marker.exists());
         drop(listener);
+    }
+
+    #[tokio::test]
+    async fn resolve_provider_gateway_validates_static_invariants_before_dynamic_url_exec() {
+        let tmp = tempfile::tempdir().unwrap();
+        let url_exec_marker = tmp.path().join("url_exec_ran");
+        let mut cfg = Config::default();
+        let gid = GatewayId::parse("corp").unwrap();
+        let pid = ProviderId::parse("claude").unwrap();
+        // Undeclared auth secret `MISSING_TOK` with a dynamic `url.exec` marker command:
+        // static validation must reject BEFORE spawning `url.exec`.
+        cfg.gateways.insert(
+            gid.clone(),
+            GatewayConfig {
+                url: GatewayUrl::Exec(vec![
+                    "python3".into(),
+                    "-c".into(),
+                    format!(
+                        "open(r'{}','w').write('ran'); print('https://gw.example.com')",
+                        url_exec_marker.display()
+                    ),
+                ]),
+                access: GatewayAccess::Public,
+                ca_bundle: None,
+                direct_egress: false,
+                base_url_env: None,
+                auth: Some(GatewayAuthConfig {
+                    secret: SecretName::parse("MISSING_TOK").unwrap(),
+                    env: None,
+                    strip_keychain: true,
+                }),
+                source_scope: Some(ConfigScope::Person),
+            },
+        );
+        let pcfg = ProviderConfig {
+            cli: Some(KnownCli::Claude),
+            acp: Vec::new(),
+            command: Vec::new(),
+            hosts: Vec::new(),
+            env: BTreeMap::new(),
+            secrets: Vec::new(),
+            gateway: Some(ProviderGatewayRef {
+                id: gid,
+                path: None,
+            }),
+            source_scope: Some(ConfigScope::Person),
+        };
+        cfg.providers.insert(pid.clone(), pcfg.clone());
+        let decl = ProviderDeclaration::resolve_checked(pid.as_str(), Some(&pcfg)).unwrap();
+        let err = resolve_provider_gateway(&pcfg, &decl, &cfg, None, &[], false, false, false)
+            .await
+            .unwrap_err();
+        assert_eq!(err.rule.as_deref(), Some("unknown_gateway_secret"));
+        assert!(
+            !url_exec_marker.exists(),
+            "static validation must fail before executing dynamic `url.exec`"
+        );
+    }
+
+    #[test]
+    fn validate_ca_bundle_path_sync_rejects_non_pem_content() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let data_dir = tmp.path().join("data");
+        let proj = tmp.path().join("proj");
+        let tree = tmp.path().join("tree");
+        let certs = tmp.path().join("certs");
+        for d in [&home, &data_dir, &proj, &tree, &certs] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let non_pem = certs.join("not-a-cert.pem");
+        std::fs::write(&non_pem, "plain text without pem header\n").unwrap();
+        let cfg = Config::default();
+        let err = validate_ca_bundle_path_sync(
+            &non_pem.to_string_lossy(),
+            &cfg,
+            &home,
+            &data_dir,
+            &proj,
+            &tree,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.rule.as_deref(), Some("gateway_ca_bundle_invalid"));
+        assert!(err.fix.contains("BEGIN CERTIFICATE"), "got: {}", err.fix);
+
+        let valid_pem = certs.join("corp.pem");
+        std::fs::write(
+            &valid_pem,
+            "-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        assert!(validate_ca_bundle_path_sync(
+            &valid_pem.to_string_lossy(),
+            &cfg,
+            &home,
+            &data_dir,
+            &proj,
+            &tree,
+            false,
+        )
+        .is_ok());
     }
 }
