@@ -88,7 +88,7 @@ class Yunta < Formula
 
   test do
     assert_match "yunta #{version}", shell_output("#{bin}/yunta --version")
-    assert_match "event.schema.json", shell_output("#{bin}/yunta schema")
+    assert_match "_yunta", shell_output("#{bin}/yunta completions bash")
   end
 end
 EOF
