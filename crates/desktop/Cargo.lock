@@ -8568,7 +8568,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-client"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axum",
  "backon",
@@ -8602,7 +8602,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-desktop"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "clap",
  "directories",
@@ -8639,7 +8639,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-domain"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.23.1",
  "brush-parser",
@@ -8671,7 +8671,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-protocol"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "jsonrpsee-types",
  "schemars 1.2.3",
@@ -8683,7 +8683,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-provider-catalog"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "schemars 1.2.3",
  "serde",

@@ -2,6 +2,17 @@
 
 All notable product releases of Yunta are documented here.
 
+## 0.1.1
+
+### Provider gateways and confinement
+- First-class provider gateways (`gateways:` and `providers.<id>.gateway`) with four-tier configuration lock-in (`machine` > `org` > `person` > `project`), CLI alias and override enforcement across `command` and `acp`, SSRF and endpoint validation, and organization policy controls (`gateways_required`, `gateways_allow`, `gateways_forbid_dynamic_url`, `gateways_allow_private`).
+- OS sandbox confinement for loopback and private gateways: pinned loopback ports under macOS Seatbelt and Linux `bwrap` (via per-session Unix-to-loopback bridges), session-local `ca_bundle` staging, bounded URL and auth source resolution, Claude credential and cloud-switch isolation with startup crash sweep cleanup, and Codex `modelProvider` verification on resume.
+- Preflight `gateway_unavailable` classification and remediation, `provider.status` gateway visibility with remote origin redaction across RPC, events, receipts, and verification, `yunta doctor --box --provider`, and gateway status surfacing across CLI, Web, Desktop, and TUI.
+
+### Reliability and packaging
+- Per-invocation `YUNTA_SESSION` marks in `box.run` so concurrent sandbox diagnostic commands do not sweep sibling processes on exit.
+- Offline Homebrew formula test (`yunta completions bash`) in `scripts/render-homebrew-formula.sh` so `brew test` passes inside Homebrew's sandbox without starting a local daemon.
+
 ## 0.1.0
 
 ### Core workflow engine and storage
