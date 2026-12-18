@@ -382,8 +382,7 @@ async fn macos_seatbelt_box_run_pins_only_gateway_loopback_port_stages_ca_and_ne
         tokio::spawn(async move { while daemon_listener.accept().await.is_ok() {} });
 
     // Direct BSD `socket(2)`/`connect(2)` probe using macOS system `/usr/bin/perl` (outside
-    // `$HOME` and without `Network.framework`, unlike `/usr/bin/nc` which signals under Seatbelt
-    // `(deny network*)` on macOS 15).
+    // `$HOME` and without `Network.framework`).
     let loopback_probe = |port: u16| -> String {
         format!(
             "/usr/bin/perl -MSocket -e 'alarm(5); socket(my $s, PF_INET, SOCK_STREAM, 0) or die $!; connect($s, pack_sockaddr_in({port}, pack(\"C4\", 127, 0, 0, 1))) or die $!; my $line = <$s>; print($line // \"\");'"
@@ -760,4 +759,64 @@ providers:
         .await
         .expect_err("box.run --provider excluded from providers_allow must fail");
     assert_eq!(denied.rule.as_deref(), Some("policy_provider_denied"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn concurrent_box_run_invocations_do_not_sweep_each_other() {
+    use tokio::io::AsyncWriteExt as _;
+
+    let fixture = setup_repo("version: 1\n", "version: 1\n", DEMO_WORKFLOW);
+    let engine = Arc::new(
+        Engine::open(
+            fixture.repo.clone(),
+            fixture.person.clone(),
+            fixture.data.clone(),
+            Arc::new(InMemoryForge::new()),
+            fixed_clock(),
+            true,
+        )
+        .unwrap(),
+    );
+
+    let barrier = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let barrier_port = barrier.local_addr().unwrap().port();
+
+    let engine_first = Arc::clone(&engine);
+    let first_task = tokio::spawn(async move {
+        let cmd = format!(
+            "python3 -c 'import socket; s = socket.create_connection((\"127.0.0.1\", {barrier_port}), timeout=10); print(s.recv(64).decode().strip())'"
+        );
+        engine_first
+            .box_run_with_provider(&[cmd], None, true, false)
+            .await
+            .unwrap()
+    });
+
+    // Wait until the first `box.run` child process is live before running a second `box.run`
+    // to completion (whose `ConfinedChild::drop` sweeps processes carrying its `YUNTA_SESSION`).
+    let (mut stream, _) =
+        tokio::time::timeout(std::time::Duration::from_secs(10), barrier.accept())
+            .await
+            .expect("first box.run child must connect to barrier")
+            .unwrap();
+
+    let second = engine
+        .box_run_with_provider(&["true".to_string()], None, true, false)
+        .await
+        .unwrap();
+    assert_eq!(second.exit_code, Some(0));
+
+    stream.write_all(b"ALIVE\n").await.unwrap();
+    stream.shutdown().await.unwrap();
+
+    let first = first_task.await.unwrap();
+    assert_eq!(
+        first.exit_code,
+        Some(0),
+        "finishing a concurrent box.run must never sweep sibling box.run children; stdout: {}; stderr: {}",
+        first.stdout,
+        first.stderr
+    );
+    assert_eq!(first.stdout.trim(), "ALIVE");
 }

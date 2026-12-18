@@ -8349,6 +8349,10 @@ impl Engine {
             }
         }
 
+        static BOX_RUN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let box_seq = BOX_RUN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let session_mark = format!("box-run-{}-{box_seq}", std::process::id());
+
         let proxy_ep = proxy.as_ref().map(|p| p.endpoint().clone());
         let mut conf = match crate::exec_loop::confinement::build_command_confinement(
             &crate::exec_loop::confinement::CommandConfinementInput {
@@ -8356,7 +8360,7 @@ impl Engine {
                 project_root: &self.project_root,
                 data_dir: &self.data_dir,
                 session_dir: &sess_dir,
-                session_mark: "box-run",
+                session_mark: &session_mark,
                 step_id: Some("box-run"),
                 writable_tree: true,
                 config: &cfg,
@@ -8401,7 +8405,7 @@ impl Engine {
         let run_res = run_confined_command(
             &conf,
             &shell_cmd,
-            "box-run",
+            &session_mark,
             Duration::from_secs(COMMAND_NODE_TIMEOUT_SECS),
             crate::exec_loop::effective_inline_limit(&cfg),
             &redactor,
