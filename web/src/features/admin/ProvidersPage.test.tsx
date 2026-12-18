@@ -156,4 +156,64 @@ describe("ProvidersPage", () => {
       expect(screen.getByText("codex")).toBeTruthy();
     });
   });
+
+  it("renders provider gateway origin, access class, status pills, and diagnostic details", async () => {
+    const gwProviders: ProviderStatusView[] = [
+      {
+        id: "claude-corp",
+        available: true,
+        binary: "claude",
+        loopback_ipc: false,
+        hosts: [],
+        gateway: {
+          id: "corp",
+          origin: "http://127.0.0.1:18787",
+          access: "private",
+          direct_egress: false,
+          state: "configured",
+        },
+      },
+      {
+        id: "codex-blocked",
+        available: true,
+        binary: "codex",
+        loopback_ipc: false,
+        hosts: [],
+        gateway: {
+          id: "personal-priv",
+          access: "private",
+          direct_egress: false,
+          state: "policy_denied",
+          detail: "personal private gateways are disabled by organization policy",
+        },
+      },
+    ];
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(INIT_OK);
+    vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "provider.status") return gwProviders as never;
+      if (method === "provider.models") return [] as never;
+      return {} as never;
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <ProvidersPage />
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("claude-corp")).toBeTruthy();
+    });
+    expect(screen.getByText("corp")).toBeTruthy();
+    expect(screen.getByText("http://127.0.0.1:18787")).toBeTruthy();
+    expect(screen.getByText("Configured")).toBeTruthy();
+    expect(screen.getByText("Policy denied")).toBeTruthy();
+    expect(
+      screen.getByText("personal private gateways are disabled by organization policy"),
+    ).toBeTruthy();
+  });
 });

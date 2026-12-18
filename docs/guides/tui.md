@@ -19,7 +19,7 @@ When stdout or stdin is redirected, `--json`, `--tsv`, or `--no-tui` is supplied
 
 From Today, use `3` for packs, `4` for Health and `5` for Knowledge. In Knowledge, switch tabs with `Tab`. Use `/` to search. Check the selected item carefully before using `s` to sync a source or `x` to dismiss a proposal.
 
-For a blocked start, check providers with `7`, the daemon with `8`, migrations with `M` or settings with `S`. The same key can do different things on another screen. Press `?` for the active shortcuts.
+For a blocked start (including an unreachable provider gateway, which offers `[P] Check Providers`), check providers with `7` (showing each profile's gateway origin, access class, and static state), the daemon with `8`, migrations with `M` or settings with `S`. The same key can do different things on another screen. Press `?` for the active shortcuts.
 
 ## Command palette, keymap overlay, and external editor
 

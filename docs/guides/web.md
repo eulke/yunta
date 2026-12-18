@@ -43,7 +43,7 @@ Studio parses and checks the workflow in the browser against the effective proje
 | See repairs, waiting runs and cost | [Health](metrics-rag-and-learning.md) |
 | Inspect a source or a proposed rule | [Knowledge](knowledge-sources.md) or [Learning proposals](learning.md) |
 | Change a project setting or preview a migration | [Settings](configure.md) or [Daemon](recovery.md) |
-| Inspect provider availability or installed packs | The command palette with **Cmd+K** or **Ctrl+K** |
+| Inspect provider availability, gateway status, or installed packs | The command palette with **Cmd+K** or **Ctrl+K** (Providers shows each profile's gateway origin, access class, and static policy state, and readiness blockers link directly to Providers when a gateway is unreachable) |
 | Follow a queued change or a multi-repository rollout | **Work → Merge Queue** or **Work → Initiatives** |
 
 ## Local access and troubleshooting

@@ -725,7 +725,8 @@ impl TuiApp {
                                 PreflightIssueKind::MaintenanceRequired => {
                                     push_unique(RemediationAction::RunMigrate);
                                 }
-                                PreflightIssueKind::NoProvidersAvailable => {
+                                PreflightIssueKind::NoProvidersAvailable
+                                | PreflightIssueKind::GatewayUnavailable { .. } => {
                                     push_unique(RemediationAction::CheckProviders);
                                 }
                                 _ => {}

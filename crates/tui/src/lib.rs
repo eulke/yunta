@@ -3151,5 +3151,70 @@ nodes:
             !invalid_txt.contains("Edit .yaml"),
             "InputInvalid must never render an InspectWorkflow Edit .yaml CTA:\n{invalid_txt}"
         );
+
+        // GatewayUnavailable preflight issue offers `[P] Check Providers` CTA, and Providers
+        // screen displays gateway origin, access class, state, and diagnostic detail.
+        let mut gw_app = seeded_app();
+        let _ = gw_app.apply_news(News::ProvidersLoaded(vec![
+            yunta_protocol::views::ProviderStatusView {
+            id: "claude-corp".into(),
+            binary: "claude".into(),
+            available: true,
+            hosts: Vec::new(),
+            loopback_ipc: false,
+            runner_models: Default::default(),
+            gateway: Some(yunta_protocol::views::ProviderGatewayStatusView {
+                id: "corp".into(),
+                origin: Some("http://127.0.0.1:18787".into()),
+                access: yunta_domain::config::GatewayAccess::Private,
+                direct_egress: false,
+                state: yunta_protocol::views::GatewayStatusState::PolicyDenied,
+                detail: Some("forbidden by policy".into()),
+            }),
+        }]));
+        gw_app.handle_key(KeyEvent::plain(KeyCode::Char('7')), false);
+        let prov_txt = assert_exact_grid_geometry(&mut gw_app, 100, 28, &uni);
+        assert!(
+            prov_txt.contains("Gateway: corp (http://127.0.0.1:18787, private)")
+                && prov_txt.contains("[policy_denied]"),
+            "TUI Providers screen must render gateway summary:\n{prov_txt}"
+        );
+        assert!(
+            prov_txt.contains("forbidden by policy"),
+            "TUI Providers screen must render gateway detail:\n{prov_txt}"
+        );
+
+        gw_app.handle_key(KeyEvent::plain(KeyCode::Esc), false);
+        gw_app.handle_key(KeyEvent::plain(KeyCode::Char('s')), false);
+        let _ = gw_app.apply_news(News::PreflightLoaded {
+            request_id: gw_app.start_form.preflight_seq,
+            report: PreflightReport {
+                ok: false,
+                workflow: "ship".into(),
+                base_sha: "abc1234".into(),
+                errors: vec!["[gateway_unavailable] refused".into()],
+                warnings: Vec::new(),
+                issues: vec![PreflightIssue {
+                    kind: PreflightIssueKind::GatewayUnavailable {
+                        provider: "claude-corp".into(),
+                        gateway: "corp".into(),
+                    },
+                    message: "provider `claude-corp` loopback gateway `corp` refused connection"
+                        .into(),
+                    fix: "start local gateway".into(),
+                    remediation: None,
+                }],
+                project_initialized: true,
+                inputs: Vec::new(),
+            },
+        });
+        assert!(gw_app
+            .start_form_remediations()
+            .contains(&RemediationAction::CheckProviders));
+        let gw_start_txt = assert_exact_grid_geometry(&mut gw_app, 100, 28, &uni);
+        assert!(
+            gw_start_txt.contains("[P] Check Providers"),
+            "TUI StartForm must render [P] Check Providers for GatewayUnavailable:\n{gw_start_txt}"
+        );
     }
 }

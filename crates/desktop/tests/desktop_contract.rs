@@ -7812,3 +7812,230 @@ fn start_run_readiness_and_typed_inputs_contract(cx: &mut TestAppContext) {
         "daemon switch must clear managed custom Start Run TextInput entities"
     );
 }
+
+#[gpui::test]
+fn providers_view_renders_gateway_metadata_and_gateway_unavailable_preflight(
+    cx: &mut TestAppContext,
+) {
+    use gpui::VisualTestContext;
+    use yunta_desktop::connection::DesktopTransport;
+    use yunta_desktop::workspace::FactorySection;
+    use yunta_domain::config::GatewayAccess;
+    use yunta_protocol::error::ProtocolError;
+    use yunta_protocol::methods::Role;
+    use yunta_protocol::views::{
+        DaemonStatusView, GatewayStatusState, MigrationPlanView, PreflightIssue,
+        PreflightIssueKind, PreflightReport, ProviderGatewayStatusView, ProviderModelCatalogView,
+        ProviderStatusView,
+    };
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let notify = Arc::new(tokio::sync::Notify::new());
+
+    struct GatewayMockTransport {
+        notify: Arc<tokio::sync::Notify>,
+    }
+
+    impl DesktopTransport for GatewayMockTransport {
+        fn connected_role(&self) -> Option<Role> {
+            Some(Role::Admin)
+        }
+
+        fn invoke<'a>(
+            &'a self,
+            method: Method,
+            _params: Value,
+        ) -> futures_util::future::BoxFuture<'a, Result<Value, ProtocolError>> {
+            let notify = Arc::clone(&self.notify);
+            Box::pin(async move {
+                notify.notify_waiters();
+                match method {
+                    Method::DaemonStatus => Ok(serde_json::to_value(DaemonStatusView {
+                        version: "0.1.0".into(),
+                        uptime_secs: 10,
+                        sandbox_backend: "seatbelt".into(),
+                        live_runs: 0,
+                        waiting_runs: 0,
+                        socket_path: "/tmp/yunta.sock".into(),
+                        build_id: None,
+                        exe_path: None,
+                        exe_fingerprint: None,
+                        instance_id: None,
+                        active_clients: 1,
+                        failed_deliveries: 0,
+                        maintenance_reason: None,
+                    })
+                    .unwrap()),
+                    Method::MigrationPlan => Ok(serde_json::to_value(MigrationPlanView {
+                        ready: true,
+                        maintenance_mode: false,
+                        schema_version: 8,
+                        supported_schema_version: 8,
+                        projection_version: 1,
+                        supported_projection_version: 1,
+                        items: Vec::new(),
+                    })
+                    .unwrap()),
+                    Method::ProviderStatus => Ok(serde_json::to_value(vec![
+                        ProviderStatusView {
+                            id: "claude-corp".to_string(),
+                            binary: "claude".to_string(),
+                            available: true,
+                            hosts: Vec::new(),
+                            loopback_ipc: false,
+                            runner_models: Default::default(),
+                            gateway: Some(ProviderGatewayStatusView {
+                                id: "corp".to_string(),
+                                origin: Some("http://127.0.0.1:18787".to_string()),
+                                access: GatewayAccess::Private,
+                                direct_egress: false,
+                                state: GatewayStatusState::Configured,
+                                detail: None,
+                            }),
+                        },
+                        ProviderStatusView {
+                            id: "codex-denied".to_string(),
+                            binary: "codex".to_string(),
+                            available: true,
+                            hosts: Vec::new(),
+                            loopback_ipc: false,
+                            runner_models: Default::default(),
+                            gateway: Some(ProviderGatewayStatusView {
+                                id: "personal-priv".to_string(),
+                                origin: None,
+                                access: GatewayAccess::Private,
+                                direct_egress: false,
+                                state: GatewayStatusState::PolicyDenied,
+                                detail: Some("forbidden by policy".to_string()),
+                            }),
+                        },
+                    ])
+                    .unwrap()),
+                    Method::ProviderModels => {
+                        Ok(serde_json::to_value(Vec::<ProviderModelCatalogView>::new()).unwrap())
+                    }
+                    Method::RunPreflight => Ok(serde_json::to_value(PreflightReport {
+                        ok: false,
+                        workflow: "ship".to_string(),
+                        base_sha: "abc123".to_string(),
+                        errors: vec!["[gateway_unavailable] refused connection".to_string()],
+                        warnings: Vec::new(),
+                        issues: vec![PreflightIssue {
+                            kind: PreflightIssueKind::GatewayUnavailable {
+                                provider: "claude-corp".to_string(),
+                                gateway: "corp".to_string(),
+                            },
+                            message:
+                                "provider `claude-corp` loopback gateway `corp` refused connection"
+                                    .to_string(),
+                            fix: "start local gateway".to_string(),
+                            remediation: None,
+                        }],
+                        project_initialized: true,
+                        inputs: Vec::new(),
+                    })
+                    .unwrap()),
+                    Method::WorkflowList | Method::RunList | Method::ProjectList | Method::DecisionList => {
+                        Ok(json!({ "items": [], "next_cursor": null }))
+                    }
+                    _ => Ok(json!({ "ok": true })),
+                }
+            })
+        }
+    }
+
+    let transport = Arc::new(GatewayMockTransport {
+        notify: Arc::clone(&notify),
+    });
+    let live_opt = DaemonOption {
+        id: "local:/tmp/yunta.sock".to_string(),
+        label: "local".to_string(),
+        is_remote: false,
+        is_preview: false,
+    };
+    let (store, connection) = cx.update(|cx| {
+        let store = cx.new(|_| {
+            DesktopStore::new(
+                live_opt.clone(),
+                vec![live_opt],
+                PersistedWorkspaceGeometry::default(),
+                None,
+            )
+        });
+        let conn =
+            cx.new(|cx| DaemonConnection::new(transport, rt.handle().clone(), store.clone(), cx));
+        (store, conn)
+    });
+
+    let main_handle =
+        cx.add_window(|window, cx| MainWindow::new(store.clone(), connection.clone(), window, cx));
+    let mut main_cx = VisualTestContext::from_window(main_handle.into(), cx);
+
+    let wait_until =
+        |main_cx: &mut VisualTestContext, cond: &dyn Fn(&DesktopStore) -> bool, label: &str| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                main_cx.run_until_parked();
+                if store.read_with(main_cx, |s, _| cond(s)) {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "timed out waiting for {label}");
+                let n = Arc::clone(&notify);
+                let _ = rt.block_on(async move {
+                    tokio::time::timeout(Duration::from_millis(25), n.notified()).await
+                });
+            }
+        };
+
+    wait_until(
+        &mut main_cx,
+        &|s| s.connected_role == Some(Role::Admin),
+        "initial connection",
+    );
+    store.update(&mut main_cx, |s, cx| {
+        s.open_factory_tab(FactorySection::Providers);
+        cx.notify();
+    });
+    connection.update(&mut main_cx, |c, cx| {
+        c.load_providers(cx);
+        c.run_preflight("ship".into(), cx);
+    });
+    wait_until(
+        &mut main_cx,
+        &|s| s.providers.len() == 2 && s.start_preflight.is_some(),
+        "providers and preflight loaded",
+    );
+    // Also render StartRun tab with GatewayUnavailable issue to prove zero render panics.
+    store.update(&mut main_cx, |s, cx| {
+        s.open_factory_tab(FactorySection::StartRun);
+        cx.notify();
+    });
+    main_cx.run_until_parked();
+
+    store.read_with(&main_cx, |s, _| {
+        let corp = s
+            .providers
+            .iter()
+            .find(|p| p.id == "claude-corp")
+            .expect("claude-corp provider loaded");
+        assert_eq!(
+            corp.gateway.as_ref().and_then(|g| g.origin.as_deref()),
+            Some("http://127.0.0.1:18787")
+        );
+        let denied = s
+            .providers
+            .iter()
+            .find(|p| p.id == "codex-denied")
+            .expect("codex-denied provider loaded");
+        assert_eq!(
+            denied.gateway.as_ref().map(|g| g.state),
+            Some(GatewayStatusState::PolicyDenied)
+        );
+        assert!(s.start_preflight.as_ref().is_some_and(|p| p.issues.iter().any(
+            |i| matches!(&i.kind, PreflightIssueKind::GatewayUnavailable { gateway, .. } if gateway == "corp")
+        )));
+    });
+}
