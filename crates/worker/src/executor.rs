@@ -656,6 +656,8 @@ fn build_worker_confinement(
         },
         loopback_ipc: false,
         denied_loopback_ports: Vec::new(),
+        pinned_loopback: Vec::new(),
+        readonly_file_overlays: Vec::new(),
         session_dir: Some(session_tmp.to_path_buf()),
         cache_templates: None,
         marker_dir: worker_marker_dir,

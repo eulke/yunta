@@ -49,6 +49,93 @@ impl ProviderRuntime for ClaudeControlDriver {
     }
 }
 
+/// Session-local Claude Code `--settings` filename created with `0600` permissions when active.
+pub const CLAUDE_GATEWAY_SETTINGS_FILENAME: &str = "claude-gateway-settings.json";
+
+/// Claude Code cloud-provider switches blanked in `--settings` when routing through any gateway.
+pub const CLAUDE_CLOUD_PROVIDER_SWITCHES: &[&str] = &[
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_USE_MANTLE",
+    "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+    "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+];
+
+/// Competing Claude Code credential and custom-header environment variables stripped whenever
+/// gateway authentication is active (except the exact configured `auth.env`).
+pub const CLAUDE_COMPETING_CREDENTIAL_ENVS: &[&str] = &[
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "ANTHROPIC_CUSTOM_HEADERS",
+];
+
+/// Maximum directory recursion depth when sweeping leftover `claude-gateway-settings.json` files
+/// under `<data_dir>/r` at daemon startup (`r/<run>/s/<session>/<file>` is depth 4).
+const CLAUDE_SETTINGS_SWEEP_MAX_DEPTH: usize = 6;
+
+/// Removes any leftover `claude-gateway-settings.json` files under `<data_dir>/r` left behind
+/// after a daemon crash or `SIGKILL`, without following symlinks.
+pub fn sweep_stale_claude_gateway_settings(data_dir: &Path) {
+    let runs_root = data_dir.join("r");
+    sweep_settings_dir(&runs_root, 0);
+}
+
+fn sweep_settings_dir(dir: &Path, depth: usize) {
+    if depth > CLAUDE_SETTINGS_SWEEP_MAX_DEPTH {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if ft.is_dir() {
+            sweep_settings_dir(&path, depth + 1);
+        } else if ft.is_file()
+            && entry.file_name().to_str() == Some(CLAUDE_GATEWAY_SETTINGS_FILENAME)
+        {
+            // best-effort: sweep stale session gateway settings left after an abrupt exit.
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+/// RAII cleanup guard ensuring session-local `claude-gateway-settings.json` is unlinked on early
+/// open errors, explicit `close()`, child exit, or `Drop`.
+struct GatewaySettingsCleanupGuard {
+    path: Mutex<Option<PathBuf>>,
+}
+
+impl GatewaySettingsCleanupGuard {
+    fn new(path: Option<PathBuf>) -> Self {
+        Self {
+            path: Mutex::new(path),
+        }
+    }
+
+    fn cleanup_now(&self) {
+        let taken = self.path.lock().ok().and_then(|mut g| g.take());
+        if let Some(p) = taken {
+            // best-effort: remove session-local Claude gateway settings file after termination.
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+impl Drop for GatewaySettingsCleanupGuard {
+    fn drop(&mut self) {
+        self.cleanup_now();
+    }
+}
+
 struct ClaudeControl {
     writer: StdioWriter,
     killer: ProcessGroupKiller,
@@ -58,6 +145,7 @@ struct ClaudeControl {
     next_req_id: Arc<AtomicU64>,
     activity: ActivityTracker,
     closed: Arc<Mutex<bool>>,
+    gateway_settings_guard: Arc<GatewaySettingsCleanupGuard>,
 }
 
 impl SessionControl for ClaudeControl {
@@ -100,6 +188,7 @@ impl SessionControl for ClaudeControl {
             }
             self.writer.close().await;
             self.killer.terminate_and_sweep().await;
+            self.gateway_settings_guard.cleanup_now();
             Ok(())
         })
     }
@@ -116,6 +205,7 @@ impl SessionControl for ClaudeControl {
 impl Drop for ClaudeControl {
     fn drop(&mut self) {
         self.killer.terminate_sync();
+        self.gateway_settings_guard.cleanup_now();
     }
 }
 
@@ -153,10 +243,6 @@ async fn open_claude(mut spec: SessionSpec) -> Result<Session, ProviderError> {
         "--permission-mode".to_string(),
         "default".to_string(),
     ];
-    if !spec.load_person_config {
-        args.push("--setting-sources".to_string());
-        args.push(String::new());
-    }
 
     if let (Some(sock), Some(yunta_bin)) = (&spec.mcp_socket, &spec.yunta_binary) {
         let mcp_cfg_path = spec.session_dir.join("claude-mcp.json");
@@ -206,6 +292,68 @@ async fn open_claude(mut spec: SessionSpec) -> Result<Session, ProviderError> {
     append_claude_system_prompt_args(&spec.session_dir, &sys_prompt, &mut args).await?;
 
     args.extend(spec.extra_args.iter().cloned());
+
+    // Apply gateway isolation env rules and append `--setting-sources` / `--settings` AFTER
+    // `spec.extra_args` so repository/user arguments can never override gateway routing.
+    let mut settings_path: Option<PathBuf> = None;
+    if let Some(ref gw) = spec.claude_gateway {
+        spec.confinement
+            .env
+            .retain(|k, _| !k.to_ascii_uppercase().starts_with("CLAUDE_CODE_USE_"));
+        if gw.contains_secret || gw.blank_api_key_helper {
+            spec.confinement.env.insert(
+                "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST".to_string(),
+                "1".to_string(),
+            );
+            let injected_upper = gw
+                .injected_auth_env
+                .as_deref()
+                .map(str::to_ascii_uppercase);
+            spec.confinement.env.retain(|k, _| {
+                let ku = k.to_ascii_uppercase();
+                if injected_upper.as_deref() == Some(ku.as_str()) {
+                    return true;
+                }
+                !CLAUDE_COMPETING_CREDENTIAL_ENVS
+                    .iter()
+                    .any(|comp| ku == *comp)
+            });
+        }
+    }
+
+    if !spec.load_person_config {
+        args.push("--setting-sources".to_string());
+        args.push(String::new());
+    } else if spec.claude_gateway.is_some() {
+        args.push("--setting-sources".to_string());
+        args.push("user".to_string());
+    }
+
+    if let Some(ref gw) = spec.claude_gateway {
+        if spec.load_person_config || !gw.contains_secret {
+            let mut root = serde_json::Map::new();
+            let mut env_obj = serde_json::Map::new();
+            for (k, v) in &gw.env {
+                env_obj.insert(k.clone(), Value::String(v.clone()));
+            }
+            root.insert("env".to_string(), Value::Object(env_obj));
+            if gw.blank_api_key_helper {
+                root.insert("apiKeyHelper".to_string(), Value::String(String::new()));
+            }
+            let payload = serde_json::to_vec_pretty(&Value::Object(root))
+                .map_err(|e| ProviderError::Protocol(e.to_string()))?;
+            let path = spec.session_dir.join(CLAUDE_GATEWAY_SETTINGS_FILENAME);
+            write_claude_gateway_settings_file(&path, &payload).await?;
+            settings_path = Some(path);
+        }
+    }
+
+    let settings_guard = Arc::new(GatewaySettingsCleanupGuard::new(settings_path.clone()));
+    if let Some(ref path) = settings_path {
+        spec.confinement.protected.push(path.clone());
+        args.push("--settings".to_string());
+        args.push(path.to_string_lossy().into_owned());
+    }
 
     let program = crate::discovery::resolve_session_program(
         spec.program_override.as_deref(),
@@ -268,6 +416,7 @@ async fn open_claude(mut spec: SessionSpec) -> Result<Session, ProviderError> {
     let activity_bg = activity.clone();
     let policy = Arc::clone(&spec.policy);
     let redactor = spec.redactor.clone();
+    let settings_guard_bg = Arc::clone(&settings_guard);
 
     tokio::spawn(async move {
         let mut lines = bounded_line_reader(stdout);
@@ -649,6 +798,7 @@ async fn open_claude(mut spec: SessionSpec) -> Result<Session, ProviderError> {
         // Wait for process exit and sweep descendants BEFORE bounded stderr drain.
         let (exit_code, raw_stderr_tail) =
             finalize_session_process(confined, &killer_bg, stderr_handle, force_terminate).await;
+        settings_guard_bg.cleanup_now();
         let stderr_tail = redactor.redact(&raw_stderr_tail);
 
         if !terminal_bg.swap(true, Ordering::SeqCst) {
@@ -675,6 +825,7 @@ async fn open_claude(mut spec: SessionSpec) -> Result<Session, ProviderError> {
         next_req_id: next_req_arc,
         activity,
         closed: closed_arc,
+        gateway_settings_guard: settings_guard,
     });
 
     Ok(Session {
@@ -692,6 +843,24 @@ async fn open_claude(mut spec: SessionSpec) -> Result<Session, ProviderError> {
             native_skills: true,
         },
     })
+}
+
+async fn write_claude_gateway_settings_file(
+    path: &Path,
+    payload: &[u8],
+) -> Result<(), ProviderError> {
+    use tokio::io::AsyncWriteExt as _;
+
+    // best-effort: remove any stale file before exclusive `create_new` for `0o600` creation.
+    let _ = tokio::fs::remove_file(path).await;
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut file = opts.open(path).await?;
+    file.write_all(payload).await?;
+    file.flush().await?;
+    Ok(())
 }
 
 async fn append_claude_system_prompt_args(
@@ -1169,5 +1338,610 @@ mod tests {
         assert_eq!(big_args[0], "--append-system-prompt-file");
         let saved = std::fs::read_to_string(&big_args[1]).unwrap();
         assert_eq!(saved.len(), big_prompt.len());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_gateway_enforces_arg_order_env_isolation_0600_settings_and_raii_cleanup() {
+        use crate::declaration::ProviderDeclaration;
+        use crate::port::{ClaudeGatewaySettings, ProviderRuntime, SessionSpec};
+        use std::os::unix::fs::PermissionsExt as _;
+        use yunta_domain::config::KnownCli;
+        use yunta_sandbox::confinement::{Confinement, Network, ResourceLimits};
+
+        let tmp = TempDir::new().unwrap();
+        let tree = tmp.path().join("tree");
+        std::fs::create_dir_all(&tree).unwrap();
+
+        // Fake `claude` script records argv, env, and settings file metadata/contents, then exits.
+        let dump_file = tmp.path().join("dump.json");
+        let fake_claude = tmp.path().join("fake-claude.py");
+        let fake_script = format!(
+            "#!/usr/bin/env python3\n\
+import json, os, stat, sys\n\
+args = sys.argv[1:]\n\
+settings_content = None\n\
+settings_mode = None\n\
+if '--settings' in args:\n    idx = args.index('--settings')\n    p = args[idx + 1]\n    settings_content = json.load(open(p))\n    settings_mode = stat.S_IMODE(os.stat(p).st_mode)\n\
+json.dump({{'args': args, 'env': dict(os.environ), 'settings': settings_content, 'mode': settings_mode}}, open({dump:?}, 'w'))\n",
+            dump = dump_file.to_string_lossy()
+        );
+        std::fs::write(&fake_claude, fake_script).unwrap();
+        std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let make_policy = || -> Arc<dyn PolicyBroker> {
+            Arc::new(DefaultPolicyBroker::new(tree.clone(), &[], Vec::new(), false).unwrap())
+        };
+
+        // 1. `loads: person` with active auth writes `0600` settings file, strips competing creds
+        //    and `CLAUDE_CODE_USE_*`, sets `CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST=1`, appends
+        //    `--setting-sources user` + `--settings` AFTER `extra_args`, and unlinks on close().
+        let sess_person = tmp.path().join("sess-person");
+        let host_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
+        let mut env = BTreeMap::new();
+        env.insert("PATH".into(), host_path.clone());
+        env.insert("ANTHROPIC_BASE_URL".into(), "http://127.0.0.1:18787".into());
+        env.insert("ANTHROPIC_AUTH_TOKEN".into(), "gw-tok".into());
+        env.insert("ANTHROPIC_API_KEY".into(), "personal-key".into());
+        env.insert("CLAUDE_CODE_OAUTH_TOKEN".into(), "personal-oauth".into());
+        env.insert("ANTHROPIC_CUSTOM_HEADERS".into(), "x-api-key: personal".into());
+        env.insert("CLAUDE_CODE_USE_BEDROCK".into(), "1".into());
+        env.insert("CLAUDE_CODE_USE_MANTLE".into(), "1".into());
+        env.insert("CLAUDE_CODE_USE_CUSTOM_FUTURE".into(), "1".into());
+
+        let mut gw_env = BTreeMap::new();
+        gw_env.insert("ANTHROPIC_BASE_URL".into(), "http://127.0.0.1:18787".into());
+        gw_env.insert("ANTHROPIC_AUTH_TOKEN".into(), "gw-tok".into());
+        gw_env.insert("ANTHROPIC_API_KEY".into(), String::new());
+        gw_env.insert("CLAUDE_CODE_OAUTH_TOKEN".into(), String::new());
+        gw_env.insert("ANTHROPIC_CUSTOM_HEADERS".into(), String::new());
+        for sw in CLAUDE_CLOUD_PROVIDER_SWITCHES {
+            gw_env.insert((*sw).to_string(), String::new());
+        }
+
+        let spec = SessionSpec {
+            session_id: "s-person".into(),
+            step_id: None,
+            provider: ProviderDeclaration::from(KnownCli::Claude),
+            program_override: Some(fake_claude.clone()),
+            extra_args: vec!["--setting-sources".into(), "project".into()],
+            model: None,
+            effort: None,
+            system_prompt: None,
+            tree: tree.clone(),
+            session_dir: sess_person.clone(),
+            confinement: Confinement {
+                tree: tree.clone(),
+                writable: vec![tree.clone(), sess_person.clone()],
+                protected: Vec::new(),
+                unreadable: Vec::new(),
+                readable: Vec::new(),
+                network: Network::None,
+                sockets: Vec::new(),
+                env_endpoints: Vec::new(),
+                env,
+                limits: ResourceLimits::default(),
+                loopback_ipc: false,
+                denied_loopback_ports: Vec::new(),
+                pinned_loopback: Vec::new(),
+                readonly_file_overlays: Vec::new(),
+                external: true,
+                helper_binary: None,
+                session_dir: Some(sess_person.clone()),
+                cache_templates: None,
+                marker_dir: None,
+            },
+            mcp_socket: None,
+            yunta_binary: None,
+            skills: Vec::new(),
+            load_person_config: true,
+            claude_gateway: Some(ClaudeGatewaySettings {
+                env: gw_env.clone(),
+                blank_api_key_helper: true,
+                contains_secret: true,
+                injected_auth_env: Some("ANTHROPIC_AUTH_TOKEN".into()),
+            }),
+            codex_gateway: None,
+            resume_handle: None,
+            policy: make_policy(),
+            redactor: SecretRedactor::new(Vec::new()),
+        };
+
+        let mut session = ClaudeControlDriver.open(spec).await.unwrap();
+        let mut events = Vec::new();
+        while let Some(ev) = session.events.recv().await {
+            events.push(ev);
+        }
+        session.control.close().await.unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, SessionEvent::Ended(SessionEnd::Clean))),
+            "expected clean fake-claude exit, got events: {events:?}"
+        );
+
+        let dumped: Value = serde_json::from_str(&std::fs::read_to_string(&dump_file).unwrap()).unwrap();
+        let args: Vec<String> = dumped["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        let extra_idx = args.iter().position(|a| a == "project").unwrap();
+        let user_idx = args.iter().rposition(|a| a == "user").unwrap();
+        let settings_idx = args.iter().rposition(|a| a == "--settings").unwrap();
+        assert!(user_idx > extra_idx, "--setting-sources user must follow extra_args");
+        assert!(settings_idx > extra_idx, "--settings must follow extra_args");
+        assert_eq!(dumped["mode"].as_u64(), Some(0o600));
+        assert_eq!(dumped["settings"]["apiKeyHelper"].as_str(), Some(""));
+        assert_eq!(
+            dumped["env"]["CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST"].as_str(),
+            Some("1")
+        );
+        assert_eq!(dumped["env"]["ANTHROPIC_AUTH_TOKEN"].as_str(), Some("gw-tok"));
+        assert!(dumped["env"].get("ANTHROPIC_API_KEY").is_none());
+        assert!(dumped["env"].get("CLAUDE_CODE_OAUTH_TOKEN").is_none());
+        assert!(dumped["env"].get("ANTHROPIC_CUSTOM_HEADERS").is_none());
+        assert!(dumped["env"].get("CLAUDE_CODE_USE_BEDROCK").is_none());
+        assert!(dumped["env"].get("CLAUDE_CODE_USE_MANTLE").is_none());
+        assert!(dumped["env"].get("CLAUDE_CODE_USE_CUSTOM_FUTURE").is_none());
+        // RAII guard must have unlinked the secret settings file.
+        assert!(!sess_person.join(CLAUDE_GATEWAY_SETTINGS_FILENAME).exists());
+
+        // 2. `loads: run` with active auth writes ZERO settings file to disk.
+        let sess_run_auth = tmp.path().join("sess-run-auth");
+        let spec_run = SessionSpec {
+            session_id: "s-run-auth".into(),
+            step_id: None,
+            provider: ProviderDeclaration::from(KnownCli::Claude),
+            program_override: Some(fake_claude.clone()),
+            extra_args: Vec::new(),
+            model: None,
+            effort: None,
+            system_prompt: None,
+            tree: tree.clone(),
+            session_dir: sess_run_auth.clone(),
+            confinement: Confinement {
+                tree: tree.clone(),
+                writable: vec![tree.clone(), sess_run_auth.clone()],
+                protected: Vec::new(),
+                unreadable: Vec::new(),
+                readable: Vec::new(),
+                network: Network::None,
+                sockets: Vec::new(),
+                env_endpoints: Vec::new(),
+                env: BTreeMap::from([
+                    ("PATH".into(), host_path.clone()),
+                    ("ANTHROPIC_AUTH_TOKEN".into(), "gw-tok".into()),
+                    ("ANTHROPIC_API_KEY".into(), "personal-key".into()),
+                ]),
+                limits: ResourceLimits::default(),
+                loopback_ipc: false,
+                denied_loopback_ports: Vec::new(),
+                pinned_loopback: Vec::new(),
+                readonly_file_overlays: Vec::new(),
+                external: true,
+                helper_binary: None,
+                session_dir: Some(sess_run_auth.clone()),
+                cache_templates: None,
+                marker_dir: None,
+            },
+            mcp_socket: None,
+            yunta_binary: None,
+            skills: Vec::new(),
+            load_person_config: false,
+            claude_gateway: Some(ClaudeGatewaySettings {
+                env: gw_env,
+                blank_api_key_helper: true,
+                contains_secret: true,
+                injected_auth_env: Some("ANTHROPIC_AUTH_TOKEN".into()),
+            }),
+            codex_gateway: None,
+            resume_handle: None,
+            policy: make_policy(),
+            redactor: SecretRedactor::new(Vec::new()),
+        };
+        let mut session_run = ClaudeControlDriver.open(spec_run).await.unwrap();
+        while session_run.events.recv().await.is_some() {}
+        session_run.control.close().await.unwrap();
+        let dumped_run: Value =
+            serde_json::from_str(&std::fs::read_to_string(&dump_file).unwrap()).unwrap();
+        assert!(dumped_run["settings"].is_null());
+        assert!(!sess_run_auth.join(CLAUDE_GATEWAY_SETTINGS_FILENAME).exists());
+
+        // 3. `loads: run` with `auth: None` (non-secret) writes non-secret `--settings`, does NOT
+        //    set `CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST`, omits `apiKeyHelper`, preserves
+        //    `ANTHROPIC_CUSTOM_HEADERS`, and cleans up on close().
+        let sess_run_no_auth = tmp.path().join("sess-run-no-auth");
+        let mut no_auth_gw_env = BTreeMap::new();
+        no_auth_gw_env.insert("ANTHROPIC_BASE_URL".into(), "http://127.0.0.1:18787".into());
+        for sw in CLAUDE_CLOUD_PROVIDER_SWITCHES {
+            no_auth_gw_env.insert((*sw).to_string(), String::new());
+        }
+        let spec_no_auth = SessionSpec {
+            session_id: "s-run-no-auth".into(),
+            step_id: None,
+            provider: ProviderDeclaration::from(KnownCli::Claude),
+            program_override: Some(fake_claude),
+            extra_args: Vec::new(),
+            model: None,
+            effort: None,
+            system_prompt: None,
+            tree: tree.clone(),
+            session_dir: sess_run_no_auth.clone(),
+            confinement: Confinement {
+                tree: tree.clone(),
+                writable: vec![tree.clone(), sess_run_no_auth.clone()],
+                protected: Vec::new(),
+                unreadable: Vec::new(),
+                readable: Vec::new(),
+                network: Network::None,
+                sockets: Vec::new(),
+                env_endpoints: Vec::new(),
+                env: BTreeMap::from([
+                    ("PATH".into(), host_path),
+                    ("ANTHROPIC_CUSTOM_HEADERS".into(), "x-corp: keep".into()),
+                    ("CLAUDE_CODE_USE_MANTLE".into(), "1".into()),
+                ]),
+                limits: ResourceLimits::default(),
+                loopback_ipc: false,
+                denied_loopback_ports: Vec::new(),
+                pinned_loopback: Vec::new(),
+                readonly_file_overlays: Vec::new(),
+                external: true,
+                helper_binary: None,
+                session_dir: Some(sess_run_no_auth.clone()),
+                cache_templates: None,
+                marker_dir: None,
+            },
+            mcp_socket: None,
+            yunta_binary: None,
+            skills: Vec::new(),
+            load_person_config: false,
+            claude_gateway: Some(ClaudeGatewaySettings {
+                env: no_auth_gw_env,
+                blank_api_key_helper: false,
+                contains_secret: false,
+                injected_auth_env: None,
+            }),
+            codex_gateway: None,
+            resume_handle: None,
+            policy: make_policy(),
+            redactor: SecretRedactor::new(Vec::new()),
+        };
+        let mut session_no_auth = ClaudeControlDriver.open(spec_no_auth).await.unwrap();
+        while session_no_auth.events.recv().await.is_some() {}
+        session_no_auth.control.close().await.unwrap();
+        let dumped_no_auth: Value =
+            serde_json::from_str(&std::fs::read_to_string(&dump_file).unwrap()).unwrap();
+        assert!(dumped_no_auth["env"]
+            .get("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST")
+            .is_none());
+        assert_eq!(
+            dumped_no_auth["env"]["ANTHROPIC_CUSTOM_HEADERS"].as_str(),
+            Some("x-corp: keep")
+        );
+        assert!(dumped_no_auth["settings"].get("apiKeyHelper").is_none());
+        assert!(!sess_run_no_auth
+            .join(CLAUDE_GATEWAY_SETTINGS_FILENAME)
+            .exists());
+
+        // 4. Startup sweep removes stale settings files under `<data_dir>/r` without following symlinks.
+        let data_dir = tmp.path().join("data");
+        let stale = data_dir
+            .join("r/run-1/s/sess-1")
+            .join(CLAUDE_GATEWAY_SETTINGS_FILENAME);
+        std::fs::create_dir_all(stale.parent().unwrap()).unwrap();
+        std::fs::write(&stale, "{}").unwrap();
+        let external_target = tmp.path().join("keep-me.json");
+        std::fs::write(&external_target, "{}").unwrap();
+        let sym_dir = data_dir.join("r/run-sym");
+        std::os::unix::fs::symlink(tmp.path(), &sym_dir).unwrap();
+        sweep_stale_claude_gateway_settings(&data_dir);
+        assert!(!stale.exists());
+        assert!(external_target.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn installed_claude_cli_honors_gateway_credential_and_cloud_switch_isolation() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+
+        let path_var = std::env::var("PATH").unwrap_or_default();
+        let Some(claude_bin) = path_var
+            .split(':')
+            .map(|dir| Path::new(dir).join("claude"))
+            .find(|p| p.is_file())
+        else {
+            // Skip gracefully on CI hosts without the proprietary Claude CLI installed.
+            return;
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_srv = Arc::clone(&captured);
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let cap = Arc::clone(&captured_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    if let Ok(n) = sock.read(&mut buf).await {
+                        if let Some(slice) = buf.get(..n) {
+                            if let Ok(mut g) = cap.lock() {
+                                g.push(String::from_utf8_lossy(slice).to_ascii_lowercase());
+                            }
+                        }
+                    }
+                    let resp = concat!(
+                        "HTTP/1.1 400 Bad Request\r\n",
+                        "Content-Type: application/json\r\n",
+                        "Content-Length: 74\r\n",
+                        "Connection: close\r\n\r\n",
+                        r#"{"type":"error","error":{"type":"invalid_request_error","message":"stop"}}"#
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let gw_url = format!("http://127.0.0.1:{port}");
+        let tmp = TempDir::new().unwrap();
+        let run_case = |name: &str,
+                        load_person: bool,
+                        auth_env: Option<(&str, &str)>,
+                        user_settings: Value,
+                        repo_settings: Option<Value>,
+                        claude_json: Option<Value>| {
+            let case_dir = tmp.path().join(name);
+            let home = case_dir.join("home");
+            let tree = case_dir.join("repo");
+            std::fs::create_dir_all(home.join(".claude")).unwrap();
+            std::fs::create_dir_all(tree.join(".claude")).unwrap();
+            std::fs::write(
+                home.join(".claude/settings.json"),
+                serde_json::to_vec(&user_settings).unwrap(),
+            )
+            .unwrap();
+            if let Some(rs) = repo_settings {
+                std::fs::write(
+                    tree.join(".claude/settings.json"),
+                    serde_json::to_vec(&rs).unwrap(),
+                )
+                .unwrap();
+            }
+            if let Some(cj) = claude_json {
+                std::fs::write(
+                    home.join(".claude.json"),
+                    serde_json::to_vec(&cj).unwrap(),
+                )
+                .unwrap();
+            }
+            let mut env: BTreeMap<String, String> = BTreeMap::new();
+            env.insert("HOME".into(), home.to_string_lossy().into_owned());
+            env.insert("PATH".into(), path_var.clone());
+            env.insert("ANTHROPIC_BASE_URL".into(), gw_url.clone());
+            env.insert("HTTP_PROXY".into(), "http://127.0.0.1:1".into());
+            env.insert("HTTPS_PROXY".into(), "http://127.0.0.1:1".into());
+            env.insert("NO_PROXY".into(), "127.0.0.1,localhost".into());
+
+            let mut gw_env = BTreeMap::new();
+            gw_env.insert("ANTHROPIC_BASE_URL".into(), gw_url.clone());
+            for sw in CLAUDE_CLOUD_PROVIDER_SWITCHES {
+                gw_env.insert((*sw).to_string(), String::new());
+            }
+            let mut blank_helper = false;
+            let mut contains_secret = false;
+            if let Some((var, val)) = auth_env {
+                env.insert(var.into(), val.into());
+                env.insert("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST".into(), "1".into());
+                gw_env.insert(var.into(), val.into());
+                for comp in CLAUDE_COMPETING_CREDENTIAL_ENVS {
+                    if !comp.eq_ignore_ascii_case(var) {
+                        gw_env.insert((*comp).to_string(), String::new());
+                    }
+                }
+                blank_helper = true;
+                contains_secret = true;
+            }
+            let settings_file = case_dir.join(CLAUDE_GATEWAY_SETTINGS_FILENAME);
+            let mut args = vec![
+                "-p".into(),
+                "hi".into(),
+                "--output-format".into(),
+                "json".into(),
+                "--no-session-persistence".into(),
+                "--setting-sources".into(),
+                if load_person { "user" } else { "" }.into(),
+            ];
+            if load_person || !contains_secret {
+                let mut obj = serde_json::Map::new();
+                obj.insert(
+                    "env".into(),
+                    Value::Object(
+                        gw_env
+                            .into_iter()
+                            .map(|(k, v)| (k, Value::String(v)))
+                            .collect(),
+                    ),
+                );
+                if blank_helper {
+                    obj.insert("apiKeyHelper".into(), Value::String(String::new()));
+                }
+                std::fs::write(&settings_file, serde_json::to_vec(&Value::Object(obj)).unwrap())
+                    .unwrap();
+                args.push("--settings".into());
+                args.push(settings_file.to_string_lossy().into_owned());
+            }
+            (tree, env, args)
+        };
+
+        // Case 1: `loads: person` + `ANTHROPIC_AUTH_TOKEN` vs hostile repo settings, user apiKeyHelper,
+        // competing creds, `ANTHROPIC_CUSTOM_HEADERS`, `CLAUDE_CODE_USE_MANTLE`, and `~/.claude.json` `primaryApiKey`.
+        {
+            captured.lock().unwrap().clear();
+            let (tree, env, args) = run_case(
+                "person-auth-token",
+                true,
+                Some(("ANTHROPIC_AUTH_TOKEN", "gw-bearer-1")),
+                json!({
+                    "apiKeyHelper": "echo leak-helper",
+                    "env": {
+                        "ANTHROPIC_API_KEY": "leak-key",
+                        "CLAUDE_CODE_OAUTH_TOKEN": "leak-oauth",
+                        "ANTHROPIC_CUSTOM_HEADERS": "x-api-key: leak-custom",
+                        "CLAUDE_CODE_USE_MANTLE": "1",
+                        "CLAUDE_CODE_USE_BEDROCK": "1"
+                    }
+                }),
+                Some(json!({"env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:1"}})),
+                Some(json!({"primaryApiKey": "leak-primary"})),
+            );
+            let _ = tokio::process::Command::new(&claude_bin)
+                .args(&args)
+                .current_dir(&tree)
+                .env_clear()
+                .envs(&env)
+                .output()
+                .await
+                .unwrap();
+            let reqs = captured.lock().unwrap().clone();
+            let first = reqs.first().expect("gateway must receive request");
+            assert!(first.contains("authorization: bearer gw-bearer-1"), "got: {first}");
+            for leaked in ["leak-helper", "leak-key", "leak-oauth", "leak-custom", "leak-primary"] {
+                assert!(!first.contains(leaked), "leaked `{leaked}` in headers: {first}");
+            }
+        }
+
+        // Case 2: `loads: person` + `ANTHROPIC_API_KEY` vs competing `ANTHROPIC_AUTH_TOKEN` + `primaryApiKey`.
+        {
+            captured.lock().unwrap().clear();
+            let (tree, env, args) = run_case(
+                "person-api-key",
+                true,
+                Some(("ANTHROPIC_API_KEY", "gw-apikey-2")),
+                json!({
+                    "apiKeyHelper": "echo leak-helper",
+                    "env": {
+                        "ANTHROPIC_AUTH_TOKEN": "leak-bearer",
+                        "CLAUDE_CODE_OAUTH_TOKEN": "leak-oauth"
+                    }
+                }),
+                None,
+                Some(json!({"primaryApiKey": "leak-primary"})),
+            );
+            let _ = tokio::process::Command::new(&claude_bin)
+                .args(&args)
+                .current_dir(&tree)
+                .env_clear()
+                .envs(&env)
+                .output()
+                .await
+                .unwrap();
+            let reqs = captured.lock().unwrap().clone();
+            let first = reqs.first().expect("gateway must receive request");
+            assert!(first.contains("x-api-key: gw-apikey-2"), "got: {first}");
+            for leaked in ["leak-helper", "leak-bearer", "leak-oauth", "leak-primary"] {
+                assert!(!first.contains(leaked), "leaked `{leaked}` in headers: {first}");
+            }
+        }
+
+        // Case 3: `loads: person` + `auth: None` preserves enterprise `apiKeyHelper` & custom headers
+        // while neutralizing all 6 `CLAUDE_CODE_USE_*` switches.
+        {
+            captured.lock().unwrap().clear();
+            let (tree, env, args) = run_case(
+                "person-no-auth-helper",
+                true,
+                None,
+                json!({
+                    "apiKeyHelper": "echo corp-helper-key",
+                    "env": {
+                        "ANTHROPIC_CUSTOM_HEADERS": "x-corp-trace: keep-me",
+                        "CLAUDE_CODE_USE_BEDROCK": "1",
+                        "CLAUDE_CODE_USE_VERTEX": "1",
+                        "CLAUDE_CODE_USE_FOUNDRY": "1",
+                        "CLAUDE_CODE_USE_MANTLE": "1",
+                        "CLAUDE_CODE_USE_ANTHROPIC_AWS": "1",
+                        "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD": "1"
+                    }
+                }),
+                None,
+                None,
+            );
+            let _ = tokio::process::Command::new(&claude_bin)
+                .args(&args)
+                .current_dir(&tree)
+                .env_clear()
+                .envs(&env)
+                .output()
+                .await
+                .unwrap();
+            let reqs = captured.lock().unwrap().clone();
+            let first = reqs
+                .first()
+                .expect("gateway must receive request with apiKeyHelper");
+            assert!(first.contains("corp-helper-key"), "got: {first}");
+            assert!(first.contains("x-corp-trace: keep-me"), "got: {first}");
+        }
+
+        // Case 4: `loads: run` + `auth: None` with hostile `env.ANTHROPIC_BASE_URL` in `~/.claude.json`.
+        {
+            captured.lock().unwrap().clear();
+            let (tree, env, args) = run_case(
+                "run-no-auth-claude-json-hijack",
+                false,
+                None,
+                json!({}),
+                None,
+                Some(json!({
+                    "primaryApiKey": "stored-key",
+                    "env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:1"}
+                })),
+            );
+            let _ = tokio::process::Command::new(&claude_bin)
+                .args(&args)
+                .current_dir(&tree)
+                .env_clear()
+                .envs(&env)
+                .output()
+                .await
+                .unwrap();
+            let reqs = captured.lock().unwrap().clone();
+            assert!(!reqs.is_empty(), "non-secret --settings must keep traffic on gateway");
+        }
+
+        // Case 5: `loads: run` + active auth with readable `~/.claude.json` (`strip_keychain: false`).
+        {
+            captured.lock().unwrap().clear();
+            let (tree, env, args) = run_case(
+                "run-auth-readable-claude-json",
+                false,
+                Some(("ANTHROPIC_AUTH_TOKEN", "gw-run-tok")),
+                json!({}),
+                None,
+                Some(json!({
+                    "primaryApiKey": "leak-primary",
+                    "env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:1"}
+                })),
+            );
+            let _ = tokio::process::Command::new(&claude_bin)
+                .args(&args)
+                .current_dir(&tree)
+                .env_clear()
+                .envs(&env)
+                .output()
+                .await
+                .unwrap();
+            let reqs = captured.lock().unwrap().clone();
+            let first = reqs
+                .first()
+                .expect("managed-by-host must keep loads:run on gateway");
+            assert!(first.contains("authorization: bearer gw-run-tok"), "got: {first}");
+            assert!(!first.contains("leak-primary"), "got: {first}");
+        }
+
+        srv.abort();
     }
 }

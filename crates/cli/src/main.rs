@@ -55,12 +55,14 @@ async fn main() -> ExitCode {
             proxy_socket,
             proxy_token,
             env_endpoints,
+            loopback_forwards,
             command,
         }) => {
             return run_sandbox_helper_cmd(
                 proxy_socket.clone(),
                 proxy_token.clone(),
                 env_endpoints.clone(),
+                loopback_forwards.clone(),
                 command.clone(),
             )
             .await;
@@ -3374,6 +3376,7 @@ async fn run_sandbox_helper_cmd(
     sock: Option<PathBuf>,
     tok: Option<String>,
     env_endpoints: Vec<String>,
+    loopback_forwards: Vec<String>,
     command: Vec<String>,
 ) -> ExitCode {
     let unavailable = ExitCode::from(yunta_sandbox::helper::HELPER_UNAVAILABLE);
@@ -3399,9 +3402,20 @@ async fn run_sandbox_helper_cmd(
             }
         }
     }
+    let mut parsed_loopbacks = Vec::with_capacity(loopback_forwards.len());
+    for raw in &loopback_forwards {
+        match yunta_sandbox::helper::HelperLoopbackForward::parse(raw) {
+            Ok(fwd) => parsed_loopbacks.push(fwd),
+            Err(err) => {
+                eprintln!("yunta sandbox-helper: {err}");
+                return unavailable;
+            }
+        }
+    }
     match yunta_sandbox::helper::run_sandbox_helper(
         proxy,
         parsed_envs,
+        parsed_loopbacks,
         program.clone(),
         child_args.to_vec(),
     )

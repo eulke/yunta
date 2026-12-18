@@ -5547,6 +5547,7 @@ impl Engine {
                             policy: self.active_policy(),
                             gateway_host: gateway_host.clone(),
                             upstream_proxy: upstream_proxy.clone(),
+                            gateway: None,
                         })
                         .await;
                         self.model_discovery_cache

@@ -818,6 +818,8 @@ fn build_command_confinement_with_home(
         },
         loopback_ipc: false,
         denied_loopback_ports: Vec::new(),
+        pinned_loopback: Vec::new(),
+        readonly_file_overlays: Vec::new(),
         session_dir: Some(input.session_dir.to_path_buf()),
         cache_templates: Some(CacheTemplates::Command(
             input.data_dir.join("cache-templates"),
@@ -1015,6 +1017,8 @@ fn build_session_confinement_with_home(
         },
         loopback_ipc: input.declaration.loopback_ipc,
         denied_loopback_ports: Vec::new(),
+        pinned_loopback: Vec::new(),
+        readonly_file_overlays: Vec::new(),
         session_dir: Some(input.session_dir.to_path_buf()),
         cache_templates: Some(CacheTemplates::Session(
             input.data_dir.join("cache-templates"),

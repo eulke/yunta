@@ -41,12 +41,46 @@ impl HelperEnvEndpoint {
     }
 }
 
-/// Runs the loopback-to-Unix-socket proxy and ephemeral-environment bridges inside
-/// `--unshare-net` and launches `child_program`.
+/// One fixed loopback TCP port forwarder specification passed to `sandbox-helper`
+/// (`--loopback-forward <PORT>=<SOCKET_PATH>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HelperLoopbackForward {
+    pub port: u16,
+    pub socket_path: PathBuf,
+}
+
+impl HelperLoopbackForward {
+    /// Parses a `<PORT>=<SOCKET_PATH>` CLI argument into a [`HelperLoopbackForward`].
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let Some((port_str, path)) = raw.split_once('=') else {
+            return Err(format!(
+                "invalid `--loopback-forward` `{raw}`; expected `<PORT>=<SOCKET_PATH>`"
+            ));
+        };
+        let port: u16 = port_str
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid `--loopback-forward` port `{port_str}`"))?;
+        let path = path.trim();
+        if port == 0 || path.is_empty() {
+            return Err(format!(
+                "invalid `--loopback-forward` `{raw}`; port must be 1..=65535 and socket path must be non-empty"
+            ));
+        }
+        Ok(Self {
+            port,
+            socket_path: PathBuf::from(path),
+        })
+    }
+}
+
+/// Runs the loopback-to-Unix-socket proxy, pinned loopback gateway, and ephemeral-environment
+/// bridges inside `--unshare-net` and launches `child_program`.
 #[cfg(unix)]
 pub async fn run_sandbox_helper(
     proxy: Option<(PathBuf, String)>,
     env_endpoints: Vec<HelperEnvEndpoint>,
+    loopback_forwards: Vec<HelperLoopbackForward>,
     child_program: String,
     child_args: Vec<String>,
 ) -> Result<ExitCode, String> {
@@ -77,6 +111,7 @@ pub async fn run_sandbox_helper(
     let res = run_sandbox_helper_with_signals(
         proxy,
         env_endpoints,
+        loopback_forwards,
         child_program,
         child_args,
         term_rx,
@@ -96,6 +131,7 @@ pub async fn run_sandbox_helper(
 async fn run_sandbox_helper_with_signals(
     proxy: Option<(PathBuf, String)>,
     env_endpoints: Vec<HelperEnvEndpoint>,
+    loopback_forwards: Vec<HelperLoopbackForward>,
     child_program: String,
     child_args: Vec<String>,
     mut on_sigterm: tokio::sync::mpsc::Receiver<()>,
@@ -107,6 +143,51 @@ async fn run_sandbox_helper_with_signals(
     let mut forwarders = Vec::new();
     let mut cmd = Command::new(&child_program);
     cmd.args(&child_args);
+
+    // Bind fixed `--loopback-forward` ports FIRST before any ephemeral `127.0.0.1:0` proxy or
+    // environment listener so the kernel cannot assign a fixed gateway port to an ephemeral bind.
+    for fwd in loopback_forwards {
+        let listener_v4 = TcpListener::bind(("127.0.0.1", fwd.port))
+            .await
+            .map_err(|e| {
+                format!(
+                    "sandbox-helper cannot bind pinned loopback port 127.0.0.1:{}: {e}",
+                    fwd.port
+                )
+            })?;
+        let sock_v4 = fwd.socket_path.clone();
+        forwarders.push(tokio::spawn(async move {
+            loop {
+                let Ok((mut tcp, _)) = listener_v4.accept().await else {
+                    break;
+                };
+                let sock_c = sock_v4.clone();
+                tokio::spawn(async move {
+                    if let Ok(mut unix) = UnixStream::connect(&sock_c).await {
+                        // best-effort: connection closes cleanly on EOF.
+                        let _ = tokio::io::copy_bidirectional(&mut tcp, &mut unix).await;
+                    }
+                });
+            }
+        }));
+        if let Ok(listener_v6) = TcpListener::bind(("::1", fwd.port)).await {
+            let sock_v6 = fwd.socket_path.clone();
+            forwarders.push(tokio::spawn(async move {
+                loop {
+                    let Ok((mut tcp, _)) = listener_v6.accept().await else {
+                        break;
+                    };
+                    let sock_c = sock_v6.clone();
+                    tokio::spawn(async move {
+                        if let Ok(mut unix) = UnixStream::connect(&sock_c).await {
+                            // best-effort: connection closes cleanly on EOF.
+                            let _ = tokio::io::copy_bidirectional(&mut tcp, &mut unix).await;
+                        }
+                    });
+                }
+            }));
+        }
+    }
 
     if let Some((proxy_socket, proxy_token)) = proxy {
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -275,8 +356,43 @@ assert s.recv(2) == b"OK"
                 service: "postgres".to_string(),
                 socket_path: sock_path,
             }],
+            Vec::new(),
             "/bin/sh".to_string(),
             vec!["-c".to_string(), script.to_string()],
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn loopback_forward_binds_fixed_port_and_bridges_to_unix_socket() {
+        let tmp = TempDir::new().unwrap();
+        let sock_path = tmp.path().join("gw.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4];
+            conn.read_exact(&mut buf).await.unwrap();
+            conn.write_all(b"PONG").await.unwrap();
+        });
+        let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let script = format!(
+            "python3 -c 'import socket; s=socket.create_connection((\"127.0.0.1\", {port})); s.sendall(b\"PING\"); assert s.recv(4)==b\"PONG\"'"
+        );
+        let code = run_sandbox_helper(
+            None,
+            Vec::new(),
+            vec![HelperLoopbackForward {
+                port,
+                socket_path: sock_path,
+            }],
+            "/bin/sh".to_string(),
+            vec!["-c".to_string(), script],
         )
         .await
         .unwrap();
@@ -288,6 +404,7 @@ assert s.recv(2) == b"OK"
     async fn interrupted_child_has_no_failure_evidence() {
         let outcome = run_sandbox_helper(
             None,
+            Vec::new(),
             Vec::new(),
             "/bin/sh".into(),
             vec!["-c".into(), "kill -TERM $$".into()],
@@ -323,6 +440,7 @@ assert s.recv(2) == b"OK"
         );
         let code = run_sandbox_helper_with_signals(
             None,
+            Vec::new(),
             Vec::new(),
             "python3".to_string(),
             vec!["-c".to_string(), py_code],

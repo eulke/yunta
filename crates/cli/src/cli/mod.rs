@@ -550,6 +550,9 @@ pub enum Command {
         /// Ephemeral environment Unix-socket forwarders (`<SERVICE>=<SOCKET_PATH>`).
         #[arg(long = "env-endpoint", value_name = "SERVICE=PATH")]
         env_endpoints: Vec<String>,
+        /// Fixed loopback gateway forwarders (`<PORT>=<SOCKET_PATH>`).
+        #[arg(long = "loopback-forward", value_name = "PORT=PATH")]
+        loopback_forwards: Vec<String>,
         /// Confined child command and arguments.
         #[arg(last = true, required = true)]
         command: Vec<String>,

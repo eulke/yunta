@@ -3119,6 +3119,8 @@ async fn run_assigned_session(
                 yunta_binary: helper_bin,
                 skills: inv.skills.clone(),
                 load_person_config: inv.load_person_config,
+                claude_gateway: None,
+                codex_gateway: None,
                 resume_handle: resume_handle.clone(),
                 policy: Arc::clone(&policy) as Arc<dyn PolicyBroker>,
                 redactor: session_redactor.clone(),

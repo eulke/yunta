@@ -588,6 +588,208 @@ pub fn resolve_secret_source(source: &SecretSource) -> Result<String, String> {
     }
 }
 
+/// Maximum stderr bytes retained from a failing `exec` host source helper (`4 KiB`).
+const MAX_EXEC_SOURCE_STDERR_BYTES: usize = 4 * 1024;
+
+/// Chunk size for draining child `stderr` to EOF without deadlocking on full pipes (`1 KiB`).
+const EXEC_SOURCE_STDERR_CHUNK_BYTES: usize = 1024;
+
+/// Resolves a host-side [`SecretSource`] (`env`, `file`, or `exec`) asynchronously with strict
+/// timeout and byte limits, without leaking `stdout` in error messages.
+///
+/// - `File` expands `~/` via [`expand_tilde`], opens with `O_NONBLOCK` on Unix (following
+///   Kubernetes Secret and dotfile symlinks while rejecting FIFOs without blocking), verifies
+///   a regular file, and enforces `max_bytes`.
+/// - `Exec` spawns `tokio::process::Command` with `kill_on_drop(true)`, reads `stdout` bounded
+///   to `max_bytes + 1` (aborting immediately on overflow), and drains `stderr` to EOF while
+///   retaining at most [`MAX_EXEC_SOURCE_STDERR_BYTES`].
+pub async fn resolve_source_bounded_async(
+    source: &SecretSource,
+    timeout: std::time::Duration,
+    max_bytes: usize,
+) -> Result<String, String> {
+    match source {
+        SecretSource::Env(name) => {
+            let val = std::env::var(name)
+                .map_err(|_| format!("environment variable `{name}` is not set"))?;
+            if val.len() > max_bytes {
+                return Err(format!(
+                    "environment variable `{name}` exceeds maximum size of {max_bytes} bytes"
+                ));
+            }
+            let trimmed = val.trim().to_string();
+            if trimmed.is_empty() {
+                return Err(format!("environment variable `{name}` is empty"));
+            }
+            Ok(trimmed)
+        }
+        SecretSource::File(path) => {
+            let expanded = expand_tilde(path);
+            let display_path = expanded.display().to_string();
+            let fut = tokio::task::spawn_blocking(move || read_bounded_regular_file(&expanded, max_bytes));
+            match tokio::time::timeout(timeout, fut).await {
+                Ok(Ok(res)) => res,
+                Ok(Err(join_err)) => Err(format!(
+                    "host source file task `{display_path}` failed: {join_err}"
+                )),
+                Err(_) => Err(format!(
+                    "timed out reading host source file `{display_path}` after {} ms",
+                    timeout.as_millis()
+                )),
+            }
+        }
+        SecretSource::Exec(argv) => {
+            use std::process::Stdio;
+            use tokio::io::AsyncReadExt as _;
+
+            let Some((prog, args)) = argv.split_first() else {
+                return Err("host source `exec` command is empty".to_string());
+            };
+            let prog_name = prog.clone();
+            let mut cmd = tokio::process::Command::new(prog);
+            cmd.args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            let mut child = cmd
+                .spawn()
+                .map_err(|e| format!("cannot execute host source helper `{prog_name}`: {e}"))?;
+            let stdout_pipe = child
+                .stdout
+                .take()
+                .ok_or_else(|| format!("host source helper `{prog_name}` missing stdout pipe"))?;
+            let stderr_pipe = child
+                .stderr
+                .take()
+                .ok_or_else(|| format!("host source helper `{prog_name}` missing stderr pipe"))?;
+
+            let run = async move {
+                let read_stdout = async move {
+                    let mut buf = Vec::new();
+                    let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX).saturating_add(1);
+                    stdout_pipe
+                        .take(limit)
+                        .read_to_end(&mut buf)
+                        .await
+                        .map_err(|e| {
+                            format!("failed reading stdout from host source helper `{prog_name}`: {e}")
+                        })?;
+                    if buf.len() > max_bytes {
+                        return Err(format!(
+                            "host source helper `{prog_name}` output exceeds maximum size of {max_bytes} bytes"
+                        ));
+                    }
+                    Ok::<Vec<u8>, String>(buf)
+                };
+
+                let drain_stderr = async move {
+                    let mut reader = stderr_pipe;
+                    let mut kept = Vec::new();
+                    let mut chunk = [0u8; EXEC_SOURCE_STDERR_CHUNK_BYTES];
+                    loop {
+                        match reader.read(&mut chunk).await {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                if kept.len() < MAX_EXEC_SOURCE_STDERR_BYTES {
+                                    let room = MAX_EXEC_SOURCE_STDERR_BYTES - kept.len();
+                                    let take = n.min(room);
+                                    if let Some(slice) = chunk.get(..take) {
+                                    kept.extend_from_slice(slice);
+                                }
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    Ok::<Vec<u8>, String>(kept)
+                };
+
+                let (stdout_bytes, stderr_bytes) = tokio::try_join!(read_stdout, drain_stderr)?;
+                let status = child
+                    .wait()
+                    .await
+                    .map_err(|e| format!("failed waiting on host source helper `{prog}`: {e}"))?;
+                if !status.success() {
+                    let status_label = status
+                        .code()
+                        .map_or_else(|| "signal".to_string(), |c| c.to_string());
+                    let err_preview = String::from_utf8_lossy(&stderr_bytes);
+                    let trimmed_err = err_preview.trim();
+                    if trimmed_err.is_empty() {
+                        return Err(format!(
+                            "host source helper `{prog}` exited with status {status_label}"
+                        ));
+                    }
+                    return Err(format!(
+                        "host source helper `{prog}` exited with status {status_label}: {trimmed_err}"
+                    ));
+                }
+                let text = String::from_utf8(stdout_bytes).map_err(|_| {
+                    format!("host source helper `{prog}` produced non-UTF-8 output")
+                })?;
+                let val = text.trim().to_string();
+                if val.is_empty() {
+                    return Err(format!("host source helper `{prog}` produced empty output"));
+                }
+                Ok(val)
+            };
+
+            match tokio::time::timeout(timeout, run).await {
+                Ok(res) => res,
+                Err(_) => Err(format!(
+                    "host source helper `{prog}` timed out after {} ms",
+                    timeout.as_millis()
+                )),
+            }
+        }
+    }
+}
+
+fn read_bounded_regular_file(path: &Path, max_bytes: usize) -> Result<String, String> {
+    use std::io::Read as _;
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // Use O_NONBLOCK without O_NOFOLLOW so Kubernetes Secret and dotfile symlinks work while
+        // FIFOs fail immediately instead of blocking the worker thread.
+        opts.custom_flags(nix::fcntl::OFlag::O_NONBLOCK.bits());
+    }
+    let file = opts
+        .open(path)
+        .map_err(|e| format!("cannot open host source file `{}`: {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("cannot stat host source file `{}`: {e}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "host source file `{}` is not a regular file",
+            path.display()
+        ));
+    }
+    let mut buf = Vec::new();
+    let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX).saturating_add(1);
+    file.take(limit)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("cannot read host source file `{}`: {e}", path.display()))?;
+    if buf.len() > max_bytes {
+        return Err(format!(
+            "host source file `{}` exceeds maximum size of {max_bytes} bytes",
+            path.display()
+        ));
+    }
+    let text = String::from_utf8(buf)
+        .map_err(|_| format!("host source file `{}` is not valid UTF-8", path.display()))?;
+    let val = text.trim().to_string();
+    if val.is_empty() {
+        return Err(format!("host source file `{}` is empty", path.display()));
+    }
+    Ok(val)
+}
+
 fn expand_tilde(raw: &str) -> PathBuf {
     let expanded = shellexpand::tilde_with_context(raw, || {
         directories::BaseDirs::new().and_then(|dirs| dirs.home_dir().to_str().map(str::to_owned))
@@ -834,5 +1036,111 @@ mod tests {
             "greedy regex secret tail leaked after >4 KiB prose prefix"
         );
         assert!(out.ends_with(" tok=[REDACTED] tail"));
+    }
+
+    #[tokio::test]
+    async fn resolve_source_bounded_async_handles_files_symlinks_caps_chatty_stderr_and_timeouts() {
+        use std::time::Duration;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("secret.txt");
+        std::fs::write(&real, "  https://gw.corp.internal:8443 \n").unwrap();
+        let resolved = resolve_source_bounded_async(
+            &SecretSource::File(real.to_string_lossy().into_owned()),
+            Duration::from_secs(2),
+            128,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resolved, "https://gw.corp.internal:8443");
+
+        // Symlinked files (such as Kubernetes Secret mounts or dotfiles) stay readable.
+        #[cfg(unix)]
+        {
+            let link = tmp.path().join("k8s-secret-link");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            let sym_val = resolve_source_bounded_async(
+                &SecretSource::File(link.to_string_lossy().into_owned()),
+                Duration::from_secs(2),
+                128,
+            )
+            .await
+            .unwrap();
+            assert_eq!(sym_val, "https://gw.corp.internal:8443");
+        }
+
+        // Oversized file is rejected.
+        let big = tmp.path().join("big.txt");
+        std::fs::write(&big, "x".repeat(256)).unwrap();
+        assert!(resolve_source_bounded_async(
+            &SecretSource::File(big.to_string_lossy().into_owned()),
+            Duration::from_secs(2),
+            64,
+        )
+        .await
+        .unwrap_err()
+        .contains("exceeds maximum size"));
+
+        // Exec helper with > 64 KiB of stderr does not deadlock and returns stdout cleanly.
+        #[cfg(unix)]
+        {
+            let chatty = resolve_source_bounded_async(
+                &SecretSource::Exec(vec![
+                    "python3".into(),
+                    "-c".into(),
+                    "import sys; sys.stderr.write('e'*70000); sys.stderr.flush(); sys.stdout.write('ok-val\\n')".into(),
+                ]),
+                Duration::from_secs(5),
+                128,
+            )
+            .await
+            .unwrap();
+            assert_eq!(chatty, "ok-val");
+
+            // Oversized stdout aborts immediately without leaking stdout or hitting timeout.
+            let oversized_err = resolve_source_bounded_async(
+                &SecretSource::Exec(vec![
+                    "python3".into(),
+                    "-c".into(),
+                    "import sys; sys.stdout.write('SECRET_MARKER_' + 'a'*500); sys.stdout.flush()".into(),
+                ]),
+                Duration::from_secs(5),
+                64,
+            )
+            .await
+            .unwrap_err();
+            assert!(oversized_err.contains("exceeds maximum size"));
+            assert!(!oversized_err.contains("SECRET_MARKER_"));
+
+            // Failing helper never leaks stdout into error message.
+            let fail_err = resolve_source_bounded_async(
+                &SecretSource::Exec(vec![
+                    "python3".into(),
+                    "-c".into(),
+                    "import sys; sys.stdout.write('TOP_SECRET_VAL'); sys.stderr.write('boom'); sys.exit(3)".into(),
+                ]),
+                Duration::from_secs(5),
+                128,
+            )
+            .await
+            .unwrap_err();
+            assert!(fail_err.contains("boom"));
+            assert!(!fail_err.contains("TOP_SECRET_VAL"));
+
+            // FIFO fails fast via O_NONBLOCK instead of hanging.
+            let fifo = tmp.path().join("pipe.fifo");
+            nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+            let fifo_err = resolve_source_bounded_async(
+                &SecretSource::File(fifo.to_string_lossy().into_owned()),
+                Duration::from_secs(2),
+                128,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                fifo_err.contains("not a regular file") || fifo_err.contains("cannot open"),
+                "unexpected fifo error: {fifo_err}"
+            );
+        }
     }
 }

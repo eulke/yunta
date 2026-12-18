@@ -134,10 +134,16 @@ impl ProviderDeclaration {
         }
     }
 
-    /// Bind the same configured executable and egress hosts for status and launch.
-    pub fn resolve(id: &str, configured: Option<&yunta_domain::config::ProviderConfig>) -> Self {
+    /// Bind the same configured executable and egress hosts for status and launch, failing closed
+    /// on unknown provider identifiers instead of falling back to a default CLI.
+    pub fn resolve_checked(
+        id: &str,
+        configured: Option<&yunta_domain::config::ProviderConfig>,
+    ) -> Result<Self, String> {
         let Some(config) = configured else {
-            return KnownCli::lookup(id).unwrap_or(KnownCli::DEFAULT).into();
+            return KnownCli::lookup(id)
+                .map(Self::from)
+                .ok_or_else(|| format!("unknown provider `{id}`; configure it under `providers:` or use a built-in CLI"));
         };
         let mut decl = config
             .cli
@@ -155,7 +161,12 @@ impl ProviderDeclaration {
                 decl.hosts.push(host.clone());
             }
         }
-        decl
+        Ok(decl)
+    }
+
+    /// Bind the same configured executable and egress hosts for status and launch.
+    pub fn resolve(id: &str, configured: Option<&yunta_domain::config::ProviderConfig>) -> Self {
+        Self::resolve_checked(id, configured).unwrap_or_else(|_| KnownCli::DEFAULT.into())
     }
 }
 

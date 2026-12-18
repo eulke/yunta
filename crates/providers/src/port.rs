@@ -1,6 +1,7 @@
 //! Provider runtime port, session control handle, event stream, policy broker,
 //! and error classification shared by all protocol drivers.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -409,6 +410,30 @@ impl PolicyBroker for DefaultPolicyBroker {
     }
 }
 
+/// Driver-level Claude Code gateway isolation settings applied by `open_claude`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaudeGatewaySettings {
+    /// Environment overrides written into the session `--settings` JSON file when enabled.
+    pub env: BTreeMap<String, String>,
+    /// When `true` (active gateway `auth` or built-in gateway), emit top-level `"apiKeyHelper": ""`
+    /// and set `CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST=1`.
+    pub blank_api_key_helper: bool,
+    /// When `true`, `env` carries an authentication secret so `--settings` is omitted under `loads: run`.
+    pub contains_secret: bool,
+    /// Exact environment variable receiving the gateway credential (preserved when stripping competing vars).
+    pub injected_auth_env: Option<String>,
+}
+
+/// Driver-level Codex CLI `-c model_provider=...` gateway override applied by `open_codex`
+/// and confined Codex model discovery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodexGatewayOverride {
+    /// Deterministic TOML bare key (`yunta_gw_<12hex>` or `yunta_gw_builtin`).
+    pub provider_key: String,
+    pub base_url: String,
+    pub env_key: Option<String>,
+}
+
 /// Complete specification passed to [`ProviderRuntime::open`].
 pub struct SessionSpec {
     pub session_id: String,
@@ -431,6 +456,10 @@ pub struct SessionSpec {
     pub skills: Vec<SkillSpec>,
     /// When `true` (`loads: person`), allow the provider CLI to load personal settings alongside run skills.
     pub load_person_config: bool,
+    /// Optional Claude Code gateway isolation overrides applied when routing through a gateway.
+    pub claude_gateway: Option<ClaudeGatewaySettings>,
+    /// Optional Codex CLI `-c model_provider=...` gateway overrides applied when routing through a gateway.
+    pub codex_gateway: Option<CodexGatewayOverride>,
     pub resume_handle: Option<String>,
     pub policy: Arc<dyn PolicyBroker>,
     pub redactor: SecretRedactor,
