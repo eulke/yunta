@@ -2410,6 +2410,7 @@ nodes:
                 hosts: vec!["api.openai.com".into()],
                 loopback_ipc: false,
                 runner_models: Default::default(),
+                gateway: None,
             },
             ProviderStatusView {
                 id: "acp".into(),
@@ -2418,6 +2419,7 @@ nodes:
                 hosts: Vec::new(),
                 loopback_ipc: true,
                 runner_models: Default::default(),
+                gateway: None,
             },
             ProviderStatusView {
                 id: "claude".into(),
@@ -2426,6 +2428,7 @@ nodes:
                 hosts: vec!["api.anthropic.com".into()],
                 loopback_ipc: false,
                 runner_models: Default::default(),
+                gateway: None,
             },
             ProviderStatusView {
                 id: "custom".into(),
@@ -2434,6 +2437,7 @@ nodes:
                 hosts: Vec::new(),
                 loopback_ipc: false,
                 runner_models: Default::default(),
+                gateway: None,
             },
         ]));
         let _ = app.apply_news(News::ProviderModelsLoaded(vec![

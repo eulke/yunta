@@ -106,7 +106,7 @@ pub async fn execute_run_tasks(
             .runner
             .as_ref()
             .or(checked.workflow.defaults.runner.as_ref()),
-    );
+    )?;
     let load_person_config = !engine.is_remote_mode()
         && tasks_node
             .loads

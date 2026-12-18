@@ -387,7 +387,7 @@ fn is_yunta_executable(path: &Path) -> bool {
         .is_some_and(|stem| stem == "yunta")
 }
 
-pub(super) fn proxy_password() -> Result<String, yunta_protocol::error::ProtocolError> {
+pub(crate) fn proxy_password() -> Result<String, yunta_protocol::error::ProtocolError> {
     use yunta_protocol::error::{ErrorCode, ProtocolError};
     yunta_sandbox::proxy::random_proxy_token()
         .map_err(|err| ProtocolError::new(ErrorCode::Internal, Some("proxy"), err))
@@ -422,7 +422,11 @@ pub async fn bind_session_proxy(
 }
 
 fn normalize_proxy_host(raw: &str) -> String {
-    raw.trim().trim_end_matches('.').to_ascii_lowercase()
+    raw.trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
 }
 
 /// Binds a live per-session [`EgressProxy`] clamped by an optional [`yunta_domain::policy::OrgPolicy`].
@@ -528,6 +532,16 @@ pub(crate) async fn prepare_command_spec_runtime(
     })
 }
 
+/// Gateway-specific endpoint and host/port overrides forwarded into [`ProxyConfig`].
+#[derive(Debug)]
+pub struct SessionProxyGatewayExtras<'a> {
+    pub extra_private_endpoints: &'a [(String, u16)],
+    pub external_non_loopback_private_endpoints: &'a [(String, u16)],
+    pub extra_public_endpoints: &'a [(String, u16)],
+    pub extra_denied_hosts: &'a BTreeSet<String>,
+    pub denied_loopback_ports: &'a [u16],
+}
+
 /// Binds a per-session egress proxy with optional exact `(host, port)` private endpoints
 /// (such as an active local gateway listener) permitted without opening other ports on that host.
 #[allow(clippy::too_many_arguments)]
@@ -542,12 +556,49 @@ pub async fn bind_session_proxy_with_policy_and_extra_private(
     external_sandbox: bool,
     policy: Option<&yunta_domain::policy::OrgPolicy>,
 ) -> Result<Option<EgressProxy>, String> {
+    let empty_denied = BTreeSet::new();
+    bind_session_proxy_with_gateway_extras(
+        session_dir,
+        token,
+        declaration,
+        network_spec,
+        config,
+        mcp_hosts,
+        &SessionProxyGatewayExtras {
+            extra_private_endpoints,
+            external_non_loopback_private_endpoints: &[],
+            extra_public_endpoints: &[],
+            extra_denied_hosts: &empty_denied,
+            denied_loopback_ports: &[],
+        },
+        external_sandbox,
+        policy,
+    )
+    .await
+}
+
+/// Binds a per-session egress proxy with explicit public/private gateway endpoints,
+/// suppressed vendor hosts, and denied loopback ports.
+#[allow(clippy::too_many_arguments)]
+pub async fn bind_session_proxy_with_gateway_extras(
+    session_dir: &Path,
+    token: String,
+    declaration: Option<&ProviderDeclaration>,
+    network_spec: Option<&NetworkSpec>,
+    config: &Config,
+    mcp_hosts: &[String],
+    extras: &SessionProxyGatewayExtras<'_>,
+    external_sandbox: bool,
+    policy: Option<&yunta_domain::policy::OrgPolicy>,
+) -> Result<Option<EgressProxy>, String> {
     use yunta_domain::policy::NetworkCeiling;
 
     let mut allowed: BTreeSet<String> = BTreeSet::new();
     let mut denied: BTreeSet<String> = BTreeSet::new();
     let private_hosts: BTreeSet<String> = BTreeSet::new();
     let mut private_endpoints: BTreeSet<(String, u16)> = BTreeSet::new();
+    let mut external_non_loopback_private_endpoints: BTreeSet<(String, u16)> = BTreeSet::new();
+    let mut allowed_public_endpoints: BTreeSet<(String, u16)> = BTreeSet::new();
     let mut allow_open_public = false;
 
     let ceiling = policy.map_or(NetworkCeiling::Open, |p| p.network_ceiling);
@@ -558,6 +609,12 @@ pub async fn bind_session_proxy_with_policy_and_extra_private(
             if !norm.is_empty() {
                 denied.insert(norm);
             }
+        }
+    }
+    for h in extras.extra_denied_hosts {
+        let norm = normalize_proxy_host(h);
+        if !norm.is_empty() {
+            denied.insert(norm);
         }
     }
 
@@ -599,17 +656,32 @@ pub async fn bind_session_proxy_with_policy_and_extra_private(
             }
         }
     }
-    for (h, port) in extra_private_endpoints {
+    for (h, port) in extras.extra_private_endpoints {
         let norm = normalize_proxy_host(h);
         if !norm.is_empty() {
             private_endpoints.insert((norm, *port));
         }
     }
+    for (h, port) in extras.external_non_loopback_private_endpoints {
+        let norm = normalize_proxy_host(h);
+        if !norm.is_empty() {
+            private_endpoints.insert((norm.clone(), *port));
+            external_non_loopback_private_endpoints.insert((norm, *port));
+        }
+    }
+    for (h, port) in extras.extra_public_endpoints {
+        let norm = normalize_proxy_host(h);
+        if !norm.is_empty() {
+            allowed_public_endpoints.insert((norm, *port));
+        }
+    }
+    let has_extra_endpoints =
+        !private_endpoints.is_empty() || !allowed_public_endpoints.is_empty();
 
     match network_spec {
         Some(NetworkSpec::None) => {
             // Agent sessions still reach provider + MCP hosts; commands have no provider so no proxy.
-            if declaration.is_none() && mcp_hosts.is_empty() && private_endpoints.is_empty() {
+            if declaration.is_none() && mcp_hosts.is_empty() && !has_extra_endpoints {
                 return Ok(None);
             }
         }
@@ -638,7 +710,7 @@ pub async fn bind_session_proxy_with_policy_and_extra_private(
                             .to_string(),
                     );
                 }
-                if declaration.is_none() && extra_private_endpoints.is_empty() {
+                if declaration.is_none() && !has_extra_endpoints {
                     return Ok(None);
                 }
             } else {
@@ -668,7 +740,7 @@ pub async fn bind_session_proxy_with_policy_and_extra_private(
                         }
                     }
                 }
-            } else if extra_private_endpoints.is_empty() {
+            } else if !has_extra_endpoints {
                 // Commands and judgments with no `network:` key receive `Network::None`.
                 return Ok(None);
             }
@@ -685,6 +757,19 @@ pub async fn bind_session_proxy_with_policy_and_extra_private(
             .iter()
             .any(|d| yunta_domain::policy::host_matches_deny_pattern(h, d))
     });
+    external_non_loopback_private_endpoints.retain(|(h, _)| {
+        !denied
+            .iter()
+            .any(|d| yunta_domain::policy::host_matches_deny_pattern(h, d))
+    });
+    allowed_public_endpoints.retain(|(h, _)| {
+        !denied
+            .iter()
+            .any(|d| yunta_domain::policy::host_matches_deny_pattern(h, d))
+    });
+
+    let denied_loopback_ports: BTreeSet<u16> =
+        extras.denied_loopback_ports.iter().copied().collect();
 
     let proxy_cfg = ProxyConfig {
         token,
@@ -693,6 +778,9 @@ pub async fn bind_session_proxy_with_policy_and_extra_private(
         allow_open_public,
         private_hosts,
         private_endpoints,
+        external_non_loopback_private_endpoints,
+        allowed_public_endpoints,
+        denied_loopback_ports,
         upstream_proxy: config.upstream_proxy.clone(),
         ..ProxyConfig::default()
     };
@@ -1073,7 +1161,7 @@ pub fn apply_env_endpoints(
     }
 }
 
-fn canonicalize_with_existing_ancestor(path: &Path) -> PathBuf {
+pub(crate) fn canonicalize_with_existing_ancestor(path: &Path) -> PathBuf {
     if let Ok(canon) = std::fs::canonicalize(path) {
         return canon;
     }
@@ -1094,7 +1182,7 @@ fn canonicalize_with_existing_ancestor(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-fn is_safe_readable_override(candidate: &Path, host_home: &Path, data_dir: &Path) -> bool {
+pub(crate) fn is_safe_readable_override(candidate: &Path, host_home: &Path, data_dir: &Path) -> bool {
     if candidate
         .to_string_lossy()
         .chars()

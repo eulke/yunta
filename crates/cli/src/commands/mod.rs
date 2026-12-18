@@ -738,8 +738,9 @@ pub async fn execute_parsed(
         Command::Doctor {
             rebuild,
             box_mode,
+            provider,
             command,
-        } => ops::handle_doctor(&ctx, rebuild, box_mode, command).await,
+        } => ops::handle_doctor(&ctx, rebuild, box_mode, provider, command).await,
         Command::Gc { dry_run } => {
             ctx.exec(Method::DaemonGc, json!({ "dry_run": dry_run }))
                 .await
@@ -875,7 +876,8 @@ pub(crate) fn preflight_exit_code(report: &PreflightReport) -> u8 {
             | PreflightIssueKind::PolicyDenied { .. }
             | PreflightIssueKind::ParallelRunsCap { .. }
             | PreflightIssueKind::BaseRefInvalid
-            | PreflightIssueKind::MaintenanceRequired => false,
+            | PreflightIssueKind::MaintenanceRequired
+            | PreflightIssueKind::GatewayUnavailable { .. } => false,
         });
         return if is_caller_usage { 2 } else { 1 };
     }

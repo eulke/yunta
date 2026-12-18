@@ -257,6 +257,7 @@ pub(super) async fn handle_doctor(
     ctx: &CommandCtx<'_>,
     rebuild: bool,
     box_mode: bool,
+    provider: Option<String>,
     command: Vec<String>,
 ) -> CliOutput {
     if rebuild {
@@ -266,8 +267,13 @@ pub(super) async fn handle_doctor(
         if command.is_empty() {
             return CliOutput::err("yunta doctor --box: missing command after `--`\n".into(), 2);
         }
+        let mut params = serde_json::Map::new();
+        params.insert("command".to_string(), json!(command));
+        if let Some(prov) = provider {
+            params.insert("provider".to_string(), json!(prov));
+        }
         return ctx
-            .exec(Method::BoxRun, json!({ "command": command }))
+            .exec(Method::BoxRun, serde_json::Value::Object(params))
             .await;
     }
 
@@ -372,12 +378,24 @@ pub(super) async fn handle_doctor(
         .as_ref()
         .map(|list| list.iter().filter(|p| p.available).count())
         .unwrap_or(0);
+    let has_invalid_gateway = parsed_providers.as_ref().is_some_and(|list| {
+        list.iter().any(|p| {
+            p.gateway.as_ref().is_some_and(|g| {
+                matches!(
+                    g.state,
+                    yunta_protocol::views::GatewayStatusState::Invalid
+                        | yunta_protocol::views::GatewayStatusState::PolicyDenied
+                )
+            })
+        })
+    });
     let sandbox_available = parsed_daemon
         .as_ref()
         .is_some_and(|d| d.sandbox_backend != "unavailable");
     let doctor_ready = config_ok
         && sandbox_available
         && available_providers > 0
+        && !has_invalid_gateway
         && parsed_daemon
             .as_ref()
             .is_none_or(|d| d.maintenance_reason.is_none());
@@ -422,6 +440,21 @@ pub(super) async fn handle_doctor(
                     .to_string(),
                     provider.binary.clone(),
                 ]));
+                if let Some(ref gw) = provider.gateway {
+                    let state = match gw.state {
+                        yunta_protocol::views::GatewayStatusState::Configured => "configured",
+                        yunta_protocol::views::GatewayStatusState::Dynamic => "dynamic",
+                        yunta_protocol::views::GatewayStatusState::Invalid => "invalid",
+                        yunta_protocol::views::GatewayStatusState::PolicyDenied => "policy_denied",
+                    };
+                    out.push_str(&super::tsv_line(&[
+                        "gateway".to_string(),
+                        provider.id.clone(),
+                        gw.id.clone(),
+                        state.to_string(),
+                        gw.origin.clone().unwrap_or_else(|| "dynamic".to_string()),
+                    ]));
+                }
             }
         }
         if let Some(plan) = parsed_plan {

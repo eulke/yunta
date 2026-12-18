@@ -358,6 +358,9 @@ pub enum Command {
         /// Run a command inside the project confinement box.
         #[arg(long = "box", conflicts_with = "rebuild")]
         box_mode: bool,
+        /// Apply one provider profile's network gateway confinement (without secrets) to `--box`.
+        #[arg(long, value_name = "PROVIDER", requires = "box_mode")]
+        provider: Option<String>,
         /// Command and arguments executed by `--box`.
         #[arg(last = true, value_name = "CMD", requires = "box_mode")]
         command: Vec<String>,

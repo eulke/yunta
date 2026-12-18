@@ -1502,6 +1502,9 @@ impl FactoryWorkspaceView {
             }
             PreflightIssueKind::BaseRefInvalid => "Invalid base git reference".to_string(),
             PreflightIssueKind::MaintenanceRequired => "Daemon maintenance required".to_string(),
+            PreflightIssueKind::GatewayUnavailable { provider, gateway } => {
+                format!("Gateway `{gateway}` unavailable for `{provider}`")
+            }
         };
 
         card = card

@@ -814,6 +814,39 @@ pub struct PackSummary {
     pub manifest: PackManifest,
 }
 
+/// Static readiness state of a provider's configured gateway.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum GatewayStatusState {
+    /// Static gateway URL parsed and permitted by active policy.
+    Configured,
+    /// Dynamic gateway URL resolved only at session open or preflight.
+    Dynamic,
+    /// Static gateway declaration or reference is invalid.
+    Invalid,
+    /// Active organization policy rejects this gateway.
+    PolicyDenied,
+}
+
+/// Static gateway summary attached to one [`ProviderStatusView`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProviderGatewayStatusView {
+    /// Gateway identifier (`"yunta-server"` for the built-in key-through-gateway).
+    pub id: String,
+    /// Static scheme, host, and port origin when known (`None` for dynamic or invalid URLs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    /// Network access class (`public` or `private`).
+    pub access: yunta_domain::config::GatewayAccess,
+    /// Whether direct vendor egress remains enabled alongside the gateway.
+    pub direct_egress: bool,
+    /// Static configuration or policy readiness state.
+    pub state: GatewayStatusState,
+    /// Operator diagnostic when `state` is `invalid` or `policy_denied` (sanitized remotely).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
 /// Status of one configured provider CLI returned by `provider.status`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ProviderStatusView {
@@ -825,6 +858,9 @@ pub struct ProviderStatusView {
     /// Requested runner models grouped by the CLI that handles each profile.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub runner_models: BTreeMap<String, yunta_domain::config::ModelSelection>,
+    /// Static gateway binding summary when this provider routes through a gateway.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<ProviderGatewayStatusView>,
 }
 
 /// How a provider's model catalog was obtained.
@@ -900,6 +936,10 @@ pub enum PreflightIssueKind {
     },
     BaseRefInvalid,
     MaintenanceRequired,
+    GatewayUnavailable {
+        provider: String,
+        gateway: String,
+    },
 }
 
 /// One structured preflight blocker surfaced by `run.preflight`.

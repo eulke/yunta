@@ -1791,6 +1791,26 @@
                   "code"
                 ],
                 "type": "object"
+              },
+              {
+                "properties": {
+                  "code": {
+                    "const": "gateway_unavailable",
+                    "type": "string"
+                  },
+                  "gateway": {
+                    "type": "string"
+                  },
+                  "provider": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "code",
+                  "provider",
+                  "gateway"
+                ],
+                "type": "object"
               }
             ]
           },
@@ -24942,6 +24962,46 @@
       },
       "result_schema": {
         "$defs": {
+          "GatewayAccess": {
+            "description": "Network access class permitted for a configured provider gateway.",
+            "oneOf": [
+              {
+                "const": "public",
+                "description": "Public internet host; refuses RFC1918, loopback, link-local, and `.local` endpoints.",
+                "type": "string"
+              },
+              {
+                "const": "private",
+                "description": "Private RFC1918, ULA, internal DNS, or canonical loopback (`localhost`, `127.0.0.1`, `::1`).",
+                "type": "string"
+              }
+            ]
+          },
+          "GatewayStatusState": {
+            "description": "Static readiness state of a provider's configured gateway.",
+            "oneOf": [
+              {
+                "const": "configured",
+                "description": "Static gateway URL parsed and permitted by active policy.",
+                "type": "string"
+              },
+              {
+                "const": "dynamic",
+                "description": "Dynamic gateway URL resolved only at session open or preflight.",
+                "type": "string"
+              },
+              {
+                "const": "invalid",
+                "description": "Static gateway declaration or reference is invalid.",
+                "type": "string"
+              },
+              {
+                "const": "policy_denied",
+                "description": "Active organization policy rejects this gateway.",
+                "type": "string"
+              }
+            ]
+          },
           "ModelSelection": {
             "description": "A runner's requested selection, independent of the model reported by a session.",
             "oneOf": [
@@ -24996,6 +25056,48 @@
               }
             ]
           },
+          "ProviderGatewayStatusView": {
+            "description": "Static gateway summary attached to one [`ProviderStatusView`].",
+            "properties": {
+              "access": {
+                "$ref": "#/$defs/GatewayAccess",
+                "description": "Network access class (`public` or `private`)."
+              },
+              "detail": {
+                "description": "Operator diagnostic when `state` is `invalid` or `policy_denied` (sanitized remotely).",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "direct_egress": {
+                "description": "Whether direct vendor egress remains enabled alongside the gateway.",
+                "type": "boolean"
+              },
+              "id": {
+                "description": "Gateway identifier (`\"yunta-server\"` for the built-in key-through-gateway).",
+                "type": "string"
+              },
+              "origin": {
+                "description": "Static scheme, host, and port origin when known (`None` for dynamic or invalid URLs).",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "state": {
+                "$ref": "#/$defs/GatewayStatusState",
+                "description": "Static configuration or policy readiness state."
+              }
+            },
+            "required": [
+              "id",
+              "access",
+              "direct_egress",
+              "state"
+            ],
+            "type": "object"
+          },
           "ProviderStatusView": {
             "description": "Status of one configured provider CLI returned by `provider.status`.",
             "properties": {
@@ -25004,6 +25106,17 @@
               },
               "binary": {
                 "type": "string"
+              },
+              "gateway": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ProviderGatewayStatusView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Static gateway binding summary when this provider routes through a gateway."
               },
               "hosts": {
                 "items": {
@@ -25149,6 +25262,46 @@
       },
       "result_schema": {
         "$defs": {
+          "GatewayAccess": {
+            "description": "Network access class permitted for a configured provider gateway.",
+            "oneOf": [
+              {
+                "const": "public",
+                "description": "Public internet host; refuses RFC1918, loopback, link-local, and `.local` endpoints.",
+                "type": "string"
+              },
+              {
+                "const": "private",
+                "description": "Private RFC1918, ULA, internal DNS, or canonical loopback (`localhost`, `127.0.0.1`, `::1`).",
+                "type": "string"
+              }
+            ]
+          },
+          "GatewayStatusState": {
+            "description": "Static readiness state of a provider's configured gateway.",
+            "oneOf": [
+              {
+                "const": "configured",
+                "description": "Static gateway URL parsed and permitted by active policy.",
+                "type": "string"
+              },
+              {
+                "const": "dynamic",
+                "description": "Dynamic gateway URL resolved only at session open or preflight.",
+                "type": "string"
+              },
+              {
+                "const": "invalid",
+                "description": "Static gateway declaration or reference is invalid.",
+                "type": "string"
+              },
+              {
+                "const": "policy_denied",
+                "description": "Active organization policy rejects this gateway.",
+                "type": "string"
+              }
+            ]
+          },
           "ModelSelection": {
             "description": "A runner's requested selection, independent of the model reported by a session.",
             "oneOf": [
@@ -25203,6 +25356,48 @@
               }
             ]
           },
+          "ProviderGatewayStatusView": {
+            "description": "Static gateway summary attached to one [`ProviderStatusView`].",
+            "properties": {
+              "access": {
+                "$ref": "#/$defs/GatewayAccess",
+                "description": "Network access class (`public` or `private`)."
+              },
+              "detail": {
+                "description": "Operator diagnostic when `state` is `invalid` or `policy_denied` (sanitized remotely).",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "direct_egress": {
+                "description": "Whether direct vendor egress remains enabled alongside the gateway.",
+                "type": "boolean"
+              },
+              "id": {
+                "description": "Gateway identifier (`\"yunta-server\"` for the built-in key-through-gateway).",
+                "type": "string"
+              },
+              "origin": {
+                "description": "Static scheme, host, and port origin when known (`None` for dynamic or invalid URLs).",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "state": {
+                "$ref": "#/$defs/GatewayStatusState",
+                "description": "Static configuration or policy readiness state."
+              }
+            },
+            "required": [
+              "id",
+              "access",
+              "direct_egress",
+              "state"
+            ],
+            "type": "object"
+          },
           "ProviderStatusView": {
             "description": "Status of one configured provider CLI returned by `provider.status`.",
             "properties": {
@@ -25211,6 +25406,17 @@
               },
               "binary": {
                 "type": "string"
+              },
+              "gateway": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ProviderGatewayStatusView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Static gateway binding summary when this provider routes through a gateway."
               },
               "hosts": {
                 "items": {
@@ -27847,6 +28053,13 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "provider": {
+            "description": "Optional provider profile whose network gateway confinement is applied without secrets.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [

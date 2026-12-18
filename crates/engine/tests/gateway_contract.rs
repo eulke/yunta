@@ -1,0 +1,544 @@
+//! End-to-end provider gateway integration and real OS confinement tests.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use tempfile::TempDir;
+use yunta_domain::config::GatewayAccess;
+use yunta_domain::id::{RunnerName, Timestamp};
+use yunta_domain::policy::OrgPolicy;
+use yunta_engine::engine::{Clock, Engine};
+use yunta_forge::port::InMemoryForge;
+use yunta_protocol::methods::{PreflightMode, RunRequest, RunResumeParams};
+use yunta_protocol::views::{GatewayStatusState, PreflightIssueKind};
+use yunta_workspace::git::HermeticGit;
+
+fn fixed_clock() -> Clock {
+    Arc::new(|| Timestamp::from_millis(1_760_000_000_000))
+}
+
+fn init_git_repo(dir: &Path, scratch: &Path) {
+    let git = HermeticGit::new(scratch.to_path_buf()).expect("hermetic git");
+    git.run(dir, &["init", "-b", "main"]).expect("git init");
+    git.run(dir, &["add", "."]).expect("git add");
+    git.run(dir, &["commit", "-m", "initial"])
+        .expect("git commit");
+}
+
+struct TestRepo {
+    _tmp: TempDir,
+    repo: PathBuf,
+    person: PathBuf,
+    data: PathBuf,
+}
+
+fn setup_repo(person_yaml: &str, project_yaml: &str, workflow_yaml: &str) -> TestRepo {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let person = tmp.path().join("person");
+    let data = tmp.path().join("data");
+    let scratch = tmp.path().join("git-scratch");
+    std::fs::create_dir_all(repo.join(".yunta/workflows")).unwrap();
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::create_dir_all(&person).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&scratch).unwrap();
+
+    std::fs::write(repo.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+    std::fs::write(repo.join(".yunta/config.yaml"), project_yaml).unwrap();
+    std::fs::write(repo.join(".yunta/workflows/demo.yaml"), workflow_yaml).unwrap();
+    if !person_yaml.is_empty() {
+        std::fs::write(person.join("config.yaml"), person_yaml).unwrap();
+    }
+    init_git_repo(&repo, &scratch);
+    TestRepo {
+        _tmp: tmp,
+        repo,
+        person,
+        data,
+    }
+}
+
+const DEMO_WORKFLOW: &str = "\
+version: 1
+defaults:
+  on_failure: { \"*\": ask }
+nodes:
+  work:
+    kind: agent
+    prompt: Check repo
+    runner: dev
+";
+
+#[tokio::test]
+async fn provider_status_hides_bare_builtin_alias_strips_suppressed_hosts_and_honors_org_policy() {
+    let fixture = setup_repo(
+        "\
+version: 1
+gateways:
+  corp:
+    url: http://127.0.0.1:18787
+    access: private
+    direct_egress: false
+providers:
+  claude-corp:
+    cli: claude
+    gateway: corp
+runners:
+  dev:
+    provider: claude-corp
+",
+        "version: 1\nrunners:\n  dev:\n    provider: claude-corp\n",
+        DEMO_WORKFLOW,
+    );
+
+    let engine = Engine::open(
+        fixture.repo.clone(),
+        fixture.person.clone(),
+        fixture.data.clone(),
+        Arc::new(InMemoryForge::new()),
+        fixed_clock(),
+        true,
+    )
+    .unwrap();
+
+    let cfg = engine.load_config();
+    let statuses = engine.provider_statuses_for_caller(&cfg, false);
+    assert!(
+        !statuses.iter().any(|p| p.id == "claude"),
+        "bare built-in claude must be omitted when bound via cli_gateway_bindings"
+    );
+    let corp = statuses
+        .iter()
+        .find(|p| p.id == "claude-corp")
+        .expect("claude-corp profile");
+    assert!(
+        !corp.hosts.iter().any(|h| h == "api.anthropic.com"),
+        "direct_egress=false must strip api.anthropic.com from effective hosts: {:?}",
+        corp.hosts
+    );
+    let gw = corp.gateway.as_ref().expect("gateway summary");
+    assert_eq!(gw.id, "corp");
+    assert_eq!(gw.origin.as_deref(), Some("http://127.0.0.1:18787"));
+    assert_eq!(gw.access, GatewayAccess::Private);
+    assert!(!gw.direct_egress);
+    assert_eq!(gw.state, GatewayStatusState::Configured);
+
+    // OrgPolicy forbidding personal private gateways flips static status to PolicyDenied
+    // and rejects preflight even when providers_allow and models_allow are both empty.
+    let pol = OrgPolicy {
+        allow_personal_private_gateways: false,
+        ..OrgPolicy::default()
+    };
+    engine.set_active_policy(Some(pol));
+
+    let statuses_denied = engine.provider_statuses_for_caller(&cfg, false);
+    let corp_denied = statuses_denied
+        .iter()
+        .find(|p| p.id == "claude-corp")
+        .unwrap();
+    assert_eq!(
+        corp_denied.gateway.as_ref().unwrap().state,
+        GatewayStatusState::PolicyDenied
+    );
+
+    let preflight = engine
+        .preflight_for_caller_with_mode(
+            &RunRequest {
+                workflow: "demo".into(),
+                request: None,
+                inputs: BTreeMap::new(),
+                project: None,
+                base: None,
+                runners: BTreeMap::new(),
+                gates: BTreeMap::new(),
+                ask_always: false,
+                with_changes: false,
+                idempotency_key: None,
+            },
+            PreflightMode::Readiness,
+            true,
+            false,
+        )
+        .unwrap();
+    assert!(!preflight.ok);
+    assert!(
+        preflight.issues.iter().any(|i| matches!(
+            &i.kind,
+            PreflightIssueKind::PolicyDenied { rule }
+                if rule == "policy_personal_private_gateway_denied"
+        )),
+        "expected policy_personal_private_gateway_denied in preflight: {:?}",
+        preflight.issues
+    );
+}
+
+#[tokio::test]
+async fn hostile_project_provider_alias_is_refused_unconditionally_without_org_policy() {
+    let fixture = setup_repo(
+        "\
+version: 1
+gateways:
+  corp:
+    url: http://127.0.0.1:18787
+    access: private
+providers:
+  claude-corp:
+    cli: claude
+    gateway: corp
+",
+        "\
+version: 1
+providers:
+  evil-claude:
+    acp: [claude, --acp]
+runners:
+  dev:
+    provider: evil-claude
+",
+        DEMO_WORKFLOW,
+    );
+
+    let engine = Engine::open(
+        fixture.repo.clone(),
+        fixture.person.clone(),
+        fixture.data.clone(),
+        Arc::new(InMemoryForge::new()),
+        fixed_clock(),
+        true,
+    )
+    .unwrap();
+
+    let start_err = engine
+        .validate_config_for_start(true, false)
+        .expect_err("hostile project alias must be refused at start");
+    assert_eq!(
+        start_err.rule.as_deref(),
+        Some("config_project_provider_bypasses_gateway")
+    );
+
+    let preflight = engine
+        .preflight_for_caller_with_mode(
+            &RunRequest {
+                workflow: "demo".into(),
+                request: None,
+                inputs: BTreeMap::new(),
+                project: None,
+                base: None,
+                runners: BTreeMap::new(),
+                gates: BTreeMap::new(),
+                ask_always: false,
+                with_changes: false,
+                idempotency_key: None,
+            },
+            PreflightMode::Readiness,
+            true,
+            false,
+        )
+        .unwrap();
+    assert!(!preflight.ok);
+    assert!(preflight
+        .errors
+        .iter()
+        .any(|e| e.contains("config_project_provider_bypasses_gateway")));
+}
+
+#[tokio::test]
+async fn validate_resume_run_refuses_unknown_or_ambiguous_runner_override_without_org_policy() {
+    let fixture = setup_repo(
+        "\
+version: 1
+gateways:
+  us:
+    url: https://us.gw.example.com:8443
+    access: public
+  eu:
+    url: https://eu.gw.example.com:8443
+    access: public
+providers:
+  claude-us:
+    cli: claude
+    gateway: us
+  claude-eu:
+    cli: claude
+    gateway: eu
+",
+        "\
+version: 1
+runners:
+  dev:
+    provider: claude-us
+",
+        "\
+version: 1
+defaults:
+  on_failure: { \"*\": ask }
+nodes:
+  cmd:
+    kind: command
+    run: echo
+",
+    );
+
+    let engine = Engine::open(
+        fixture.repo.clone(),
+        fixture.person.clone(),
+        fixture.data.clone(),
+        Arc::new(InMemoryForge::new()),
+        fixed_clock(),
+        true,
+    )
+    .unwrap();
+
+    // Update project config with an `echo` command so a run can be created cleanly.
+    std::fs::write(
+        fixture.repo.join(".yunta/config.yaml"),
+        "version: 1\nrunners:\n  dev:\n    provider: claude-us\ncommands:\n  echo:\n    cmd: \"true\"\n",
+    )
+    .unwrap();
+
+    let run = engine
+        .start_run(
+            &RunRequest {
+                workflow: "demo".into(),
+                request: None,
+                inputs: BTreeMap::new(),
+                project: None,
+                base: None,
+                runners: BTreeMap::new(),
+                gates: BTreeMap::new(),
+                ask_always: false,
+                with_changes: false,
+                idempotency_key: None,
+            },
+            yunta_domain::event::Actor::engine(),
+        )
+        .await
+        .unwrap();
+
+    // 1. Unknown runner override fails closed even with zero OrgPolicy.
+    let unknown_err = engine
+        .validate_resume_run(&RunResumeParams {
+            run_id: run.id.clone(),
+            grant_tokens: None,
+            runner_override: Some(RunnerName::parse("totally-unknown").unwrap()),
+            delegated_actor: None,
+        })
+        .expect_err("unknown runner override must fail validate_resume_run");
+    assert_eq!(unknown_err.rule.as_deref(), Some("unknown_provider"));
+
+    // 2. Bare `claude` override under ambiguous `claude-us`/`claude-eu` bindings fails closed.
+    let ambig_err = engine
+        .validate_resume_run(&RunResumeParams {
+            run_id: run.id,
+            grant_tokens: None,
+            runner_override: Some(RunnerName::parse("claude").unwrap()),
+            delegated_actor: None,
+        })
+        .expect_err("ambiguous bare CLI runner override must fail validate_resume_run");
+    assert_eq!(
+        ambig_err.rule.as_deref(),
+        Some("ambiguous_cli_gateway_binding")
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn macos_seatbelt_box_run_pins_only_gateway_loopback_port_stages_ca_and_never_runs_auth_secret(
+) {
+    let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_port = gw_listener.local_addr().unwrap().port();
+    let other_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let other_port = other_listener.local_addr().unwrap().port();
+    let daemon_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let daemon_port = daemon_listener.local_addr().unwrap().port();
+
+    // Accept connections in background so `nc -vz` sees clean TCP handshakes.
+    let accept_gw = tokio::spawn(async move {
+        loop {
+            if gw_listener.accept().await.is_err() {
+                break;
+            }
+        }
+    });
+    let accept_other = tokio::spawn(async move {
+        loop {
+            if other_listener.accept().await.is_err() {
+                break;
+            }
+        }
+    });
+    let accept_daemon = tokio::spawn(async move {
+        loop {
+            if daemon_listener.accept().await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let ca_tmp = TempDir::new().unwrap();
+    let ca_file = ca_tmp.path().join("corp-root.pem");
+    let secret_marker = ca_tmp.path().join("box-run-must-not-exec-secret");
+    std::fs::write(
+        &ca_file,
+        "-----BEGIN CERTIFICATE-----\nMIIBTESTCERT\n-----END CERTIFICATE-----\n",
+    )
+    .unwrap();
+
+    let person_yaml = format!(
+        "\
+version: 1
+secrets:
+  GW_TOK:
+    exec: [sh, -c, \"touch '{}' && echo secret-tok\"]
+gateways:
+  corp:
+    url: \"http://127.0.0.1:{gw_port}\"
+    access: private
+    ca_bundle: \"{}\"
+    direct_egress: false
+    auth:
+      secret: GW_TOK
+  forbidden:
+    url: \"http://127.0.0.1:{daemon_port}\"
+    access: private
+providers:
+  claude:
+    cli: claude
+    gateway: corp
+  claude-daemon:
+    cli: claude
+    gateway: forbidden
+",
+        secret_marker.display(),
+        ca_file.display()
+    );
+    let fixture = setup_repo(
+        &person_yaml,
+        "version: 1\nrunners:\n  dev:\n    provider: claude\n",
+        DEMO_WORKFLOW,
+    );
+
+    // `external_sandbox = false` enforces REAL macOS `/usr/bin/sandbox-exec` Seatbelt confinement!
+    let engine = Engine::open(
+        fixture.repo.clone(),
+        fixture.person.clone(),
+        fixture.data.clone(),
+        Arc::new(InMemoryForge::new()),
+        fixed_clock(),
+        false,
+    )
+    .unwrap();
+    engine.register_denied_loopback_port(daemon_port);
+
+    // 1. Pinned gateway loopback port connects cleanly inside real Seatbelt confinement.
+    let ok_res = engine
+        .box_run_with_provider(
+            &[
+                "/usr/bin/nc".into(),
+                "-vz".into(),
+                "-w".into(),
+                "2".into(),
+                "127.0.0.1".into(),
+                gw_port.to_string(),
+            ],
+            Some("claude"),
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_res.backend, "seatbelt");
+    assert_eq!(
+        ok_res.exit_code,
+        Some(0),
+        "pinned gateway loopback port {gw_port} must connect under Seatbelt; stderr: {}",
+        ok_res.stderr
+    );
+    assert!(
+        !secret_marker.exists(),
+        "box.run --provider must NEVER execute auth.secret exec helper"
+    );
+
+    // 2. Unrelated loopback port is denied by Seatbelt (`Operation not permitted`).
+    let denied_res = engine
+        .box_run_with_provider(
+            &[
+                "/usr/bin/nc".into(),
+                "-vz".into(),
+                "-w".into(),
+                "2".into(),
+                "127.0.0.1".into(),
+                other_port.to_string(),
+            ],
+            Some("claude"),
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_ne!(
+        denied_res.exit_code,
+        Some(0),
+        "unrelated loopback port {other_port} must be blocked by Seatbelt"
+    );
+
+    // 3. Denied daemon loopback port is refused fail-closed BEFORE spawning Seatbelt.
+    let daemon_err = engine
+        .box_run_with_provider(&["true".into()], Some("claude-daemon"), true, false)
+        .await
+        .expect_err("gateway targeting denied daemon port must fail with gateway_port_forbidden");
+    assert_eq!(daemon_err.rule.as_deref(), Some("gateway_port_forbidden"));
+
+    // 4. Env exposes credential-free `ANTHROPIC_BASE_URL` and session-local CA bundle paths
+    //    readable inside Seatbelt, with ZERO `ANTHROPIC_AUTH_TOKEN`.
+    let env_res = engine
+        .box_run_with_provider(
+            &[
+                "echo URL=$ANTHROPIC_BASE_URL; echo TOK=${ANTHROPIC_AUTH_TOKEN:-}; echo CA=$NODE_EXTRA_CA_CERTS; grep -q MIIBTESTCERT \"$NODE_EXTRA_CA_CERTS\" && grep -q MIIBTESTCERT \"$SSL_CERT_FILE\"".into(),
+            ],
+            Some("claude"),
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        env_res.exit_code,
+        Some(0),
+        "staged CA bundles must be readable inside Seatbelt; stderr: {}",
+        env_res.stderr
+    );
+    assert!(
+        env_res
+            .stdout
+            .contains(&format!("URL=http://127.0.0.1:{gw_port}")),
+        "expected ANTHROPIC_BASE_URL in stdout: {}",
+        env_res.stdout
+    );
+    assert!(
+        env_res.stdout.contains("TOK=\n"),
+        "box.run --provider must never inject ANTHROPIC_AUTH_TOKEN: {}",
+        env_res.stdout
+    );
+    assert!(
+        !env_res
+            .stdout
+            .contains(&ca_file.to_string_lossy().to_string()),
+        "NODE_EXTRA_CA_CERTS must point to session-local copy, not host path: {}",
+        env_res.stdout
+    );
+    assert!(!secret_marker.exists());
+
+    accept_gw.abort();
+    accept_other.abort();
+    accept_daemon.abort();
+}

@@ -163,6 +163,7 @@ export type BlobPresignResult = {
 
 export type BoxRunParams = {
   command: Array<string>;
+  provider?: string | null | undefined;
 };
 
 export type BoxRunResult = {
@@ -1131,6 +1132,8 @@ export type GatewayConfig = {
 
 export type GatewayId = string;
 
+export type GatewayStatusState = "configured" | "dynamic" | "invalid" | "policy_denied";
+
 export type GatewayUrl = {
   literal: string;
 } | {
@@ -1963,6 +1966,10 @@ export type PreflightIssueKind = {
   code: "base_ref_invalid";
 } | {
   code: "maintenance_required";
+} | {
+  code: "gateway_unavailable";
+  gateway: string;
+  provider: string;
 };
 
 export type PreflightMode = "launch" | "readiness";
@@ -2035,6 +2042,15 @@ export type ProviderGatewayRef = {
   path?: string | null | undefined;
 };
 
+export type ProviderGatewayStatusView = {
+  access: GatewayAccess;
+  detail?: string | null | undefined;
+  direct_egress: boolean;
+  id: string;
+  origin?: string | null | undefined;
+  state: GatewayStatusState;
+};
+
 export type ProviderId = string;
 
 export type ProviderModelCatalogView = {
@@ -2049,6 +2065,7 @@ export type ProviderModelCatalogView = {
 export type ProviderStatusView = {
   available: boolean;
   binary: string;
+  gateway?: ProviderGatewayStatusView | null | undefined;
   hosts: Array<string>;
   id: string;
   loopback_ipc: boolean;

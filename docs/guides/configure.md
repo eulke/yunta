@@ -52,6 +52,32 @@ commands:
 
 A **runner** names a job so a workflow can ask for `builder` without naming a particular model. Omitting `model` lets the provider select its default. [Runner configuration](../reference/language.md#runner-configuration-model-and-effort) covers model pins, effort and fallback.
 
+### Routing through a local or corporate gateway
+
+When your environment routes Claude Code, Codex, or ACP sessions through a local loopback proxy or an internal corporate gateway, declare the gateway in `~/.yunta/config.yaml` (personal scope) or an organization/machine layer—never in repository `.yunta/config.yaml`:
+
+```yaml config=person
+version: 1
+gateways:
+  corp:
+    url: "http://127.0.0.1:18787"
+    access: private
+    ca_bundle: "/etc/ssl/certs/corp-ca.pem"
+    direct_egress: false
+providers:
+  claude:
+    cli: claude
+    gateway: corp
+```
+
+When a Claude profile binds to a gateway under `loads: person`, Yunta passes `--setting-sources user` so untrusted repository `.claude/` settings cannot override gateway routing while personal `~/.claude/settings.json`, enterprise `managed-settings.json`, and Yunta's skills and MCP tools stay active.
+
+Test gateway reachability inside the real OS sandbox (without injecting secrets) before starting a run:
+
+```sh
+yunta doctor --box --provider claude -- /usr/bin/nc -vz -w 2 127.0.0.1 18787
+```
+
 **Check the generated test command.** In a repository without a recognized build manifest, setup can select `true`. That command always succeeds. Replace it and confirm your test fails on a known bad change before trusting the result.
 
 ## Check readiness
@@ -69,6 +95,7 @@ yunta check yunta/fix
 | Project not initialized | Run setup in the repository that owns the workflow. |
 | No provider available | Check the daemon's executable path and provider login. `doctor` can exit 1 even when the command-only tutorial works. |
 | Sandbox unavailable | Check the [platform requirements](../explanation/security-and-sessions.md) before launching an agent. |
+| Gateway unavailable or denied | Confirm the local gateway is listening, verify `yunta doctor --box --provider <id> -- <cmd>`, and check `yunta check --config` for policy or configuration errors. |
 | Unknown runner or command | Match the workflow's role and `run` names to the project configuration. |
 | The wrong base or files | Inspect the configured base and Git status. Use `--base` for another ref or `--with-changes` to include local edits deliberately. |
 

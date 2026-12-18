@@ -1758,7 +1758,7 @@ pub fn parse_and_validate_gateway_url(
 
 /// Default base API path suffix appended for Codex gateways whose URL has no explicit path.
 #[cfg(feature = "full")]
-const CODEX_DEFAULT_GATEWAY_PATH: &str = "/v1";
+pub const CODEX_DEFAULT_GATEWAY_PATH: &str = "/v1";
 
 /// Joins a validated gateway URL with an optional provider path override and Codex default API path.
 #[cfg(feature = "full")]

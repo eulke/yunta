@@ -477,6 +477,7 @@ async fn doctor_checks_daemon_providers_and_config_together() {
         hosts: vec!["api.anthropic.com".into()],
         loopback_ipc: false,
         runner_models: Default::default(),
+        gateway: None,
     }])
     .unwrap();
     let config = serde_json::to_value(WorkflowCheckView {
@@ -544,6 +545,7 @@ async fn doctor_fails_closed_when_zero_providers_or_sandbox_unavailable_and_box_
         hosts: vec!["api.anthropic.com".into()],
         loopback_ipc: false,
         runner_models: Default::default(),
+        gateway: None,
     }])
     .unwrap();
     let tx_zero = RecordingTransport::with_responses(vec![
@@ -585,6 +587,7 @@ async fn doctor_fails_closed_when_zero_providers_or_sandbox_unavailable_and_box_
         hosts: vec!["api.anthropic.com".into()],
         loopback_ipc: false,
         runner_models: Default::default(),
+        gateway: None,
     }])
     .unwrap();
     let tx_nobox = RecordingTransport::with_responses(vec![
@@ -1855,6 +1858,7 @@ async fn provider_list_and_status_tsv_format_bare_array_uniformly() {
             hosts: vec!["api.openai.com".into()],
             loopback_ipc: false,
             runner_models,
+            gateway: None,
         },
         yunta_protocol::views::ProviderStatusView {
             id: "claude".into(),
@@ -1863,6 +1867,7 @@ async fn provider_list_and_status_tsv_format_bare_array_uniformly() {
             hosts: vec!["api.anthropic.com".into()],
             loopback_ipc: false,
             runner_models: std::collections::BTreeMap::new(),
+            gateway: None,
         },
     ])
     .unwrap();
@@ -2052,6 +2057,18 @@ async fn preflight_exit_code_distinguishes_caller_input_or_override_errors_from_
             }],
             vec!["[invalid_input] invalid default".into()],
         ),
+        make_report(
+            vec![PreflightIssue {
+                kind: PreflightIssueKind::GatewayUnavailable {
+                    provider: "claude".into(),
+                    gateway: "corp".into(),
+                },
+                message: "provider `claude` loopback gateway `corp` refused connection".into(),
+                fix: "start the local gateway listener".into(),
+                remediation: Some(yunta_protocol::views::RemediationAction::CheckProviders),
+            }],
+            vec!["[gateway_unavailable] refused connection".into()],
+        ),
     ];
     for report in env_exit_1_cases {
         assert_eq!(preflight_exit_code(&report), 1, "report={report:?}");
@@ -2081,4 +2098,100 @@ async fn preflight_exit_code_distinguishes_caller_input_or_override_errors_from_
         None,
     );
     assert_eq!(fallback_out.exit_code, 1);
+}
+
+#[tokio::test]
+async fn doctor_box_provider_and_gateway_status_readiness() {
+    use yunta_domain::config::GatewayAccess;
+    use yunta_protocol::views::{GatewayStatusState, ProviderGatewayStatusView};
+
+    // 1. `yunta doctor --box --provider claude -- echo ok` forwards `provider` on `box.run`.
+    let box_resp = json!({
+        "exit_code": 0,
+        "stdout": "ok\n",
+        "stderr": "",
+        "backend": "seatbelt"
+    });
+    let tx_box = RecordingTransport::with_responses(vec![Ok(box_resp)]);
+    let out_box = run_cli_with_context(
+        &argv(&["doctor", "--box", "--provider", "claude", "--", "echo", "ok"]),
+        &tx_box,
+        StreamContext::non_tty(),
+    )
+    .await;
+    assert_eq!(out_box.exit_code, 0, "stderr: {}", out_box.stderr);
+    let calls = tx_box.recorded();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, Method::BoxRun);
+    assert_eq!(calls[0].1["provider"], "claude");
+    assert_eq!(calls[0].1["command"], json!(["echo", "ok"]));
+
+    // 2. `yunta doctor --tsv` exits 1 and emits a `gateway` TSV row when a gateway is PolicyDenied.
+    let daemon = serde_json::to_value(DaemonStatusView {
+        version: "0.1.0".into(),
+        uptime_secs: 10,
+        sandbox_backend: "seatbelt".into(),
+        live_runs: 0,
+        waiting_runs: 0,
+        socket_path: "/tmp/yunta.sock".into(),
+        build_id: None,
+        exe_path: None,
+        exe_fingerprint: None,
+        instance_id: None,
+        active_clients: 1,
+        failed_deliveries: 0,
+        maintenance_reason: None,
+    })
+    .unwrap();
+    let plan = serde_json::to_value(yunta_protocol::views::MigrationPlanView {
+        ready: true,
+        maintenance_mode: false,
+        schema_version: 8,
+        supported_schema_version: 8,
+        projection_version: 1,
+        supported_projection_version: 1,
+        items: Vec::new(),
+    })
+    .unwrap();
+    let providers = serde_json::to_value(vec![ProviderStatusView {
+        id: "claude-corp".into(),
+        binary: "claude".into(),
+        available: true,
+        hosts: Vec::new(),
+        loopback_ipc: false,
+        runner_models: Default::default(),
+        gateway: Some(ProviderGatewayStatusView {
+            id: "corp".into(),
+            origin: Some("http://127.0.0.1:18787".into()),
+            access: GatewayAccess::Private,
+            direct_egress: false,
+            state: GatewayStatusState::PolicyDenied,
+            detail: Some("forbidden by policy".into()),
+        }),
+    }])
+    .unwrap();
+    let config = serde_json::to_value(WorkflowCheckView {
+        ok: true,
+        diagnostics: Vec::new(),
+    })
+    .unwrap();
+    let tx_doc =
+        RecordingTransport::with_responses(vec![Ok(daemon), Ok(plan), Ok(providers), Ok(config)]);
+    let out_doc = run_cli_with_context(
+        &argv(&["--tsv", "doctor"]),
+        &tx_doc,
+        StreamContext::non_tty(),
+    )
+    .await;
+    assert_eq!(
+        out_doc.exit_code, 1,
+        "PolicyDenied gateway must make doctor exit 1"
+    );
+    assert!(
+        out_doc
+            .stdout
+            .contains("gateway\tclaude-corp\tcorp\tpolicy_denied\thttp://127.0.0.1:18787"),
+        "expected gateway TSV row in stdout: {}",
+        out_doc.stdout
+    );
 }
