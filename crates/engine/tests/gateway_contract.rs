@@ -362,28 +362,33 @@ async fn macos_seatbelt_box_run_pins_only_gateway_loopback_port_stages_ca_and_ne
     let daemon_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let daemon_port = daemon_listener.local_addr().unwrap().port();
 
-    // Accept connections in background so `nc -vz` sees clean TCP handshakes.
+    use tokio::io::AsyncWriteExt as _;
+
+    // Write a short banner on each accepted connection so the confined probe verifies real
+    // TCP data exchange over the pinned loopback port without invoking `Network.framework`.
     let accept_gw = tokio::spawn(async move {
-        loop {
-            if gw_listener.accept().await.is_err() {
-                break;
-            }
+        while let Ok((mut stream, _)) = gw_listener.accept().await {
+            let _ = stream.write_all(b"GW_OK\n").await;
+            let _ = stream.shutdown().await;
         }
     });
     let accept_other = tokio::spawn(async move {
-        loop {
-            if other_listener.accept().await.is_err() {
-                break;
-            }
+        while let Ok((mut stream, _)) = other_listener.accept().await {
+            let _ = stream.write_all(b"OTHER_OK\n").await;
+            let _ = stream.shutdown().await;
         }
     });
-    let accept_daemon = tokio::spawn(async move {
-        loop {
-            if daemon_listener.accept().await.is_err() {
-                break;
-            }
-        }
-    });
+    let accept_daemon =
+        tokio::spawn(async move { while daemon_listener.accept().await.is_ok() {} });
+
+    // Direct BSD `socket(2)`/`connect(2)` probe using macOS system `/usr/bin/perl` (outside
+    // `$HOME` and without `Network.framework`, unlike `/usr/bin/nc` which signals under Seatbelt
+    // `(deny network*)` on macOS 15).
+    let loopback_probe = |port: u16| -> String {
+        format!(
+            "/usr/bin/perl -MSocket -e 'alarm(5); socket(my $s, PF_INET, SOCK_STREAM, 0) or die $!; connect($s, pack_sockaddr_in({port}, pack(\"C4\", 127, 0, 0, 1))) or die $!; my $line = <$s>; print($line // \"\");'"
+        )
+    };
 
     let ca_tmp = TempDir::new().unwrap();
     let ca_file = ca_tmp.path().join("corp-root.pem");
@@ -442,26 +447,21 @@ providers:
 
     // 1. Pinned gateway loopback port connects cleanly inside real Seatbelt confinement.
     let ok_res = engine
-        .box_run_with_provider(
-            &[
-                "/usr/bin/nc".into(),
-                "-vz".into(),
-                "-w".into(),
-                "2".into(),
-                "127.0.0.1".into(),
-                gw_port.to_string(),
-            ],
-            Some("claude"),
-            true,
-            false,
-        )
+        .box_run_with_provider(&[loopback_probe(gw_port)], Some("claude"), true, false)
         .await
         .unwrap();
     assert_eq!(ok_res.backend, "seatbelt");
     assert_eq!(
         ok_res.exit_code,
         Some(0),
-        "pinned gateway loopback port {gw_port} must connect under Seatbelt; stderr: {}",
+        "pinned gateway loopback port {gw_port} must connect under Seatbelt; stdout: {}; stderr: {}",
+        ok_res.stdout,
+        ok_res.stderr
+    );
+    assert_eq!(
+        ok_res.stdout.trim(),
+        "GW_OK",
+        "pinned gateway loopback port {gw_port} must deliver listener banner; stderr: {}",
         ok_res.stderr
     );
     assert!(
@@ -471,25 +471,20 @@ providers:
 
     // 2. Unrelated loopback port is denied by Seatbelt (`Operation not permitted`).
     let denied_res = engine
-        .box_run_with_provider(
-            &[
-                "/usr/bin/nc".into(),
-                "-vz".into(),
-                "-w".into(),
-                "2".into(),
-                "127.0.0.1".into(),
-                other_port.to_string(),
-            ],
-            Some("claude"),
-            true,
-            false,
-        )
+        .box_run_with_provider(&[loopback_probe(other_port)], Some("claude"), true, false)
         .await
         .unwrap();
     assert_ne!(
         denied_res.exit_code,
         Some(0),
-        "unrelated loopback port {other_port} must be blocked by Seatbelt"
+        "unrelated loopback port {other_port} must be blocked by Seatbelt; stdout: {}; stderr: {}",
+        denied_res.stdout,
+        denied_res.stderr
+    );
+    assert!(
+        !denied_res.stdout.contains("OTHER_OK"),
+        "unrelated loopback port {other_port} must not deliver data under Seatbelt; stdout: {}",
+        denied_res.stdout
     );
 
     // 3. Denied daemon loopback port is refused fail-closed BEFORE spawning Seatbelt.
