@@ -161,7 +161,7 @@ export class YuntaWsStream {
       const reqId = this.sendRpc("initialize", {
         protocol_version: PROTOCOL_VERSION,
         client_name: "yunta-web",
-        client_version: "0.1.0",
+        client_version: "0.1.1",
         surface: "web",
       });
       this.initRequestId = reqId;

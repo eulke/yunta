@@ -201,7 +201,7 @@ export class YuntaWebClient {
     return this.call("initialize", {
       protocol_version: PROTOCOL_VERSION,
       client_name: "yunta-web",
-      client_version: "0.1.0",
+      client_version: "0.1.1",
       surface: "web",
     });
   }
