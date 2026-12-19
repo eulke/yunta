@@ -367,6 +367,12 @@
           "default": true,
           "type": "boolean"
         },
+        "network_ca_bundle": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "network_hosts": {
           "default": [],
           "items": {
@@ -886,6 +892,17 @@
             },
             "project": {
               "$ref": "#/$defs/ProjectId"
+            },
+            "project_config_blob": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Digest"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Content digest of the frozen project `.yunta/config.yaml` bytes (empty when absent\nor skipped on an unsafe implicit root) captured at run start for four-tier environment refresh."
             },
             "runner_overrides": {
               "additionalProperties": {
@@ -3021,6 +3038,29 @@
             "kind",
             "source_seq",
             "deadline_kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Records an audited refresh of trusted host execution-environment configuration\non retry or resume, re-running four-tier resolution against live trusted host\nlayers and the frozen project config blob while keeping workflow governance\nand contract ceilings strictly frozen.",
+          "properties": {
+            "config": {
+              "$ref": "#/$defs/Config"
+            },
+            "kind": {
+              "const": "run_environment_refreshed",
+              "type": "string"
+            },
+            "refreshed_fields": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "kind",
+            "config"
           ],
           "type": "object"
         },

@@ -106,6 +106,7 @@ pub(crate) async fn judge_specs_with_command_specs(
         config,
         live_upstream_proxy,
         engine.is_external_sandbox(),
+        engine.is_remote_mode(),
         active_policy.as_ref(),
         base_secrets,
         env_bindings,
@@ -130,6 +131,7 @@ async fn judge_specs_core(
     config: &Config,
     live_upstream_proxy: Option<String>,
     external_sandbox: bool,
+    is_remote: bool,
     active_policy: Option<&yunta_domain::policy::OrgPolicy>,
     existing_redaction_secrets: Vec<String>,
     env_bindings: Option<&(
@@ -201,11 +203,15 @@ async fn judge_specs_core(
         let spec_mark = format!("{session_mark}-{idx}");
         let runtime = prepare_command_spec_runtime(
             &spec_dir,
+            tree,
+            project_root,
+            data_dir,
             spec_mark.clone(),
             cmd_spec,
             config,
             live_upstream_proxy.clone(),
             external_sandbox,
+            is_remote,
             active_policy,
             existing_redaction_secrets.clone(),
         )
@@ -225,6 +231,9 @@ async fn judge_specs_core(
             helper_binary: helper.clone(),
         })
         .map_err(|e| e.to_string())?;
+        if let Some(ref ca) = runtime.staged_ca_bundle {
+            super::gateway::apply_ca_bundle_to_confinement(ca, &mut conf);
+        }
         if let Some((eps, vars)) = env_bindings {
             super::confinement::apply_env_endpoints(&mut conf, eps, vars);
         }
@@ -1196,13 +1205,30 @@ pub(crate) async fn eval_criterion_command(
     {
         existing_secrets.extend(hook());
     }
+    let data_dir_for_proxy = engine.data_dir.clone();
+    let person_root_for_proxy = engine.person_root.clone();
+    let include_person_for_proxy = !engine.is_remote_mode();
+    let live_proxy = tokio::task::spawn_blocking(move || {
+        crate::engine::load_live_trusted_upstream_proxy(
+            &data_dir_for_proxy,
+            &person_root_for_proxy,
+            include_person_for_proxy,
+        )
+    })
+    .await
+    .ok()
+    .flatten();
     let spec_runtime = match prepare_command_spec_runtime(
         &sess_dir,
+        &eval_tree,
+        &engine.project_root,
+        &engine.data_dir,
         format!("eval-{short_run}-{nonce}"),
         cmd_spec,
         config,
-        config.upstream_proxy.clone(),
+        live_proxy,
         engine.external_sandbox,
+        engine.is_remote_mode(),
         active_policy.as_ref(),
         existing_secrets,
     )
@@ -1222,7 +1248,7 @@ pub(crate) async fn eval_criterion_command(
             return Err(format!("cannot prepare command runtime: {e}"));
         }
     };
-    let conf = match build_command_confinement(&CommandConfinementInput {
+    let mut conf = match build_command_confinement(&CommandConfinementInput {
         tree: &eval_tree,
         project_root: &engine.project_root,
         data_dir: &engine.data_dir,
@@ -1251,6 +1277,9 @@ pub(crate) async fn eval_criterion_command(
             return Err(format!("cannot build confinement: {e}"));
         }
     };
+    if let Some(ref ca) = spec_runtime.staged_ca_bundle {
+        super::gateway::apply_ca_bundle_to_confinement(ca, &mut conf);
+    }
 
     let res = run_confined_command(
         &conf,
@@ -1617,6 +1646,19 @@ pub(crate) async fn run_live_check(
         {
             existing_secrets.extend(hook());
         }
+        let data_dir_for_proxy = engine.data_dir.clone();
+        let person_root_for_proxy = engine.person_root.clone();
+        let include_person_for_proxy = !engine.is_remote_mode();
+        let live_proxy = tokio::task::spawn_blocking(move || {
+            crate::engine::load_live_trusted_upstream_proxy(
+                &data_dir_for_proxy,
+                &person_root_for_proxy,
+                include_person_for_proxy,
+            )
+        })
+        .await
+        .ok()
+        .flatten();
         let env_bindings = engine.active_run_env_bindings(run_id);
         let report = judge_specs_core(
             JudgmentPhase::Work,
@@ -1628,8 +1670,9 @@ pub(crate) async fn run_live_check(
             &format!("chk-{short_run}-{nonce}"),
             Some("check"),
             config,
-            config.upstream_proxy.clone(),
+            live_proxy,
             engine.external_sandbox,
+            engine.is_remote_mode(),
             active_policy.as_ref(),
             existing_secrets,
             Some(&env_bindings),

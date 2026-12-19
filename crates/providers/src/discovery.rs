@@ -51,8 +51,7 @@ pub const MODEL_DISCOVERY_CACHE_TTL_SECS: u64 = 300;
 /// 30 s negative cache TTL dampens spawn storms after a failed probe while recovering promptly once a user installs or logs into Codex.
 pub const MODEL_DISCOVERY_NEG_CACHE_TTL_SECS: u64 = 30;
 
-/// 256 KiB read cap bounds host config parsing during discovery while remaining well above real `~/.codex/config.toml` files.
-const MAX_CODEX_CONFIG_BYTES: usize = 256 * 1024;
+use crate::codex_config::MAX_CODEX_CONFIG_BYTES;
 
 /// 256-byte prefix matches typical kernel interpreter line limits so shebang inspection never scans full binaries.
 const MAX_SHEBANG_BYTES: usize = 256;
@@ -131,10 +130,23 @@ pub struct CodexGatewayDiscoveryConfig {
     pub denied_loopback_ports: Vec<u16>,
     pub loopback_port: Option<u16>,
     pub loopback_targets: Vec<SocketAddr>,
-    pub corp_ca_pem: Option<Vec<u8>>,
-    pub combined_ca_pem: Option<Vec<u8>>,
     /// Secret values scrubbed from returned diagnostic `note` strings.
     pub redaction_values: Vec<String>,
+}
+
+/// Pre-built Codex isolation plan constructed by `yunta-engine` and applied identically across
+/// confined sessions, model discovery, and readiness probes.
+#[derive(Debug, Clone, Default)]
+pub struct PreparedCodexHome {
+    /// Isolated `CODEX_HOME` directory (Mode A), or `None` when keeping host `~/.codex`
+    /// (Mode B or `loads: person`).
+    pub codex_home: Option<PathBuf>,
+    pub writable: Vec<PathBuf>,
+    pub readable: Vec<PathBuf>,
+    pub unreadable: Vec<PathBuf>,
+    pub protected: Vec<PathBuf>,
+    pub extra_env: BTreeMap<String, String>,
+    pub pre_mcp_overrides: Vec<String>,
 }
 
 /// Inputs governing one confined Codex `model/list` discovery attempt.
@@ -151,6 +163,13 @@ pub struct CodexDiscoveryInput {
     pub policy: Option<OrgPolicy>,
     pub gateway_host: Option<String>,
     pub upstream_proxy: Option<String>,
+    pub corp_ca_pem: Option<Vec<u8>>,
+    pub combined_ca_pem: Option<Vec<u8>>,
+    pub load_person_config: bool,
+    pub marker_dir: Option<PathBuf>,
+    pub prepared_home: Option<PreparedCodexHome>,
+    pub redaction_values: Vec<String>,
+    pub extra_allowed_hosts: Vec<String>,
     pub gateway: Option<CodexGatewayDiscoveryConfig>,
 }
 
@@ -353,6 +372,10 @@ fn collect_home_toolchain_dir(
         [first @ ".local", second @ "bin", ..] => {
             granted.push(base.join(first).join(second));
         }
+        // Standalone Codex installs its binary and sibling runtime assets under `~/.codex/packages`.
+        [".codex", "packages", ..] => {
+            granted.push(base.join(".codex/packages"));
+        }
         // Volta: shims under `~/.volta/bin` dispatch through `volta-shim` to `~/.volta/tools/{user,image}`
         // so both `bin` and `tools` are required; neither holds credentials.
         [".volta", ..] => {
@@ -526,14 +549,15 @@ fn host_matches_deny(host: &str, deny_pattern: &str) -> bool {
 /// - Under `OrgPolicy.network_ceiling == NetworkCeiling::None`: strictly built-in Codex hosts
 ///   (plus optional configured gateway host); NEVER reads custom `model_provider` hosts.
 /// - Under `NetworkCeiling::Allowlist | NetworkCeiling::Open` (or when no org policy is active):
-///   built-in Codex hosts plus custom `model_provider` hosts read strictly from
-///   `home/.codex/config.toml` (never project `.yunta/config.yaml`).
+///   built-in Codex hosts plus (ONLY when `load_person_config == true`) custom `model_provider`
+///   hosts read strictly from `home/.codex/config.toml` (never project `.yunta/config.yaml`).
 /// - Always removes any host matching `OrgPolicy.network_hosts_deny`.
 #[must_use]
 pub fn allowed_codex_discovery_hosts(
     home: &Path,
     policy: Option<&OrgPolicy>,
     gateway_host: Option<&str>,
+    load_person_config: bool,
 ) -> Vec<String> {
     let mut allowed: BTreeSet<String> = KnownCli::Codex
         .profile()
@@ -548,10 +572,11 @@ pub fn allowed_codex_discovery_hosts(
         allowed.insert(gw);
     }
 
-    let allow_custom = match policy {
-        Some(p) => p.network_ceiling != NetworkCeiling::None,
-        None => true,
-    };
+    let allow_custom = load_person_config
+        && match policy {
+            Some(p) => p.network_ceiling != NetworkCeiling::None,
+            None => true,
+        };
     if allow_custom {
         let cfg_path = home.join(".codex/config.toml");
         if let Ok(meta) = std::fs::metadata(&cfg_path) {
@@ -638,12 +663,15 @@ pub async fn discover_codex_models_confined(
     let prepared = tokio::task::spawn_blocking(move || prepare_codex_discovery(&setup_input)).await;
     let Ok(Ok(PreparedCodexDiscovery {
         temp_dir,
+        tmp_subdir,
         codex_home,
         program,
+        writable,
         readable,
         unreadable,
         protected,
         extra_env,
+        pre_mcp_overrides,
         allowed_hosts,
         denied_hosts,
     })) = prepared
@@ -653,16 +681,16 @@ pub async fn discover_codex_models_confined(
             Err(err) => format!("codex model discovery setup failed: {err}"),
             Ok(Ok(_)) => unreachable!(),
         };
-        let redactor = input
-            .gateway
-            .as_ref()
-            .map(|g| SecretRedactor::new(g.redaction_values.clone()));
-        let note = redactor.map_or(note.clone(), |r| r.redact(&note));
+        let mut combined_redactions = input.redaction_values.clone();
+        if let Some(g) = input.gateway.as_ref() {
+            combined_redactions.extend(g.redaction_values.iter().cloned());
+        }
+        let redactor = SecretRedactor::new(combined_redactions);
         return DiscoveredProviderModels {
             source: DiscoverySource::Unavailable,
             default_model: None,
             models: Vec::new(),
-            note: Some(note),
+            note: Some(redactor.redact(&note)),
         };
     };
 
@@ -674,20 +702,24 @@ pub async fn discover_codex_models_confined(
                 || !g.allowed_public_endpoints.is_empty()
                 || g.loopback_port.is_some()
         });
-    let mut redaction_secrets: Vec<String> = gw_cfg
-        .map(|g| g.redaction_values.clone())
-        .unwrap_or_default();
+    let mut redaction_secrets: Vec<String> = input.redaction_values.clone();
+    if let Some(g) = gw_cfg {
+        redaction_secrets.extend(g.redaction_values.iter().cloned());
+    }
 
     // 1. Offline-first confined attempt (`Network::None`) — skipped whenever an external gateway
     //    is configured so stale `~/.codex/models_cache.json` never masks gateway models.
     if gw_cfg.is_none() {
         let offline_res = probe_codex_model_list_once(
             temp_dir.path(),
-            &codex_home,
+            &tmp_subdir,
+            codex_home.as_deref(),
             &input.home,
             &input.path_var,
             &program,
+            &pre_mcp_overrides,
             &input.extra_args,
+            &writable,
             &readable,
             &unreadable,
             &protected,
@@ -696,6 +728,7 @@ pub async fn discover_codex_models_confined(
             &[],
             None,
             Network::None,
+            input.marker_dir.clone(),
             input.external_sandbox,
             input.helper_binary.clone(),
         )
@@ -711,19 +744,21 @@ pub async fn discover_codex_models_confined(
             }
             Ok(_) => {}
             Err(CodexProbeError::ConfinementUnavailable(offline_err)) => {
+                let redactor = SecretRedactor::new(redaction_secrets);
                 return DiscoveredProviderModels {
                     source: DiscoverySource::Unavailable,
                     default_model: None,
                     models: Vec::new(),
-                    note: Some(offline_err),
+                    note: Some(redactor.redact(&offline_err)),
                 };
             }
             Err(CodexProbeError::ProbeFailed(offline_err)) if !has_network_targets => {
+                let redactor = SecretRedactor::new(redaction_secrets);
                 return DiscoveredProviderModels {
                     source: DiscoverySource::Unavailable,
                     default_model: None,
                     models: Vec::new(),
-                    note: Some(offline_err),
+                    note: Some(redactor.redact(&offline_err)),
                 };
             }
             Err(CodexProbeError::ProbeFailed(_)) => {}
@@ -853,11 +888,14 @@ pub async fn discover_codex_models_confined(
         .unwrap_or(&[]);
     let online_res = probe_codex_model_list_once(
         temp_dir.path(),
-        &codex_home,
+        &tmp_subdir,
+        codex_home.as_deref(),
         &input.home,
         &input.path_var,
         &program,
+        &pre_mcp_overrides,
         &input.extra_args,
+        &writable,
         &readable,
         &unreadable,
         &protected,
@@ -866,6 +904,7 @@ pub async fn discover_codex_models_confined(
         denied_ports_slice,
         gw_cfg.map(|g| &g.codex_override),
         Network::Proxy(proxy.endpoint().clone()),
+        input.marker_dir.clone(),
         input.external_sandbox,
         input.helper_binary.clone(),
     )
@@ -901,22 +940,57 @@ pub async fn discover_codex_models_confined(
 
 struct PreparedCodexDiscovery {
     temp_dir: tempfile::TempDir,
-    codex_home: PathBuf,
+    tmp_subdir: PathBuf,
+    codex_home: Option<PathBuf>,
     program: PathBuf,
+    writable: Vec<PathBuf>,
     readable: Vec<PathBuf>,
     unreadable: Vec<PathBuf>,
     protected: Vec<PathBuf>,
     extra_env: BTreeMap<String, String>,
+    pre_mcp_overrides: Vec<String>,
     allowed_hosts: Vec<String>,
     denied_hosts: BTreeSet<String>,
 }
 
+fn has_leaf_glob_pattern(path: &Path) -> bool {
+    path.file_name().and_then(|n| n.to_str()).is_some_and(|s| {
+        s.chars()
+            .any(|c| matches!(c, '*' | '?' | '[' | ']' | '{' | '}'))
+    })
+}
+
+fn path_matches_deny_entry(candidate: &Path, d_raw: &Path, d_canon: &Path) -> bool {
+    if has_leaf_glob_pattern(d_raw) {
+        if let (Some(d_parent), Some(leaf_pat)) =
+            (d_raw.parent(), d_raw.file_name().and_then(|n| n.to_str()))
+        {
+            let d_canon_parent = canonicalize_best_effort(d_parent);
+            if let Ok(glob) = globset::Glob::new(leaf_pat) {
+                let matcher = glob.compile_matcher();
+                for anc in candidate.ancestors() {
+                    if let (Some(anc_parent), Some(anc_name)) =
+                        (anc.parent(), anc.file_name().and_then(|n| n.to_str()))
+                    {
+                        if (anc_parent == d_parent || anc_parent == d_canon_parent)
+                            && matcher.is_match(anc_name)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    } else {
+        candidate.starts_with(d_raw) || candidate.starts_with(d_canon)
+    }
+}
+
 fn is_path_denied(raw: &Path, canon: &Path, denied: &[(PathBuf, PathBuf)]) -> bool {
     denied.iter().any(|(d_raw, d_canon)| {
-        raw.starts_with(d_raw)
-            || raw.starts_with(d_canon)
-            || canon.starts_with(d_raw)
-            || canon.starts_with(d_canon)
+        path_matches_deny_entry(raw, d_raw, d_canon)
+            || path_matches_deny_entry(canon, d_raw, d_canon)
     })
 }
 
@@ -951,9 +1025,9 @@ fn prepare_codex_discovery(input: &CodexDiscoveryInput) -> Result<PreparedCodexD
         .prefix("yunta-codex-disc-")
         .tempdir()
         .map_err(|e| format!("cannot create discovery temp dir: {e}"))?;
-    let codex_home = temp_dir.path().join("codex-home");
-    std::fs::create_dir_all(&codex_home)
-        .map_err(|e| format!("cannot create ephemeral codex discovery home: {e}"))?;
+    let tmp_subdir = temp_dir.path().join("tmp");
+    std::fs::create_dir_all(&tmp_subdir)
+        .map_err(|e| format!("cannot create discovery tmp dir: {e}"))?;
 
     let canon_home = canonicalize_best_effort(&input.home);
     let mut unreadable = vec![input.home.clone()];
@@ -970,14 +1044,7 @@ fn prepare_codex_discovery(input: &CodexDiscoveryInput) -> Result<PreparedCodexD
         extra_denied.push((denied.clone(), denied_canon));
     }
 
-    let raw_codex_dir = input.home.join(".codex");
-    let host_codex_dir = canonicalize_best_effort(&raw_codex_dir);
-    let codex_dir_safe = host_codex_dir != input.home
-        && host_codex_dir != canon_home
-        && !canon_home.starts_with(&host_codex_dir)
-        && !input.home.starts_with(&host_codex_dir)
-        && !is_path_denied(&raw_codex_dir, &host_codex_dir, &extra_denied);
-
+    let mut writable = vec![temp_dir.path().to_path_buf()];
     let mut readable = vec![temp_dir.path().to_path_buf()];
     let mut protected: Vec<PathBuf> = Vec::new();
     let mut extra_env: BTreeMap<String, String> = input
@@ -985,98 +1052,181 @@ fn prepare_codex_discovery(input: &CodexDiscoveryInput) -> Result<PreparedCodexD
         .as_ref()
         .map(|g| g.env.clone())
         .unwrap_or_default();
-
-    // When an external gateway is active, do NOT grant read access to the entire `~/.codex`
-    // directory; rely strictly on per-file canonical target grants for permitted metadata files
-    // and explicitly mark omitted sensitive files unreadable (lexical + canonical).
+    let mut pre_mcp_overrides: Vec<String> = Vec::new();
     let gw_cfg = input.gateway.as_ref();
-    if codex_dir_safe && gw_cfg.is_none() {
-        readable.push(raw_codex_dir.clone());
-        readable.push(host_codex_dir.clone());
-    }
 
-    if codex_dir_safe {
-        let mut names: Vec<&str> = Vec::new();
-        let mut omitted: Vec<&str> = Vec::new();
-        if let Some(g) = gw_cfg {
-            omitted.push("models_cache.json");
-            if g.direct_egress {
-                names.push("config.toml");
-            } else {
-                omitted.push("config.toml");
-            }
-            if g.strip_keychain || input.external_sandbox {
-                omitted.push("auth.json");
-            } else {
-                names.push("auth.json");
-            }
-        } else if input.external_sandbox {
-            // In external sandbox mode there is no OS read-only mount; copy non-credential files
-            // read-only rather than symlinking into host `~/.codex`, and never copy `auth.json`.
-            names.extend(["config.toml", "models_cache.json"]);
-        } else {
-            names.extend(["config.toml", "models_cache.json", "auth.json"]);
-        }
-
-        for name in omitted {
-            let raw_omitted = raw_codex_dir.join(name);
-            let canon_omitted = canonicalize_best_effort(&raw_omitted);
-            unreadable.push(raw_omitted);
-            unreadable.push(canon_omitted);
-        }
-
-        for name in names {
-            let src = host_codex_dir.join(name);
-            let target = canonicalize_best_effort(&src);
-            if !target.is_file()
-                || target == input.home
-                || target == canon_home
-                || is_path_denied(&src, &target, &extra_denied)
-            {
+    // When `input.prepared_home` is supplied by `yunta-engine`, bypass the fallback host-symlink
+    // setup completely and apply the pre-built Mode A / Mode B / person confinement plan verbatim.
+    let codex_home: Option<PathBuf> = if let Some(ref plan) = input.prepared_home {
+        for denied in &plan.unreadable {
+            if denied.as_os_str().is_empty() {
                 continue;
             }
-            let dst = codex_home.join(name);
-            if input.external_sandbox {
-                if std::fs::copy(&target, &dst).is_ok() {
+            let denied_canon = canonicalize_best_effort(denied);
+            unreadable.push(denied.clone());
+            if denied_canon != *denied {
+                unreadable.push(denied_canon.clone());
+            }
+            extra_denied.push((denied.clone(), denied_canon));
+        }
+        writable.extend(plan.writable.iter().cloned());
+        protected.extend(plan.protected.iter().cloned());
+        if gw_cfg.is_some_and(|g| g.strip_keychain) {
+            let keychains_raw = input.home.join("Library/Keychains");
+            let keychains_canon = canonicalize_best_effort(&keychains_raw);
+            let sec_plist_raw = input
+                .home
+                .join("Library/Preferences/com.apple.security.plist");
+            let sec_plist_canon = canonicalize_best_effort(&sec_plist_raw);
+            for (raw, canon) in [
+                (keychains_raw, keychains_canon),
+                (sec_plist_raw, sec_plist_canon),
+            ] {
+                if !unreadable.contains(&raw) {
+                    unreadable.push(raw.clone());
+                }
+                if !unreadable.contains(&canon) {
+                    unreadable.push(canon.clone());
+                }
+                extra_denied.push((raw, canon));
+            }
+            let auth_raw = input.home.join(".codex/auth.json");
+            let auth_canon = canonicalize_best_effort(&auth_raw);
+            for p in [auth_raw.clone(), auth_canon.clone()] {
+                if !unreadable.contains(&p) {
+                    unreadable.push(p.clone());
+                }
+                if std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_file())
+                    && !protected.contains(&p)
+                {
+                    protected.push(p);
+                }
+            }
+            extra_denied.push((auth_raw, auth_canon));
+        }
+        extra_env.extend(plan.extra_env.iter().map(|(k, v)| (k.clone(), v.clone())));
+        pre_mcp_overrides.extend(plan.pre_mcp_overrides.iter().cloned());
+        plan.codex_home
+            .as_ref()
+            .map(|p| canonicalize_best_effort(p))
+    } else {
+        let fallback_home = temp_dir.path().join("codex-home");
+        std::fs::create_dir_all(&fallback_home)
+            .map_err(|e| format!("cannot create ephemeral codex discovery home: {e}"))?;
+        let raw_codex_dir = input.home.join(".codex");
+        let host_codex_dir = canonicalize_best_effort(&raw_codex_dir);
+        let codex_dir_safe = host_codex_dir != input.home
+            && host_codex_dir != canon_home
+            && !canon_home.starts_with(&host_codex_dir)
+            && !input.home.starts_with(&host_codex_dir)
+            && !is_path_denied(&raw_codex_dir, &host_codex_dir, &extra_denied);
+
+        if codex_dir_safe && gw_cfg.is_none() {
+            readable.push(raw_codex_dir.clone());
+            readable.push(host_codex_dir.clone());
+        }
+
+        if codex_dir_safe {
+            let mut names: Vec<&str> = Vec::new();
+            let mut omitted: Vec<&str> = Vec::new();
+            if let Some(g) = gw_cfg {
+                omitted.push("models_cache.json");
+                if g.direct_egress {
+                    names.push("config.toml");
+                } else {
+                    omitted.push("config.toml");
+                }
+                if g.strip_keychain || input.external_sandbox {
+                    omitted.push("auth.json");
+                } else {
+                    names.push("auth.json");
+                }
+            } else if input.external_sandbox {
+                names.extend(["config.toml", "models_cache.json"]);
+            } else {
+                names.extend(["config.toml", "models_cache.json", "auth.json"]);
+            }
+
+            for name in omitted {
+                let raw_omitted = raw_codex_dir.join(name);
+                let canon_omitted = canonicalize_best_effort(&raw_omitted);
+                unreadable.push(raw_omitted);
+                unreadable.push(canon_omitted);
+            }
+
+            for name in names {
+                let src = host_codex_dir.join(name);
+                let target = canonicalize_best_effort(&src);
+                if !target.is_file()
+                    || target == input.home
+                    || target == canon_home
+                    || is_path_denied(&src, &target, &extra_denied)
+                {
+                    continue;
+                }
+                let dst = fallback_home.join(name);
+                if input.external_sandbox {
+                    if std::fs::copy(&target, &dst).is_ok() {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt as _;
+                            // best-effort: keep copied metadata file read-only in external sandbox mode.
+                            let _ = std::fs::set_permissions(
+                                &dst,
+                                std::fs::Permissions::from_mode(0o400),
+                            );
+                        }
+                    }
+                } else {
+                    readable.push(target.clone());
                     #[cfg(unix)]
                     {
-                        use std::os::unix::fs::PermissionsExt as _;
-                        // best-effort: keep copied metadata file read-only in external sandbox mode.
-                        let _ =
-                            std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o400));
+                        // best-effort: link optional read-only user Codex file into ephemeral CODEX_HOME.
+                        let _ = std::os::unix::fs::symlink(&target, &dst);
                     }
                 }
-            } else {
-                readable.push(target.clone());
-                #[cfg(unix)]
-                {
-                    // best-effort: link optional read-only user Codex file into ephemeral CODEX_HOME.
-                    let _ = std::os::unix::fs::symlink(&target, &dst);
-                }
             }
         }
-    }
+        Some(canonicalize_best_effort(&fallback_home))
+    };
 
-    if let Some(g) = gw_cfg {
-        if let Some(ref pem) = g.corp_ca_pem {
-            let corp_ca_path = temp_dir.path().join("corp-ca.pem");
-            std::fs::write(&corp_ca_path, pem)
-                .map_err(|e| format!("failed to write discovery corp CA bundle: {e}"))?;
-            protected.push(corp_ca_path.clone());
-            extra_env.insert(
-                "NODE_EXTRA_CA_CERTS".to_string(),
-                corp_ca_path.to_string_lossy().into_owned(),
-            );
+    if let Some(ref pem) = input.corp_ca_pem {
+        let corp_ca_path = temp_dir.path().join("corp-ca.pem");
+        std::fs::write(&corp_ca_path, pem)
+            .map_err(|e| format!("failed to write discovery corp CA bundle: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            // best-effort: keep staged corporate root certificate read-only inside confinement.
+            let _ = std::fs::set_permissions(&corp_ca_path, std::fs::Permissions::from_mode(0o444));
         }
-        if let Some(ref combined) = g.combined_ca_pem {
-            let bundle_path = temp_dir.path().join("ca-bundle.pem");
-            std::fs::write(&bundle_path, combined)
-                .map_err(|e| format!("failed to write discovery combined CA bundle: {e}"))?;
-            protected.push(bundle_path.clone());
-            let bundle_str = bundle_path.to_string_lossy().into_owned();
-            for var in ["SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"] {
-                extra_env.insert(var.to_string(), bundle_str.clone());
-            }
+        protected.push(corp_ca_path.clone());
+        extra_env.insert(
+            "NODE_EXTRA_CA_CERTS".to_string(),
+            corp_ca_path.to_string_lossy().into_owned(),
+        );
+    }
+    if let Some(ref combined) = input.combined_ca_pem {
+        let bundle_path = temp_dir.path().join("ca-bundle.pem");
+        std::fs::write(&bundle_path, combined)
+            .map_err(|e| format!("failed to write discovery combined CA bundle: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            // best-effort: keep staged combined CA bundle read-only inside confinement.
+            let _ = std::fs::set_permissions(&bundle_path, std::fs::Permissions::from_mode(0o444));
+        }
+        protected.push(bundle_path.clone());
+        let bundle_str = bundle_path.to_string_lossy().into_owned();
+        for var in [
+            "SSL_CERT_FILE",
+            "REQUESTS_CA_BUNDLE",
+            "CURL_CA_BUNDLE",
+            "GIT_SSL_CAINFO",
+            "CARGO_HTTP_CAINFO",
+            "CODEX_CA_CERTIFICATE",
+        ] {
+            extra_env.insert(var.to_string(), bundle_str.clone());
         }
     }
 
@@ -1088,6 +1238,26 @@ fn prepare_codex_discovery(input: &CodexDiscoveryInput) -> Result<PreparedCodexD
             &extra_denied,
             &mut readable,
         );
+    }
+    // Apply explicitly approved readable grants from `prepared_home` AFTER filtering
+    // `input.extra_readable` against `plan.unreadable` (so deeper grants such as
+    // `~/.codex/packages` survive shallower `unreadable: [~/.codex]`).
+    if let Some(ref plan) = input.prepared_home {
+        readable.extend(plan.readable.iter().cloned());
+        if gw_cfg.is_some_and(|g| g.strip_keychain) {
+            let keychains_raw = input.home.join("Library/Keychains");
+            let keychains_canon = canonicalize_best_effort(&keychains_raw);
+            let sec_plist_raw = input
+                .home
+                .join("Library/Preferences/com.apple.security.plist");
+            let sec_plist_canon = canonicalize_best_effort(&sec_plist_raw);
+            readable.retain(|p| {
+                !p.starts_with(&keychains_raw)
+                    && !p.starts_with(&keychains_canon)
+                    && p != &sec_plist_raw
+                    && p != &sec_plist_canon
+            });
+        }
     }
     if let Some(ref helper) = input.helper_binary {
         readable.push(helper.clone());
@@ -1120,13 +1290,27 @@ fn prepare_codex_discovery(input: &CodexDiscoveryInput) -> Result<PreparedCodexD
 
     let allowed_hosts = if let Some(g) = gw_cfg {
         let mut allowed: BTreeSet<String> = if g.direct_egress {
-            allowed_codex_discovery_hosts(
+            let mut set: BTreeSet<String> = allowed_codex_discovery_hosts(
                 &input.home,
                 input.policy.as_ref(),
                 input.gateway_host.as_deref(),
+                input.load_person_config,
             )
             .into_iter()
-            .collect()
+            .collect();
+            let ceiling_none = input
+                .policy
+                .as_ref()
+                .is_some_and(|p| p.network_ceiling == NetworkCeiling::None);
+            if !ceiling_none {
+                for h in &input.extra_allowed_hosts {
+                    let norm = normalize_hostname(h);
+                    if !norm.is_empty() {
+                        set.insert(norm);
+                    }
+                }
+            }
+            set
         } else {
             let mut set = BTreeSet::new();
             if let Some(gw) = input
@@ -1160,11 +1344,30 @@ fn prepare_codex_discovery(input: &CodexDiscoveryInput) -> Result<PreparedCodexD
         }
         allowed.into_iter().collect()
     } else {
-        allowed_codex_discovery_hosts(
+        let mut allowed: BTreeSet<String> = allowed_codex_discovery_hosts(
             &input.home,
             input.policy.as_ref(),
             input.gateway_host.as_deref(),
+            input.load_person_config,
         )
+        .into_iter()
+        .collect();
+        let ceiling_none = input
+            .policy
+            .as_ref()
+            .is_some_and(|p| p.network_ceiling == NetworkCeiling::None);
+        if !ceiling_none {
+            for h in &input.extra_allowed_hosts {
+                let norm = normalize_hostname(h);
+                if !norm.is_empty() {
+                    allowed.insert(norm);
+                }
+            }
+        }
+        if let Some(p) = input.policy.as_ref() {
+            allowed.retain(|h| !p.network_hosts_deny.iter().any(|d| host_matches_deny(h, d)));
+        }
+        allowed.into_iter().collect()
     };
     let mut denied_hosts: BTreeSet<String> = input
         .policy
@@ -1188,12 +1391,15 @@ fn prepare_codex_discovery(input: &CodexDiscoveryInput) -> Result<PreparedCodexD
 
     Ok(PreparedCodexDiscovery {
         temp_dir,
+        tmp_subdir,
         codex_home,
         program,
+        writable,
         readable,
         unreadable,
         protected,
         extra_env,
+        pre_mcp_overrides,
         allowed_hosts,
         denied_hosts,
     })
@@ -1237,11 +1443,14 @@ impl CodexProbeError {
 #[allow(clippy::too_many_arguments)]
 async fn probe_codex_model_list_once(
     temp_dir: &Path,
-    codex_home: &Path,
+    tmp_subdir: &Path,
+    codex_home: Option<&Path>,
     home: &Path,
     path_var: &str,
     program: &Path,
+    pre_mcp_overrides: &[String],
     extra_args: &[String],
+    writable: &[PathBuf],
     readable: &[PathBuf],
     unreadable: &[PathBuf],
     protected: &[PathBuf],
@@ -1250,6 +1459,7 @@ async fn probe_codex_model_list_once(
     denied_loopback_ports: &[u16],
     codex_gateway: Option<&CodexGatewayOverride>,
     network: Network,
+    marker_dir: Option<PathBuf>,
     external_sandbox: bool,
     helper_binary: Option<PathBuf>,
 ) -> Result<(Vec<String>, Option<String>), CodexProbeError> {
@@ -1257,14 +1467,13 @@ async fn probe_codex_model_list_once(
     let session_mark = format!("codex-disc-{}-{seq}", std::process::id());
     let mut env = BTreeMap::new();
     env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
-    env.insert(
-        "CODEX_HOME".to_string(),
-        codex_home.to_string_lossy().into_owned(),
-    );
-    env.insert(
-        "TMPDIR".to_string(),
-        temp_dir.to_string_lossy().into_owned(),
-    );
+    if let Some(ch) = codex_home {
+        env.insert("CODEX_HOME".to_string(), ch.to_string_lossy().into_owned());
+    }
+    let tmp_str = tmp_subdir.to_string_lossy().into_owned();
+    env.insert("TMPDIR".to_string(), tmp_str.clone());
+    env.insert("TEMP".to_string(), tmp_str.clone());
+    env.insert("TMP".to_string(), tmp_str);
     env.insert("YUNTA_SESSION".to_string(), session_mark.clone());
     env.insert(
         "PATH".to_string(),
@@ -1303,7 +1512,7 @@ async fn probe_codex_model_list_once(
 
     let confinement = Confinement {
         tree: temp_dir.to_path_buf(),
-        writable: vec![temp_dir.to_path_buf()],
+        writable: writable.to_vec(),
         protected: protected.to_vec(),
         unreadable: unreadable.to_vec(),
         readable: readable.to_vec(),
@@ -1318,12 +1527,16 @@ async fn probe_codex_model_list_once(
         readonly_file_overlays: Vec::new(),
         session_dir: Some(temp_dir.to_path_buf()),
         cache_templates: None,
-        marker_dir: None,
+        marker_dir,
         external: external_sandbox,
         helper_binary,
     };
 
     let mut args = vec!["app-server".to_string(), "--stdio".to_string()];
+    for kv in pre_mcp_overrides {
+        args.push("-c".to_string());
+        args.push(kv.clone());
+    }
     args.extend(extra_args.iter().cloned());
     if let Some(gw) = codex_gateway {
         append_codex_gateway_args(&mut args, gw);
@@ -1679,7 +1892,7 @@ base_url = "https://meta.internal./api"
             network_ceiling: NetworkCeiling::None,
             ..OrgPolicy::default()
         };
-        let hosts_none = allowed_codex_discovery_hosts(home, Some(&ceiling_none), None);
+        let hosts_none = allowed_codex_discovery_hosts(home, Some(&ceiling_none), None, true);
         assert_eq!(
             hosts_none,
             vec![
@@ -1689,8 +1902,8 @@ base_url = "https://meta.internal./api"
             ]
         );
 
-        // Under NetworkCeiling::Allowlist with network_hosts_deny: includes valid custom hosts
-        // from ~/.codex/config.toml while filtering denied hosts including trailing-dot FQDNs.
+        // Under `load_person_config == false` (`loads: run`): personal custom providers are ignored
+        // even under `NetworkCeiling::Allowlist`.
         let ceiling_allow = OrgPolicy {
             network_ceiling: NetworkCeiling::Allowlist,
             network_hosts_deny: vec![
@@ -1699,7 +1912,13 @@ base_url = "https://meta.internal./api"
             ],
             ..OrgPolicy::default()
         };
-        let hosts_allow = allowed_codex_discovery_hosts(home, Some(&ceiling_allow), None);
+        let hosts_run = allowed_codex_discovery_hosts(home, Some(&ceiling_allow), None, false);
+        assert!(!hosts_run.contains(&"models.partner.example".to_string()));
+        assert!(!hosts_run.contains(&"gateway.corp.example".to_string()));
+
+        // Under NetworkCeiling::Allowlist with `load_person_config == true`: includes valid custom
+        // hosts from ~/.codex/config.toml while filtering denied hosts including trailing-dot FQDNs.
+        let hosts_allow = allowed_codex_discovery_hosts(home, Some(&ceiling_allow), None, true);
         assert!(hosts_allow.contains(&"models.partner.example".to_string()));
         assert!(hosts_allow.contains(&"gateway.corp.example".to_string()));
         assert!(hosts_allow.contains(&"chatgpt.com".to_string()));
@@ -1912,6 +2131,13 @@ base_url = "https://meta.internal./api"
             policy: None,
             gateway_host: None,
             upstream_proxy: None,
+            corp_ca_pem: None,
+            combined_ca_pem: None,
+            load_person_config: false,
+            marker_dir: None,
+            prepared_home: None,
+            redaction_values: Vec::new(),
+            extra_allowed_hosts: Vec::new(),
             gateway: None,
         })
         .expect("prepare discovery");
@@ -1943,6 +2169,13 @@ base_url = "https://meta.internal./api"
             policy: None,
             gateway_host: None,
             upstream_proxy: None,
+            corp_ca_pem: None,
+            combined_ca_pem: None,
+            load_person_config: false,
+            marker_dir: None,
+            prepared_home: None,
+            redaction_values: Vec::new(),
+            extra_allowed_hosts: Vec::new(),
             gateway: None,
         })
         .expect("prepare denied mise discovery");
@@ -2132,6 +2365,17 @@ base_url = "https://meta.internal./api"
             policy: None,
             gateway_host: Some("gw.corp.internal".into()),
             upstream_proxy: None,
+            corp_ca_pem: Some(
+                b"-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----\n".to_vec(),
+            ),
+            combined_ca_pem: Some(
+                b"-----BEGIN CERTIFICATE-----\nCOMBINED\n-----END CERTIFICATE-----\n".to_vec(),
+            ),
+            load_person_config: false,
+            marker_dir: None,
+            prepared_home: None,
+            redaction_values: Vec::new(),
+            extra_allowed_hosts: Vec::new(),
             gateway: Some(CodexGatewayDiscoveryConfig {
                 codex_override: CodexGatewayOverride {
                     provider_key: "yunta_gw_test".into(),
@@ -2152,12 +2396,6 @@ base_url = "https://meta.internal./api"
                 denied_loopback_ports: vec![19000],
                 loopback_port: None,
                 loopback_targets: Vec::new(),
-                corp_ca_pem: Some(
-                    b"-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----\n".to_vec(),
-                ),
-                combined_ca_pem: Some(
-                    b"-----BEGIN CERTIFICATE-----\nCOMBINED\n-----END CERTIFICATE-----\n".to_vec(),
-                ),
                 redaction_values: vec!["gw-secret".into()],
             }),
         })
@@ -2169,9 +2407,10 @@ base_url = "https://meta.internal./api"
             .readable
             .contains(&canonicalize_best_effort(&codex_dir)));
         // Omitted files are marked unreadable and absent from ephemeral CODEX_HOME.
+        let ch = prep.codex_home.as_ref().expect("ephemeral codex_home");
         for omitted in ["auth.json", "config.toml", "models_cache.json"] {
             assert!(prep.unreadable.contains(&codex_dir.join(omitted)));
-            assert!(!prep.codex_home.join(omitted).exists());
+            assert!(!ch.join(omitted).exists());
         }
         // Built-in hosts are suppressed except explicit `extra_trusted_hosts`, and custom
         // `config.toml` hosts are excluded.
@@ -2188,6 +2427,9 @@ base_url = "https://meta.internal./api"
         assert!(prep.extra_env.contains_key("SSL_CERT_FILE"));
         assert!(prep.extra_env.contains_key("REQUESTS_CA_BUNDLE"));
         assert!(prep.extra_env.contains_key("CURL_CA_BUNDLE"));
+        assert!(prep.extra_env.contains_key("GIT_SSL_CAINFO"));
+        assert!(prep.extra_env.contains_key("CARGO_HTTP_CAINFO"));
+        assert!(prep.extra_env.contains_key("CODEX_CA_CERTIFICATE"));
         assert_eq!(prep.protected.len(), 2);
 
         // Under `OrgPolicy.network_ceiling == NetworkCeiling::None` with `direct_egress: false`,
@@ -2208,6 +2450,13 @@ base_url = "https://meta.internal./api"
             policy: Some(restrictive),
             gateway_host: None,
             upstream_proxy: None,
+            corp_ca_pem: None,
+            combined_ca_pem: None,
+            load_person_config: false,
+            marker_dir: None,
+            prepared_home: None,
+            redaction_values: Vec::new(),
+            extra_allowed_hosts: Vec::new(),
             gateway: Some(CodexGatewayDiscoveryConfig {
                 codex_override: CodexGatewayOverride {
                     provider_key: "yunta_gw_test".into(),
@@ -2231,8 +2480,6 @@ base_url = "https://meta.internal./api"
                 denied_loopback_ports: Vec::new(),
                 loopback_port: None,
                 loopback_targets: Vec::new(),
-                corp_ca_pem: None,
-                combined_ca_pem: None,
                 redaction_values: Vec::new(),
             }),
         })
@@ -2312,6 +2559,13 @@ for raw in sys.stdin:
             policy: None,
             gateway_host: None,
             upstream_proxy: None,
+            corp_ca_pem: None,
+            combined_ca_pem: None,
+            load_person_config: false,
+            marker_dir: None,
+            prepared_home: None,
+            redaction_values: Vec::new(),
+            extra_allowed_hosts: Vec::new(),
             gateway: Some(CodexGatewayDiscoveryConfig {
                 codex_override: CodexGatewayOverride {
                     provider_key: "yunta_gw_nonlo".into(),
@@ -2332,8 +2586,6 @@ for raw in sys.stdin:
                 denied_loopback_ports: Vec::new(),
                 loopback_port: None,
                 loopback_targets: Vec::new(),
-                corp_ca_pem: None,
-                combined_ca_pem: None,
                 redaction_values: vec!["gw-secret".into()],
             }),
         })
@@ -2347,5 +2599,93 @@ for raw in sys.stdin:
         );
         assert_eq!(out.default_model.as_deref(), Some("corp-gpt-5"));
         assert_eq!(out.models, vec!["corp-gpt-5".to_string()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_codex_discovery_strips_keychain_and_hides_auth_even_with_person_prepared_home() {
+        let td = tempfile::tempdir().unwrap();
+        let home = td.path().join("home");
+        let codex_dir = home.join(".codex");
+        let keychains = home.join("Library/Keychains");
+        let bin_dir = td.path().join("bin");
+        for d in [&codex_dir, &keychains, &bin_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(codex_dir.join("auth.json"), r#"{"auth_mode":"chatgpt"}"#).unwrap();
+        let fake_codex = bin_dir.join("codex");
+        std::fs::write(&fake_codex, "#!/bin/sh\nexit 0\n").unwrap();
+
+        let prepared = PreparedCodexHome {
+            codex_home: None,
+            writable: vec![codex_dir.clone()],
+            readable: vec![codex_dir.clone(), keychains.clone()],
+            unreadable: Vec::new(),
+            protected: Vec::new(),
+            extra_env: BTreeMap::new(),
+            pre_mcp_overrides: Vec::new(),
+        };
+        let input = CodexDiscoveryInput {
+            home: home.clone(),
+            path_var: bin_dir.display().to_string(),
+            program_override: Some(fake_codex),
+            extra_args: Vec::new(),
+            extra_readable: Vec::new(),
+            extra_unreadable: Vec::new(),
+            helper_binary: None,
+            external_sandbox: false,
+            policy: None,
+            gateway_host: None,
+            upstream_proxy: None,
+            corp_ca_pem: None,
+            combined_ca_pem: None,
+            load_person_config: true,
+            marker_dir: None,
+            prepared_home: Some(prepared),
+            redaction_values: Vec::new(),
+            extra_allowed_hosts: Vec::new(),
+            gateway: Some(CodexGatewayDiscoveryConfig {
+                codex_override: CodexGatewayOverride {
+                    provider_key: "yunta_gw_person".into(),
+                    base_url: "https://gw.example.com/api".into(),
+                    env_key: Some("OPENAI_API_KEY".into()),
+                },
+                env: BTreeMap::from([("OPENAI_API_KEY".into(), "gw-secret".into())]),
+                direct_egress: false,
+                strip_keychain: true,
+                extra_trusted_hosts: Vec::new(),
+                suppressed_builtin_hosts: vec!["api.openai.com".into(), "chatgpt.com".into()],
+                private_endpoints: BTreeSet::new(),
+                external_non_loopback_private_endpoints: BTreeSet::new(),
+                allowed_public_endpoints: BTreeSet::new(),
+                denied_loopback_ports: Vec::new(),
+                loopback_port: None,
+                loopback_targets: Vec::new(),
+                redaction_values: vec!["gw-secret".into()],
+            }),
+        };
+        let prep = prepare_codex_discovery(&input).expect("prepare_codex_discovery");
+        assert!(
+            !prep.readable.contains(&keychains),
+            "strip_keychain gateway must strip Library/Keychains from prepared_home readable"
+        );
+        assert!(
+            prep.unreadable.contains(&codex_dir.join("auth.json")),
+            "strip_keychain gateway must mark ~/.codex/auth.json unreadable"
+        );
+        assert!(
+            prep.protected.contains(&codex_dir.join("auth.json")),
+            "strip_keychain gateway must mark regular ~/.codex/auth.json protected"
+        );
+
+        // When `~/.codex/auth.json` is a symlink leaving `~/.codex`, it stays unreadable without
+        // putting the symlink path into `protected`.
+        let outside = td.path().join("outside-auth.json");
+        std::fs::write(&outside, r#"{"auth_mode":"chatgpt"}"#).unwrap();
+        std::fs::remove_file(codex_dir.join("auth.json")).unwrap();
+        std::os::unix::fs::symlink(&outside, codex_dir.join("auth.json")).unwrap();
+        let prep_sym = prepare_codex_discovery(&input).expect("prepare_codex_discovery symlink");
+        assert!(prep_sym.unreadable.contains(&codex_dir.join("auth.json")));
+        assert!(!prep_sym.protected.contains(&codex_dir.join("auth.json")));
     }
 }

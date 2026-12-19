@@ -1102,6 +1102,7 @@ impl DaemonService {
                     active_clients: self.active_clients(),
                     failed_deliveries: 0,
                     maintenance_reason: Some(maint.ctx.reason.clone()),
+                    warnings: Vec::new(),
                 })
             }
             "daemon.stop" => {

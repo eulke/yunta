@@ -280,6 +280,13 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
         ),
     ];
 
+    // Emit Mode B / confinement pre-MCP overrides BEFORE `mcp_servers.yunta.*`, `extra_args`,
+    // and `codex_gateway` so Yunta's own bridge and gateway overrides always take precedence.
+    for kv in &spec.codex_pre_mcp_overrides {
+        args.push("-c".to_string());
+        args.push(kv.clone());
+    }
+
     if let (Some(sock), Some(yunta_bin)) = (&spec.mcp_socket, &spec.yunta_binary) {
         args.push("-c".to_string());
         args.push(format_codex_toml_override(
@@ -2003,6 +2010,7 @@ for line in sys.stdin:
                 skills: Vec::new(),
                 load_person_config: false,
                 claude_gateway: None,
+                codex_pre_mcp_overrides: Vec::new(),
                 codex_gateway: Some(CodexGatewayOverride {
                     provider_key: gw_key.clone(),
                     base_url: "http://127.0.0.1:18787/api".into(),

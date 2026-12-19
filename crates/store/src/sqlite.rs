@@ -4494,7 +4494,6 @@ fn apply_event_to_projections(tx: &Connection, event: &Event) -> Result<(), Stor
         EventBody::RunCreated {
             project,
             workflow,
-            workflow_digest,
             config,
             spend_project,
             ..
@@ -4517,7 +4516,9 @@ fn apply_event_to_projections(tx: &Connection, event: &Event) -> Result<(), Stor
                 starter_project,
                 at_ms,
             )?;
-            insert_run_object_ref(tx, run_id, workflow_digest)?;
+            for digest in event_digests(&event.body) {
+                insert_run_object_ref(tx, run_id, digest)?;
+            }
         }
         EventBody::RunStopped { .. } => {
             tx.prepare_cached(
@@ -4779,8 +4780,15 @@ pub(crate) fn event_digests(body: &EventBody) -> Vec<&Digest> {
     let mut out = Vec::new();
     match body {
         EventBody::RunCreated {
-            workflow_digest, ..
-        } => out.push(workflow_digest),
+            workflow_digest,
+            project_config_blob,
+            ..
+        } => {
+            out.push(workflow_digest);
+            if let Some(d) = project_config_blob {
+                out.push(d);
+            }
+        }
         EventBody::CallEntered {
             workflow_digest,
             input_documents,
@@ -4917,6 +4925,7 @@ pub(crate) fn event_digests(body: &EventBody) -> Vec<&Digest> {
         | EventBody::PullRequestChanged { receipt: None, .. }
         | EventBody::HookStarted { .. }
         | EventBody::HookRan { .. }
+        | EventBody::RunEnvironmentRefreshed { .. }
         | EventBody::HostSuspended { .. }
         | EventBody::DeadlineReached { .. }
         | EventBody::EngineFault { .. }
@@ -5004,6 +5013,7 @@ mod tests {
                     merge_repair_item_id: None,
                     workflow_pack: None,
                     workflow_pack_digest: None,
+                    project_config_blob: None,
                 },
             },
             Event {
@@ -5176,6 +5186,7 @@ mod tests {
                 merge_repair_item_id: None,
                 workflow_pack: None,
                 workflow_pack_digest: None,
+                project_config_blob: None,
             },
         };
 
@@ -5304,6 +5315,7 @@ mod tests {
                     merge_repair_item_id: None,
                     workflow_pack: None,
                     workflow_pack_digest: None,
+                    project_config_blob: None,
                 },
             })
             .unwrap();
@@ -5371,6 +5383,7 @@ mod tests {
                     merge_repair_item_id: None,
                     workflow_pack: None,
                     workflow_pack_digest: None,
+                    project_config_blob: None,
                 },
             })
             .unwrap();
@@ -5481,6 +5494,7 @@ mod tests {
                     merge_repair_item_id: None,
                     workflow_pack: None,
                     workflow_pack_digest: None,
+                    project_config_blob: None,
                 },
             })
             .unwrap();
@@ -5510,6 +5524,7 @@ mod tests {
                     merge_repair_item_id: None,
                     workflow_pack: None,
                     workflow_pack_digest: None,
+                    project_config_blob: None,
                 },
             })
             .unwrap();
@@ -5610,5 +5625,94 @@ mod tests {
                 & 0o777;
             assert_eq!(mode, 0o600, "SqliteStore::backup must enforce mode 0600");
         }
+    }
+
+    #[test]
+    fn project_config_blob_persists_in_object_refs_and_config_events_are_indexed() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("cfg-events.db");
+        let store = SqliteStore::open(&db_path).unwrap();
+        let at = Timestamp::from_millis(1_760_000_000_000);
+        let run = RunId::from_parts(1_760_000_000_001, 7);
+        let wf_digest = Digest::of_bytes(b"wf-body");
+        let proj_digest = Digest::of_bytes(b"version: 1\n");
+
+        store
+            .append(&Event {
+                run: run.clone(),
+                seq: Seq::FIRST,
+                at,
+                actor: Actor::person("alice", yunta_domain::event::Surface::Cli),
+                body: EventBody::RunCreated {
+                    project: ProjectId::example(),
+                    workflow: WorkflowName::parse("demo").unwrap(),
+                    workflow_digest: wf_digest.clone(),
+                    config: Box::new(Config::default()),
+                    base_sha: "abc".to_string(),
+                    inputs: BTreeMap::new(),
+                    given_gates: BTreeMap::new(),
+                    work_item_fingerprint: None,
+                    effective_level: None,
+                    spend_project: None,
+                    ask_always: false,
+                    runner_overrides: BTreeMap::new(),
+                    merge_repair_item_id: None,
+                    workflow_pack: None,
+                    workflow_pack_digest: None,
+                    project_config_blob: Some(proj_digest.clone()),
+                },
+            })
+            .unwrap();
+        store
+            .append(&Event {
+                run: run.clone(),
+                seq: Seq::FIRST.next(),
+                at,
+                actor: Actor::engine(),
+                body: EventBody::RunStopped {
+                    reason: yunta_domain::event::StopReason::Person,
+                },
+            })
+            .unwrap();
+        let refreshed_cfg = Config {
+            network_ca_bundle: Some("/etc/ssl/certs/corp.pem".to_string()),
+            ..Default::default()
+        };
+        store
+            .append(&Event {
+                run: run.clone(),
+                seq: Seq::FIRST.next().next(),
+                at,
+                actor: Actor::engine(),
+                body: EventBody::RunEnvironmentRefreshed {
+                    config: Box::new(refreshed_cfg),
+                    refreshed_fields: vec!["network.ca_bundle(organization)".to_string()],
+                },
+            })
+            .unwrap();
+
+        let refs = store.referenced_objects().unwrap();
+        assert!(refs.contains(&wf_digest));
+        assert!(
+            refs.contains(&proj_digest),
+            "project_config_blob must be tracked in object_refs so GC preserves it"
+        );
+
+        let cfg_events = store.config_events_for_run(&run).unwrap();
+        assert_eq!(cfg_events.len(), 2);
+        assert_eq!(cfg_events[0].seq.get(), 1);
+        assert_eq!(cfg_events[1].seq.get(), 3);
+        assert_eq!(store.latest_config_event_seq(&run).unwrap(), Some(3));
+
+        // Verify Migration 11 created idx_events_run_kind.
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let idx_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_events_run_kind'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(idx_count, 1);
     }
 }

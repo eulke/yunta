@@ -8,6 +8,7 @@
 
 pub(crate) mod budget;
 pub mod closing;
+pub mod codex_home;
 pub mod confinement;
 pub mod gateway;
 pub mod judge;
@@ -1282,10 +1283,16 @@ pub struct EngineRuntimeHandle {
     >,
     pub rag: Arc<crate::rag::RagBroker>,
     pub external_sandbox: bool,
+    pub remote_mode: Arc<std::sync::atomic::AtomicBool>,
     pub shutting_down: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl EngineRuntimeHandle {
+    /// Returns whether the owning engine serves a remote listener.
+    #[must_use]
+    pub fn is_remote_mode(&self) -> bool {
+        self.remote_mode.load(std::sync::atomic::Ordering::Acquire)
+    }
     /// Returns all active sandbox forwarder endpoints and `YUNTA_ENV_*` environment variables
     /// currently provisioned for `run_id`.
     pub fn active_run_env_bindings(

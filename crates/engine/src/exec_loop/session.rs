@@ -48,8 +48,8 @@ use crate::exec_loop::confinement::{
 };
 use crate::exec_loop::gateway::{
     apply_ca_bundle_to_confinement, build_claude_gateway_settings, build_codex_gateway_override,
-    normalize_gateway_host, prepare_gateway_credential_isolation, prepare_session_ca_bundle,
-    resolve_provider_gateway, GatewayIsolationExtras,
+    collect_ca_bundle_entries, normalize_gateway_host, prepare_gateway_credential_isolation,
+    prepare_session_ca_bundles, resolve_provider_gateway, GatewayIsolationExtras,
 };
 use crate::exec_loop::judge::{emit_run_stopped, ensure_run_tree_leased};
 use crate::exec_loop::prompt::{
@@ -1065,6 +1065,8 @@ pub(crate) struct OpenTaskSession {
     last_green_criteria: Vec<String>,
     last_red_criteria: Vec<String>,
     degraded_caps_logged: BTreeSet<String>,
+    codex_auth_lease: Option<crate::exec_loop::codex_home::CodexAuthLease>,
+    codex_cleanup_auth_path: Option<PathBuf>,
 }
 
 /// A driver returns either a workflow outcome or a request for another runner.
@@ -1181,6 +1183,25 @@ impl OpenTaskSession {
                     used: self.session_usage.weighted_tokens,
                     allowed: self.session_token_cap,
                 })));
+            }
+            if let Some(ref lease) = self.codex_auth_lease {
+                if let Some(why) = lease.reconcile().await.degraded_detail() {
+                    if self
+                        .degraded_caps_logged
+                        .insert(format!("codex_oauth_reconciliation:{why}"))
+                    {
+                        // best-effort: record pre-turn Codex OAuth reconciliation advisory once per session.
+                        let _ = engine.append_next_event(
+                            &self.inv.run_id,
+                            Actor::engine(),
+                            EventBody::CapabilityDegraded {
+                                session: self.session_id.clone(),
+                                capability: "codex_oauth_reconciliation".to_string(),
+                                why,
+                            },
+                        );
+                    }
+                }
             }
             self.turn_ordinal = self.turn_ordinal.saturating_add(1);
             let drained_steers: Vec<(String, Digest)> = self
@@ -1488,6 +1509,12 @@ impl OpenTaskSession {
                 }
             }
 
+            let post_turn_advisory = if let Some(ref lease) = self.codex_auth_lease {
+                lease.reconcile().await.degraded_detail()
+            } else {
+                None
+            };
+
             // A provider can report a refusal as a turn error before the session
             // ends. Resolve its cause before persisting the reservation outcome.
             if terminal_fail.is_none() {
@@ -1530,6 +1557,11 @@ impl OpenTaskSession {
             // in-flight `shutdown_async` interrupt/close never writes `TurnFinished`,
             // `NodeFailed`, `SessionLost`, or loops into a steering turn.
             if engine.is_shutting_down() {
+                if let Some(ref why) = post_turn_advisory {
+                    tracing::warn!(
+                        "post-turn codex OAuth reconciliation advisory during shutdown: {why}"
+                    );
+                }
                 return Ok(SessionExit::Visit(VisitOutcome::Parked));
             }
 
@@ -1538,9 +1570,19 @@ impl OpenTaskSession {
             // never loops on `ProviderStopReason::Interrupted`, and never runs closing judgment.
             if let Ok(latest) = engine.fold_run_state(&self.inv.run_id) {
                 if latest.status.is_final() {
+                    if let Some(ref why) = post_turn_advisory {
+                        tracing::warn!(
+                            "post-turn codex OAuth reconciliation advisory on finalized run: {why}"
+                        );
+                    }
                     return Ok(SessionExit::Visit(VisitOutcome::Parked));
                 }
                 if latest.status == yunta_domain::event::RunStatus::Stopped {
+                    if let Some(ref why) = post_turn_advisory {
+                        tracing::warn!(
+                            "post-turn codex OAuth reconciliation advisory on stopped run: {why}"
+                        );
+                    }
                     let stop_str = match &turn_stop {
                         Some(ProviderStopReason::EndTurn) => "end_turn".to_string(),
                         Some(ProviderStopReason::Interrupted) => "interrupted".to_string(),
@@ -1569,6 +1611,23 @@ impl OpenTaskSession {
                         (!self.recorded_model.is_empty()).then_some(self.recorded_model.as_str()),
                     );
                     return Ok(SessionExit::Visit(VisitOutcome::Parked));
+                }
+            }
+            if let Some(why) = post_turn_advisory {
+                if self
+                    .degraded_caps_logged
+                    .insert(format!("codex_oauth_reconciliation:{why}"))
+                {
+                    // best-effort: record post-turn Codex OAuth reconciliation advisory once per session while run is live.
+                    let _ = engine.append_next_event(
+                        &self.inv.run_id,
+                        Actor::engine(),
+                        EventBody::CapabilityDegraded {
+                            session: self.session_id.clone(),
+                            capability: "codex_oauth_reconciliation".to_string(),
+                            why,
+                        },
+                    );
                 }
             }
 
@@ -1802,12 +1861,23 @@ impl OpenTaskSession {
         self.close_with_reason(engine, "completed").await
     }
 
+    async fn release_codex_auth(&mut self) {
+        if let Some(lease) = self.codex_auth_lease.take() {
+            drop(lease.release_and_sync().await);
+        }
+        crate::exec_loop::codex_home::CodexHomePreparation::cleanup_static_auth(
+            self.codex_cleanup_auth_path.take(),
+        )
+        .await;
+    }
+
     /// Releases local provider handle, egress proxy, and tool server without
     /// appending any event (used when the run has already been finalized externally).
     pub(crate) async fn teardown_without_event(mut self: Box<Self>, engine: &Engine) {
         engine.unregister_live_session(&self.session_id);
         // best-effort: close provider session process during cleanup.
         let _ = self.session.control.close().await;
+        self.release_codex_auth().await;
         if let Some(p) = self.proxy.take() {
             p.close().await;
         }
@@ -1835,17 +1905,21 @@ impl OpenTaskSession {
         engine: &Engine,
         reason: &str,
         evidence: Option<EventBody>,
-    ) -> Result<bool, ProtocolError> {
+    ) -> Result<(bool, Option<yunta_sandbox::proxy::ProxyStats>), ProtocolError> {
         let resume_handle = self.session.control.resume_handle();
         engine.unregister_live_session(&self.session_id);
         // best-effort: close provider session process during cleanup.
         let _ = self.session.control.close().await;
-        let hosts_used: Vec<String> = if let Some(p) = self.proxy.take() {
-            let stats = p.close().await;
-            stats.bytes_by_host.into_keys().collect()
+        self.release_codex_auth().await;
+        let proxy_stats = if let Some(p) = self.proxy.take() {
+            Some(p.close().await)
         } else {
-            Vec::new()
+            None
         };
+        let hosts_used: Vec<String> = proxy_stats
+            .as_ref()
+            .map(|stats| stats.bytes_by_host.keys().cloned().collect())
+            .unwrap_or_default();
         #[cfg(unix)]
         for bridge in std::mem::take(&mut self.loopback_bridges) {
             bridge.close().await;
@@ -1870,18 +1944,18 @@ impl OpenTaskSession {
                 Some(&self.session_id),
                 batch.clone(),
             )? {
-                return Ok(true);
+                return Ok((true, proxy_stats));
             }
             let state = engine.fold_run_state(&self.inv.run_id)?;
             if !state.status.is_final() && state.active_sessions.contains_key(&self.session_id) {
                 batch.truncate(1);
                 engine.append_next_events(&self.inv.run_id, batch)?;
             }
-            return Ok(false);
+            return Ok((false, proxy_stats));
         }
         engine
             .append_next_events(&self.inv.run_id, batch)
-            .map(|_| true)
+            .map(|_| (true, proxy_stats))
     }
 
     /// Terminates a lost provider session cleanly and records `EventBody::SessionLost`.
@@ -1889,13 +1963,16 @@ impl OpenTaskSession {
         mut self,
         engine: &Engine,
         cause_label: String,
-    ) -> Result<(), ProtocolError> {
+    ) -> Result<Option<yunta_sandbox::proxy::ProxyStats>, ProtocolError> {
         engine.unregister_live_session(&self.session_id);
         // best-effort: close provider session process during fallback handover.
         let _ = self.session.control.close().await;
-        if let Some(p) = self.proxy.take() {
-            p.close().await;
-        }
+        self.release_codex_auth().await;
+        let proxy_stats = if let Some(p) = self.proxy.take() {
+            Some(p.close().await)
+        } else {
+            None
+        };
         #[cfg(unix)]
         for bridge in std::mem::take(&mut self.loopback_bridges) {
             bridge.close().await;
@@ -1908,7 +1985,321 @@ impl OpenTaskSession {
                 session: self.session_id,
                 cause: cause_label,
             },
-        )
+        )?;
+        Ok(proxy_stats)
+    }
+}
+
+/// Limit inline session failure attribution hints to the first three relevant proxy targets.
+const MAX_ATTRIBUTED_PROXY_DENIALS: usize = 3;
+
+fn normalize_host_for_attribution(host: &str) -> String {
+    host.trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
+fn is_private_or_loopback_host(host: &str) -> bool {
+    let norm = normalize_host_for_attribution(host);
+    if norm.is_empty() {
+        return false;
+    }
+    if let Ok(ip) = norm.parse::<std::net::IpAddr>() {
+        return yunta_domain::rag::is_non_global_ip(ip)
+            || yunta_domain::rag::is_any_loopback_ip(ip)
+            || yunta_domain::rag::is_unconditionally_forbidden_ip(ip);
+    }
+    norm == "localhost"
+        || norm.ends_with(".localhost")
+        || norm.ends_with(".local")
+        || norm.ends_with(".internal")
+        || !norm.contains('.')
+}
+
+fn is_relevant_provider_denial(
+    denial: &yunta_sandbox::proxy::ProxyDenial,
+    provider_or_gateway_hosts: &BTreeSet<String>,
+) -> bool {
+    if denial.reason == yunta_sandbox::proxy::ProxyDenialReason::UpstreamProxyError {
+        return true;
+    }
+    denial.host.as_deref().is_some_and(|h| {
+        let norm = normalize_host_for_attribution(h);
+        !norm.is_empty()
+            && provider_or_gateway_hosts.iter().any(|pat| {
+                pat != "*" && yunta_domain::policy::host_matches_deny_pattern(&norm, pat)
+            })
+    })
+}
+
+fn proxy_denial_reason_label(reason: yunta_sandbox::proxy::ProxyDenialReason) -> &'static str {
+    use yunta_sandbox::proxy::ProxyDenialReason;
+    match reason {
+        ProxyDenialReason::HostNotAllowed => "host_not_allowed",
+        ProxyDenialReason::PolicyDeniedHost => "policy_denied_host",
+        ProxyDenialReason::PrivateOrLoopbackForbidden => "private_or_loopback_forbidden",
+        ProxyDenialReason::NonStandardPortForbidden => "non_standard_port_forbidden",
+        ProxyDenialReason::DeniedLoopbackPort => "denied_loopback_port",
+        ProxyDenialReason::UpstreamProxyError => "upstream_proxy_error",
+        ProxyDenialReason::UpstreamConnectFailed => "upstream_connect_failed",
+        ProxyDenialReason::DnsResolutionFailed => "dns_resolution_failed",
+        ProxyDenialReason::MalformedTarget => "malformed_target",
+        ProxyDenialReason::AuthRequired => "auth_required",
+        ProxyDenialReason::ConcurrencyLimit => "concurrency_limit",
+    }
+}
+
+fn proxy_denial_fix(
+    reason: yunta_sandbox::proxy::ProxyDenialReason,
+    has_upstream_proxy: bool,
+) -> &'static str {
+    use yunta_sandbox::proxy::ProxyDenialReason;
+    match reason {
+        ProxyDenialReason::HostNotAllowed => {
+            "add the required host to `network.hosts` or configure a gateway"
+        }
+        ProxyDenialReason::PolicyDeniedHost => {
+            "check organization `network.hosts_deny` or gateway `direct_egress` settings"
+        }
+        ProxyDenialReason::PrivateOrLoopbackForbidden
+        | ProxyDenialReason::NonStandardPortForbidden
+        | ProxyDenialReason::DeniedLoopbackPort => {
+            "declare a `gateways.<id>` entry with the matching `access` mode instead of raw private or non-standard endpoints"
+        }
+        ProxyDenialReason::UpstreamProxyError => {
+            "verify `network.upstream_proxy` reachability and credentials"
+        }
+        ProxyDenialReason::UpstreamConnectFailed => {
+            if has_upstream_proxy {
+                "verify upstream reachability through `network.upstream_proxy`"
+            } else {
+                "if outbound traffic requires a corporate proxy, set `network.upstream_proxy` in machine, organization, or person config"
+            }
+        }
+        ProxyDenialReason::DnsResolutionFailed => {
+            "verify host DNS resolution or configure `network.upstream_proxy` for split-horizon networks"
+        }
+        ProxyDenialReason::MalformedTarget
+        | ProxyDenialReason::AuthRequired
+        | ProxyDenialReason::ConcurrencyLimit => {
+            "inspect `yunta check --config` and gateway configuration"
+        }
+    }
+}
+
+fn is_benign_mode_a_sentinel_line(
+    line_lower: &str,
+    runner_kind: yunta_providers::declaration::ProviderKind,
+    load_person_config: bool,
+) -> bool {
+    if line_lower.contains("failed to install system skills") {
+        return true;
+    }
+    if runner_kind == yunta_providers::declaration::ProviderKind::Codex && !load_person_config {
+        const SENTINELS: &[&str] = &[
+            "skills",
+            "rules",
+            "plugins",
+            "memories",
+            "agents",
+            "hooks",
+            ".env",
+            "hooks.json",
+            "agents.md",
+            "agents.override.md",
+            "config.toml",
+        ];
+        let mut rest = line_lower;
+        while let Some(idx) = rest.find("/ch/") {
+            let Some(after) = rest.get(idx + 4..) else {
+                break;
+            };
+            let path_tail = after
+                .split(|c: char| {
+                    c.is_whitespace() || matches!(c, ':' | ',' | '"' | '\'' | ')' | ']' | '>')
+                })
+                .next()
+                .unwrap_or("");
+            let mut segs = path_tail.split('/').filter(|s| !s.is_empty());
+            let first = segs.next();
+            let second = segs.next();
+            if first.is_some_and(|s| SENTINELS.contains(&s))
+                || second.is_some_and(|s| SENTINELS.contains(&s))
+            {
+                return true;
+            }
+            rest = after;
+        }
+    }
+    false
+}
+
+fn contains_ascii_token(haystack: &str, token: &str) -> bool {
+    haystack
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .any(|tok| tok == token)
+}
+
+fn has_provider_or_gateway_proxy_failure(
+    proxy_stats: Option<&yunta_sandbox::proxy::ProxyStats>,
+    provider_or_gateway_hosts: &BTreeSet<String>,
+) -> bool {
+    proxy_stats.is_some_and(|stats| {
+        stats
+            .denied_targets
+            .iter()
+            .any(|d| is_relevant_provider_denial(d, provider_or_gateway_hosts))
+    })
+}
+
+/// Appends cumulative, actionable failure attribution hints (egress proxy denials/connect
+/// failures, corporate TLS inspection, and sandbox permission errors) to `base_detail`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn attribute_session_failure(
+    base_detail: &str,
+    proxy_stats: Option<&yunta_sandbox::proxy::ProxyStats>,
+    provider_or_gateway_hosts: &BTreeSet<String>,
+    provider_id: &str,
+    runner_kind: yunta_providers::declaration::ProviderKind,
+    load_person_config: bool,
+    has_ca_bundle: bool,
+    has_upstream_proxy: bool,
+    is_remote: bool,
+) -> String {
+    let mut hints: Vec<String> = Vec::new();
+
+    // 1. Provider/gateway proxy denials, provider connect failures, and global upstream proxy errors.
+    if let Some(stats) = proxy_stats {
+        let relevant: Vec<&yunta_sandbox::proxy::ProxyDenial> = stats
+            .denied_targets
+            .iter()
+            .filter(|d| is_relevant_provider_denial(d, provider_or_gateway_hosts))
+            .take(MAX_ATTRIBUTED_PROXY_DENIALS)
+            .collect();
+        if let Some(first) = relevant.first() {
+            let formatted: Vec<String> = relevant
+                .iter()
+                .map(|d| {
+                    let target = match d.host.as_deref() {
+                        Some(host) if is_remote && is_private_or_loopback_host(host) => {
+                            "<private-endpoint>".to_string()
+                        }
+                        Some(host) => match d.port {
+                            Some(port) => format!("{host}:{port}"),
+                            None => host.to_string(),
+                        },
+                        None => "<unknown-target>".to_string(),
+                    };
+                    format!("{target} ({})", proxy_denial_reason_label(d.reason))
+                })
+                .collect();
+            let fix = proxy_denial_fix(first.reason, has_upstream_proxy);
+            hints.push(format!(
+                "Egress proxy recorded: {} ({fix}).",
+                formatted.join(", ")
+            ));
+        }
+    }
+
+    // 2. Corporate TLS inspection without a configured CA bundle.
+    if !has_ca_bundle {
+        let lower = base_detail.to_ascii_lowercase();
+        let tls_markers = [
+            "unknown issuer",
+            "unable to get local issuer certificate",
+            "self signed certificate",
+            "self_signed_cert_in_chain",
+            "certificate verify failed",
+            "x509:",
+        ];
+        if tls_markers.iter().any(|m| lower.contains(m)) {
+            hints.push(
+                "Corporate TLS inspection detected without a configured root CA; set `network.ca_bundle` (or `gateways.<id>.ca_bundle`) in machine, organization, or person config."
+                    .to_string(),
+            );
+        }
+    }
+
+    // 3. Sandbox EPERM/EACCES matching exact closing parens while ignoring benign Mode A sentinel stderr.
+    let has_sandbox_eperm = base_detail.lines().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        if is_benign_mode_a_sentinel_line(&lower, runner_kind, load_person_config) {
+            return false;
+        }
+        lower.contains("(os error 1)")
+            || lower.contains("(os error 13)")
+            || lower.contains("operation not permitted")
+            || contains_ascii_token(line, "EPERM")
+            || contains_ascii_token(line, "EACCES")
+    });
+    if has_sandbox_eperm {
+        hints.push(format!(
+            "Sandbox denied filesystem or IPC access; run `yunta doctor --provider {provider_id}` and `yunta check --config` to inspect confinement or `permissions.read.deny` conflicts."
+        ));
+    }
+
+    if hints.is_empty() {
+        base_detail.to_string()
+    } else {
+        format!("{base_detail}. {}", hints.join(" "))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn enrich_session_failure_cause(
+    cause: &mut DomainSessionFailureCause,
+    redactor: &yunta_sandbox::env::SecretRedactor,
+    proxy_stats: Option<&yunta_sandbox::proxy::ProxyStats>,
+    provider_or_gateway_hosts: &BTreeSet<String>,
+    provider_id: &str,
+    runner_kind: yunta_providers::declaration::ProviderKind,
+    load_person_config: bool,
+    has_ca_bundle: bool,
+    has_upstream_proxy: bool,
+    is_remote: bool,
+) {
+    match cause {
+        DomainSessionFailureCause::RefusedFinal { detail } => {
+            let redacted = redactor.redact(detail);
+            *detail = attribute_session_failure(
+                &redacted,
+                proxy_stats,
+                provider_or_gateway_hosts,
+                provider_id,
+                runner_kind,
+                load_person_config,
+                has_ca_bundle,
+                has_upstream_proxy,
+                is_remote,
+            );
+        }
+        DomainSessionFailureCause::Died
+        | DomainSessionFailureCause::Silent
+        | DomainSessionFailureCause::Unreachable
+            if has_provider_or_gateway_proxy_failure(proxy_stats, provider_or_gateway_hosts) =>
+        {
+            let base = match cause {
+                DomainSessionFailureCause::Died => "provider process exited",
+                DomainSessionFailureCause::Silent => "provider stopped responding",
+                DomainSessionFailureCause::Unreachable => "provider unreachable",
+                _ => unreachable!(),
+            };
+            let detail = attribute_session_failure(
+                base,
+                proxy_stats,
+                provider_or_gateway_hosts,
+                provider_id,
+                runner_kind,
+                load_person_config,
+                has_ca_bundle,
+                has_upstream_proxy,
+                is_remote,
+            );
+            *cause = DomainSessionFailureCause::RefusedFinal { detail };
+        }
+        _ => {}
     }
 }
 
@@ -2218,7 +2609,15 @@ async fn run_assigned_session(
             yunta_sandbox::env::SecretRedactor::with_patterns(base_secret_vals, redaction_patterns);
 
         let mut pending_native_handle: Option<String> = None;
-        let mut pending_degraded_why: Option<String> = None;
+        let mut pending_degraded: Vec<(String, String)> = Vec::new();
+        let push_pending_degraded =
+            |list: &mut Vec<(String, String)>, capability: &str, why: String| {
+                if let Some(existing) = list.iter_mut().find(|(c, _)| c == capability) {
+                    existing.1 = why;
+                } else {
+                    list.push((capability.to_string(), why));
+                }
+            };
         if runner_idx == 0 && handover.is_none() {
             if let Some(cand) = &inv.parked_resume {
                 let model_matches = if cand.runner_name.is_some() {
@@ -2236,10 +2635,14 @@ async fn run_assigned_session(
                     {
                         pending_native_handle = Some(handle.to_string());
                     } else {
-                        pending_degraded_why = Some(format!(
-                            "parked session `{}` recorded no resume handle; opened fresh session over intact worktree",
-                            cand.session_id
-                        ));
+                        push_pending_degraded(
+                            &mut pending_degraded,
+                            "resume",
+                            format!(
+                                "parked session `{}` recorded no resume handle; opened fresh session over intact worktree",
+                                cand.session_id
+                            ),
+                        );
                         handover = Some(build_handover_digest(
                             engine,
                             &inv,
@@ -3096,34 +3499,165 @@ async fn run_assigned_session(
             } else {
                 GatewayIsolationExtras::default()
             };
-            let staged_ca_bundle = if let Some(raw_ca) = external_gateway
-                .as_ref()
-                .and_then(|g| g.ca_bundle_raw.as_deref())
+            let ca_entries = collect_ca_bundle_entries(
+                &inv.state.config,
+                external_gateway
+                    .as_ref()
+                    .and_then(|g| g.ca_bundle_raw.as_deref()),
+            );
+            let staged_ca_bundle = prepare_session_ca_bundles(
+                &ca_entries,
+                &sess_dir,
+                &inv.state.config,
+                &host_home,
+                engine.data_dir(),
+                engine.project_root(),
+                &inv.tree,
+                engine.is_remote_mode(),
+            )
+            .await?;
+
+            // Prepare isolated per-run `CODEX_HOME` (Mode A) or macOS Keychain-only compatibility
+            // (Mode B) BEFORE proxy bind and confinement setup so Mode A strips host `.codex`
+            // state/keychains and registers any synthesized trusted API key in the redactor.
+            let mut codex_prep = if runner.kind == yunta_providers::declaration::ProviderKind::Codex
             {
-                Some(
-                    prepare_session_ca_bundle(
-                        raw_ca,
-                        &sess_dir,
-                        &inv.state.config,
-                        &host_home,
-                        engine.data_dir(),
-                        engine.project_root(),
-                        &inv.tree,
-                        engine.is_remote_mode(),
+                let has_gateway = gateway_cred.is_some() || external_gateway.is_some();
+                let trusted_pcfg = inv
+                    .state
+                    .config
+                    .resolve_provider_config(&runner.provider_id)
+                    .ok()
+                    .flatten()
+                    .map(|(_, p)| p);
+                let trusted_api_key = if !has_gateway && !strip_keychain {
+                    crate::exec_loop::codex_home::resolve_trusted_codex_api_key_from_session(
+                        trusted_pcfg,
+                        &resolved_secrets,
                     )
-                    .await?,
+                } else {
+                    None
+                };
+                if let Some(ref k) = trusted_api_key {
+                    session_secret_vals.push(k.clone());
+                    engine.remember_redaction_secrets([k.clone()]);
+                }
+                let org_denied_hosts: Vec<String> = active_policy
+                    .as_ref()
+                    .map(|p| p.network_hosts_deny.clone())
+                    .unwrap_or_default();
+                let mut allowed_exact_hosts = BTreeSet::new();
+                for h in effective_declaration
+                    .hosts
+                    .iter()
+                    .map(String::as_str)
+                    .chain(inv.state.config.network_hosts.iter().map(String::as_str))
+                    .chain(
+                        effective_declaration
+                            .builtin
+                            .into_iter()
+                            .flat_map(|b| b.profile().hosts.iter().copied()),
+                    )
+                {
+                    let norm = normalize_gateway_host(h);
+                    if !norm.is_empty() && !norm.contains('*') {
+                        allowed_exact_hosts.insert(norm);
+                    }
+                }
+                let bucket_parent = engine.data_dir().join("r").join(short_run).join("ch");
+                let session_role = if review.is_some() { "review" } else { "worker" };
+                let gateway_id_for_bucket = if gateway_cred.is_some() {
+                    Some("yunta-server")
+                } else {
+                    external_gateway.as_ref().map(|g| g.gateway_id.as_str())
+                };
+                let effective_base_url_for_bucket = gateway_cred
+                    .as_ref()
+                    .map(|(u, _, _)| u.as_str())
+                    .or_else(|| {
+                        external_gateway
+                            .as_ref()
+                            .map(|g| g.effective_base_url.as_str())
+                    });
+                let prep = match crate::exec_loop::codex_home::prepare_codex_home(
+                    crate::exec_loop::codex_home::PrepareCodexHomeInput {
+                        host_home: &host_home,
+                        data_dir: engine.data_dir(),
+                        bucket_parent_dir: &bucket_parent,
+                        bucket_key: Some(crate::exec_loop::codex_home::CodexBucketKey {
+                            canonical_provider_id: runner.provider_id.as_str(),
+                            session_role,
+                            node_path: inv.node.as_str(),
+                            task_id: inv.current_task.as_ref().map(|t| t.id.as_str()),
+                            review_role: review.as_ref().map(|r| r.role.as_str()),
+                            strip_keychain,
+                            gateway_id: gateway_id_for_bucket,
+                            effective_base_url: effective_base_url_for_bucket,
+                        }),
+                        run_id: Some(inv.run_id.clone()),
+                        config: &inv.state.config,
+                        org_denied_hosts: &org_denied_hosts,
+                        allowed_exact_hosts: &allowed_exact_hosts,
+                        load_person_config: inv.load_person_config,
+                        model_is_auto: runner.model.is_none(),
+                        has_gateway,
+                        strip_keychain,
+                        trusted_api_key,
+                        allow_writeback: true,
+                        is_remote: engine.is_remote_mode(),
+                        pool_registry: Some(engine.codex_auth_pools()),
+                    },
                 )
+                .await
+                {
+                    Ok(p) => p,
+                    Err(crate::exec_loop::codex_home::CodexHomeError::HostAuthDenied(detail)) => {
+                        drop(tool_server);
+                        return Ok(VisitOutcome::Failed(Failure::Session {
+                            cause: DomainSessionFailureCause::RefusedFinal { detail },
+                        }));
+                    }
+                    Err(crate::exec_loop::codex_home::CodexHomeError::Internal(err)) => {
+                        drop(tool_server);
+                        return Err(err);
+                    }
+                };
+                if prep.mode == crate::exec_loop::codex_home::CodexIsolationMode::ModeA {
+                    effective_declaration
+                        .state
+                        .retain(|s| s != ".codex" && !s.starts_with(".codex/"));
+                    effective_declaration.readable.retain(|s| {
+                        s != ".codex"
+                            && !s.starts_with(".codex/")
+                            && s != "Library/Keychains"
+                            && s != "Library/Preferences/com.apple.security.plist"
+                    });
+                }
+                for (cap, why) in &prep.degraded_events {
+                    push_pending_degraded(&mut pending_degraded, cap, why.clone());
+                }
+                Some(prep)
             } else {
                 None
             };
+            let mut codex_auth_lease = codex_prep.as_mut().and_then(|p| p.auth_lease.take());
+            let mut codex_cleanup_auth_path =
+                codex_prep.as_mut().and_then(|p| p.cleanup_auth_path.take());
+            let codex_pre_mcp_overrides = codex_prep
+                .as_ref()
+                .map(|p| p.pre_mcp_overrides.clone())
+                .unwrap_or_default();
 
-            // Bind per-session egress proxy using `effective_declaration`, live host
-            // `upstream_proxy` credentials, gateway endpoints, suppressed hosts, and denied ports.
+            // Bind per-session egress proxy using `effective_declaration`, credential-hydrated
+            // frozen `upstream_proxy`, gateway endpoints, suppressed hosts, and denied ports.
             let mut proxy_config = inv.state.config.clone();
-            if let Some(live_proxy) = engine.load_config().upstream_proxy {
-                proxy_config.upstream_proxy = Some(live_proxy);
-            }
-            let proxy = bind_session_proxy_with_gateway_extras(
+            let live_proxy = engine.load_config().upstream_proxy;
+            proxy_config.upstream_proxy =
+                crate::exec_loop::gateway::hydrate_upstream_proxy_credentials(
+                    inv.state.config.upstream_proxy.as_deref(),
+                    live_proxy.as_deref(),
+                );
+            let proxy = match bind_session_proxy_with_gateway_extras(
                 &sess_dir,
                 super::confinement::proxy_password()?,
                 Some(&effective_declaration),
@@ -3142,13 +3676,68 @@ async fn run_assigned_session(
                 active_policy.as_ref(),
             )
             .await
-            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("proxy"), e))?;
+            {
+                Ok(p) => p,
+                Err(e) => {
+                    if let Some(lease) = codex_auth_lease.take() {
+                        drop(lease.release_and_sync().await);
+                    }
+                    crate::exec_loop::codex_home::CodexHomePreparation::cleanup_static_auth(
+                        codex_cleanup_auth_path.take(),
+                    )
+                    .await;
+                    drop(tool_server);
+                    return Err(ProtocolError::new(ErrorCode::Internal, Some("proxy"), e));
+                }
+            };
             session_secret_vals.extend(proxy.iter().flat_map(EgressProxy::redaction_values));
             let session_redactor = yunta_sandbox::env::SecretRedactor::with_patterns(
                 session_secret_vals,
                 redaction_patterns,
             );
             let proxy_ep = proxy.as_ref().map(|p| p.endpoint().clone());
+            let mut provider_or_gateway_hosts: BTreeSet<String> = effective_declaration
+                .hosts
+                .iter()
+                .map(|h| normalize_host_for_attribution(h))
+                .filter(|h| !h.is_empty())
+                .collect();
+            if let Some(builtin) = effective_declaration.builtin {
+                for h in builtin.profile().hosts {
+                    let norm = normalize_host_for_attribution(h);
+                    if !norm.is_empty() {
+                        provider_or_gateway_hosts.insert(norm);
+                    }
+                }
+            }
+            if let Some(ref ext_gw) = external_gateway {
+                let norm = normalize_host_for_attribution(&ext_gw.parsed_url.host);
+                if !norm.is_empty() {
+                    provider_or_gateway_hosts.insert(norm);
+                }
+            }
+            if let Some((ref gw_url, _, _)) = gateway_cred {
+                if let Ok(parsed) = url::Url::parse(gw_url) {
+                    if let Some(host) = parsed.host_str() {
+                        let norm = normalize_host_for_attribution(host);
+                        if !norm.is_empty() {
+                            provider_or_gateway_hosts.insert(norm);
+                        }
+                    }
+                }
+            }
+            for (h, _) in extra_private_endpoints
+                .iter()
+                .chain(external_non_loopback_private_endpoints.iter())
+                .chain(extra_public_endpoints.iter())
+            {
+                let norm = normalize_host_for_attribution(h);
+                if !norm.is_empty() {
+                    provider_or_gateway_hosts.insert(norm);
+                }
+            }
+            let has_ca_bundle = staged_ca_bundle.is_some();
+            let has_upstream_proxy = proxy_config.upstream_proxy.is_some();
 
             // Bind pinned loopback gateway endpoint (and host-side LoopbackBridge on Linux bwrap).
             let mut pinned_loopback: Vec<yunta_sandbox::confinement::PinnedLoopbackEndpoint> =
@@ -3188,6 +3777,13 @@ async fn run_assigned_session(
                                     loopback_bridges.push(bridge);
                                 }
                                 Err(err) => {
+                                    if let Some(lease) = codex_auth_lease.take() {
+                                        drop(lease.release_and_sync().await);
+                                    }
+                                    crate::exec_loop::codex_home::CodexHomePreparation::cleanup_static_auth(
+                                        codex_cleanup_auth_path.take(),
+                                    )
+                                    .await;
                                     if let Some(p) = proxy {
                                         p.close().await;
                                     }
@@ -3241,6 +3837,13 @@ async fn run_assigned_session(
             }) {
                 Ok(c) => c,
                 Err(e) => {
+                    if let Some(lease) = codex_auth_lease.take() {
+                        drop(lease.release_and_sync().await);
+                    }
+                    crate::exec_loop::codex_home::CodexHomePreparation::cleanup_static_auth(
+                        codex_cleanup_auth_path.take(),
+                    )
+                    .await;
                     if let Some(p) = proxy {
                         p.close().await;
                     }
@@ -3266,6 +3869,9 @@ async fn run_assigned_session(
             confinement
                 .readonly_file_overlays
                 .extend(isolation_extras.readonly_file_overlays);
+            if let Some(ref prep) = codex_prep {
+                prep.apply_to_session_confinement(&mut confinement, &host_home, &inv.state.config);
+            }
             if let Some(ref ca) = staged_ca_bundle {
                 apply_ca_bundle_to_confinement(ca, &mut confinement);
             }
@@ -3407,6 +4013,7 @@ async fn run_assigned_session(
                 load_person_config: inv.load_person_config,
                 claude_gateway,
                 codex_gateway,
+                codex_pre_mcp_overrides,
                 resume_handle: resume_handle.clone(),
                 policy: Arc::clone(&policy) as Arc<dyn PolicyBroker>,
                 redactor: session_redactor.clone(),
@@ -3416,6 +4023,13 @@ async fn run_assigned_session(
                 Ok(s) if attempted_native_resume && !s.capabilities.resume => {
                     // best-effort: close session that does not support resume before fresh fallback.
                     let _ = s.control.close().await;
+                    if let Some(lease) = codex_auth_lease.take() {
+                        drop(lease.release_and_sync().await);
+                    }
+                    crate::exec_loop::codex_home::CodexHomePreparation::cleanup_static_auth(
+                        codex_cleanup_auth_path.take(),
+                    )
+                    .await;
                     if let Some(p) = proxy {
                         p.close().await;
                     }
@@ -3424,10 +4038,14 @@ async fn run_assigned_session(
                         b.close().await;
                     }
                     drop(tool_server);
-                    pending_degraded_why = Some(format!(
-                    "provider `{}` does not advertise resume capability; opened fresh session over intact worktree",
-                    runner.name
-                ));
+                    push_pending_degraded(
+                        &mut pending_degraded,
+                        "resume",
+                        format!(
+                            "provider `{}` does not advertise resume capability; opened fresh session over intact worktree",
+                            runner.name
+                        ),
+                    );
                     handover = Some(build_handover_digest(
                         engine,
                         &inv,
@@ -3441,6 +4059,13 @@ async fn run_assigned_session(
                 }
                 Ok(s) => s,
                 Err(err) if attempted_native_resume => {
+                    if let Some(lease) = codex_auth_lease.take() {
+                        drop(lease.release_and_sync().await);
+                    }
+                    crate::exec_loop::codex_home::CodexHomePreparation::cleanup_static_auth(
+                        codex_cleanup_auth_path.take(),
+                    )
+                    .await;
                     if let Some(p) = proxy {
                         p.close().await;
                     }
@@ -3449,10 +4074,14 @@ async fn run_assigned_session(
                         b.close().await;
                     }
                     drop(tool_server);
-                    pending_degraded_why = Some(format!(
-                    "native resume failed for `{}`: {err}; opened fresh session over intact worktree",
-                    runner.name
-                ));
+                    push_pending_degraded(
+                        &mut pending_degraded,
+                        "resume",
+                        format!(
+                            "native resume failed for `{}`: {err}; opened fresh session over intact worktree",
+                            runner.name
+                        ),
+                    );
                     handover = Some(build_handover_digest(
                         engine,
                         &inv,
@@ -3465,9 +4094,18 @@ async fn run_assigned_session(
                     continue;
                 }
                 Err(err) => {
-                    if let Some(p) = proxy {
-                        p.close().await;
+                    if let Some(lease) = codex_auth_lease.take() {
+                        drop(lease.release_and_sync().await);
                     }
+                    crate::exec_loop::codex_home::CodexHomePreparation::cleanup_static_auth(
+                        codex_cleanup_auth_path.take(),
+                    )
+                    .await;
+                    let proxy_stats = if let Some(p) = proxy {
+                        Some(p.close().await)
+                    } else {
+                        None
+                    };
                     #[cfg(unix)]
                     for b in loopback_bridges {
                         b.close().await;
@@ -3476,10 +4114,21 @@ async fn run_assigned_session(
                     if engine.is_shutting_down() {
                         return Ok(VisitOutcome::Parked);
                     }
+                    let raw_detail = session_redactor
+                        .redact(&format!("failed to open `{}` session: {err}", runner.name));
+                    let detail = attribute_session_failure(
+                        &raw_detail,
+                        proxy_stats.as_ref(),
+                        &provider_or_gateway_hosts,
+                        runner.provider_id.as_str(),
+                        runner.kind,
+                        inv.load_person_config,
+                        has_ca_bundle,
+                        has_upstream_proxy,
+                        engine.is_remote_mode(),
+                    );
                     return Ok(VisitOutcome::Failed(Failure::Session {
-                        cause: DomainSessionFailureCause::RefusedFinal {
-                            detail: format!("failed to open `{}` session: {err}", runner.name),
-                        },
+                        cause: DomainSessionFailureCause::RefusedFinal { detail },
                     }));
                 }
             };
@@ -3547,6 +4196,13 @@ async fn run_assigned_session(
                 engine.unregister_live_session(&session_id);
                 // best-effort: close newly opened provider session before unwinding.
                 let _ = session.control.close().await;
+                if let Some(lease) = codex_auth_lease.take() {
+                    drop(lease.release_and_sync().await);
+                }
+                crate::exec_loop::codex_home::CodexHomePreparation::cleanup_static_auth(
+                    codex_cleanup_auth_path.take(),
+                )
+                .await;
                 if let Some(p) = proxy {
                     p.close().await;
                 }
@@ -3562,20 +4218,29 @@ async fn run_assigned_session(
                 return Err(err);
             }
             let mut degraded_caps_logged = BTreeSet::new();
-            if let Some(why) = pending_degraded_why.take() {
-                degraded_caps_logged.insert("resume".to_string());
+            for (capability, why) in std::mem::take(&mut pending_degraded) {
+                if !degraded_caps_logged.insert(capability.clone()) {
+                    continue;
+                }
                 if let Err(err) = engine.append_next_event(
                     &inv.run_id,
                     Actor::engine(),
                     EventBody::CapabilityDegraded {
                         session: session_id.clone(),
-                        capability: "resume".to_string(),
+                        capability,
                         why,
                     },
                 ) {
                     engine.unregister_live_session(&session_id);
                     // best-effort: close newly opened provider session before unwinding.
                     let _ = session.control.close().await;
+                    if let Some(lease) = codex_auth_lease.take() {
+                        drop(lease.release_and_sync().await);
+                    }
+                    crate::exec_loop::codex_home::CodexHomePreparation::cleanup_static_auth(
+                        codex_cleanup_auth_path.take(),
+                    )
+                    .await;
                     if let Some(p) = proxy {
                         p.close().await;
                     }
@@ -3642,6 +4307,8 @@ async fn run_assigned_session(
                 last_green_criteria: Vec::new(),
                 last_red_criteria: Vec::new(),
                 degraded_caps_logged,
+                codex_auth_lease,
+                codex_cleanup_auth_path,
             });
 
             let exit =
@@ -3743,10 +4410,14 @@ async fn run_assigned_session(
                     &open.last_red_criteria,
                     &open.last_response_text,
                 ));
-                pending_degraded_why = Some(format!(
-                "native resume failed on first turn for `{}` ({err_detail}); opened fresh session over intact worktree",
-                runner.name
-            ));
+                push_pending_degraded(
+                    &mut pending_degraded,
+                    "resume",
+                    format!(
+                        "native resume failed on first turn for `{}` ({err_detail}); opened fresh session over intact worktree",
+                        runner.name
+                    ),
+                );
                 open.close_lost(engine, format!("native_resume_failed: {err_detail}"))
                     .await?;
                 continue;
@@ -3811,11 +4482,27 @@ async fn run_assigned_session(
             } else {
                 None
             };
-            if !open
+            let session_redactor = open.redactor.clone();
+            let (committed, proxy_stats) = open
                 .close_with_evidence(engine, close_reason, evidence)
-                .await?
-            {
+                .await?;
+            if !committed {
                 return Ok(VisitOutcome::Parked);
+            }
+            let mut session_result = session_result;
+            if let VisitOutcome::Failed(Failure::Session { ref mut cause }) = session_result {
+                enrich_session_failure_cause(
+                    cause,
+                    &session_redactor,
+                    proxy_stats.as_ref(),
+                    &provider_or_gateway_hosts,
+                    runner.provider_id.as_str(),
+                    runner.kind,
+                    inv.load_person_config,
+                    has_ca_bundle,
+                    has_upstream_proxy,
+                    engine.is_remote_mode(),
+                );
             }
 
             return Ok(session_result);
@@ -4021,5 +4708,212 @@ mod tests {
             vec![instruction],
         ));
         assert!(undelivered_messages(&first, &node, None, Some(&owner)).is_empty());
+    }
+
+    #[test]
+    fn attribute_session_failure_handles_proxy_tls_sandbox_and_third_party_non_promotion() {
+        use yunta_providers::declaration::ProviderKind;
+        use yunta_sandbox::proxy::{ProxyDenial, ProxyDenialReason, ProxyStats};
+
+        let provider_hosts = BTreeSet::from(["api.openai.com".into(), "gw.corp.internal".into()]);
+        let redactor = yunta_sandbox::env::SecretRedactor::new(["sk-top-secret".into()]);
+
+        // 1. Unrelated third-party curl HostNotAllowed or UpstreamConnectFailed does NOT promote Died.
+        let third_party_stats = ProxyStats {
+            bytes_by_host: BTreeMap::new(),
+            denied_requests: 1,
+            denied_targets: vec![
+                ProxyDenial {
+                    host: Some("random-third-party.example".into()),
+                    port: Some(443),
+                    reason: ProxyDenialReason::HostNotAllowed,
+                },
+                ProxyDenial {
+                    host: Some("down-third-party.example".into()),
+                    port: Some(443),
+                    reason: ProxyDenialReason::UpstreamConnectFailed,
+                },
+            ],
+        };
+        let mut died = DomainSessionFailureCause::Died;
+        enrich_session_failure_cause(
+            &mut died,
+            &redactor,
+            Some(&third_party_stats),
+            &provider_hosts,
+            "codex",
+            ProviderKind::Codex,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(died, DomainSessionFailureCause::Died);
+
+        // 2. Provider host UpstreamConnectFailed promotes Died -> RefusedFinal and suggests upstream_proxy.
+        let provider_down = ProxyStats {
+            bytes_by_host: BTreeMap::new(),
+            denied_requests: 0,
+            denied_targets: vec![ProxyDenial {
+                host: Some("api.openai.com".into()),
+                port: Some(443),
+                reason: ProxyDenialReason::UpstreamConnectFailed,
+            }],
+        };
+        let mut silent = DomainSessionFailureCause::Silent;
+        enrich_session_failure_cause(
+            &mut silent,
+            &redactor,
+            Some(&provider_down),
+            &provider_hosts,
+            "codex",
+            ProviderKind::Codex,
+            false,
+            false,
+            false,
+            false,
+        );
+        match silent {
+            DomainSessionFailureCause::RefusedFinal { detail } => {
+                assert!(detail.contains("api.openai.com:443 (upstream_connect_failed)"));
+                assert!(detail.contains("network.upstream_proxy"));
+            }
+            other => panic!("expected RefusedFinal promotion, got {other:?}"),
+        }
+
+        // 3. Global UpstreamProxyError promotes Unreachable -> RefusedFinal and redacts private host remotely.
+        let upstream_err = ProxyStats {
+            bytes_by_host: BTreeMap::new(),
+            denied_requests: 0,
+            denied_targets: vec![ProxyDenial {
+                host: Some("gw.corp.internal".into()),
+                port: Some(8443),
+                reason: ProxyDenialReason::UpstreamProxyError,
+            }],
+        };
+        let mut unreachable = DomainSessionFailureCause::Unreachable;
+        enrich_session_failure_cause(
+            &mut unreachable,
+            &redactor,
+            Some(&upstream_err),
+            &provider_hosts,
+            "codex",
+            ProviderKind::Codex,
+            false,
+            false,
+            true,
+            true,
+        );
+        match unreachable {
+            DomainSessionFailureCause::RefusedFinal { detail } => {
+                assert!(detail.contains("<private-endpoint> (upstream_proxy_error)"));
+                assert!(!detail.contains("gw.corp.internal"));
+                assert!(!detail.contains("8443"));
+            }
+            other => panic!("expected RefusedFinal promotion, got {other:?}"),
+        }
+
+        // 4. Linux network errors `(os error 111)` and benign Mode A sentinel stderr do NOT trigger
+        //    sandbox EPERM attribution, while real `(os error 1)` + TLS issuer error DO cumulatively.
+        let conn_refused = attribute_session_failure(
+            "Connection refused (os error 111)",
+            None,
+            &provider_hosts,
+            "codex",
+            ProviderKind::Codex,
+            false,
+            true,
+            false,
+            false,
+        );
+        assert!(
+            !conn_refused.contains("Sandbox denied"),
+            "os error 111 must not trigger EPERM hint: {conn_refused}"
+        );
+
+        let benign_mode_a = attribute_session_failure(
+            "ERROR codex_core::skills: failed to install system skills: Permission denied (os error 13)",
+            None,
+            &provider_hosts,
+            "codex",
+            ProviderKind::Codex,
+            false,
+            true,
+            false,
+            false,
+        );
+        assert!(
+            !benign_mode_a.contains("Sandbox denied"),
+            "benign Mode A skills stderr must not trigger EPERM hint: {benign_mode_a}"
+        );
+
+        let cumulative = attribute_session_failure(
+            "x509: certificate signed by unknown issuer; failed reading config: Operation not permitted (os error 1)",
+            Some(&provider_down),
+            &provider_hosts,
+            "codex",
+            ProviderKind::Codex,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert!(cumulative.contains("Egress proxy recorded:"));
+        assert!(cumulative.contains("network.ca_bundle"));
+        assert!(cumulative.contains("Sandbox denied filesystem or IPC access"));
+        assert!(cumulative.contains("yunta doctor --provider codex"));
+
+        // 5. Wildcard provider hosts match denied subdomains, and non-sentinel `/ch/<hash>/auth.json`
+        //    paths are NOT hidden even when a sentinel word like `rules` appears elsewhere on the line.
+        let wildcard_hosts = BTreeSet::from(["*.openai.com".to_string()]);
+        let mut wildcard_died = DomainSessionFailureCause::Died;
+        enrich_session_failure_cause(
+            &mut wildcard_died,
+            &redactor,
+            Some(&provider_down),
+            &wildcard_hosts,
+            "codex",
+            ProviderKind::Codex,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert!(matches!(
+            wildcard_died,
+            DomainSessionFailureCause::RefusedFinal { .. }
+        ));
+
+        let real_ch_auth_eperm = attribute_session_failure(
+            "failed reading /tmp/yunta/r/01abc/ch/deadbeef0123/auth.json under sandbox rules: Permission denied (os error 13)",
+            None,
+            &provider_hosts,
+            "codex",
+            ProviderKind::Codex,
+            false,
+            true,
+            false,
+            false,
+        );
+        assert!(
+            real_ch_auth_eperm.contains("Sandbox denied filesystem or IPC access"),
+            "non-sentinel path under /ch/ must still trigger sandbox EPERM hint: {real_ch_auth_eperm}"
+        );
+
+        let benign_ch_sentinel = attribute_session_failure(
+            "cannot open /tmp/yunta/r/01abc/ch/deadbeef0123/rules/local.toml: Operation not permitted (os error 1)",
+            None,
+            &provider_hosts,
+            "codex",
+            ProviderKind::Codex,
+            false,
+            true,
+            false,
+            false,
+        );
+        assert!(
+            !benign_ch_sentinel.contains("Sandbox denied"),
+            "exact Mode A sentinel path under /ch/<hash>/rules must remain ignored: {benign_ch_sentinel}"
+        );
     }
 }

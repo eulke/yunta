@@ -22,9 +22,9 @@ use yunta_protocol::methods::{
     InitiativeCheckResult, InitiativeListResult, KnowledgeGetResult, KnowledgeResolveResult,
     KnowledgeSearchResult, KnowledgeSourcesResult, KnowledgeSyncResult, LearningProposalsResult,
     LearningSignalsResult, LearningTriggerResult, MergeQueueStatusView, MergeQueueVerifyResult,
-    Method, MetricsExportResult, MetricsFlakyResult, PolicyStatusView, RunDeleteResult,
-    RunPruneResult, ScheduleEntry, ScheduleFireResult, TokenCreatedView, TokenView, WebhookEntry,
-    WorkflowSaveResult,
+    Method, MetricsExportResult, MetricsFlakyResult, PolicyStatusView, ProviderProbeResult,
+    RunDeleteResult, RunPruneResult, ScheduleEntry, ScheduleFireResult, TokenCreatedView,
+    TokenView, WebhookEntry, WorkflowSaveResult,
 };
 use yunta_protocol::views::{
     DaemonStatusView, DecisionSummaryView, DecisionView, MigrationApplyResult, MigrationPlanView,
@@ -51,8 +51,9 @@ pub use self::core::{
 pub(crate) use self::labels::workflow_place_label;
 pub use self::ops::{
     render_audit_export, render_box_run, render_diagnose, render_policy_status,
-    render_public_events, render_schedule_entry, render_schedule_fire, render_schedule_list,
-    render_token_created, render_token_list, render_webhook_entry, render_webhook_list,
+    render_provider_probe, render_public_events, render_schedule_entry, render_schedule_fire,
+    render_schedule_list, render_token_created, render_token_list, render_webhook_entry,
+    render_webhook_list,
 };
 pub use self::platform::{
     render_adoption_status, render_deployment_status, render_ingestion_submit, render_initiative,
@@ -201,6 +202,9 @@ pub fn render_method_typed(method: Method, val: &Value) -> Option<Document> {
                 .ok()
                 .map(|m| render_provider_models(&m))
         }
+        Method::ProviderProbe => serde_json::from_value::<ProviderProbeResult>(val.clone())
+            .ok()
+            .map(|r| render_provider_probe(&r)),
         Method::ConfigGet => Some(render_config_value(val)),
         Method::ConfigCheck => serde_json::from_value::<WorkflowCheckView>(val.clone())
             .ok()

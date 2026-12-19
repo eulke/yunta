@@ -890,6 +890,7 @@ async fn run_ref_suffix_resolves_uniquely_and_fails_closed_on_ambiguity() {
             merge_repair_item_id: None,
             workflow_pack: None,
             workflow_pack_digest: None,
+            project_config_blob: None,
         },
     };
     engine.store_arc().append(&make_created(&run_a)).unwrap();

@@ -458,6 +458,9 @@ pub struct SessionSpec {
     pub load_person_config: bool,
     /// Optional Claude Code gateway isolation overrides applied when routing through a gateway.
     pub claude_gateway: Option<ClaudeGatewaySettings>,
+    /// Optional Codex CLI `-c key=value` overrides inserted BEFORE `mcp_servers.yunta.*`,
+    /// `extra_args`, and `codex_gateway` (used by Mode B neutralization).
+    pub codex_pre_mcp_overrides: Vec<String>,
     /// Optional Codex CLI `-c model_provider=...` gateway overrides applied when routing through a gateway.
     pub codex_gateway: Option<CodexGatewayOverride>,
     pub resume_handle: Option<String>,

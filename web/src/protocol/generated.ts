@@ -257,6 +257,7 @@ export type Config = {
   mcp?: Record<string, McpServerConfig> | undefined;
   merge_queue?: MergeQueueConfig | undefined;
   metrics_enabled?: boolean | undefined;
+  network_ca_bundle?: string | null | undefined;
   network_hosts?: Array<string> | undefined;
   permissions: PermissionsConfig;
   pricing?: PricingConfig | undefined;
@@ -348,6 +349,7 @@ export type DaemonStatusView = {
   uptime_secs: number;
   version: string;
   waiting_runs: number;
+  warnings?: Array<string> | undefined;
 };
 
 export type DaemonStopParams = {
@@ -585,6 +587,7 @@ export type EventBody = {
   kind: "run_created";
   merge_repair_item_id?: string | null | undefined;
   project: ProjectId;
+  project_config_blob?: Digest | null | undefined;
   runner_overrides?: Record<string, RunnerName> | undefined;
   spend_project?: string | null | undefined;
   work_item_fingerprint?: string | null | undefined;
@@ -953,6 +956,10 @@ export type EventBody = {
   deadline_kind: DeadlineKind;
   kind: "deadline_reached";
   source_seq: Seq;
+} | {
+  config: Config;
+  kind: "run_environment_refreshed";
+  refreshed_fields?: Array<string> | undefined;
 } | {
   detail: string;
   fault_id: string;
@@ -2062,6 +2069,29 @@ export type ProviderModelCatalogView = {
   supports_auto: boolean;
 };
 
+export type ProviderProbeCheck = {
+  detail: string;
+  fix?: string | null | undefined;
+  name: string;
+  ok: boolean;
+};
+
+export type ProviderProbeParams = {
+  loads?: string | null | undefined;
+  project?: string | null | undefined;
+  provider: string;
+};
+
+export type ProviderProbeResult = {
+  canonical_provider: string;
+  checks: Array<ProviderProbeCheck>;
+  kind: string;
+  loads: string;
+  ok: boolean;
+  provider: string;
+  sandbox_backend: string;
+};
+
 export type ProviderStatusView = {
   available: boolean;
   binary: string;
@@ -3073,6 +3103,7 @@ export const PROTOCOL_METHODS = [
   "provider.list",
   "provider.models",
   "provider.status",
+  "provider.probe",
   "config.get",
   "config.check",
   "config.save",
@@ -3434,6 +3465,12 @@ export interface MethodMap {
     params: EmptyParams;
     result: Array<ProviderStatusView>;
     minRole: "viewer";
+    errors: ProtocolErrorCode;
+  };
+  "provider.probe": {
+    params: ProviderProbeParams;
+    result: ProviderProbeResult;
+    minRole: "admin";
     errors: ProtocolErrorCode;
   };
   "config.get": {

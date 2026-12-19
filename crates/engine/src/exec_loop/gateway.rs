@@ -34,8 +34,12 @@ pub const GATEWAY_SOURCE_TIMEOUT_SECS: u64 = 5;
 /// 4 KiB ceiling prevents runaway or binary output from dynamic gateway URL and secret sources.
 pub const GATEWAY_SOURCE_MAX_BYTES: usize = 4 * 1024;
 
-/// 2 MiB ceiling bounds corporate root CA PEM bundles staged into session confinement.
+/// 2 MiB ceiling bounds each corporate root CA PEM bundle staged into session confinement.
 pub const MAX_CA_BUNDLE_BYTES: u64 = 2 * 1024 * 1024;
+
+/// 4 MiB ceiling bounds the combined corporate root CA PEM payload when both `network.ca_bundle`
+/// and `gateways.<id>.ca_bundle` are configured together.
+pub const MAX_COMBINED_CORP_CA_BYTES: usize = 4 * 1024 * 1024;
 
 /// 500 ms async TCP dial timeout keeps `run.preflight` responsive when a local gateway is down.
 pub const PREFLIGHT_LOOPBACK_PROBE_TIMEOUT_MS: u64 = 500;
@@ -49,12 +53,20 @@ const OS_ROOT_CA_PATHS: &[&str] = &[
     "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
 ];
 
+/// Validated raw corporate CA PEM bytes paired with a combined OS-root + corporate PEM payload.
+#[derive(Debug, Clone)]
+pub struct CaBundlePemBytes {
+    pub corp_pem: Vec<u8>,
+    pub combined_pem: Vec<u8>,
+}
+
 /// Validated, session-local TLS certificate bundle files staged inside `session_dir`.
 #[derive(Debug, Clone)]
 pub struct PreparedCaBundle {
     /// Session-local copy of the operator's corporate PEM (`NODE_EXTRA_CA_CERTS`).
     pub corp_ca_path: PathBuf,
-    /// Session-local combined OS roots + corporate PEM (`SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`).
+    /// Session-local combined OS roots + corporate PEM (`SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`,
+    /// `CURL_CA_BUNDLE`, `GIT_SSL_CAINFO`, `CARGO_HTTP_CAINFO`, `CODEX_CA_CERTIFICATE`).
     pub combined_bundle_path: PathBuf,
 }
 
@@ -492,8 +504,9 @@ pub async fn resolve_provider_gateway(
     }))
 }
 
-/// Checks whether `canon_candidate` matches any `permissions.read_deny` rule (prefix or leaf-glob).
-fn matches_read_deny(canon_candidate: &Path, read_deny: &[String], host_home: &Path) -> bool {
+/// Checks whether `candidate` (or any ancestor when `read_deny` uses a leaf-glob) matches any
+/// `permissions.read_deny` rule.
+pub(crate) fn matches_read_deny(candidate: &Path, read_deny: &[String], host_home: &Path) -> bool {
     for raw_deny in read_deny {
         let expanded = super::confinement::expand_home_path(raw_deny, host_home);
         let has_leaf_glob = expanded
@@ -510,13 +523,16 @@ fn matches_read_deny(canon_candidate: &Path, read_deny: &[String], host_home: &P
             ) {
                 let canon_deny_parent =
                     super::confinement::canonicalize_with_existing_ancestor(deny_parent);
-                if let (Some(cand_parent), Some(cand_name)) = (
-                    canon_candidate.parent(),
-                    canon_candidate.file_name().and_then(|n| n.to_str()),
-                ) {
-                    if cand_parent == canon_deny_parent {
-                        if let Ok(glob) = globset::Glob::new(leaf_pat) {
-                            if glob.compile_matcher().is_match(cand_name) {
+                if let Ok(glob) = globset::Glob::new(leaf_pat) {
+                    let matcher = glob.compile_matcher();
+                    for ancestor in candidate.ancestors() {
+                        if let (Some(anc_parent), Some(anc_name)) = (
+                            ancestor.parent(),
+                            ancestor.file_name().and_then(|n| n.to_str()),
+                        ) {
+                            if (anc_parent == canon_deny_parent || anc_parent == deny_parent)
+                                && matcher.is_match(anc_name)
+                            {
                                 return true;
                             }
                         }
@@ -525,7 +541,7 @@ fn matches_read_deny(canon_candidate: &Path, read_deny: &[String], host_home: &P
             }
         } else {
             let canon_deny = super::confinement::canonicalize_with_existing_ancestor(&expanded);
-            if canon_candidate.starts_with(&canon_deny) {
+            if candidate.starts_with(&canon_deny) || candidate.starts_with(&expanded) {
                 return true;
             }
         }
@@ -533,10 +549,183 @@ fn matches_read_deny(canon_candidate: &Path, read_deny: &[String], host_home: &P
     false
 }
 
-/// Validates a configured `ca_bundle` path synchronously (used by `preflight_for_caller_with_mode`).
+/// Collects `(label, raw_path)` pairs for configured `network.ca_bundle` and optional gateway `ca_bundle`.
+#[must_use]
+pub fn collect_ca_bundle_entries<'a>(
+    config: &'a Config,
+    gateway_ca: Option<&'a str>,
+) -> Vec<(&'static str, &'a str)> {
+    let mut entries = Vec::new();
+    if let Some(raw) = config
+        .network_ca_bundle
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        entries.push(("network `ca_bundle`", raw));
+    }
+    if let Some(raw) = gateway_ca.map(str::trim).filter(|s| !s.is_empty()) {
+        entries.push(("gateway `ca_bundle`", raw));
+    }
+    entries
+}
+
+/// Hydrates credentials from `live` into `frozen` strictly when `frozen` is `Some` and the
+/// credential-redacted `(scheme, host, port_or_known_default, path)` of `frozen` and `live` match
+/// identically (normalizing default ports and trailing slashes). Returns `None` when `frozen` is
+/// `None` so an un-configured run never silently adopts a live host proxy without an audited
+/// `RunEnvironmentRefreshed` event.
+#[must_use]
+pub fn hydrate_upstream_proxy_credentials(
+    frozen: Option<&str>,
+    live: Option<&str>,
+) -> Option<String> {
+    let frozen_raw = frozen.map(str::trim).filter(|s| !s.is_empty())?;
+    let Some(live_raw) = live.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Some(frozen_raw.to_string());
+    };
+    let frozen_redacted = yunta_domain::config::redact_proxy_credentials(frozen_raw);
+    let live_redacted = yunta_domain::config::redact_proxy_credentials(live_raw);
+    let (Ok(fu), Ok(lu)) = (
+        url::Url::parse(&frozen_redacted),
+        url::Url::parse(&live_redacted),
+    ) else {
+        return Some(frozen_raw.to_string());
+    };
+    if fu.scheme() == lu.scheme()
+        && fu.host_str() == lu.host_str()
+        && fu.port_or_known_default() == lu.port_or_known_default()
+        && fu.path().trim_end_matches('/') == lu.path().trim_end_matches('/')
+    {
+        Some(live_raw.to_string())
+    } else {
+        Some(frozen_raw.to_string())
+    }
+}
+
+fn ca_bundle_error_rules(label: &str) -> (&'static str, &'static str) {
+    if label.starts_with("network") {
+        ("network_ca_bundle_invalid", "network_ca_bundle_forbidden")
+    } else {
+        ("gateway_ca_bundle_invalid", "gateway_ca_bundle_forbidden")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_validated_ca_bundle_sync(
+    raw: &str,
+    label: &str,
+    config: &Config,
+    host_home: &Path,
+    data_dir: &Path,
+    project_root: &Path,
+    tree: &Path,
+    is_remote: bool,
+) -> Result<(PathBuf, Vec<u8>), ProtocolError> {
+    use std::io::Read as _;
+
+    let (invalid_rule, forbidden_rule) = ca_bundle_error_rules(label);
+    if !yunta_domain::config::is_valid_gateway_ca_bundle_lexical(raw) {
+        return Err(ProtocolError::invalid(
+            invalid_rule,
+            format!(
+                "{label} must be an absolute or `~/` path without `..`, globs, or control characters"
+            ),
+        ));
+    }
+    let expanded = super::confinement::expand_home_path(raw, host_home);
+    if matches_read_deny(&expanded, &config.permissions.read_deny, host_home) {
+        return Err(ProtocolError::refused(
+            forbidden_rule,
+            format!("{label} points to a protected, credential, or read-denied host location"),
+        ));
+    }
+    let canon = std::fs::canonicalize(&expanded).map_err(|err| {
+        let msg = if is_remote {
+            format!("{label} file is missing or unreadable")
+        } else {
+            format!("{label} `{raw}` cannot be resolved: {err}")
+        };
+        ProtocolError::invalid(invalid_rule, msg)
+    })?;
+    check_ca_bundle_safety(
+        &canon,
+        label,
+        config,
+        host_home,
+        data_dir,
+        project_root,
+        tree,
+    )?;
+    let file = yunta_sandbox::confinement::open_nofollow_regular_file(&canon).map_err(|err| {
+        let msg = if is_remote {
+            format!("{label} file is unreadable or not a regular file")
+        } else {
+            format!("cannot open {label} `{raw}` as a regular file: {err}")
+        };
+        ProtocolError::invalid(invalid_rule, msg)
+    })?;
+    let meta = file.metadata().map_err(|err| {
+        let msg = if is_remote {
+            format!("{label} file is unreadable")
+        } else {
+            format!("{label} `{raw}` metadata failed: {err}")
+        };
+        ProtocolError::invalid(invalid_rule, msg)
+    })?;
+    if !meta.is_file() {
+        return Err(ProtocolError::invalid(
+            invalid_rule,
+            if is_remote {
+                format!("{label} must point to a regular file")
+            } else {
+                format!("{label} `{raw}` must point to a regular file")
+            },
+        ));
+    }
+    if meta.len() > MAX_CA_BUNDLE_BYTES {
+        return Err(ProtocolError::invalid(
+            invalid_rule,
+            format!(
+                "{label} exceeds maximum size ({} bytes > {MAX_CA_BUNDLE_BYTES} bytes)",
+                meta.len()
+            ),
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_CA_BUNDLE_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|err| {
+            let msg = if is_remote {
+                format!("{label} file is unreadable")
+            } else {
+                format!("cannot read {label} `{raw}`: {err}")
+            };
+            ProtocolError::invalid(invalid_rule, msg)
+        })?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_CA_BUNDLE_BYTES {
+        return Err(ProtocolError::invalid(
+            invalid_rule,
+            format!("{label} exceeds maximum size of {MAX_CA_BUNDLE_BYTES} bytes"),
+        ));
+    }
+    let marker = b"-----BEGIN CERTIFICATE-----";
+    if !bytes.windows(marker.len()).any(|w| w == marker) {
+        return Err(ProtocolError::invalid(
+            invalid_rule,
+            format!(
+                "{label} must contain at least one PEM certificate (`-----BEGIN CERTIFICATE-----`)"
+            ),
+        ));
+    }
+    Ok((canon, bytes))
+}
+
+/// Validates a configured `ca_bundle` path synchronously (used by `config.check` and `run.preflight`).
 #[allow(clippy::too_many_arguments)]
 pub fn validate_ca_bundle_path_sync(
     raw: &str,
+    label: &str,
     config: &Config,
     host_home: &Path,
     data_dir: &Path,
@@ -544,195 +733,99 @@ pub fn validate_ca_bundle_path_sync(
     tree: &Path,
     is_remote: bool,
 ) -> Result<PathBuf, ProtocolError> {
-    if !yunta_domain::config::is_valid_gateway_ca_bundle_lexical(raw) {
-        return Err(ProtocolError::invalid(
-            "gateway_ca_bundle_invalid",
-            "gateway `ca_bundle` must be an absolute or `~/` path without `..`, globs, or control characters",
-        ));
-    }
-    let expanded = super::confinement::expand_home_path(raw, host_home);
-    let canon = std::fs::canonicalize(&expanded).map_err(|err| {
-        let msg = if is_remote {
-            "gateway `ca_bundle` file is missing or unreadable".to_string()
-        } else {
-            format!("gateway `ca_bundle` `{raw}` cannot be resolved: {err}")
-        };
-        ProtocolError::invalid("gateway_ca_bundle_invalid", msg)
-    })?;
-    let meta = std::fs::metadata(&canon).map_err(|err| {
-        let msg = if is_remote {
-            "gateway `ca_bundle` file is unreadable".to_string()
-        } else {
-            format!("gateway `ca_bundle` `{raw}` metadata failed: {err}")
-        };
-        ProtocolError::invalid("gateway_ca_bundle_invalid", msg)
-    })?;
-    check_ca_bundle_safety(
-        &canon,
-        &meta,
+    read_validated_ca_bundle_sync(
+        raw,
+        label,
         config,
         host_home,
         data_dir,
         project_root,
         tree,
-        raw,
         is_remote,
-    )?;
-    let bytes = std::fs::read(&canon).map_err(|err| {
-        let msg = if is_remote {
-            "gateway `ca_bundle` file is unreadable".to_string()
-        } else {
-            format!("cannot read gateway `ca_bundle` `{raw}`: {err}")
-        };
-        ProtocolError::invalid("gateway_ca_bundle_invalid", msg)
-    })?;
-    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_CA_BUNDLE_BYTES {
-        return Err(ProtocolError::invalid(
-            "gateway_ca_bundle_invalid",
-            format!("gateway `ca_bundle` exceeds maximum size of {MAX_CA_BUNDLE_BYTES} bytes"),
-        ));
-    }
-    let marker = b"-----BEGIN CERTIFICATE-----";
-    if !bytes.windows(marker.len()).any(|w| w == marker) {
-        return Err(ProtocolError::invalid(
-            "gateway_ca_bundle_invalid",
-            "gateway `ca_bundle` must contain at least one PEM certificate (`-----BEGIN CERTIFICATE-----`)",
-        ));
-    }
-    Ok(canon)
+    )
+    .map(|(canon, _)| canon)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn check_ca_bundle_safety(
     canon: &Path,
-    meta: &std::fs::Metadata,
+    label: &str,
     config: &Config,
     host_home: &Path,
     data_dir: &Path,
     project_root: &Path,
     tree: &Path,
-    raw: &str,
-    is_remote: bool,
 ) -> Result<(), ProtocolError> {
-    if !meta.is_file() {
-        return Err(ProtocolError::invalid(
-            "gateway_ca_bundle_invalid",
-            if is_remote {
-                "gateway `ca_bundle` must point to a regular file".to_string()
-            } else {
-                format!("gateway `ca_bundle` `{raw}` must point to a regular file")
-            },
-        ));
-    }
-    if meta.len() > MAX_CA_BUNDLE_BYTES {
-        return Err(ProtocolError::invalid(
-            "gateway_ca_bundle_invalid",
-            format!(
-                "gateway `ca_bundle` exceeds maximum size ({} bytes > {MAX_CA_BUNDLE_BYTES} bytes)",
-                meta.len()
-            ),
-        ));
-    }
+    let (_, forbidden_rule) = ca_bundle_error_rules(label);
     let canon_tree = super::confinement::canonicalize_with_existing_ancestor(tree);
     let canon_project = super::confinement::canonicalize_with_existing_ancestor(project_root);
     if canon.starts_with(&canon_tree) || canon.starts_with(&canon_project) {
         return Err(ProtocolError::refused(
-            "gateway_ca_bundle_forbidden",
-            "gateway `ca_bundle` cannot reside inside the repository or active worktree",
+            forbidden_rule,
+            format!("{label} cannot reside inside the repository or active worktree"),
         ));
     }
     if !super::confinement::is_safe_readable_override(canon, host_home, data_dir)
         || matches_read_deny(canon, &config.permissions.read_deny, host_home)
     {
         return Err(ProtocolError::refused(
-            "gateway_ca_bundle_forbidden",
-            "gateway `ca_bundle` points to a protected, credential, or read-denied host location",
+            forbidden_rule,
+            format!("{label} points to a protected, credential, or read-denied host location"),
         ));
     }
     Ok(())
 }
 
-/// Validates and copies a corporate CA PEM into `<session_dir>/corp-ca.pem` and a combined OS-root
-/// bundle into `<session_dir>/ca-bundle.pem`, never exposing the host file path inside confinement.
 #[allow(clippy::too_many_arguments)]
-pub async fn prepare_session_ca_bundle(
-    raw: &str,
-    session_dir: &Path,
+fn read_combined_ca_bundles_sync(
+    entries: &[(String, String)],
     config: &Config,
     host_home: &Path,
     data_dir: &Path,
     project_root: &Path,
     tree: &Path,
     is_remote: bool,
-) -> Result<PreparedCaBundle, ProtocolError> {
-    if !yunta_domain::config::is_valid_gateway_ca_bundle_lexical(raw) {
-        return Err(ProtocolError::invalid(
-            "gateway_ca_bundle_invalid",
-            "gateway `ca_bundle` must be an absolute or `~/` path without `..`, globs, or control characters",
-        ));
+) -> Result<Option<CaBundlePemBytes>, ProtocolError> {
+    if entries.is_empty() {
+        return Ok(None);
     }
-    let expanded = super::confinement::expand_home_path(raw, host_home);
-    let canon = tokio::fs::canonicalize(&expanded).await.map_err(|err| {
-        let msg = if is_remote {
-            "gateway `ca_bundle` file is missing or unreadable".to_string()
-        } else {
-            format!("gateway `ca_bundle` `{raw}` cannot be resolved: {err}")
-        };
-        ProtocolError::invalid("gateway_ca_bundle_invalid", msg)
-    })?;
-    let meta = tokio::fs::metadata(&canon).await.map_err(|err| {
-        let msg = if is_remote {
-            "gateway `ca_bundle` file is unreadable".to_string()
-        } else {
-            format!("gateway `ca_bundle` `{raw}` metadata failed: {err}")
-        };
-        ProtocolError::invalid("gateway_ca_bundle_invalid", msg)
-    })?;
-    check_ca_bundle_safety(
-        &canon,
-        &meta,
-        config,
-        host_home,
-        data_dir,
-        project_root,
-        tree,
-        raw,
-        is_remote,
-    )?;
-
-    let corp_bytes = tokio::fs::read(&canon).await.map_err(|err| {
-        let msg = if is_remote {
-            "gateway `ca_bundle` could not be read".to_string()
-        } else {
-            format!("cannot read gateway `ca_bundle` `{raw}`: {err}")
-        };
-        ProtocolError::invalid("gateway_ca_bundle_invalid", msg)
-    })?;
-    let marker = b"-----BEGIN CERTIFICATE-----";
-    if !corp_bytes.windows(marker.len()).any(|w| w == marker) {
-        return Err(ProtocolError::invalid(
-            "gateway_ca_bundle_invalid",
-            "gateway `ca_bundle` must contain at least one PEM certificate (`-----BEGIN CERTIFICATE-----`)",
-        ));
+    let mut seen_canon = BTreeSet::new();
+    let mut corp_bytes = Vec::new();
+    for (label, raw) in entries {
+        let (canon, bytes) = read_validated_ca_bundle_sync(
+            raw,
+            label,
+            config,
+            host_home,
+            data_dir,
+            project_root,
+            tree,
+            is_remote,
+        )?;
+        if !seen_canon.insert(canon) {
+            continue;
+        }
+        if !corp_bytes.is_empty() && !corp_bytes.ends_with(b"\n") {
+            corp_bytes.push(b'\n');
+        }
+        if corp_bytes.len().saturating_add(bytes.len()) > MAX_COMBINED_CORP_CA_BYTES {
+            let (invalid_rule, _) = ca_bundle_error_rules(label);
+            return Err(ProtocolError::invalid(
+                invalid_rule,
+                format!(
+                    "combined corporate CA bundles exceed maximum size of {MAX_COMBINED_CORP_CA_BYTES} bytes"
+                ),
+            ));
+        }
+        corp_bytes.extend_from_slice(&bytes);
     }
-
-    tokio::fs::create_dir_all(session_dir).await.map_err(|e| {
-        ProtocolError::new(
-            ErrorCode::Internal,
-            Some("io"),
-            format!("cannot create session directory for CA bundle: {e}"),
-        )
-    })?;
-    let corp_ca_path = session_dir.join("corp-ca.pem");
-    let combined_bundle_path = session_dir.join("ca-bundle.pem");
-
-    tokio::fs::write(&corp_ca_path, &corp_bytes)
-        .await
-        .map_err(|e| ProtocolError::internal(format!("cannot stage corp-ca.pem: {e}")))?;
+    if !corp_bytes.ends_with(b"\n") {
+        corp_bytes.push(b'\n');
+    }
 
     let mut combined = Vec::new();
     for os_path in OS_ROOT_CA_PATHS {
-        if let Ok(os_bytes) = tokio::fs::read(os_path).await {
+        if let Ok(os_bytes) = std::fs::read(os_path) {
             if !os_bytes.is_empty() {
                 combined.extend_from_slice(&os_bytes);
                 if !combined.ends_with(b"\n") {
@@ -746,32 +839,131 @@ pub async fn prepare_session_ca_bundle(
     if !combined.ends_with(b"\n") {
         combined.push(b'\n');
     }
-    tokio::fs::write(&combined_bundle_path, &combined)
-        .await
-        .map_err(|e| ProtocolError::internal(format!("cannot stage ca-bundle.pem: {e}")))?;
+    Ok(Some(CaBundlePemBytes {
+        corp_pem: corp_bytes,
+        combined_pem: combined,
+    }))
+}
 
+fn atomic_write_readonly_cert(session_dir: &Path, dest: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write as _;
+
+    let mut tmp = tempfile::NamedTempFile::new_in(session_dir).map_err(|e| {
+        format!(
+            "cannot create temporary CA file in {}: {e}",
+            session_dir.display()
+        )
+    })?;
+    tmp.write_all(bytes)
+        .map_err(|e| format!("cannot write temporary CA file: {e}"))?;
     #[cfg(unix)]
     {
-        let mode = readonly_cert_permissions();
-        // best-effort: keep staged public root certificates world-readable inside confinement.
-        let _ = tokio::fs::set_permissions(&corp_ca_path, mode.clone()).await;
-        // best-effort: keep staged combined bundle readable inside confinement.
-        let _ = tokio::fs::set_permissions(&combined_bundle_path, mode).await;
+        // best-effort: keep staged public root certificates read-only (0444) inside confinement.
+        let _ = tmp.as_file().set_permissions(readonly_cert_permissions());
     }
+    tmp.persist(dest)
+        .map_err(|e| format!("cannot persist {}: {}", dest.display(), e.error))?;
+    Ok(())
+}
 
-    Ok(PreparedCaBundle {
-        corp_ca_path,
-        combined_bundle_path,
+/// Validates and stages 0, 1, or 2 corporate CA PEM bundles (`network.ca_bundle` and/or
+/// `gateways.<id>.ca_bundle`) atomically into `<session_dir>/corp-ca.pem` and
+/// `<session_dir>/ca-bundle.pem` (`0444`), deduplicating by canonical path and never exposing
+/// host CA file paths inside confinement.
+#[allow(clippy::too_many_arguments)]
+pub async fn prepare_session_ca_bundles(
+    entries: &[(&str, &str)],
+    session_dir: &Path,
+    config: &Config,
+    host_home: &Path,
+    data_dir: &Path,
+    project_root: &Path,
+    tree: &Path,
+    is_remote: bool,
+) -> Result<Option<PreparedCaBundle>, ProtocolError> {
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    let owned_entries: Vec<(String, String)> = entries
+        .iter()
+        .map(|(l, r)| ((*l).to_string(), (*r).to_string()))
+        .collect();
+    let session_dir = session_dir.to_path_buf();
+    let config = config.clone();
+    let host_home = host_home.to_path_buf();
+    let data_dir = data_dir.to_path_buf();
+    let project_root = project_root.to_path_buf();
+    let tree = tree.to_path_buf();
+
+    tokio::task::spawn_blocking(move || {
+        let Some(pem) = read_combined_ca_bundles_sync(
+            &owned_entries,
+            &config,
+            &host_home,
+            &data_dir,
+            &project_root,
+            &tree,
+            is_remote,
+        )?
+        else {
+            return Ok(None);
+        };
+        std::fs::create_dir_all(&session_dir).map_err(|e| {
+            ProtocolError::new(
+                ErrorCode::Internal,
+                Some("io"),
+                format!("cannot create session directory for CA bundle: {e}"),
+            )
+        })?;
+        let corp_ca_path = session_dir.join("corp-ca.pem");
+        let combined_bundle_path = session_dir.join("ca-bundle.pem");
+        atomic_write_readonly_cert(&session_dir, &corp_ca_path, &pem.corp_pem)
+            .map_err(ProtocolError::internal)?;
+        atomic_write_readonly_cert(&session_dir, &combined_bundle_path, &pem.combined_pem)
+            .map_err(ProtocolError::internal)?;
+        Ok(Some(PreparedCaBundle {
+            corp_ca_path,
+            combined_bundle_path,
+        }))
     })
+    .await
+    .map_err(|e| ProtocolError::internal(format!("CA bundle staging task failed: {e}")))?
+}
+
+/// Validates and copies a single corporate CA PEM into `<session_dir>/corp-ca.pem` and a combined
+/// OS-root bundle into `<session_dir>/ca-bundle.pem`.
+#[allow(clippy::too_many_arguments)]
+pub async fn prepare_session_ca_bundle(
+    raw: &str,
+    session_dir: &Path,
+    config: &Config,
+    host_home: &Path,
+    data_dir: &Path,
+    project_root: &Path,
+    tree: &Path,
+    is_remote: bool,
+) -> Result<PreparedCaBundle, ProtocolError> {
+    prepare_session_ca_bundles(
+        &[("gateway `ca_bundle`", raw)],
+        session_dir,
+        config,
+        host_home,
+        data_dir,
+        project_root,
+        tree,
+        is_remote,
+    )
+    .await?
+    .ok_or_else(|| ProtocolError::internal("empty CA bundle list".to_string()))
 }
 
 #[cfg(unix)]
 fn readonly_cert_permissions() -> std::fs::Permissions {
     use std::os::unix::fs::PermissionsExt as _;
-    std::fs::Permissions::from_mode(0o644)
+    std::fs::Permissions::from_mode(0o444)
 }
 
-/// Applies a staged [`PreparedCaBundle`] to `confinement` (`protected` + standard TLS env vars).
+/// Applies a staged [`PreparedCaBundle`] to `confinement` (`protected` + all 7 TLS env vars).
 pub fn apply_ca_bundle_to_confinement(bundle: &PreparedCaBundle, confinement: &mut Confinement) {
     confinement.protected.push(bundle.corp_ca_path.clone());
     confinement
@@ -782,94 +974,104 @@ pub fn apply_ca_bundle_to_confinement(bundle: &PreparedCaBundle, confinement: &m
     confinement
         .env
         .insert("NODE_EXTRA_CA_CERTS".to_string(), corp_str);
-    confinement
-        .env
-        .insert("SSL_CERT_FILE".to_string(), combined_str.clone());
-    confinement
-        .env
-        .insert("REQUESTS_CA_BUNDLE".to_string(), combined_str.clone());
-    confinement
-        .env
-        .insert("CURL_CA_BUNDLE".to_string(), combined_str);
+    for var in [
+        "SSL_CERT_FILE",
+        "REQUESTS_CA_BUNDLE",
+        "CURL_CA_BUNDLE",
+        "GIT_SSL_CAINFO",
+        "CARGO_HTTP_CAINFO",
+        "CODEX_CA_CERTIFICATE",
+    ] {
+        confinement
+            .env
+            .insert(var.to_string(), combined_str.clone());
+    }
 }
 
-/// Reads and returns the raw corporate PEM and combined OS-root PEM strings for Codex discovery.
+/// Reads and returns the validated combined corporate PEM and combined OS-root PEM bytes
+/// for Codex discovery using the same hardened no-follow reader as session staging.
 #[allow(clippy::too_many_arguments)]
-pub async fn load_ca_bundle_pem_strings(
-    raw: &str,
+pub async fn load_ca_bundle_pem_bytes(
+    entries: &[(&str, &str)],
     config: &Config,
     host_home: &Path,
     data_dir: &Path,
     project_root: &Path,
     tree: &Path,
     is_remote: bool,
-) -> Result<(String, String), ProtocolError> {
-    if !yunta_domain::config::is_valid_gateway_ca_bundle_lexical(raw) {
-        return Err(ProtocolError::invalid(
-            "gateway_ca_bundle_invalid",
-            "gateway `ca_bundle` must be an absolute or `~/` path without `..`, globs, or control characters",
-        ));
+) -> Result<Option<CaBundlePemBytes>, ProtocolError> {
+    if entries.is_empty() {
+        return Ok(None);
     }
-    let expanded = super::confinement::expand_home_path(raw, host_home);
-    let canon = tokio::fs::canonicalize(&expanded).await.map_err(|err| {
-        let msg = if is_remote {
-            "gateway `ca_bundle` file is missing or unreadable".to_string()
-        } else {
-            format!("gateway `ca_bundle` `{raw}` cannot be resolved: {err}")
-        };
-        ProtocolError::invalid("gateway_ca_bundle_invalid", msg)
-    })?;
-    let meta = tokio::fs::metadata(&canon).await.map_err(|err| {
-        let msg = if is_remote {
-            "gateway `ca_bundle` file is unreadable".to_string()
-        } else {
-            format!("gateway `ca_bundle` `{raw}` metadata failed: {err}")
-        };
-        ProtocolError::invalid("gateway_ca_bundle_invalid", msg)
-    })?;
-    check_ca_bundle_safety(
-        &canon,
-        &meta,
-        config,
-        host_home,
-        data_dir,
-        project_root,
-        tree,
-        raw,
-        is_remote,
-    )?;
-    let corp_bytes = tokio::fs::read(&canon).await.map_err(|err| {
-        let msg = if is_remote {
-            "gateway `ca_bundle` could not be read".to_string()
-        } else {
-            format!("cannot read gateway `ca_bundle` `{raw}`: {err}")
-        };
-        ProtocolError::invalid("gateway_ca_bundle_invalid", msg)
-    })?;
-    let corp_pem = String::from_utf8_lossy(&corp_bytes).into_owned();
-    if !corp_pem.contains("-----BEGIN CERTIFICATE-----") {
-        return Err(ProtocolError::invalid(
-            "gateway_ca_bundle_invalid",
-            "gateway `ca_bundle` must contain at least one PEM certificate (`-----BEGIN CERTIFICATE-----`)",
-        ));
+    let owned_entries: Vec<(String, String)> = entries
+        .iter()
+        .map(|(l, r)| ((*l).to_string(), (*r).to_string()))
+        .collect();
+    let config = config.clone();
+    let host_home = host_home.to_path_buf();
+    let data_dir = data_dir.to_path_buf();
+    let project_root = project_root.to_path_buf();
+    let tree = tree.to_path_buf();
+
+    tokio::task::spawn_blocking(move || {
+        read_combined_ca_bundles_sync(
+            &owned_entries,
+            &config,
+            &host_home,
+            &data_dir,
+            &project_root,
+            &tree,
+            is_remote,
+        )
+    })
+    .await
+    .map_err(|e| ProtocolError::internal(format!("CA bundle load task failed: {e}")))?
+}
+
+/// Computes a compact cache-invalidation fingerprint for configured CA bundle paths before
+/// consulting the live model-discovery cache (runs filesystem probes on the blocking pool).
+pub async fn ca_bundle_cache_fingerprint(entries: &[(&str, &str)], host_home: &Path) -> String {
+    use sha2::{Digest as _, Sha256};
+
+    if entries.is_empty() {
+        return String::new();
     }
-    let mut combined = String::new();
-    for os_path in OS_ROOT_CA_PATHS {
-        if let Ok(os_bytes) = tokio::fs::read(os_path).await {
-            if !os_bytes.is_empty() {
-                combined.push_str(&String::from_utf8_lossy(&os_bytes));
-                if !combined.ends_with('\n') {
-                    combined.push('\n');
+    let raw_paths: Vec<String> = entries.iter().map(|(_, p)| (*p).to_string()).collect();
+    let host_home = host_home.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let mut h = Sha256::new();
+        for raw in raw_paths {
+            h.update(raw.as_bytes());
+            h.update([0]);
+            let expanded = super::confinement::expand_home_path(&raw, &host_home);
+            match std::fs::canonicalize(&expanded) {
+                Ok(canon) => {
+                    h.update(canon.to_string_lossy().as_bytes());
+                    h.update([0]);
+                    if let Ok(file) = yunta_sandbox::confinement::open_nofollow_regular_file(&canon)
+                    {
+                        if let Ok(meta) = file.metadata() {
+                            h.update(meta.len().to_le_bytes());
+                            if let Ok(modified) = meta.modified() {
+                                if let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH) {
+                                    h.update(dur.as_nanos().to_le_bytes());
+                                }
+                            }
+                        }
+                    } else {
+                        h.update(b"unopenable");
+                    }
                 }
-                break;
+                Err(_) => {
+                    h.update(b"missing");
+                }
             }
+            h.update([0]);
         }
-    }
-    combined.push_str(&corp_pem);
-    if !combined.ends_with('\n') {
-        combined.push('\n');
-    }
-    Ok((corp_pem, combined))
+        const_hex::encode(h.finalize())
+    })
+    .await
+    .unwrap_or_else(|_| "err".to_string())
 }
 
 /// Strips Keychain and personal credential paths from `effective_declaration` and prepares
@@ -1804,6 +2006,7 @@ mod tests {
         let cfg = Config::default();
         let err = validate_ca_bundle_path_sync(
             &non_pem.to_string_lossy(),
+            "gateway `ca_bundle`",
             &cfg,
             &home,
             &data_dir,
@@ -1823,6 +2026,7 @@ mod tests {
         .unwrap();
         assert!(validate_ca_bundle_path_sync(
             &valid_pem.to_string_lossy(),
+            "gateway `ca_bundle`",
             &cfg,
             &home,
             &data_dir,
@@ -1831,5 +2035,177 @@ mod tests {
             false,
         )
         .is_ok());
+    }
+
+    #[tokio::test]
+    async fn prepare_session_ca_bundles_combines_dedups_sets_seven_vars_and_0444_mode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let data_dir = tmp.path().join("data");
+        let proj = tmp.path().join("proj");
+        let tree = tmp.path().join("tree");
+        let session = tmp.path().join("session");
+        let certs = tmp.path().join("certs");
+        for d in [&home, &data_dir, &proj, &tree, &certs] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let net_ca = certs.join("net-ca.pem");
+        let gw_ca = certs.join("gw-ca.pem");
+        std::fs::write(
+            &net_ca,
+            "-----BEGIN CERTIFICATE-----\nNET_CERT\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &gw_ca,
+            "-----BEGIN CERTIFICATE-----\nGW_CERT\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+
+        let cfg = Config {
+            network_ca_bundle: Some(net_ca.to_string_lossy().into_owned()),
+            ..Config::default()
+        };
+        let gw_ca_str = gw_ca.to_string_lossy().into_owned();
+        let entries = collect_ca_bundle_entries(&cfg, Some(&gw_ca_str));
+        let prepared = prepare_session_ca_bundles(
+            &entries, &session, &cfg, &home, &data_dir, &proj, &tree, false,
+        )
+        .await
+        .unwrap()
+        .expect("combined bundle");
+
+        let corp = std::fs::read_to_string(&prepared.corp_ca_path).unwrap();
+        assert!(corp.contains("NET_CERT"));
+        assert!(corp.contains("GW_CERT"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                std::fs::metadata(&prepared.corp_ca_path)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o444
+            );
+            assert_eq!(
+                std::fs::metadata(&prepared.combined_bundle_path)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o444
+            );
+        }
+
+        let mut conf = dummy_confinement(&tree);
+        apply_ca_bundle_to_confinement(&prepared, &mut conf);
+        assert!(conf.readable.is_empty());
+        for var in [
+            "NODE_EXTRA_CA_CERTS",
+            "SSL_CERT_FILE",
+            "REQUESTS_CA_BUNDLE",
+            "CURL_CA_BUNDLE",
+            "GIT_SSL_CAINFO",
+            "CARGO_HTTP_CAINFO",
+            "CODEX_CA_CERTIFICATE",
+        ] {
+            assert!(
+                conf.env.contains_key(var),
+                "expected TLS env var {var} to be set"
+            );
+        }
+
+        // Duplicate canonical paths are included only once.
+        let net_ca_str = net_ca.to_string_lossy().into_owned();
+        let dup_entries = collect_ca_bundle_entries(&cfg, Some(&net_ca_str));
+        let dedup = prepare_session_ca_bundles(
+            &dup_entries,
+            &session,
+            &cfg,
+            &home,
+            &data_dir,
+            &proj,
+            &tree,
+            false,
+        )
+        .await
+        .unwrap()
+        .expect("dedup bundle");
+        let dedup_corp = std::fs::read_to_string(&dedup.corp_ca_path).unwrap();
+        assert_eq!(dedup_corp.matches("NET_CERT").count(), 1);
+
+        // Ancestor-walking `matches_read_deny` catches `~/.codex/*` shadowing descendants.
+        let nested_bin = home.join(".codex/packages/standalone/current/bin/codex");
+        assert!(matches_read_deny(
+            &nested_bin,
+            &["~/.codex/*".into()],
+            &home
+        ));
+        assert!(!matches_read_deny(
+            &home.join(".local/bin/codex"),
+            &["~/.codex/*".into()],
+            &home
+        ));
+    }
+
+    #[test]
+    fn hydrate_upstream_proxy_credentials_matches_normalized_target_only() {
+        // Frozen None never adopts a live host proxy without an audited RunEnvironmentRefreshed.
+        assert_eq!(
+            hydrate_upstream_proxy_credentials(None, Some("http://user:pass@proxy.corp:8080")),
+            None
+        );
+        assert_eq!(
+            hydrate_upstream_proxy_credentials(
+                Some("  "),
+                Some("http://user:pass@proxy.corp:8080")
+            ),
+            None
+        );
+
+        // Matching normalized scheme, host, default port, and trailing slash hydrates credentials.
+        assert_eq!(
+            hydrate_upstream_proxy_credentials(
+                Some("http://proxy.corp:80/"),
+                Some("http://alice:s3cr3t@proxy.corp")
+            ),
+            Some("http://alice:s3cr3t@proxy.corp".to_string())
+        );
+        assert_eq!(
+            hydrate_upstream_proxy_credentials(
+                Some("https://proxy.corp:443/sub/"),
+                Some("https://bob:tok@proxy.corp/sub")
+            ),
+            Some("https://bob:tok@proxy.corp/sub".to_string())
+        );
+
+        // Any scheme, host, port, or path mismatch preserves the frozen proxy untouched.
+        assert_eq!(
+            hydrate_upstream_proxy_credentials(
+                Some("http://proxy.corp:8080"),
+                Some("http://alice:s3cr3t@proxy.corp:9090")
+            ),
+            Some("http://proxy.corp:8080".to_string())
+        );
+        assert_eq!(
+            hydrate_upstream_proxy_credentials(
+                Some("http://proxy.corp:8080"),
+                Some("https://alice:s3cr3t@proxy.corp:8080")
+            ),
+            Some("http://proxy.corp:8080".to_string())
+        );
+        assert_eq!(
+            hydrate_upstream_proxy_credentials(
+                Some("http://proxy.corp:8080"),
+                Some("http://alice:s3cr3t@other.corp:8080")
+            ),
+            Some("http://proxy.corp:8080".to_string())
+        );
+        assert_eq!(
+            hydrate_upstream_proxy_credentials(Some("http://proxy.corp:8080"), None),
+            Some("http://proxy.corp:8080".to_string())
+        );
     }
 }

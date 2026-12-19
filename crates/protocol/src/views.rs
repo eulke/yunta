@@ -705,6 +705,8 @@ pub struct DaemonStatusView {
     pub failed_deliveries: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub maintenance_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Evolution domain owning one pending or applied migration item.

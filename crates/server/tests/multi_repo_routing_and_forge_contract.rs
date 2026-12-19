@@ -525,6 +525,7 @@ async fn per_project_forge_factory_trusted_token_scope_and_per_project_resume() 
                 merge_repair_item_id: None,
                 workflow_pack: None,
                 workflow_pack_digest: None,
+                project_config_blob: None,
             },
         })
         .unwrap();
@@ -1164,6 +1165,7 @@ async fn multi_repo_isolation_guards_idempotency_branches_draft_prs_unregistered
                     merge_repair_item_id: None,
                     workflow_pack: None,
                     workflow_pack_digest: None,
+                    project_config_blob: None,
                 },
             })
             .unwrap();
@@ -1503,6 +1505,7 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
                     merge_repair_item_id: None,
                     workflow_pack: None,
                     workflow_pack_digest: None,
+                    project_config_blob: None,
                 },
             })
             .unwrap();
@@ -1596,6 +1599,7 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
                     merge_repair_item_id: None,
                     workflow_pack: None,
                     workflow_pack_digest: None,
+                    project_config_blob: None,
                 },
             })
             .unwrap();

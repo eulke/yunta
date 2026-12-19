@@ -247,6 +247,8 @@ pub enum Method {
     ProviderModels,
     #[serde(rename = "provider.status")]
     ProviderStatus,
+    #[serde(rename = "provider.probe")]
+    ProviderProbe,
     #[serde(rename = "config.get")]
     ConfigGet,
     #[serde(rename = "config.check")]
@@ -461,6 +463,7 @@ impl Method {
         Self::ProviderList,
         Self::ProviderModels,
         Self::ProviderStatus,
+        Self::ProviderProbe,
         Self::ConfigGet,
         Self::ConfigCheck,
         Self::ConfigSave,
@@ -587,6 +590,7 @@ impl Method {
             Self::ProviderList => "provider.list",
             Self::ProviderModels => "provider.models",
             Self::ProviderStatus => "provider.status",
+            Self::ProviderProbe => "provider.probe",
             Self::ConfigGet => "config.get",
             Self::ConfigCheck => "config.check",
             Self::ConfigSave => "config.save",
@@ -780,6 +784,7 @@ impl Method {
             | Self::DaemonDiagnose
             | Self::MigrationApply
             | Self::BoxRun
+            | Self::ProviderProbe
             | Self::TokenCreate
             | Self::TokenList
             | Self::TokenRevoke
@@ -883,6 +888,7 @@ impl Method {
             | Self::DaemonStatus
             | Self::MigrationPlan
             | Self::BoxRun
+            | Self::ProviderProbe
             | Self::TokenCreate
             | Self::TokenList
             | Self::TokenRevoke
@@ -1442,6 +1448,39 @@ pub struct BoxRunResult {
     pub backend: String,
 }
 
+/// Parameters for `provider.probe`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProviderProbeParams {
+    pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// Optional load mode override (`"run"` or `"person"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loads: Option<String>,
+}
+
+/// One structured readiness check inside [`ProviderProbeResult`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProviderProbeCheck {
+    pub name: String,
+    pub ok: bool,
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix: Option<String>,
+}
+
+/// Structured result of a confined zero-token `provider.probe` readiness check.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProviderProbeResult {
+    pub provider: String,
+    pub canonical_provider: String,
+    pub kind: String,
+    pub loads: String,
+    pub sandbox_backend: String,
+    pub ok: bool,
+    pub checks: Vec<ProviderProbeCheck>,
+}
+
 /// Empty parameter object for parameterless methods.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct EmptyParams {}
@@ -1629,6 +1668,10 @@ fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
         Method::ProviderModels => (
             schema_val::<EmptyParams>(),
             schema_val::<Vec<ProviderModelCatalogView>>(),
+        ),
+        Method::ProviderProbe => (
+            schema_val::<ProviderProbeParams>(),
+            schema_val::<ProviderProbeResult>(),
         ),
         Method::ConfigGet => (
             schema_val::<ConfigGetParams>(),

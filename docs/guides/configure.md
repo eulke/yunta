@@ -52,6 +52,21 @@ commands:
 
 A **runner** names a job so a workflow can ask for `builder` without naming a particular model. Omitting `model` lets the provider select its default. [Runner configuration](../reference/language.md#runner-configuration-model-and-effort) covers model pins, effort and fallback.
 
+### Corporate TLS root CAs and upstream proxies
+
+When a corporate TLS-inspecting proxy or internal certificate authority signs outbound HTTPS connections, configure `network.ca_bundle` and `network.upstream_proxy` in machine (`/etc/yunta/config.yaml`), organization, or personal (`~/.yunta/config.yaml`) config—never in repository `.yunta/config.yaml`:
+
+```yaml
+version: 1
+network:
+  upstream_proxy: "http://proxy.corp.internal:8080"
+  ca_bundle: "/etc/ssl/certs/corp-root-ca.pem"
+```
+
+Yunta stages the corporate PEM (`corp-ca.pem`) and a combined OS-root plus corporate bundle (`ca-bundle.pem`) read-only (`0444`) inside each session directory and exports `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `GIT_SSL_CAINFO`, `CARGO_HTTP_CAINFO`, and `CODEX_CA_CERTIFICATE` across agent sessions, model discovery, `yunta doctor --box`, networked command judges, closing checks, and environment seed commands. When a gateway also sets `gateways.<id>.ca_bundle`, Yunta deduplicates and combines both bundles automatically.
+
+Confinement blocks TLS CA trust-store variables (`SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `GIT_SSL_CAINFO`, `CARGO_HTTP_CAINFO`, `CODEX_CA_CERTIFICATE`, `SSL_CERT_DIR`) in `env.pass` so untrusted layers cannot hijack trust anchors; `yunta doctor` emits a non-blocking warning if `env.pass` still lists them or if ambient `HTTPS_PROXY`/`HTTP_PROXY` is set while `network.upstream_proxy` is unset.
+
 ### Routing through a local or corporate gateway
 
 When your environment routes Claude Code, Codex, or ACP sessions through a local loopback proxy or an internal corporate gateway, declare the gateway in `~/.yunta/config.yaml` (personal scope) or an organization/machine layer—never in repository `.yunta/config.yaml`:
@@ -85,6 +100,7 @@ yunta doctor --box --provider claude -- /usr/bin/nc -vz -w 2 127.0.0.1 18787
 ```sh
 yunta check --config
 yunta doctor
+yunta doctor --provider codex
 yunta provider status
 yunta provider models
 yunta check yunta/fix
@@ -96,6 +112,7 @@ yunta check yunta/fix
 | No provider available | Check the daemon's executable path and provider login. `doctor` can exit 1 even when the command-only tutorial works. |
 | Sandbox unavailable | Check the [platform requirements](../explanation/security-and-sessions.md) before launching an agent. |
 | Gateway unavailable or denied | Confirm the local gateway is listening, verify `yunta doctor --box --provider <id> -- <cmd>`, and check `yunta check --config` for policy or configuration errors. |
+| Provider confinement conflict | `yunta check --config` and preflight reject `permissions.read.deny` rules that shadow an active provider's binary, toolchain (including `~/.codex/packages`), or required auth path, as well as escaping symlinks in writable provider state directories. For full isolated `CODEX_HOME` on macOS when using ChatGPT login, set `cli_auth_credentials_store = "file"` in `~/.codex/config.toml` or use API keys or a gateway. |
 | Unknown runner or command | Match the workflow's role and `run` names to the project configuration. |
 | The wrong base or files | Inspect the configured base and Git status. Use `--base` for another ref or `--with-changes` to include local edits deliberately. |
 

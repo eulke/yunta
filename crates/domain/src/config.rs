@@ -837,6 +837,8 @@ pub struct Config {
     pub network_hosts: Vec<String>,
     #[serde(default)]
     pub upstream_proxy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_ca_bundle: Option<String>,
     #[serde(default)]
     pub env_pass: Vec<String>,
     #[serde(default)]
@@ -927,6 +929,9 @@ impl Config {
     #[must_use]
     pub fn redacted_for_remote_wire(&self) -> Self {
         let mut out = self.redacted_for_wire();
+        if out.network_ca_bundle.is_some() {
+            out.network_ca_bundle = Some("<redacted>".to_string());
+        }
         for gw in out.gateways.values_mut() {
             if gw.ca_bundle.is_some() {
                 gw.ca_bundle = Some("<redacted>".to_string());
@@ -1047,6 +1052,7 @@ impl Default for Config {
             limits: LimitsConfig::default(),
             network_hosts: Vec::new(),
             upstream_proxy: None,
+            network_ca_bundle: None,
             env_pass: Vec::new(),
             secrets: BTreeMap::new(),
             mcp: BTreeMap::new(),
@@ -1297,7 +1303,7 @@ pub fn parse_config(src: &str, scope: ConfigScope) -> Result<ConfigLayer, YamlEr
 
     if let Some((_, net)) = map.get("network") {
         let nmap = net.as_mapping("network")?;
-        reject_unknown_keys(nmap, &["hosts", "upstream_proxy"], "network")?;
+        reject_unknown_keys(nmap, &["hosts", "upstream_proxy", "ca_bundle"], "network")?;
         if let Some((_, hosts)) = nmap.get("hosts") {
             layer.explicit_network_hosts = true;
             for item in hosts.as_seq("network.hosts")? {
@@ -1320,6 +1326,31 @@ pub fn parse_config(src: &str, scope: ConfigScope) -> Result<ConfigLayer, YamlEr
                 ));
             }
             layer.config.upstream_proxy = Some(proxy.as_str("network.upstream_proxy")?.to_string());
+        }
+        if let Some((key_span, ca_node)) = nmap.get("ca_bundle") {
+            if scope == ConfigScope::Project {
+                return Err(YamlError::at(
+                    "config_project_ca_bundle",
+                    *key_span,
+                    "project configuration cannot set `network.ca_bundle`",
+                    Some(
+                        "configure corporate root CA bundles in machine, organization, or person config instead"
+                            .to_string(),
+                    ),
+                ));
+            }
+            let raw = ca_node.as_str("network.ca_bundle")?;
+            if !is_valid_gateway_ca_bundle_lexical(raw) {
+                return Err(YamlError::at(
+                    "invalid_network_ca_bundle",
+                    ca_node.span,
+                    format!(
+                        "network `ca_bundle` path `{raw}` must be absolute or `~/`-prefixed without `..`, control chars, or globs"
+                    ),
+                    Some("point `network.ca_bundle` to an absolute or `~/` PEM file path".to_string()),
+                ));
+            }
+            layer.config.network_ca_bundle = Some(raw.trim().to_string());
         }
     }
 
@@ -1596,8 +1627,12 @@ pub fn is_safe_gateway_env_var(name: &str) -> bool {
             | "CODEX_HOME"
             | "NODE_EXTRA_CA_CERTS"
             | "SSL_CERT_FILE"
+            | "SSL_CERT_DIR"
             | "REQUESTS_CA_BUNDLE"
             | "CURL_CA_BUNDLE"
+            | "GIT_SSL_CAINFO"
+            | "CARGO_HTTP_CAINFO"
+            | "CODEX_CA_CERTIFICATE"
     )
 }
 
@@ -4448,6 +4483,13 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
                     out.upstream_proxy = Some(proxy.clone());
                 }
             }
+            if let Some(ca_bundle) = &c.network_ca_bundle {
+                // Upper layers (machine / organization / person) pin the corporate root CA bundle so
+                // lower layers cannot strip or redirect TLS trust anchors.
+                if out.network_ca_bundle.is_none() && !ca_bundle.trim().is_empty() {
+                    out.network_ca_bundle = Some(ca_bundle.clone());
+                }
+            }
         }
         if layer.explicit_env_pass {
             if had_env_pass_ceiling {
@@ -6451,5 +6493,60 @@ runners:
             parse_and_validate_gateway_url("http://[ff02::1]:8080", GatewayAccess::Private)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn network_ca_bundle_precedence_project_rejection_and_remote_redaction() {
+        let org = parse_config(
+            "version: 1\nnetwork:\n  ca_bundle: /etc/ssl/certs/org-root.pem\n",
+            ConfigScope::Organization,
+        )
+        .unwrap();
+        let person = parse_config(
+            "version: 1\nnetwork:\n  ca_bundle: ~/certs/person-root.pem\n",
+            ConfigScope::Person,
+        )
+        .unwrap();
+        let merged = resolve_layers(&[org, person.clone()]);
+        assert_eq!(
+            merged.network_ca_bundle.as_deref(),
+            Some("/etc/ssl/certs/org-root.pem"),
+            "organization layer must pin network.ca_bundle over person layer"
+        );
+        let person_only = resolve_layers(&[person]);
+        assert_eq!(
+            person_only.network_ca_bundle.as_deref(),
+            Some("~/certs/person-root.pem")
+        );
+
+        let proj_err = parse_config(
+            "version: 1\nnetwork:\n  ca_bundle: /etc/ssl/certs/proj.pem\n",
+            ConfigScope::Project,
+        )
+        .unwrap_err();
+        assert_eq!(proj_err.rule, "config_project_ca_bundle");
+
+        let bad_lex = parse_config(
+            "version: 1\nnetwork:\n  ca_bundle: relative/ca.pem\n",
+            ConfigScope::Person,
+        )
+        .unwrap_err();
+        assert_eq!(bad_lex.rule, "invalid_network_ca_bundle");
+
+        let remote = merged.redacted_for_remote_wire();
+        assert_eq!(remote.network_ca_bundle.as_deref(), Some("<redacted>"));
+
+        for blocked in [
+            "CODEX_CA_CERTIFICATE",
+            "GIT_SSL_CAINFO",
+            "CARGO_HTTP_CAINFO",
+            "SSL_CERT_DIR",
+            "codex_ca_certificate",
+        ] {
+            assert!(
+                !is_safe_gateway_env_var(blocked),
+                "{blocked} must be rejected by is_safe_gateway_env_var"
+            );
+        }
     }
 }

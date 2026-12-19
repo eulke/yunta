@@ -391,9 +391,11 @@ pub async fn execute_run_command(
         .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
 
     let mut proxy_config = state.config.clone();
-    if let Some(live_proxy) = engine.load_config().upstream_proxy {
-        proxy_config.upstream_proxy = Some(live_proxy);
-    }
+    let live_proxy = engine.load_config().upstream_proxy;
+    proxy_config.upstream_proxy = super::gateway::hydrate_upstream_proxy_credentials(
+        state.config.upstream_proxy.as_deref(),
+        live_proxy.as_deref(),
+    );
     let proxy = bind_session_proxy_with_policy(
         &sess_dir,
         super::confinement::proxy_password()?,
@@ -414,6 +416,36 @@ pub async fn execute_run_command(
     let redactor =
         yunta_sandbox::env::SecretRedactor::with_patterns(redaction_vals, redaction_patterns);
     let proxy_ep = proxy.as_ref().map(|p| p.endpoint().clone());
+    let staged_ca_bundle = if proxy.is_some() {
+        let ca_entries = super::gateway::collect_ca_bundle_entries(&state.config, None);
+        if ca_entries.is_empty() {
+            None
+        } else {
+            let host_home = super::confinement::host_home_dir();
+            match super::gateway::prepare_session_ca_bundles(
+                &ca_entries,
+                &sess_dir,
+                &state.config,
+                &host_home,
+                engine.data_dir(),
+                engine.project_root(),
+                &tree,
+                engine.is_remote_mode(),
+            )
+            .await
+            {
+                Ok(bundle) => bundle,
+                Err(err) => {
+                    if let Some(p) = proxy {
+                        p.close().await;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+    } else {
+        None
+    };
 
     let run_res: Result<_, ProtocolError> = async {
         let run_changed_before = if writable && tree.join(".git").exists() {
@@ -453,6 +485,9 @@ pub async fn execute_run_command(
         .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("sandbox"), e.to_string()))?;
         let (run_env_eps, run_env_vars) = engine.active_run_env_bindings(run_id);
         super::confinement::apply_env_endpoints(&mut conf, &run_env_eps, &run_env_vars);
+        if let Some(ref ca) = staged_ca_bundle {
+            super::gateway::apply_ca_bundle_to_confinement(ca, &mut conf);
+        }
 
         if !context_sections.is_empty() {
             let ctx_path = sess_dir.join("context.md");
@@ -3593,6 +3628,7 @@ mod tests {
                     merge_repair_item_id: None,
                     workflow_pack: None,
                     workflow_pack_digest: None,
+                    project_config_blob: None,
                 },
             })
             .expect("seed run created");
@@ -3778,6 +3814,7 @@ mod tests {
                     merge_repair_item_id: None,
                     workflow_pack: None,
                     workflow_pack_digest: None,
+                    project_config_blob: None,
                     config: Box::new(yunta_domain::config::Config::default()),
                 },
             })

@@ -13533,6 +13533,12 @@
                 "default": true,
                 "type": "boolean"
               },
+              "network_ca_bundle": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "network_hosts": {
                 "default": [],
                 "items": {
@@ -14080,6 +14086,17 @@
                   },
                   "project": {
                     "$ref": "#/$defs/ProjectId"
+                  },
+                  "project_config_blob": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/Digest"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Content digest of the frozen project `.yunta/config.yaml` bytes (empty when absent\nor skipped on an unsafe implicit root) captured at run start for four-tier environment refresh."
                   },
                   "runner_overrides": {
                     "additionalProperties": {
@@ -16215,6 +16232,29 @@
                   "kind",
                   "source_seq",
                   "deadline_kind"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "Records an audited refresh of trusted host execution-environment configuration\non retry or resume, re-running four-tier resolution against live trusted host\nlayers and the frozen project config blob while keeping workflow governance\nand contract ceilings strictly frozen.",
+                "properties": {
+                  "config": {
+                    "$ref": "#/$defs/Config"
+                  },
+                  "kind": {
+                    "const": "run_environment_refreshed",
+                    "type": "string"
+                  },
+                  "refreshed_fields": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "config"
                 ],
                 "type": "object"
               },
@@ -25457,6 +25497,119 @@
       }
     },
     {
+      "method": "provider.probe",
+      "mcp_tool": "provider_probe",
+      "internal": false,
+      "min_role": "admin",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
+      ],
+      "params_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Parameters for `provider.probe`.",
+        "properties": {
+          "loads": {
+            "description": "Optional load mode override (`\"run\"` or `\"person\"`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "provider": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "provider"
+        ],
+        "title": "ProviderProbeParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "ProviderProbeCheck": {
+            "description": "One structured readiness check inside [`ProviderProbeResult`].",
+            "properties": {
+              "detail": {
+                "type": "string"
+              },
+              "fix": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "name": {
+                "type": "string"
+              },
+              "ok": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "name",
+              "ok",
+              "detail"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Structured result of a confined zero-token `provider.probe` readiness check.",
+        "properties": {
+          "canonical_provider": {
+            "type": "string"
+          },
+          "checks": {
+            "items": {
+              "$ref": "#/$defs/ProviderProbeCheck"
+            },
+            "type": "array"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "loads": {
+            "type": "string"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "sandbox_backend": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "provider",
+          "canonical_provider",
+          "kind",
+          "loads",
+          "sandbox_backend",
+          "ok",
+          "checks"
+        ],
+        "title": "ProviderProbeResult",
+        "type": "object"
+      }
+    },
+    {
       "method": "config.get",
       "mcp_tool": "config_get",
       "internal": false,
@@ -25764,6 +25917,12 @@
               "metrics_enabled": {
                 "default": true,
                 "type": "boolean"
+              },
+              "network_ca_bundle": {
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "network_hosts": {
                 "default": [],
@@ -27330,6 +27489,12 @@
             "format": "uint",
             "minimum": 0,
             "type": "integer"
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -36509,6 +36674,12 @@
                 "default": true,
                 "type": "boolean"
               },
+              "network_ca_bundle": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "network_hosts": {
                 "default": [],
                 "items": {
@@ -37028,6 +37199,17 @@
                   },
                   "project": {
                     "$ref": "#/$defs/ProjectId"
+                  },
+                  "project_config_blob": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/Digest"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Content digest of the frozen project `.yunta/config.yaml` bytes (empty when absent\nor skipped on an unsafe implicit root) captured at run start for four-tier environment refresh."
                   },
                   "runner_overrides": {
                     "additionalProperties": {
@@ -39163,6 +39345,29 @@
                   "kind",
                   "source_seq",
                   "deadline_kind"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "Records an audited refresh of trusted host execution-environment configuration\non retry or resume, re-running four-tier resolution against live trusted host\nlayers and the frozen project config blob while keeping workflow governance\nand contract ceilings strictly frozen.",
+                "properties": {
+                  "config": {
+                    "$ref": "#/$defs/Config"
+                  },
+                  "kind": {
+                    "const": "run_environment_refreshed",
+                    "type": "string"
+                  },
+                  "refreshed_fields": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "config"
                 ],
                 "type": "object"
               },

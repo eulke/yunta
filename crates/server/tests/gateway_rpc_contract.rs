@@ -298,6 +298,7 @@ nodes:
                 merge_repair_item_id: None,
                 workflow_pack: None,
                 workflow_pack_digest: None,
+                project_config_blob: None,
             },
         })
         .unwrap();
@@ -903,4 +904,395 @@ nodes:
     .await
     .expect_err("excluded bare provider `codex` must be refused by policy");
     assert_eq!(denied.rule.as_deref(), Some("policy_provider_denied"));
+}
+
+#[tokio::test]
+async fn remote_run_events_redacts_run_environment_refreshed_and_tracks_added_dynamic_gateways() {
+    let tmp = TempDir::new().unwrap();
+    let project = tmp.path().join("project");
+    let person = tmp.path().join("person");
+    let data = tmp.path().join("data");
+    std::fs::create_dir_all(&person).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+
+    init_git_repo(
+        &project,
+        "version: 1\ncommands:\n  ok: \"true\"\nrunners:\n  dev:\n    provider: claude\n",
+        &[(
+            "demo",
+            "version: 1\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  entry:\n    kind: gate\n    options:\n      - id: go\n        label: Go\n  work:\n    kind: command\n    after: [entry]\n    run: ok\n",
+        )],
+    );
+
+    let engine = Arc::new(
+        Engine::open(
+            project.clone(),
+            person,
+            data.clone(),
+            Arc::new(InMemoryForge::new()),
+            fixed_clock(),
+            false,
+        )
+        .unwrap(),
+    );
+    let disp = Dispatcher::new(Arc::clone(&engine), data.join("d.sock"), "admin".into()).unwrap();
+    let remote_auth = AuthContext::remote_principal("bob".into(), Role::Admin, None);
+
+    let started = engine
+        .start_run(
+            &RunRequest {
+                workflow: "demo".to_string(),
+                request: Some("redaction check".to_string()),
+                ..Default::default()
+            },
+            yunta_domain::event::Actor::person("bob", Surface::Cli),
+        )
+        .await
+        .unwrap();
+    let run_id = started.id;
+
+    // Seed a RunEnvironmentRefreshed event introducing a dynamic-URL gateway + network.ca_bundle,
+    // followed by a SessionOpened referencing that dynamic gateway.
+    let mut refreshed_cfg = Config {
+        network_ca_bundle: Some("/etc/ssl/certs/secret-corp-ca.pem".to_string()),
+        ..Default::default()
+    };
+    refreshed_cfg.gateways.insert(
+        yunta_domain::id::GatewayId::parse("dyn-corp").unwrap(),
+        yunta_domain::config::GatewayConfig {
+            url: yunta_domain::config::GatewayUrl::File("/etc/yunta/secret-gw.url".to_string()),
+            access: yunta_domain::config::GatewayAccess::Private,
+            ca_bundle: Some("/etc/ssl/certs/gw-ca.pem".to_string()),
+            direct_egress: false,
+            base_url_env: None,
+            auth: None,
+            source_scope: Some(yunta_domain::config::ConfigScope::Organization),
+        },
+    );
+    let st = engine.events_for_run(&run_id).unwrap().iter().fold(
+        yunta_domain::fold::RunState::default(),
+        yunta_domain::fold::fold,
+    );
+    engine
+        .store_arc()
+        .append_decision_batch(
+            &run_id,
+            st.last_seq,
+            Timestamp::from_millis(1_760_000_000_005),
+            vec![
+                (
+                    yunta_domain::event::Actor::engine(),
+                    EventBody::RunEnvironmentRefreshed {
+                        config: Box::new(refreshed_cfg),
+                        refreshed_fields: vec!["gateways(organization)".to_string()],
+                    },
+                ),
+                (
+                    yunta_domain::event::Actor::engine(),
+                    EventBody::SessionOpened {
+                        session: yunta_domain::id::SessionId::from_parts(1_760_000_000_005, 1),
+                        task: None,
+                        node: yunta_domain::id::NodePath::parse("work").unwrap(),
+                        visit: 1,
+                        provider: yunta_domain::id::ProviderId::parse("claude").unwrap(),
+                        model: "sonnet".to_string(),
+                        resume_handle: None,
+                        requested_model: None,
+                        review_role: None,
+                        runner_name: None,
+                        gateway: Some(
+                            "dyn-corp (https://secret-internal.corp:8443, private)".to_string(),
+                        ),
+                    },
+                ),
+            ],
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+    let ev_page: Page<Event> = serde_json::from_value(
+        rpc_call(
+            &disp,
+            &remote_auth,
+            "run.events",
+            json!(RunEventsParams {
+                run_id: run_id.clone(),
+                cursor: None,
+                limit: Some(50),
+            }),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let serialized = serde_json::to_string(&ev_page.items).unwrap();
+    assert!(
+        !serialized.contains("/etc/ssl/certs/secret-corp-ca.pem"),
+        "remote run.events must redact RunEnvironmentRefreshed.config.network_ca_bundle"
+    );
+    assert!(
+        !serialized.contains("/etc/yunta/secret-gw.url"),
+        "remote run.events must redact RunEnvironmentRefreshed.config.gateways dynamic URL source"
+    );
+    assert!(
+        !serialized.contains("secret-internal.corp"),
+        "dynamic_gateway_ids_for_run must include dynamic gateways introduced by RunEnvironmentRefreshed"
+    );
+}
+
+#[tokio::test]
+async fn provider_probe_rpc_enforces_admin_role_policy_tenancy_and_offline_confinement() {
+    use yunta_protocol::methods::{ProviderProbeParams, ProviderProbeResult};
+
+    let tmp = TempDir::new().unwrap();
+    let project = tmp.path().join("project");
+    let person = tmp.path().join("person");
+    let data = tmp.path().join("data");
+    std::fs::create_dir_all(&person).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+
+    // Create a minimal fake ACP executable that responds to JSON-RPC `initialize` cleanly offline.
+    let bin_dir = tmp.path().join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let fake_acp = bin_dir.join("fake-probe-acp");
+    std::fs::write(
+        &fake_acp,
+        "#!/bin/sh\nwhile IFS= read -r line; do\n  printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{}}}\\n'\n  break\ndone\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&fake_acp, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    // Write a secret file for external gateway auth testing so we prove secret resolution & redaction.
+    let secret_file = tmp.path().join("gw-token.txt");
+    let secret_val = "probe-super-secret-token-999";
+    std::fs::write(&secret_file, format!("{secret_val}\n")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&secret_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    // Bind a local TCP listener so the loopback gateway reachability check passes deterministically.
+    let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_port = gw_listener.local_addr().unwrap().port();
+
+    std::fs::write(
+        data.join("org-config.yaml"),
+        format!(
+            concat!(
+                "version: 1\n",
+                "secrets:\n",
+                "  GW_TOK:\n",
+                "    file: \"{}\"\n",
+                "gateways:\n",
+                "  corp-gw:\n",
+                "    url: \"http://127.0.0.1:{}\"\n",
+                "    access: private\n",
+                "    auth:\n",
+                "      secret: GW_TOK\n",
+                "providers:\n",
+                "  probe-acp:\n",
+                "    acp: [\"{}\"]\n",
+                "    gateway: corp-gw\n",
+                "  missing-acp:\n",
+                "    acp: [\"definitely-missing-probe-cli-xyz\"]\n",
+            ),
+            secret_file.display(),
+            gw_port,
+            fake_acp.display(),
+        ),
+    )
+    .unwrap();
+
+    init_git_repo(
+        &project,
+        "version: 1\nrunners:\n  dev:\n    provider: probe-acp\n",
+        &[],
+    );
+
+    let engine = Arc::new(
+        Engine::open(
+            project.clone(),
+            person,
+            data.clone(),
+            Arc::new(InMemoryForge::new()),
+            fixed_clock(),
+            false,
+        )
+        .unwrap(),
+    );
+    let disp = Dispatcher::new(Arc::clone(&engine), data.join("d.sock"), "admin".into()).unwrap();
+
+    // 1. Non-admin role is refused with Forbidden.
+    let viewer = AuthContext::remote_principal("viewer".into(), Role::Viewer, None);
+    let err = rpc_call(
+        &disp,
+        &viewer,
+        "provider.probe",
+        json!(ProviderProbeParams {
+            provider: "probe-acp".into(),
+            project: None,
+            loads: None,
+        }),
+    )
+    .await
+    .expect_err("viewer must be refused provider.probe");
+    assert_eq!(err.code, yunta_protocol::error::ErrorCode::Forbidden);
+
+    // 2. Remote `loads: "person"` is refused with remote_loads_person_forbidden.
+    let remote_admin = AuthContext::remote_principal("admin".into(), Role::Admin, None);
+    let err = rpc_call(
+        &disp,
+        &remote_admin,
+        "provider.probe",
+        json!(ProviderProbeParams {
+            provider: "probe-acp".into(),
+            project: None,
+            loads: Some("person".into()),
+        }),
+    )
+    .await
+    .expect_err("remote loads: person must be forbidden");
+    assert_eq!(err.code, yunta_protocol::error::ErrorCode::Forbidden);
+    assert_eq!(err.rule.as_deref(), Some("remote_loads_person_forbidden"));
+
+    // 3. Invalid `loads` value returns Invalid(invalid_loads).
+    let local_admin = AuthContext::local_admin("admin".into());
+    let err = rpc_call(
+        &disp,
+        &local_admin,
+        "provider.probe",
+        json!(ProviderProbeParams {
+            provider: "probe-acp".into(),
+            project: None,
+            loads: Some("invalid-mode".into()),
+        }),
+    )
+    .await
+    .expect_err("invalid loads must be rejected");
+    assert_eq!(err.code, yunta_protocol::error::ErrorCode::Invalid);
+    assert_eq!(err.rule.as_deref(), Some("invalid_loads"));
+
+    // 4. Project-scoped remote admin cannot probe another project.
+    let scoped_admin =
+        AuthContext::remote_principal("scoped".into(), Role::Admin, Some("alpha".into()));
+    let err = rpc_call(
+        &disp,
+        &scoped_admin,
+        "provider.probe",
+        json!(ProviderProbeParams {
+            provider: "probe-acp".into(),
+            project: Some("beta".into()),
+            loads: None,
+        }),
+    )
+    .await
+    .expect_err("cross-project probe must be forbidden");
+    assert_eq!(err.code, yunta_protocol::error::ErrorCode::Forbidden);
+    assert_eq!(err.rule.as_deref(), Some("project_scope_denied"));
+
+    // 5. OrgPolicy with `guards_required` STILL allows `provider.probe` (omits guards_required).
+    let pol = OrgPolicy {
+        guards_required: vec!["nonexistent_guard".into()],
+        ..Default::default()
+    };
+    let _ = rpc_call(
+        &disp,
+        &local_admin,
+        "policy.save",
+        json!(PolicySaveParams {
+            policy: pol,
+            ttl_ms: Some(60_000),
+        }),
+    )
+    .await
+    .unwrap();
+
+    // 6. Confined ACP probe succeeds offline (`Network::None`), resolves gateway secret without
+    //    leaking it, and defaults remote callers to `loads: "run"`.
+    let res: ProviderProbeResult = serde_json::from_value(
+        rpc_call(
+            &disp,
+            &remote_admin,
+            "provider.probe",
+            json!(ProviderProbeParams {
+                provider: "probe-acp".into(),
+                project: None,
+                loads: None,
+            }),
+        )
+        .await
+        .expect("provider.probe must succeed even when guards_required is set"),
+    )
+    .unwrap();
+    assert!(res.ok, "probe should pass: {res:?}");
+    assert_eq!(res.loads, "run");
+    assert_eq!(res.kind, "acp");
+    assert!(res.checks.iter().any(|c| c.name == "binary" && c.ok));
+    assert!(res.checks.iter().any(|c| c.name == "confinement" && c.ok));
+    assert!(res.checks.iter().any(|c| c.name == "gateway" && c.ok));
+    assert!(res.checks.iter().any(|c| c.name == "startup" && c.ok));
+    assert!(res.checks.iter().any(|c| c.name == "auth" && c.ok));
+    let res_json = serde_json::to_string(&res).unwrap();
+    assert!(
+        !res_json.contains(secret_val),
+        "gateway secret must never appear in probe output"
+    );
+
+    // 7. Missing binary returns `ok: false` with a failing `binary` check.
+    let missing: ProviderProbeResult = serde_json::from_value(
+        rpc_call(
+            &disp,
+            &local_admin,
+            "provider.probe",
+            json!(ProviderProbeParams {
+                provider: "missing-acp".into(),
+                project: None,
+                loads: None,
+            }),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(!missing.ok);
+    assert!(missing.checks.iter().any(|c| c.name == "binary" && !c.ok));
+
+    // 8. `execution: remote_only` refuses local `provider.probe`.
+    let remote_only_pol = OrgPolicy {
+        execution: yunta_domain::policy::ExecutionMode::RemoteOnly,
+        ..Default::default()
+    };
+    let _ = rpc_call(
+        &disp,
+        &local_admin,
+        "policy.save",
+        json!(PolicySaveParams {
+            policy: remote_only_pol,
+            ttl_ms: Some(60_000),
+        }),
+    )
+    .await
+    .unwrap();
+    let local_err = rpc_call(
+        &disp,
+        &local_admin,
+        "provider.probe",
+        json!(ProviderProbeParams {
+            provider: "probe-acp".into(),
+            project: None,
+            loads: None,
+        }),
+    )
+    .await
+    .expect_err("execution: remote_only must refuse local provider.probe");
+    assert_eq!(local_err.rule.as_deref(), Some("policy_remote_only"));
+
+    drop(gw_listener);
 }

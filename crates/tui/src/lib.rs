@@ -2105,6 +2105,7 @@ nodes:
             maintenance_reason: Some(
                 "schema drift detected: missing runs.open_findings column".into(),
             ),
+            warnings: Vec::new(),
         };
         let plan = MigrationPlanView {
             ready: false,
@@ -2628,6 +2629,7 @@ nodes:
             active_clients: 1,
             failed_deliveries: 0,
             maintenance_reason: Some("schema drift".into()),
+            warnings: Vec::new(),
         };
         let ready_plan = MigrationPlanView {
             ready: true,

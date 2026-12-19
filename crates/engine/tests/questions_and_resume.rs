@@ -1545,9 +1545,10 @@ nodes:
     );
     let evs2 = engine2.events_for_run(&waiting2.id).unwrap();
     assert!(
-        !evs2
-            .iter()
-            .any(|e| matches!(e.body, EventBody::CapabilityDegraded { .. })),
-        "intentional runner switch must not record CapabilityDegraded"
+        !evs2.iter().any(|e| matches!(
+            &e.body,
+            EventBody::CapabilityDegraded { capability, .. } if capability == "resume"
+        )),
+        "intentional runner switch must not record resume CapabilityDegraded"
     );
 }

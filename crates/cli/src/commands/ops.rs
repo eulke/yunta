@@ -258,6 +258,7 @@ pub(super) async fn handle_doctor(
     rebuild: bool,
     box_mode: bool,
     provider: Option<String>,
+    loads: Option<String>,
     command: Vec<String>,
 ) -> CliOutput {
     if rebuild {
@@ -276,12 +277,22 @@ pub(super) async fn handle_doctor(
             .exec(Method::BoxRun, serde_json::Value::Object(params))
             .await;
     }
+    if let Some(prov) = provider {
+        let mut params = serde_json::Map::new();
+        params.insert("provider".to_string(), json!(prov));
+        if let Some(mode) = loads {
+            params.insert("loads".to_string(), json!(mode));
+        }
+        return ctx
+            .exec(Method::ProviderProbe, serde_json::Value::Object(params))
+            .await;
+    }
 
-    let daemon_val = match ctx.invoke(Method::DaemonStatus, json!({})).await {
+    let mut daemon_val = match ctx.invoke(Method::DaemonStatus, json!({})).await {
         Ok(v) => v,
         Err(err) => return ctx.render_error(&err),
     };
-    let parsed_daemon = serde_json::from_value::<DaemonStatusView>(daemon_val.clone()).ok();
+    let mut parsed_daemon = serde_json::from_value::<DaemonStatusView>(daemon_val.clone()).ok();
     let migration_val = match ctx.invoke(Method::MigrationPlan, json!({})).await {
         Ok(v) => Some(v),
         Err(err)
@@ -369,6 +380,47 @@ pub(super) async fn handle_doctor(
         Err(err) => return ctx.render_error(&err),
     };
 
+    if ctx.flags.server.is_none()
+        && parsed_daemon
+            .as_ref()
+            .is_some_and(|d| !d.warnings.iter().any(|w| w.contains("upstream_proxy")))
+    {
+        let shell_proxy = ["HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"]
+            .into_iter()
+            .find_map(|var| {
+                ctx.stream.env_var(var).and_then(|val| {
+                    let trimmed = val.trim().to_string();
+                    (!trimmed.is_empty()).then_some((var, trimmed))
+                })
+            });
+        if let Some((var, raw)) = shell_proxy {
+            let upstream_unset = match ctx.invoke(Method::ConfigGet, json!({})).await {
+                Ok(cfg_val) => cfg_val
+                    .get("upstream_proxy")
+                    .and_then(|v| v.as_str())
+                    .is_none_or(|s| s.trim().is_empty()),
+                Err(_) => false,
+            };
+            if upstream_unset {
+                let redacted = yunta_domain::config::redact_proxy_credentials(&raw);
+                let advisory = format!(
+                    "Shell environment sets `{var}={redacted}`, but `network.upstream_proxy` is unset. Confined sessions strip ambient proxy variables and do not forward `NO_PROXY`; set `network.upstream_proxy` in machine, organization, or person config to route confined traffic through your corporate proxy."
+                );
+                if let Some(ref mut daemon) = parsed_daemon {
+                    daemon.warnings.push(advisory.clone());
+                }
+                if let Some(obj) = daemon_val.as_object_mut() {
+                    let arr = obj
+                        .entry("warnings".to_string())
+                        .or_insert_with(|| json!([]));
+                    if let Some(vec) = arr.as_array_mut() {
+                        vec.push(json!(advisory));
+                    }
+                }
+            }
+        }
+    }
+
     let config_ok = serde_json::from_value::<WorkflowCheckView>(config_val.clone())
         .map(|rep| rep.ok)
         .unwrap_or(false);
@@ -426,6 +478,13 @@ pub(super) async fn handle_doctor(
                 daemon.waiting_runs.to_string(),
                 daemon.sandbox_backend.clone(),
             ]));
+            for warning in &daemon.warnings {
+                out.push_str(&super::tsv_line(&[
+                    "warning".to_string(),
+                    "daemon".to_string(),
+                    warning.clone(),
+                ]));
+            }
         }
         if let Some(providers) = &parsed_providers {
             for provider in providers {

@@ -2342,6 +2342,7 @@ async fn oidc_pkce_scheme_favicon_remote_cron_and_restart_resume_contract() {
                 merge_repair_item_id: None,
                 workflow_pack: None,
                 workflow_pack_digest: None,
+                project_config_blob: None,
             },
         })
         .unwrap();

@@ -7,6 +7,8 @@ Keep the run ID. Check `yunta status <run-id> --json` before you change anything
 | Cannot connect locally | Check `yunta daemon status` and read the startup error. |
 | A schema blocks work | Preview migrations and back up the store before applying changes. |
 | A session fails on a symlinked protected path | Replace symlinked protected files or provider dotfiles (such as `~/.codex/config.toml` or `CLAUDE.md`) with a regular copy, or move the link outside the writable root. |
+| `yunta check --config` or preflight reports `provider_confinement_conflict` | Remove or narrow the `permissions.read.deny` rule shadowing the provider's binary, toolchain directory, or required login path, or replace any escaping symlink inside the provider's writable state directory. |
+| `yunta doctor` warns that host `~/.codex/auth.json` is read-only or stale | Yunta preserved the rotated Codex OAuth token in its daemon pool while host `~/.codex/auth.json` was read-only or symlinked. Restore write permissions on `~/.codex/auth.json` (or switch to an API key or gateway) so subsequent sessions reconcile back to the host file. |
 | The provider runs out of quota | Restore access or select an allowed runner, then resume. |
 | A gate waits on a reviewer | Open `yunta decide <run-id>`. Resuming does not answer a gate. |
 | Old runs occupy disk space | Preview cleanup and check what must remain available for audit. |
@@ -133,6 +135,13 @@ yunta diagnose --output /path/to/diagnose.tar.gz
 ```
 
 ## Probing the session sandbox directly
+
+Verify one provider's binary, confinement, CA bundle, gateway, confined CLI startup, and offline authentication without spending tokens or mutating host state:
+
+```sh
+yunta doctor --provider codex
+yunta doctor --provider claude --loads run
+```
 
 Run an arbitrary command inside the exact confinement profile a project session receives:
 

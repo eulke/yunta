@@ -324,11 +324,15 @@ async fn run_confined_seed_command(
     let active_policy = engine.active_policy();
     let spec_runtime = crate::exec_loop::confinement::prepare_command_spec_runtime(
         &sess_dir,
+        tree,
+        engine.project_root(),
+        engine.data_dir(),
         format!("seed-{run_id}-{}", provisioned.env_name),
         Some(cmd_spec),
         config,
         engine.load_config().upstream_proxy,
         engine.is_external_sandbox(),
+        engine.is_remote_mode(),
         active_policy.as_ref(),
         engine.collect_redaction_secrets(),
     )
@@ -350,6 +354,9 @@ async fn run_confined_seed_command(
         helper_binary: resolve_helper_binary(),
     })
     .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("sandbox"), e.to_string()))?;
+    if let Some(ref ca) = spec_runtime.staged_ca_bundle {
+        crate::exec_loop::gateway::apply_ca_bundle_to_confinement(ca, &mut conf);
+    }
 
     let env_vars = env_vars_for_endpoints(&provisioned.endpoints);
     apply_env_endpoints(&mut conf, &provisioned.sandbox_endpoints, &env_vars);

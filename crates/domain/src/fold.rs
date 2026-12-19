@@ -112,6 +112,8 @@ pub struct RunState {
     pub project: Option<ProjectId>,
     pub workflow: Option<WorkflowName>,
     pub workflow_digest: Option<Digest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_config_blob: Option<Digest>,
     pub config: Config,
     pub status: RunStatus,
     pub stop_reason: Option<StopReason>,
@@ -186,6 +188,7 @@ impl Default for RunState {
             project: None,
             workflow: None,
             workflow_digest: None,
+            project_config_blob: None,
             config: Config::default(),
             status: RunStatus::Running,
             stop_reason: None,
@@ -328,6 +331,7 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             project,
             workflow,
             workflow_digest,
+            project_config_blob,
             config,
             base_sha,
             inputs,
@@ -343,6 +347,7 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             state.project = Some(project.clone());
             state.workflow = Some(workflow.clone());
             state.workflow_digest = Some(workflow_digest.clone());
+            state.project_config_blob = project_config_blob.clone();
             state.config = (**config).clone();
             state.base_sha = base_sha.clone();
             state.head_commit = base_sha.clone();
@@ -959,6 +964,9 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
                     | DeadlineKind::PreemptGrace => {}
                 }
             }
+        }
+        EventBody::RunEnvironmentRefreshed { config, .. } => {
+            state.config = (**config).clone();
         }
         EventBody::EngineFault { fault_id, .. } => {
             state.status = RunStatus::Stopped;

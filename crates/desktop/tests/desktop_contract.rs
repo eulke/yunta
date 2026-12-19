@@ -2579,6 +2579,7 @@ async fn gpui_maintenance_mode_refresh_stays_connected_skips_run_list_and_layer2
                         maintenance_reason: is_maint.then(|| {
                             "schema drift: table runs missing column open_findings".to_string()
                         }),
+                        warnings: Vec::new(),
                     })
                     .unwrap()),
                     Method::MigrationPlan => {
@@ -3115,6 +3116,7 @@ async fn gpui_maintenance_5s_poll_auto_recovers_and_stops_on_auth_failure(cx: &m
                                 failed_deliveries: 0,
                                 maintenance_reason: (m == 0)
                                     .then(|| "projection rebuild required".to_string()),
+                                warnings: Vec::new(),
                             })
                             .unwrap())
                         }
@@ -3389,6 +3391,7 @@ async fn gpui_connected_role_gating_admin_vs_runner_vs_non_writer_roles_and_org_
                         active_clients: 1,
                         failed_deliveries: 0,
                         maintenance_reason: None,
+                        warnings: Vec::new(),
                     })
                     .unwrap()),
                     Method::MigrationPlan => Ok(serde_json::to_value(MigrationPlanView {
@@ -3739,6 +3742,7 @@ async fn gpui_project_not_initialized_preflight_init_transition_and_overview_non
                         active_clients: 1,
                         failed_deliveries: 0,
                         maintenance_reason: None,
+                        warnings: Vec::new(),
                     })
                     .unwrap()),
                     Method::RunPreflight => {
@@ -4159,6 +4163,7 @@ async fn gpui_start_run_live_typing_preflight_invalidation_double_click_guard_an
                         active_clients: 1,
                         failed_deliveries: 0,
                         maintenance_reason: None,
+                        warnings: Vec::new(),
                     })
                     .unwrap()),
                     Method::MigrationPlan => Ok(serde_json::to_value(MigrationPlanView {
@@ -4561,6 +4566,7 @@ async fn gpui_providers_view_decodes_and_renders_truthful_model_catalogs(cx: &mu
                         active_clients: 1,
                         failed_deliveries: 0,
                         maintenance_reason: None,
+                        warnings: Vec::new(),
                     })
                     .unwrap()),
                     Method::MigrationPlan => Ok(serde_json::to_value(MigrationPlanView {
@@ -4986,6 +4992,7 @@ async fn gpui_live_push_preserves_dirty_settings_draft_and_avoids_preflight_spam
                         active_clients: 1,
                         failed_deliveries: 0,
                         maintenance_reason: None,
+                        warnings: Vec::new(),
                     })
                     .unwrap()),
                     Method::MigrationPlan => Ok(serde_json::to_value(MigrationPlanView {
@@ -5335,6 +5342,7 @@ async fn gpui_maintenance_recovery_clears_synthetic_start_run_and_hydrates_backg
                         active_clients: 1,
                         failed_deliveries: 0,
                         maintenance_reason: is_maint.then(|| "schema upgrade pending".to_string()),
+                        warnings: Vec::new(),
                     })
                     .unwrap()),
                     Method::MigrationPlan => Ok(serde_json::to_value(MigrationPlanView {
@@ -6219,6 +6227,7 @@ fn gpui_steer_rollback_run_delete_resync_and_decision_mark_opened_hold(cx: &mut 
                         active_clients: 1,
                         failed_deliveries: 0,
                         maintenance_reason: None,
+                        warnings: Vec::new(),
                     })),
                     Method::RunList => {
                         self.resync_run_list_calls.fetch_add(1, Ordering::SeqCst);
@@ -7222,6 +7231,7 @@ fn start_run_readiness_and_typed_inputs_contract(cx: &mut TestAppContext) {
                         active_clients: 1,
                         failed_deliveries: 0,
                         maintenance_reason: None,
+                        warnings: Vec::new(),
                     })
                     .unwrap()),
                     Method::MigrationPlan => Ok(serde_json::to_value(MigrationPlanView {
@@ -7867,6 +7877,7 @@ fn providers_view_renders_gateway_metadata_and_gateway_unavailable_preflight(
                         active_clients: 1,
                         failed_deliveries: 0,
                         maintenance_reason: None,
+                        warnings: Vec::new(),
                     })
                     .unwrap()),
                     Method::MigrationPlan => Ok(serde_json::to_value(MigrationPlanView {

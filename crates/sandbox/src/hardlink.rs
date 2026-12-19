@@ -1,9 +1,11 @@
-//! Pre-session hardlink alias verification over protected paths.
+//! Pre-session hardlink alias verification over protected paths rooted inside
+//! writable directories.
 //!
 //! Because OS confinement rules are path-based, a pre-existing hard link inside
 //! a writable path pointing to a protected file would allow writing through the
-//! alternate name. Before starting any session, Yunta checks that no protected
-//! file outside `.git/objects` has `nlink > 1`.
+//! alternate name. Before starting any session, `wrap_command` scopes this check
+//! strictly to protected paths under `tree` or `writable` roots and rejects any
+//! regular file outside `.git/objects` with `nlink > 1`.
 
 use std::path::{Path, PathBuf};
 

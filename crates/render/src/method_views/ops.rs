@@ -5,7 +5,8 @@ use surco_core::{Document, IconKind, TableRow};
 use surco_tokens::Tone;
 use yunta_protocol::methods::{
     AuditExportPage, BoxRunResult, DiagnoseBundle, EventsSincePage, PolicyStatusView,
-    ScheduleEntry, ScheduleFireResult, TokenCreatedView, TokenView, WebhookEntry,
+    ProviderProbeResult, ScheduleEntry, ScheduleFireResult, TokenCreatedView, TokenView,
+    WebhookEntry,
 };
 
 use super::labels::{
@@ -82,6 +83,55 @@ pub fn render_box_run(res: &BoxRunResult) -> Document {
             "Stderr",
             vec![code_block("stderr", None, res.stderr.trim_end())],
         ));
+    }
+    doc
+}
+
+/// Renders confined provider readiness check output (`provider.probe` / `yunta doctor --provider`).
+#[must_use]
+pub fn render_provider_probe(res: &ProviderProbeResult) -> Document {
+    let (tone, icon, state) = if res.ok {
+        (Tone::Success, Some(IconKind::Check), "ready")
+    } else {
+        (Tone::Danger, Some(IconKind::Danger), "failed")
+    };
+    let mut meta = vec![
+        kv_code("provider", &res.provider),
+        kv("kind", &res.kind),
+        kv("loads", &res.loads),
+        kv("sandbox", &res.sandbox_backend),
+    ];
+    if res.canonical_provider != res.provider {
+        meta.insert(1, kv_code("canonical", &res.canonical_provider));
+    }
+    let mut doc = headline_doc(tone, icon, "Provider readiness", state).with(kv_block(meta));
+    let rows = res
+        .checks
+        .iter()
+        .map(|c| {
+            let (ctone, label) = if c.ok {
+                (Tone::Success, "ok")
+            } else {
+                (Tone::Danger, "fail")
+            };
+            TableRow::new(vec![
+                cell_strong(&c.name),
+                cell_toned(ctone, label),
+                cell_plain(&c.detail),
+            ])
+        })
+        .collect();
+    doc = doc.with(table_block(
+        vec![col_left("Check"), col_left("Status"), col_left("Detail")],
+        rows,
+    ));
+    let fixes: Vec<_> = res
+        .checks
+        .iter()
+        .filter_map(|c| c.fix.as_ref().map(|f| note(format!("{}: {f}", c.name))))
+        .collect();
+    if !fixes.is_empty() {
+        doc = doc.with(section_toned(Tone::Warning, "Recommended fixes", fixes));
     }
     doc
 }
