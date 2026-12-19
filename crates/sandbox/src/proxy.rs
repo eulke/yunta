@@ -1220,7 +1220,7 @@ async fn forward_via_upstream_proxy(
                     &stats,
                     Some(target_host),
                     Some(target_port),
-                    ProxyDenialReason::UpstreamProxyError,
+                    ProxyDenialReason::UpstreamConnectFailed,
                     &shutdown_rx,
                 );
                 return text_response(
@@ -1234,7 +1234,7 @@ async fn forward_via_upstream_proxy(
                         &stats,
                         Some(target_host),
                         Some(target_port),
-                        ProxyDenialReason::UpstreamProxyError,
+                        ProxyDenialReason::UpstreamConnectFailed,
                         &shutdown_rx,
                     );
                     return text_response(
@@ -1404,7 +1404,7 @@ async fn forward_via_upstream_proxy(
                     &stats,
                     Some(target_host),
                     Some(target_port),
-                    ProxyDenialReason::UpstreamProxyError,
+                    ProxyDenialReason::UpstreamConnectFailed,
                     &shutdown_rx,
                 );
                 return text_response(StatusCode::BAD_GATEWAY, "upstream proxy request failed\n");

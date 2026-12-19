@@ -120,22 +120,22 @@ async fn run_confined_oneshot(
         }
     });
 
-    let wait_res = tokio::time::timeout(timeout, confined.child.wait()).await;
+    let wait_res = tokio::time::timeout(timeout, confined.wait_command_status()).await;
     let (exit_code, timed_out) = match wait_res {
         Ok(Ok(status)) => {
-            // Sweep the process group even after normal leader exit so detached
-            // probe grandchildren cannot linger or hold stdout/stderr pipes open.
-            killer.terminate_and_sweep().await;
+            // `wait_command_status()` already killed the process group before reaping and cleared
+            // `live_pid`; sweep any surviving session-marked descendants without waiting on grace.
+            killer.sweep_descendants().await;
             (status.code(), false)
         }
         Ok(Err(err)) => {
-            killer.terminate_and_sweep().await;
+            confined.terminate_and_sweep().await;
             stdout_task.abort();
             stderr_task.abort();
             return Err(format!("failed waiting for confined probe command: {err}"));
         }
         Err(_) => {
-            killer.terminate_and_sweep().await;
+            confined.terminate_and_sweep().await;
             (None, true)
         }
     };
@@ -1193,5 +1193,79 @@ mod tests {
         let custom = ProviderDeclaration::resolve_checked("custom-acp", Some(pcfg)).unwrap();
         let custom_args = build_acp_probe_args(&custom, Some(pcfg), false);
         assert_eq!(custom_args, vec!["--stdio".to_string()]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_confined_oneshot_retains_partial_output_on_timeout_and_completes_cleanly() {
+        let td = tempfile::tempdir().unwrap();
+
+        let conf = Confinement {
+            tree: td.path().to_path_buf(),
+            writable: vec![td.path().to_path_buf()],
+            protected: Vec::new(),
+            unreadable: Vec::new(),
+            readable: vec![td.path().to_path_buf()],
+            network: yunta_sandbox::confinement::Network::None,
+            sockets: Vec::new(),
+            env_endpoints: Vec::new(),
+            env: std::collections::BTreeMap::from([(
+                "PATH".to_string(),
+                "/usr/bin:/bin".to_string(),
+            )]),
+            limits: yunta_sandbox::confinement::ResourceLimits::default(),
+            loopback_ipc: false,
+            denied_loopback_ports: Vec::new(),
+            pinned_loopback: Vec::new(),
+            readonly_file_overlays: Vec::new(),
+            external: true,
+            helper_binary: None,
+            session_dir: None,
+            cache_templates: None,
+            marker_dir: None,
+        };
+
+        // 1. Normal completion returns stdout quickly without waiting on kill grace.
+        let ok_out = run_confined_oneshot(
+            &conf,
+            Path::new("/bin/sh"),
+            &["-c".to_string(), "echo ok-stdout".to_string()],
+            "probe-unit-ok",
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("oneshot ok");
+        assert!(!ok_out.timed_out);
+        assert_eq!(ok_out.exit_code, Some(0));
+        assert_eq!(ok_out.stdout.trim(), "ok-stdout");
+
+        // 2. Timeout kills the process group and still preserves partial stdout/stderr already read.
+        //    Invoke `/bin/sh -c` directly so startup does not pay macOS new-file script scan latency.
+        let timed = run_confined_oneshot(
+            &conf,
+            Path::new("/bin/sh"),
+            &[
+                "-c".to_string(),
+                "echo partial-before-timeout; echo err-before-timeout >&2; while true; do :; done"
+                    .to_string(),
+            ],
+            "probe-unit-timeout",
+            Duration::from_millis(400),
+        )
+        .await
+        .expect("oneshot timeout");
+        assert!(timed.timed_out);
+        assert_eq!(timed.exit_code, None);
+        assert!(
+            timed.stdout.contains("partial-before-timeout"),
+            "expected partial stdout retained on timeout, got stdout={:?} stderr={:?}",
+            timed.stdout,
+            timed.stderr
+        );
+        assert!(
+            timed.stderr.contains("err-before-timeout"),
+            "expected partial stderr retained on timeout, got: {:?}",
+            timed.stderr
+        );
     }
 }

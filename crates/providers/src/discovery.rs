@@ -1096,7 +1096,9 @@ fn prepare_codex_discovery(input: &CodexDiscoveryInput) -> Result<PreparedCodexD
                 if !unreadable.contains(&p) {
                     unreadable.push(p.clone());
                 }
-                if !protected.contains(&p) {
+                if std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_file())
+                    && !protected.contains(&p)
+                {
                     protected.push(p);
                 }
             }
@@ -2673,7 +2675,17 @@ for raw in sys.stdin:
         );
         assert!(
             prep.protected.contains(&codex_dir.join("auth.json")),
-            "strip_keychain gateway must mark ~/.codex/auth.json protected"
+            "strip_keychain gateway must mark regular ~/.codex/auth.json protected"
         );
+
+        // When `~/.codex/auth.json` is a symlink leaving `~/.codex`, it stays unreadable without
+        // putting the symlink path into `protected`.
+        let outside = td.path().join("outside-auth.json");
+        std::fs::write(&outside, r#"{"auth_mode":"chatgpt"}"#).unwrap();
+        std::fs::remove_file(codex_dir.join("auth.json")).unwrap();
+        std::os::unix::fs::symlink(&outside, codex_dir.join("auth.json")).unwrap();
+        let prep_sym = prepare_codex_discovery(&input).expect("prepare_codex_discovery symlink");
+        assert!(prep_sym.unreadable.contains(&codex_dir.join("auth.json")));
+        assert!(!prep_sym.protected.contains(&codex_dir.join("auth.json")));
     }
 }

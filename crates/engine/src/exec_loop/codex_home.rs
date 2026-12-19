@@ -315,7 +315,6 @@ impl CodexHomePreparation {
         host_home: &Path,
         config: &Config,
         strip_keychain: bool,
-        has_gateway: bool,
     ) -> PreparedCodexHome {
         let host_codex = host_home.join(".codex");
         let canon_host_codex = super::confinement::canonicalize_with_existing_ancestor(&host_codex);
@@ -377,7 +376,7 @@ impl CodexHomePreparation {
                 let keychains = host_home.join("Library/Keychains");
                 let canon_keychains =
                     super::confinement::canonicalize_with_existing_ancestor(&keychains);
-                if strip_keychain || has_gateway {
+                if strip_keychain {
                     let sec_plist = host_home.join("Library/Preferences/com.apple.security.plist");
                     let canon_sec_plist =
                         super::confinement::canonicalize_with_existing_ancestor(&sec_plist);
@@ -390,11 +389,22 @@ impl CodexHomePreparation {
                         super::confinement::canonicalize_with_existing_ancestor(&host_auth);
                     push_unique(&mut plan.unreadable, host_auth.clone());
                     push_unique(&mut plan.unreadable, canon_host_auth.clone());
-                    push_unique(&mut plan.protected, host_auth);
-                    push_unique(&mut plan.protected, canon_host_auth);
+                    // Protect only an existing non-symlink regular file (matching session gateway
+                    // isolation) so a symlinked host `auth.json` never trips protected-symlink
+                    // validation while still staying unreadable.
+                    for p in [host_auth, canon_host_auth] {
+                        if std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_file()) {
+                            push_unique(&mut plan.protected, p);
+                        }
+                    }
                 } else if keychains.exists()
                     && !super::gateway::matches_read_deny(
                         &keychains,
+                        &config.permissions.read_deny,
+                        host_home,
+                    )
+                    && !super::gateway::matches_read_deny(
+                        &canon_keychains,
                         &config.permissions.read_deny,
                         host_home,
                     )
@@ -1708,12 +1718,7 @@ impl CodexAuthPoolRegistry {
                     Ok(Some(pair)) => Some(pair),
                     Ok(None) => return (Some(guard), ReconcileOutcome::Deferred),
                     Err(err) => {
-                        if matches!(
-                            err.kind(),
-                            std::io::ErrorKind::PermissionDenied
-                                | std::io::ErrorKind::ReadOnlyFilesystem
-                        ) || is_rogue_lock_error(&err)
-                        {
+                        if is_readonly_host_error(&err) || is_rogue_lock_error(&err) {
                             meta.writeback_eligible = false;
                             let mp = entry.meta_path.clone();
                             let meta_clone = meta.clone();
@@ -3409,18 +3414,30 @@ mod tests {
         };
         let cfg = Config::default();
 
-        // With a gateway or strip_keychain under `loads: person`, Keychains must NOT be readable
-        // and `~/.codex/auth.json` must be unreadable + protected.
-        let gw_plan = prep.to_prepared_discovery_home(&home, &cfg, true, true);
+        // With `strip_keychain == true` under `loads: person`, Keychains must NOT be readable
+        // and regular `~/.codex/auth.json` must be unreadable + protected.
+        let gw_plan = prep.to_prepared_discovery_home(&home, &cfg, true);
         assert!(!gw_plan.readable.contains(&keychains));
         assert!(gw_plan.unreadable.contains(&keychains));
         assert!(gw_plan.unreadable.contains(&codex_dir.join("auth.json")));
         assert!(gw_plan.protected.contains(&codex_dir.join("auth.json")));
 
-        // Without gateway/strip_keychain under `loads: person`, Keychains stays readable and auth.json is not hidden.
-        let plain_plan = prep.to_prepared_discovery_home(&home, &cfg, false, false);
+        // With `strip_keychain == false` (no gateway, OR an auth-less / `strip_keychain: false`
+        // gateway that forwards the host login), Keychains stays readable and auth.json is not hidden.
+        let plain_plan = prep.to_prepared_discovery_home(&home, &cfg, false);
         assert!(plain_plan.readable.contains(&keychains));
         assert!(!plain_plan.unreadable.contains(&codex_dir.join("auth.json")));
+
+        // When `~/.codex/auth.json` is a symlink leaving `~/.codex`, `strip_keychain == true`
+        // still marks both lexical and canonical paths `unreadable`, without marking the symlink
+        // itself `protected` (matching session gateway isolation).
+        let outside_auth = td.path().join("outside-auth.json");
+        std::fs::write(&outside_auth, r#"{"auth_mode":"chatgpt"}"#).unwrap();
+        std::fs::remove_file(codex_dir.join("auth.json")).unwrap();
+        std::os::unix::fs::symlink(&outside_auth, codex_dir.join("auth.json")).unwrap();
+        let sym_plan = prep.to_prepared_discovery_home(&home, &cfg, true);
+        assert!(sym_plan.unreadable.contains(&codex_dir.join("auth.json")));
+        assert!(!sym_plan.protected.contains(&codex_dir.join("auth.json")));
     }
 
     #[test]

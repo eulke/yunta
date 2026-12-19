@@ -6392,7 +6392,6 @@ impl Engine {
                                                 &home,
                                                 &cfg,
                                                 strip_keychain,
-                                                has_gw,
                                             );
                                             let auth_lease = prep.auth_lease;
                                             let cleanup_auth_path = prep.cleanup_auth_path;
@@ -9588,7 +9587,13 @@ impl Engine {
             {
                 Ok(iso) => iso,
                 Err(err) => {
-                    conf_errors.push(err.fix);
+                    if is_remote {
+                        conf_errors.push(
+                            "failed to prepare gateway credential isolation on server".to_string(),
+                        );
+                    } else {
+                        conf_errors.push(err.fix);
+                    }
                     crate::exec_loop::gateway::GatewayIsolationExtras::default()
                 }
             }
@@ -9706,7 +9711,12 @@ impl Engine {
                     }
                 }
                 Err(crate::exec_loop::codex_home::CodexHomeError::Internal(err)) => {
-                    conf_errors.push(err.fix);
+                    if is_remote {
+                        conf_errors
+                            .push("failed to prepare confined Codex home on server".to_string());
+                    } else {
+                        conf_errors.push(err.fix);
+                    }
                 }
             }
         }
