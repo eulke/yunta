@@ -136,6 +136,13 @@ yunta diagnose --output /path/to/diagnose.tar.gz
 
 ## Probing the session sandbox directly
 
+Verify one provider's binary, confinement, CA bundle, gateway, confined CLI startup, and offline authentication without spending tokens or mutating host state:
+
+```sh
+yunta doctor --provider codex
+yunta doctor --provider claude --loads run
+```
+
 Run an arbitrary command inside the exact confinement profile a project session receives:
 
 ```sh

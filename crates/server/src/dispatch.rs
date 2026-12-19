@@ -3830,6 +3830,71 @@ impl Dispatcher {
                     .await;
                 to_val(catalogs)
             }
+            "provider.probe" => {
+                let p: yunta_protocol::methods::ProviderProbeParams = parse_params(params)?;
+                let loads_override = match p.loads.as_deref().map(str::trim) {
+                    None => {
+                        if auth.remote {
+                            Some(yunta_domain::config::LoadsPolicy::Run)
+                        } else {
+                            None
+                        }
+                    }
+                    Some("run") => Some(yunta_domain::config::LoadsPolicy::Run),
+                    Some("person") => {
+                        if auth.remote {
+                            return Err(ProtocolError::new(
+                                ErrorCode::Forbidden,
+                                Some("remote_loads_person_forbidden"),
+                                "remote servers forbid `loads: person` provider probes",
+                            ));
+                        }
+                        Some(yunta_domain::config::LoadsPolicy::Person)
+                    }
+                    Some(other) => {
+                        return Err(ProtocolError::invalid(
+                            "invalid_loads",
+                            format!(
+                                "unsupported `loads` value `{other}`; expected `run` or `person`"
+                            ),
+                        ));
+                    }
+                };
+                let (include_project, target_engine) = if p.project.is_some() {
+                    let (_, eng) = self.resolve_project_override_engine(
+                        auth,
+                        local_ctx,
+                        p.project.as_deref(),
+                        false,
+                        "probe provider in project",
+                    )?;
+                    (true, eng)
+                } else {
+                    self.resolve_optional_project_engine(auth, local_ctx)?
+                };
+                self.policy.check_provider_probe_allowed(
+                    target_engine.is_external_sandbox(),
+                    auth.remote,
+                    now_epoch_ms(),
+                )?;
+                let mut res = target_engine
+                    .probe_provider(
+                        &p.provider,
+                        loads_override,
+                        include_project,
+                        !auth.remote,
+                        auth.remote,
+                    )
+                    .await?;
+                let redactor = self.redactor();
+                for check in &mut res.checks {
+                    check.detail = redactor.redact(&check.detail);
+                    if let Some(ref mut fix) = check.fix {
+                        *fix = redactor.redact(fix);
+                    }
+                }
+                to_val(res)
+            }
             "config.get" => {
                 let p: ConfigGetParams = parse_params(params)?;
                 let (_, target_engine) = if p.scope.as_deref() == Some("person") {

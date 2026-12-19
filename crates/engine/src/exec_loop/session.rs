@@ -2132,6 +2132,7 @@ pub(crate) fn attribute_session_failure(
     base_detail: &str,
     proxy_stats: Option<&yunta_sandbox::proxy::ProxyStats>,
     provider_or_gateway_hosts: &BTreeSet<String>,
+    provider_id: &str,
     runner_kind: yunta_providers::declaration::ProviderKind,
     load_person_config: bool,
     has_ca_bundle: bool,
@@ -2205,10 +2206,9 @@ pub(crate) fn attribute_session_failure(
             || contains_ascii_token(line, "EACCES")
     });
     if has_sandbox_eperm {
-        hints.push(
-            "Sandbox denied filesystem or IPC access; run `yunta doctor` and `yunta check --config` to inspect confinement or `permissions.read.deny` conflicts."
-                .to_string(),
-        );
+        hints.push(format!(
+            "Sandbox denied filesystem or IPC access; run `yunta doctor --provider {provider_id}` and `yunta check --config` to inspect confinement or `permissions.read.deny` conflicts."
+        ));
     }
 
     if hints.is_empty() {
@@ -2224,6 +2224,7 @@ fn enrich_session_failure_cause(
     redactor: &yunta_sandbox::env::SecretRedactor,
     proxy_stats: Option<&yunta_sandbox::proxy::ProxyStats>,
     provider_or_gateway_hosts: &BTreeSet<String>,
+    provider_id: &str,
     runner_kind: yunta_providers::declaration::ProviderKind,
     load_person_config: bool,
     has_ca_bundle: bool,
@@ -2237,6 +2238,7 @@ fn enrich_session_failure_cause(
                 &redacted,
                 proxy_stats,
                 provider_or_gateway_hosts,
+                provider_id,
                 runner_kind,
                 load_person_config,
                 has_ca_bundle,
@@ -2259,6 +2261,7 @@ fn enrich_session_failure_cause(
                 base,
                 proxy_stats,
                 provider_or_gateway_hosts,
+                provider_id,
                 runner_kind,
                 load_person_config,
                 has_ca_bundle,
@@ -4088,6 +4091,7 @@ async fn run_assigned_session(
                         &raw_detail,
                         proxy_stats.as_ref(),
                         &provider_or_gateway_hosts,
+                        runner.provider_id.as_str(),
                         runner.kind,
                         inv.load_person_config,
                         has_ca_bundle,
@@ -4463,6 +4467,7 @@ async fn run_assigned_session(
                     &session_redactor,
                     proxy_stats.as_ref(),
                     &provider_or_gateway_hosts,
+                    runner.provider_id.as_str(),
                     runner.kind,
                     inv.load_person_config,
                     has_ca_bundle,
@@ -4707,6 +4712,7 @@ mod tests {
             &redactor,
             Some(&third_party_stats),
             &provider_hosts,
+            "codex",
             ProviderKind::Codex,
             false,
             false,
@@ -4731,6 +4737,7 @@ mod tests {
             &redactor,
             Some(&provider_down),
             &provider_hosts,
+            "codex",
             ProviderKind::Codex,
             false,
             false,
@@ -4761,6 +4768,7 @@ mod tests {
             &redactor,
             Some(&upstream_err),
             &provider_hosts,
+            "codex",
             ProviderKind::Codex,
             false,
             false,
@@ -4782,6 +4790,7 @@ mod tests {
             "Connection refused (os error 111)",
             None,
             &provider_hosts,
+            "codex",
             ProviderKind::Codex,
             false,
             true,
@@ -4797,6 +4806,7 @@ mod tests {
             "ERROR codex_core::skills: failed to install system skills: Permission denied (os error 13)",
             None,
             &provider_hosts,
+            "codex",
             ProviderKind::Codex,
             false,
             true,
@@ -4812,6 +4822,7 @@ mod tests {
             "x509: certificate signed by unknown issuer; failed reading config: Operation not permitted (os error 1)",
             Some(&provider_down),
             &provider_hosts,
+            "codex",
             ProviderKind::Codex,
             false,
             false,
@@ -4821,5 +4832,6 @@ mod tests {
         assert!(cumulative.contains("Egress proxy recorded:"));
         assert!(cumulative.contains("network.ca_bundle"));
         assert!(cumulative.contains("Sandbox denied filesystem or IPC access"));
+        assert!(cumulative.contains("yunta doctor --provider codex"));
     }
 }

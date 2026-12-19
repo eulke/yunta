@@ -100,6 +100,7 @@ yunta doctor --box --provider claude -- /usr/bin/nc -vz -w 2 127.0.0.1 18787
 ```sh
 yunta check --config
 yunta doctor
+yunta doctor --provider codex
 yunta provider status
 yunta provider models
 yunta check yunta/fix

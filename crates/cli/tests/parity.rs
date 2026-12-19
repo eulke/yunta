@@ -1042,4 +1042,94 @@ nodes:
 
         daemon.stop().await;
     }
+
+    #[tokio::test]
+    async fn doctor_provider_probe_exits_zero_or_one_across_human_json_and_tsv() {
+        let tmp = TempDir::new().unwrap();
+        let (daemon, engine, _forge) = setup_daemon(tmp.path(), "doctor-probe").await;
+        let tx = SocketRpcTransport::new(daemon.socket_path().to_path_buf(), Surface::Cli, false);
+
+        let fake_acp = tmp.path().join("fake-cli-probe");
+        std::fs::write(
+            &fake_acp,
+            "#!/bin/sh\nwhile IFS= read -r line; do\n  printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{}}}\\n'\n  break\ndone\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&fake_acp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::create_dir_all(engine.person_root()).unwrap();
+        std::fs::write(
+            engine.person_root().join("config.yaml"),
+            format!(
+                "version: 1\nproviders:\n  ok-acp:\n    acp: [\"{}\"]\n  bad-acp:\n    acp: [\"definitely-missing-cli-probe-xyz\"]\n",
+                fake_acp.display()
+            ),
+        )
+        .unwrap();
+
+        // Passing probe exits 0 across human, --json, and --tsv.
+        let ok_json = run_cli_with_transport(
+            &argv(&["--json", "doctor", "--provider", "ok-acp", "--loads", "run"]),
+            &tx,
+        )
+        .await;
+        assert_eq!(
+            ok_json.exit_code, 0,
+            "passing --provider probe must exit 0; stdout={} stderr={}",
+            ok_json.stdout, ok_json.stderr
+        );
+        let parsed: Value = serde_json::from_str(&ok_json.stdout).unwrap();
+        assert_eq!(parsed["ok"], Value::Bool(true));
+        assert_eq!(parsed["loads"], Value::String("run".into()));
+
+        let ok_human =
+            run_cli_with_transport(&argv(&["doctor", "--provider", "ok-acp"]), &tx).await;
+        assert_eq!(ok_human.exit_code, 0);
+        assert!(ok_human.stdout.contains("Provider readiness"));
+
+        let ok_tsv =
+            run_cli_with_transport(&argv(&["--tsv", "doctor", "--provider", "ok-acp"]), &tx).await;
+        assert_eq!(ok_tsv.exit_code, 0);
+        assert!(ok_tsv.stdout.contains("startup\tok\t"));
+
+        // Failing probe exits 1 across human, --json, and --tsv.
+        let bad_json =
+            run_cli_with_transport(&argv(&["--json", "doctor", "--provider", "bad-acp"]), &tx)
+                .await;
+        assert_eq!(bad_json.exit_code, 1);
+        let bad_parsed: Value = serde_json::from_str(&bad_json.stdout).unwrap();
+        assert_eq!(bad_parsed["ok"], Value::Bool(false));
+
+        let bad_tsv =
+            run_cli_with_transport(&argv(&["--tsv", "doctor", "--provider", "bad-acp"]), &tx).await;
+        assert_eq!(bad_tsv.exit_code, 1);
+        assert!(bad_tsv.stdout.contains("binary\tfail\t"));
+
+        // Conflicting clap combinations exit 2 cleanly.
+        let conflict_loads_box = run_cli_with_transport(
+            &argv(&[
+                "doctor",
+                "--box",
+                "--provider",
+                "ok-acp",
+                "--loads",
+                "run",
+                "--",
+                "true",
+            ]),
+            &tx,
+        )
+        .await;
+        assert_eq!(conflict_loads_box.exit_code, 2);
+
+        let conflict_rebuild =
+            run_cli_with_transport(&argv(&["doctor", "--rebuild", "--provider", "ok-acp"]), &tx)
+                .await;
+        assert_eq!(conflict_rebuild.exit_code, 2);
+
+        daemon.stop().await;
+    }
 }

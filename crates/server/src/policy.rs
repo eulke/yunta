@@ -825,6 +825,44 @@ impl PolicyManager {
         Ok(())
     }
 
+    /// Evaluates active organization policy before executing `provider.probe`, enforcing
+    /// policy expiration, `execution: remote_only`, and `sandbox_external_forbid` without
+    /// requiring project workflow guards (`guards_required`).
+    pub fn check_provider_probe_allowed(
+        &self,
+        external_sandbox: bool,
+        is_remote: bool,
+        now_ms: i64,
+    ) -> Result<(), ProtocolError> {
+        let guard = self.inner.lock().map_err(|_| lock_err())?;
+        let Some(bundle) = &guard.bundle else {
+            return Ok(());
+        };
+        if now_ms >= bundle.expires_at_ms {
+            return Err(ProtocolError::new(
+                ErrorCode::Refused,
+                Some("policy_expired"),
+                "signed organization policy bundle expired; refresh policy before running provider probes",
+            ));
+        }
+        let policy = &bundle.policy;
+        if policy.execution == ExecutionMode::RemoteOnly && !is_remote {
+            return Err(ProtocolError::new(
+                ErrorCode::Refused,
+                Some("policy_remote_only"),
+                "project requires `execution: remote_only`; re-run with `--server <host:port>`",
+            ));
+        }
+        if policy.sandbox_external_forbid && external_sandbox {
+            return Err(ProtocolError::new(
+                ErrorCode::Refused,
+                Some("policy_sandbox_external"),
+                "organization policy forbids running on a machine declaring `sandbox: external`",
+            ));
+        }
+        Ok(())
+    }
+
     /// Evaluates active organization policy ceilings for `project_id` before starting a run (zero network calls).
     pub fn check_run_start_for_project(
         &self,

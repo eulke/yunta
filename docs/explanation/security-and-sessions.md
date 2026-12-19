@@ -53,6 +53,7 @@ Key driver invariants enforced across all three protocols:
 
 - `SandboxContract` (`crates/sandbox/tests/sandbox_contract.rs`) verifies every filesystem, private-home, hardlink, egress-proxy, socket-isolation, process-cleanup, and environment guarantee with negative controls on macOS Seatbelt, Linux `bubblewrap`, and inside unprivileged Linux containers.
 - `DriverContract` (`crates/testkit/tests/driver_contract.rs`) runs all three drivers inside the real OS sandbox against compiled Rust doubles (`fake-claude`, `fake-codex`, `fake-acp`) and a Unix-socket MCP `TestToolServer`.
+- `yunta doctor --provider <id>` (`provider.probe`) runs an offline (`Network::None`, `allow_writeback = false`) zero-token readiness check inside the real OS sandbox verifying binary version, confinement conflicts, CA bundles, gateway reachability, CLI startup handshake, and offline or secret-source authentication without mutating host files or creating host auth locks.
 - `cargo xtask canary --provider <claude|codex|antigravity>` opens a real confined session against the installed CLI, verifies multi-turn exchange and bridge tool calls, reports allowed and denied proxy traffic, and measures startup latency (`--bench <N>`).
 
 [Read the threat model](../../SECURITY.md) · [Troubleshoot a blocked session](../guides/recovery.md)

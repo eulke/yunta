@@ -2069,6 +2069,29 @@ export type ProviderModelCatalogView = {
   supports_auto: boolean;
 };
 
+export type ProviderProbeCheck = {
+  detail: string;
+  fix?: string | null | undefined;
+  name: string;
+  ok: boolean;
+};
+
+export type ProviderProbeParams = {
+  loads?: string | null | undefined;
+  project?: string | null | undefined;
+  provider: string;
+};
+
+export type ProviderProbeResult = {
+  canonical_provider: string;
+  checks: Array<ProviderProbeCheck>;
+  kind: string;
+  loads: string;
+  ok: boolean;
+  provider: string;
+  sandbox_backend: string;
+};
+
 export type ProviderStatusView = {
   available: boolean;
   binary: string;
@@ -3080,6 +3103,7 @@ export const PROTOCOL_METHODS = [
   "provider.list",
   "provider.models",
   "provider.status",
+  "provider.probe",
   "config.get",
   "config.check",
   "config.save",
@@ -3441,6 +3465,12 @@ export interface MethodMap {
     params: EmptyParams;
     result: Array<ProviderStatusView>;
     minRole: "viewer";
+    errors: ProtocolErrorCode;
+  };
+  "provider.probe": {
+    params: ProviderProbeParams;
+    result: ProviderProbeResult;
+    minRole: "admin";
     errors: ProtocolErrorCode;
   };
   "config.get": {

@@ -110,18 +110,18 @@ fn sweep_settings_dir(dir: &Path, depth: usize) {
 
 /// RAII cleanup guard ensuring session-local `claude-gateway-settings.json` is unlinked on early
 /// open errors, explicit `close()`, child exit, or `Drop`.
-struct GatewaySettingsCleanupGuard {
+pub(crate) struct GatewaySettingsCleanupGuard {
     path: Mutex<Option<PathBuf>>,
 }
 
 impl GatewaySettingsCleanupGuard {
-    fn new(path: Option<PathBuf>) -> Self {
+    pub(crate) fn new(path: Option<PathBuf>) -> Self {
         Self {
             path: Mutex::new(path),
         }
     }
 
-    fn cleanup_now(&self) {
+    pub(crate) fn cleanup_now(&self) {
         let taken = self.path.lock().ok().and_then(|mut g| g.take());
         if let Some(p) = taken {
             // best-effort: remove session-local Claude gateway settings file after termination.
@@ -138,7 +138,7 @@ impl Drop for GatewaySettingsCleanupGuard {
 
 /// Applies Claude gateway process-environment isolation, appends `--setting-sources`, and returns
 /// the JSON bytes for `--settings` when a settings file is required for the launch mode.
-fn apply_claude_gateway_launch_overrides(
+pub(crate) fn apply_claude_gateway_launch_overrides(
     load_person_config: bool,
     claude_gateway: Option<&crate::port::ClaudeGatewaySettings>,
     env: &mut std::collections::BTreeMap<String, String>,
@@ -264,7 +264,7 @@ impl Drop for ClaudeControl {
     }
 }
 
-async fn pin_claude_tmpdir(
+pub(crate) async fn pin_claude_tmpdir(
     session_dir: &Path,
     env: &mut BTreeMap<String, String>,
 ) -> Result<(), ProviderError> {
@@ -860,7 +860,7 @@ async fn open_claude(mut spec: SessionSpec) -> Result<Session, ProviderError> {
     })
 }
 
-async fn write_claude_gateway_settings_file(
+pub(crate) async fn write_claude_gateway_settings_file(
     path: &Path,
     payload: &[u8],
 ) -> Result<(), ProviderError> {

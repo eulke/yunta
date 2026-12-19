@@ -258,6 +258,7 @@ pub(super) async fn handle_doctor(
     rebuild: bool,
     box_mode: bool,
     provider: Option<String>,
+    loads: Option<String>,
     command: Vec<String>,
 ) -> CliOutput {
     if rebuild {
@@ -274,6 +275,16 @@ pub(super) async fn handle_doctor(
         }
         return ctx
             .exec(Method::BoxRun, serde_json::Value::Object(params))
+            .await;
+    }
+    if let Some(prov) = provider {
+        let mut params = serde_json::Map::new();
+        params.insert("provider".to_string(), json!(prov));
+        if let Some(mode) = loads {
+            params.insert("loads".to_string(), json!(mode));
+        }
+        return ctx
+            .exec(Method::ProviderProbe, serde_json::Value::Object(params))
             .await;
     }
 

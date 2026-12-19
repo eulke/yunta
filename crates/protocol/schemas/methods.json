@@ -25497,6 +25497,119 @@
       }
     },
     {
+      "method": "provider.probe",
+      "mcp_tool": "provider_probe",
+      "internal": false,
+      "min_role": "admin",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
+      ],
+      "params_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Parameters for `provider.probe`.",
+        "properties": {
+          "loads": {
+            "description": "Optional load mode override (`\"run\"` or `\"person\"`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "provider": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "provider"
+        ],
+        "title": "ProviderProbeParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "ProviderProbeCheck": {
+            "description": "One structured readiness check inside [`ProviderProbeResult`].",
+            "properties": {
+              "detail": {
+                "type": "string"
+              },
+              "fix": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "name": {
+                "type": "string"
+              },
+              "ok": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "name",
+              "ok",
+              "detail"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Structured result of a confined zero-token `provider.probe` readiness check.",
+        "properties": {
+          "canonical_provider": {
+            "type": "string"
+          },
+          "checks": {
+            "items": {
+              "$ref": "#/$defs/ProviderProbeCheck"
+            },
+            "type": "array"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "loads": {
+            "type": "string"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "sandbox_backend": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "provider",
+          "canonical_provider",
+          "kind",
+          "loads",
+          "sandbox_backend",
+          "ok",
+          "checks"
+        ],
+        "title": "ProviderProbeResult",
+        "type": "object"
+      }
+    },
+    {
       "method": "config.get",
       "mcp_tool": "config_get",
       "internal": false,

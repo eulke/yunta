@@ -388,6 +388,7 @@ pub const fn cli_command_for_method(method: Method) -> Option<&'static str> {
         Method::ProviderList => Some("provider list"),
         Method::ProviderModels => Some("provider models"),
         Method::ProviderStatus => Some("provider status"),
+        Method::ProviderProbe => Some("doctor --provider"),
         Method::ConfigGet => Some("config show"),
         Method::ConfigCheck => Some("check --config"),
         Method::ConfigSave => Some("config save"),
@@ -739,8 +740,9 @@ pub async fn execute_parsed(
             rebuild,
             box_mode,
             provider,
+            loads,
             command,
-        } => ops::handle_doctor(&ctx, rebuild, box_mode, provider, command).await,
+        } => ops::handle_doctor(&ctx, rebuild, box_mode, provider, loads, command).await,
         Command::Gc { dry_run } => {
             ctx.exec(Method::DaemonGc, json!({ "dry_run": dry_run }))
                 .await
@@ -913,7 +915,11 @@ pub fn format_method_output(
     };
     let check_failed = matches!(
         method,
-        Method::RunVerify | Method::MergeQueueVerify | Method::InitiativeCheck | Method::PackAudit
+        Method::RunVerify
+            | Method::MergeQueueVerify
+            | Method::InitiativeCheck
+            | Method::PackAudit
+            | Method::ProviderProbe
     ) && val.get("ok").and_then(Value::as_bool) == Some(false);
     let box_exit_code = if method == Method::BoxRun {
         match val.get("exit_code").and_then(Value::as_i64) {
@@ -1259,6 +1265,21 @@ fn format_tsv_output(method: Method, val: &Value) -> Option<String> {
                     p.binary,
                     if p.available { "available" } else { "missing" }.to_string(),
                     p.hosts.join(","),
+                ]));
+            }
+            Some(out)
+        }
+        Method::ProviderProbe => {
+            let probe =
+                serde_json::from_value::<yunta_protocol::methods::ProviderProbeResult>(val.clone())
+                    .ok()?;
+            let mut out = String::new();
+            for c in probe.checks {
+                out.push_str(&tsv_line(&[
+                    c.name,
+                    if c.ok { "ok" } else { "fail" }.to_string(),
+                    c.detail,
+                    c.fix.unwrap_or_default(),
                 ]));
             }
             Some(out)

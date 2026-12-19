@@ -213,6 +213,15 @@ fn raw_bytes_for_project_read(read: &ConfigLayerRawRead) -> Arc<[u8]> {
     }
 }
 
+#[cfg(unix)]
+fn restrict_probe_dirs_owner_only(dirs: &[PathBuf]) {
+    use std::os::unix::fs::PermissionsExt as _;
+    for dir in dirs {
+        // best-effort: ignore chmod error on filesystems without Unix mode bits.
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+}
+
 /// Live trusted non-project configuration layers (`machine`, `organization`, optional `person`)
 /// used to refresh host execution-environment settings on retry or resume without re-reading
 /// live `project_root/.yunta/config.yaml`.
@@ -9147,6 +9156,1105 @@ impl Engine {
             } else {
                 "bubblewrap".to_string()
             },
+        })
+    }
+
+    /// Runs a confined, zero-token readiness probe for one configured or built-in provider
+    /// (`provider.probe` / `yunta doctor --provider <id>`).
+    ///
+    /// Executes strictly under `Network::None` and `allow_writeback = false` inside an ephemeral
+    /// `<data_dir>/b/p<nonce>` directory (never mutating host state, never creating host auth
+    /// locks, and never spending provider tokens).
+    pub async fn probe_provider(
+        &self,
+        provider: &str,
+        loads_override: Option<yunta_domain::config::LoadsPolicy>,
+        include_project: bool,
+        allow_person: bool,
+        is_remote: bool,
+    ) -> Result<yunta_protocol::methods::ProviderProbeResult, ProtocolError> {
+        use yunta_domain::config::{ConfigScope, LoadsPolicy};
+        use yunta_protocol::methods::{ProviderProbeCheck, ProviderProbeResult};
+        use yunta_providers::declaration::ProviderKind;
+
+        /// 300 ms per-address TCP connect timeout bounds offline loopback gateway checks cleanly.
+        const PROBE_LOOPBACK_TIMEOUT_MS: u64 = 300;
+
+        let raw_provider = provider.trim();
+        if raw_provider.is_empty() {
+            return Err(ProtocolError::invalid(
+                "unknown_provider",
+                "provider name cannot be empty",
+            ));
+        }
+
+        let cfg = if include_project {
+            (*self.load_config_report_scoped(allow_person).effective).clone()
+        } else {
+            self.load_trusted_config_scoped(allow_person)
+        };
+        let trusted_cfg = self.load_trusted_config_scoped(allow_person);
+        if let Some(violation) = cfg.gateway_violations.iter().find(|v| v.project_scoped) {
+            return Err(ProtocolError::refused(
+                &violation.rule,
+                violation.message.clone(),
+            ));
+        }
+
+        let pid = yunta_domain::id::ProviderId::parse(raw_provider).map_err(|_| {
+            ProtocolError::invalid(
+                "unknown_provider",
+                format!("provider `{raw_provider}` is not a valid provider identifier"),
+            )
+        })?;
+        let resolved_cfg = cfg.resolve_provider_config(&pid).map_err(|err| match err {
+            yunta_domain::config::ProviderLookupError::UnknownProvider(id) => {
+                ProtocolError::invalid(
+                    "unknown_provider",
+                    format!("provider `{id}` is not configured and is not a built-in CLI"),
+                )
+            }
+            yunta_domain::config::ProviderLookupError::AmbiguousCliGateway { cli, profiles } => {
+                ProtocolError::invalid(
+                    "ambiguous_cli_gateway_binding",
+                    format!(
+                        "built-in CLI `{cli}` has multiple gateway-bound profiles ({}); reference one explicitly",
+                        profiles.join(", ")
+                    ),
+                )
+            }
+        })?;
+        let (canonical_id, pcfg) = match resolved_cfg {
+            Some((cid, c)) => (cid.clone(), Some(c.clone())),
+            None => (pid, None),
+        };
+        let decl = ProviderDeclaration::resolve_checked(canonical_id.as_str(), pcfg.as_ref())
+            .map_err(|m| ProtocolError::invalid("unknown_provider", m))?;
+
+        let active_policy = self.active_policy();
+        if let Some(ref org) = active_policy {
+            if let Err((rule, msg)) = org.check_provider(canonical_id.as_str()) {
+                return Err(ProtocolError::refused(rule, msg));
+            }
+        }
+
+        let effective_loads = if is_remote {
+            LoadsPolicy::Run
+        } else {
+            loads_override.unwrap_or(cfg.default_loads)
+        };
+        let load_person_config = !is_remote && effective_loads == LoadsPolicy::Person;
+        let loads_label = match effective_loads {
+            LoadsPolicy::Run => "run".to_string(),
+            LoadsPolicy::Person => "person".to_string(),
+        };
+
+        // Ephemeral probe workspace strictly under `<data_dir>/b/p<nonce>` (never system TMPDIR).
+        let probe_root = self.data_dir.join("b");
+        tokio::fs::create_dir_all(&probe_root)
+            .await
+            .map_err(io_err)?;
+        let probe_temp = tempfile::Builder::new()
+            .prefix("p")
+            .tempdir_in(&probe_root)
+            .map_err(io_err)?;
+        let sess_dir = probe_temp.path().join("s");
+        let codex_home_dir = probe_temp.path().join("ch");
+        let knowledge_ro_dir = probe_temp.path().join("k");
+        let probe_tree = probe_temp.path().join("t");
+        for dir in [&sess_dir, &codex_home_dir, &knowledge_ro_dir, &probe_tree] {
+            tokio::fs::create_dir_all(dir).await.map_err(io_err)?;
+        }
+        #[cfg(unix)]
+        {
+            let dirs = [sess_dir.clone(), codex_home_dir.clone()];
+            // best-effort: restrict ephemeral probe session and CODEX_HOME dirs to owner-only.
+            let _ =
+                tokio::task::spawn_blocking(move || restrict_probe_dirs_owner_only(&dirs)).await;
+        }
+
+        let host_home = crate::exec_loop::confinement::host_home_dir();
+        let path_var = self.effective_provider_search_path();
+        let mut redaction_vals = self.collect_redaction_secrets();
+        let redaction_patterns = active_policy
+            .as_ref()
+            .map_or(&[][..], |p| p.redaction_patterns.as_slice());
+
+        let mut sandbox_backend = if self.external_sandbox {
+            "external".to_string()
+        } else if cfg!(target_os = "macos") {
+            "seatbelt".to_string()
+        } else {
+            "bubblewrap".to_string()
+        };
+
+        let builtin_gw_url = self.builtin_gateway_url_for(decl.kind.as_str());
+        let has_external_gw =
+            builtin_gw_url.is_none() && pcfg.as_ref().and_then(|p| p.gateway.as_ref()).is_some();
+        let mut resolved_ext_gw: Option<crate::exec_loop::gateway::ResolvedProviderGateway> = None;
+        let mut gateway_check: Option<ProviderProbeCheck> = None;
+        let denied_ports = self.all_denied_loopback_ports();
+
+        // 1. Gateway check (when configured via built-in server gateway or external gateway).
+        if let Some(ref b_url) = builtin_gw_url {
+            let mut reachable_ok = true;
+            let mut detail = "built-in server gateway active".to_string();
+            let mut fix = None;
+            if let Ok(parsed) = url::Url::parse(b_url) {
+                if let (Some(host), Some(port)) =
+                    (parsed.host_str(), parsed.port_or_known_default())
+                {
+                    let norm_host = crate::exec_loop::gateway::normalize_gateway_host(host);
+                    if yunta_domain::rag::is_canonical_loopback_host(&norm_host) {
+                        let targets =
+                            crate::exec_loop::gateway::loopback_targets_for_host(&norm_host, port);
+                        let mut any_ok = false;
+                        for addr in &targets {
+                            if matches!(
+                                tokio::time::timeout(
+                                    Duration::from_millis(PROBE_LOOPBACK_TIMEOUT_MS),
+                                    tokio::net::TcpStream::connect(*addr),
+                                )
+                                .await,
+                                Ok(Ok(_))
+                            ) {
+                                any_ok = true;
+                                break;
+                            }
+                        }
+                        if !any_ok && !targets.is_empty() {
+                            reachable_ok = false;
+                            detail = if is_remote {
+                                "built-in server loopback gateway is not reachable".to_string()
+                            } else {
+                                format!(
+                                    "built-in server loopback gateway at {b_url} is not reachable"
+                                )
+                            };
+                            fix = Some(
+                                "verify the Yunta server gateway listener is running".to_string(),
+                            );
+                        }
+                    }
+                }
+            }
+            gateway_check = Some(ProviderProbeCheck {
+                name: "gateway".to_string(),
+                ok: reachable_ok,
+                detail,
+                fix,
+            });
+        } else if has_external_gw {
+            if let Some(ref pc) = pcfg {
+                match crate::exec_loop::gateway::resolve_provider_gateway(
+                    pc,
+                    &decl,
+                    &cfg,
+                    active_policy.as_ref(),
+                    &denied_ports,
+                    self.external_sandbox,
+                    false,
+                    is_remote,
+                )
+                .await
+                {
+                    Ok(Some(gw)) => {
+                        let is_dynamic_url = !matches!(
+                            cfg.gateways.get(&gw.gateway_id).map(|g| &g.url),
+                            Some(yunta_domain::config::GatewayUrl::Literal(_))
+                        );
+                        let mut gw_ok = true;
+                        let mut gw_detail = if is_remote || is_dynamic_url {
+                            format!(
+                                "gateway `{}` ({}) validated",
+                                gw.gateway_id,
+                                crate::exec_loop::gateway::gateway_access_str(gw.access)
+                            )
+                        } else {
+                            format!(
+                                "gateway `{}` ({}, {}) validated",
+                                gw.gateway_id,
+                                gw.parsed_url.origin,
+                                crate::exec_loop::gateway::gateway_access_str(gw.access)
+                            )
+                        };
+                        let mut gw_fix = None;
+                        if gw.parsed_url.is_loopback && !gw.loopback_targets.is_empty() {
+                            let mut reachable = false;
+                            for addr in &gw.loopback_targets {
+                                if matches!(
+                                    tokio::time::timeout(
+                                        Duration::from_millis(PROBE_LOOPBACK_TIMEOUT_MS),
+                                        tokio::net::TcpStream::connect(*addr),
+                                    )
+                                    .await,
+                                    Ok(Ok(_))
+                                ) {
+                                    reachable = true;
+                                    break;
+                                }
+                            }
+                            if !reachable {
+                                gw_ok = false;
+                                gw_detail = if is_remote || is_dynamic_url {
+                                    format!("loopback gateway `{}` is not reachable", gw.gateway_id)
+                                } else {
+                                    format!(
+                                        "loopback gateway `{}` ({}) refused connection or timed out",
+                                        gw.gateway_id, gw.parsed_url.origin
+                                    )
+                                };
+                                gw_fix = Some(if is_remote {
+                                    "contact a server administrator to start or repair the configured gateway".to_string()
+                                } else {
+                                    format!(
+                                        "start the local gateway listener for `gateways.{}`",
+                                        gw.gateway_id
+                                    )
+                                });
+                            }
+                        }
+                        gateway_check = Some(ProviderProbeCheck {
+                            name: "gateway".to_string(),
+                            ok: gw_ok,
+                            detail: gw_detail,
+                            fix: gw_fix,
+                        });
+                        resolved_ext_gw = Some(gw);
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        gateway_check = Some(ProviderProbeCheck {
+                            name: "gateway".to_string(),
+                            ok: false,
+                            detail: err.fix,
+                            fix: Some(if is_remote {
+                                "contact a server administrator to repair gateway configuration"
+                                    .to_string()
+                            } else {
+                                "check `gateways:` configuration and organization policy"
+                                    .to_string()
+                            }),
+                        });
+                    }
+                }
+            }
+        }
+
+        // 2. Resolve provider binary on PATH (off the async executor).
+        let bin_for_lookup = decl.binary.clone();
+        let path_for_lookup = path_var.clone();
+        let home_for_lookup = host_home.clone();
+        let resolved_bin = tokio::task::spawn_blocking(move || {
+            yunta_providers::discovery::resolve_provider_binary(
+                Path::new(&bin_for_lookup),
+                &path_for_lookup,
+                &home_for_lookup,
+            )
+        })
+        .await
+        .map_err(|e| ProtocolError::internal(format!("binary lookup failed: {e}")))?;
+
+        let mut binary_check = match &resolved_bin {
+            Some(rb) => {
+                let shown = if is_remote {
+                    rb.launch_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| decl.binary.clone())
+                } else {
+                    rb.launch_path.display().to_string()
+                };
+                ProviderProbeCheck {
+                    name: "binary".to_string(),
+                    ok: true,
+                    detail: format!("executable `{shown}` found"),
+                    fix: None,
+                }
+            }
+            None => ProviderProbeCheck {
+                name: "binary".to_string(),
+                ok: false,
+                detail: format!("provider binary `{}` not found on PATH", decl.binary),
+                fix: Some(format!(
+                    "install `{}` or configure `providers.{}.command`",
+                    decl.binary, canonical_id
+                )),
+            },
+        };
+
+        // 3. Confinement check: static conflicts, CA bundle staging, gateway credential isolation,
+        //    and Mode A/B Codex home prep with `allow_writeback = false`.
+        let mut builtin_gw_map = BTreeMap::new();
+        for kind_name in ["claude", "codex", "acp"] {
+            if let Some(u) = self.builtin_gateway_url_for(kind_name) {
+                builtin_gw_map.insert(kind_name.to_string(), u);
+            }
+        }
+        let cfg_for_conf = cfg.clone();
+        let provider_entry = vec![(canonical_id.to_string(), pcfg.clone())];
+        let home_for_conf = host_home.clone();
+        let data_for_conf = self.data_dir.clone();
+        let path_for_conf = path_var.clone();
+        let conflicts = tokio::task::spawn_blocking(move || {
+            crate::exec_loop::confinement::check_provider_confinement_conflicts(
+                &cfg_for_conf,
+                &provider_entry,
+                &home_for_conf,
+                &data_for_conf,
+                &path_for_conf,
+                &builtin_gw_map,
+                is_remote,
+                Some(effective_loads),
+            )
+        })
+        .await
+        .map_err(|e| ProtocolError::internal(format!("confinement conflict check failed: {e}")))?;
+
+        let mut conf_errors: Vec<String> = conflicts
+            .iter()
+            .map(|c| format!("{} ({})", c.message, c.path))
+            .collect();
+        let mut conf_notes: Vec<String> = Vec::new();
+        let mut conf_fix: Option<String> = conflicts.first().map(|c| c.fix.clone());
+
+        let ext_gw_ca_raw = resolved_ext_gw
+            .as_ref()
+            .and_then(|g| g.ca_bundle_raw.clone())
+            .or_else(|| {
+                if builtin_gw_url.is_none() {
+                    pcfg.as_ref()
+                        .and_then(|p| p.gateway.as_ref())
+                        .and_then(|r| cfg.gateways.get(&r.id))
+                        .and_then(|g| g.ca_bundle.clone())
+                } else {
+                    None
+                }
+            });
+        let ca_entries =
+            crate::exec_loop::gateway::collect_ca_bundle_entries(&cfg, ext_gw_ca_raw.as_deref());
+        let staged_ca = if ca_entries.is_empty() {
+            None
+        } else {
+            match crate::exec_loop::gateway::prepare_session_ca_bundles(
+                &ca_entries,
+                &sess_dir,
+                &cfg,
+                &host_home,
+                &self.data_dir,
+                &self.project_root,
+                &probe_tree,
+                is_remote,
+            )
+            .await
+            {
+                Ok(ca) => ca,
+                Err(err) => {
+                    conf_errors.push(err.fix);
+                    if conf_fix.is_none() {
+                        conf_fix = Some(if is_remote {
+                            "contact a server administrator to repair `network.ca_bundle` or gateway `ca_bundle`".to_string()
+                        } else {
+                            "fix `network.ca_bundle` or `gateways.<id>.ca_bundle`".to_string()
+                        });
+                    }
+                    None
+                }
+            }
+        };
+
+        let strip_keychain = builtin_gw_url.is_some()
+            || resolved_ext_gw.as_ref().is_some_and(|g| g.strip_keychain)
+            || (has_external_gw
+                && pcfg
+                    .as_ref()
+                    .and_then(|p| p.gateway.as_ref())
+                    .and_then(|r| cfg.gateways.get(&r.id))
+                    .and_then(|g| g.auth.as_ref())
+                    .is_some_and(|a| a.strip_keychain));
+
+        let mut effective_decl = decl.clone();
+        let gateway_cred_iso = if strip_keychain {
+            match crate::exec_loop::gateway::prepare_gateway_credential_isolation(
+                &mut effective_decl,
+                &host_home,
+                &sess_dir,
+            )
+            .await
+            {
+                Ok(iso) => iso,
+                Err(err) => {
+                    conf_errors.push(err.fix);
+                    crate::exec_loop::gateway::GatewayIsolationExtras::default()
+                }
+            }
+        } else {
+            crate::exec_loop::gateway::GatewayIsolationExtras::default()
+        };
+
+        // Check trusted non-gateway API key presence for Codex and Claude without spawning `exec:`.
+        let codex_api_key_declared = decl.kind == ProviderKind::Codex
+            && pcfg.as_ref().is_some_and(|p| {
+                p.source_scope != Some(ConfigScope::Project)
+                    && (p.secrets.iter().any(|s| s.as_str() == "OPENAI_API_KEY")
+                        || p.env
+                            .get("OPENAI_API_KEY")
+                            .is_some_and(|v| !v.trim().is_empty()))
+            });
+        let claude_api_key_declared = decl.kind == ProviderKind::Claude
+            && pcfg.as_ref().is_some_and(|p| {
+                p.secrets
+                    .iter()
+                    .any(|s| matches!(s.as_str(), "ANTHROPIC_API_KEY" | "ANTHROPIC_AUTH_TOKEN"))
+                    || p.env
+                        .get("ANTHROPIC_API_KEY")
+                        .is_some_and(|v| !v.trim().is_empty())
+                    || p.env
+                        .get("ANTHROPIC_AUTH_TOKEN")
+                        .is_some_and(|v| !v.trim().is_empty())
+            });
+
+        let has_any_gateway = builtin_gw_url.is_some() || has_external_gw;
+        let trusted_codex_key = if decl.kind == ProviderKind::Codex
+            && !has_any_gateway
+            && !strip_keychain
+            && codex_api_key_declared
+        {
+            let tc = trusted_cfg.clone();
+            let pc = pcfg.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::exec_loop::codex_home::resolve_trusted_codex_api_key_passive(
+                    &tc,
+                    pc.as_ref(),
+                )
+            })
+            .await
+            .ok()
+            .flatten()
+        } else {
+            None
+        };
+        if let Some(ref k) = trusted_codex_key {
+            redaction_vals.push(k.clone());
+        }
+
+        let mut codex_prep: Option<crate::exec_loop::codex_home::CodexHomePreparation> = None;
+        if decl.kind == ProviderKind::Codex {
+            let org_denied_hosts: Vec<String> = active_policy
+                .as_ref()
+                .map(|p| p.network_hosts_deny.clone())
+                .unwrap_or_default();
+            let mut allowed_exact_hosts = BTreeSet::new();
+            for h in decl
+                .hosts
+                .iter()
+                .map(String::as_str)
+                .chain(cfg.network_hosts.iter().map(String::as_str))
+            {
+                allowed_exact_hosts.insert(h.to_ascii_lowercase());
+            }
+            match crate::exec_loop::codex_home::prepare_codex_home(
+                crate::exec_loop::codex_home::PrepareCodexHomeInput {
+                    host_home: &host_home,
+                    data_dir: &self.data_dir,
+                    bucket_parent_dir: &codex_home_dir,
+                    bucket_key: None,
+                    run_id: None,
+                    config: &cfg,
+                    org_denied_hosts: &org_denied_hosts,
+                    allowed_exact_hosts: &allowed_exact_hosts,
+                    load_person_config,
+                    model_is_auto: true,
+                    has_gateway: has_any_gateway,
+                    strip_keychain,
+                    trusted_api_key: trusted_codex_key.clone(),
+                    allow_writeback: false,
+                    is_remote,
+                    pool_registry: None,
+                },
+            )
+            .await
+            {
+                Ok(prep) => {
+                    if prep.had_personal_model_provider {
+                        conf_notes.push(
+                            "host `~/.codex/config.toml` defines a personal `model_provider` that is ignored under `loads: run`"
+                                .to_string(),
+                        );
+                    }
+                    if prep.mode == crate::exec_loop::codex_home::CodexIsolationMode::ModeB {
+                        conf_notes.push(
+                            "running in macOS Keychain-only compatibility mode (host `~/.codex/config.toml` read-only with CLI `-c` neutralization)"
+                                .to_string(),
+                        );
+                    }
+                    codex_prep = Some(prep);
+                }
+                Err(crate::exec_loop::codex_home::CodexHomeError::HostAuthDenied(msg)) => {
+                    conf_errors.push(msg);
+                    if conf_fix.is_none() {
+                        conf_fix = Some(
+                            "adjust `permissions.read.deny` or authenticate via a provider gateway"
+                                .to_string(),
+                        );
+                    }
+                }
+                Err(crate::exec_loop::codex_home::CodexHomeError::Internal(err)) => {
+                    conf_errors.push(err.fix);
+                }
+            }
+        }
+
+        let mut confinement_opt: Option<yunta_sandbox::confinement::Confinement> = None;
+        let session_mark = format!(
+            "probe-{}-{}",
+            std::process::id(),
+            self.next_run_id().short_id()
+        );
+        if conf_errors.is_empty() {
+            let empty_approved = BTreeSet::new();
+            let empty_env = BTreeMap::new();
+            let empty_secrets = BTreeMap::new();
+            match crate::exec_loop::confinement::build_session_confinement(
+                &crate::exec_loop::confinement::SessionConfinementInput {
+                    tree: &probe_tree,
+                    project_root: &self.project_root,
+                    data_dir: &self.data_dir,
+                    session_dir: &sess_dir,
+                    knowledge_ro_dir: &knowledge_ro_dir,
+                    session_mark: &session_mark,
+                    step_id: Some("provider-probe"),
+                    writable_tree: false,
+                    approved_judge_paths: &empty_approved,
+                    spec_protected_files: &[],
+                    declaration: &effective_decl,
+                    config: &cfg,
+                    provider_env: &empty_env,
+                    secrets: &empty_secrets,
+                    proxy: None,
+                    mcp_socket: None,
+                    external_sandbox: self.external_sandbox,
+                    helper_binary: crate::exec_loop::confinement::resolve_helper_binary(),
+                    program_override: resolved_bin.as_ref().map(|r| r.launch_path.as_path()),
+                    load_person_config,
+                },
+            ) {
+                Ok(mut conf) => {
+                    // Defense in depth: probe runs strictly offline.
+                    conf.network = yunta_sandbox::confinement::Network::None;
+                    conf.denied_loopback_ports = denied_ports.clone();
+                    if let Ok(canon_sess) = tokio::fs::canonicalize(&sess_dir).await {
+                        conf.env.insert(
+                            "TMPDIR".to_string(),
+                            canon_sess.to_string_lossy().into_owned(),
+                        );
+                    }
+                    if strip_keychain {
+                        let keychains = host_home.join("Library/Keychains");
+                        let canon_keychains =
+                            crate::exec_loop::confinement::canonicalize_with_existing_ancestor(
+                                &keychains,
+                            );
+                        conf.readable.retain(|p| {
+                            !p.starts_with(&keychains) && !p.starts_with(&canon_keychains)
+                        });
+                    }
+                    for p in &gateway_cred_iso.extra_unreadable {
+                        if !conf.unreadable.contains(p) {
+                            conf.unreadable.push(p.clone());
+                        }
+                    }
+                    for p in &gateway_cred_iso.extra_protected {
+                        if !conf.protected.contains(p) {
+                            conf.protected.push(p.clone());
+                        }
+                    }
+                    for ov in &gateway_cred_iso.readonly_file_overlays {
+                        conf.readonly_file_overlays.push(ov.clone());
+                    }
+                    if let Some(ref ca) = staged_ca {
+                        crate::exec_loop::gateway::apply_ca_bundle_to_confinement(ca, &mut conf);
+                    }
+                    if let Some(ref prep) = codex_prep {
+                        prep.apply_to_session_confinement(&mut conf, &host_home, &cfg);
+                    }
+                    // For Claude: strip host `.claude.json`, `.claude.json.tmp.*`, and
+                    // `.claude/.credentials.json` from `writable` so Linux `bwrap` never mounts
+                    // host `~/.claude.json` read-write during probe; retain `~/.claude.json` in
+                    // `readable` when `!strip_keychain`.
+                    if decl.kind == ProviderKind::Claude {
+                        let canon_home =
+                            crate::exec_loop::confinement::canonicalize_with_existing_ancestor(
+                                &host_home,
+                            );
+                        let claude_json_raw = host_home.join(".claude.json");
+                        let claude_json_canon = canon_home.join(".claude.json");
+                        let claude_cred_raw = host_home.join(".claude/.credentials.json");
+                        let claude_cred_canon = canon_home.join(".claude/.credentials.json");
+                        let tmp_prefix_raw =
+                            format!("{}/", host_home.display()) + ".claude.json.tmp.";
+                        let tmp_prefix_canon =
+                            format!("{}/", canon_home.display()) + ".claude.json.tmp.";
+                        conf.writable.retain(|p| {
+                            let s = p.to_string_lossy();
+                            p != &claude_json_raw
+                                && p != &claude_json_canon
+                                && p != &claude_cred_raw
+                                && p != &claude_cred_canon
+                                && !s.starts_with(&tmp_prefix_raw)
+                                && !s.starts_with(&tmp_prefix_canon)
+                        });
+                        if !strip_keychain {
+                            let read_denied = crate::exec_loop::gateway::matches_read_deny(
+                                &claude_json_raw,
+                                &cfg.permissions.read_deny,
+                                &host_home,
+                            ) || crate::exec_loop::gateway::matches_read_deny(
+                                &claude_json_canon,
+                                &cfg.permissions.read_deny,
+                                &host_home,
+                            );
+                            if !read_denied {
+                                if tokio::fs::metadata(&claude_json_raw).await.is_ok()
+                                    && !conf.readable.contains(&claude_json_raw)
+                                {
+                                    conf.readable.push(claude_json_raw);
+                                }
+                                if tokio::fs::metadata(&claude_json_canon).await.is_ok()
+                                    && !conf.readable.contains(&claude_json_canon)
+                                {
+                                    conf.readable.push(claude_json_canon);
+                                }
+                            }
+                        }
+                    }
+                    confinement_opt = Some(conf);
+                }
+                Err(err) => {
+                    conf_errors.push(format!("cannot build session confinement: {err}"));
+                }
+            }
+        }
+
+        let confinement_check = if conf_errors.is_empty() {
+            let mut detail = format!("session confinement ready (`loads: {loads_label}`)");
+            if !conf_notes.is_empty() {
+                detail.push_str("; ");
+                detail.push_str(&conf_notes.join("; "));
+            }
+            ProviderProbeCheck {
+                name: "confinement".to_string(),
+                ok: true,
+                detail,
+                fix: None,
+            }
+        } else {
+            ProviderProbeCheck {
+                name: "confinement".to_string(),
+                ok: false,
+                detail: conf_errors.join("; "),
+                fix: conf_fix,
+            }
+        };
+
+        // 4. Confined binary version check + confined offline startup handshake (`Network::None`).
+        let mut startup_check = ProviderProbeCheck {
+            name: "startup".to_string(),
+            ok: false,
+            detail: "skipped because binary or confinement check failed".to_string(),
+            fix: Some("resolve the binary or confinement issue first".to_string()),
+        };
+        let mut claude_auth_json: Option<serde_json::Value> = None;
+
+        if let (Some(rb), Some(ref conf)) = (&resolved_bin, &confinement_opt) {
+            let redactor = yunta_sandbox::env::SecretRedactor::with_patterns(
+                redaction_vals.clone(),
+                redaction_patterns,
+            );
+            let ver_probe = yunta_providers::probe::probe_binary_version_confined(
+                conf,
+                &decl,
+                &rb.launch_path,
+                &session_mark,
+                &redactor,
+                is_remote,
+            )
+            .await;
+            if let Some(b) = ver_probe.backend {
+                sandbox_backend = b.as_str().to_string();
+            }
+            binary_check = ProviderProbeCheck {
+                name: "binary".to_string(),
+                ok: ver_probe.ok,
+                detail: ver_probe.detail,
+                fix: ver_probe.fix,
+            };
+
+            match decl.kind {
+                ProviderKind::Codex => {
+                    let pre_mcp = codex_prep
+                        .as_ref()
+                        .map(|p| p.pre_mcp_overrides.clone())
+                        .unwrap_or_default();
+                    let extra_args: Vec<String> = pcfg
+                        .as_ref()
+                        .and_then(|p| p.launch_command().get(1..))
+                        .map(|s| s.to_vec())
+                        .unwrap_or_default();
+                    let codex_gw = if let Some(ref b_url) = builtin_gw_url {
+                        Some(crate::exec_loop::gateway::build_codex_gateway_override(
+                            canonical_id.as_str(),
+                            None,
+                            &format!(
+                                "{}{}",
+                                b_url.trim_end_matches('/'),
+                                yunta_domain::config::CODEX_DEFAULT_GATEWAY_PATH
+                            ),
+                            Some("OPENAI_API_KEY".to_string()),
+                        ))
+                    } else {
+                        resolved_ext_gw.as_ref().map(|g| {
+                            let env_key = cfg
+                                .gateways
+                                .get(&g.gateway_id)
+                                .and_then(|gc| gc.auth.as_ref())
+                                .map(|a| {
+                                    crate::exec_loop::gateway::effective_auth_env(
+                                        ProviderKind::Codex,
+                                        a,
+                                    )
+                                });
+                            crate::exec_loop::gateway::build_codex_gateway_override(
+                                canonical_id.as_str(),
+                                Some(g.gateway_id.as_str()),
+                                &g.effective_base_url,
+                                env_key,
+                            )
+                        })
+                    };
+                    match yunta_providers::probe::probe_codex_startup(
+                        yunta_providers::probe::CodexStartupProbeInput {
+                            confinement: conf,
+                            tree: &probe_tree,
+                            program: &rb.launch_path,
+                            pre_mcp_overrides: &pre_mcp,
+                            extra_args: &extra_args,
+                            codex_gateway: codex_gw.as_ref(),
+                            session_mark: &session_mark,
+                            redactor: &redactor,
+                        },
+                    )
+                    .await
+                    {
+                        Ok((b, detail)) => {
+                            sandbox_backend = b.as_str().to_string();
+                            startup_check = ProviderProbeCheck {
+                                name: "startup".to_string(),
+                                ok: true,
+                                detail,
+                                fix: None,
+                            };
+                        }
+                        Err((maybe_b, detail)) => {
+                            if let Some(b) = maybe_b {
+                                sandbox_backend = b.as_str().to_string();
+                            }
+                            startup_check = ProviderProbeCheck {
+                                name: "startup".to_string(),
+                                ok: false,
+                                detail,
+                                fix: Some(
+                                    "inspect Codex CLI installation, confinement rules, and `~/.codex/config.toml`"
+                                        .to_string(),
+                                ),
+                            };
+                        }
+                    }
+                }
+                ProviderKind::Claude => {
+                    let claude_gw = if let Some(ref b_url) = builtin_gw_url {
+                        Some(crate::exec_loop::gateway::build_claude_gateway_settings(
+                            "ANTHROPIC_BASE_URL",
+                            b_url.trim_end_matches('/'),
+                            None,
+                        ))
+                    } else {
+                        resolved_ext_gw.as_ref().map(|g| {
+                            let base_env =
+                                g.base_url_env.as_deref().unwrap_or("ANTHROPIC_BASE_URL");
+                            let mut s = crate::exec_loop::gateway::build_claude_gateway_settings(
+                                base_env,
+                                &g.effective_base_url,
+                                None,
+                            );
+                            if strip_keychain {
+                                s.blank_api_key_helper = true;
+                            }
+                            s
+                        })
+                    };
+                    let res = yunta_providers::probe::probe_claude_confined(
+                        conf,
+                        &rb.launch_path,
+                        strip_keychain,
+                        load_person_config,
+                        claude_gw.as_ref(),
+                        &sess_dir,
+                        &session_mark,
+                        &redactor,
+                    )
+                    .await;
+                    if let Some(b) = res.backend {
+                        sandbox_backend = b.as_str().to_string();
+                    }
+                    claude_auth_json = res.auth_json;
+                    startup_check = ProviderProbeCheck {
+                        name: "startup".to_string(),
+                        ok: res.startup_ok,
+                        detail: res.startup_detail,
+                        fix: res.startup_fix,
+                    };
+                }
+                ProviderKind::Acp => {
+                    match yunta_providers::probe::probe_acp_startup(
+                        conf,
+                        &decl,
+                        pcfg.as_ref(),
+                        load_person_config,
+                        &rb.launch_path,
+                        &session_mark,
+                        &redactor,
+                    )
+                    .await
+                    {
+                        Ok((b, detail)) => {
+                            sandbox_backend = b.as_str().to_string();
+                            startup_check = ProviderProbeCheck {
+                                name: "startup".to_string(),
+                                ok: true,
+                                detail,
+                                fix: None,
+                            };
+                        }
+                        Err((maybe_b, detail)) => {
+                            if let Some(b) = maybe_b {
+                                sandbox_backend = b.as_str().to_string();
+                            }
+                            startup_check = ProviderProbeCheck {
+                                name: "startup".to_string(),
+                                ok: false,
+                                detail,
+                                fix: Some(
+                                    "verify ACP provider command and confinement settings"
+                                        .to_string(),
+                                ),
+                            };
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5. Auth check (offline / secret-source resolution only, zero token spend).
+        let ext_gw_has_auth_secret = has_external_gw
+            && pcfg
+                .as_ref()
+                .and_then(|p| p.gateway.as_ref())
+                .and_then(|r| cfg.gateways.get(&r.id))
+                .and_then(|g| g.auth.as_ref())
+                .is_some();
+
+        let auth_check = if ext_gw_has_auth_secret {
+            if let Some(ref pc) = pcfg {
+                match crate::exec_loop::gateway::resolve_provider_gateway(
+                    pc,
+                    &decl,
+                    &cfg,
+                    active_policy.as_ref(),
+                    &denied_ports,
+                    self.external_sandbox,
+                    true,
+                    is_remote,
+                )
+                .await
+                {
+                    Ok(Some(resolved)) => {
+                        let secret_val = resolved.auth.as_ref().map(|a| a.secret_value.as_str());
+                        if let Some(sv) = secret_val {
+                            redaction_vals.push(sv.to_string());
+                            self.remember_redaction_secrets([sv.to_string()]);
+                        }
+                        if secret_val.is_some_and(|v| !v.trim().is_empty()) {
+                            ProviderProbeCheck {
+                                name: "auth".to_string(),
+                                ok: true,
+                                detail: format!(
+                                    "gateway `{}` authentication secret resolved non-empty",
+                                    resolved.gateway_id
+                                ),
+                                fix: None,
+                            }
+                        } else {
+                            ProviderProbeCheck {
+                                name: "auth".to_string(),
+                                ok: false,
+                                detail: format!(
+                                    "gateway `{}` authentication secret resolved empty",
+                                    resolved.gateway_id
+                                ),
+                                fix: Some(if is_remote {
+                                    "contact a server administrator to configure the gateway secret"
+                                        .to_string()
+                                } else {
+                                    "set the gateway `auth.secret` value in the configured source"
+                                        .to_string()
+                                }),
+                            }
+                        }
+                    }
+                    Ok(None) => ProviderProbeCheck {
+                        name: "auth".to_string(),
+                        ok: true,
+                        detail: "managed externally (no host credential required)".to_string(),
+                        fix: None,
+                    },
+                    Err(err) => ProviderProbeCheck {
+                        name: "auth".to_string(),
+                        ok: false,
+                        detail: err.fix,
+                        fix: Some(if is_remote {
+                            "contact a server administrator to configure the gateway secret"
+                                .to_string()
+                        } else {
+                            "check the `secrets:` source referenced by `gateways.<id>.auth.secret`"
+                                .to_string()
+                        }),
+                    },
+                }
+            } else {
+                ProviderProbeCheck {
+                    name: "auth".to_string(),
+                    ok: true,
+                    detail: "managed externally (no host credential required)".to_string(),
+                    fix: None,
+                }
+            }
+        } else if builtin_gw_url.is_some() {
+            ProviderProbeCheck {
+                name: "auth".to_string(),
+                ok: true,
+                detail: "managed externally (no host credential required)".to_string(),
+                fix: None,
+            }
+        } else if codex_api_key_declared || claude_api_key_declared {
+            ProviderProbeCheck {
+                name: "auth".to_string(),
+                ok: true,
+                detail: "configured via provider env/secrets".to_string(),
+                fix: None,
+            }
+        } else if decl.kind == ProviderKind::Codex && !strip_keychain {
+            if let (Some(rb), Some(ref conf)) = (&resolved_bin, &confinement_opt) {
+                let redactor = yunta_sandbox::env::SecretRedactor::with_patterns(
+                    redaction_vals.clone(),
+                    redaction_patterns,
+                );
+                let (ok, detail, fix) = yunta_providers::probe::probe_codex_login_status(
+                    conf,
+                    &rb.launch_path,
+                    &session_mark,
+                    &redactor,
+                    is_remote,
+                )
+                .await;
+                ProviderProbeCheck {
+                    name: "auth".to_string(),
+                    ok,
+                    detail,
+                    fix,
+                }
+            } else {
+                ProviderProbeCheck {
+                    name: "auth".to_string(),
+                    ok: false,
+                    detail: "skipped because binary or confinement check failed".to_string(),
+                    fix: Some("resolve the binary or confinement issue first".to_string()),
+                }
+            }
+        } else if decl.kind == ProviderKind::Claude && !strip_keychain {
+            if let Some(ref auth_json) = claude_auth_json {
+                let (ok, detail, fix) =
+                    yunta_providers::probe::extract_claude_auth_check(auth_json, is_remote);
+                ProviderProbeCheck {
+                    name: "auth".to_string(),
+                    ok,
+                    detail,
+                    fix,
+                }
+            } else if !startup_check.ok {
+                ProviderProbeCheck {
+                    name: "auth".to_string(),
+                    ok: false,
+                    detail: "skipped because confined startup check failed".to_string(),
+                    fix: Some("resolve the startup issue first".to_string()),
+                }
+            } else {
+                ProviderProbeCheck {
+                    name: "auth".to_string(),
+                    ok: false,
+                    detail: "unable to verify Claude login status offline".to_string(),
+                    fix: Some(if is_remote {
+                        "upgrade Claude CLI or configure a provider gateway on the server"
+                            .to_string()
+                    } else {
+                        "upgrade Claude CLI or run `claude auth login`".to_string()
+                    }),
+                }
+            }
+        } else {
+            ProviderProbeCheck {
+                name: "auth".to_string(),
+                ok: true,
+                detail: "managed externally (no host credential required)".to_string(),
+                fix: None,
+            }
+        };
+
+        // Clean up any bucket-local auth copy before dropping `probe_temp`.
+        if let Some(prep) = codex_prep {
+            crate::exec_loop::codex_home::CodexHomePreparation::cleanup_static_auth(
+                prep.cleanup_auth_path,
+            )
+            .await;
+        }
+        drop(probe_temp);
+
+        let mut checks = vec![binary_check, confinement_check];
+        if let Some(gw) = gateway_check {
+            checks.push(gw);
+        }
+        checks.push(startup_check);
+        checks.push(auth_check);
+
+        // Final defense-in-depth redaction pass across every check detail and fix.
+        let final_redactor =
+            yunta_sandbox::env::SecretRedactor::with_patterns(redaction_vals, redaction_patterns);
+        for c in &mut checks {
+            c.detail = final_redactor.redact(&c.detail);
+            if let Some(ref mut fix) = c.fix {
+                *fix = final_redactor.redact(fix);
+            }
+        }
+
+        let ok = checks.iter().all(|c| c.ok);
+        Ok(ProviderProbeResult {
+            provider: raw_provider.to_string(),
+            canonical_provider: canonical_id.to_string(),
+            kind: decl.kind.as_str().to_string(),
+            loads: loads_label,
+            sandbox_backend,
+            ok,
+            checks,
         })
     }
 
