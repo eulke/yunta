@@ -1294,7 +1294,11 @@ pub fn render_stats(stats: &StatsView) -> Document {
 /// Renders local daemon health and confinement probe status (`yunta daemon status`).
 #[must_use]
 pub fn render_daemon_status(status: &DaemonStatusView) -> Document {
-    titled_doc("Daemon status").with(kv_block(daemon_status_rows(status)))
+    let mut doc = titled_doc("Daemon status").with(kv_block(daemon_status_rows(status)));
+    for warning in &status.warnings {
+        doc = doc.with(note(format!("Warning: {warning}")));
+    }
+    doc
 }
 
 pub(crate) fn daemon_status_rows(status: &DaemonStatusView) -> Vec<KeyValueRow> {

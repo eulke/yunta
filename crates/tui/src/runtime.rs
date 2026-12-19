@@ -1920,6 +1920,7 @@ mod tests {
                                 active_clients: 1,
                                 failed_deliveries: 0,
                                 maintenance_reason: maint.then(|| "schema drift".to_string()),
+                                warnings: Vec::new(),
                             };
                             Ok(serde_json::to_value(status).expect("status"))
                         }
@@ -2163,6 +2164,7 @@ mod tests {
                             active_clients: 1,
                             failed_deliveries: 0,
                             maintenance_reason: Some("schema drift".into()),
+                            warnings: Vec::new(),
                         })
                         .expect("status")),
                         Method::MigrationPlan => Err(ProtocolError::new(
@@ -2249,6 +2251,7 @@ mod tests {
                             active_clients: 1,
                             failed_deliveries: 0,
                             maintenance_reason: None,
+                            warnings: Vec::new(),
                         })
                         .unwrap()),
                         Method::RunList | Method::WorkflowList => {

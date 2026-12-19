@@ -48,8 +48,8 @@ use crate::exec_loop::confinement::{
 };
 use crate::exec_loop::gateway::{
     apply_ca_bundle_to_confinement, build_claude_gateway_settings, build_codex_gateway_override,
-    normalize_gateway_host, prepare_gateway_credential_isolation, prepare_session_ca_bundle,
-    resolve_provider_gateway, GatewayIsolationExtras,
+    collect_ca_bundle_entries, normalize_gateway_host, prepare_gateway_credential_isolation,
+    prepare_session_ca_bundles, resolve_provider_gateway, GatewayIsolationExtras,
 };
 use crate::exec_loop::judge::{emit_run_stopped, ensure_run_tree_leased};
 use crate::exec_loop::prompt::{
@@ -3096,26 +3096,23 @@ async fn run_assigned_session(
             } else {
                 GatewayIsolationExtras::default()
             };
-            let staged_ca_bundle = if let Some(raw_ca) = external_gateway
-                .as_ref()
-                .and_then(|g| g.ca_bundle_raw.as_deref())
-            {
-                Some(
-                    prepare_session_ca_bundle(
-                        raw_ca,
-                        &sess_dir,
-                        &inv.state.config,
-                        &host_home,
-                        engine.data_dir(),
-                        engine.project_root(),
-                        &inv.tree,
-                        engine.is_remote_mode(),
-                    )
-                    .await?,
-                )
-            } else {
-                None
-            };
+            let ca_entries = collect_ca_bundle_entries(
+                &inv.state.config,
+                external_gateway
+                    .as_ref()
+                    .and_then(|g| g.ca_bundle_raw.as_deref()),
+            );
+            let staged_ca_bundle = prepare_session_ca_bundles(
+                &ca_entries,
+                &sess_dir,
+                &inv.state.config,
+                &host_home,
+                engine.data_dir(),
+                engine.project_root(),
+                &inv.tree,
+                engine.is_remote_mode(),
+            )
+            .await?;
 
             // Bind per-session egress proxy using `effective_declaration`, live host
             // `upstream_proxy` credentials, gateway endpoints, suppressed hosts, and denied ports.

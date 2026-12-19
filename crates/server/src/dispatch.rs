@@ -4067,6 +4067,59 @@ impl Dispatcher {
                             });
                         }
                     }
+                    if let Some(raw_ca) = report.effective.network_ca_bundle.clone() {
+                        let cfg_for_ca = (*report.effective).clone();
+                        let data_dir_for_ca = target_engine.data_dir().to_path_buf();
+                        let project_root_for_ca = target_engine.project_root().to_path_buf();
+                        let is_remote = auth.remote;
+                        let ca_res = tokio::task::spawn_blocking(move || {
+                            let host_home = yunta_engine::exec_loop::confinement::host_home_dir();
+                            yunta_engine::exec_loop::gateway::validate_ca_bundle_path_sync(
+                                &raw_ca,
+                                "network `ca_bundle`",
+                                &cfg_for_ca,
+                                &host_home,
+                                &data_dir_for_ca,
+                                &project_root_for_ca,
+                                &project_root_for_ca,
+                                is_remote,
+                            )
+                        })
+                        .await;
+                        match ca_res {
+                            Ok(Ok(_)) => {}
+                            Ok(Err(err)) => {
+                                diagnostics.push(WorkflowDiagnosticView {
+                                    rule: err
+                                        .rule
+                                        .unwrap_or_else(|| "network_ca_bundle_invalid".to_string()),
+                                    message: err.fix,
+                                    fix: if auth.remote {
+                                        "contact a server administrator to repair `network.ca_bundle`"
+                                            .to_string()
+                                    } else {
+                                        "fix `network.ca_bundle` in machine, organization, or person config"
+                                            .to_string()
+                                    },
+                                    line: None,
+                                    column: None,
+                                    length: None,
+                                });
+                            }
+                            Err(err) => {
+                                diagnostics.push(WorkflowDiagnosticView {
+                                    rule: "network_ca_bundle_invalid".to_string(),
+                                    message: format!(
+                                        "failed to validate `network.ca_bundle`: {err}"
+                                    ),
+                                    fix: "retry `yunta check --config`".to_string(),
+                                    line: None,
+                                    column: None,
+                                    length: None,
+                                });
+                            }
+                        }
+                    }
                     // Always run cross-layer gateway validation and active OrgPolicy gateway rules
                     // in merged-config mode regardless of `p.scope`.
                     if let Err(issue) = yunta_domain::config::validate_effective_config_gateways(
@@ -4311,6 +4364,46 @@ impl Dispatcher {
                         self.socket_path.display().to_string(),
                     )
                 };
+                let mut warnings = Vec::new();
+                if !auth.remote || auth.role == yunta_protocol::methods::Role::Admin {
+                    let cfg = self.engine.load_config_scoped(!auth.remote);
+                    if cfg.upstream_proxy.is_none() {
+                        for var in ["HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"] {
+                            if let Ok(raw) = std::env::var(var) {
+                                let trimmed = raw.trim();
+                                if !trimmed.is_empty() {
+                                    let redacted =
+                                        yunta_domain::config::redact_proxy_credentials(trimmed);
+                                    warnings.push(format!(
+                                        "Daemon environment sets `{var}={redacted}`, but `network.upstream_proxy` is unset. Confined sessions strip ambient proxy variables and do not forward `NO_PROXY`; set `network.upstream_proxy` in machine, organization, or person config to route confined traffic through your corporate proxy."
+                                    ));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let blocked_ca_vars: Vec<String> = cfg
+                        .env_pass
+                        .iter()
+                        .filter(|name| {
+                            yunta_sandbox::env::CA_TRUST_ENV_VARS
+                                .iter()
+                                .any(|v| v.eq_ignore_ascii_case(name))
+                        })
+                        .cloned()
+                        .collect();
+                    if !blocked_ca_vars.is_empty() {
+                        let noun = if blocked_ca_vars.len() == 1 {
+                            "variable"
+                        } else {
+                            "variables"
+                        };
+                        warnings.push(format!(
+                            "`env.pass` lists TLS CA trust-store {noun} ({}) which confinement blocks to prevent trust-store hijacking; configure `network.ca_bundle` in machine, organization, or person config instead.",
+                            blocked_ca_vars.join(", ")
+                        ));
+                    }
+                }
                 to_val(DaemonStatusView {
                     version: env!("CARGO_PKG_VERSION").to_string(),
                     uptime_secs: self.started_at.elapsed().as_secs(),
@@ -4325,6 +4418,7 @@ impl Dispatcher {
                     active_clients,
                     failed_deliveries,
                     maintenance_reason: None,
+                    warnings,
                 })
             }
             "migration.plan" => {

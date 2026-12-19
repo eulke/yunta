@@ -385,6 +385,7 @@ pub fn all_stories() -> Vec<Story> {
                 active_clients: 1,
                 failed_deliveries: 0,
                 maintenance_reason: None,
+                warnings: Vec::new(),
             }),
         },
         Story {

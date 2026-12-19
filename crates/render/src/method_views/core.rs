@@ -620,6 +620,9 @@ pub fn render_doctor_report(
             Some("install bubblewrap (`bwrap`) on Linux or verify Seatbelt/AppContainer support"),
         ));
     }
+    for warning in &daemon.warnings {
+        daemon_blocks.push(note(format!("Warning: {warning}")));
+    }
     let mut doc =
         headline_doc(tone, icon, "Doctor check", state).with(section("Daemon", daemon_blocks));
 

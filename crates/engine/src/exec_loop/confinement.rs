@@ -455,25 +455,31 @@ pub async fn bind_session_proxy_with_policy(
     .await
 }
 
-/// Resolved per-command secrets, optional live egress proxy, and secret redactor for a configured
-/// [`yunta_domain::config::CommandSpec`].
+/// Resolved per-command secrets, optional live egress proxy, optional staged CA bundle,
+/// and secret redactor for a configured [`yunta_domain::config::CommandSpec`].
 pub(crate) struct CommandSpecRuntime {
     pub(crate) secrets: BTreeMap<String, String>,
     pub(crate) proxy: Option<EgressProxy>,
+    pub(crate) staged_ca_bundle: Option<super::gateway::PreparedCaBundle>,
     pub(crate) redactor: SecretRedactor,
 }
 
 /// Resolves declared `CommandSpec.{network, secrets}` under active organization policy so
 /// closing judgment, live `check`, environment seed commands, and merge-queue rejudgment
-/// honor command-level egress allowlists and secret bindings identically to `command` nodes.
+/// honor command-level egress allowlists, corporate CA bundles, and secret bindings identically
+/// to `command` nodes.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn prepare_command_spec_runtime(
     session_dir: &Path,
+    tree: &Path,
+    project_root: &Path,
+    data_dir: &Path,
     token: String,
     cmd_spec: Option<&yunta_domain::config::CommandSpec>,
     config: &Config,
     live_upstream_proxy: Option<String>,
     external_sandbox: bool,
+    is_remote: bool,
     policy: Option<&yunta_domain::policy::OrgPolicy>,
     mut existing_redaction_secrets: Vec<String>,
 ) -> Result<CommandSpecRuntime, String> {
@@ -484,6 +490,7 @@ pub(crate) async fn prepare_command_spec_runtime(
         return Ok(CommandSpecRuntime {
             secrets: BTreeMap::new(),
             proxy: None,
+            staged_ca_bundle: None,
             redactor,
         });
     };
@@ -525,9 +532,41 @@ pub(crate) async fn prepare_command_spec_runtime(
         .await?
     };
 
+    let staged_ca_bundle = if proxy.is_some() {
+        let ca_entries = super::gateway::collect_ca_bundle_entries(config, None);
+        if ca_entries.is_empty() {
+            None
+        } else {
+            let host_home = host_home_dir();
+            match super::gateway::prepare_session_ca_bundles(
+                &ca_entries,
+                session_dir,
+                config,
+                &host_home,
+                data_dir,
+                project_root,
+                tree,
+                is_remote,
+            )
+            .await
+            {
+                Ok(bundle) => bundle,
+                Err(err) => {
+                    if let Some(p) = proxy {
+                        p.close().await;
+                    }
+                    return Err(err.fix);
+                }
+            }
+        }
+    } else {
+        None
+    };
+
     Ok(CommandSpecRuntime {
         secrets,
         proxy,
+        staged_ca_bundle,
         redactor,
     })
 }
@@ -2499,10 +2538,14 @@ mod tests {
         };
         let denied_msg = prepare_command_spec_runtime(
             &session_dir,
+            td.path(),
+            td.path(),
+            td.path(),
             "tok-open".into(),
             Some(&spec),
             &cfg,
             None,
+            false,
             false,
             Some(&restricted_policy),
             Vec::new(),
@@ -2517,10 +2560,14 @@ mod tests {
 
         let allowed = prepare_command_spec_runtime(
             &session_dir,
+            td.path(),
+            td.path(),
+            td.path(),
             "tok-open-ok".into(),
             Some(&spec),
             &cfg,
             None,
+            false,
             false,
             None,
             Vec::new(),

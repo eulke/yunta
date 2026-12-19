@@ -2365,6 +2365,8 @@ done
             policy: None,
             gateway_host: None,
             upstream_proxy: None,
+            corp_ca_pem: None,
+            combined_ca_pem: None,
             gateway: None,
         })
         .await;
@@ -2407,6 +2409,8 @@ done
             policy: None,
             gateway_host: None,
             upstream_proxy: None,
+            corp_ca_pem: None,
+            combined_ca_pem: None,
             gateway: None,
         })
         .await;
@@ -2527,6 +2531,8 @@ exec "$target" "$@"
             policy: None,
             gateway_host: None,
             upstream_proxy: None,
+            corp_ca_pem: None,
+            combined_ca_pem: None,
             gateway: None,
         })
         .await;
@@ -2628,6 +2634,8 @@ exec "$target" "$@"
             policy: None,
             gateway_host: None,
             upstream_proxy: None,
+            corp_ca_pem: None,
+            combined_ca_pem: None,
             gateway: None,
         })
         .await;

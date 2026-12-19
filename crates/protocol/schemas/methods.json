@@ -13533,6 +13533,12 @@
                 "default": true,
                 "type": "boolean"
               },
+              "network_ca_bundle": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "network_hosts": {
                 "default": [],
                 "items": {
@@ -25765,6 +25771,12 @@
                 "default": true,
                 "type": "boolean"
               },
+              "network_ca_bundle": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "network_hosts": {
                 "default": [],
                 "items": {
@@ -27330,6 +27342,12 @@
             "format": "uint",
             "minimum": 0,
             "type": "integer"
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -36508,6 +36526,12 @@
               "metrics_enabled": {
                 "default": true,
                 "type": "boolean"
+              },
+              "network_ca_bundle": {
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "network_hosts": {
                 "default": [],

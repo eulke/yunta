@@ -1995,6 +1995,7 @@ impl Engine {
             run_environments: Arc::clone(&self.run_environments),
             rag: Arc::clone(&self.rag),
             external_sandbox: self.external_sandbox,
+            remote_mode: Arc::clone(&self.remote_mode),
             shutting_down: Arc::clone(&self.shutting_down),
         }
     }
@@ -5559,12 +5560,10 @@ impl Engine {
                     .unwrap_or(Path::new("/"))
                     .to_path_buf()
             });
-        let upstream_proxy = cfg.upstream_proxy.clone().or_else(|| {
-            std::env::var("HTTPS_PROXY")
-                .or_else(|_| std::env::var("https_proxy"))
-                .or_else(|_| std::env::var("HTTP_PROXY"))
-                .or_else(|_| std::env::var("http_proxy"))
-                .ok()
+        let upstream_proxy = cfg.upstream_proxy.clone();
+        let upstream_proxy_fp = upstream_proxy.as_deref().map_or_else(String::new, |raw| {
+            use sha2::{Digest as _, Sha256};
+            const_hex::encode(Sha256::digest(raw.as_bytes()))
         });
 
         let active_policy = self.active_policy();
@@ -5598,8 +5597,22 @@ impl Engine {
                     &cfg,
                     builtin_codex_url.as_deref(),
                 );
+                let gw_ca_for_fp = if builtin_codex_url.is_none() {
+                    binding
+                        .configured
+                        .and_then(|p| p.gateway.as_ref())
+                        .and_then(|g| cfg.gateways.get(&g.id))
+                        .and_then(|g| g.ca_bundle.as_deref())
+                } else {
+                    None
+                };
+                let fp_ca_entries =
+                    crate::exec_loop::gateway::collect_ca_bundle_entries(&cfg, gw_ca_for_fp);
+                let ca_fp =
+                    crate::exec_loop::gateway::ca_bundle_cache_fingerprint(&fp_ca_entries, &home)
+                        .await;
                 let cache_key = format!(
-                    "{provider_id}\0{}\0{policy_gen}\0{gw_cache_key}",
+                    "{provider_id}\0{}\0{policy_gen}\0{gw_cache_key}\0{upstream_proxy_fp}\0{ca_fp}",
                     u8::from(is_remote)
                 );
                 let fp = binary_fingerprint(Path::new(codex.binary), &path_var);
@@ -5644,6 +5657,7 @@ impl Engine {
                         let mut gateway_discovery: Option<
                             yunta_providers::discovery::CodexGatewayDiscoveryConfig,
                         > = None;
+                        let mut ext_gw_ca_raw: Option<String> = None;
                         let mut gateway_setup_err: Option<String> = None;
                         if builtin_codex_url.is_none() {
                             if let Some(pcfg) = binding.configured.filter(|p| p.gateway.is_some()) {
@@ -5699,119 +5713,87 @@ impl Engine {
                                         {
                                             Err(err) => gateway_setup_err = Some(err.fix),
                                             Ok(Some(resolved)) => {
-                                                let ca_res = if let Some(ref raw_ca) =
-                                                    resolved.ca_bundle_raw
+                                                ext_gw_ca_raw = resolved.ca_bundle_raw.clone();
+                                                let mut env = BTreeMap::new();
+                                                if let Some(ref base_env) = resolved.base_url_env {
+                                                    env.insert(
+                                                        base_env.clone(),
+                                                        resolved.effective_base_url.clone(),
+                                                    );
+                                                }
+                                                let mut redaction_values = Vec::new();
+                                                let env_key = if let Some(ref auth) = resolved.auth
                                                 {
-                                                    crate::exec_loop::gateway::load_ca_bundle_pem_strings(
-                                                        raw_ca,
-                                                        &cfg,
-                                                        &home,
-                                                        &self.data_dir,
-                                                        &self.project_root,
-                                                        &self.project_root,
-                                                        is_remote,
-                                                    )
-                                                    .await
-                                                    .map(Some)
+                                                    env.insert(
+                                                        auth.env_var.clone(),
+                                                        auth.secret_value.clone(),
+                                                    );
+                                                    redaction_values
+                                                        .push(auth.secret_value.clone());
+                                                    self.remember_redaction_secrets([auth
+                                                        .secret_value
+                                                        .clone()]);
+                                                    Some(auth.env_var.clone())
                                                 } else {
-                                                    Ok(None)
+                                                    None
                                                 };
-                                                match ca_res {
-                                                    Err(err) => gateway_setup_err = Some(err.fix),
-                                                    Ok(ca_pair) => {
-                                                        let mut env = BTreeMap::new();
-                                                        if let Some(ref base_env) =
-                                                            resolved.base_url_env
-                                                        {
-                                                            env.insert(
-                                                                base_env.clone(),
-                                                                resolved.effective_base_url.clone(),
-                                                            );
-                                                        }
-                                                        let mut redaction_values = Vec::new();
-                                                        let env_key = if let Some(ref auth) =
-                                                            resolved.auth
-                                                        {
-                                                            env.insert(
-                                                                auth.env_var.clone(),
-                                                                auth.secret_value.clone(),
-                                                            );
-                                                            redaction_values
-                                                                .push(auth.secret_value.clone());
-                                                            self.remember_redaction_secrets([auth
-                                                                .secret_value
-                                                                .clone()]);
-                                                            Some(auth.env_var.clone())
+                                                let mut private_endpoints = BTreeSet::new();
+                                                let mut external_non_loopback_private_endpoints =
+                                                    BTreeSet::new();
+                                                let mut allowed_public_endpoints = BTreeSet::new();
+                                                match resolved.access {
+                                                    yunta_domain::config::GatewayAccess::Private => {
+                                                        if resolved.parsed_url.is_loopback {
+                                                            private_endpoints.insert((
+                                                                resolved.parsed_url.host.clone(),
+                                                                resolved.parsed_url.port,
+                                                            ));
                                                         } else {
-                                                            None
-                                                        };
-                                                        let mut private_endpoints = BTreeSet::new();
-                                                        let mut
-                                                        external_non_loopback_private_endpoints =
-                                                            BTreeSet::new();
-                                                        let mut allowed_public_endpoints =
-                                                            BTreeSet::new();
-                                                        match resolved.access {
-                                                            yunta_domain::config::GatewayAccess::Private => {
-                                                                if resolved.parsed_url.is_loopback {
-                                                                    private_endpoints.insert((
-                                                                        resolved.parsed_url.host.clone(),
-                                                                        resolved.parsed_url.port,
-                                                                    ));
-                                                                } else {
-                                                                    external_non_loopback_private_endpoints.insert((
-                                                                        resolved.parsed_url.host.clone(),
-                                                                        resolved.parsed_url.port,
-                                                                    ));
-                                                                }
-                                                            }
-                                                            yunta_domain::config::GatewayAccess::Public => {
-                                                                allowed_public_endpoints.insert((
-                                                                    resolved.parsed_url.host.clone(),
+                                                            external_non_loopback_private_endpoints
+                                                                .insert((
+                                                                    resolved
+                                                                        .parsed_url
+                                                                        .host
+                                                                        .clone(),
                                                                     resolved.parsed_url.port,
                                                                 ));
-                                                            }
                                                         }
-                                                        let (corp_ca_pem, combined_ca_pem) =
-                                                            match ca_pair {
-                                                                Some((c, b)) => (
-                                                                    Some(c.into_bytes()),
-                                                                    Some(b.into_bytes()),
-                                                                ),
-                                                                None => (None, None),
-                                                            };
-                                                        gateway_discovery = Some(
-                                                            yunta_providers::discovery::CodexGatewayDiscoveryConfig {
-                                                                codex_override: crate::exec_loop::gateway::build_codex_gateway_override(
-                                                                    provider_id,
-                                                                    Some(resolved.gateway_id.as_str()),
-                                                                    &resolved.effective_base_url,
-                                                                    env_key,
-                                                                ),
-                                                                env,
-                                                                direct_egress: resolved.direct_egress,
-                                                                strip_keychain: resolved.strip_keychain,
-                                                                extra_trusted_hosts: pcfg.hosts.clone(),
-                                                                suppressed_builtin_hosts: resolved
-                                                                    .suppressed_proxy_deny_hosts
-                                                                    .into_iter()
-                                                                    .collect(),
-                                                                private_endpoints,
-                                                                external_non_loopback_private_endpoints,
-                                                                allowed_public_endpoints,
-                                                                denied_loopback_ports: denied_ports,
-                                                                loopback_port: resolved
-                                                                    .parsed_url
-                                                                    .is_loopback
-                                                                    .then_some(resolved.parsed_url.port),
-                                                                loopback_targets: resolved.loopback_targets,
-                                                                corp_ca_pem,
-                                                                combined_ca_pem,
-                                                                redaction_values,
-                                                            },
-                                                        );
+                                                    }
+                                                    yunta_domain::config::GatewayAccess::Public => {
+                                                        allowed_public_endpoints.insert((
+                                                            resolved.parsed_url.host.clone(),
+                                                            resolved.parsed_url.port,
+                                                        ));
                                                     }
                                                 }
+                                                gateway_discovery = Some(
+                                                    yunta_providers::discovery::CodexGatewayDiscoveryConfig {
+                                                        codex_override: crate::exec_loop::gateway::build_codex_gateway_override(
+                                                            provider_id,
+                                                            Some(resolved.gateway_id.as_str()),
+                                                            &resolved.effective_base_url,
+                                                            env_key,
+                                                        ),
+                                                        env,
+                                                        direct_egress: resolved.direct_egress,
+                                                        strip_keychain: resolved.strip_keychain,
+                                                        extra_trusted_hosts: pcfg.hosts.clone(),
+                                                        suppressed_builtin_hosts: resolved
+                                                            .suppressed_proxy_deny_hosts
+                                                            .into_iter()
+                                                            .collect(),
+                                                        private_endpoints,
+                                                        external_non_loopback_private_endpoints,
+                                                        allowed_public_endpoints,
+                                                        denied_loopback_ports: denied_ports,
+                                                        loopback_port: resolved
+                                                            .parsed_url
+                                                            .is_loopback
+                                                            .then_some(resolved.parsed_url.port),
+                                                        loopback_targets: resolved.loopback_targets,
+                                                        redaction_values,
+                                                    },
+                                                );
                                             }
                                             Ok(None) => {}
                                         }
@@ -5819,6 +5801,33 @@ impl Engine {
                                 }
                             }
                         }
+
+                        let (corp_ca_pem, combined_ca_pem) = if gateway_setup_err.is_none() {
+                            let ca_entries = crate::exec_loop::gateway::collect_ca_bundle_entries(
+                                &cfg,
+                                ext_gw_ca_raw.as_deref(),
+                            );
+                            match crate::exec_loop::gateway::load_ca_bundle_pem_bytes(
+                                &ca_entries,
+                                &cfg,
+                                &home,
+                                &self.data_dir,
+                                &self.project_root,
+                                &self.project_root,
+                                is_remote,
+                            )
+                            .await
+                            {
+                                Ok(Some(pem)) => (Some(pem.corp_pem), Some(pem.combined_pem)),
+                                Ok(None) => (None, None),
+                                Err(err) => {
+                                    gateway_setup_err = Some(err.fix);
+                                    (None, None)
+                                }
+                            }
+                        } else {
+                            (None, None)
+                        };
 
                         let res = if let Some(err_note) = gateway_setup_err {
                             yunta_providers::discovery::DiscoveredProviderModels {
@@ -5855,6 +5864,8 @@ impl Engine {
                                 policy: active_policy.clone(),
                                 gateway_host: gateway_host.clone(),
                                 upstream_proxy: upstream_proxy.clone(),
+                                corp_ca_pem,
+                                combined_ca_pem,
                                 gateway: gateway_discovery,
                             })
                             .await
@@ -6331,6 +6342,44 @@ impl Engine {
                 // Unconditional cross-layer gateway & CA bundle validation across reachable
                 // runners (runs even when no OrgPolicy is active).
                 {
+                    let host_home = crate::exec_loop::confinement::host_home_dir();
+                    if let Some(ref raw_ca) = cfg.network_ca_bundle {
+                        if let Err(err) = crate::exec_loop::gateway::validate_ca_bundle_path_sync(
+                            raw_ca,
+                            "network `ca_bundle`",
+                            &cfg,
+                            &host_home,
+                            &self.data_dir,
+                            &self.project_root,
+                            &self.project_root,
+                            is_remote,
+                        ) {
+                            let rule = err.rule.unwrap_or_else(|| "network_ca_bundle".into());
+                            errors.push(format!("[{rule}] {}", err.fix));
+                            issues.push(PreflightIssue {
+                                kind: PreflightIssueKind::ConfigInvalid {
+                                    scope: if is_remote { "server" } else { "effective" }
+                                        .to_string(),
+                                    path: "network.ca_bundle".to_string(),
+                                    line: None,
+                                    column: None,
+                                },
+                                message: err.fix,
+                                fix: if is_remote {
+                                    "contact a server administrator to repair `network.ca_bundle`"
+                                        .to_string()
+                                } else {
+                                    "fix `network.ca_bundle` in machine, organization, or person configuration"
+                                        .to_string()
+                                },
+                                remediation: if is_remote {
+                                    None
+                                } else {
+                                    Some(RemediationAction::CheckProviders)
+                                },
+                            });
+                        }
+                    }
                     let mut gw_runners =
                         collect_referenced_runners_for_workflows(&reachable_wfs, &cfg);
                     gw_runners.extend(req.runners.values().cloned());
@@ -6379,7 +6428,6 @@ impl Engine {
                     } else {
                         // Validate static `ca_bundle` files for reachable external gateways not
                         // superseded by built-in `yunta-server` key-through-gateway.
-                        let host_home = crate::exec_loop::confinement::host_home_dir();
                         let mut seen_ca_providers = BTreeSet::new();
                         let mut seen_rns = BTreeSet::new();
                         let mut q: std::collections::VecDeque<RunnerName> =
@@ -6420,6 +6468,7 @@ impl Engine {
                                     if let Err(err) =
                                         crate::exec_loop::gateway::validate_ca_bundle_path_sync(
                                             raw_ca,
+                                            "gateway `ca_bundle`",
                                             &cfg,
                                             &host_home,
                                             &self.data_dir,
@@ -8136,7 +8185,7 @@ impl Engine {
         #[cfg(all(unix, not(target_os = "linux")))]
         let loopback_bridges: Vec<yunta_sandbox::loopback_bridge::LoopbackBridge> = Vec::new();
         let mut proxy: Option<yunta_sandbox::proxy::EgressProxy> = None;
-        let mut staged_ca: Option<crate::exec_loop::gateway::PreparedCaBundle> = None;
+        let mut ext_gw_ca: Option<String> = None;
         let mut gateway_env: BTreeMap<String, String> = BTreeMap::new();
 
         if let Some(raw_provider) = provider.map(str::trim).filter(|s| !s.is_empty()) {
@@ -8251,22 +8300,7 @@ impl Engine {
                     if let Some(ref base_env) = ext_gw.base_url_env {
                         gateway_env.insert(base_env.clone(), ext_gw.effective_base_url.clone());
                     }
-                    if let Some(ref raw_ca) = ext_gw.ca_bundle_raw {
-                        let host_home = crate::exec_loop::confinement::host_home_dir();
-                        staged_ca = Some(
-                            crate::exec_loop::gateway::prepare_session_ca_bundle(
-                                raw_ca,
-                                &sess_dir,
-                                &cfg,
-                                &host_home,
-                                &self.data_dir,
-                                &self.project_root,
-                                &self.project_root,
-                                is_remote,
-                            )
-                            .await?,
-                        );
-                    }
+                    ext_gw_ca = ext_gw.ca_bundle_raw.clone();
                     if ext_gw.parsed_url.is_loopback {
                         #[cfg(target_os = "linux")]
                         {
@@ -8314,16 +8348,12 @@ impl Engine {
                 }
             }
 
-            let mut proxy_cfg = cfg.clone();
-            if let Some(live_proxy) = self.load_config_scoped(allow_person).upstream_proxy {
-                proxy_cfg.upstream_proxy = Some(live_proxy);
-            }
             let proxy_res = crate::exec_loop::confinement::bind_session_proxy_with_gateway_extras(
                 &sess_dir,
                 crate::exec_loop::confinement::proxy_password()?,
                 Some(&effective_declaration),
                 Some(&yunta_domain::workflow::NetworkSpec::None),
-                &proxy_cfg,
+                &cfg,
                 &[],
                 &crate::exec_loop::confinement::SessionProxyGatewayExtras {
                     extra_private_endpoints: &extra_private_endpoints,
@@ -8348,6 +8378,40 @@ impl Engine {
                 }
             }
         }
+
+        let staged_ca = {
+            let ca_entries =
+                crate::exec_loop::gateway::collect_ca_bundle_entries(&cfg, ext_gw_ca.as_deref());
+            if ca_entries.is_empty() {
+                None
+            } else {
+                let host_home = crate::exec_loop::confinement::host_home_dir();
+                match crate::exec_loop::gateway::prepare_session_ca_bundles(
+                    &ca_entries,
+                    &sess_dir,
+                    &cfg,
+                    &host_home,
+                    &self.data_dir,
+                    &self.project_root,
+                    &self.project_root,
+                    is_remote,
+                )
+                .await
+                {
+                    Ok(bundle) => bundle,
+                    Err(err) => {
+                        if let Some(p) = proxy {
+                            p.close().await;
+                        }
+                        #[cfg(unix)]
+                        for b in loopback_bridges {
+                            b.close().await;
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+        };
 
         static BOX_RUN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let box_seq = BOX_RUN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

@@ -214,6 +214,7 @@ fn typed_renderer_matches_real_views_and_rejects_mismatched_payloads() {
         active_clients: 1,
         failed_deliveries: 0,
         maintenance_reason: None,
+        warnings: Vec::new(),
     })
     .unwrap();
     assert!(
@@ -458,6 +459,7 @@ async fn doctor_checks_daemon_providers_and_config_together() {
         active_clients: 1,
         failed_deliveries: 0,
         maintenance_reason: None,
+        warnings: Vec::new(),
     })
     .unwrap();
     let plan = serde_json::to_value(yunta_protocol::views::MigrationPlanView {
@@ -536,6 +538,7 @@ async fn doctor_fails_closed_when_zero_providers_or_sandbox_unavailable_and_box_
         active_clients: 1,
         failed_deliveries: 0,
         maintenance_reason: None,
+        warnings: Vec::new(),
     })
     .unwrap();
     let zero_providers = serde_json::to_value(vec![ProviderStatusView {
@@ -578,6 +581,7 @@ async fn doctor_fails_closed_when_zero_providers_or_sandbox_unavailable_and_box_
         active_clients: 1,
         failed_deliveries: 0,
         maintenance_reason: None,
+        warnings: Vec::new(),
     })
     .unwrap();
     let one_provider = serde_json::to_value(vec![ProviderStatusView {
@@ -682,6 +686,7 @@ async fn doctor_in_maintenance_mode_renders_plan_skips_providers_and_exits_one()
         active_clients: 1,
         failed_deliveries: 0,
         maintenance_reason: Some("schema drift on run_starters.project_id".into()),
+        warnings: Vec::new(),
     })
     .unwrap();
     let plan = serde_json::to_value(yunta_protocol::views::MigrationPlanView {
@@ -2149,6 +2154,7 @@ async fn doctor_box_provider_and_gateway_status_readiness() {
         active_clients: 1,
         failed_deliveries: 0,
         maintenance_reason: None,
+        warnings: Vec::new(),
     })
     .unwrap();
     let plan = serde_json::to_value(yunta_protocol::views::MigrationPlanView {
@@ -2227,4 +2233,79 @@ async fn doctor_box_provider_and_gateway_status_readiness() {
         "expected invalid gateway with no origin to render `unavailable`, got: {}",
         out_doc.stdout
     );
+}
+
+#[tokio::test]
+async fn doctor_renders_daemon_warnings_non_blocking_across_human_json_and_tsv() {
+    let daemon = serde_json::to_value(DaemonStatusView {
+        version: "0.1.0".into(),
+        uptime_secs: 10,
+        sandbox_backend: "seatbelt".into(),
+        live_runs: 0,
+        waiting_runs: 0,
+        socket_path: "/tmp/yunta.sock".into(),
+        build_id: None,
+        exe_path: None,
+        exe_fingerprint: None,
+        instance_id: None,
+        active_clients: 1,
+        failed_deliveries: 0,
+        maintenance_reason: None,
+        warnings: vec![
+            "`env.pass` lists TLS CA trust-store variable (SSL_CERT_FILE); configure `network.ca_bundle` instead.".into(),
+            "Daemon environment sets `HTTPS_PROXY=http://proxy.corp:8080`, but `network.upstream_proxy` is unset.".into(),
+        ],
+    })
+    .unwrap();
+    let plan = serde_json::to_value(yunta_protocol::views::MigrationPlanView {
+        ready: true,
+        maintenance_mode: false,
+        schema_version: 10,
+        supported_schema_version: 10,
+        projection_version: 1,
+        supported_projection_version: 1,
+        items: Vec::new(),
+    })
+    .unwrap();
+    let providers = serde_json::to_value(vec![ProviderStatusView {
+        id: "claude".into(),
+        binary: "claude".into(),
+        available: true,
+        hosts: Vec::new(),
+        loopback_ipc: false,
+        runner_models: Default::default(),
+        gateway: None,
+    }])
+    .unwrap();
+    let config = serde_json::to_value(WorkflowCheckView {
+        ok: true,
+        diagnostics: Vec::new(),
+    })
+    .unwrap();
+
+    for (args, expected_needle) in [
+        (&["doctor"][..], "network.ca_bundle"),
+        (&["--json", "doctor"][..], "network.upstream_proxy"),
+        (&["--tsv", "doctor"][..], "warning\tdaemon\t`env.pass`"),
+    ] {
+        let tx = RecordingTransport::with_responses(vec![
+            Ok(daemon.clone()),
+            Ok(plan.clone()),
+            Ok(providers.clone()),
+            Ok(config.clone()),
+        ]);
+        let out = run_cli_with_context(&argv(args), &tx, StreamContext::non_tty()).await;
+        assert_eq!(
+            out.exit_code, 0,
+            "warnings must stay non-blocking for {:?}, stdout={}, stderr={}",
+            args, out.stdout, out.stderr
+        );
+        assert!(
+            out.stdout.contains(expected_needle),
+            "expected {:?} in output for {:?}, got:\n{}",
+            expected_needle,
+            args,
+            out.stdout
+        );
+    }
 }

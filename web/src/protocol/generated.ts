@@ -257,6 +257,7 @@ export type Config = {
   mcp?: Record<string, McpServerConfig> | undefined;
   merge_queue?: MergeQueueConfig | undefined;
   metrics_enabled?: boolean | undefined;
+  network_ca_bundle?: string | null | undefined;
   network_hosts?: Array<string> | undefined;
   permissions: PermissionsConfig;
   pricing?: PricingConfig | undefined;
@@ -348,6 +349,7 @@ export type DaemonStatusView = {
   uptime_secs: number;
   version: string;
   waiting_runs: number;
+  warnings?: Array<string> | undefined;
 };
 
 export type DaemonStopParams = {

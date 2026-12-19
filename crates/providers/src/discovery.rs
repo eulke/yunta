@@ -131,8 +131,6 @@ pub struct CodexGatewayDiscoveryConfig {
     pub denied_loopback_ports: Vec<u16>,
     pub loopback_port: Option<u16>,
     pub loopback_targets: Vec<SocketAddr>,
-    pub corp_ca_pem: Option<Vec<u8>>,
-    pub combined_ca_pem: Option<Vec<u8>>,
     /// Secret values scrubbed from returned diagnostic `note` strings.
     pub redaction_values: Vec<String>,
 }
@@ -151,6 +149,8 @@ pub struct CodexDiscoveryInput {
     pub policy: Option<OrgPolicy>,
     pub gateway_host: Option<String>,
     pub upstream_proxy: Option<String>,
+    pub corp_ca_pem: Option<Vec<u8>>,
+    pub combined_ca_pem: Option<Vec<u8>>,
     pub gateway: Option<CodexGatewayDiscoveryConfig>,
 }
 
@@ -1057,26 +1057,43 @@ fn prepare_codex_discovery(input: &CodexDiscoveryInput) -> Result<PreparedCodexD
         }
     }
 
-    if let Some(g) = gw_cfg {
-        if let Some(ref pem) = g.corp_ca_pem {
-            let corp_ca_path = temp_dir.path().join("corp-ca.pem");
-            std::fs::write(&corp_ca_path, pem)
-                .map_err(|e| format!("failed to write discovery corp CA bundle: {e}"))?;
-            protected.push(corp_ca_path.clone());
-            extra_env.insert(
-                "NODE_EXTRA_CA_CERTS".to_string(),
-                corp_ca_path.to_string_lossy().into_owned(),
-            );
+    if let Some(ref pem) = input.corp_ca_pem {
+        let corp_ca_path = temp_dir.path().join("corp-ca.pem");
+        std::fs::write(&corp_ca_path, pem)
+            .map_err(|e| format!("failed to write discovery corp CA bundle: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            // best-effort: keep staged corporate root certificate read-only inside confinement.
+            let _ = std::fs::set_permissions(&corp_ca_path, std::fs::Permissions::from_mode(0o444));
         }
-        if let Some(ref combined) = g.combined_ca_pem {
-            let bundle_path = temp_dir.path().join("ca-bundle.pem");
-            std::fs::write(&bundle_path, combined)
-                .map_err(|e| format!("failed to write discovery combined CA bundle: {e}"))?;
-            protected.push(bundle_path.clone());
-            let bundle_str = bundle_path.to_string_lossy().into_owned();
-            for var in ["SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"] {
-                extra_env.insert(var.to_string(), bundle_str.clone());
-            }
+        protected.push(corp_ca_path.clone());
+        extra_env.insert(
+            "NODE_EXTRA_CA_CERTS".to_string(),
+            corp_ca_path.to_string_lossy().into_owned(),
+        );
+    }
+    if let Some(ref combined) = input.combined_ca_pem {
+        let bundle_path = temp_dir.path().join("ca-bundle.pem");
+        std::fs::write(&bundle_path, combined)
+            .map_err(|e| format!("failed to write discovery combined CA bundle: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            // best-effort: keep staged combined CA bundle read-only inside confinement.
+            let _ = std::fs::set_permissions(&bundle_path, std::fs::Permissions::from_mode(0o444));
+        }
+        protected.push(bundle_path.clone());
+        let bundle_str = bundle_path.to_string_lossy().into_owned();
+        for var in [
+            "SSL_CERT_FILE",
+            "REQUESTS_CA_BUNDLE",
+            "CURL_CA_BUNDLE",
+            "GIT_SSL_CAINFO",
+            "CARGO_HTTP_CAINFO",
+            "CODEX_CA_CERTIFICATE",
+        ] {
+            extra_env.insert(var.to_string(), bundle_str.clone());
         }
     }
 
@@ -1912,6 +1929,8 @@ base_url = "https://meta.internal./api"
             policy: None,
             gateway_host: None,
             upstream_proxy: None,
+            corp_ca_pem: None,
+            combined_ca_pem: None,
             gateway: None,
         })
         .expect("prepare discovery");
@@ -1943,6 +1962,8 @@ base_url = "https://meta.internal./api"
             policy: None,
             gateway_host: None,
             upstream_proxy: None,
+            corp_ca_pem: None,
+            combined_ca_pem: None,
             gateway: None,
         })
         .expect("prepare denied mise discovery");
@@ -2132,6 +2153,12 @@ base_url = "https://meta.internal./api"
             policy: None,
             gateway_host: Some("gw.corp.internal".into()),
             upstream_proxy: None,
+            corp_ca_pem: Some(
+                b"-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----\n".to_vec(),
+            ),
+            combined_ca_pem: Some(
+                b"-----BEGIN CERTIFICATE-----\nCOMBINED\n-----END CERTIFICATE-----\n".to_vec(),
+            ),
             gateway: Some(CodexGatewayDiscoveryConfig {
                 codex_override: CodexGatewayOverride {
                     provider_key: "yunta_gw_test".into(),
@@ -2152,12 +2179,6 @@ base_url = "https://meta.internal./api"
                 denied_loopback_ports: vec![19000],
                 loopback_port: None,
                 loopback_targets: Vec::new(),
-                corp_ca_pem: Some(
-                    b"-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----\n".to_vec(),
-                ),
-                combined_ca_pem: Some(
-                    b"-----BEGIN CERTIFICATE-----\nCOMBINED\n-----END CERTIFICATE-----\n".to_vec(),
-                ),
                 redaction_values: vec!["gw-secret".into()],
             }),
         })
@@ -2188,6 +2209,9 @@ base_url = "https://meta.internal./api"
         assert!(prep.extra_env.contains_key("SSL_CERT_FILE"));
         assert!(prep.extra_env.contains_key("REQUESTS_CA_BUNDLE"));
         assert!(prep.extra_env.contains_key("CURL_CA_BUNDLE"));
+        assert!(prep.extra_env.contains_key("GIT_SSL_CAINFO"));
+        assert!(prep.extra_env.contains_key("CARGO_HTTP_CAINFO"));
+        assert!(prep.extra_env.contains_key("CODEX_CA_CERTIFICATE"));
         assert_eq!(prep.protected.len(), 2);
 
         // Under `OrgPolicy.network_ceiling == NetworkCeiling::None` with `direct_egress: false`,
@@ -2208,6 +2232,8 @@ base_url = "https://meta.internal./api"
             policy: Some(restrictive),
             gateway_host: None,
             upstream_proxy: None,
+            corp_ca_pem: None,
+            combined_ca_pem: None,
             gateway: Some(CodexGatewayDiscoveryConfig {
                 codex_override: CodexGatewayOverride {
                     provider_key: "yunta_gw_test".into(),
@@ -2231,8 +2257,6 @@ base_url = "https://meta.internal./api"
                 denied_loopback_ports: Vec::new(),
                 loopback_port: None,
                 loopback_targets: Vec::new(),
-                corp_ca_pem: None,
-                combined_ca_pem: None,
                 redaction_values: Vec::new(),
             }),
         })
@@ -2312,6 +2336,8 @@ for raw in sys.stdin:
             policy: None,
             gateway_host: None,
             upstream_proxy: None,
+            corp_ca_pem: None,
+            combined_ca_pem: None,
             gateway: Some(CodexGatewayDiscoveryConfig {
                 codex_override: CodexGatewayOverride {
                     provider_key: "yunta_gw_nonlo".into(),
@@ -2332,8 +2358,6 @@ for raw in sys.stdin:
                 denied_loopback_ports: Vec::new(),
                 loopback_port: None,
                 loopback_targets: Vec::new(),
-                corp_ca_pem: None,
-                combined_ca_pem: None,
                 redaction_values: vec!["gw-secret".into()],
             }),
         })

@@ -75,12 +75,47 @@ fn git_config_control(name: &str) -> bool {
         || upper == "GIT_CONFIG_PARAMETERS"
 }
 
+/// TLS CA trust-store environment variables reserved for Yunta's confinement layer.
+pub const CA_TRUST_ENV_VARS: &[&str] = &[
+    "NODE_EXTRA_CA_CERTS",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+    "GIT_SSL_CAINFO",
+    "CARGO_HTTP_CAINFO",
+    "CODEX_CA_CERTIFICATE",
+];
+
+/// Returns `true` for confinement-owned variables (isolated provider homes, temporary dirs,
+/// and TLS CA trust-store variables) that must not be injected via `env.pass`, provider env,
+/// declared secrets, or cache bindings.
+#[must_use]
+pub fn is_confinement_owned_env_var(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CODEX_HOME"
+            | "CLAUDE_CODE_TMPDIR"
+            | "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST"
+            | "NODE_EXTRA_CA_CERTS"
+            | "SSL_CERT_FILE"
+            | "SSL_CERT_DIR"
+            | "REQUESTS_CA_BUNDLE"
+            | "CURL_CA_BUNDLE"
+            | "GIT_SSL_CAINFO"
+            | "CARGO_HTTP_CAINFO"
+            | "CODEX_CA_CERTIFICATE"
+    )
+}
+
 /// A cache binding contains only a generated path. Unlike env.pass, it never
 /// copies a host value, including for tools whose variable prefix also covers credentials.
 #[cfg(unix)]
 pub(crate) fn allows_cache_binding(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
     !is_loader_injection_var(name)
+        && !is_confinement_owned_env_var(name)
         && !proxy_control(name)
         && !git_config_control(name)
         && !upper.starts_with("YUNTA_")
@@ -130,26 +165,27 @@ fn is_loader_injection_var(key: &str) -> bool {
 pub fn build_session_env(spec: &SessionEnvSpec<'_>) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
 
-    // 1. Explicit `env.pass` entries (filtering out any secret-shaped or loader-injection names).
+    // 1. Explicit `env.pass` entries (filtering out secret-shaped, loader, and confinement-owned names).
     for (k, v) in spec.pass_vars {
         if !is_secret_shaped_var(k)
             && !is_loader_injection_var(k)
+            && !is_confinement_owned_env_var(k)
             && !BASE_VARS.contains(&k.as_str())
         {
             env.insert(k.clone(), v.clone());
         }
     }
 
-    // 2. Provider non-secret literal variables (never allowing dynamic linker injection).
+    // 2. Provider non-secret literal variables (never allowing linker injection or confinement hijacks).
     for (k, v) in spec.provider_env {
-        if !is_loader_injection_var(k) {
+        if !is_loader_injection_var(k) && !is_confinement_owned_env_var(k) {
             env.insert(k.clone(), v.clone());
         }
     }
 
-    // 3. Declared secrets for this node/provider/MCP server only (never linker injection).
+    // 3. Declared secrets for this node/provider/MCP server only (never linker or confinement hijacks).
     for (k, v) in spec.secrets {
-        if !is_loader_injection_var(k) {
+        if !is_loader_injection_var(k) && !is_confinement_owned_env_var(k) {
             env.insert(k.clone(), v.clone());
         }
     }
@@ -1149,6 +1185,61 @@ mod tests {
             assert!(
                 fifo_err.contains("not a regular file") || fifo_err.contains("cannot open"),
                 "unexpected fifo error: {fifo_err}"
+            );
+        }
+    }
+
+    #[test]
+    fn confinement_owned_env_vars_are_blocked_from_all_user_sources_and_cache_bindings() {
+        let mut pass_vars = BTreeMap::new();
+        let mut provider_env = BTreeMap::new();
+        let mut secrets = BTreeMap::new();
+        let blocked = [
+            "CODEX_HOME",
+            "codex_home",
+            "CLAUDE_CODE_TMPDIR",
+            "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST",
+            "NODE_EXTRA_CA_CERTS",
+            "SSL_CERT_FILE",
+            "SSL_CERT_DIR",
+            "REQUESTS_CA_BUNDLE",
+            "CURL_CA_BUNDLE",
+            "GIT_SSL_CAINFO",
+            "CARGO_HTTP_CAINFO",
+            "CODEX_CA_CERTIFICATE",
+        ];
+        for key in blocked {
+            pass_vars.insert(key.to_string(), "/evil/pass".to_string());
+            provider_env.insert(key.to_string(), "/evil/provider".to_string());
+            secrets.insert(key.to_string(), "/evil/secret".to_string());
+            #[cfg(unix)]
+            assert!(
+                !allows_cache_binding(key),
+                "{key} must be rejected by allows_cache_binding"
+            );
+        }
+        pass_vars.insert("RUST_LOG".to_string(), "info".to_string());
+
+        let spec = SessionEnvSpec {
+            home: Path::new("/tmp/home"),
+            tmpdir: Path::new("/tmp/sess"),
+            git_config_global: Path::new("/tmp/sess/gitconfig"),
+            path_var: "/usr/bin:/bin",
+            user: "tester",
+            shell: "/bin/sh",
+            session_mark: "sess-1",
+            step_id: None,
+            pass_vars: &pass_vars,
+            provider_env: &provider_env,
+            secrets: &secrets,
+            proxy: None,
+        };
+        let env = build_session_env(&spec);
+        assert_eq!(env.get("RUST_LOG").map(String::as_str), Some("info"));
+        for key in blocked {
+            assert!(
+                !env.contains_key(key),
+                "confinement-owned var {key} must not leak into build_session_env"
             );
         }
     }

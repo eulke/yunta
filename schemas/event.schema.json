@@ -367,6 +367,12 @@
           "default": true,
           "type": "boolean"
         },
+        "network_ca_bundle": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "network_hosts": {
           "default": [],
           "items": {
