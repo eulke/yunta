@@ -586,6 +586,9 @@ impl Dispatcher {
         {
             yunta_providers::claude::sweep_stale_claude_gateway_settings(engine.data_dir());
         }
+        // Recover any unsynced rotating Codex OAuth pools and unlink orphaned static bucket
+        // auth copies before RPC listeners bind (strictly non-blocking single try_lock per file).
+        yunta_engine::exec_loop::codex_home::recover_unsynced_codex_auth_pools(engine.data_dir());
         // Warm the process-wide sandbox backend probe once at dispatcher startup so the
         // first `daemon.status` RPC never blocks an async worker spawning OS probe commands.
         // best-effort: report unavailability lazily on preflight/status if the host cannot sandbox.
@@ -4120,6 +4123,89 @@ impl Dispatcher {
                             }
                         }
                     }
+                    // Detect blocking `permissions.read.deny` and escaping protected symlink
+                    // conflicts across configured runner providers (or default provider if empty).
+                    {
+                        let cfg_for_conf = (*report.effective).clone();
+                        let data_dir_for_conf = target_engine.data_dir().to_path_buf();
+                        let path_var_for_conf = target_engine.effective_provider_search_path();
+                        let builtin_gws = target_engine.builtin_gateway_map();
+                        let is_remote = auth.remote;
+                        let mut providers_to_check: Vec<(
+                            String,
+                            Option<yunta_domain::config::ProviderConfig>,
+                        )> = Vec::new();
+                        let mut seen_pids: BTreeSet<String> = BTreeSet::new();
+                        let mut push_pid = |pid_str: &str| {
+                            if let Ok(pid) = yunta_domain::id::ProviderId::parse(pid_str) {
+                                if let Ok(Some((cid, pcfg))) =
+                                    cfg_for_conf.resolve_provider_config(&pid)
+                                {
+                                    if seen_pids.insert(cid.to_string()) {
+                                        providers_to_check
+                                            .push((cid.to_string(), Some(pcfg.clone())));
+                                    }
+                                    return;
+                                }
+                            }
+                            if seen_pids.insert(pid_str.to_string()) {
+                                providers_to_check.push((pid_str.to_string(), None));
+                            }
+                        };
+                        if cfg_for_conf.runners.is_empty() {
+                            push_pid(yunta_domain::config::KnownCli::DEFAULT.profile().id);
+                            for pid in cfg_for_conf.providers.keys() {
+                                push_pid(pid.as_str());
+                            }
+                        } else {
+                            let mut queue: std::collections::VecDeque<
+                                yunta_domain::id::RunnerName,
+                            > = cfg_for_conf.runners.keys().cloned().collect();
+                            let mut seen_rns = BTreeSet::new();
+                            while let Some(rn) = queue.pop_front() {
+                                if !seen_rns.insert(rn.clone()) {
+                                    continue;
+                                }
+                                if let Some(rc) = cfg_for_conf.runners.get(&rn) {
+                                    for fb in &rc.fallback {
+                                        queue.push_back(fb.clone());
+                                    }
+                                    push_pid(rc.provider.as_str());
+                                }
+                            }
+                        }
+                        if let Ok(conflicts) = tokio::task::spawn_blocking(move || {
+                            let host_home = yunta_engine::exec_loop::confinement::host_home_dir();
+                            yunta_engine::exec_loop::confinement::check_provider_confinement_conflicts(
+                                &cfg_for_conf,
+                                &providers_to_check,
+                                &host_home,
+                                &data_dir_for_conf,
+                                &path_var_for_conf,
+                                &builtin_gws,
+                                is_remote,
+                                None,
+                            )
+                        })
+                        .await
+                        {
+                            for conflict in conflicts {
+                                diagnostics.push(WorkflowDiagnosticView {
+                                    rule: "provider_confinement_conflict".to_string(),
+                                    message: conflict.message,
+                                    fix: if auth.remote {
+                                        "contact a server administrator to resolve the provider confinement conflict"
+                                            .to_string()
+                                    } else {
+                                        conflict.fix
+                                    },
+                                    line: None,
+                                    column: None,
+                                    length: None,
+                                });
+                            }
+                        }
+                    }
                     // Always run cross-layer gateway validation and active OrgPolicy gateway rules
                     // in merged-config mode regardless of `p.scope`.
                     if let Err(issue) = yunta_domain::config::validate_effective_config_gateways(
@@ -4403,6 +4489,7 @@ impl Dispatcher {
                             blocked_ca_vars.join(", ")
                         ));
                     }
+                    warnings.extend(self.engine.codex_auth_pools().diverged_warnings());
                 }
                 to_val(DaemonStatusView {
                     version: env!("CARGO_PKG_VERSION").to_string(),

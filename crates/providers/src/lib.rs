@@ -8,12 +8,14 @@
 //! - `skills`: Session-scoped skill materialization (`loads: run`) and symlink-safe write-target checks.
 //! - `claude`: Persistent Claude Code `stream-json` control protocol driver.
 //! - `codex`: Persistent Codex `app-server --stdio` JSON-RPC driver.
+//! - `codex_config`: Pure Codex `config.toml` allowlist projection and Mode B CLI override neutralization.
 //! - `acp`: Persistent ACP JSON-RPC 2.0 driver (Antigravity and compatible agents) with zero `fs`/`terminal` client capabilities.
 //! - `transport`: Shared bounded stdio NDJSON transport, typed JSON-RPC 2.0 client, stderr tail capture, and watchdog wiring.
 
 pub mod acp;
 pub mod claude;
 pub mod codex;
+pub mod codex_config;
 pub mod declaration;
 pub mod discovery;
 pub mod port;

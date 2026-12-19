@@ -12,6 +12,7 @@ default = []
 k8s = ["dep:k8s-openapi", "dep:kube"]
 
 [dependencies]
+base64.workspace = true
 const-hex.workspace = true
 directories.workspace = true
 flate2.workspace = true

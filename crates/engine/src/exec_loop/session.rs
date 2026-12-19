@@ -1065,6 +1065,8 @@ pub(crate) struct OpenTaskSession {
     last_green_criteria: Vec<String>,
     last_red_criteria: Vec<String>,
     degraded_caps_logged: BTreeSet<String>,
+    codex_auth_lease: Option<crate::exec_loop::codex_home::CodexAuthLease>,
+    codex_cleanup_auth_path: Option<PathBuf>,
 }
 
 /// A driver returns either a workflow outcome or a request for another runner.
@@ -1181,6 +1183,20 @@ impl OpenTaskSession {
                     used: self.session_usage.weighted_tokens,
                     allowed: self.session_token_cap,
                 })));
+            }
+            if let Some(ref lease) = self.codex_auth_lease {
+                if let Some(why) = lease.reconcile().await.degraded_detail() {
+                    // best-effort: record pre-turn Codex OAuth reconciliation advisory.
+                    let _ = engine.append_next_event(
+                        &self.inv.run_id,
+                        Actor::engine(),
+                        EventBody::CapabilityDegraded {
+                            session: self.session_id.clone(),
+                            capability: "codex_oauth_reconciliation".to_string(),
+                            why,
+                        },
+                    );
+                }
             }
             self.turn_ordinal = self.turn_ordinal.saturating_add(1);
             let drained_steers: Vec<(String, Digest)> = self
@@ -1488,6 +1504,12 @@ impl OpenTaskSession {
                 }
             }
 
+            let post_turn_advisory = if let Some(ref lease) = self.codex_auth_lease {
+                lease.reconcile().await.degraded_detail()
+            } else {
+                None
+            };
+
             // A provider can report a refusal as a turn error before the session
             // ends. Resolve its cause before persisting the reservation outcome.
             if terminal_fail.is_none() {
@@ -1530,6 +1552,11 @@ impl OpenTaskSession {
             // in-flight `shutdown_async` interrupt/close never writes `TurnFinished`,
             // `NodeFailed`, `SessionLost`, or loops into a steering turn.
             if engine.is_shutting_down() {
+                if let Some(ref why) = post_turn_advisory {
+                    tracing::warn!(
+                        "post-turn codex OAuth reconciliation advisory during shutdown: {why}"
+                    );
+                }
                 return Ok(SessionExit::Visit(VisitOutcome::Parked));
             }
 
@@ -1538,9 +1565,19 @@ impl OpenTaskSession {
             // never loops on `ProviderStopReason::Interrupted`, and never runs closing judgment.
             if let Ok(latest) = engine.fold_run_state(&self.inv.run_id) {
                 if latest.status.is_final() {
+                    if let Some(ref why) = post_turn_advisory {
+                        tracing::warn!(
+                            "post-turn codex OAuth reconciliation advisory on finalized run: {why}"
+                        );
+                    }
                     return Ok(SessionExit::Visit(VisitOutcome::Parked));
                 }
                 if latest.status == yunta_domain::event::RunStatus::Stopped {
+                    if let Some(ref why) = post_turn_advisory {
+                        tracing::warn!(
+                            "post-turn codex OAuth reconciliation advisory on stopped run: {why}"
+                        );
+                    }
                     let stop_str = match &turn_stop {
                         Some(ProviderStopReason::EndTurn) => "end_turn".to_string(),
                         Some(ProviderStopReason::Interrupted) => "interrupted".to_string(),
@@ -1570,6 +1607,18 @@ impl OpenTaskSession {
                     );
                     return Ok(SessionExit::Visit(VisitOutcome::Parked));
                 }
+            }
+            if let Some(why) = post_turn_advisory {
+                // best-effort: record post-turn Codex OAuth reconciliation advisory while run is live.
+                let _ = engine.append_next_event(
+                    &self.inv.run_id,
+                    Actor::engine(),
+                    EventBody::CapabilityDegraded {
+                        session: self.session_id.clone(),
+                        capability: "codex_oauth_reconciliation".to_string(),
+                        why,
+                    },
+                );
             }
 
             let stop_str = match &turn_stop {
@@ -1802,12 +1851,23 @@ impl OpenTaskSession {
         self.close_with_reason(engine, "completed").await
     }
 
+    async fn release_codex_auth(&mut self) {
+        if let Some(lease) = self.codex_auth_lease.take() {
+            drop(lease.release_and_sync().await);
+        }
+        crate::exec_loop::codex_home::CodexHomePreparation::cleanup_static_auth(
+            self.codex_cleanup_auth_path.take(),
+        )
+        .await;
+    }
+
     /// Releases local provider handle, egress proxy, and tool server without
     /// appending any event (used when the run has already been finalized externally).
     pub(crate) async fn teardown_without_event(mut self: Box<Self>, engine: &Engine) {
         engine.unregister_live_session(&self.session_id);
         // best-effort: close provider session process during cleanup.
         let _ = self.session.control.close().await;
+        self.release_codex_auth().await;
         if let Some(p) = self.proxy.take() {
             p.close().await;
         }
@@ -1840,6 +1900,7 @@ impl OpenTaskSession {
         engine.unregister_live_session(&self.session_id);
         // best-effort: close provider session process during cleanup.
         let _ = self.session.control.close().await;
+        self.release_codex_auth().await;
         let proxy_stats = if let Some(p) = self.proxy.take() {
             Some(p.close().await)
         } else {
@@ -1896,6 +1957,7 @@ impl OpenTaskSession {
         engine.unregister_live_session(&self.session_id);
         // best-effort: close provider session process during fallback handover.
         let _ = self.session.control.close().await;
+        self.release_codex_auth().await;
         let proxy_stats = if let Some(p) = self.proxy.take() {
             Some(p.close().await)
         } else {
@@ -2515,7 +2577,15 @@ async fn run_assigned_session(
             yunta_sandbox::env::SecretRedactor::with_patterns(base_secret_vals, redaction_patterns);
 
         let mut pending_native_handle: Option<String> = None;
-        let mut pending_degraded_why: Option<String> = None;
+        let mut pending_degraded: Vec<(String, String)> = Vec::new();
+        let push_pending_degraded =
+            |list: &mut Vec<(String, String)>, capability: &str, why: String| {
+                if let Some(existing) = list.iter_mut().find(|(c, _)| c == capability) {
+                    existing.1 = why;
+                } else {
+                    list.push((capability.to_string(), why));
+                }
+            };
         if runner_idx == 0 && handover.is_none() {
             if let Some(cand) = &inv.parked_resume {
                 let model_matches = if cand.runner_name.is_some() {
@@ -2533,10 +2603,14 @@ async fn run_assigned_session(
                     {
                         pending_native_handle = Some(handle.to_string());
                     } else {
-                        pending_degraded_why = Some(format!(
-                            "parked session `{}` recorded no resume handle; opened fresh session over intact worktree",
-                            cand.session_id
-                        ));
+                        push_pending_degraded(
+                            &mut pending_degraded,
+                            "resume",
+                            format!(
+                                "parked session `{}` recorded no resume handle; opened fresh session over intact worktree",
+                                cand.session_id
+                            ),
+                        );
                         handover = Some(build_handover_digest(
                             engine,
                             &inv,
@@ -3411,13 +3485,144 @@ async fn run_assigned_session(
             )
             .await?;
 
+            // Prepare isolated per-run `CODEX_HOME` (Mode A) or macOS Keychain-only compatibility
+            // (Mode B) BEFORE proxy bind and confinement setup so Mode A strips host `.codex`
+            // state/keychains and registers any synthesized trusted API key in the redactor.
+            let mut codex_prep = if runner.kind == yunta_providers::declaration::ProviderKind::Codex
+            {
+                let has_gateway = gateway_cred.is_some() || external_gateway.is_some();
+                let trusted_pcfg = inv
+                    .state
+                    .config
+                    .resolve_provider_config(&runner.provider_id)
+                    .ok()
+                    .flatten()
+                    .map(|(_, p)| p);
+                let trusted_api_key = if !has_gateway && !strip_keychain {
+                    crate::exec_loop::codex_home::resolve_trusted_codex_api_key_from_session(
+                        trusted_pcfg,
+                        &resolved_secrets,
+                    )
+                } else {
+                    None
+                };
+                if let Some(ref k) = trusted_api_key {
+                    session_secret_vals.push(k.clone());
+                    engine.remember_redaction_secrets([k.clone()]);
+                }
+                let org_denied_hosts: Vec<String> = active_policy
+                    .as_ref()
+                    .map(|p| p.network_hosts_deny.clone())
+                    .unwrap_or_default();
+                let mut allowed_exact_hosts = BTreeSet::new();
+                for h in effective_declaration
+                    .hosts
+                    .iter()
+                    .map(String::as_str)
+                    .chain(inv.state.config.network_hosts.iter().map(String::as_str))
+                    .chain(
+                        effective_declaration
+                            .builtin
+                            .into_iter()
+                            .flat_map(|b| b.profile().hosts.iter().copied()),
+                    )
+                {
+                    let norm = normalize_gateway_host(h);
+                    if !norm.is_empty() && !norm.contains('*') {
+                        allowed_exact_hosts.insert(norm);
+                    }
+                }
+                let bucket_parent = engine.data_dir().join("r").join(short_run).join("ch");
+                let session_role = if review.is_some() { "review" } else { "worker" };
+                let gateway_id_for_bucket = if gateway_cred.is_some() {
+                    Some("yunta-server")
+                } else {
+                    external_gateway.as_ref().map(|g| g.gateway_id.as_str())
+                };
+                let effective_base_url_for_bucket = gateway_cred
+                    .as_ref()
+                    .map(|(u, _, _)| u.as_str())
+                    .or_else(|| {
+                        external_gateway
+                            .as_ref()
+                            .map(|g| g.effective_base_url.as_str())
+                    });
+                let prep = match crate::exec_loop::codex_home::prepare_codex_home(
+                    crate::exec_loop::codex_home::PrepareCodexHomeInput {
+                        host_home: &host_home,
+                        data_dir: engine.data_dir(),
+                        bucket_parent_dir: &bucket_parent,
+                        bucket_key: Some(crate::exec_loop::codex_home::CodexBucketKey {
+                            canonical_provider_id: runner.provider_id.as_str(),
+                            session_role,
+                            node_path: inv.node.as_str(),
+                            task_id: inv.current_task.as_ref().map(|t| t.id.as_str()),
+                            review_role: review.as_ref().map(|r| r.role.as_str()),
+                            strip_keychain,
+                            gateway_id: gateway_id_for_bucket,
+                            effective_base_url: effective_base_url_for_bucket,
+                        }),
+                        run_id: Some(inv.run_id.clone()),
+                        config: &inv.state.config,
+                        org_denied_hosts: &org_denied_hosts,
+                        allowed_exact_hosts: &allowed_exact_hosts,
+                        load_person_config: inv.load_person_config,
+                        model_is_auto: runner.model.is_none(),
+                        has_gateway,
+                        strip_keychain,
+                        trusted_api_key,
+                        allow_writeback: true,
+                        is_remote: engine.is_remote_mode(),
+                        pool_registry: Some(engine.codex_auth_pools()),
+                    },
+                )
+                .await
+                {
+                    Ok(p) => p,
+                    Err(crate::exec_loop::codex_home::CodexHomeError::HostAuthDenied(detail)) => {
+                        drop(tool_server);
+                        return Ok(VisitOutcome::Failed(Failure::Session {
+                            cause: DomainSessionFailureCause::RefusedFinal { detail },
+                        }));
+                    }
+                    Err(crate::exec_loop::codex_home::CodexHomeError::Internal(err)) => {
+                        drop(tool_server);
+                        return Err(err);
+                    }
+                };
+                if prep.mode == crate::exec_loop::codex_home::CodexIsolationMode::ModeA {
+                    effective_declaration
+                        .state
+                        .retain(|s| s != ".codex" && !s.starts_with(".codex/"));
+                    effective_declaration.readable.retain(|s| {
+                        s != ".codex"
+                            && !s.starts_with(".codex/")
+                            && s != "Library/Keychains"
+                            && s != "Library/Preferences/com.apple.security.plist"
+                    });
+                }
+                for (cap, why) in &prep.degraded_events {
+                    push_pending_degraded(&mut pending_degraded, cap, why.clone());
+                }
+                Some(prep)
+            } else {
+                None
+            };
+            let mut codex_auth_lease = codex_prep.as_mut().and_then(|p| p.auth_lease.take());
+            let mut codex_cleanup_auth_path =
+                codex_prep.as_mut().and_then(|p| p.cleanup_auth_path.take());
+            let codex_pre_mcp_overrides = codex_prep
+                .as_ref()
+                .map(|p| p.pre_mcp_overrides.clone())
+                .unwrap_or_default();
+
             // Bind per-session egress proxy using `effective_declaration`, live host
             // `upstream_proxy` credentials, gateway endpoints, suppressed hosts, and denied ports.
             let mut proxy_config = inv.state.config.clone();
             if let Some(live_proxy) = engine.load_config().upstream_proxy {
                 proxy_config.upstream_proxy = Some(live_proxy);
             }
-            let proxy = bind_session_proxy_with_gateway_extras(
+            let proxy = match bind_session_proxy_with_gateway_extras(
                 &sess_dir,
                 super::confinement::proxy_password()?,
                 Some(&effective_declaration),
@@ -3436,7 +3641,20 @@ async fn run_assigned_session(
                 active_policy.as_ref(),
             )
             .await
-            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("proxy"), e))?;
+            {
+                Ok(p) => p,
+                Err(e) => {
+                    if let Some(lease) = codex_auth_lease.take() {
+                        drop(lease.release_and_sync().await);
+                    }
+                    crate::exec_loop::codex_home::CodexHomePreparation::cleanup_static_auth(
+                        codex_cleanup_auth_path.take(),
+                    )
+                    .await;
+                    drop(tool_server);
+                    return Err(ProtocolError::new(ErrorCode::Internal, Some("proxy"), e));
+                }
+            };
             session_secret_vals.extend(proxy.iter().flat_map(EgressProxy::redaction_values));
             let session_redactor = yunta_sandbox::env::SecretRedactor::with_patterns(
                 session_secret_vals,
@@ -3524,6 +3742,13 @@ async fn run_assigned_session(
                                     loopback_bridges.push(bridge);
                                 }
                                 Err(err) => {
+                                    if let Some(lease) = codex_auth_lease.take() {
+                                        drop(lease.release_and_sync().await);
+                                    }
+                                    crate::exec_loop::codex_home::CodexHomePreparation::cleanup_static_auth(
+                                        codex_cleanup_auth_path.take(),
+                                    )
+                                    .await;
                                     if let Some(p) = proxy {
                                         p.close().await;
                                     }
@@ -3577,6 +3802,13 @@ async fn run_assigned_session(
             }) {
                 Ok(c) => c,
                 Err(e) => {
+                    if let Some(lease) = codex_auth_lease.take() {
+                        drop(lease.release_and_sync().await);
+                    }
+                    crate::exec_loop::codex_home::CodexHomePreparation::cleanup_static_auth(
+                        codex_cleanup_auth_path.take(),
+                    )
+                    .await;
                     if let Some(p) = proxy {
                         p.close().await;
                     }
@@ -3602,6 +3834,9 @@ async fn run_assigned_session(
             confinement
                 .readonly_file_overlays
                 .extend(isolation_extras.readonly_file_overlays);
+            if let Some(ref prep) = codex_prep {
+                prep.apply_to_session_confinement(&mut confinement, &host_home, &inv.state.config);
+            }
             if let Some(ref ca) = staged_ca_bundle {
                 apply_ca_bundle_to_confinement(ca, &mut confinement);
             }
@@ -3743,6 +3978,7 @@ async fn run_assigned_session(
                 load_person_config: inv.load_person_config,
                 claude_gateway,
                 codex_gateway,
+                codex_pre_mcp_overrides,
                 resume_handle: resume_handle.clone(),
                 policy: Arc::clone(&policy) as Arc<dyn PolicyBroker>,
                 redactor: session_redactor.clone(),
@@ -3752,6 +3988,13 @@ async fn run_assigned_session(
                 Ok(s) if attempted_native_resume && !s.capabilities.resume => {
                     // best-effort: close session that does not support resume before fresh fallback.
                     let _ = s.control.close().await;
+                    if let Some(lease) = codex_auth_lease.take() {
+                        drop(lease.release_and_sync().await);
+                    }
+                    crate::exec_loop::codex_home::CodexHomePreparation::cleanup_static_auth(
+                        codex_cleanup_auth_path.take(),
+                    )
+                    .await;
                     if let Some(p) = proxy {
                         p.close().await;
                     }
@@ -3760,10 +4003,14 @@ async fn run_assigned_session(
                         b.close().await;
                     }
                     drop(tool_server);
-                    pending_degraded_why = Some(format!(
-                    "provider `{}` does not advertise resume capability; opened fresh session over intact worktree",
-                    runner.name
-                ));
+                    push_pending_degraded(
+                        &mut pending_degraded,
+                        "resume",
+                        format!(
+                            "provider `{}` does not advertise resume capability; opened fresh session over intact worktree",
+                            runner.name
+                        ),
+                    );
                     handover = Some(build_handover_digest(
                         engine,
                         &inv,
@@ -3777,6 +4024,13 @@ async fn run_assigned_session(
                 }
                 Ok(s) => s,
                 Err(err) if attempted_native_resume => {
+                    if let Some(lease) = codex_auth_lease.take() {
+                        drop(lease.release_and_sync().await);
+                    }
+                    crate::exec_loop::codex_home::CodexHomePreparation::cleanup_static_auth(
+                        codex_cleanup_auth_path.take(),
+                    )
+                    .await;
                     if let Some(p) = proxy {
                         p.close().await;
                     }
@@ -3785,10 +4039,14 @@ async fn run_assigned_session(
                         b.close().await;
                     }
                     drop(tool_server);
-                    pending_degraded_why = Some(format!(
-                    "native resume failed for `{}`: {err}; opened fresh session over intact worktree",
-                    runner.name
-                ));
+                    push_pending_degraded(
+                        &mut pending_degraded,
+                        "resume",
+                        format!(
+                            "native resume failed for `{}`: {err}; opened fresh session over intact worktree",
+                            runner.name
+                        ),
+                    );
                     handover = Some(build_handover_digest(
                         engine,
                         &inv,
@@ -3801,6 +4059,13 @@ async fn run_assigned_session(
                     continue;
                 }
                 Err(err) => {
+                    if let Some(lease) = codex_auth_lease.take() {
+                        drop(lease.release_and_sync().await);
+                    }
+                    crate::exec_loop::codex_home::CodexHomePreparation::cleanup_static_auth(
+                        codex_cleanup_auth_path.take(),
+                    )
+                    .await;
                     let proxy_stats = if let Some(p) = proxy {
                         Some(p.close().await)
                     } else {
@@ -3895,6 +4160,13 @@ async fn run_assigned_session(
                 engine.unregister_live_session(&session_id);
                 // best-effort: close newly opened provider session before unwinding.
                 let _ = session.control.close().await;
+                if let Some(lease) = codex_auth_lease.take() {
+                    drop(lease.release_and_sync().await);
+                }
+                crate::exec_loop::codex_home::CodexHomePreparation::cleanup_static_auth(
+                    codex_cleanup_auth_path.take(),
+                )
+                .await;
                 if let Some(p) = proxy {
                     p.close().await;
                 }
@@ -3910,20 +4182,29 @@ async fn run_assigned_session(
                 return Err(err);
             }
             let mut degraded_caps_logged = BTreeSet::new();
-            if let Some(why) = pending_degraded_why.take() {
-                degraded_caps_logged.insert("resume".to_string());
+            for (capability, why) in std::mem::take(&mut pending_degraded) {
+                if !degraded_caps_logged.insert(capability.clone()) {
+                    continue;
+                }
                 if let Err(err) = engine.append_next_event(
                     &inv.run_id,
                     Actor::engine(),
                     EventBody::CapabilityDegraded {
                         session: session_id.clone(),
-                        capability: "resume".to_string(),
+                        capability,
                         why,
                     },
                 ) {
                     engine.unregister_live_session(&session_id);
                     // best-effort: close newly opened provider session before unwinding.
                     let _ = session.control.close().await;
+                    if let Some(lease) = codex_auth_lease.take() {
+                        drop(lease.release_and_sync().await);
+                    }
+                    crate::exec_loop::codex_home::CodexHomePreparation::cleanup_static_auth(
+                        codex_cleanup_auth_path.take(),
+                    )
+                    .await;
                     if let Some(p) = proxy {
                         p.close().await;
                     }
@@ -3990,6 +4271,8 @@ async fn run_assigned_session(
                 last_green_criteria: Vec::new(),
                 last_red_criteria: Vec::new(),
                 degraded_caps_logged,
+                codex_auth_lease,
+                codex_cleanup_auth_path,
             });
 
             let exit =
@@ -4091,10 +4374,14 @@ async fn run_assigned_session(
                     &open.last_red_criteria,
                     &open.last_response_text,
                 ));
-                pending_degraded_why = Some(format!(
-                "native resume failed on first turn for `{}` ({err_detail}); opened fresh session over intact worktree",
-                runner.name
-            ));
+                push_pending_degraded(
+                    &mut pending_degraded,
+                    "resume",
+                    format!(
+                        "native resume failed on first turn for `{}` ({err_detail}); opened fresh session over intact worktree",
+                        runner.name
+                    ),
+                );
                 open.close_lost(engine, format!("native_resume_failed: {err_detail}"))
                     .await?;
                 continue;

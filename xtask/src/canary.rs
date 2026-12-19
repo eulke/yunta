@@ -400,6 +400,7 @@ async fn prepare_canary_session(
         }],
         load_person_config: false,
         claude_gateway: None,
+        codex_pre_mcp_overrides: Vec::new(),
         codex_gateway: None,
         resume_handle: None,
         policy,

@@ -735,7 +735,19 @@ fn is_absent_protected_dir(raw: &Path) -> bool {
     let Some(name) = raw.file_name().and_then(std::ffi::OsStr::to_str) else {
         return false;
     };
-    matches!(name, ".git" | ".yunta" | "skills" | "packages")
+    matches!(
+        name,
+        ".git"
+            | ".yunta"
+            | "skills"
+            | "packages"
+            | "rules"
+            | "plugins"
+            | "memories"
+            | "agents"
+            | "hooks"
+            | "ipc"
+    )
 }
 
 /// Subdirectory under `<data_dir>` reserved exclusively for daemon-owned Linux `bwrap`
@@ -2601,6 +2613,79 @@ mod tests {
                     && w[1] == canon_stub.to_string_lossy()
                     && w[2] == canon_dotfile.to_string_lossy()
             }));
+        }
+    }
+
+    #[test]
+    fn absent_codex_protected_dirs_bind_rodir_placeholders_not_regular_files() {
+        let td = tempfile::tempdir().unwrap();
+        let tree = td.path().join("tree");
+        let home = td.path().join("home");
+        let codex = home.join(".codex");
+        let sess = td.path().join("sess");
+        let markers = td.path().join("markers");
+        for d in [&tree, &codex, &sess, &markers] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let absent_dirs: Vec<PathBuf> = ["rules", "plugins", "memories", "agents", "hooks", "ipc"]
+            .into_iter()
+            .map(|name| codex.join(name))
+            .collect();
+        let mut env = BTreeMap::new();
+        env.insert("HOME".into(), home.to_string_lossy().into_owned());
+        let conf = Confinement {
+            tree: tree.clone(),
+            writable: vec![tree.clone(), codex.clone()],
+            protected: absent_dirs.clone(),
+            unreadable: Vec::new(),
+            readable: vec![codex.clone()],
+            network: Network::None,
+            sockets: Vec::new(),
+            env_endpoints: Vec::new(),
+            env,
+            limits: ResourceLimits::default(),
+            loopback_ipc: false,
+            denied_loopback_ports: Vec::new(),
+            pinned_loopback: Vec::new(),
+            readonly_file_overlays: Vec::new(),
+            session_dir: Some(sess),
+            cache_templates: None,
+            marker_dir: Some(markers),
+            external: false,
+            helper_binary: None,
+        };
+        let wrapped = wrap_with_bin(
+            &conf,
+            Path::new("/bin/true"),
+            &[],
+            DevProcMode::FreshDevProc,
+            PathBuf::from("/usr/bin/bwrap"),
+        )
+        .unwrap();
+        let canon_codex = std::fs::canonicalize(&codex).unwrap();
+        for name in ["rules", "plugins", "memories", "agents", "hooks", "ipc"] {
+            let target = canon_codex.join(name);
+            let target_str = target.to_string_lossy();
+            let ro_bind = wrapped
+                .args
+                .windows(3)
+                .find(|w| w[0] == "--ro-bind" && w[2] == target_str)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "expected --ro-bind for absent protected dir {name}, args={:?}",
+                        wrapped.args
+                    )
+                });
+            assert!(
+                ro_bind[1].contains(".yunta-bwrap-rodir-"),
+                "absent dir {name} must bind .yunta-bwrap-rodir-* placeholder, got {}",
+                ro_bind[1]
+            );
+            assert!(
+                !ro_bind[1].contains(".yunta-bwrap-ro-"),
+                "absent dir {name} must not bind regular file placeholder: {}",
+                ro_bind[1]
+            );
         }
     }
 }

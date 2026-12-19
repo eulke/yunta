@@ -111,6 +111,7 @@ yunta check yunta/fix
 | No provider available | Check the daemon's executable path and provider login. `doctor` can exit 1 even when the command-only tutorial works. |
 | Sandbox unavailable | Check the [platform requirements](../explanation/security-and-sessions.md) before launching an agent. |
 | Gateway unavailable or denied | Confirm the local gateway is listening, verify `yunta doctor --box --provider <id> -- <cmd>`, and check `yunta check --config` for policy or configuration errors. |
+| Provider confinement conflict | `yunta check --config` and preflight reject `permissions.read.deny` rules that shadow an active provider's binary, toolchain (including `~/.codex/packages`), or required auth path, as well as escaping symlinks in writable provider state directories. For full isolated `CODEX_HOME` on macOS when using ChatGPT login, set `cli_auth_credentials_store = "file"` in `~/.codex/config.toml` or use API keys or a gateway. |
 | Unknown runner or command | Match the workflow's role and `run` names to the project configuration. |
 | The wrong base or files | Inspect the configured base and Git status. Use `--base` for another ref or `--with-changes` to include local edits deliberately. |
 

@@ -557,13 +557,42 @@ fn same_filesystem_entry(a: &Path, b: &Path) -> bool {
     false
 }
 
+fn protected_paths_within_writable_roots(confinement: &Confinement) -> Vec<PathBuf> {
+    let mut roots: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut push_root = |raw: &Path| {
+        if raw.as_os_str().is_empty() {
+            return;
+        }
+        let canon = std::fs::canonicalize(raw).unwrap_or_else(|_| normalize_lexical(raw));
+        if !roots.iter().any(|(_, existing)| existing == &canon) {
+            roots.push((raw.to_path_buf(), canon));
+        }
+    };
+    push_root(&confinement.tree);
+    for w in &confinement.writable {
+        push_root(w);
+    }
+
+    confinement
+        .protected
+        .iter()
+        .filter(|p| {
+            roots.iter().any(|(raw_root, canon_root)| {
+                relative_path_within_root(raw_root, canon_root, p).is_some()
+            })
+        })
+        .cloned()
+        .collect()
+}
+
 /// Wraps `(program, args)` in the active operating-system sandbox for `confinement`.
 pub fn wrap_command(
     confinement: &Confinement,
     program: &Path,
     args: &[String],
 ) -> Result<WrappedCommand, SandboxError> {
-    crate::hardlink::verify_no_hardlink_aliases(&confinement.protected)?;
+    let writable_protected = protected_paths_within_writable_roots(confinement);
+    crate::hardlink::verify_no_hardlink_aliases(&writable_protected)?;
     verify_no_protected_symlink_escapes(confinement)?;
 
     #[cfg(unix)]
@@ -668,6 +697,64 @@ mod tests {
         assert_eq!(
             normalize_lexical(Path::new("/a/../../etc/passwd")),
             PathBuf::from("/etc/passwd")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wrap_command_scopes_hardlink_check_to_writable_roots_only() {
+        let td = tempfile::tempdir().unwrap();
+        let tree = td.path().join("tree");
+        let external_ro = td.path().join("home/.agents/skills");
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::create_dir_all(&external_ro).unwrap();
+
+        // A hardlinked file inside a non-writable external protected directory (`~/.agents/skills`)
+        // must NOT trigger HardlinkAlias because writes outside `tree`/`writable` are globally denied.
+        let ext_file = external_ro.join("skill.md");
+        let ext_link = external_ro.join("skill-hardlink.md");
+        std::fs::write(&ext_file, "# skill\n").unwrap();
+        std::fs::hard_link(&ext_file, &ext_link).unwrap();
+
+        let conf_ok = Confinement {
+            tree: tree.clone(),
+            writable: vec![tree.clone()],
+            protected: vec![external_ro.clone()],
+            unreadable: Vec::new(),
+            readable: Vec::new(),
+            network: Network::None,
+            sockets: Vec::new(),
+            env_endpoints: Vec::new(),
+            env: BTreeMap::new(),
+            limits: ResourceLimits::default(),
+            loopback_ipc: false,
+            denied_loopback_ports: Vec::new(),
+            pinned_loopback: Vec::new(),
+            readonly_file_overlays: Vec::new(),
+            session_dir: None,
+            cache_templates: None,
+            marker_dir: None,
+            external: true,
+            helper_binary: None,
+        };
+        assert!(
+            wrap_command(&conf_ok, Path::new("/bin/true"), &[]).is_ok(),
+            "hardlinked protected path outside tree/writable must not fail wrap_command"
+        );
+
+        // A hardlinked protected file INSIDE `tree` must still be rejected.
+        let inner_file = tree.join("protected.txt");
+        let inner_link = tree.join("alias.txt");
+        std::fs::write(&inner_file, "secret").unwrap();
+        std::fs::hard_link(&inner_file, &inner_link).unwrap();
+        let conf_bad = Confinement {
+            protected: vec![inner_file],
+            ..conf_ok
+        };
+        let err = wrap_command(&conf_bad, Path::new("/bin/true"), &[]).unwrap_err();
+        assert!(
+            matches!(err, SandboxError::HardlinkAlias { .. }),
+            "expected HardlinkAlias for protected file inside writable tree, got: {err:?}"
         );
     }
 }

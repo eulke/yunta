@@ -8,6 +8,7 @@
 
 pub(crate) mod budget;
 pub mod closing;
+pub mod codex_home;
 pub mod confinement;
 pub mod gateway;
 pub mod judge;

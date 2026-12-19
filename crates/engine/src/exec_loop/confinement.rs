@@ -994,7 +994,8 @@ pub fn build_session_confinement(
     build_session_confinement_with_home(input, host_home_dir())
 }
 
-fn build_session_confinement_with_home(
+/// Builds session confinement against an explicit `host_home` directory (used by integration tests).
+pub fn build_session_confinement_with_home(
     input: &SessionConfinementInput<'_>,
     host_home: PathBuf,
 ) -> Result<Confinement, std::io::Error> {
@@ -1048,13 +1049,6 @@ fn build_session_confinement_with_home(
     readable.push(input.knowledge_ro_dir.to_path_buf());
     readable.push(input.project_root.join(".git"));
 
-    let explicit_read_denies: Vec<PathBuf> = input
-        .config
-        .permissions
-        .read_deny
-        .iter()
-        .map(|d| canonicalize_with_existing_ancestor(&expand_home_path(d, &host_home)))
-        .collect();
     for p in input
         .declaration
         .readable
@@ -1063,10 +1057,15 @@ fn build_session_confinement_with_home(
     {
         let expanded = expand_provider_home_path(&host_home, p);
         let canon_expanded = canonicalize_with_existing_ancestor(&expanded);
-        if !explicit_read_denies
-            .iter()
-            .any(|deny| canon_expanded.starts_with(deny))
-        {
+        if !super::gateway::matches_read_deny(
+            &expanded,
+            &input.config.permissions.read_deny,
+            &host_home,
+        ) && !super::gateway::matches_read_deny(
+            &canon_expanded,
+            &input.config.permissions.read_deny,
+            &host_home,
+        ) {
             // Provider-declared auth paths (such as `Library/Keychains` for macOS subscription
             // login, already absent in key-through-gateway mode) supersede the default credential
             // deny strictly for the provider that declared them unless explicitly read-denied.
@@ -1181,6 +1180,372 @@ pub fn ensure_provider_state_dirs_under(host_home: &Path, declaration: &Provider
 pub fn ensure_provider_state_dirs(declaration: &ProviderDeclaration) {
     let home = host_home_dir();
     ensure_provider_state_dirs_under(&home, declaration);
+}
+
+/// One blocking provider confinement conflict detected statically by `config.check`,
+/// `run.preflight`, or `provider.probe`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderConfinementConflict {
+    pub provider: String,
+    pub path: String,
+    pub message: String,
+    pub fix: String,
+}
+
+fn logical_home_label(path: &Path, host_home: &Path, fallback: &str) -> String {
+    let canon_home = canonicalize_with_existing_ancestor(host_home);
+    if let Ok(rel) = path.strip_prefix(host_home) {
+        return format!("~/{}", rel.display());
+    }
+    let canon = canonicalize_with_existing_ancestor(path);
+    if let Ok(rel) = canon.strip_prefix(&canon_home) {
+        return format!("~/{}", rel.display());
+    }
+    fallback.to_string()
+}
+
+fn has_trusted_claude_api_key(pcfg: Option<&yunta_domain::config::ProviderConfig>) -> bool {
+    let Some(pcfg) = pcfg else {
+        return false;
+    };
+    if pcfg.source_scope == Some(yunta_domain::config::ConfigScope::Project) {
+        return false;
+    }
+    let has_secret = pcfg.secrets.iter().any(|s| {
+        matches!(
+            s.as_str(),
+            "ANTHROPIC_API_KEY" | "ANTHROPIC_AUTH_TOKEN" | "CLAUDE_CODE_OAUTH_TOKEN"
+        )
+    });
+    let has_env = [
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+    ]
+    .iter()
+    .any(|k| pcfg.env.get(*k).is_some_and(|v| !v.trim().is_empty()));
+    has_secret || has_env
+}
+
+/// Checks whether `permissions.read.deny` shadows any active provider's required paths
+/// (derived from [`ProviderDeclaration`] and resolved binary/toolchain paths) or whether a
+/// writable provider state directory contains an escaping protected symlink.
+///
+/// Reports strictly home-relative logical paths (`~/.codex/auth.json`, `~/.claude.json`,
+/// `~/Library/Keychains`, `<provider-binary>`) so remote callers never see host absolute paths.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn check_provider_confinement_conflicts(
+    config: &Config,
+    providers: &[(String, Option<yunta_domain::config::ProviderConfig>)],
+    host_home: &Path,
+    data_dir: &Path,
+    path_var: &str,
+    builtin_gateways: &BTreeMap<String, String>,
+    is_remote: bool,
+    loads_override: Option<yunta_domain::config::LoadsPolicy>,
+) -> Vec<ProviderConfinementConflict> {
+    use yunta_domain::config::LoadsPolicy;
+    use yunta_providers::codex_config::{inspect_codex_auth_store, CodexAuthStorePreference};
+    use yunta_providers::declaration::ProviderKind;
+
+    let effective_loads = loads_override.unwrap_or(if is_remote {
+        LoadsPolicy::Run
+    } else {
+        config.default_loads
+    });
+    let load_person_config = effective_loads == LoadsPolicy::Person && !is_remote;
+
+    let mut out = Vec::new();
+    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut push_conflict = |provider: &str, logical_path: String, message: String, fix: String| {
+        if seen.insert((provider.to_string(), logical_path.clone())) {
+            out.push(ProviderConfinementConflict {
+                provider: provider.to_string(),
+                path: logical_path,
+                message,
+                fix,
+            });
+        }
+    };
+
+    for (provider_id, pcfg_opt) in providers {
+        let Ok(decl) = ProviderDeclaration::resolve_checked(provider_id, pcfg_opt.as_ref()) else {
+            continue;
+        };
+        let has_builtin_gw = builtin_gateways.contains_key(decl.kind.as_str());
+        let ext_gw = if has_builtin_gw {
+            None
+        } else {
+            pcfg_opt
+                .as_ref()
+                .and_then(|p| p.gateway.as_ref())
+                .and_then(|gr| config.gateways.get(&gr.id))
+        };
+        let has_gateway = has_builtin_gw || ext_gw.is_some();
+        let strip_keychain = has_builtin_gw
+            || ext_gw.is_some_and(|gw| gw.auth.as_ref().is_some_and(|a| a.strip_keychain));
+
+        let is_denied_path = |abs: &Path| {
+            let canon = canonicalize_with_existing_ancestor(abs);
+            super::gateway::matches_read_deny(abs, &config.permissions.read_deny, host_home)
+                || super::gateway::matches_read_deny(
+                    &canon,
+                    &config.permissions.read_deny,
+                    host_home,
+                )
+        };
+
+        // 1. Check resolved binary and its `$HOME` toolchain directories (all providers & modes).
+        let bin_name = pcfg_opt
+            .as_ref()
+            .and_then(|p| p.launch_command().first().cloned())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| decl.binary.clone());
+        if !bin_name.trim().is_empty() {
+            if let Some(resolved) = yunta_providers::discovery::resolve_provider_binary(
+                Path::new(&bin_name),
+                path_var,
+                host_home,
+            ) {
+                for cand in [&resolved.launch_path, &resolved.canonical_path] {
+                    if is_denied_path(cand) {
+                        let logical = logical_home_label(cand, host_home, "<provider-binary>");
+                        push_conflict(
+                            provider_id,
+                            logical.clone(),
+                            format!(
+                                "provider `{provider_id}` executable path `{logical}` is shadowed by `permissions.read.deny`"
+                            ),
+                            "remove the shadowing `permissions.read.deny` rule or install the provider binary outside the denied subtree"
+                                .to_string(),
+                        );
+                    }
+                }
+                for dir in &resolved.readable_toolchain_dirs {
+                    if is_denied_path(dir) {
+                        let logical = logical_home_label(dir, host_home, "<provider-toolchain>");
+                        push_conflict(
+                            provider_id,
+                            logical.clone(),
+                            format!(
+                                "provider `{provider_id}` runtime directory `{logical}` is shadowed by `permissions.read.deny`"
+                            ),
+                            "narrow `permissions.read.deny` so the provider toolchain directory stays readable"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+        }
+
+        // Helper checking escaping protected symlinks inside writable provider state directories.
+        let check_symlink_escapes =
+            |writable_dirs: &[PathBuf]| -> Option<(String, String, String)> {
+                if writable_dirs.is_empty() {
+                    return None;
+                }
+                let prot: Vec<PathBuf> = decl
+                    .protected
+                    .iter()
+                    .map(|p| expand_provider_home_path(host_home, p))
+                    .collect();
+                let synthetic = Confinement {
+                    tree: PathBuf::new(),
+                    writable: writable_dirs.to_vec(),
+                    protected: prot,
+                    unreadable: Vec::new(),
+                    readable: Vec::new(),
+                    network: Network::None,
+                    sockets: Vec::new(),
+                    env_endpoints: Vec::new(),
+                    env: BTreeMap::new(),
+                    limits: ResourceLimits::default(),
+                    loopback_ipc: false,
+                    denied_loopback_ports: Vec::new(),
+                    pinned_loopback: Vec::new(),
+                    readonly_file_overlays: Vec::new(),
+                    session_dir: None,
+                    cache_templates: None,
+                    marker_dir: None,
+                    external: false,
+                    helper_binary: None,
+                };
+                if let Err(yunta_sandbox::confinement::SandboxError::ProtectedSymlinkEscape {
+                    path,
+                    detail,
+                }) = yunta_sandbox::confinement::verify_no_protected_symlink_escapes(&synthetic)
+                {
+                    let logical = logical_home_label(&path, host_home, "<provider-protected-path>");
+                    return Some((
+                    logical.clone(),
+                    format!(
+                        "provider `{provider_id}` protected path `{logical}` contains an escaping symlink ({detail})"
+                    ),
+                    format!(
+                        "replace the escaping symlink at `{logical}` with a regular file or directory inside its provider home"
+                    ),
+                ));
+                }
+                None
+            };
+
+        // 2. Declaration-driven provider paths.
+        if decl.kind == ProviderKind::Codex && !load_person_config {
+            let has_trusted_api_key =
+                super::codex_home::resolve_trusted_codex_api_key_passive(config, pcfg_opt.as_ref())
+                    .is_some();
+            let has_codex_api_key_auth = strip_keychain || (!has_gateway && has_trusted_api_key);
+            let host_auth_raw = host_home.join(".codex/auth.json");
+            let host_auth_exists = std::fs::symlink_metadata(&host_auth_raw).is_ok();
+            let keychains_raw = host_home.join("Library/Keychains");
+            let keychains_denied = is_denied_path(&keychains_raw);
+            let host_cfg =
+                super::codex_home::read_safe_host_codex_config_sync(host_home, data_dir, config);
+            let store_allows_keyring = inspect_codex_auth_store(host_cfg.as_deref())
+                == CodexAuthStorePreference::AllowsKeyring;
+            let mode = super::codex_home::select_codex_isolation_mode(
+                false,
+                strip_keychain,
+                has_codex_api_key_auth,
+                host_auth_exists,
+                keychains_denied,
+                store_allows_keyring,
+            );
+            match mode {
+                super::codex_home::CodexIsolationMode::ModeA => {
+                    if !strip_keychain
+                        && !has_codex_api_key_auth
+                        && host_auth_exists
+                        && is_denied_path(&host_auth_raw)
+                    {
+                        push_conflict(
+                            provider_id,
+                            "~/.codex/auth.json".to_string(),
+                            format!(
+                                "provider `{provider_id}` requires `~/.codex/auth.json` for login, but `permissions.read.deny` blocks it"
+                            ),
+                            "remove `~/.codex/auth.json` from `permissions.read.deny` or configure an API key / gateway"
+                                .to_string(),
+                        );
+                    }
+                }
+                super::codex_home::CodexIsolationMode::ModeB => {
+                    for rel in [".codex", ".codex/config.toml", "Library/Keychains"] {
+                        if rel == "Library/Keychains" && !cfg!(target_os = "macos") {
+                            continue;
+                        }
+                        let abs = host_home.join(rel);
+                        if is_denied_path(&abs) {
+                            let logical = format!("~/{rel}");
+                            push_conflict(
+                                provider_id,
+                                logical.clone(),
+                                format!(
+                                    "provider `{provider_id}` requires `{logical}` in macOS Keychain mode, but `permissions.read.deny` blocks it"
+                                ),
+                                "narrow `permissions.read.deny` or set `cli_auth_credentials_store = \"file\"` in `~/.codex/config.toml`"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                    if let Some((logical, msg, fix)) =
+                        check_symlink_escapes(&[host_home.join(".codex")])
+                    {
+                        push_conflict(provider_id, logical, msg, fix);
+                    }
+                }
+                super::codex_home::CodexIsolationMode::Person => {}
+            }
+        } else {
+            let api_key_auth = match decl.kind {
+                ProviderKind::Codex => {
+                    strip_keychain
+                        || (!has_gateway
+                            && super::codex_home::resolve_trusted_codex_api_key_passive(
+                                config,
+                                pcfg_opt.as_ref(),
+                            )
+                            .is_some())
+                }
+                ProviderKind::Claude => {
+                    strip_keychain
+                        || (!has_gateway && has_trusted_claude_api_key(pcfg_opt.as_ref()))
+                }
+                ProviderKind::Acp => strip_keychain,
+            };
+
+            let mut checked_rels: Vec<&str> = Vec::new();
+            for rel in &decl.state {
+                checked_rels.push(rel.as_str());
+            }
+            for rel in &decl.readable {
+                if (strip_keychain || api_key_auth)
+                    && matches!(
+                        rel.as_str(),
+                        "Library/Keychains" | "Library/Preferences/com.apple.security.plist"
+                    )
+                {
+                    continue;
+                }
+                if strip_keychain
+                    && matches!(
+                        rel.as_str(),
+                        ".claude/.credentials.json" | ".claude.json" | ".codex/auth.json"
+                    )
+                {
+                    continue;
+                }
+                checked_rels.push(rel.as_str());
+            }
+            if cfg!(target_os = "macos") && !strip_keychain && !api_key_auth {
+                if let Some(builtin) = decl.builtin {
+                    for rel in builtin.profile().mac_readable {
+                        checked_rels.push(rel);
+                    }
+                    if builtin.profile().keychain {
+                        checked_rels.push("Library/Keychains");
+                    }
+                }
+            }
+
+            for rel in checked_rels {
+                if rel.contains('*') {
+                    continue;
+                }
+                let abs = expand_provider_home_path(host_home, rel);
+                if is_denied_path(&abs) {
+                    let logical = if rel.starts_with('/') || rel.starts_with("~/") {
+                        logical_home_label(&abs, host_home, "<provider-path>")
+                    } else {
+                        format!("~/{rel}")
+                    };
+                    push_conflict(
+                        provider_id,
+                        logical.clone(),
+                        format!(
+                            "provider `{provider_id}` requires `{logical}`, but `permissions.read.deny` blocks it"
+                        ),
+                        "narrow `permissions.read.deny` so the provider's required state or credential path stays accessible"
+                            .to_string(),
+                    );
+                }
+            }
+
+            let writable_dirs: Vec<PathBuf> = decl
+                .state
+                .iter()
+                .filter(|rel| !rel.contains('*'))
+                .map(|rel| expand_provider_home_path(host_home, rel))
+                .filter(|p| p.is_dir())
+                .collect();
+            if let Some((logical, msg, fix)) = check_symlink_escapes(&writable_dirs) {
+                push_conflict(provider_id, logical, msg, fix);
+            }
+        }
+    }
+
+    out
 }
 
 /// Attaches provisioned ephemeral environment forwarder endpoints and their `YUNTA_ENV_*`
@@ -1635,11 +2000,15 @@ mod tests {
         })
         .expect("conf_run");
         assert!(conf_run
-            .unreadable
+            .protected
             .contains(&host_home.join(".codex/config.toml")));
         assert!(conf_run
             .unreadable
             .contains(&host_home.join(".codex/skills")));
+        assert!(conf_run.unreadable.contains(&host_home.join(".codex/.env")));
+        assert!(conf_run
+            .unreadable
+            .contains(&host_home.join(".agents/skills")));
         assert!(conf_run
             .readable
             .contains(&host_home.join(".cargo/registry")));
@@ -2575,5 +2944,108 @@ mod tests {
         .await
         .expect("open command spec network should bind proxy without restrictive ceiling");
         assert!(allowed.proxy.is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_provider_confinement_conflicts_detects_glob_shadowing_and_symlink_escapes() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let td = tempfile::tempdir().unwrap();
+        let home = td.path().join("home");
+        let data_dir = td.path().join("data");
+        let pkg_bin = home.join(".codex/packages/standalone/current/bin");
+        let local_bin = home.join(".local/bin");
+        for d in [&home, &data_dir, &pkg_bin, &local_bin] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let codex_bin = pkg_bin.join("codex");
+        std::fs::write(&codex_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&codex_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(&codex_bin, local_bin.join("codex")).unwrap();
+        std::fs::write(home.join(".codex/auth.json"), r#"{"auth_mode":"apikey"}"#).unwrap();
+
+        // 1. `~/.codex/*` shadows BOTH `~/.codex/packages` standalone binary AND `~/.codex/auth.json` in Mode A.
+        let mut cfg = Config::default();
+        cfg.permissions.read_deny.push("~/.codex/*".into());
+        let conflicts = check_provider_confinement_conflicts(
+            &cfg,
+            &[("codex".into(), None)],
+            &home,
+            &data_dir,
+            &local_bin.to_string_lossy(),
+            &BTreeMap::new(),
+            false,
+            Some(yunta_domain::config::LoadsPolicy::Run),
+        );
+        assert!(
+            conflicts.iter().any(|c| c.path == "~/.codex/auth.json"),
+            "expected auth.json conflict: {conflicts:?}"
+        );
+        assert!(
+            conflicts
+                .iter()
+                .any(|c| c.path.starts_with("~/.codex/packages")),
+            "expected standalone package shadowing conflict: {conflicts:?}"
+        );
+        // Never leak raw host absolute path!
+        for c in &conflicts {
+            assert!(
+                !c.path.contains(&home.to_string_lossy().to_string()),
+                "must report logical path only: {c:?}"
+            );
+        }
+
+        // 2. Mode A with built-in gateway does NOT flag `~/.codex` or `~/Library/Keychains` when
+        //    binary lives outside `~/.codex`.
+        let clean_bin_dir = td.path().join("clean-bin");
+        std::fs::create_dir_all(&clean_bin_dir).unwrap();
+        let clean_codex = clean_bin_dir.join("codex");
+        std::fs::write(&clean_codex, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&clean_codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut cfg_gw = Config::default();
+        cfg_gw.permissions.read_deny.push("~/.codex".into());
+        cfg_gw
+            .permissions
+            .read_deny
+            .push("~/Library/Keychains".into());
+        let gw_conflicts = check_provider_confinement_conflicts(
+            &cfg_gw,
+            &[("codex".into(), None)],
+            &home,
+            &data_dir,
+            &clean_bin_dir.to_string_lossy(),
+            &BTreeMap::from([("codex".into(), "http://127.0.0.1:18080".into())]),
+            false,
+            Some(yunta_domain::config::LoadsPolicy::Run),
+        );
+        assert!(
+            gw_conflicts.is_empty(),
+            "Mode A with gateway must not flag ~/.codex or Keychains: {gw_conflicts:?}"
+        );
+
+        // 3. Escaping protected symlink inside writable `~/.codex` under `loads: person` is caught statically.
+        let codex_dir = home.join(".codex");
+        let outside = td.path().join("outside-target");
+        std::fs::create_dir_all(&codex_dir).unwrap();
+        std::fs::write(&outside, "model = \"o3\"\n").unwrap();
+        let _ = std::fs::remove_file(codex_dir.join("config.toml"));
+        std::os::unix::fs::symlink(&outside, codex_dir.join("config.toml")).unwrap();
+        let sym_conflicts = check_provider_confinement_conflicts(
+            &Config::default(),
+            &[("codex".into(), None)],
+            &home,
+            &data_dir,
+            &clean_bin_dir.to_string_lossy(),
+            &BTreeMap::new(),
+            false,
+            Some(yunta_domain::config::LoadsPolicy::Person),
+        );
+        assert!(
+            sym_conflicts
+                .iter()
+                .any(|c| c.path == "~/.codex/config.toml"),
+            "expected escaping protected symlink conflict: {sym_conflicts:?}"
+        );
     }
 }
