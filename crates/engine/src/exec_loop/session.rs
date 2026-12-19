@@ -1835,17 +1835,20 @@ impl OpenTaskSession {
         engine: &Engine,
         reason: &str,
         evidence: Option<EventBody>,
-    ) -> Result<bool, ProtocolError> {
+    ) -> Result<(bool, Option<yunta_sandbox::proxy::ProxyStats>), ProtocolError> {
         let resume_handle = self.session.control.resume_handle();
         engine.unregister_live_session(&self.session_id);
         // best-effort: close provider session process during cleanup.
         let _ = self.session.control.close().await;
-        let hosts_used: Vec<String> = if let Some(p) = self.proxy.take() {
-            let stats = p.close().await;
-            stats.bytes_by_host.into_keys().collect()
+        let proxy_stats = if let Some(p) = self.proxy.take() {
+            Some(p.close().await)
         } else {
-            Vec::new()
+            None
         };
+        let hosts_used: Vec<String> = proxy_stats
+            .as_ref()
+            .map(|stats| stats.bytes_by_host.keys().cloned().collect())
+            .unwrap_or_default();
         #[cfg(unix)]
         for bridge in std::mem::take(&mut self.loopback_bridges) {
             bridge.close().await;
@@ -1870,18 +1873,18 @@ impl OpenTaskSession {
                 Some(&self.session_id),
                 batch.clone(),
             )? {
-                return Ok(true);
+                return Ok((true, proxy_stats));
             }
             let state = engine.fold_run_state(&self.inv.run_id)?;
             if !state.status.is_final() && state.active_sessions.contains_key(&self.session_id) {
                 batch.truncate(1);
                 engine.append_next_events(&self.inv.run_id, batch)?;
             }
-            return Ok(false);
+            return Ok((false, proxy_stats));
         }
         engine
             .append_next_events(&self.inv.run_id, batch)
-            .map(|_| true)
+            .map(|_| (true, proxy_stats))
     }
 
     /// Terminates a lost provider session cleanly and records `EventBody::SessionLost`.
@@ -1889,13 +1892,15 @@ impl OpenTaskSession {
         mut self,
         engine: &Engine,
         cause_label: String,
-    ) -> Result<(), ProtocolError> {
+    ) -> Result<Option<yunta_sandbox::proxy::ProxyStats>, ProtocolError> {
         engine.unregister_live_session(&self.session_id);
         // best-effort: close provider session process during fallback handover.
         let _ = self.session.control.close().await;
-        if let Some(p) = self.proxy.take() {
-            p.close().await;
-        }
+        let proxy_stats = if let Some(p) = self.proxy.take() {
+            Some(p.close().await)
+        } else {
+            None
+        };
         #[cfg(unix)]
         for bridge in std::mem::take(&mut self.loopback_bridges) {
             bridge.close().await;
@@ -1908,7 +1913,299 @@ impl OpenTaskSession {
                 session: self.session_id,
                 cause: cause_label,
             },
-        )
+        )?;
+        Ok(proxy_stats)
+    }
+}
+
+/// Limit inline session failure attribution hints to the first three relevant proxy targets.
+const MAX_ATTRIBUTED_PROXY_DENIALS: usize = 3;
+
+fn normalize_host_for_attribution(host: &str) -> String {
+    host.trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
+fn is_private_or_loopback_host(host: &str) -> bool {
+    let norm = normalize_host_for_attribution(host);
+    if norm.is_empty() {
+        return false;
+    }
+    if let Ok(ip) = norm.parse::<std::net::IpAddr>() {
+        return yunta_domain::rag::is_non_global_ip(ip)
+            || yunta_domain::rag::is_any_loopback_ip(ip)
+            || yunta_domain::rag::is_unconditionally_forbidden_ip(ip);
+    }
+    norm == "localhost"
+        || norm.ends_with(".localhost")
+        || norm.ends_with(".local")
+        || norm.ends_with(".internal")
+        || !norm.contains('.')
+}
+
+fn is_relevant_provider_denial(
+    denial: &yunta_sandbox::proxy::ProxyDenial,
+    provider_or_gateway_hosts: &BTreeSet<String>,
+) -> bool {
+    if denial.reason == yunta_sandbox::proxy::ProxyDenialReason::UpstreamProxyError {
+        return true;
+    }
+    denial.host.as_deref().is_some_and(|h| {
+        let norm = normalize_host_for_attribution(h);
+        !norm.is_empty() && provider_or_gateway_hosts.contains(&norm)
+    })
+}
+
+fn proxy_denial_reason_label(reason: yunta_sandbox::proxy::ProxyDenialReason) -> &'static str {
+    use yunta_sandbox::proxy::ProxyDenialReason;
+    match reason {
+        ProxyDenialReason::HostNotAllowed => "host_not_allowed",
+        ProxyDenialReason::PolicyDeniedHost => "policy_denied_host",
+        ProxyDenialReason::PrivateOrLoopbackForbidden => "private_or_loopback_forbidden",
+        ProxyDenialReason::NonStandardPortForbidden => "non_standard_port_forbidden",
+        ProxyDenialReason::DeniedLoopbackPort => "denied_loopback_port",
+        ProxyDenialReason::UpstreamProxyError => "upstream_proxy_error",
+        ProxyDenialReason::UpstreamConnectFailed => "upstream_connect_failed",
+        ProxyDenialReason::DnsResolutionFailed => "dns_resolution_failed",
+        ProxyDenialReason::MalformedTarget => "malformed_target",
+        ProxyDenialReason::AuthRequired => "auth_required",
+        ProxyDenialReason::ConcurrencyLimit => "concurrency_limit",
+    }
+}
+
+fn proxy_denial_fix(
+    reason: yunta_sandbox::proxy::ProxyDenialReason,
+    has_upstream_proxy: bool,
+) -> &'static str {
+    use yunta_sandbox::proxy::ProxyDenialReason;
+    match reason {
+        ProxyDenialReason::HostNotAllowed => {
+            "add the required host to `network.hosts` or configure a gateway"
+        }
+        ProxyDenialReason::PolicyDeniedHost => {
+            "check organization `network.hosts_deny` or gateway `direct_egress` settings"
+        }
+        ProxyDenialReason::PrivateOrLoopbackForbidden
+        | ProxyDenialReason::NonStandardPortForbidden
+        | ProxyDenialReason::DeniedLoopbackPort => {
+            "declare a `gateways.<id>` entry with the matching `access` mode instead of raw private or non-standard endpoints"
+        }
+        ProxyDenialReason::UpstreamProxyError => {
+            "verify `network.upstream_proxy` reachability and credentials"
+        }
+        ProxyDenialReason::UpstreamConnectFailed => {
+            if has_upstream_proxy {
+                "verify upstream reachability through `network.upstream_proxy`"
+            } else {
+                "if outbound traffic requires a corporate proxy, set `network.upstream_proxy` in machine, organization, or person config"
+            }
+        }
+        ProxyDenialReason::DnsResolutionFailed => {
+            "verify host DNS resolution or configure `network.upstream_proxy` for split-horizon networks"
+        }
+        ProxyDenialReason::MalformedTarget
+        | ProxyDenialReason::AuthRequired
+        | ProxyDenialReason::ConcurrencyLimit => {
+            "inspect `yunta check --config` and gateway configuration"
+        }
+    }
+}
+
+fn is_benign_mode_a_sentinel_line(
+    line_lower: &str,
+    runner_kind: yunta_providers::declaration::ProviderKind,
+    load_person_config: bool,
+) -> bool {
+    if line_lower.contains("failed to install system skills") {
+        return true;
+    }
+    if runner_kind == yunta_providers::declaration::ProviderKind::Codex
+        && !load_person_config
+        && line_lower.contains("/ch/")
+    {
+        return [
+            "skills",
+            "rules",
+            "plugins",
+            "memories",
+            "agents",
+            "hooks",
+            ".env",
+            "hooks.json",
+            "agents.md",
+            "agents.override.md",
+            "config.toml",
+        ]
+        .iter()
+        .any(|sentinel| line_lower.contains(sentinel));
+    }
+    false
+}
+
+fn contains_ascii_token(haystack: &str, token: &str) -> bool {
+    haystack
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .any(|tok| tok == token)
+}
+
+fn has_provider_or_gateway_proxy_failure(
+    proxy_stats: Option<&yunta_sandbox::proxy::ProxyStats>,
+    provider_or_gateway_hosts: &BTreeSet<String>,
+) -> bool {
+    proxy_stats.is_some_and(|stats| {
+        stats
+            .denied_targets
+            .iter()
+            .any(|d| is_relevant_provider_denial(d, provider_or_gateway_hosts))
+    })
+}
+
+/// Appends cumulative, actionable failure attribution hints (egress proxy denials/connect
+/// failures, corporate TLS inspection, and sandbox permission errors) to `base_detail`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn attribute_session_failure(
+    base_detail: &str,
+    proxy_stats: Option<&yunta_sandbox::proxy::ProxyStats>,
+    provider_or_gateway_hosts: &BTreeSet<String>,
+    runner_kind: yunta_providers::declaration::ProviderKind,
+    load_person_config: bool,
+    has_ca_bundle: bool,
+    has_upstream_proxy: bool,
+    is_remote: bool,
+) -> String {
+    let mut hints: Vec<String> = Vec::new();
+
+    // 1. Provider/gateway proxy denials, provider connect failures, and global upstream proxy errors.
+    if let Some(stats) = proxy_stats {
+        let relevant: Vec<&yunta_sandbox::proxy::ProxyDenial> = stats
+            .denied_targets
+            .iter()
+            .filter(|d| is_relevant_provider_denial(d, provider_or_gateway_hosts))
+            .take(MAX_ATTRIBUTED_PROXY_DENIALS)
+            .collect();
+        if let Some(first) = relevant.first() {
+            let formatted: Vec<String> = relevant
+                .iter()
+                .map(|d| {
+                    let target = match d.host.as_deref() {
+                        Some(host) if is_remote && is_private_or_loopback_host(host) => {
+                            "<private-endpoint>".to_string()
+                        }
+                        Some(host) => match d.port {
+                            Some(port) => format!("{host}:{port}"),
+                            None => host.to_string(),
+                        },
+                        None => "<unknown-target>".to_string(),
+                    };
+                    format!("{target} ({})", proxy_denial_reason_label(d.reason))
+                })
+                .collect();
+            let fix = proxy_denial_fix(first.reason, has_upstream_proxy);
+            hints.push(format!(
+                "Egress proxy recorded: {} ({fix}).",
+                formatted.join(", ")
+            ));
+        }
+    }
+
+    // 2. Corporate TLS inspection without a configured CA bundle.
+    if !has_ca_bundle {
+        let lower = base_detail.to_ascii_lowercase();
+        let tls_markers = [
+            "unknown issuer",
+            "unable to get local issuer certificate",
+            "self signed certificate",
+            "self_signed_cert_in_chain",
+            "certificate verify failed",
+            "x509:",
+        ];
+        if tls_markers.iter().any(|m| lower.contains(m)) {
+            hints.push(
+                "Corporate TLS inspection detected without a configured root CA; set `network.ca_bundle` (or `gateways.<id>.ca_bundle`) in machine, organization, or person config."
+                    .to_string(),
+            );
+        }
+    }
+
+    // 3. Sandbox EPERM/EACCES matching exact closing parens while ignoring benign Mode A sentinel stderr.
+    let has_sandbox_eperm = base_detail.lines().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        if is_benign_mode_a_sentinel_line(&lower, runner_kind, load_person_config) {
+            return false;
+        }
+        lower.contains("(os error 1)")
+            || lower.contains("(os error 13)")
+            || lower.contains("operation not permitted")
+            || contains_ascii_token(line, "EPERM")
+            || contains_ascii_token(line, "EACCES")
+    });
+    if has_sandbox_eperm {
+        hints.push(
+            "Sandbox denied filesystem or IPC access; run `yunta doctor` and `yunta check --config` to inspect confinement or `permissions.read.deny` conflicts."
+                .to_string(),
+        );
+    }
+
+    if hints.is_empty() {
+        base_detail.to_string()
+    } else {
+        format!("{base_detail}. {}", hints.join(" "))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn enrich_session_failure_cause(
+    cause: &mut DomainSessionFailureCause,
+    redactor: &yunta_sandbox::env::SecretRedactor,
+    proxy_stats: Option<&yunta_sandbox::proxy::ProxyStats>,
+    provider_or_gateway_hosts: &BTreeSet<String>,
+    runner_kind: yunta_providers::declaration::ProviderKind,
+    load_person_config: bool,
+    has_ca_bundle: bool,
+    has_upstream_proxy: bool,
+    is_remote: bool,
+) {
+    match cause {
+        DomainSessionFailureCause::RefusedFinal { detail } => {
+            let redacted = redactor.redact(detail);
+            *detail = attribute_session_failure(
+                &redacted,
+                proxy_stats,
+                provider_or_gateway_hosts,
+                runner_kind,
+                load_person_config,
+                has_ca_bundle,
+                has_upstream_proxy,
+                is_remote,
+            );
+        }
+        DomainSessionFailureCause::Died
+        | DomainSessionFailureCause::Silent
+        | DomainSessionFailureCause::Unreachable
+            if has_provider_or_gateway_proxy_failure(proxy_stats, provider_or_gateway_hosts) =>
+        {
+            let base = match cause {
+                DomainSessionFailureCause::Died => "provider process exited",
+                DomainSessionFailureCause::Silent => "provider stopped responding",
+                DomainSessionFailureCause::Unreachable => "provider unreachable",
+                _ => unreachable!(),
+            };
+            let detail = attribute_session_failure(
+                base,
+                proxy_stats,
+                provider_or_gateway_hosts,
+                runner_kind,
+                load_person_config,
+                has_ca_bundle,
+                has_upstream_proxy,
+                is_remote,
+            );
+            *cause = DomainSessionFailureCause::RefusedFinal { detail };
+        }
+        _ => {}
     }
 }
 
@@ -3146,6 +3443,48 @@ async fn run_assigned_session(
                 redaction_patterns,
             );
             let proxy_ep = proxy.as_ref().map(|p| p.endpoint().clone());
+            let mut provider_or_gateway_hosts: BTreeSet<String> = effective_declaration
+                .hosts
+                .iter()
+                .map(|h| normalize_host_for_attribution(h))
+                .filter(|h| !h.is_empty())
+                .collect();
+            if let Some(builtin) = effective_declaration.builtin {
+                for h in builtin.profile().hosts {
+                    let norm = normalize_host_for_attribution(h);
+                    if !norm.is_empty() {
+                        provider_or_gateway_hosts.insert(norm);
+                    }
+                }
+            }
+            if let Some(ref ext_gw) = external_gateway {
+                let norm = normalize_host_for_attribution(&ext_gw.parsed_url.host);
+                if !norm.is_empty() {
+                    provider_or_gateway_hosts.insert(norm);
+                }
+            }
+            if let Some((ref gw_url, _, _)) = gateway_cred {
+                if let Ok(parsed) = url::Url::parse(gw_url) {
+                    if let Some(host) = parsed.host_str() {
+                        let norm = normalize_host_for_attribution(host);
+                        if !norm.is_empty() {
+                            provider_or_gateway_hosts.insert(norm);
+                        }
+                    }
+                }
+            }
+            for (h, _) in extra_private_endpoints
+                .iter()
+                .chain(external_non_loopback_private_endpoints.iter())
+                .chain(extra_public_endpoints.iter())
+            {
+                let norm = normalize_host_for_attribution(h);
+                if !norm.is_empty() {
+                    provider_or_gateway_hosts.insert(norm);
+                }
+            }
+            let has_ca_bundle = staged_ca_bundle.is_some();
+            let has_upstream_proxy = proxy_config.upstream_proxy.is_some();
 
             // Bind pinned loopback gateway endpoint (and host-side LoopbackBridge on Linux bwrap).
             let mut pinned_loopback: Vec<yunta_sandbox::confinement::PinnedLoopbackEndpoint> =
@@ -3462,9 +3801,11 @@ async fn run_assigned_session(
                     continue;
                 }
                 Err(err) => {
-                    if let Some(p) = proxy {
-                        p.close().await;
-                    }
+                    let proxy_stats = if let Some(p) = proxy {
+                        Some(p.close().await)
+                    } else {
+                        None
+                    };
                     #[cfg(unix)]
                     for b in loopback_bridges {
                         b.close().await;
@@ -3473,10 +3814,20 @@ async fn run_assigned_session(
                     if engine.is_shutting_down() {
                         return Ok(VisitOutcome::Parked);
                     }
+                    let raw_detail = session_redactor
+                        .redact(&format!("failed to open `{}` session: {err}", runner.name));
+                    let detail = attribute_session_failure(
+                        &raw_detail,
+                        proxy_stats.as_ref(),
+                        &provider_or_gateway_hosts,
+                        runner.kind,
+                        inv.load_person_config,
+                        has_ca_bundle,
+                        has_upstream_proxy,
+                        engine.is_remote_mode(),
+                    );
                     return Ok(VisitOutcome::Failed(Failure::Session {
-                        cause: DomainSessionFailureCause::RefusedFinal {
-                            detail: format!("failed to open `{}` session: {err}", runner.name),
-                        },
+                        cause: DomainSessionFailureCause::RefusedFinal { detail },
                     }));
                 }
             };
@@ -3808,11 +4159,26 @@ async fn run_assigned_session(
             } else {
                 None
             };
-            if !open
+            let session_redactor = open.redactor.clone();
+            let (committed, proxy_stats) = open
                 .close_with_evidence(engine, close_reason, evidence)
-                .await?
-            {
+                .await?;
+            if !committed {
                 return Ok(VisitOutcome::Parked);
+            }
+            let mut session_result = session_result;
+            if let VisitOutcome::Failed(Failure::Session { ref mut cause }) = session_result {
+                enrich_session_failure_cause(
+                    cause,
+                    &session_redactor,
+                    proxy_stats.as_ref(),
+                    &provider_or_gateway_hosts,
+                    runner.kind,
+                    inv.load_person_config,
+                    has_ca_bundle,
+                    has_upstream_proxy,
+                    engine.is_remote_mode(),
+                );
             }
 
             return Ok(session_result);
@@ -4018,5 +4384,152 @@ mod tests {
             vec![instruction],
         ));
         assert!(undelivered_messages(&first, &node, None, Some(&owner)).is_empty());
+    }
+
+    #[test]
+    fn attribute_session_failure_handles_proxy_tls_sandbox_and_third_party_non_promotion() {
+        use yunta_providers::declaration::ProviderKind;
+        use yunta_sandbox::proxy::{ProxyDenial, ProxyDenialReason, ProxyStats};
+
+        let provider_hosts = BTreeSet::from(["api.openai.com".into(), "gw.corp.internal".into()]);
+        let redactor = yunta_sandbox::env::SecretRedactor::new(["sk-top-secret".into()]);
+
+        // 1. Unrelated third-party curl HostNotAllowed or UpstreamConnectFailed does NOT promote Died.
+        let third_party_stats = ProxyStats {
+            bytes_by_host: BTreeMap::new(),
+            denied_requests: 1,
+            denied_targets: vec![
+                ProxyDenial {
+                    host: Some("random-third-party.example".into()),
+                    port: Some(443),
+                    reason: ProxyDenialReason::HostNotAllowed,
+                },
+                ProxyDenial {
+                    host: Some("down-third-party.example".into()),
+                    port: Some(443),
+                    reason: ProxyDenialReason::UpstreamConnectFailed,
+                },
+            ],
+        };
+        let mut died = DomainSessionFailureCause::Died;
+        enrich_session_failure_cause(
+            &mut died,
+            &redactor,
+            Some(&third_party_stats),
+            &provider_hosts,
+            ProviderKind::Codex,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(died, DomainSessionFailureCause::Died);
+
+        // 2. Provider host UpstreamConnectFailed promotes Died -> RefusedFinal and suggests upstream_proxy.
+        let provider_down = ProxyStats {
+            bytes_by_host: BTreeMap::new(),
+            denied_requests: 0,
+            denied_targets: vec![ProxyDenial {
+                host: Some("api.openai.com".into()),
+                port: Some(443),
+                reason: ProxyDenialReason::UpstreamConnectFailed,
+            }],
+        };
+        let mut silent = DomainSessionFailureCause::Silent;
+        enrich_session_failure_cause(
+            &mut silent,
+            &redactor,
+            Some(&provider_down),
+            &provider_hosts,
+            ProviderKind::Codex,
+            false,
+            false,
+            false,
+            false,
+        );
+        match silent {
+            DomainSessionFailureCause::RefusedFinal { detail } => {
+                assert!(detail.contains("api.openai.com:443 (upstream_connect_failed)"));
+                assert!(detail.contains("network.upstream_proxy"));
+            }
+            other => panic!("expected RefusedFinal promotion, got {other:?}"),
+        }
+
+        // 3. Global UpstreamProxyError promotes Unreachable -> RefusedFinal and redacts private host remotely.
+        let upstream_err = ProxyStats {
+            bytes_by_host: BTreeMap::new(),
+            denied_requests: 0,
+            denied_targets: vec![ProxyDenial {
+                host: Some("gw.corp.internal".into()),
+                port: Some(8443),
+                reason: ProxyDenialReason::UpstreamProxyError,
+            }],
+        };
+        let mut unreachable = DomainSessionFailureCause::Unreachable;
+        enrich_session_failure_cause(
+            &mut unreachable,
+            &redactor,
+            Some(&upstream_err),
+            &provider_hosts,
+            ProviderKind::Codex,
+            false,
+            false,
+            true,
+            true,
+        );
+        match unreachable {
+            DomainSessionFailureCause::RefusedFinal { detail } => {
+                assert!(detail.contains("<private-endpoint> (upstream_proxy_error)"));
+                assert!(!detail.contains("gw.corp.internal"));
+                assert!(!detail.contains("8443"));
+            }
+            other => panic!("expected RefusedFinal promotion, got {other:?}"),
+        }
+
+        // 4. Linux network errors `(os error 111)` and benign Mode A sentinel stderr do NOT trigger
+        //    sandbox EPERM attribution, while real `(os error 1)` + TLS issuer error DO cumulatively.
+        let conn_refused = attribute_session_failure(
+            "Connection refused (os error 111)",
+            None,
+            &provider_hosts,
+            ProviderKind::Codex,
+            false,
+            true,
+            false,
+            false,
+        );
+        assert!(
+            !conn_refused.contains("Sandbox denied"),
+            "os error 111 must not trigger EPERM hint: {conn_refused}"
+        );
+
+        let benign_mode_a = attribute_session_failure(
+            "ERROR codex_core::skills: failed to install system skills: Permission denied (os error 13)",
+            None,
+            &provider_hosts,
+            ProviderKind::Codex,
+            false,
+            true,
+            false,
+            false,
+        );
+        assert!(
+            !benign_mode_a.contains("Sandbox denied"),
+            "benign Mode A skills stderr must not trigger EPERM hint: {benign_mode_a}"
+        );
+
+        let cumulative = attribute_session_failure(
+            "x509: certificate signed by unknown issuer; failed reading config: Operation not permitted (os error 1)",
+            Some(&provider_down),
+            &provider_hosts,
+            ProviderKind::Codex,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert!(cumulative.contains("Egress proxy recorded:"));
+        assert!(cumulative.contains("network.ca_bundle"));
+        assert!(cumulative.contains("Sandbox denied filesystem or IPC access"));
     }
 }
