@@ -39,13 +39,39 @@ pub const YUNTA_ENV_NAMES: EnvNames = EnvNames::new(
     "YUNTA_MOTION",
 );
 
-/// Measured TTY status and terminal column width for stdout and stderr.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+fn read_process_env(key: &str) -> Option<String> {
+    std::env::var(key).ok()
+}
+
+/// Measured TTY status, terminal column width, and optional shell environment lookup.
+#[derive(Clone, Copy)]
 pub struct StreamContext {
     pub stdout_tty: bool,
     pub stderr_tty: bool,
     pub measured_columns: Option<usize>,
+    pub(crate) env_lookup: Option<fn(&str) -> Option<String>>,
 }
+
+impl std::fmt::Debug for StreamContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamContext")
+            .field("stdout_tty", &self.stdout_tty)
+            .field("stderr_tty", &self.stderr_tty)
+            .field("measured_columns", &self.measured_columns)
+            .field("has_env_lookup", &self.env_lookup.is_some())
+            .finish()
+    }
+}
+
+impl PartialEq for StreamContext {
+    fn eq(&self, other: &Self) -> bool {
+        self.stdout_tty == other.stdout_tty
+            && self.stderr_tty == other.stderr_tty
+            && self.measured_columns == other.measured_columns
+    }
+}
+
+impl Eq for StreamContext {}
 
 impl StreamContext {
     /// Probes real process stdout/stderr TTY state and terminal column width.
@@ -65,17 +91,32 @@ impl StreamContext {
             stdout_tty,
             stderr_tty,
             measured_columns,
+            env_lookup: Some(read_process_env),
         }
     }
 
-    /// Non-interactive stream context for deterministic unit tests.
+    /// Non-interactive stream context for deterministic unit tests (does not read ambient shell env).
     #[must_use]
     pub const fn non_tty() -> Self {
         Self {
             stdout_tty: false,
             stderr_tty: false,
             measured_columns: None,
+            env_lookup: None,
         }
+    }
+
+    /// Overrides the shell environment lookup (used by deterministic tests for proxy advisories).
+    #[must_use]
+    pub const fn with_env_lookup(mut self, lookup: fn(&str) -> Option<String>) -> Self {
+        self.env_lookup = Some(lookup);
+        self
+    }
+
+    /// Reads an ambient shell environment variable through the configured lookup, if any.
+    #[must_use]
+    pub(crate) fn env_var(self, key: &str) -> Option<String> {
+        self.env_lookup.and_then(|lookup| lookup(key))
     }
 
     /// Computes `(stdout_style, stderr_style)` honoring `color` and environment variables.
@@ -1793,6 +1834,7 @@ mod box_run_exit_tests {
             stdout_tty: false,
             stderr_tty: false,
             measured_columns: Some(80),
+            env_lookup: None,
         };
         let signaled = format_method_output(
             Method::BoxRun,

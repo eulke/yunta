@@ -56,7 +56,7 @@ const SHORT_HASH_HEX_LEN: usize = 12;
 /// 256 KiB read cap bounds daemon-private `.meta.json` sidecar deserialization.
 const MAX_POOL_META_BYTES: u64 = 256 * 1024;
 
-/// Five read-only sentinel regular files pre-created inside every Mode A `CODEX_HOME` bucket
+/// Four read-only sentinel regular files pre-created inside every Mode A `CODEX_HOME` bucket
 /// (excluding `config.toml`, which receives the projected TOML text).
 const MODE_A_EMPTY_SENTINEL_FILES: &[&str] =
     &[".env", "AGENTS.md", "AGENTS.override.md", "hooks.json"];
@@ -314,6 +314,8 @@ impl CodexHomePreparation {
         &self,
         host_home: &Path,
         config: &Config,
+        strip_keychain: bool,
+        has_gateway: bool,
     ) -> PreparedCodexHome {
         let host_codex = host_home.join(".codex");
         let canon_host_codex = super::confinement::canonicalize_with_existing_ancestor(&host_codex);
@@ -373,7 +375,24 @@ impl CodexHomePreparation {
                 plan.readable.push(host_codex.clone());
                 plan.readable.push(canon_host_codex.clone());
                 let keychains = host_home.join("Library/Keychains");
-                if keychains.exists()
+                let canon_keychains =
+                    super::confinement::canonicalize_with_existing_ancestor(&keychains);
+                if strip_keychain || has_gateway {
+                    let sec_plist = host_home.join("Library/Preferences/com.apple.security.plist");
+                    let canon_sec_plist =
+                        super::confinement::canonicalize_with_existing_ancestor(&sec_plist);
+                    push_unique(&mut plan.unreadable, keychains);
+                    push_unique(&mut plan.unreadable, canon_keychains);
+                    push_unique(&mut plan.unreadable, sec_plist);
+                    push_unique(&mut plan.unreadable, canon_sec_plist);
+                    let host_auth = host_codex.join("auth.json");
+                    let canon_host_auth =
+                        super::confinement::canonicalize_with_existing_ancestor(&host_auth);
+                    push_unique(&mut plan.unreadable, host_auth.clone());
+                    push_unique(&mut plan.unreadable, canon_host_auth.clone());
+                    push_unique(&mut plan.protected, host_auth);
+                    push_unique(&mut plan.protected, canon_host_auth);
+                } else if keychains.exists()
                     && !super::gateway::matches_read_deny(
                         &keychains,
                         &config.permissions.read_deny,
@@ -453,6 +472,106 @@ pub fn resolve_trusted_codex_api_key_from_session(
         .map(str::to_string)
 }
 
+/// Passive (no `exec:` spawning) readiness outcome for a trusted non-gateway provider API key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PassiveApiKeyCheck {
+    /// Neither trusted `env:` nor trusted `secrets:` declares any of the target API-key names.
+    NotConfigured,
+    /// A trusted `env:` literal or passive `SecretSource::Env` / `SecretSource::File` resolved non-empty.
+    Resolved(String),
+    /// A trusted `SecretSource::Exec` is declared; passive probes defer execution to runtime.
+    DeferredExec,
+    /// A trusted `secrets:` entry is declared for one of the target keys, but its source is
+    /// missing, unset, unreadable, or empty (and no literal `env:` fallback is set).
+    Unresolved(String),
+}
+
+/// Evaluates trusted non-gateway provider API key configuration passively (without spawning
+/// `SecretSource::Exec` helpers or trusting `ConfigScope::Project`).
+#[must_use]
+pub fn probe_trusted_provider_api_key_passive(
+    trusted_cfg: &Config,
+    pcfg: Option<&ProviderConfig>,
+    key_names: &[&str],
+) -> PassiveApiKeyCheck {
+    let Some(pcfg) = pcfg else {
+        return PassiveApiKeyCheck::NotConfigured;
+    };
+    if pcfg.source_scope == Some(ConfigScope::Project) {
+        return PassiveApiKeyCheck::NotConfigured;
+    }
+
+    let mut saw_exec = false;
+    let mut unresolved_reason: Option<String> = None;
+
+    for &key in key_names {
+        if let Some(secret_name) = pcfg.secrets.iter().find(|s| s.as_str() == key) {
+            match trusted_cfg.secrets.get(secret_name) {
+                Some(SecretSource::Env(var)) => match std::env::var(var) {
+                    Ok(val) if !val.trim().is_empty() => {
+                        return PassiveApiKeyCheck::Resolved(val.trim().to_string());
+                    }
+                    _ => {
+                        unresolved_reason.get_or_insert_with(|| {
+                            format!("secret `{key}` environment variable `{var}` is unset or empty")
+                        });
+                    }
+                },
+                Some(SecretSource::File(raw_path)) => {
+                    let host_home = super::confinement::host_home_dir();
+                    let expanded = super::confinement::expand_home_path(raw_path, &host_home);
+                    let resolved = std::fs::canonicalize(&expanded).ok().and_then(|canon| {
+                        let file =
+                            yunta_sandbox::confinement::open_nofollow_regular_file(&canon).ok()?;
+                        let mut buf = Vec::new();
+                        if file
+                            .take(super::gateway::GATEWAY_SOURCE_MAX_BYTES as u64 + 1)
+                            .read_to_end(&mut buf)
+                            .is_ok()
+                            && buf.len() <= super::gateway::GATEWAY_SOURCE_MAX_BYTES
+                        {
+                            let text = String::from_utf8_lossy(&buf).trim().to_string();
+                            (!text.is_empty()).then_some(text)
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(val) = resolved {
+                        return PassiveApiKeyCheck::Resolved(val);
+                    }
+                    unresolved_reason.get_or_insert_with(|| {
+                        format!("secret `{key}` file source is missing, unreadable, or empty")
+                    });
+                }
+                Some(SecretSource::Exec(_)) => {
+                    saw_exec = true;
+                }
+                None => {
+                    unresolved_reason.get_or_insert_with(|| {
+                        format!("secret `{key}` is referenced by provider config but not defined under `secrets:`")
+                    });
+                }
+            }
+        }
+        if let Some(val) = pcfg
+            .env
+            .get(key)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            return PassiveApiKeyCheck::Resolved(val.to_string());
+        }
+    }
+
+    if saw_exec {
+        PassiveApiKeyCheck::DeferredExec
+    } else if let Some(reason) = unresolved_reason {
+        PassiveApiKeyCheck::Unresolved(reason)
+    } else {
+        PassiveApiKeyCheck::NotConfigured
+    }
+}
+
 /// Resolves a trusted non-gateway `OPENAI_API_KEY` for passive discovery without ever executing
 /// `SecretSource::Exec` helpers or reading project-layer config.
 #[must_use]
@@ -460,54 +579,10 @@ pub fn resolve_trusted_codex_api_key_passive(
     trusted_cfg: &Config,
     pcfg: Option<&ProviderConfig>,
 ) -> Option<String> {
-    let pcfg = pcfg?;
-    if pcfg.source_scope == Some(ConfigScope::Project) {
-        return None;
+    match probe_trusted_provider_api_key_passive(trusted_cfg, pcfg, &["OPENAI_API_KEY"]) {
+        PassiveApiKeyCheck::Resolved(val) => Some(val),
+        _ => None,
     }
-    if let Some(secret_name) = pcfg.secrets.iter().find(|s| s.as_str() == "OPENAI_API_KEY") {
-        if let Some(source) = trusted_cfg.secrets.get(secret_name) {
-            match source {
-                SecretSource::Env(var) => {
-                    if let Ok(val) = std::env::var(var) {
-                        let trimmed = val.trim();
-                        if !trimmed.is_empty() {
-                            return Some(trimmed.to_string());
-                        }
-                    }
-                }
-                SecretSource::File(raw_path) => {
-                    let host_home = super::confinement::host_home_dir();
-                    let expanded = super::confinement::expand_home_path(raw_path, &host_home);
-                    if let Ok(canon) = std::fs::canonicalize(&expanded) {
-                        if let Ok(file) =
-                            yunta_sandbox::confinement::open_nofollow_regular_file(&canon)
-                        {
-                            let mut buf = Vec::new();
-                            if file
-                                .take(super::gateway::GATEWAY_SOURCE_MAX_BYTES as u64 + 1)
-                                .read_to_end(&mut buf)
-                                .is_ok()
-                                && buf.len() <= super::gateway::GATEWAY_SOURCE_MAX_BYTES
-                            {
-                                let text = String::from_utf8_lossy(&buf).trim().to_string();
-                                if !text.is_empty() {
-                                    return Some(text);
-                                }
-                            }
-                        }
-                    }
-                }
-                SecretSource::Exec(_) => {
-                    // Passive discovery never spawns arbitrary `exec:` secret helpers.
-                }
-            }
-        }
-    }
-    pcfg.env
-        .get("OPENAI_API_KEY")
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
 }
 
 /// Pure Mode A vs Mode B decision predicate (used identically by sessions, discovery, probes,
@@ -788,6 +863,55 @@ fn try_lock_file_once(path: &Path, is_pool: bool) -> std::io::Result<Option<std:
     }))
 }
 
+fn ensure_pool_lock_file_nofollow(path: &Path) -> std::io::Result<()> {
+    let mut last_err = None;
+    for _ in 0..MAX_LOCK_RECREATE_ATTEMPTS {
+        match open_lock_file_nofollow(path) {
+            Ok(_file) => return Ok(()),
+            Err(err) if is_rogue_lock_error(&err) => {
+                remove_path_if_exists(path);
+                last_err = Some(err);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "lock path is not a regular file",
+        )
+    }))
+}
+
+fn is_readonly_host_error(err: &std::io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        if let Some(code) = err.raw_os_error() {
+            if code == nix::errno::Errno::EROFS as i32
+                || code == nix::errno::Errno::EACCES as i32
+                || code == nix::errno::Errno::EPERM as i32
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn host_read_only_diverged_detail() -> String {
+    "Host `~/.codex/auth.json` is read-only or symlinked; Yunta preserved the rotated Codex OAuth token in its daemon pool, so host `~/.codex/auth.json` may now be stale.".to_string()
+}
+
+fn is_real_dir_nofollow(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_dir())
+}
+
 fn is_rogue_lock_error(err: &std::io::Error) -> bool {
     if err.kind() == std::io::ErrorKind::InvalidInput {
         return true;
@@ -997,7 +1121,7 @@ impl CodexAuthLease {
         // Flip `released` strictly when we actually perform the decrement inside the held guard.
         self.released.store(true, Ordering::Release);
         let remaining = unregister_and_decrement(&entry, self.run_id.as_ref(), &self.bucket_dir);
-        if remaining == 0 && outcome.allows_zero_lease_cleanup() {
+        if remaining == 0 && guard.is_some() && outcome.allows_zero_lease_cleanup() {
             let entry_c = Arc::clone(&entry);
             // best-effort: clean pool credentials at rest while holding OwnedMutexGuard.
             let _ = tokio::task::spawn_blocking(move || {
@@ -1032,7 +1156,7 @@ impl Drop for CodexAuthLease {
                     .reconcile_pool_with_guard(Arc::clone(&entry), guard)
                     .await;
                 let remaining = unregister_and_decrement(&entry, run_id.as_ref(), &bucket_dir);
-                if remaining == 0 && outcome.allows_zero_lease_cleanup() {
+                if remaining == 0 && guard.is_some() && outcome.allows_zero_lease_cleanup() {
                     let entry_c = Arc::clone(&entry);
                     // best-effort: unlink pool credentials at rest under OwnedMutexGuard.
                     let _ = tokio::task::spawn_blocking(move || {
@@ -1190,7 +1314,7 @@ impl CodexAuthPoolRegistry {
             let raw_p = entry.host_auth_raw.clone();
             let canon_p = entry.host_auth_canon.clone();
             let meta_p = entry.meta_path.clone();
-            let (g, (meta_exists, writeback_now)) = tokio::task::spawn_blocking(move || {
+            let (g, (meta_exists, mut writeback_now)) = tokio::task::spawn_blocking(move || {
                 let exists = meta_p.exists();
                 let eligible = evaluate_writeback_eligible(&raw_p, &canon_p);
                 (guard, (exists, eligible))
@@ -1275,7 +1399,12 @@ impl CodexAuthPoolRegistry {
                     {
                         Ok(Some(pair)) => Some(pair),
                         Ok(None) => return Ok(None),
-                        Err(_) => None,
+                        Err(err) => {
+                            if is_readonly_host_error(&err) {
+                                writeback_now = false;
+                            }
+                            None
+                        }
                     }
                 } else {
                     None
@@ -1375,9 +1504,10 @@ impl CodexAuthPoolRegistry {
         let pool_c = canon_pool_dir.clone();
         let (g, link_res) = tokio::task::spawn_blocking(move || {
             let res = (|| -> std::io::Result<()> {
-                // Ensure pool lock files exist before symlinking.
-                drop(open_lock_file_nofollow(&pool_c.join("auth.lock"))?);
-                drop(open_lock_file_nofollow(&pool_c.join("auth.json.lock"))?);
+                // Ensure pool lock files exist as regular 0600 files (recovering from any rogue
+                // non-regular symlink/dir entry inside the daemon-owned pool directory).
+                ensure_pool_lock_file_nofollow(&pool_c.join("auth.lock"))?;
+                ensure_pool_lock_file_nofollow(&pool_c.join("auth.json.lock"))?;
                 for name in ["auth.json", "auth.lock", "auth.json.lock"] {
                     atomic_symlink_file(&bucket_c, &bucket_c.join(name), &pool_c.join(name))?;
                 }
@@ -1683,7 +1813,7 @@ impl CodexAuthPoolRegistry {
                         })
                         .await
                         else {
-                            return (None, outcome);
+                            return (None, ReconcileOutcome::Deferred);
                         };
                         guard = g;
                     }
@@ -1907,17 +2037,29 @@ fn phase2_host_reconcile_sync(
                 set_diverged: None,
             };
         }
-        if host_hash != meta.pre_hash && pool.hash == meta.pre_hash {
+        if host_hash != meta.pre_hash {
             let switched = host_identity.as_deref() != Some(meta.pre_identity_digest.as_str());
-            return Phase2Decision::PullHostToPool {
-                host_bytes,
-                host_hash,
-                host_identity_digest: host_identity,
-                conflict_detail: switched.then(|| {
-                    "Host Codex login changed while a session was open; updated pool from host auth.json"
-                        .to_string()
-                }),
-            };
+            if pool.hash == meta.pre_hash || switched || host_freshness > pool.freshness_ms {
+                let conflict_detail = if switched {
+                    Some(
+                        "Host Codex login changed while a session was open; updated pool from host auth.json"
+                            .to_string(),
+                    )
+                } else if pool.hash != meta.pre_hash {
+                    Some(
+                        "Host `~/.codex/auth.json` was refreshed more recently than the daemon pool; updated pool from host auth.json"
+                            .to_string(),
+                    )
+                } else {
+                    None
+                };
+                return Phase2Decision::PullHostToPool {
+                    host_bytes,
+                    host_hash,
+                    host_identity_digest: host_identity,
+                    conflict_detail,
+                };
+            }
         }
         if !pool_valid_anti_swap {
             tracing::warn!("codex OAuth pool failed anti-swap check on read-only host path");
@@ -1927,7 +2069,7 @@ fn phase2_host_reconcile_sync(
                 set_diverged: None,
             };
         }
-        let detail = "Host `~/.codex/auth.json` is read-only or symlinked; Yunta preserved the rotated Codex OAuth token in its daemon pool, so host `~/.codex/auth.json` may now be stale.".to_string();
+        let detail = host_read_only_diverged_detail();
         return Phase2Decision::Finished {
             outcome: ReconcileOutcome::HostReadOnlyDiverged {
                 detail: detail.clone(),
@@ -1973,6 +2115,19 @@ fn phase2_host_reconcile_sync(
         };
         if let Err(err) = atomic_write_mode(host_parent, &meta.host_auth_canon, &pool.bytes, 0o600)
         {
+            if is_readonly_host_error(&err) {
+                meta.writeback_eligible = false;
+                // best-effort: downgrade sidecar writeback eligibility on read-only host dir.
+                let _ = write_sidecar_meta(meta_path, &meta);
+                let detail = host_read_only_diverged_detail();
+                return Phase2Decision::Finished {
+                    outcome: ReconcileOutcome::HostReadOnlyDiverged {
+                        detail: detail.clone(),
+                    },
+                    clear_diverged: false,
+                    set_diverged: Some(detail),
+                };
+            }
             tracing::warn!(error = %err, "codex OAuth atomic write-back failed; deferring");
             return Phase2Decision::Finished {
                 outcome: ReconcileOutcome::Deferred,
@@ -2036,6 +2191,19 @@ fn phase2_host_reconcile_sync(
         };
         if let Err(err) = atomic_write_mode(host_parent, &meta.host_auth_canon, &pool.bytes, 0o600)
         {
+            if is_readonly_host_error(&err) {
+                meta.writeback_eligible = false;
+                // best-effort: downgrade sidecar writeback eligibility on read-only host dir.
+                let _ = write_sidecar_meta(meta_path, &meta);
+                let detail = host_read_only_diverged_detail();
+                return Phase2Decision::Finished {
+                    outcome: ReconcileOutcome::HostReadOnlyDiverged {
+                        detail: detail.clone(),
+                    },
+                    clear_diverged: false,
+                    set_diverged: Some(detail),
+                };
+            }
             tracing::warn!(error = %err, "codex OAuth dual-refresh push failed; deferring");
             return Phase2Decision::Finished {
                 outcome: ReconcileOutcome::Deferred,
@@ -2089,11 +2257,7 @@ fn phase3_pull_host_to_pool_sync(
     }
     if let Ok(Some(mut meta)) = read_sidecar_meta(meta_path) {
         meta.pre_hash = host_hash.to_string();
-        if let Some(id) = host_identity_digest {
-            if !id.is_empty() {
-                meta.pre_identity_digest = id.to_string();
-            }
-        }
+        meta.pre_identity_digest = host_identity_digest.unwrap_or_default().to_string();
         // best-effort: persist updated sidecar hash after Phase 3 host-to-pool pull.
         let _ = write_sidecar_meta(meta_path, &meta);
     }
@@ -2138,11 +2302,19 @@ pub fn recover_unsynced_codex_auth_pools(data_dir: &Path) {
     let mut candidate_buckets: Vec<PathBuf> = Vec::new();
     if let Ok(runs) = std::fs::read_dir(data_dir.join("r")) {
         for run_entry in runs.flatten() {
-            let ch_dir = run_entry.path().join("ch");
+            let run_path = run_entry.path();
+            if !is_real_dir_nofollow(&run_path) {
+                continue;
+            }
+            let ch_dir = run_path.join("ch");
+            if !is_real_dir_nofollow(&ch_dir) {
+                continue;
+            }
             if let Ok(buckets) = std::fs::read_dir(&ch_dir) {
                 for b in buckets.flatten() {
-                    if b.path().is_dir() {
-                        candidate_buckets.push(b.path());
+                    let bp = b.path();
+                    if is_real_dir_nofollow(&bp) {
+                        candidate_buckets.push(bp);
                     }
                 }
             }
@@ -2150,10 +2322,14 @@ pub fn recover_unsynced_codex_auth_pools(data_dir: &Path) {
     }
     if let Ok(box_dirs) = std::fs::read_dir(data_dir.join("b")) {
         for b_entry in box_dirs.flatten() {
+            let bp = b_entry.path();
+            if !is_real_dir_nofollow(&bp) {
+                continue;
+            }
             let name = b_entry.file_name();
             if name.to_string_lossy().starts_with('d') {
-                let ch = b_entry.path().join("ch");
-                if ch.is_dir() {
+                let ch = bp.join("ch");
+                if is_real_dir_nofollow(&ch) {
                     candidate_buckets.push(ch);
                 }
             }
@@ -2704,13 +2880,13 @@ pub async fn prepare_codex_home(
                         pool_dir = Some(pd);
                     }
                     None => {
-                        // Lock timeout degraded gracefully to bucket-local 0400 read-only copy.
+                        // Pool acquire degraded gracefully to bucket-local 0400 read-only copy.
                         let auth_path = stage_static_readonly_auth(&canon_bucket, bytes).await?;
                         sentinel_protected_paths.push(auth_path.clone());
                         cleanup_auth_path = Some(auth_path);
                         degraded_events.push((
                             "codex_oauth_readonly_copy".to_string(),
-                            "Codex OAuth auth lock timed out; fell back to a read-only `0400` copy of `~/.codex/auth.json` that cannot persist rotated refresh tokens back to host"
+                            "Codex OAuth auth pool was unavailable; fell back to a read-only `0400` copy of `~/.codex/auth.json` that cannot persist rotated refresh tokens back to host"
                                 .to_string(),
                         ));
                     }
@@ -2720,6 +2896,11 @@ pub async fn prepare_codex_home(
                 let auth_path = stage_static_readonly_auth(&canon_bucket, bytes).await?;
                 sentinel_protected_paths.push(auth_path.clone());
                 cleanup_auth_path = Some(auth_path);
+                degraded_events.push((
+                    "codex_oauth_readonly_copy".to_string(),
+                    "No Codex OAuth auth pool registry was available; using a read-only `0400` copy of `~/.codex/auth.json` that cannot persist rotated refresh tokens back to host"
+                        .to_string(),
+                ));
             }
         } else {
             // Case A2 (static API key / non-rotating / missing identity) OR Case A3 offline (`allow_writeback == false`).
@@ -3058,5 +3239,263 @@ mod tests {
         assert_eq!(std::fs::read(&host_auth2).unwrap(), crashed_rot);
         assert!(!pool_dir2.join("auth.json").exists());
         assert!(!orphan_auth.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn oauth_pool_readonly_diverged_still_pulls_fresher_host_relogin_and_account_switch() {
+        let td = tempfile::tempdir().unwrap();
+        let data_dir = td.path().join("data");
+        let host_codex = td.path().join("home/.codex");
+        let dotfiles = td.path().join("dotfiles");
+        let bucket = data_dir.join("r/01run/ch/b1");
+        for d in [&data_dir, &host_codex, &dotfiles, &bucket] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let dot_auth = dotfiles.join("auth.json");
+        let t1 = make_oauth_json("acct-A", "rt-1", "2026-12-19T10:00:00Z");
+        std::fs::write(&dot_auth, &t1).unwrap();
+        let host_auth = host_codex.join("auth.json");
+        std::os::unix::fs::symlink(&dot_auth, &host_auth).unwrap();
+        let host_canon = std::fs::canonicalize(&host_auth).unwrap();
+
+        let registry = Arc::new(CodexAuthPoolRegistry::with_config(
+            data_dir.clone(),
+            fast_pool_config(),
+        ));
+        let (lease, pool_dir) = registry
+            .acquire_lease(&host_auth, &host_canon, None, &bucket)
+            .await
+            .unwrap()
+            .expect("lease");
+
+        // Pool rotates to T2 -> HostReadOnlyDiverged retains pool & sets diverged warning.
+        let t2 = make_oauth_json("acct-A", "rt-2-pool", "2026-12-19T10:05:00Z");
+        std::fs::write(pool_dir.join("auth.json"), &t2).unwrap();
+        assert!(matches!(
+            lease.reconcile().await,
+            ReconcileOutcome::HostReadOnlyDiverged { .. }
+        ));
+        assert_eq!(registry.diverged_warnings().len(), 1);
+
+        // 1. Operator refreshes host to strictly newer T3 (same account) -> pool pulls T3 and clears warning.
+        let t3 = make_oauth_json("acct-A", "rt-3-host-relogin", "2026-12-19T10:10:00Z");
+        std::fs::write(&dot_auth, &t3).unwrap();
+        assert!(matches!(
+            lease.reconcile().await,
+            ReconcileOutcome::ConflictResolved { .. } | ReconcileOutcome::Pulled
+        ));
+        assert_eq!(std::fs::read(pool_dir.join("auth.json")).unwrap(), t3);
+        assert!(
+            registry.diverged_warnings().is_empty(),
+            "pulling fresher host token must clear diverged warning"
+        );
+
+        // 2. Pool rotates again to T4 -> HostReadOnlyDiverged returns, then operator switches to acct-B
+        //    even with an earlier timestamp -> account switch ALWAYS pulls and clears warning.
+        let t4 = make_oauth_json("acct-A", "rt-4-pool", "2026-12-19T10:20:00Z");
+        std::fs::write(pool_dir.join("auth.json"), &t4).unwrap();
+        assert!(matches!(
+            lease.reconcile().await,
+            ReconcileOutcome::HostReadOnlyDiverged { .. }
+        ));
+        assert_eq!(registry.diverged_warnings().len(), 1);
+
+        let acct_b = make_oauth_json("acct-B", "rt-b-switch", "2026-12-19T10:01:00Z");
+        std::fs::write(&dot_auth, &acct_b).unwrap();
+        assert!(matches!(
+            lease.reconcile().await,
+            ReconcileOutcome::ConflictResolved { .. }
+        ));
+        assert_eq!(std::fs::read(pool_dir.join("auth.json")).unwrap(), acct_b);
+        assert!(
+            registry.diverged_warnings().is_empty(),
+            "account switch pull must clear diverged warning"
+        );
+
+        // Clean release at 0 leases removes pool auth.json because pool == host == acct_b.
+        assert_eq!(lease.release_and_sync().await, ReconcileOutcome::InSync);
+        assert!(!pool_dir.join("auth.json").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn oauth_pool_readonly_host_dir_downgrades_to_host_readonly_diverged_and_recovers_rogue_lock_on_second_acquire(
+    ) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let td = tempfile::tempdir().unwrap();
+        let data_dir = td.path().join("data");
+        let host_codex = td.path().join("home/.codex");
+        let bucket1 = td.path().join("bucket1");
+        let bucket2 = td.path().join("bucket2");
+        let victim = td.path().join("victim.txt");
+        for d in [&data_dir, &host_codex, &bucket1, &bucket2] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(&victim, "untouched").unwrap();
+        let host_auth = host_codex.join("auth.json");
+        let t1 = make_oauth_json("acct-A", "rt-1", "2026-12-19T10:00:00Z");
+        std::fs::write(&host_auth, &t1).unwrap();
+        let host_canon = std::fs::canonicalize(&host_auth).unwrap();
+
+        // Make host `~/.codex` read-only (`0500`) while `auth.json` itself is a regular file.
+        std::fs::set_permissions(&host_codex, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+        let registry = Arc::new(CodexAuthPoolRegistry::with_config(
+            data_dir.clone(),
+            fast_pool_config(),
+        ));
+        let (lease1, pool_dir) = registry
+            .acquire_lease(&host_auth, &host_canon, None, &bucket1)
+            .await
+            .unwrap()
+            .expect("lease1 on 0500 host dir");
+
+        // Replace `pool/auth.lock` with a rogue symlink while lease1 is active; second acquire must
+        // recreate it safely rather than failing with ELOOP.
+        std::fs::remove_file(pool_dir.join("auth.lock")).unwrap();
+        std::os::unix::fs::symlink(&victim, pool_dir.join("auth.lock")).unwrap();
+        let (lease2, _) = registry
+            .acquire_lease(&host_auth, &host_canon, None, &bucket2)
+            .await
+            .unwrap()
+            .expect("lease2 recovers from rogue pool lock symlink");
+        assert!(!std::fs::symlink_metadata(pool_dir.join("auth.lock"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
+
+        // Rotate pool token -> reconcile surfaces HostReadOnlyDiverged (not Deferred).
+        let t2 = make_oauth_json("acct-A", "rt-2", "2026-12-19T10:05:00Z");
+        std::fs::write(pool_dir.join("auth.json"), &t2).unwrap();
+        assert!(matches!(
+            lease1.release_and_sync().await,
+            ReconcileOutcome::HostReadOnlyDiverged { .. }
+        ));
+        assert!(matches!(
+            lease2.release_and_sync().await,
+            ReconcileOutcome::HostReadOnlyDiverged { .. }
+        ));
+        assert_eq!(registry.diverged_warnings().len(), 1);
+
+        // Restore dir permissions so TempDir cleanup succeeds cleanly.
+        std::fs::set_permissions(&host_codex, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn to_prepared_discovery_home_person_mode_hides_auth_and_keychain_under_gateway() {
+        let td = tempfile::tempdir().unwrap();
+        let home = td.path().join("home");
+        let codex_dir = home.join(".codex");
+        let keychains = home.join("Library/Keychains");
+        std::fs::create_dir_all(&codex_dir).unwrap();
+        std::fs::create_dir_all(&keychains).unwrap();
+        std::fs::write(codex_dir.join("auth.json"), r#"{"auth_mode":"chatgpt"}"#).unwrap();
+
+        let prep = CodexHomePreparation {
+            mode: CodexIsolationMode::Person,
+            bucket_dir: None,
+            pre_mcp_overrides: Vec::new(),
+            degraded_events: Vec::new(),
+            auth_lease: None,
+            cleanup_auth_path: None,
+            had_personal_model_provider: false,
+            pool_dir: None,
+            has_packages_dir: false,
+            sentinel_protected_paths: Vec::new(),
+        };
+        let cfg = Config::default();
+
+        // With a gateway or strip_keychain under `loads: person`, Keychains must NOT be readable
+        // and `~/.codex/auth.json` must be unreadable + protected.
+        let gw_plan = prep.to_prepared_discovery_home(&home, &cfg, true, true);
+        assert!(!gw_plan.readable.contains(&keychains));
+        assert!(gw_plan.unreadable.contains(&keychains));
+        assert!(gw_plan.unreadable.contains(&codex_dir.join("auth.json")));
+        assert!(gw_plan.protected.contains(&codex_dir.join("auth.json")));
+
+        // Without gateway/strip_keychain under `loads: person`, Keychains stays readable and auth.json is not hidden.
+        let plain_plan = prep.to_prepared_discovery_home(&home, &cfg, false, false);
+        assert!(plain_plan.readable.contains(&keychains));
+        assert!(!plain_plan.unreadable.contains(&codex_dir.join("auth.json")));
+    }
+
+    #[test]
+    fn passive_provider_api_key_check_rejects_project_scope_and_distinguishes_unresolved_vs_exec() {
+        let td = tempfile::tempdir().unwrap();
+        let secret_file = td.path().join("claude-key.txt");
+        std::fs::write(&secret_file, "sk-ant-from-file\n").unwrap();
+
+        // 1. Project-scoped provider env is ALWAYS ignored (`NotConfigured`).
+        let proj = yunta_domain::config::parse_config(
+            "version: 1\nproviders:\n  claude:\n    cli: claude\n    env:\n      ANTHROPIC_API_KEY: sk-untrusted\n",
+            ConfigScope::Project,
+        )
+        .unwrap()
+        .config;
+        let claude_id = yunta_domain::id::ProviderId::parse("claude").unwrap();
+        assert_eq!(
+            probe_trusted_provider_api_key_passive(
+                &Config::default(),
+                proj.providers.get(&claude_id),
+                &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"],
+            ),
+            PassiveApiKeyCheck::NotConfigured
+        );
+
+        // 2. Trusted `secrets:` with unset env var returns `Unresolved`.
+        let unset_cfg = yunta_domain::config::parse_config(
+            "version: 1\nsecrets:\n  ANTHROPIC_API_KEY:\n    env: YUNTA_DEFINITELY_UNSET_KEY_999\nproviders:\n  claude:\n    cli: claude\n    secrets: [ANTHROPIC_API_KEY]\n",
+            ConfigScope::Organization,
+        )
+        .unwrap()
+        .config;
+        assert!(matches!(
+            probe_trusted_provider_api_key_passive(
+                &unset_cfg,
+                unset_cfg.providers.get(&claude_id),
+                &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"],
+            ),
+            PassiveApiKeyCheck::Unresolved(_)
+        ));
+
+        // 3. Trusted `file:` secret resolves non-empty passively.
+        let file_cfg = yunta_domain::config::parse_config(
+            &format!(
+                "version: 1\nsecrets:\n  ANTHROPIC_API_KEY:\n    file: {}\nproviders:\n  claude:\n    cli: claude\n    secrets: [ANTHROPIC_API_KEY]\n",
+                secret_file.display()
+            ),
+            ConfigScope::Organization,
+        )
+        .unwrap()
+        .config;
+        assert_eq!(
+            probe_trusted_provider_api_key_passive(
+                &file_cfg,
+                file_cfg.providers.get(&claude_id),
+                &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"],
+            ),
+            PassiveApiKeyCheck::Resolved("sk-ant-from-file".to_string())
+        );
+
+        // 4. Trusted `exec:` secret returns `DeferredExec` without spawning.
+        let exec_cfg = yunta_domain::config::parse_config(
+            "version: 1\nsecrets:\n  OPENAI_API_KEY:\n    exec: [/nonexistent/helper]\nproviders:\n  codex:\n    cli: codex\n    secrets: [OPENAI_API_KEY]\n",
+            ConfigScope::Organization,
+        )
+        .unwrap()
+        .config;
+        let codex_id = yunta_domain::id::ProviderId::parse("codex").unwrap();
+        assert_eq!(
+            probe_trusted_provider_api_key_passive(
+                &exec_cfg,
+                exec_cfg.providers.get(&codex_id),
+                &["OPENAI_API_KEY"],
+            ),
+            PassiveApiKeyCheck::DeferredExec
+        );
     }
 }

@@ -1268,16 +1268,19 @@ async fn forward_via_upstream_proxy(
             .next()
             .unwrap_or("")
             .to_string();
-        let status_ok = first_line
-            .split_whitespace()
-            .nth(1)
-            .is_some_and(|code| code.starts_with('2'));
+        let status_code = first_line.split_whitespace().nth(1).unwrap_or("");
+        let status_ok = status_code.starts_with('2');
         if !status_ok {
+            let reason = if status_code == "407" {
+                ProxyDenialReason::UpstreamProxyError
+            } else {
+                ProxyDenialReason::UpstreamConnectFailed
+            };
             record_proxy_failure(
                 &stats,
                 Some(target_host),
                 Some(target_port),
-                ProxyDenialReason::UpstreamProxyError,
+                reason,
                 &shutdown_rx,
             );
             return text_response(StatusCode::BAD_GATEWAY, "upstream CONNECT rejected\n");
@@ -1411,6 +1414,15 @@ async fn forward_via_upstream_proxy(
             return text_response(StatusCode::BAD_GATEWAY, "session proxy closed\n");
         }
     };
+    if upstream_resp.status() == StatusCode::PROXY_AUTHENTICATION_REQUIRED {
+        record_proxy_failure(
+            &stats,
+            Some(target_host),
+            Some(target_port),
+            ProxyDenialReason::UpstreamProxyError,
+            &shutdown_rx,
+        );
+    }
     let (mut resp_parts, resp_body) = upstream_resp.into_parts();
     strip_hop_by_hop_headers(&mut resp_parts.headers);
     let counted_resp_body = CountingBody::new(resp_body, stats, target_host.to_string()).boxed();
@@ -1797,17 +1809,18 @@ fn push_denied_target_locked(
     port: Option<u16>,
     reason: ProxyDenialReason,
 ) {
-    if g.denied_targets.len() >= MAX_RECORDED_PROXY_DENIALS {
-        return;
-    }
     let entry = ProxyDenial {
         host: host.map(str::to_string),
         port,
         reason,
     };
-    if !g.denied_targets.contains(&entry) {
-        g.denied_targets.push(entry);
+    if g.denied_targets.contains(&entry) {
+        return;
     }
+    if g.denied_targets.len() >= MAX_RECORDED_PROXY_DENIALS {
+        g.denied_targets.remove(0);
+    }
+    g.denied_targets.push(entry);
 }
 
 fn record_denied_with_reason(
@@ -2843,7 +2856,7 @@ mod tests {
             reason: ProxyDenialReason::UpstreamConnectFailed,
         }));
 
-        // Cap check at MAX_RECORDED_PROXY_DENIALS.
+        // Cap check at MAX_RECORDED_PROXY_DENIALS with ring eviction keeping most recent entries.
         let mut cap_stats = ProxyStats::default();
         for i in 0..(MAX_RECORDED_PROXY_DENIALS + 5) {
             push_denied_target_locked(
@@ -2854,5 +2867,120 @@ mod tests {
             );
         }
         assert_eq!(cap_stats.denied_targets.len(), MAX_RECORDED_PROXY_DENIALS);
+        assert!(
+            cap_stats.denied_targets.iter().any(|d| d.host.as_deref()
+                == Some(&format!("h{}.example", MAX_RECORDED_PROXY_DENIALS + 4))),
+            "ring buffer must retain the most recent denial after eviction"
+        );
+    }
+
+    #[tokio::test]
+    async fn upstream_proxy_connect_403_is_host_scoped_while_407_is_global_upstream_proxy_error() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        // Mock corporate upstream proxy replying 403 for `blocked-third-party.example` and 407 for
+        // `need-auth.example` (both CONNECT and plain HTTP).
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut sock, _)) = upstream.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let resp = if req.contains("blocked-third-party.example") {
+                    "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"corp\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let cfg = ProxyConfig {
+            token: "tok-up".to_string(),
+            allowed_hosts: BTreeSet::from([
+                "blocked-third-party.example".to_string(),
+                "need-auth.example".to_string(),
+            ]),
+            upstream_proxy: Some(format!("http://{upstream_addr}")),
+            ..ProxyConfig::default()
+        };
+        let proxy = EgressProxy::bind_tcp(cfg).await.unwrap();
+        let ProxyEndpoint::LoopbackTcp { port, .. } = proxy.endpoint() else {
+            panic!("expected loopback TCP endpoint");
+        };
+        let proxy_port = *port;
+
+        let send = |raw: String| async move {
+            let mut s = tokio::net::TcpStream::connect(("127.0.0.1", proxy_port))
+                .await
+                .unwrap();
+            s.write_all(raw.as_bytes()).await.unwrap();
+            let mut buf = vec![0u8; 1024];
+            let n = s.read(&mut buf).await.unwrap();
+            String::from_utf8_lossy(&buf[..n]).into_owned()
+        };
+
+        // 1. CONNECT 403 from upstream proxy -> host-scoped UpstreamConnectFailed (NOT global UpstreamProxyError).
+        let r1 = send(
+            "CONNECT blocked-third-party.example:443 HTTP/1.1\r\nHost: blocked-third-party.example:443\r\nProxy-Authorization: Bearer tok-up\r\nConnection: close\r\n\r\n"
+                .to_string(),
+        )
+        .await;
+        assert!(r1.starts_with("HTTP/1.1 502"), "got: {r1}");
+
+        // 2. CONNECT 407 from upstream proxy -> global UpstreamProxyError.
+        let r2 = send(
+            "CONNECT need-auth.example:443 HTTP/1.1\r\nHost: need-auth.example:443\r\nProxy-Authorization: Bearer tok-up\r\nConnection: close\r\n\r\n"
+                .to_string(),
+        )
+        .await;
+        assert!(r2.starts_with("HTTP/1.1 502"), "got: {r2}");
+
+        // 3. Plain-HTTP 407 from upstream proxy -> global UpstreamProxyError.
+        let r3 = send(
+            "GET http://need-auth.example/health HTTP/1.1\r\nHost: need-auth.example\r\nProxy-Authorization: Bearer tok-up\r\nConnection: close\r\n\r\n"
+                .to_string(),
+        )
+        .await;
+        assert!(r3.starts_with("HTTP/1.1 407"), "got: {r3}");
+
+        let stats = proxy.close().await;
+        let _ = server.await;
+        assert!(
+            stats.denied_targets.contains(&ProxyDenial {
+                host: Some("blocked-third-party.example".into()),
+                port: Some(443),
+                reason: ProxyDenialReason::UpstreamConnectFailed,
+            }),
+            "upstream 403 on CONNECT must record host-scoped UpstreamConnectFailed: {stats:?}"
+        );
+        assert!(
+            !stats
+                .denied_targets
+                .iter()
+                .any(|d| d.host.as_deref() == Some("blocked-third-party.example")
+                    && d.reason == ProxyDenialReason::UpstreamProxyError),
+            "upstream 403 must NOT record global UpstreamProxyError: {stats:?}"
+        );
+        assert!(
+            stats.denied_targets.contains(&ProxyDenial {
+                host: Some("need-auth.example".into()),
+                port: Some(443),
+                reason: ProxyDenialReason::UpstreamProxyError,
+            }),
+            "upstream 407 on CONNECT must record UpstreamProxyError: {stats:?}"
+        );
+        assert!(
+            stats.denied_targets.contains(&ProxyDenial {
+                host: Some("need-auth.example".into()),
+                port: Some(80),
+                reason: ProxyDenialReason::UpstreamProxyError,
+            }),
+            "upstream 407 on plain HTTP must record UpstreamProxyError: {stats:?}"
+        );
     }
 }

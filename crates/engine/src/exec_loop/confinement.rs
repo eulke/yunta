@@ -1478,6 +1478,17 @@ pub fn check_provider_confinement_conflicts(
 
             let mut checked_rels: Vec<&str> = Vec::new();
             for rel in &decl.state {
+                if strip_keychain
+                    && matches!(
+                        rel.as_str(),
+                        ".claude/.credentials.json"
+                            | ".claude.json"
+                            | ".claude.json.tmp.*"
+                            | ".codex/auth.json"
+                    )
+                {
+                    continue;
+                }
                 checked_rels.push(rel.as_str());
             }
             for rel in &decl.readable {
@@ -3047,6 +3058,107 @@ mod tests {
                 .iter()
                 .any(|c| c.path == "~/.codex/config.toml"),
             "expected escaping protected symlink conflict: {sym_conflicts:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_provider_confinement_conflicts_skips_claude_credentials_when_strip_keychain_active() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let td = tempfile::tempdir().unwrap();
+        let home = td.path().join("home");
+        let data_dir = td.path().join("data");
+        let bin_dir = td.path().join("bin");
+        for d in [&home, &data_dir, &bin_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let claude_bin = bin_dir.join("claude");
+        std::fs::write(&claude_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&claude_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut cfg = Config::default();
+        cfg.permissions.read_deny.push("~/.claude.json".into());
+        cfg.permissions
+            .read_deny
+            .push("~/.claude/.credentials.json".into());
+
+        // Built-in gateway (`strip_keychain == true`) strips host Claude credential files, so
+        // denying them in `permissions.read.deny` must produce zero conflicts.
+        let builtin_gw_conflicts = check_provider_confinement_conflicts(
+            &cfg,
+            &[("claude".into(), None)],
+            &home,
+            &data_dir,
+            &bin_dir.to_string_lossy(),
+            &BTreeMap::from([("claude".into(), "http://127.0.0.1:18080".into())]),
+            false,
+            Some(yunta_domain::config::LoadsPolicy::Run),
+        );
+        assert!(
+            builtin_gw_conflicts.is_empty(),
+            "Claude built-in gateway with strip_keychain must not flag denied host credentials: {builtin_gw_conflicts:?}"
+        );
+
+        // External gateway with `auth.strip_keychain: true` (default) also produces zero conflicts.
+        let mut ext_cfg = yunta_domain::config::parse_config(
+            r#"
+version: 1
+permissions:
+  read:
+    deny:
+      - "~/.claude.json"
+      - "~/.claude/.credentials.json"
+secrets:
+  GW_TOK:
+    env: YUNTA_TEST_GW_TOK
+gateways:
+  corp:
+    url: https://gw.example.com
+    auth:
+      secret: GW_TOK
+providers:
+  claude:
+    cli: claude
+    gateway: corp
+"#,
+            yunta_domain::config::ConfigScope::Organization,
+        )
+        .unwrap()
+        .config;
+        let claude_id = yunta_domain::id::ProviderId::parse("claude").unwrap();
+        let claude_pcfg = ext_cfg.providers.get(&claude_id).cloned();
+        let ext_conflicts = check_provider_confinement_conflicts(
+            &ext_cfg,
+            &[("claude".into(), claude_pcfg)],
+            &home,
+            &data_dir,
+            &bin_dir.to_string_lossy(),
+            &BTreeMap::new(),
+            false,
+            Some(yunta_domain::config::LoadsPolicy::Run),
+        );
+        assert!(
+            ext_conflicts.is_empty(),
+            "Claude external gateway with strip_keychain must not flag denied host credentials: {ext_conflicts:?}"
+        );
+
+        // Without any gateway (`strip_keychain == false`), denying `~/.claude.json` MUST still flag a conflict.
+        ext_cfg.providers.clear();
+        ext_cfg.gateways.clear();
+        let no_gw_conflicts = check_provider_confinement_conflicts(
+            &ext_cfg,
+            &[("claude".into(), None)],
+            &home,
+            &data_dir,
+            &bin_dir.to_string_lossy(),
+            &BTreeMap::new(),
+            false,
+            Some(yunta_domain::config::LoadsPolicy::Run),
+        );
+        assert!(
+            no_gw_conflicts.iter().any(|c| c.path == "~/.claude.json"),
+            "Claude without gateway must still report denied ~/.claude.json: {no_gw_conflicts:?}"
         );
     }
 }

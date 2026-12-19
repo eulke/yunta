@@ -6388,8 +6388,12 @@ impl Engine {
                                             }
                                         }
                                         Ok(prep) => {
-                                            let prepared_home =
-                                                prep.to_prepared_discovery_home(&home, &cfg);
+                                            let prepared_home = prep.to_prepared_discovery_home(
+                                                &home,
+                                                &cfg,
+                                                strip_keychain,
+                                                has_gw,
+                                            );
                                             let auth_lease = prep.auth_lease;
                                             let cleanup_auth_path = prep.cleanup_auth_path;
                                             let discovered_res = discover_codex_models_confined(
@@ -9173,7 +9177,7 @@ impl Engine {
         allow_person: bool,
         is_remote: bool,
     ) -> Result<yunta_protocol::methods::ProviderProbeResult, ProtocolError> {
-        use yunta_domain::config::{ConfigScope, LoadsPolicy};
+        use yunta_domain::config::LoadsPolicy;
         use yunta_protocol::methods::{ProviderProbeCheck, ProviderProbeResult};
         use yunta_providers::declaration::ProviderKind;
 
@@ -9593,49 +9597,43 @@ impl Engine {
         };
 
         // Check trusted non-gateway API key presence for Codex and Claude without spawning `exec:`.
-        let codex_api_key_declared = decl.kind == ProviderKind::Codex
-            && pcfg.as_ref().is_some_and(|p| {
-                p.source_scope != Some(ConfigScope::Project)
-                    && (p.secrets.iter().any(|s| s.as_str() == "OPENAI_API_KEY")
-                        || p.env
-                            .get("OPENAI_API_KEY")
-                            .is_some_and(|v| !v.trim().is_empty()))
-            });
-        let claude_api_key_declared = decl.kind == ProviderKind::Claude
-            && pcfg.as_ref().is_some_and(|p| {
-                p.secrets
-                    .iter()
-                    .any(|s| matches!(s.as_str(), "ANTHROPIC_API_KEY" | "ANTHROPIC_AUTH_TOKEN"))
-                    || p.env
-                        .get("ANTHROPIC_API_KEY")
-                        .is_some_and(|v| !v.trim().is_empty())
-                    || p.env
-                        .get("ANTHROPIC_AUTH_TOKEN")
-                        .is_some_and(|v| !v.trim().is_empty())
-            });
-
         let has_any_gateway = builtin_gw_url.is_some() || has_external_gw;
-        let trusted_codex_key = if decl.kind == ProviderKind::Codex
-            && !has_any_gateway
+        let passive_api_key_check = if !has_any_gateway
             && !strip_keychain
-            && codex_api_key_declared
+            && matches!(decl.kind, ProviderKind::Codex | ProviderKind::Claude)
         {
             let tc = trusted_cfg.clone();
             let pc = pcfg.clone();
+            let kind = decl.kind;
             tokio::task::spawn_blocking(move || {
-                crate::exec_loop::codex_home::resolve_trusted_codex_api_key_passive(
+                let keys: &[&str] = match kind {
+                    ProviderKind::Codex => &["OPENAI_API_KEY"],
+                    ProviderKind::Claude => &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"],
+                    ProviderKind::Acp => &[],
+                };
+                crate::exec_loop::codex_home::probe_trusted_provider_api_key_passive(
                     &tc,
                     pc.as_ref(),
+                    keys,
                 )
             })
             .await
-            .ok()
-            .flatten()
+            .unwrap_or(crate::exec_loop::codex_home::PassiveApiKeyCheck::NotConfigured)
         } else {
-            None
+            crate::exec_loop::codex_home::PassiveApiKeyCheck::NotConfigured
         };
-        if let Some(ref k) = trusted_codex_key {
-            redaction_vals.push(k.clone());
+        let trusted_codex_key = match (&decl.kind, &passive_api_key_check) {
+            (
+                ProviderKind::Codex,
+                crate::exec_loop::codex_home::PassiveApiKeyCheck::Resolved(val),
+            ) => Some(val.clone()),
+            _ => None,
+        };
+        if let crate::exec_loop::codex_home::PassiveApiKeyCheck::Resolved(ref val) =
+            passive_api_key_check
+        {
+            redaction_vals.push(val.clone());
+            self.remember_redaction_secrets([val.clone()]);
         }
 
         let mut codex_prep: Option<crate::exec_loop::codex_home::CodexHomePreparation> = None;
@@ -9650,8 +9648,16 @@ impl Engine {
                 .iter()
                 .map(String::as_str)
                 .chain(cfg.network_hosts.iter().map(String::as_str))
+                .chain(
+                    decl.builtin
+                        .into_iter()
+                        .flat_map(|b| b.profile().hosts.iter().copied()),
+                )
             {
-                allowed_exact_hosts.insert(h.to_ascii_lowercase());
+                let norm = crate::exec_loop::gateway::normalize_gateway_host(h);
+                if !norm.is_empty() && !norm.contains('*') {
+                    allowed_exact_hosts.insert(norm);
+                }
             }
             match crate::exec_loop::codex_home::prepare_codex_home(
                 crate::exec_loop::codex_home::PrepareCodexHomeInput {
@@ -9831,7 +9837,11 @@ impl Engine {
                     confinement_opt = Some(conf);
                 }
                 Err(err) => {
-                    conf_errors.push(format!("cannot build session confinement: {err}"));
+                    if is_remote {
+                        conf_errors.push("cannot build session confinement".to_string());
+                    } else {
+                        conf_errors.push(format!("cannot build session confinement: {err}"));
+                    }
                 }
             }
         }
@@ -9942,6 +9952,7 @@ impl Engine {
                             codex_gateway: codex_gw.as_ref(),
                             session_mark: &session_mark,
                             redactor: &redactor,
+                            is_remote,
                         },
                     )
                     .await
@@ -10002,6 +10013,7 @@ impl Engine {
                         &sess_dir,
                         &session_mark,
                         &redactor,
+                        is_remote,
                     )
                     .await;
                     if let Some(b) = res.backend {
@@ -10024,6 +10036,7 @@ impl Engine {
                         &rb.launch_path,
                         &session_mark,
                         &redactor,
+                        is_remote,
                     )
                     .await
                     {
@@ -10146,12 +10159,44 @@ impl Engine {
                 detail: "managed externally (no host credential required)".to_string(),
                 fix: None,
             }
-        } else if codex_api_key_declared || claude_api_key_declared {
+        } else if matches!(
+            passive_api_key_check,
+            crate::exec_loop::codex_home::PassiveApiKeyCheck::Resolved(_)
+        ) {
             ProviderProbeCheck {
                 name: "auth".to_string(),
                 ok: true,
-                detail: "configured via provider env/secrets".to_string(),
+                detail: "configured via trusted provider env/secrets (resolved non-empty)"
+                    .to_string(),
                 fix: None,
+            }
+        } else if matches!(
+            passive_api_key_check,
+            crate::exec_loop::codex_home::PassiveApiKeyCheck::DeferredExec
+        ) {
+            ProviderProbeCheck {
+                name: "auth".to_string(),
+                ok: true,
+                detail: "configured via `exec:` secret source (verified on first request)"
+                    .to_string(),
+                fix: None,
+            }
+        } else if let crate::exec_loop::codex_home::PassiveApiKeyCheck::Unresolved(reason) =
+            passive_api_key_check
+        {
+            ProviderProbeCheck {
+                name: "auth".to_string(),
+                ok: false,
+                detail: if is_remote {
+                    "configured provider secret is unset or unreadable".to_string()
+                } else {
+                    reason
+                },
+                fix: Some(if is_remote {
+                    "contact a server administrator to configure the provider secret".to_string()
+                } else {
+                    "set the referenced `secrets:` environment variable or file source".to_string()
+                }),
             }
         } else if decl.kind == ProviderKind::Codex && !strip_keychain {
             if let (Some(rb), Some(ref conf)) = (&resolved_bin, &confinement_opt) {
@@ -18861,16 +18906,13 @@ impl Engine {
 
     pub(crate) fn checked_workflow_for_run(&self, run_id: &RunId) -> Option<CheckedWorkflow> {
         let (active_pol, gen_snap) = self.active_policy_snapshot();
-        let latest_cfg_seq = self
-            .store
-            .latest_config_event_seq(run_id)
-            .ok()
-            .flatten()
-            .unwrap_or(1);
-        if let Ok(map) = self.run_workflows.lock() {
-            if let Some((cached_gen, cached_cfg_seq, wf)) = map.get(run_id) {
-                if *cached_gen == gen_snap && *cached_cfg_seq == latest_cfg_seq {
-                    return Some(wf.clone());
+        let latest_cfg_seq = self.store.latest_config_event_seq(run_id).ok().flatten();
+        if let Some(latest_seq) = latest_cfg_seq {
+            if let Ok(map) = self.run_workflows.lock() {
+                if let Some((cached_gen, cached_cfg_seq, wf)) = map.get(run_id) {
+                    if *cached_gen == gen_snap && *cached_cfg_seq == latest_seq {
+                        return Some(wf.clone());
+                    }
                 }
             }
         }
@@ -18941,13 +18983,7 @@ impl Engine {
                     .policy_generation
                     .load(std::sync::atomic::Ordering::Acquire)
                     == gen_snap
-                    && self
-                        .store
-                        .latest_config_event_seq(run_id)
-                        .ok()
-                        .flatten()
-                        .unwrap_or(1)
-                        == cfg_seq
+                    && self.store.latest_config_event_seq(run_id).ok().flatten() == Some(cfg_seq)
                 {
                     if let Ok(mut map) = self.run_workflows.lock() {
                         map.insert(run_id.clone(), (gen_snap, cfg_seq, checked.clone()));

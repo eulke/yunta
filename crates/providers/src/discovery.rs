@@ -1071,6 +1071,37 @@ fn prepare_codex_discovery(input: &CodexDiscoveryInput) -> Result<PreparedCodexD
         }
         writable.extend(plan.writable.iter().cloned());
         protected.extend(plan.protected.iter().cloned());
+        if gw_cfg.is_some_and(|g| g.strip_keychain) {
+            let keychains_raw = input.home.join("Library/Keychains");
+            let keychains_canon = canonicalize_best_effort(&keychains_raw);
+            let sec_plist_raw = input
+                .home
+                .join("Library/Preferences/com.apple.security.plist");
+            let sec_plist_canon = canonicalize_best_effort(&sec_plist_raw);
+            for (raw, canon) in [
+                (keychains_raw, keychains_canon),
+                (sec_plist_raw, sec_plist_canon),
+            ] {
+                if !unreadable.contains(&raw) {
+                    unreadable.push(raw.clone());
+                }
+                if !unreadable.contains(&canon) {
+                    unreadable.push(canon.clone());
+                }
+                extra_denied.push((raw, canon));
+            }
+            let auth_raw = input.home.join(".codex/auth.json");
+            let auth_canon = canonicalize_best_effort(&auth_raw);
+            for p in [auth_raw.clone(), auth_canon.clone()] {
+                if !unreadable.contains(&p) {
+                    unreadable.push(p.clone());
+                }
+                if !protected.contains(&p) {
+                    protected.push(p);
+                }
+            }
+            extra_denied.push((auth_raw, auth_canon));
+        }
         extra_env.extend(plan.extra_env.iter().map(|(k, v)| (k.clone(), v.clone())));
         pre_mcp_overrides.extend(plan.pre_mcp_overrides.iter().cloned());
         plan.codex_home
@@ -1211,6 +1242,20 @@ fn prepare_codex_discovery(input: &CodexDiscoveryInput) -> Result<PreparedCodexD
     // `~/.codex/packages` survive shallower `unreadable: [~/.codex]`).
     if let Some(ref plan) = input.prepared_home {
         readable.extend(plan.readable.iter().cloned());
+        if gw_cfg.is_some_and(|g| g.strip_keychain) {
+            let keychains_raw = input.home.join("Library/Keychains");
+            let keychains_canon = canonicalize_best_effort(&keychains_raw);
+            let sec_plist_raw = input
+                .home
+                .join("Library/Preferences/com.apple.security.plist");
+            let sec_plist_canon = canonicalize_best_effort(&sec_plist_raw);
+            readable.retain(|p| {
+                !p.starts_with(&keychains_raw)
+                    && !p.starts_with(&keychains_canon)
+                    && p != &sec_plist_raw
+                    && p != &sec_plist_canon
+            });
+        }
     }
     if let Some(ref helper) = input.helper_binary {
         readable.push(helper.clone());
@@ -1251,10 +1296,16 @@ fn prepare_codex_discovery(input: &CodexDiscoveryInput) -> Result<PreparedCodexD
             )
             .into_iter()
             .collect();
-            for h in &input.extra_allowed_hosts {
-                let norm = normalize_hostname(h);
-                if !norm.is_empty() {
-                    set.insert(norm);
+            let ceiling_none = input
+                .policy
+                .as_ref()
+                .is_some_and(|p| p.network_ceiling == NetworkCeiling::None);
+            if !ceiling_none {
+                for h in &input.extra_allowed_hosts {
+                    let norm = normalize_hostname(h);
+                    if !norm.is_empty() {
+                        set.insert(norm);
+                    }
                 }
             }
             set
@@ -2546,5 +2597,83 @@ for raw in sys.stdin:
         );
         assert_eq!(out.default_model.as_deref(), Some("corp-gpt-5"));
         assert_eq!(out.models, vec!["corp-gpt-5".to_string()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_codex_discovery_strips_keychain_and_hides_auth_even_with_person_prepared_home() {
+        let td = tempfile::tempdir().unwrap();
+        let home = td.path().join("home");
+        let codex_dir = home.join(".codex");
+        let keychains = home.join("Library/Keychains");
+        let bin_dir = td.path().join("bin");
+        for d in [&codex_dir, &keychains, &bin_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(codex_dir.join("auth.json"), r#"{"auth_mode":"chatgpt"}"#).unwrap();
+        let fake_codex = bin_dir.join("codex");
+        std::fs::write(&fake_codex, "#!/bin/sh\nexit 0\n").unwrap();
+
+        let prepared = PreparedCodexHome {
+            codex_home: None,
+            writable: vec![codex_dir.clone()],
+            readable: vec![codex_dir.clone(), keychains.clone()],
+            unreadable: Vec::new(),
+            protected: Vec::new(),
+            extra_env: BTreeMap::new(),
+            pre_mcp_overrides: Vec::new(),
+        };
+        let input = CodexDiscoveryInput {
+            home: home.clone(),
+            path_var: bin_dir.display().to_string(),
+            program_override: Some(fake_codex),
+            extra_args: Vec::new(),
+            extra_readable: Vec::new(),
+            extra_unreadable: Vec::new(),
+            helper_binary: None,
+            external_sandbox: false,
+            policy: None,
+            gateway_host: None,
+            upstream_proxy: None,
+            corp_ca_pem: None,
+            combined_ca_pem: None,
+            load_person_config: true,
+            marker_dir: None,
+            prepared_home: Some(prepared),
+            redaction_values: Vec::new(),
+            extra_allowed_hosts: Vec::new(),
+            gateway: Some(CodexGatewayDiscoveryConfig {
+                codex_override: CodexGatewayOverride {
+                    provider_key: "yunta_gw_person".into(),
+                    base_url: "https://gw.example.com/api".into(),
+                    env_key: Some("OPENAI_API_KEY".into()),
+                },
+                env: BTreeMap::from([("OPENAI_API_KEY".into(), "gw-secret".into())]),
+                direct_egress: false,
+                strip_keychain: true,
+                extra_trusted_hosts: Vec::new(),
+                suppressed_builtin_hosts: vec!["api.openai.com".into(), "chatgpt.com".into()],
+                private_endpoints: BTreeSet::new(),
+                external_non_loopback_private_endpoints: BTreeSet::new(),
+                allowed_public_endpoints: BTreeSet::new(),
+                denied_loopback_ports: Vec::new(),
+                loopback_port: None,
+                loopback_targets: Vec::new(),
+                redaction_values: vec!["gw-secret".into()],
+            }),
+        };
+        let prep = prepare_codex_discovery(&input).expect("prepare_codex_discovery");
+        assert!(
+            !prep.readable.contains(&keychains),
+            "strip_keychain gateway must strip Library/Keychains from prepared_home readable"
+        );
+        assert!(
+            prep.unreadable.contains(&codex_dir.join("auth.json")),
+            "strip_keychain gateway must mark ~/.codex/auth.json unreadable"
+        );
+        assert!(
+            prep.protected.contains(&codex_dir.join("auth.json")),
+            "strip_keychain gateway must mark ~/.codex/auth.json protected"
+        );
     }
 }

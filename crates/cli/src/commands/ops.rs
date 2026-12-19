@@ -388,7 +388,7 @@ pub(super) async fn handle_doctor(
         let shell_proxy = ["HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"]
             .into_iter()
             .find_map(|var| {
-                std::env::var(var).ok().and_then(|val| {
+                ctx.stream.env_var(var).and_then(|val| {
                     let trimmed = val.trim().to_string();
                     (!trimmed.is_empty()).then_some((var, trimmed))
                 })

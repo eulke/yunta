@@ -1186,16 +1186,21 @@ impl OpenTaskSession {
             }
             if let Some(ref lease) = self.codex_auth_lease {
                 if let Some(why) = lease.reconcile().await.degraded_detail() {
-                    // best-effort: record pre-turn Codex OAuth reconciliation advisory.
-                    let _ = engine.append_next_event(
-                        &self.inv.run_id,
-                        Actor::engine(),
-                        EventBody::CapabilityDegraded {
-                            session: self.session_id.clone(),
-                            capability: "codex_oauth_reconciliation".to_string(),
-                            why,
-                        },
-                    );
+                    if self
+                        .degraded_caps_logged
+                        .insert(format!("codex_oauth_reconciliation:{why}"))
+                    {
+                        // best-effort: record pre-turn Codex OAuth reconciliation advisory once per session.
+                        let _ = engine.append_next_event(
+                            &self.inv.run_id,
+                            Actor::engine(),
+                            EventBody::CapabilityDegraded {
+                                session: self.session_id.clone(),
+                                capability: "codex_oauth_reconciliation".to_string(),
+                                why,
+                            },
+                        );
+                    }
                 }
             }
             self.turn_ordinal = self.turn_ordinal.saturating_add(1);
@@ -1609,16 +1614,21 @@ impl OpenTaskSession {
                 }
             }
             if let Some(why) = post_turn_advisory {
-                // best-effort: record post-turn Codex OAuth reconciliation advisory while run is live.
-                let _ = engine.append_next_event(
-                    &self.inv.run_id,
-                    Actor::engine(),
-                    EventBody::CapabilityDegraded {
-                        session: self.session_id.clone(),
-                        capability: "codex_oauth_reconciliation".to_string(),
-                        why,
-                    },
-                );
+                if self
+                    .degraded_caps_logged
+                    .insert(format!("codex_oauth_reconciliation:{why}"))
+                {
+                    // best-effort: record post-turn Codex OAuth reconciliation advisory once per session while run is live.
+                    let _ = engine.append_next_event(
+                        &self.inv.run_id,
+                        Actor::engine(),
+                        EventBody::CapabilityDegraded {
+                            session: self.session_id.clone(),
+                            capability: "codex_oauth_reconciliation".to_string(),
+                            why,
+                        },
+                    );
+                }
             }
 
             let stop_str = match &turn_stop {
@@ -2017,7 +2027,10 @@ fn is_relevant_provider_denial(
     }
     denial.host.as_deref().is_some_and(|h| {
         let norm = normalize_host_for_attribution(h);
-        !norm.is_empty() && provider_or_gateway_hosts.contains(&norm)
+        !norm.is_empty()
+            && provider_or_gateway_hosts.iter().any(|pat| {
+                pat != "*" && yunta_domain::policy::host_matches_deny_pattern(&norm, pat)
+            })
     })
 }
 
@@ -2084,11 +2097,8 @@ fn is_benign_mode_a_sentinel_line(
     if line_lower.contains("failed to install system skills") {
         return true;
     }
-    if runner_kind == yunta_providers::declaration::ProviderKind::Codex
-        && !load_person_config
-        && line_lower.contains("/ch/")
-    {
-        return [
+    if runner_kind == yunta_providers::declaration::ProviderKind::Codex && !load_person_config {
+        const SENTINELS: &[&str] = &[
             "skills",
             "rules",
             "plugins",
@@ -2100,9 +2110,28 @@ fn is_benign_mode_a_sentinel_line(
             "agents.md",
             "agents.override.md",
             "config.toml",
-        ]
-        .iter()
-        .any(|sentinel| line_lower.contains(sentinel));
+        ];
+        let mut rest = line_lower;
+        while let Some(idx) = rest.find("/ch/") {
+            let Some(after) = rest.get(idx + 4..) else {
+                break;
+            };
+            let path_tail = after
+                .split(|c: char| {
+                    c.is_whitespace() || matches!(c, ':' | ',' | '"' | '\'' | ')' | ']' | '>')
+                })
+                .next()
+                .unwrap_or("");
+            let mut segs = path_tail.split('/').filter(|s| !s.is_empty());
+            let first = segs.next();
+            let second = segs.next();
+            if first.is_some_and(|s| SENTINELS.contains(&s))
+                || second.is_some_and(|s| SENTINELS.contains(&s))
+            {
+                return true;
+            }
+            rest = after;
+        }
     }
     false
 }
@@ -4833,5 +4862,58 @@ mod tests {
         assert!(cumulative.contains("network.ca_bundle"));
         assert!(cumulative.contains("Sandbox denied filesystem or IPC access"));
         assert!(cumulative.contains("yunta doctor --provider codex"));
+
+        // 5. Wildcard provider hosts match denied subdomains, and non-sentinel `/ch/<hash>/auth.json`
+        //    paths are NOT hidden even when a sentinel word like `rules` appears elsewhere on the line.
+        let wildcard_hosts = BTreeSet::from(["*.openai.com".to_string()]);
+        let mut wildcard_died = DomainSessionFailureCause::Died;
+        enrich_session_failure_cause(
+            &mut wildcard_died,
+            &redactor,
+            Some(&provider_down),
+            &wildcard_hosts,
+            "codex",
+            ProviderKind::Codex,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert!(matches!(
+            wildcard_died,
+            DomainSessionFailureCause::RefusedFinal { .. }
+        ));
+
+        let real_ch_auth_eperm = attribute_session_failure(
+            "failed reading /tmp/yunta/r/01abc/ch/deadbeef0123/auth.json under sandbox rules: Permission denied (os error 13)",
+            None,
+            &provider_hosts,
+            "codex",
+            ProviderKind::Codex,
+            false,
+            true,
+            false,
+            false,
+        );
+        assert!(
+            real_ch_auth_eperm.contains("Sandbox denied filesystem or IPC access"),
+            "non-sentinel path under /ch/ must still trigger sandbox EPERM hint: {real_ch_auth_eperm}"
+        );
+
+        let benign_ch_sentinel = attribute_session_failure(
+            "cannot open /tmp/yunta/r/01abc/ch/deadbeef0123/rules/local.toml: Operation not permitted (os error 1)",
+            None,
+            &provider_hosts,
+            "codex",
+            ProviderKind::Codex,
+            false,
+            true,
+            false,
+            false,
+        );
+        assert!(
+            !benign_ch_sentinel.contains("Sandbox denied"),
+            "exact Mode A sentinel path under /ch/<hash>/rules must remain ignored: {benign_ch_sentinel}"
+        );
     }
 }

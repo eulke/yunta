@@ -723,6 +723,112 @@ async fn doctor_in_maintenance_mode_renders_plan_skips_providers_and_exits_one()
 }
 
 #[tokio::test]
+async fn doctor_surfaces_unmasked_shell_proxy_advisory_across_human_json_and_tsv() {
+    fn fake_proxy_env(key: &str) -> Option<String> {
+        (key == "HTTPS_PROXY")
+            .then(|| "http://corp-user:s3cr3t-pass@proxy.corp.example:8080".to_string())
+    }
+
+    let daemon_base = DaemonStatusView {
+        version: "0.1.0".into(),
+        uptime_secs: 42,
+        sandbox_backend: "seatbelt".into(),
+        live_runs: 0,
+        waiting_runs: 0,
+        socket_path: "/tmp/yunta.sock".into(),
+        build_id: None,
+        exe_path: None,
+        exe_fingerprint: None,
+        instance_id: None,
+        active_clients: 1,
+        failed_deliveries: 0,
+        maintenance_reason: None,
+        warnings: vec!["`env.pass` contains `SSL_CERT_FILE`, which confined sessions strip; configure `network.ca_bundle` instead.".into()],
+    };
+    let plan = serde_json::to_value(yunta_protocol::views::MigrationPlanView {
+        ready: true,
+        maintenance_mode: false,
+        schema_version: 11,
+        supported_schema_version: 11,
+        projection_version: 1,
+        supported_projection_version: 1,
+        items: Vec::new(),
+    })
+    .unwrap();
+    let providers = serde_json::to_value(vec![ProviderStatusView {
+        id: "claude".into(),
+        binary: "claude".into(),
+        available: true,
+        hosts: vec!["api.anthropic.com".into()],
+        loopback_ipc: false,
+        runner_models: Default::default(),
+        gateway: None,
+    }])
+    .unwrap();
+    let config_check = serde_json::to_value(WorkflowCheckView {
+        ok: true,
+        diagnostics: Vec::new(),
+    })
+    .unwrap();
+    let config_unset = json!({ "upstream_proxy": null });
+    let stream_with_proxy = StreamContext::non_tty().with_env_lookup(fake_proxy_env);
+
+    for args in [&["doctor"][..], &["--json", "doctor"], &["--tsv", "doctor"]] {
+        let tx = RecordingTransport::with_responses(vec![
+            Ok(serde_json::to_value(&daemon_base).unwrap()),
+            Ok(plan.clone()),
+            Ok(providers.clone()),
+            Ok(config_check.clone()),
+            Ok(config_unset.clone()),
+        ]);
+        let out = run_cli_with_context(&argv(args), &tx, stream_with_proxy).await;
+        assert_eq!(out.exit_code, 0, "args={args:?} stderr={}", out.stderr);
+        assert!(
+            out.stdout.contains("SSL_CERT_FILE"),
+            "daemon warning missing for {args:?}: {}",
+            out.stdout
+        );
+        assert!(
+            out.stdout.contains("network.upstream_proxy"),
+            "shell proxy advisory missing for {args:?}: {}",
+            out.stdout
+        );
+        assert!(
+            out.stdout.contains("proxy.corp.example:8080"),
+            "redacted proxy host missing for {args:?}: {}",
+            out.stdout
+        );
+        assert!(
+            !out.stdout.contains("s3cr3t-pass"),
+            "proxy password must be redacted for {args:?}: {}",
+            out.stdout
+        );
+        let calls = tx.recorded();
+        assert_eq!(calls.len(), 5);
+        assert_eq!(calls[4].0, Method::ConfigGet);
+    }
+
+    // When `network.upstream_proxy` IS configured, no shell proxy advisory is added.
+    let tx_set = RecordingTransport::with_responses(vec![
+        Ok(serde_json::to_value(&daemon_base).unwrap()),
+        Ok(plan),
+        Ok(providers),
+        Ok(config_check),
+        Ok(json!({ "upstream_proxy": "http://proxy.corp.example:8080" })),
+    ]);
+    let out_set =
+        run_cli_with_context(&argv(&["--json", "doctor"]), &tx_set, stream_with_proxy).await;
+    assert_eq!(out_set.exit_code, 0);
+    let parsed: Value = serde_json::from_str(&out_set.stdout).unwrap();
+    let warnings = parsed["daemon"]["warnings"].as_array().unwrap();
+    assert_eq!(
+        warnings.len(),
+        1,
+        "must not duplicate or add proxy advisory when upstream_proxy is set: {warnings:?}"
+    );
+}
+
+#[tokio::test]
 async fn status_node_filters_node_and_follow_waits_for_settlement() {
     let running = serde_json::to_value(sample_run_view(RunStatus::Running)).unwrap();
     let waiting = serde_json::to_value(sample_run_view(RunStatus::Waiting)).unwrap();
