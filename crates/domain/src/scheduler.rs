@@ -290,6 +290,7 @@ pub fn project_call_state(
         project: root_state.project.clone(),
         workflow: Some(frame.workflow.clone()),
         workflow_digest: Some(frame.workflow_digest.clone()),
+        project_config_blob: root_state.project_config_blob.clone(),
         config: root_state.config.clone(),
         status: root_state.status,
         stop_reason: root_state.stop_reason.clone(),
@@ -1946,6 +1947,7 @@ pub fn run_pure_driver(
             merge_repair_item_id: None,
             workflow_pack: None,
             workflow_pack_digest: None,
+            project_config_blob: None,
         },
         &mut state,
         &mut events,
@@ -2267,6 +2269,7 @@ mod tests {
             merge_repair_item_id: None,
             workflow_pack: None,
             workflow_pack_digest: None,
+            project_config_blob: None,
         }
     }
 

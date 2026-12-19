@@ -46,6 +46,7 @@ fn main() -> ExitCode {
             merge_repair_item_id: None,
             workflow_pack: None,
             workflow_pack_digest: None,
+            project_config_blob: None,
         },
     };
     if store.append(&init).is_err() {

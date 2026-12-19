@@ -298,6 +298,7 @@ nodes:
                 merge_repair_item_id: None,
                 workflow_pack: None,
                 workflow_pack_digest: None,
+                project_config_blob: None,
             },
         })
         .unwrap();
@@ -903,4 +904,140 @@ nodes:
     .await
     .expect_err("excluded bare provider `codex` must be refused by policy");
     assert_eq!(denied.rule.as_deref(), Some("policy_provider_denied"));
+}
+
+#[tokio::test]
+async fn remote_run_events_redacts_run_environment_refreshed_and_tracks_added_dynamic_gateways() {
+    let tmp = TempDir::new().unwrap();
+    let project = tmp.path().join("project");
+    let person = tmp.path().join("person");
+    let data = tmp.path().join("data");
+    std::fs::create_dir_all(&person).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+
+    init_git_repo(
+        &project,
+        "version: 1\ncommands:\n  ok: \"true\"\nrunners:\n  dev:\n    provider: claude\n",
+        &[(
+            "demo",
+            "version: 1\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  entry:\n    kind: gate\n    options:\n      - id: go\n        label: Go\n  work:\n    kind: command\n    after: [entry]\n    run: ok\n",
+        )],
+    );
+
+    let engine = Arc::new(
+        Engine::open(
+            project.clone(),
+            person,
+            data.clone(),
+            Arc::new(InMemoryForge::new()),
+            fixed_clock(),
+            false,
+        )
+        .unwrap(),
+    );
+    let disp = Dispatcher::new(Arc::clone(&engine), data.join("d.sock"), "admin".into()).unwrap();
+    let remote_auth = AuthContext::remote_principal("bob".into(), Role::Admin, None);
+
+    let started = engine
+        .start_run(
+            &RunRequest {
+                workflow: "demo".to_string(),
+                request: Some("redaction check".to_string()),
+                ..Default::default()
+            },
+            yunta_domain::event::Actor::person("bob", Surface::Cli),
+        )
+        .await
+        .unwrap();
+    let run_id = started.id;
+
+    // Seed a RunEnvironmentRefreshed event introducing a dynamic-URL gateway + network.ca_bundle,
+    // followed by a SessionOpened referencing that dynamic gateway.
+    let mut refreshed_cfg = Config {
+        network_ca_bundle: Some("/etc/ssl/certs/secret-corp-ca.pem".to_string()),
+        ..Default::default()
+    };
+    refreshed_cfg.gateways.insert(
+        yunta_domain::id::GatewayId::parse("dyn-corp").unwrap(),
+        yunta_domain::config::GatewayConfig {
+            url: yunta_domain::config::GatewayUrl::File("/etc/yunta/secret-gw.url".to_string()),
+            access: yunta_domain::config::GatewayAccess::Private,
+            ca_bundle: Some("/etc/ssl/certs/gw-ca.pem".to_string()),
+            direct_egress: false,
+            base_url_env: None,
+            auth: None,
+            source_scope: Some(yunta_domain::config::ConfigScope::Organization),
+        },
+    );
+    let st = engine.events_for_run(&run_id).unwrap().iter().fold(
+        yunta_domain::fold::RunState::default(),
+        yunta_domain::fold::fold,
+    );
+    engine
+        .store_arc()
+        .append_decision_batch(
+            &run_id,
+            st.last_seq,
+            Timestamp::from_millis(1_760_000_000_005),
+            vec![
+                (
+                    yunta_domain::event::Actor::engine(),
+                    EventBody::RunEnvironmentRefreshed {
+                        config: Box::new(refreshed_cfg),
+                        refreshed_fields: vec!["gateways(organization)".to_string()],
+                    },
+                ),
+                (
+                    yunta_domain::event::Actor::engine(),
+                    EventBody::SessionOpened {
+                        session: yunta_domain::id::SessionId::from_parts(1_760_000_000_005, 1),
+                        task: None,
+                        node: yunta_domain::id::NodePath::parse("work").unwrap(),
+                        visit: 1,
+                        provider: yunta_domain::id::ProviderId::parse("claude").unwrap(),
+                        model: "sonnet".to_string(),
+                        resume_handle: None,
+                        requested_model: None,
+                        review_role: None,
+                        runner_name: None,
+                        gateway: Some(
+                            "dyn-corp (https://secret-internal.corp:8443, private)".to_string(),
+                        ),
+                    },
+                ),
+            ],
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+    let ev_page: Page<Event> = serde_json::from_value(
+        rpc_call(
+            &disp,
+            &remote_auth,
+            "run.events",
+            json!(RunEventsParams {
+                run_id: run_id.clone(),
+                cursor: None,
+                limit: Some(50),
+            }),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let serialized = serde_json::to_string(&ev_page.items).unwrap();
+    assert!(
+        !serialized.contains("/etc/ssl/certs/secret-corp-ca.pem"),
+        "remote run.events must redact RunEnvironmentRefreshed.config.network_ca_bundle"
+    );
+    assert!(
+        !serialized.contains("/etc/yunta/secret-gw.url"),
+        "remote run.events must redact RunEnvironmentRefreshed.config.gateways dynamic URL source"
+    );
+    assert!(
+        !serialized.contains("secret-internal.corp"),
+        "dynamic_gateway_ids_for_run must include dynamic gateways introduced by RunEnvironmentRefreshed"
+    );
 }

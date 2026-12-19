@@ -66,6 +66,7 @@ fn run_created_event(run: &RunId) -> Event {
             merge_repair_item_id: None,
             workflow_pack: None,
             workflow_pack_digest: None,
+            project_config_blob: None,
         },
     }
 }

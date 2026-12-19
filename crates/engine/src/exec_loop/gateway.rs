@@ -570,6 +570,39 @@ pub fn collect_ca_bundle_entries<'a>(
     entries
 }
 
+/// Hydrates credentials from `live` into `frozen` strictly when `frozen` is `Some` and the
+/// credential-redacted `(scheme, host, port_or_known_default, path)` of `frozen` and `live` match
+/// identically (normalizing default ports and trailing slashes). Returns `None` when `frozen` is
+/// `None` so an un-configured run never silently adopts a live host proxy without an audited
+/// `RunEnvironmentRefreshed` event.
+#[must_use]
+pub fn hydrate_upstream_proxy_credentials(
+    frozen: Option<&str>,
+    live: Option<&str>,
+) -> Option<String> {
+    let frozen_raw = frozen.map(str::trim).filter(|s| !s.is_empty())?;
+    let Some(live_raw) = live.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Some(frozen_raw.to_string());
+    };
+    let frozen_redacted = yunta_domain::config::redact_proxy_credentials(frozen_raw);
+    let live_redacted = yunta_domain::config::redact_proxy_credentials(live_raw);
+    let (Ok(fu), Ok(lu)) = (
+        url::Url::parse(&frozen_redacted),
+        url::Url::parse(&live_redacted),
+    ) else {
+        return Some(frozen_raw.to_string());
+    };
+    if fu.scheme() == lu.scheme()
+        && fu.host_str() == lu.host_str()
+        && fu.port_or_known_default() == lu.port_or_known_default()
+        && fu.path().trim_end_matches('/') == lu.path().trim_end_matches('/')
+    {
+        Some(live_raw.to_string())
+    } else {
+        Some(frozen_raw.to_string())
+    }
+}
+
 fn ca_bundle_error_rules(label: &str) -> (&'static str, &'static str) {
     if label.starts_with("network") {
         ("network_ca_bundle_invalid", "network_ca_bundle_forbidden")
@@ -2115,5 +2148,64 @@ mod tests {
             &["~/.codex/*".into()],
             &home
         ));
+    }
+
+    #[test]
+    fn hydrate_upstream_proxy_credentials_matches_normalized_target_only() {
+        // Frozen None never adopts a live host proxy without an audited RunEnvironmentRefreshed.
+        assert_eq!(
+            hydrate_upstream_proxy_credentials(None, Some("http://user:pass@proxy.corp:8080")),
+            None
+        );
+        assert_eq!(
+            hydrate_upstream_proxy_credentials(
+                Some("  "),
+                Some("http://user:pass@proxy.corp:8080")
+            ),
+            None
+        );
+
+        // Matching normalized scheme, host, default port, and trailing slash hydrates credentials.
+        assert_eq!(
+            hydrate_upstream_proxy_credentials(
+                Some("http://proxy.corp:80/"),
+                Some("http://alice:s3cr3t@proxy.corp")
+            ),
+            Some("http://alice:s3cr3t@proxy.corp".to_string())
+        );
+        assert_eq!(
+            hydrate_upstream_proxy_credentials(
+                Some("https://proxy.corp:443/sub/"),
+                Some("https://bob:tok@proxy.corp/sub")
+            ),
+            Some("https://bob:tok@proxy.corp/sub".to_string())
+        );
+
+        // Any scheme, host, port, or path mismatch preserves the frozen proxy untouched.
+        assert_eq!(
+            hydrate_upstream_proxy_credentials(
+                Some("http://proxy.corp:8080"),
+                Some("http://alice:s3cr3t@proxy.corp:9090")
+            ),
+            Some("http://proxy.corp:8080".to_string())
+        );
+        assert_eq!(
+            hydrate_upstream_proxy_credentials(
+                Some("http://proxy.corp:8080"),
+                Some("https://alice:s3cr3t@proxy.corp:8080")
+            ),
+            Some("http://proxy.corp:8080".to_string())
+        );
+        assert_eq!(
+            hydrate_upstream_proxy_credentials(
+                Some("http://proxy.corp:8080"),
+                Some("http://alice:s3cr3t@other.corp:8080")
+            ),
+            Some("http://proxy.corp:8080".to_string())
+        );
+        assert_eq!(
+            hydrate_upstream_proxy_credentials(Some("http://proxy.corp:8080"), None),
+            Some("http://proxy.corp:8080".to_string())
+        );
     }
 }

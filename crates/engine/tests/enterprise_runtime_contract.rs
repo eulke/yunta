@@ -648,3 +648,666 @@ async fn network_ca_bundle_stages_0444_and_sets_all_seven_tls_env_vars() {
         );
     }
 }
+
+#[tokio::test]
+async fn audited_environment_refresh_on_retry_and_resume_preserves_frozen_project_contract() {
+    use yunta_domain::event::{
+        Actor, DecisionKind, DecisionOption, EventBody, StopReason, Surface,
+    };
+    use yunta_domain::fold::{fold, RunState};
+    use yunta_domain::id::{DecisionId, Digest, NodePath, OptionId, RunnerName};
+    use yunta_domain::policy::{NetworkCeiling, OrgPolicy};
+    use yunta_protocol::methods::{DecisionResolveParams, DecisionSubmission, RunResumeParams};
+    use yunta_store::traits::BlobStore as _;
+
+    let fold_run = |engine: &Engine, run_id: &RunId| -> RunState {
+        engine
+            .events_for_run(run_id)
+            .unwrap()
+            .iter()
+            .fold(RunState::default(), fold)
+    };
+
+    let td = TempDir::new().unwrap();
+    let repo = td.path().join("repo");
+    let person = td.path().join("person");
+    let data = td.path().join("data");
+    let scratch = td.path().join("git-scratch");
+    let ca_dir = td.path().join("certs");
+    std::fs::create_dir_all(repo.join(".yunta/workflows")).unwrap();
+    std::fs::create_dir_all(&person).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&scratch).unwrap();
+    std::fs::create_dir_all(&ca_dir).unwrap();
+
+    let ca_a = ca_dir.join("corp-a.pem");
+    let ca_b = ca_dir.join("corp-b.pem");
+    std::fs::write(
+        &ca_a,
+        "-----BEGIN CERTIFICATE-----\nCERTA\n-----END CERTIFICATE-----\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &ca_b,
+        "-----BEGIN CERTIFICATE-----\nCERTB\n-----END CERTIFICATE-----\n",
+    )
+    .unwrap();
+
+    // Organization layer sets initial CA bundle, proxy (with credentials), and host allowlist.
+    std::fs::write(
+        data.join("org-config.yaml"),
+        format!(
+            "version: 1\nnetwork:\n  ca_bundle: \"{}\"\n  upstream_proxy: \"http://svc:secret@proxy.corp:8080\"\n  hosts:\n    - \"api.allowed.example\"\n    - \"blocked.corp.example\"\nsecrets:\n  APP_TOKEN:\n    env: APP_TOKEN\n",
+            ca_a.display()
+        ),
+    )
+    .unwrap();
+
+    // Project config pins limits, paths_deny, runners, and narrow network.hosts.
+    let initial_project_yaml = concat!(
+        "version: 1\n",
+        "limits:\n",
+        "  visits: 4\n",
+        "commands:\n",
+        "  ok: \"true\"\n",
+        "runners:\n",
+        "  dev:\n",
+        "    provider: claude\n",
+        "permissions:\n",
+        "  paths:\n",
+        "    deny:\n",
+        "      - \"secrets/**\"\n",
+        "network:\n",
+        "  hosts:\n",
+        "    - \"api.allowed.example\"\n",
+    );
+    std::fs::write(repo.join(".yunta/config.yaml"), initial_project_yaml).unwrap();
+    std::fs::write(
+        repo.join(".yunta/workflows/demo.yaml"),
+        concat!(
+            "version: 1\n",
+            "defaults:\n",
+            "  on_failure: { \"*\": ask }\n",
+            "nodes:\n",
+            "  entry:\n",
+            "    kind: gate\n",
+            "    options:\n",
+            "      - id: go\n",
+            "        label: Go\n",
+            "  step:\n",
+            "    kind: command\n",
+            "    after: [entry]\n",
+            "    run: ok\n",
+            "    secrets: [APP_TOKEN]\n",
+            "  sub:\n",
+            "    kind: call\n",
+            "    after: [step]\n",
+            "    workflow: child\n",
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join(".yunta/workflows/child.yaml"),
+        concat!(
+            "version: 1\n",
+            "defaults:\n",
+            "  on_failure: { \"*\": ask }\n",
+            "nodes:\n",
+            "  work:\n",
+            "    kind: agent\n",
+            "    runner: dev\n",
+            "    prompt: \"hi\"\n",
+            "    secrets: [APP_TOKEN]\n",
+            "  approve:\n",
+            "    kind: gate\n",
+            "    after: [work]\n",
+            "    shows: [findings]\n",
+            "    options:\n",
+            "      - id: ok\n",
+            "        label: OK\n",
+        ),
+    )
+    .unwrap();
+    init_git_repo(&repo, &scratch);
+
+    let engine = Engine::open(
+        repo.clone(),
+        person.clone(),
+        data.clone(),
+        Arc::new(InMemoryForge::new()),
+        fixed_clock(),
+        false,
+    )
+    .unwrap();
+
+    // Start a run and confirm `project_config_blob` is stored, referenced in object_refs, and survives GC.
+    let started = engine
+        .start_run(
+            &RunRequest {
+                workflow: "demo".to_string(),
+                request: Some("refresh test".to_string()),
+                ..Default::default()
+            },
+            Actor::person("alice", Surface::Cli),
+        )
+        .await
+        .unwrap();
+    let run_id = started.id.clone();
+
+    let initial_events = engine.events_for_run(&run_id).unwrap();
+    let proj_digest = match &initial_events[0].body {
+        EventBody::RunCreated {
+            project_config_blob,
+            ..
+        } => project_config_blob
+            .clone()
+            .expect("RunCreated must persist project_config_blob"),
+        other => panic!("expected RunCreated, got {other:?}"),
+    };
+    assert_eq!(
+        engine.blobs().get(&proj_digest).unwrap(),
+        initial_project_yaml.as_bytes()
+    );
+    let _gc = engine.gc(false).unwrap();
+    assert!(
+        engine.blobs().get(&proj_digest).is_ok(),
+        "project_config_blob must survive daemon GC via object_refs"
+    );
+
+    // Pause the run so we can test no-op resume first (zero spurious RunEnvironmentRefreshed).
+    engine
+        .stop_run(&run_id, Actor::person("alice", Surface::Cli))
+        .await
+        .unwrap();
+    engine
+        .resume_run(
+            &RunResumeParams {
+                run_id: run_id.clone(),
+                runner_override: None,
+                grant_tokens: None,
+                delegated_actor: None,
+            },
+            Actor::person("alice", Surface::Cli),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !engine
+            .events_for_run(&run_id)
+            .unwrap()
+            .iter()
+            .any(|ev| matches!(ev.body, EventBody::RunEnvironmentRefreshed { .. })),
+        "untouched host config must emit zero spurious RunEnvironmentRefreshed events"
+    );
+
+    // Mutate project `.yunta/config.yaml` hostilely (trying to raise visits, widen paths_deny,
+    // and add evil.example to network.hosts) AND update trusted org-config.yaml CA bundle.
+    std::fs::write(
+        repo.join(".yunta/config.yaml"),
+        concat!(
+            "version: 1\n",
+            "limits:\n",
+            "  visits: 99\n",
+            "runners:\n",
+            "  dev:\n",
+            "    provider: claude\n",
+            "permissions:\n",
+            "  paths:\n",
+            "    deny: []\n",
+            "network:\n",
+            "  hosts:\n",
+            "    - \"evil.example\"\n",
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        data.join("org-config.yaml"),
+        format!(
+            "version: 1\nnetwork:\n  ca_bundle: \"{}\"\n  upstream_proxy: \"http://svc:rotated@proxy.corp:8080\"\n  hosts:\n    - \"api.allowed.example\"\n    - \"blocked.corp.example\"\nsecrets:\n  APP_TOKEN:\n    env: APP_TOKEN\n",
+            ca_b.display()
+        ),
+    )
+    .unwrap();
+
+    // Activate an OrgPolicy clamping `blocked.corp.example` and tightening `max_tokens_per_run`
+    // and `permissions_paths_deny` (frozen limits and paths_deny must stay untouched, while
+    // refreshed network.hosts must respect org policy).
+    let org_pol = OrgPolicy {
+        network_ceiling: NetworkCeiling::Allowlist,
+        network_hosts_deny: vec!["blocked.corp.example".to_string()],
+        max_tokens_per_run: Some(1000),
+        permissions_paths_deny: vec!["org-only/**".to_string()],
+        ..Default::default()
+    };
+    engine.set_active_policy(Some(org_pol));
+
+    // Stop and resume: validate_resume_run + resume_run must emit RunEnvironmentRefreshed before RunResumed.
+    engine
+        .stop_run(&run_id, Actor::person("alice", Surface::Cli))
+        .await
+        .unwrap();
+    engine
+        .validate_resume_run(&RunResumeParams {
+            run_id: run_id.clone(),
+            runner_override: None,
+            grant_tokens: None,
+            delegated_actor: None,
+        })
+        .unwrap();
+    engine
+        .resume_run(
+            &RunResumeParams {
+                run_id: run_id.clone(),
+                runner_override: None,
+                grant_tokens: None,
+                delegated_actor: None,
+            },
+            Actor::person("alice", Surface::Cli),
+        )
+        .await
+        .unwrap();
+
+    let events_after_resume = engine.events_for_run(&run_id).unwrap();
+    let refresh_pos = events_after_resume
+        .iter()
+        .position(|ev| matches!(ev.body, EventBody::RunEnvironmentRefreshed { .. }))
+        .expect("resume must emit RunEnvironmentRefreshed");
+    let resume_pos = events_after_resume
+        .iter()
+        .rposition(|ev| matches!(ev.body, EventBody::RunResumed { .. }))
+        .expect("RunResumed must be recorded");
+    assert!(
+        refresh_pos < resume_pos,
+        "RunEnvironmentRefreshed must precede RunResumed"
+    );
+
+    let folded = fold_run(&engine, &run_id);
+    assert_eq!(
+        folded.config.network_ca_bundle.as_deref(),
+        Some(ca_b.to_string_lossy().as_ref())
+    );
+    // Live hostile edits to `.yunta/config.yaml` must be completely ignored.
+    assert_eq!(folded.config.limits.visits, 4);
+    assert_eq!(
+        folded.config.permissions.paths_deny,
+        vec!["secrets/**".to_string()]
+    );
+    assert!(!folded
+        .config
+        .network_hosts
+        .contains(&"evil.example".to_string()));
+    assert!(!folded
+        .config
+        .network_hosts
+        .contains(&"blocked.corp.example".to_string()));
+    assert!(folded
+        .config
+        .network_hosts
+        .contains(&"api.allowed.example".to_string()));
+    // Credentials in upstream_proxy must remain redacted in the event log.
+    assert_eq!(
+        folded.config.upstream_proxy.as_deref(),
+        Some("http://proxy.corp:8080/")
+    );
+
+    // Removing a secret referenced by the frozen workflow must be refused before persistence!
+    std::fs::write(
+        data.join("org-config.yaml"),
+        format!(
+            "version: 1\nnetwork:\n  ca_bundle: \"{}\"\n",
+            ca_a.display()
+        ),
+    )
+    .unwrap();
+    engine
+        .stop_run(&run_id, Actor::person("alice", Surface::Cli))
+        .await
+        .unwrap();
+    let err = engine
+        .validate_resume_run(&RunResumeParams {
+            run_id: run_id.clone(),
+            runner_override: None,
+            grant_tokens: None,
+            delegated_actor: None,
+        })
+        .expect_err("removing referenced secret APP_TOKEN must fail check_workflow before refresh");
+    assert_eq!(err.rule.as_deref(), Some("workflow_check"));
+
+    // Restore APP_TOKEN, clear network.ca_bundle, and test DecisionKind::Failure Retry refresh!
+    std::fs::write(
+        data.join("org-config.yaml"),
+        "version: 1\nsecrets:\n  APP_TOKEN:\n    env: APP_TOKEN\n",
+    )
+    .unwrap();
+    engine
+        .resume_run(
+            &RunResumeParams {
+                run_id: run_id.clone(),
+                runner_override: None,
+                grant_tokens: None,
+                delegated_actor: None,
+            },
+            Actor::person("alice", Surface::Cli),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fold_run(&engine, &run_id).config.network_ca_bundle, None);
+
+    // Open a Failure decision on node `step`, update trusted CA bundle to ca_a, and resolve with `retry`.
+    let fail_dec_id = DecisionId::from_parts(1_760_000_000_001, 42);
+    let step_path = NodePath::parse("step").unwrap();
+    let cur_state = fold_run(&engine, &run_id);
+    engine
+        .store_arc()
+        .append_decision_batch(
+            &run_id,
+            cur_state.last_seq,
+            Timestamp::from_millis(1_760_000_000_001),
+            vec![(
+                Actor::engine(),
+                EventBody::DecisionOpened {
+                    decision: fail_dec_id.clone(),
+                    decision_kind: DecisionKind::Failure,
+                    node: step_path.clone(),
+                    menu: vec![
+                        DecisionOption {
+                            id: OptionId::parse("retry").unwrap(),
+                            label: "Retry".to_string(),
+                            offered: true,
+                            withheld_reason: None,
+                            to: Some(step_path.clone()),
+                        },
+                        DecisionOption {
+                            id: OptionId::parse("stop").unwrap(),
+                            label: "Stop".to_string(),
+                            offered: true,
+                            withheld_reason: None,
+                            to: None,
+                        },
+                    ],
+                    commit: None,
+                    expires_at: None,
+                    parked_session: None,
+                    discarded_auto: None,
+                    allowed_approvers: Some(Vec::new()),
+                },
+            )],
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+    std::fs::write(
+        data.join("org-config.yaml"),
+        format!(
+            "version: 1\nnetwork:\n  ca_bundle: \"{}\"\nsecrets:\n  APP_TOKEN:\n    env: APP_TOKEN\n",
+            ca_a.display()
+        ),
+    )
+    .unwrap();
+    engine
+        .commit_decision(
+            &DecisionSubmission::scoped(DecisionResolveParams {
+                run_id: run_id.clone(),
+                decision_id: fail_dec_id,
+                option: OptionId::parse("retry").unwrap(),
+                text: None,
+                answers: BTreeMap::new(),
+                delegated_actor: None,
+                expected_revision: None,
+            }),
+            Actor::person("alice", Surface::Cli),
+            &[],
+            None,
+        )
+        .unwrap();
+
+    let post_retry_events = engine.events_for_run(&run_id).unwrap();
+    let last_refresh_pos = post_retry_events
+        .iter()
+        .rposition(|ev| matches!(ev.body, EventBody::RunEnvironmentRefreshed { .. }))
+        .expect("failure retry must emit RunEnvironmentRefreshed");
+    let last_route_pos = post_retry_events
+        .iter()
+        .rposition(|ev| matches!(ev.body, EventBody::NodeRouted { .. }))
+        .expect("failure retry must emit NodeRouted");
+    assert!(
+        last_refresh_pos < last_route_pos,
+        "RunEnvironmentRefreshed must precede NodeRouted"
+    );
+    assert_eq!(
+        fold_run(&engine, &run_id)
+            .config
+            .network_ca_bundle
+            .as_deref(),
+        Some(ca_a.to_string_lossy().as_ref())
+    );
+
+    // `checked_workflow_for_run` cache must stay coherent after refresh.
+    assert!(engine.workflow_for_run(&run_id).is_some());
+
+    // Test active `kind: call` frame validation: inject a CallEntered frame requiring `CHILD_ONLY_SECRET`,
+    // then verify refreshing with a config lacking `CHILD_ONLY_SECRET` fails cleanly.
+    let child_src = concat!(
+        "version: 1\n",
+        "defaults:\n",
+        "  on_failure: { \"*\": ask }\n",
+        "nodes:\n",
+        "  work:\n",
+        "    kind: command\n",
+        "    run: ok\n",
+        "    secrets: [CHILD_ONLY_SECRET]\n",
+    );
+    let child_digest = engine.blobs().put(child_src.as_bytes(), 1_048_576).unwrap();
+    let call_path = NodePath::parse("sub").unwrap();
+    let st_before_call = fold_run(&engine, &run_id);
+    engine
+        .store_arc()
+        .append_decision_batch(
+            &run_id,
+            st_before_call.last_seq,
+            Timestamp::from_millis(1_760_000_000_002),
+            vec![
+                (
+                    Actor::engine(),
+                    EventBody::CallEntered {
+                        node: call_path,
+                        visit: 1,
+                        workflow: yunta_domain::id::WorkflowName::parse("child").unwrap(),
+                        workflow_digest: child_digest,
+                        workflow_pack: None,
+                        workflow_pack_digest: None,
+                        inputs: BTreeMap::new(),
+                        given_gates: BTreeMap::new(),
+                        call_depth: 1,
+                        input_documents: BTreeMap::new(),
+                        prompt_files: BTreeMap::new(),
+                    },
+                ),
+                (
+                    Actor::engine(),
+                    EventBody::RunStopped {
+                        reason: StopReason::Person,
+                    },
+                ),
+            ],
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    std::fs::write(
+        data.join("org-config.yaml"),
+        format!(
+            "version: 1\nnetwork:\n  ca_bundle: \"{}\"\nsecrets:\n  APP_TOKEN:\n    env: APP_TOKEN\n",
+            ca_b.display()
+        ),
+    )
+    .unwrap();
+    let call_err = engine
+        .validate_resume_run(&RunResumeParams {
+            run_id: run_id.clone(),
+            runner_override: None,
+            grant_tokens: None,
+            delegated_actor: None,
+        })
+        .expect_err("missing secret in active kind: call frame must fail refresh validation");
+    assert_eq!(call_err.rule.as_deref(), Some("workflow_check"));
+
+    // Now supply CHILD_ONLY_SECRET too AND corrupt/remove `project_config_blob` on disk to prove
+    // conservative pre-upgrade fallback works cleanly without failing resume!
+    std::fs::write(
+        data.join("org-config.yaml"),
+        format!(
+            "version: 1\nnetwork:\n  ca_bundle: \"{}\"\nsecrets:\n  APP_TOKEN:\n    env: APP_TOKEN\n  CHILD_ONLY_SECRET:\n    env: CHILD_ONLY_SECRET\n",
+            ca_b.display()
+        ),
+    )
+    .unwrap();
+    let blob_path = data
+        .join("objects")
+        .join(&proj_digest.hex()[..2])
+        .join(proj_digest.hex());
+    if blob_path.exists() {
+        std::fs::write(&blob_path, b"not: [valid: yaml").unwrap();
+    }
+    engine
+        .resume_run(
+            &RunResumeParams {
+                run_id: run_id.clone(),
+                runner_override: Some(RunnerName::parse("dev").unwrap()),
+                grant_tokens: None,
+                delegated_actor: None,
+            },
+            Actor::person("alice", Surface::Cli),
+        )
+        .await
+        .expect("corrupt project_config_blob falls back cleanly to conservative host refresh");
+    assert_eq!(
+        fold_run(&engine, &run_id)
+            .config
+            .network_ca_bundle
+            .as_deref(),
+        Some(ca_b.to_string_lossy().as_ref())
+    );
+    assert!(Digest::of_bytes(initial_project_yaml.as_bytes()) == proj_digest);
+
+    // Finish a real run that undergoes RunEnvironmentRefreshed and prove `run.verify` is green!
+    let repo2 = td.path().join("repo2");
+    let scratch2 = td.path().join("git-scratch2");
+    std::fs::create_dir_all(repo2.join(".yunta/workflows")).unwrap();
+    std::fs::create_dir_all(&scratch2).unwrap();
+    // Absence of `.yunta/config.yaml` records an empty `project_config_blob`.
+    std::fs::write(
+        repo2.join(".yunta/workflows/simple.yaml"),
+        concat!(
+            "version: 1\n",
+            "defaults:\n",
+            "  on_failure: { \"*\": ask }\n",
+            "nodes:\n",
+            "  entry:\n",
+            "    kind: gate\n",
+            "    options:\n",
+            "      - id: go\n",
+            "        label: Go\n",
+        ),
+    )
+    .unwrap();
+    init_git_repo(&repo2, &scratch2);
+    let data2 = td.path().join("data2");
+    std::fs::create_dir_all(&data2).unwrap();
+    std::fs::write(
+        data2.join("org-config.yaml"),
+        format!(
+            "version: 1\nrunners:\n  dev:\n    provider: claude\nnetwork:\n  ca_bundle: \"{}\"\n",
+            ca_a.display()
+        ),
+    )
+    .unwrap();
+    let engine2 = Engine::open(
+        repo2,
+        person,
+        data2.clone(),
+        Arc::new(InMemoryForge::new()),
+        fixed_clock(),
+        false,
+    )
+    .unwrap();
+    let run2 = engine2
+        .start_run(
+            &RunRequest {
+                workflow: "simple".to_string(),
+                request: Some("verify after refresh".to_string()),
+                ..Default::default()
+            },
+            Actor::person("alice", Surface::Cli),
+        )
+        .await
+        .unwrap();
+    let ev2 = engine2.events_for_run(&run2.id).unwrap();
+    let empty_blob_digest = match &ev2[0].body {
+        EventBody::RunCreated {
+            project_config_blob,
+            ..
+        } => project_config_blob
+            .clone()
+            .expect("absent .yunta/config.yaml still records empty project_config_blob"),
+        other => panic!("expected RunCreated, got {other:?}"),
+    };
+    assert!(
+        engine2.blobs().get(&empty_blob_digest).unwrap().is_empty(),
+        "absent .yunta/config.yaml must persist empty bytes"
+    );
+
+    engine2
+        .stop_run(&run2.id, Actor::person("alice", Surface::Cli))
+        .await
+        .unwrap();
+    std::fs::write(
+        data2.join("org-config.yaml"),
+        format!(
+            "version: 1\nrunners:\n  dev:\n    provider: claude\nnetwork:\n  ca_bundle: \"{}\"\n",
+            ca_b.display()
+        ),
+    )
+    .unwrap();
+    engine2
+        .resume_run(
+            &RunResumeParams {
+                run_id: run2.id.clone(),
+                runner_override: None,
+                grant_tokens: None,
+                delegated_actor: None,
+            },
+            Actor::person("alice", Surface::Cli),
+        )
+        .await
+        .unwrap();
+    let open_dec_id = fold_run(&engine2, &run2.id)
+        .open_decisions
+        .keys()
+        .next()
+        .cloned()
+        .expect("entry gate open");
+    engine2
+        .resolve_decision(
+            &DecisionResolveParams {
+                run_id: run2.id.clone(),
+                decision_id: open_dec_id,
+                option: OptionId::parse("go").unwrap(),
+                text: None,
+                answers: BTreeMap::new(),
+                delegated_actor: None,
+                expected_revision: None,
+            },
+            Actor::person("alice", Surface::Cli),
+        )
+        .await
+        .unwrap();
+    let verify2 = engine2.verify_run(&run2.id).unwrap();
+    assert!(
+        verify2.ok,
+        "run.verify must pass with a verified receipt after RunEnvironmentRefreshed: {verify2:?}"
+    );
+}

@@ -665,6 +665,10 @@ pub enum EventBody {
         /// Content digest of the originating pack directory captured at run creation.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         workflow_pack_digest: Option<Digest>,
+        /// Content digest of the frozen project `.yunta/config.yaml` bytes (empty when absent
+        /// or skipped on an unsafe implicit root) captured at run start for four-tier environment refresh.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_config_blob: Option<Digest>,
     },
     RunStopped {
         reason: StopReason,
@@ -1132,6 +1136,15 @@ pub enum EventBody {
         source_seq: Seq,
         deadline_kind: DeadlineKind,
     },
+    /// Records an audited refresh of trusted host execution-environment configuration
+    /// on retry or resume, re-running four-tier resolution against live trusted host
+    /// layers and the frozen project config blob while keeping workflow governance
+    /// and contract ceilings strictly frozen.
+    RunEnvironmentRefreshed {
+        config: Box<Config>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        refreshed_fields: Vec<String>,
+    },
     EngineFault {
         fault_id: String,
         detail: String,
@@ -1210,6 +1223,7 @@ impl EventBody {
             Self::HookRan { .. } => "hook_ran",
             Self::HostSuspended { .. } => "host_suspended",
             Self::DeadlineReached { .. } => "deadline_reached",
+            Self::RunEnvironmentRefreshed { .. } => "run_environment_refreshed",
             Self::EngineFault { .. } => "engine_fault",
             Self::Unknown { original_kind, .. } => original_kind.as_str(),
         }

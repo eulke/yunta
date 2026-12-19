@@ -3616,12 +3616,15 @@ async fn run_assigned_session(
                 .map(|p| p.pre_mcp_overrides.clone())
                 .unwrap_or_default();
 
-            // Bind per-session egress proxy using `effective_declaration`, live host
-            // `upstream_proxy` credentials, gateway endpoints, suppressed hosts, and denied ports.
+            // Bind per-session egress proxy using `effective_declaration`, credential-hydrated
+            // frozen `upstream_proxy`, gateway endpoints, suppressed hosts, and denied ports.
             let mut proxy_config = inv.state.config.clone();
-            if let Some(live_proxy) = engine.load_config().upstream_proxy {
-                proxy_config.upstream_proxy = Some(live_proxy);
-            }
+            let live_proxy = engine.load_config().upstream_proxy;
+            proxy_config.upstream_proxy =
+                crate::exec_loop::gateway::hydrate_upstream_proxy_credentials(
+                    inv.state.config.upstream_proxy.as_deref(),
+                    live_proxy.as_deref(),
+                );
             let proxy = match bind_session_proxy_with_gateway_extras(
                 &sess_dir,
                 super::confinement::proxy_password()?,

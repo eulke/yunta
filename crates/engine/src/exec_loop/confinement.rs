@@ -507,9 +507,10 @@ pub(crate) async fn prepare_command_spec_runtime(
             .await
             .map_err(|e| format!("cannot create command confinement dir: {e}"))?;
         let mut proxy_config = config.clone();
-        if let Some(live_proxy) = live_upstream_proxy {
-            proxy_config.upstream_proxy = Some(live_proxy);
-        }
+        proxy_config.upstream_proxy = super::gateway::hydrate_upstream_proxy_credentials(
+            config.upstream_proxy.as_deref(),
+            live_upstream_proxy.as_deref(),
+        );
         let net_spec = if spec
             .network
             .iter()

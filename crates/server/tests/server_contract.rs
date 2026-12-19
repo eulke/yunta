@@ -148,6 +148,7 @@ fn seed_waiting_turn(dispatcher: &Dispatcher, kind: yunta_domain::event::Decisio
             merge_repair_item_id: None,
             workflow_pack: None,
             workflow_pack_digest: None,
+            project_config_blob: None,
         },
         EventBody::NodeStarted {
             node: node.clone(),
@@ -1620,6 +1621,7 @@ async fn remote_viewer_cannot_probe_host_paths_or_person_config_and_gateway_v1_r
                 merge_repair_item_id: None,
                 workflow_pack: None,
                 workflow_pack_digest: None,
+                project_config_blob: None,
             },
         })
         .unwrap();

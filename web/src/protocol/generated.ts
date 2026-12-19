@@ -587,6 +587,7 @@ export type EventBody = {
   kind: "run_created";
   merge_repair_item_id?: string | null | undefined;
   project: ProjectId;
+  project_config_blob?: Digest | null | undefined;
   runner_overrides?: Record<string, RunnerName> | undefined;
   spend_project?: string | null | undefined;
   work_item_fingerprint?: string | null | undefined;
@@ -955,6 +956,10 @@ export type EventBody = {
   deadline_kind: DeadlineKind;
   kind: "deadline_reached";
   source_seq: Seq;
+} | {
+  config: Config;
+  kind: "run_environment_refreshed";
+  refreshed_fields?: Array<string> | undefined;
 } | {
   detail: string;
   fault_id: string;

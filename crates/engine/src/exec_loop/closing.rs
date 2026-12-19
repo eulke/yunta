@@ -1205,6 +1205,19 @@ pub(crate) async fn eval_criterion_command(
     {
         existing_secrets.extend(hook());
     }
+    let data_dir_for_proxy = engine.data_dir.clone();
+    let person_root_for_proxy = engine.person_root.clone();
+    let include_person_for_proxy = !engine.is_remote_mode();
+    let live_proxy = tokio::task::spawn_blocking(move || {
+        crate::engine::load_live_trusted_upstream_proxy(
+            &data_dir_for_proxy,
+            &person_root_for_proxy,
+            include_person_for_proxy,
+        )
+    })
+    .await
+    .ok()
+    .flatten();
     let spec_runtime = match prepare_command_spec_runtime(
         &sess_dir,
         &eval_tree,
@@ -1213,7 +1226,7 @@ pub(crate) async fn eval_criterion_command(
         format!("eval-{short_run}-{nonce}"),
         cmd_spec,
         config,
-        config.upstream_proxy.clone(),
+        live_proxy,
         engine.external_sandbox,
         engine.is_remote_mode(),
         active_policy.as_ref(),
@@ -1633,6 +1646,19 @@ pub(crate) async fn run_live_check(
         {
             existing_secrets.extend(hook());
         }
+        let data_dir_for_proxy = engine.data_dir.clone();
+        let person_root_for_proxy = engine.person_root.clone();
+        let include_person_for_proxy = !engine.is_remote_mode();
+        let live_proxy = tokio::task::spawn_blocking(move || {
+            crate::engine::load_live_trusted_upstream_proxy(
+                &data_dir_for_proxy,
+                &person_root_for_proxy,
+                include_person_for_proxy,
+            )
+        })
+        .await
+        .ok()
+        .flatten();
         let env_bindings = engine.active_run_env_bindings(run_id);
         let report = judge_specs_core(
             JudgmentPhase::Work,
@@ -1644,7 +1670,7 @@ pub(crate) async fn run_live_check(
             &format!("chk-{short_run}-{nonce}"),
             Some("check"),
             config,
-            config.upstream_proxy.clone(),
+            live_proxy,
             engine.external_sandbox,
             engine.is_remote_mode(),
             active_policy.as_ref(),

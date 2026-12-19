@@ -192,6 +192,357 @@ pub struct LoadedConfigReport {
     pub project: ConfigLayerLoadState,
     pub effective: Arc<Config>,
     pub revision: Option<u64>,
+    /// Exact raw bytes read from `.yunta/config.yaml` (empty when absent or skipped on an unsafe
+    /// implicit root), captured once without TOCTOU for `RunCreated.project_config_blob`.
+    pub project_raw_bytes: Arc<[u8]>,
+}
+
+/// Pre-validated configuration bundle carried from RPC dispatch into work-item ingestion
+/// so the frozen project `.yunta/config.yaml` bytes are persisted without re-reading disk.
+#[derive(Clone)]
+pub struct PreloadedStartConfig {
+    pub config: Arc<Config>,
+    pub revision: Option<u64>,
+    pub project_raw_bytes: Arc<[u8]>,
+}
+
+fn raw_bytes_for_project_read(read: &ConfigLayerRawRead) -> Arc<[u8]> {
+    match read {
+        ConfigLayerRawRead::Bytes(bytes) => Arc::from(bytes.as_slice()),
+        ConfigLayerRawRead::Absent | ConfigLayerRawRead::IoError(_) => Arc::from(&[][..]),
+    }
+}
+
+/// Live trusted non-project configuration layers (`machine`, `organization`, optional `person`)
+/// used to refresh host execution-environment settings on retry or resume without re-reading
+/// live `project_root/.yunta/config.yaml`.
+struct TrustedHostLayers {
+    machine: Option<yunta_domain::config::ConfigLayer>,
+    organization: Option<yunta_domain::config::ConfigLayer>,
+    person: Option<yunta_domain::config::ConfigLayer>,
+}
+
+/// Loads live `network.upstream_proxy` strictly from trusted non-project layers so async
+/// command judges and live checks can hydrate proxy credentials without touching project config.
+pub(crate) fn load_live_trusted_upstream_proxy(
+    data_dir: &Path,
+    person_root: &Path,
+    include_person: bool,
+) -> Option<String> {
+    let machine_path = PathBuf::from("/etc/yunta/config.yaml");
+    let org_path = resolve_org_config_path(data_dir);
+    let person_path = person_root.join("config.yaml");
+    let machine = read_config_layer_raw(&machine_path);
+    let organization = read_config_layer_raw(&org_path);
+    let person = if include_person {
+        read_config_layer_raw(&person_path)
+    } else {
+        ConfigLayerRawRead::Absent
+    };
+    let (_, machine_cfg) = parse_config_layer_raw(&machine, machine_path, ConfigScope::Machine);
+    let (_, org_cfg) = parse_config_layer_raw(&organization, org_path, ConfigScope::Organization);
+    let (_, person_cfg) = parse_config_layer_raw(&person, person_path, ConfigScope::Person);
+    let layers: Vec<_> = [machine_cfg, org_cfg, person_cfg]
+        .into_iter()
+        .flatten()
+        .collect();
+    if layers.is_empty() {
+        return None;
+    }
+    resolve_layers(&layers).upstream_proxy
+}
+
+/// Returns `(seq, config)` for the latest effective run configuration recorded in `events`
+/// (`RunEnvironmentRefreshed` if present, otherwise `RunCreated`).
+pub(crate) fn effective_run_config_from_events(events: &[Event]) -> Option<(u64, &Config)> {
+    for ev in events.iter().rev() {
+        match &ev.body {
+            EventBody::RunEnvironmentRefreshed { config, .. }
+            | EventBody::RunCreated { config, .. } => {
+                return Some((ev.seq.get(), config));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn provenance_for_layers(
+    trusted: &TrustedHostLayers,
+    project: Option<&yunta_domain::config::ConfigLayer>,
+    pred: impl Fn(&yunta_domain::config::ConfigLayer) -> bool,
+    policy_clamped: bool,
+) -> String {
+    let mut parts = Vec::new();
+    if trusted.machine.as_ref().is_some_and(&pred) {
+        parts.push("machine");
+    }
+    if trusted.organization.as_ref().is_some_and(&pred) {
+        parts.push("organization");
+    }
+    if trusted.person.as_ref().is_some_and(&pred) {
+        parts.push("person");
+    }
+    if project.is_some_and(&pred) {
+        parts.push("project");
+    }
+    if policy_clamped {
+        parts.push("policy");
+    }
+    if parts.is_empty() {
+        "default".to_string()
+    } else {
+        parts.join("+")
+    }
+}
+
+/// Pure four-tier trusted-host environment merge for `RunEnvironmentRefreshed`.
+///
+/// Re-runs `resolve_layers` across `[machine, organization, person, frozen_project_layer]`,
+/// applies active `OrgPolicy` ceilings onto the resolved candidate BEFORE copying strictly the
+/// 13 host-environment fields onto `frozen`, leaving all frozen workflow governance, limits,
+/// runners, commands, guards, and path-deny contracts untouched.
+fn merge_refreshed_host_environment(
+    frozen: &Config,
+    trusted: &TrustedHostLayers,
+    frozen_project_layer: Option<yunta_domain::config::ConfigLayer>,
+    active_org: Option<&OrgPolicy>,
+) -> (Config, Vec<String>) {
+    let mut merged = frozen.clone();
+    let project_ref = frozen_project_layer.as_ref();
+
+    if let Some(proj_layer) = frozen_project_layer.clone() {
+        let layers: Vec<_> = [
+            trusted.machine.clone(),
+            trusted.organization.clone(),
+            trusted.person.clone(),
+            Some(proj_layer),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let mut resolved_4tier = if layers.is_empty() {
+            Config::default()
+        } else {
+            resolve_layers(&layers)
+        };
+        if let Some(org) = active_org {
+            apply_policy_to_config(&mut resolved_4tier, org);
+        }
+        merged.gateways = resolved_4tier.gateways;
+        merged.providers = resolved_4tier.providers;
+        merged.cli_gateway_bindings = resolved_4tier.cli_gateway_bindings;
+        merged.gateway_violations = resolved_4tier.gateway_violations;
+        merged.network_ca_bundle = resolved_4tier.network_ca_bundle;
+        merged.upstream_proxy = resolved_4tier.upstream_proxy;
+        merged.secrets = resolved_4tier.secrets;
+        merged.env_pass = resolved_4tier.env_pass;
+        merged.network_hosts = resolved_4tier.network_hosts;
+        merged.default_loads = resolved_4tier.default_loads;
+        merged.permissions.read_mode = resolved_4tier.permissions.read_mode;
+        merged.permissions.read_allow = resolved_4tier.permissions.read_allow;
+        merged.permissions.read_deny = resolved_4tier.permissions.read_deny;
+    } else {
+        // Conservative pre-upgrade fallback when `project_config_blob` is absent or unavailable:
+        // preserve frozen project-scoped providers, refresh trusted-only fields, monotonically
+        // tighten `read_deny`, clamp `network_hosts` per org without widening, and never widen
+        // `default_loads`, `read_mode`, `read_allow`, or `env_pass`.
+        let mut synth_proj = yunta_domain::config::ConfigLayer {
+            scope: Some(ConfigScope::Project),
+            ..Default::default()
+        };
+        for (pid, pcfg) in &frozen.providers {
+            if pcfg.source_scope == Some(ConfigScope::Project) {
+                synth_proj
+                    .config
+                    .providers
+                    .insert(pid.clone(), pcfg.clone());
+            }
+        }
+        let layers: Vec<_> = [
+            trusted.machine.clone(),
+            trusted.organization.clone(),
+            trusted.person.clone(),
+            Some(synth_proj),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let mut resolved = if layers.is_empty() {
+            Config::default()
+        } else {
+            resolve_layers(&layers)
+        };
+        if let Some(org) = active_org {
+            apply_policy_to_config(&mut resolved, org);
+        }
+        merged.gateways = resolved.gateways;
+        merged.providers = resolved.providers;
+        merged.cli_gateway_bindings = resolved.cli_gateway_bindings;
+        // Preserve any recorded project-scoped gateway violations because the synthetic
+        // fallback lacks the raw project YAML that produced them.
+        let mut combined_violations: Vec<_> = frozen
+            .gateway_violations
+            .iter()
+            .filter(|v| v.project_scoped)
+            .cloned()
+            .collect();
+        for v in resolved.gateway_violations {
+            if !combined_violations.contains(&v) {
+                combined_violations.push(v);
+            }
+        }
+        merged.gateway_violations = combined_violations;
+        merged.network_ca_bundle = resolved.network_ca_bundle;
+        merged.upstream_proxy = resolved.upstream_proxy;
+        merged.secrets = resolved.secrets;
+        for deny in resolved.permissions.read_deny {
+            if !merged.permissions.read_deny.contains(&deny) {
+                merged.permissions.read_deny.push(deny);
+            }
+        }
+        if let Some(org) = active_org {
+            if matches!(
+                org.network_ceiling,
+                yunta_domain::policy::NetworkCeiling::None
+            ) {
+                merged.network_hosts.clear();
+            } else if !org.network_hosts_deny.is_empty() {
+                merged.network_hosts.retain(|h| {
+                    !org.network_hosts_deny
+                        .iter()
+                        .any(|deny| yunta_domain::policy::host_matches_deny_pattern(h, deny))
+                });
+            }
+        }
+    }
+
+    let frozen_wire = frozen.redacted_for_wire();
+    let candidate_wire = merged.redacted_for_wire();
+    let policy_clamped_net = active_org.is_some_and(|org| {
+        matches!(
+            org.network_ceiling,
+            yunta_domain::policy::NetworkCeiling::None
+        ) || !org.network_hosts_deny.is_empty()
+    });
+    let mut refreshed_fields = Vec::new();
+    let mut record = |name: &str, changed: bool, prov: String| {
+        if changed {
+            refreshed_fields.push(format!("{name}({prov})"));
+        }
+    };
+    record(
+        "gateways",
+        frozen_wire.gateways != candidate_wire.gateways,
+        provenance_for_layers(
+            trusted,
+            project_ref,
+            |l| !l.config.gateways.is_empty(),
+            false,
+        ),
+    );
+    record(
+        "providers",
+        frozen_wire.providers != candidate_wire.providers,
+        provenance_for_layers(
+            trusted,
+            project_ref,
+            |l| !l.config.providers.is_empty(),
+            false,
+        ),
+    );
+    record(
+        "cli_gateway_bindings",
+        frozen_wire.cli_gateway_bindings != candidate_wire.cli_gateway_bindings,
+        provenance_for_layers(
+            trusted,
+            project_ref,
+            |l| !l.config.providers.is_empty(),
+            false,
+        ),
+    );
+    record(
+        "gateway_violations",
+        frozen_wire.gateway_violations != candidate_wire.gateway_violations,
+        provenance_for_layers(
+            trusted,
+            project_ref,
+            |l| !l.config.gateways.is_empty() || !l.config.providers.is_empty(),
+            false,
+        ),
+    );
+    record(
+        "network.ca_bundle",
+        frozen_wire.network_ca_bundle != candidate_wire.network_ca_bundle,
+        provenance_for_layers(
+            trusted,
+            project_ref,
+            |l| l.config.network_ca_bundle.is_some(),
+            false,
+        ),
+    );
+    record(
+        "network.upstream_proxy",
+        frozen_wire.upstream_proxy != candidate_wire.upstream_proxy,
+        provenance_for_layers(
+            trusted,
+            project_ref,
+            |l| l.config.upstream_proxy.is_some(),
+            false,
+        ),
+    );
+    record(
+        "secrets",
+        frozen_wire.secrets != candidate_wire.secrets,
+        provenance_for_layers(
+            trusted,
+            project_ref,
+            |l| !l.config.secrets.is_empty(),
+            false,
+        ),
+    );
+    record(
+        "env.pass",
+        frozen_wire.env_pass != candidate_wire.env_pass,
+        provenance_for_layers(trusted, project_ref, |l| l.explicit_env_pass, false),
+    );
+    record(
+        "network.hosts",
+        frozen_wire.network_hosts != candidate_wire.network_hosts,
+        provenance_for_layers(
+            trusted,
+            project_ref,
+            |l| l.explicit_network_hosts,
+            policy_clamped_net,
+        ),
+    );
+    record(
+        "defaults.loads",
+        frozen_wire.default_loads != candidate_wire.default_loads,
+        provenance_for_layers(trusted, project_ref, |l| l.explicit_default_loads, false),
+    );
+    record(
+        "permissions.read.mode",
+        frozen_wire.permissions.read_mode != candidate_wire.permissions.read_mode,
+        provenance_for_layers(trusted, project_ref, |l| l.explicit_read_mode, false),
+    );
+    record(
+        "permissions.read.allow",
+        frozen_wire.permissions.read_allow != candidate_wire.permissions.read_allow,
+        provenance_for_layers(trusted, project_ref, |l| l.explicit_read_allow, false),
+    );
+    record(
+        "permissions.read.deny",
+        frozen_wire.permissions.read_deny != candidate_wire.permissions.read_deny,
+        provenance_for_layers(
+            trusted,
+            project_ref,
+            |l| !l.config.permissions.read_deny.is_empty(),
+            false,
+        ),
+    );
+
+    (merged, refreshed_fields)
 }
 
 impl LoadedConfigReport {
@@ -1239,9 +1590,11 @@ struct CachedConfig {
     skills_dir_sig: Vec<(PathBuf, Option<(u64, u32)>)>,
     rag_sig: BTreeSet<yunta_domain::id::SourceId>,
     config: Arc<Config>,
+    project_raw_bytes: Arc<[u8]>,
 }
 
 type CheckedWfCacheKey = (PathBuf, String, u64, Option<u8>);
+type RunWorkflowCacheEntry = (u64, u64, CheckedWorkflow);
 
 #[derive(Default)]
 struct CheckedWfCache {
@@ -1333,6 +1686,7 @@ struct PreparedIngestion {
     policy_gen: u64,
     cacheable_policy: bool,
     wf_path: PathBuf,
+    _blob_pins: Vec<BlobPinGuard>,
 }
 
 /// Ownership classification returned by a multi-project prune resolver for one run.
@@ -1391,7 +1745,7 @@ pub struct Engine {
     id_counter: Arc<Mutex<u128>>,
     idempotency: Arc<Mutex<BTreeMap<(String, String), RunId>>>,
     requests: Arc<Mutex<BTreeMap<RunId, String>>>,
-    run_workflows: Arc<Mutex<BTreeMap<RunId, (u64, CheckedWorkflow)>>>,
+    run_workflows: Arc<Mutex<BTreeMap<RunId, RunWorkflowCacheEntry>>>,
     run_workflow_paths: Arc<Mutex<BTreeMap<RunId, PathBuf>>>,
     run_call_workflow_paths: Arc<Mutex<BTreeMap<(RunId, NodePath), PathBuf>>>,
     run_worktrees: Arc<Mutex<BTreeMap<RunId, (PathBuf, String)>>>,
@@ -1716,6 +2070,12 @@ impl Engine {
     pub fn set_remote_mode(&self, enabled: bool) {
         self.remote_mode
             .store(enabled, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Returns all configuration-defining events (`run_created`, `run_environment_refreshed`)
+    /// recorded for `run_id`, backed by `idx_events_run_kind`.
+    pub fn config_events_for_run(&self, run_id: &RunId) -> Result<Vec<Event>, ProtocolError> {
+        self.store.config_events_for_run(run_id).map_err(store_err)
     }
 
     /// Returns whether this engine is serving a remote listener.
@@ -3947,7 +4307,7 @@ impl Engine {
         params: &IngestionSubmitParams,
         policy: Option<&OrgPolicy>,
         actor: Actor,
-        preloaded_config: Option<(Arc<Config>, Option<u64>)>,
+        preloaded_config: Option<PreloadedStartConfig>,
         audit_row: Option<(i64, String, String, String)>,
     ) -> Result<(IngestionSubmitResult, bool), ProtocolError> {
         self.ingest_work_item_with_config_scoped(
@@ -3968,7 +4328,7 @@ impl Engine {
         params: &IngestionSubmitParams,
         policy: Option<&OrgPolicy>,
         actor: Actor,
-        preloaded_config: Option<(Arc<Config>, Option<u64>)>,
+        preloaded_config: Option<PreloadedStartConfig>,
         audit_row: Option<(i64, String, String, String)>,
         allow_person: bool,
     ) -> Result<(IngestionSubmitResult, bool), ProtocolError> {
@@ -3993,7 +4353,7 @@ impl Engine {
         params: &IngestionSubmitParams,
         policy: Option<&OrgPolicy>,
         actor: Actor,
-        preloaded_config: Option<(Arc<Config>, Option<u64>)>,
+        preloaded_config: Option<PreloadedStartConfig>,
         resolved_route: Option<ResolvedIngestionRoute>,
         audit_row: Option<(i64, String, String, String)>,
         allow_person: bool,
@@ -4049,6 +4409,7 @@ impl Engine {
         };
         drop(permit);
 
+        let blob_pins = prep._blob_pins;
         let (prepared, audit_committed) = match (prep.needs_drive, audit_row) {
             (false, Some(row)) => (prep.prepared.with_audit_row(row), true),
             _ => (prep.prepared, false),
@@ -4068,7 +4429,7 @@ impl Engine {
             if let Ok(mut map) = self.run_workflows.lock() {
                 map.insert(
                     prep.candidate_run_id.clone(),
-                    (prep.policy_gen, prep.checked.clone()),
+                    (prep.policy_gen, 1, prep.checked.clone()),
                 );
             }
         }
@@ -4080,6 +4441,7 @@ impl Engine {
         let commit_res = self
             .commit_prepared_ingest_group(prepared, expected_commit_gen)
             .await;
+        drop(blob_pins);
         let (dedup, _appended_follow_up) = match commit_res {
             Ok(pair) => pair,
             Err(err) => {
@@ -4693,7 +5055,7 @@ impl Engine {
         params: &IngestionSubmitParams,
         policy: Option<&OrgPolicy>,
         actor: &Actor,
-        preloaded_config: Option<(Arc<Config>, Option<u64>)>,
+        preloaded_config: Option<PreloadedStartConfig>,
         resolved_route: Option<ResolvedIngestionRoute>,
         allow_person: bool,
     ) -> Result<PreparedIngestion, ProtocolError> {
@@ -4707,11 +5069,11 @@ impl Engine {
             (None, None) => (None, true),
             (None, Some(caller_pol)) => (Some(caller_pol.clone()), false),
         };
-        let (raw_cfg_arc, cfg_rev) = match preloaded_config {
-            Some(pre) => pre,
+        let (raw_cfg_arc, cfg_rev, project_raw_bytes) = match preloaded_config {
+            Some(pre) => (pre.config, pre.revision, pre.project_raw_bytes),
             None => {
                 let report = self.validate_config_for_start(allow_person, !allow_person)?;
-                (report.effective, report.revision)
+                (report.effective, report.revision, report.project_raw_bytes)
             }
         };
         let (project_id, wf_name_resolved, input_map) = match resolved_route {
@@ -4975,6 +5337,15 @@ impl Engine {
             .map_err(|e| ProtocolError::invalid("workflow_name", e.to_string()))?;
         let request_text = inputs.get("request").cloned();
 
+        let project_config_digest = self
+            .blobs
+            .put(&project_raw_bytes, wf_blob_limit)
+            .map_err(store_err)?;
+        let blob_pins = vec![
+            self.pin_in_flight_blob(wf_digest.clone()),
+            self.pin_in_flight_blob(project_config_digest.clone()),
+        ];
+
         // Build `RunCreated` and any deterministic pure-event initial step so incident dedup,
         // run creation, `run_starters`, and initial gate opening commit in one SQLite transaction.
         let candidate_run_id = self.next_run_id();
@@ -5003,6 +5374,7 @@ impl Engine {
                 merge_repair_item_id: None,
                 workflow_pack,
                 workflow_pack_digest,
+                project_config_blob: Some(project_config_digest),
             },
         };
         let initial_state = fold(RunState::default(), &created);
@@ -5100,6 +5472,7 @@ impl Engine {
             policy_gen,
             cacheable_policy,
             wf_path,
+            _blob_pins: blob_pins,
         })
     }
 
@@ -5279,6 +5652,7 @@ impl Engine {
         } else {
             resolve_layers(&layers)
         };
+        let project_raw_bytes = raw_bytes_for_project_read(&project);
         LoadedConfigReport {
             machine: machine_state,
             organization: organization_state,
@@ -5286,6 +5660,7 @@ impl Engine {
             project: project_state,
             effective: Arc::new(effective),
             revision: None,
+            project_raw_bytes,
         }
     }
 
@@ -5351,6 +5726,7 @@ impl Engine {
                             project: cached.project_state.clone(),
                             effective: Arc::clone(&cached.config),
                             revision: Some(cached.revision),
+                            project_raw_bytes: Arc::clone(&cached.project_raw_bytes),
                         },
                     )
                 })
@@ -5456,6 +5832,7 @@ impl Engine {
                         project: cached.project_state.clone(),
                         effective: Arc::clone(&cached.config),
                         revision: Some(cached.revision),
+                        project_raw_bytes: Arc::clone(&cached.project_raw_bytes),
                     };
                 }
             }
@@ -5465,6 +5842,7 @@ impl Engine {
                 .map_or(0, |c| c.revision)
                 .max(guard.1.as_ref().map_or(0, |c| c.revision));
             let next_rev = max_rev.saturating_add(1);
+            let project_raw_bytes_cached = raw_bytes_for_project_read(&project);
             let entry = Some(CachedConfig {
                 revision: next_rev,
                 machine,
@@ -5478,15 +5856,16 @@ impl Engine {
                 skills_dir_sig,
                 rag_sig: registered_rag_sources,
                 config: Arc::clone(&resolved),
+                project_raw_bytes: Arc::clone(&project_raw_bytes_cached),
             });
             if include_person {
                 guard.1 = entry;
             } else {
                 guard.0 = entry;
             }
-            Some(next_rev)
+            (Some(next_rev), project_raw_bytes_cached)
         } else {
-            None
+            (None, raw_bytes_for_project_read(&project))
         };
 
         LoadedConfigReport {
@@ -5495,7 +5874,8 @@ impl Engine {
             person: person_state,
             project: project_state,
             effective: resolved,
-            revision: rev,
+            revision: rev.0,
+            project_raw_bytes: rev.1,
         }
     }
 
@@ -7329,6 +7709,11 @@ impl Engine {
             .put(src_view.source.as_bytes(), wf_blob_limit)
             .map_err(store_err)?;
         let _wf_blob_pin = self.pin_in_flight_blob(wf_digest.clone());
+        let project_config_digest = self
+            .blobs
+            .put(&cfg_report.project_raw_bytes, wf_blob_limit)
+            .map_err(store_err)?;
+        let _proj_blob_pin = self.pin_in_flight_blob(project_config_digest.clone());
 
         let project_id = ProjectId::parse(
             self.project_root
@@ -7370,6 +7755,7 @@ impl Engine {
                 merge_repair_item_id,
                 workflow_pack,
                 workflow_pack_digest,
+                project_config_blob: Some(project_config_digest),
             },
         };
         if let Some(r) = &req.request {
@@ -7383,7 +7769,7 @@ impl Engine {
             == policy_gen
         {
             if let Ok(mut map) = self.run_workflows.lock() {
-                map.insert(run_id.clone(), (policy_gen, checked));
+                map.insert(run_id.clone(), (policy_gen, 1, checked));
             }
         }
         if let Ok(mut map) = self.run_workflow_paths.lock() {
@@ -9449,10 +9835,26 @@ impl Engine {
                 None
             };
 
+        let interruption = state.worker_interruptions.get(&params.decision_id);
         let will_stop_run = matches!(open_dec.kind, DecisionKind::Failure | DecisionKind::Cap)
             && params.option.as_str() == "stop";
+        let refreshed_env = if open_dec.kind == DecisionKind::Failure
+            && params.option.as_str() == "retry"
+            && interruption.is_none()
+        {
+            self.prepare_refreshed_environment(&params.run_id, &state, None)?
+        } else {
+            None
+        };
+        let validation_state = if let Some((ref merged_cfg, _)) = refreshed_env {
+            let mut s = state.clone();
+            s.config = merged_cfg.clone();
+            s
+        } else {
+            state.clone()
+        };
         if !will_stop_run {
-            self.validate_run_continuation_policy(&params.run_id, &state)?;
+            self.validate_run_continuation_policy(&params.run_id, &validation_state)?;
         }
 
         let resolved_body = EventBody::DecisionResolved {
@@ -9586,7 +9988,6 @@ impl Engine {
             }
             _ => {}
         }
-        let interruption = state.worker_interruptions.get(&params.decision_id);
         if let Some(binding) = interruption.filter(|_| will_stop_run) {
             // Stop postpones the choice. Keep a fresh question bound to the
             // same effect so resume can neither run it silently nor strand it.
@@ -9657,6 +10058,15 @@ impl Engine {
         }
         if let Some((cap, amount)) = cap_grant_spec {
             batch.push((actor.clone(), EventBody::GrantRecorded { cap, amount }));
+        }
+        if let Some((merged_cfg, refreshed_fields)) = refreshed_env {
+            batch.push((
+                Actor::engine(),
+                EventBody::RunEnvironmentRefreshed {
+                    config: Box::new(merged_cfg.redacted_for_wire()),
+                    refreshed_fields,
+                },
+            ));
         }
         if open_dec.kind == DecisionKind::Failure
             || (open_dec.kind == DecisionKind::Reopen && params.option.as_str() != "keep")
@@ -10579,17 +10989,417 @@ impl Engine {
         Ok(())
     }
 
+    /// Loads ONLY trusted host configuration layers (`machine`, `organization`, and optionally
+    /// `person` when `allow_person && !self.is_remote_mode()`), failing closed if any live
+    /// trusted layer is unreadable or invalid.
+    fn load_trusted_host_config_layers(
+        &self,
+        allow_person: bool,
+    ) -> Result<TrustedHostLayers, ProtocolError> {
+        let include_person = allow_person && !self.is_remote_mode();
+        let is_remote = self.is_remote_mode();
+        let machine_path = PathBuf::from("/etc/yunta/config.yaml");
+        let org_path = resolve_org_config_path(&self.data_dir);
+        let person_path = self.person_root.join("config.yaml");
+
+        let machine_raw = read_config_layer_raw(&machine_path);
+        let org_raw = read_config_layer_raw(&org_path);
+        let person_raw = if include_person {
+            read_config_layer_raw(&person_path)
+        } else {
+            ConfigLayerRawRead::Absent
+        };
+        let (machine_state, machine_cfg) =
+            parse_config_layer_raw(&machine_raw, machine_path, ConfigScope::Machine);
+        let (org_state, org_cfg) =
+            parse_config_layer_raw(&org_raw, org_path, ConfigScope::Organization);
+        let (person_state, person_cfg) =
+            parse_config_layer_raw(&person_raw, person_path, ConfigScope::Person);
+
+        for (scope, layer_state) in [
+            (ConfigScope::Machine, &machine_state),
+            (ConfigScope::Organization, &org_state),
+            (ConfigScope::Person, &person_state),
+        ] {
+            if matches!(layer_state, ConfigLayerLoadState::Invalid { .. }) {
+                if let Some(sanitized) = sanitize_config_layer_error(scope, layer_state, is_remote)
+                {
+                    return Err(ProtocolError::refused(
+                        "config_invalid",
+                        format!(
+                            "{} config `{}` is invalid ({}): {}",
+                            sanitized.scope, sanitized.path, sanitized.rule, sanitized.message
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(TrustedHostLayers {
+            machine: machine_cfg,
+            organization: org_cfg,
+            person: person_cfg,
+        })
+    }
+
+    /// Computes and validates a refreshed host-environment configuration against live trusted
+    /// host layers and the run's frozen `project_config_blob` (never re-reading live
+    /// `project_root/.yunta/config.yaml`). Returns `Ok(None)` when no refreshable field changed.
+    fn prepare_refreshed_environment(
+        &self,
+        run_id: &RunId,
+        state: &RunState,
+        runner_override: Option<&RunnerName>,
+    ) -> Result<Option<(Config, Vec<String>)>, ProtocolError> {
+        let is_remote = self.is_remote_mode();
+        let allow_person = !is_remote;
+        let trusted = self.load_trusted_host_config_layers(allow_person)?;
+        let active_org = self.active_policy();
+
+        let frozen_project_layer = if let Some(ref digest) = state.project_config_blob {
+            match self.blobs.get(digest) {
+                Ok(bytes) if bytes.is_empty() => Some(yunta_domain::config::ConfigLayer {
+                    scope: Some(ConfigScope::Project),
+                    ..Default::default()
+                }),
+                Ok(bytes) => match String::from_utf8(bytes) {
+                    Ok(yaml) => {
+                        match yunta_domain::config::parse_config(&yaml, ConfigScope::Project) {
+                            Ok(layer) => Some(layer),
+                            Err(err) => {
+                                tracing::warn!(
+                                    run = %run_id,
+                                    error = %err,
+                                    "frozen project_config_blob failed to parse; falling back to conservative host refresh"
+                                );
+                                None
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            run = %run_id,
+                            error = %err,
+                            "frozen project_config_blob is not valid UTF-8; falling back to conservative host refresh"
+                        );
+                        None
+                    }
+                },
+                Err(err) => {
+                    tracing::warn!(
+                        run = %run_id,
+                        error = %err,
+                        "frozen project_config_blob missing from blob store; falling back to conservative host refresh"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let (merged, refreshed_fields) = merge_refreshed_host_environment(
+            &state.config,
+            &trusted,
+            frozen_project_layer,
+            active_org.as_ref(),
+        );
+        if refreshed_fields.is_empty() {
+            return Ok(None);
+        }
+
+        // Reject any project-scoped gateway violation before checking workflows.
+        if let Some(violation) = merged.gateway_violations.iter().find(|v| v.project_scoped) {
+            return Err(ProtocolError::refused(
+                &violation.rule,
+                violation.message.clone(),
+            ));
+        }
+
+        // Load frozen root workflow and all active child call frames from durable blobs so
+        // gateway, workflow, secret, policy, and CA validations cover both root and active calls.
+        let events = self.events_for_run(run_id)?;
+        let Some((workflow_name, workflow_digest, effective_level, ask_always, runner_overrides)) =
+            events.iter().find_map(|ev| match &ev.body {
+                EventBody::RunCreated {
+                    workflow,
+                    workflow_digest,
+                    effective_level,
+                    ask_always,
+                    runner_overrides,
+                    ..
+                } => Some((
+                    workflow.clone(),
+                    workflow_digest.clone(),
+                    *effective_level,
+                    *ask_always,
+                    runner_overrides.clone(),
+                )),
+                _ => None,
+            })
+        else {
+            return Err(ProtocolError::not_found("run", run_id.as_str()));
+        };
+
+        let wf_bytes = self.blobs.get(&workflow_digest).map_err(store_err)?;
+        let wf_src = String::from_utf8(wf_bytes).map_err(|e| {
+            ProtocolError::invalid("utf8", format!("workflow blob invalid UTF-8: {e}"))
+        })?;
+        let mut root_wf = parse_workflow(&wf_src).map_err(|e| {
+            ProtocolError::invalid(
+                "workflow_parse",
+                format!("workflow blob failed to parse: {e}"),
+            )
+        })?;
+        let mut dummy_gates = BTreeMap::new();
+        apply_run_request_overrides_raw(
+            &mut root_wf,
+            &mut dummy_gates,
+            ask_always,
+            &runner_overrides,
+            &merged,
+        )?;
+        if let Some(ref pol) = active_org {
+            enforce_ask_floor(&mut root_wf, &mut dummy_gates, pol);
+        }
+        let wf_path = self.run_workflow_path(run_id);
+        let mut root_ctx = self.workflows.build_check_context_for_workflow(
+            &root_wf,
+            Some(workflow_name.as_str()),
+            wf_path.as_deref(),
+            CheckProfile::Standard,
+            allow_person,
+            merged.limits.call_depth,
+        );
+        self.rehydrate_entered_calls(&events, merged.limits.call_depth, &mut root_ctx)
+            .map_err(|msg| ProtocolError::invalid("workflow_check", msg))?;
+        root_ctx.runner_overrides = runner_overrides.clone();
+        if let Some(lvl) = effective_level {
+            enforce_adoption_level_on_workflow(
+                &mut root_wf,
+                &mut dummy_gates,
+                &merged,
+                AdoptionLevel::from_u8(lvl),
+                &root_ctx,
+            )?;
+        }
+        if wf_path
+            .as_deref()
+            .and_then(|p| std::fs::read(p).ok())
+            .map(|b| Digest::of_bytes(&b))
+            .as_ref()
+            != Some(&workflow_digest)
+        {
+            root_ctx.known_prompt_files = None;
+            root_ctx.prompt_file_contents.clear();
+        }
+
+        // Parse active child call workflows from their recorded immutable blobs.
+        let mut parsed_active_calls: Vec<(
+            NodePath,
+            Workflow,
+            yunta_domain::fold::ActiveCallFrame,
+        )> = Vec::new();
+        for (call_path, frame) in &state.active_calls {
+            let bytes = self.blobs.get(&frame.workflow_digest).map_err(store_err)?;
+            let src = String::from_utf8(bytes).map_err(|e| {
+                ProtocolError::invalid(
+                    "utf8",
+                    format!(
+                        "recorded sub-workflow `{}` is not valid UTF-8: {e}",
+                        frame.workflow
+                    ),
+                )
+            })?;
+            let mut sub_wf = parse_workflow(&src).map_err(|e| {
+                ProtocolError::invalid(
+                    "workflow_parse",
+                    format!(
+                        "recorded sub-workflow `{}` failed to parse: {e}",
+                        frame.workflow
+                    ),
+                )
+            })?;
+            let mut sub_gates = BTreeMap::new();
+            apply_call_overrides_raw(
+                &mut sub_wf,
+                &mut sub_gates,
+                call_path,
+                ask_always,
+                &runner_overrides,
+                &merged,
+            )?;
+            if let Some(ref pol) = active_org {
+                enforce_ask_floor(&mut sub_wf, &mut sub_gates, pol);
+            }
+            parsed_active_calls.push((call_path.clone(), sub_wf, frame.clone()));
+        }
+
+        // Compute referenced runners across frozen root + all active call frames + overrides.
+        let mut all_wfs = vec![root_wf.clone()];
+        for (_, sub_wf, _) in &parsed_active_calls {
+            all_wfs.push(sub_wf.clone());
+        }
+        let mut referenced = collect_referenced_runners_for_workflows(&all_wfs, &merged);
+        referenced.extend(state.runner_overrides.values().cloned());
+        if let Some(ovr) = runner_override {
+            referenced.insert(ovr.clone());
+        }
+
+        // Validate effective gateways strictly over `Some(&referenced)`.
+        yunta_domain::config::validate_effective_config_gateways(&merged, Some(&referenced))
+            .map_err(gateway_issue_to_protocol_error)?;
+
+        // Re-check frozen root workflow against `&merged`.
+        check_workflow(root_wf, &merged, &root_ctx).map_err(|diags| {
+            let msg = diags
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; ");
+            ProtocolError::invalid("workflow_check", msg)
+        })?;
+
+        // Re-check every active child call frame against `&merged`.
+        for (call_path, sub_wf, frame) in parsed_active_calls {
+            let call_path_opt = self
+                .run_call_workflow_paths
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&(run_id.clone(), call_path.clone())).cloned());
+            let mut sub_ctx = self.workflows.build_check_context_for_workflow(
+                &sub_wf,
+                Some(frame.workflow.as_str()),
+                call_path_opt.as_deref(),
+                CheckProfile::Standard,
+                allow_person,
+                merged.limits.call_depth,
+            );
+            self.rehydrate_entered_calls(&events, merged.limits.call_depth, &mut sub_ctx)
+                .map_err(|msg| ProtocolError::invalid("workflow_check", msg))?;
+            sub_ctx.runner_overrides = runner_overrides.clone();
+            if call_path_opt
+                .as_deref()
+                .and_then(|p| std::fs::read(p).ok())
+                .map(|b| Digest::of_bytes(&b))
+                .as_ref()
+                != Some(&frame.workflow_digest)
+            {
+                sub_ctx.known_prompt_files = None;
+                sub_ctx.prompt_file_contents.clear();
+            }
+            check_workflow(sub_wf, &merged, &sub_ctx).map_err(|diags| {
+                let msg = diags
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                ProtocolError::invalid("workflow_check", msg)
+            })?;
+        }
+
+        // Validate OrgPolicy against `&merged` (covers root + active calls).
+        if let Some(ref org) = active_org {
+            let mut candidate_state = state.clone();
+            candidate_state.config = merged.clone();
+            self.validate_run_continuation_policy_with_org(run_id, &candidate_state, org)?;
+        }
+
+        // Validate `network.ca_bundle` and referenced external gateway `ca_bundle` paths.
+        let host_home = crate::exec_loop::confinement::host_home_dir();
+        if let Some(ref raw_ca) = merged.network_ca_bundle {
+            crate::exec_loop::gateway::validate_ca_bundle_path_sync(
+                raw_ca,
+                "network `ca_bundle`",
+                &merged,
+                &host_home,
+                &self.data_dir,
+                &self.project_root,
+                &self.project_root,
+                is_remote,
+            )?;
+        }
+        let mut seen_ca_providers = BTreeSet::new();
+        let mut seen_rns = BTreeSet::new();
+        let mut q: std::collections::VecDeque<RunnerName> = referenced.into_iter().collect();
+        while let Some(rn) = q.pop_front() {
+            if !seen_rns.insert(rn.clone()) {
+                continue;
+            }
+            let pid = if let Some(rc) = merged.runners.get(&rn) {
+                for fb in &rc.fallback {
+                    q.push_back(fb.clone());
+                }
+                rc.provider.clone()
+            } else if let Ok(p) = yunta_domain::id::ProviderId::parse(rn.as_str()) {
+                p
+            } else {
+                continue;
+            };
+            if let Ok(Some((cid, pcfg))) = merged.resolve_provider_config(&pid) {
+                if !seen_ca_providers.insert(cid.clone()) {
+                    continue;
+                }
+                let Some(ref gw_ref) = pcfg.gateway else {
+                    continue;
+                };
+                let Some(gw) = merged.gateways.get(&gw_ref.id) else {
+                    continue;
+                };
+                let Ok(decl) = ProviderDeclaration::resolve_checked(cid.as_str(), Some(pcfg))
+                else {
+                    continue;
+                };
+                if self.builtin_gateway_url_for(decl.kind.as_str()).is_some() {
+                    continue;
+                }
+                if let Some(ref raw_ca) = gw.ca_bundle {
+                    crate::exec_loop::gateway::validate_ca_bundle_path_sync(
+                        raw_ca,
+                        "gateway `ca_bundle`",
+                        &merged,
+                        &host_home,
+                        &self.data_dir,
+                        &self.project_root,
+                        &self.project_root,
+                        is_remote,
+                    )?;
+                }
+            }
+        }
+
+        Ok(Some((merged, refreshed_fields)))
+    }
+
     /// Validates policy, pack signatures, runner override, and token cap ceilings before
     /// consuming a delegated bridge replay key for `run.resume`.
     pub fn validate_resume_run(&self, params: &RunResumeParams) -> Result<(), ProtocolError> {
         let state = self.load_existing_run_state(&params.run_id)?;
-        validate_runner_override_gateways(&state.config, params.runner_override.as_ref())?;
+        let refreshed_env = if state.status == RunStatus::Stopped {
+            self.prepare_refreshed_environment(
+                &params.run_id,
+                &state,
+                params.runner_override.as_ref(),
+            )?
+        } else {
+            None
+        };
+        let effective_state = if let Some((ref merged_cfg, _)) = refreshed_env {
+            let mut s = state.clone();
+            s.config = merged_cfg.clone();
+            s
+        } else {
+            state
+        };
+        validate_runner_override_gateways(
+            &effective_state.config,
+            params.runner_override.as_ref(),
+        )?;
         if let Some(org) = self.active_policy() {
-            self.validate_run_continuation_policy_with_org(&params.run_id, &state, &org)?;
+            self.validate_run_continuation_policy_with_org(&params.run_id, &effective_state, &org)?;
             if let Some(ref ovr) = params.runner_override {
                 validate_runner_override_against_policy(
                     ovr.as_str(),
-                    &state.config,
+                    &effective_state.config,
                     &org,
                     self.is_remote_mode(),
                 )?;
@@ -10821,47 +11631,119 @@ impl Engine {
         params: &RunResumeParams,
         actor: Actor,
     ) -> Result<RunView, ProtocolError> {
+        /// Maximum CAS attempts when appending a refreshed environment during `run.resume`.
+        const MAX_RESUME_REFRESH_ATTEMPTS: usize = 2;
         let cfg = self.load_config();
         let active_org = self.active_policy();
-        let state = self.load_existing_run_state(&params.run_id)?;
-        validate_runner_override_gateways(&state.config, params.runner_override.as_ref())?;
-        if let Some(ref org) = active_org {
-            self.validate_run_continuation_policy_with_org(&params.run_id, &state, org)?;
-            if let Some(ref ovr) = params.runner_override {
-                validate_runner_override_against_policy(
-                    ovr.as_str(),
-                    &state.config,
+
+        for attempt in 0..MAX_RESUME_REFRESH_ATTEMPTS {
+            let state = self.load_existing_run_state(&params.run_id)?;
+            let refreshed_env = if state.status == RunStatus::Stopped {
+                self.prepare_refreshed_environment(
+                    &params.run_id,
+                    &state,
+                    params.runner_override.as_ref(),
+                )?
+            } else {
+                None
+            };
+            let effective_state = if let Some((ref merged_cfg, _)) = refreshed_env {
+                let mut s = state.clone();
+                s.config = merged_cfg.clone();
+                s
+            } else {
+                state.clone()
+            };
+            validate_runner_override_gateways(
+                &effective_state.config,
+                params.runner_override.as_ref(),
+            )?;
+            if let Some(ref org) = active_org {
+                self.validate_run_continuation_policy_with_org(
+                    &params.run_id,
+                    &effective_state,
                     org,
-                    self.is_remote_mode(),
                 )?;
+                if let Some(ref ovr) = params.runner_override {
+                    validate_runner_override_against_policy(
+                        ovr.as_str(),
+                        &effective_state.config,
+                        org,
+                        self.is_remote_mode(),
+                    )?;
+                }
             }
-        }
-        let mut batch = Vec::new();
-        if let Some(amount) = params.grant_tokens {
-            self.enforce_org_token_cap_for_grant(&params.run_id, amount)?;
+            let mut batch = Vec::new();
+            if let Some(amount) = params.grant_tokens {
+                self.enforce_org_token_cap_for_grant(&params.run_id, amount)?;
+                batch.push((
+                    actor.clone(),
+                    EventBody::GrantRecorded {
+                        cap: CapKind::Tokens,
+                        amount,
+                    },
+                ));
+            }
+            let has_refresh = refreshed_env.is_some();
+            if let Some((merged_cfg, refreshed_fields)) = refreshed_env {
+                batch.push((
+                    Actor::engine(),
+                    EventBody::RunEnvironmentRefreshed {
+                        config: Box::new(merged_cfg.redacted_for_wire()),
+                        refreshed_fields,
+                    },
+                ));
+            }
             batch.push((
                 actor.clone(),
-                EventBody::GrantRecorded {
-                    cap: CapKind::Tokens,
-                    amount,
+                EventBody::RunResumed {
+                    runner_override: params.runner_override.clone(),
                 },
             ));
+            if has_refresh {
+                match self.store.append_decision_batch(
+                    &params.run_id,
+                    state.last_seq,
+                    (self.clock)(),
+                    batch,
+                    None,
+                    Some(cfg.limits.parallel_runs),
+                    None,
+                ) {
+                    Ok(Some(_)) => break,
+                    Ok(None) => {
+                        return Err(ProtocolError::not_found("run", params.run_id.as_str()));
+                    }
+                    Err(StoreError::SequenceMismatch { .. })
+                        if attempt + 1 < MAX_RESUME_REFRESH_ATTEMPTS =>
+                    {
+                        continue;
+                    }
+                    Err(StoreError::SequenceMismatch { expected, got, .. }) => {
+                        return Err(ProtocolError::conflict(
+                            "concurrent_run_event",
+                            serde_json::json!({
+                                "expected_seq": expected,
+                                "actual_seq": got,
+                            }),
+                            "run changed concurrently while refreshing environment on resume; retry",
+                        ));
+                    }
+                    Err(err) => return Err(store_err(err)),
+                }
+            } else {
+                self.store
+                    .append_admitted_batch(
+                        &params.run_id,
+                        (self.clock)(),
+                        batch,
+                        cfg.limits.parallel_runs,
+                    )
+                    .map_err(store_err)?
+                    .ok_or_else(|| ProtocolError::not_found("run", params.run_id.as_str()))?;
+                break;
+            }
         }
-        batch.push((
-            actor.clone(),
-            EventBody::RunResumed {
-                runner_override: params.runner_override.clone(),
-            },
-        ));
-        self.store
-            .append_admitted_batch(
-                &params.run_id,
-                (self.clock)(),
-                batch,
-                cfg.limits.parallel_runs,
-            )
-            .map_err(store_err)?
-            .ok_or_else(|| ProtocolError::not_found("run", params.run_id.as_str()))?;
         self.emit_run_event(&params.run_id);
         // best-effort: rehydrate recorded RAG snippets for deterministic resume replay.
         let _ = self.rehydrate_rag_replay(&params.run_id);
@@ -13692,17 +14574,19 @@ impl Engine {
                 e.fix
             )
         })?;
+        let (_, effective_cfg) = effective_run_config_from_events(&events)
+            .ok_or_else(|| format!("parent run `{parent_id}` is missing RunCreated event"))?;
         for ev in &events {
             if let EventBody::RunCreated {
                 workflow,
                 workflow_digest,
-                config,
                 effective_level,
                 ask_always,
                 runner_overrides,
                 ..
             } = &ev.body
             {
+                let config = effective_cfg;
                 let bytes = self.blobs.get(workflow_digest).map_err(|e| {
                     format!(
                         "missing parent workflow blob `{}` for run `{parent_id}`: {e}",
@@ -16869,25 +17753,32 @@ impl Engine {
 
     pub(crate) fn checked_workflow_for_run(&self, run_id: &RunId) -> Option<CheckedWorkflow> {
         let (active_pol, gen_snap) = self.active_policy_snapshot();
+        let latest_cfg_seq = self
+            .store
+            .latest_config_event_seq(run_id)
+            .ok()
+            .flatten()
+            .unwrap_or(1);
         if let Ok(map) = self.run_workflows.lock() {
-            if let Some((cached_gen, wf)) = map.get(run_id) {
-                if *cached_gen == gen_snap {
+            if let Some((cached_gen, cached_cfg_seq, wf)) = map.get(run_id) {
+                if *cached_gen == gen_snap && *cached_cfg_seq == latest_cfg_seq {
                     return Some(wf.clone());
                 }
             }
         }
         let events_copy = self.events_for_run(run_id).ok()?;
+        let (cfg_seq, effective_cfg) = effective_run_config_from_events(&events_copy)?;
         for ev in &events_copy {
             if let EventBody::RunCreated {
                 workflow,
                 workflow_digest,
-                config,
                 effective_level,
                 ask_always,
                 runner_overrides,
                 ..
             } = &ev.body
             {
+                let config = effective_cfg;
                 let bytes = self.blobs.get(workflow_digest).ok()?;
                 let src = String::from_utf8(bytes).ok()?;
                 let mut wf = parse_workflow(&src).ok()?;
@@ -16942,9 +17833,16 @@ impl Engine {
                     .policy_generation
                     .load(std::sync::atomic::Ordering::Acquire)
                     == gen_snap
+                    && self
+                        .store
+                        .latest_config_event_seq(run_id)
+                        .ok()
+                        .flatten()
+                        .unwrap_or(1)
+                        == cfg_seq
                 {
                     if let Ok(mut map) = self.run_workflows.lock() {
-                        map.insert(run_id.clone(), (gen_snap, checked.clone()));
+                        map.insert(run_id.clone(), (gen_snap, cfg_seq, checked.clone()));
                     }
                 }
                 return Some(checked);

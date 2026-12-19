@@ -1039,6 +1039,7 @@ nodes:
                 merge_repair_item_id: None,
                 workflow_pack: None,
                 workflow_pack_digest: None,
+                project_config_blob: None,
             },
         ),
         (
@@ -1133,6 +1134,7 @@ nodes:
                 merge_repair_item_id: None,
                 workflow_pack: None,
                 workflow_pack_digest: None,
+                project_config_blob: None,
             },
         ),
         (
@@ -1402,6 +1404,7 @@ proptest! {
                 merge_repair_item_id: None,
                 workflow_pack: None,
                 workflow_pack_digest: None,
+                project_config_blob: None,
             },
         }];
 
@@ -1582,6 +1585,7 @@ fn persisted_events_config_and_receipts_ignore_unknown_json_fields() {
                 merge_repair_item_id: None,
                 workflow_pack: None,
                 workflow_pack_digest: None,
+                project_config_blob: None,
             },
         },
         Event {
@@ -1825,4 +1829,87 @@ fn a_plan_edit_invalidates_only_the_changed_contract_and_transitive_dependents()
     assert!(old.impacted_tasks(&old).is_empty());
     changed.design = None;
     assert_eq!(changed.impacted_tasks(&old).len(), 8);
+}
+
+#[test]
+fn run_environment_refreshed_and_project_config_blob_roundtrip_and_fold() {
+    use yunta_domain::{
+        config::Config,
+        event::{Actor, Event, EventBody, Surface},
+        fold::{fold, RunState},
+        id::{Digest, ProjectId, RunId, Seq, Timestamp, WorkflowName},
+    };
+
+    let run = RunId::from_parts(1_760_000_000_000, 1);
+    let at = Timestamp::from_millis(1_760_000_000_000);
+    let proj_blob = Digest::of_bytes(b"version: 1\n");
+
+    let created = Event {
+        run: run.clone(),
+        seq: Seq::FIRST,
+        at,
+        actor: Actor::person("alice", Surface::Cli),
+        body: EventBody::RunCreated {
+            project: ProjectId::example(),
+            workflow: WorkflowName::parse("demo").unwrap(),
+            workflow_digest: Digest::of_bytes(b"wf"),
+            config: Box::new(Config::default()),
+            base_sha: "abc123".to_string(),
+            inputs: BTreeMap::new(),
+            given_gates: BTreeMap::new(),
+            work_item_fingerprint: None,
+            effective_level: None,
+            spend_project: None,
+            ask_always: false,
+            runner_overrides: BTreeMap::new(),
+            merge_repair_item_id: None,
+            workflow_pack: None,
+            workflow_pack_digest: None,
+            project_config_blob: Some(proj_blob.clone()),
+        },
+    };
+    let created_json = serde_json::to_string(&created).unwrap();
+    let created_rt: Event = serde_json::from_str(&created_json).unwrap();
+    assert_eq!(created_rt, created);
+
+    let refreshed_cfg = Config {
+        network_ca_bundle: Some("/etc/ssl/certs/corp.pem".to_string()),
+        ..Default::default()
+    };
+    let refreshed = Event {
+        run: run.clone(),
+        seq: Seq::FIRST.next(),
+        at,
+        actor: Actor::engine(),
+        body: EventBody::RunEnvironmentRefreshed {
+            config: Box::new(refreshed_cfg.clone()),
+            refreshed_fields: vec!["network.ca_bundle(organization)".to_string()],
+        },
+    };
+    assert_eq!(refreshed.body.kind_name(), "run_environment_refreshed");
+    assert!(refreshed.body.to_public_event().is_none());
+    let refreshed_json = serde_json::to_string(&refreshed).unwrap();
+    let refreshed_rt: Event = serde_json::from_str(&refreshed_json).unwrap();
+    assert_eq!(refreshed_rt, refreshed);
+
+    let state = fold(RunState::default(), &created);
+    assert_eq!(state.project_config_blob, Some(proj_blob.clone()));
+    assert_eq!(state.config.network_ca_bundle, None);
+
+    let state = fold(state, &refreshed);
+    assert_eq!(state.project_config_blob, Some(proj_blob));
+    assert_eq!(
+        state.config.network_ca_bundle.as_deref(),
+        Some("/etc/ssl/certs/corp.pem")
+    );
+
+    // Prior-format RunState snapshots without `project_config_blob` deserialize cleanly.
+    let mut snap_val = serde_json::to_value(&state).unwrap();
+    snap_val
+        .as_object_mut()
+        .unwrap()
+        .remove("project_config_blob");
+    let decoded: RunState =
+        serde_json::from_value(snap_val).expect("prior-format RunState snapshot deserializes");
+    assert_eq!(decoded.project_config_blob, None);
 }

@@ -27,7 +27,7 @@ pub(crate) const PRE_MIGRATE_BACKUP_MODE: u32 = 0o600;
 const PRIVATE_BACKUP_DIR_MODE: u32 = 0o700;
 
 /// Current SQLite schema version supported by this build.
-pub const SCHEMA_VERSION: u32 = 10;
+pub const SCHEMA_VERSION: u32 = 11;
 
 /// Current derived-projection format version stored in `meta.projection_version`.
 pub const PROJECTION_VERSION: u32 = 1;
@@ -558,6 +558,11 @@ WHERE fingerprint NOT LIKE 'proj:%'
 const MIGRATION_10_SQL: &str =
     "ALTER TABLE gateway_run_usage ADD COLUMN reserved_tokens INTEGER NOT NULL DEFAULT 0;";
 
+// Indexed lookup for run configuration events (`run_created`, `run_environment_refreshed`) so
+// workflow cache validation and remote gateway redaction never scan full run event streams.
+const MIGRATION_11_SQL: &str =
+    "CREATE INDEX IF NOT EXISTS idx_events_run_kind ON events(run_id, kind, seq);";
+
 const MIGRATION_SQL_PARTS: &[&[&str]] = &[
     &[MIGRATION_1_SQL],
     &[MIGRATION_2_SQL],
@@ -583,6 +588,7 @@ const MIGRATION_SQL_PARTS: &[&[&str]] = &[
         MIGRATION_9_INCIDENTS_BACKFILL_SQL,
     ],
     &[MIGRATION_10_SQL],
+    &[MIGRATION_11_SQL],
 ];
 
 /// Returns the ordered forward-only SQLite [`Migrations`] bundle.
@@ -602,6 +608,7 @@ pub fn sqlite_migrations() -> Migrations<'static> {
             schema_9_add_worker_lease_heartbeat_hook,
         ),
         M::up_with_hook("", add_gateway_reservation_column),
+        M::up(MIGRATION_11_SQL),
     ])
 }
 
@@ -1988,6 +1995,7 @@ mod tests {
             "a682707c13074d9b2790f042c81bad6ad88b85455948a127bc43785217896d0c",
             "c521da1705ec2ac35bb9735aafede16a36819263a1d18cf906e27ad7df132a00",
             "a7bd28bda48db47b49bf276ca18d66a05a68561ab2b77a1682b731a73f1a553f",
+            "9d3663888d9bcaa5e0d8c3aaec2b60ff4d1378acd55366dc6a5603dff79ab785",
         ];
         assert_eq!(MIGRATION_SQL_PARTS.len(), expected.len());
         assert_eq!(expected.len(), usize::try_from(SCHEMA_VERSION).unwrap());
@@ -2508,6 +2516,7 @@ mod tests {
                         merge_repair_item_id: None,
                         workflow_pack: None,
                         workflow_pack_digest: None,
+                        project_config_blob: None,
                     },
                 })
                 .unwrap();

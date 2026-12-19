@@ -391,9 +391,11 @@ pub async fn execute_run_command(
         .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
 
     let mut proxy_config = state.config.clone();
-    if let Some(live_proxy) = engine.load_config().upstream_proxy {
-        proxy_config.upstream_proxy = Some(live_proxy);
-    }
+    let live_proxy = engine.load_config().upstream_proxy;
+    proxy_config.upstream_proxy = super::gateway::hydrate_upstream_proxy_credentials(
+        state.config.upstream_proxy.as_deref(),
+        live_proxy.as_deref(),
+    );
     let proxy = bind_session_proxy_with_policy(
         &sess_dir,
         super::confinement::proxy_password()?,
@@ -3626,6 +3628,7 @@ mod tests {
                     merge_repair_item_id: None,
                     workflow_pack: None,
                     workflow_pack_digest: None,
+                    project_config_blob: None,
                 },
             })
             .expect("seed run created");
@@ -3811,6 +3814,7 @@ mod tests {
                     merge_repair_item_id: None,
                     workflow_pack: None,
                     workflow_pack_digest: None,
+                    project_config_blob: None,
                     config: Box::new(yunta_domain::config::Config::default()),
                 },
             })

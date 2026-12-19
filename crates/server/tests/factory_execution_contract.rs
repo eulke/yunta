@@ -600,6 +600,7 @@ async fn real_sql_median_flaky_counts_project_metrics_opt_out_and_learning_git_c
                 merge_repair_item_id: None,
                 workflow_pack: None,
                 workflow_pack_digest: None,
+                project_config_blob: None,
             },
         };
         let finished = Event {

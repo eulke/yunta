@@ -2903,7 +2903,11 @@ impl Dispatcher {
                     let dynamic_gws = dynamic_gateway_ids_for_run(&eng, &p.run_id);
                     for ev in &mut items {
                         match &mut ev.body {
-                            yunta_domain::event::EventBody::RunCreated { config, .. } => {
+                            yunta_domain::event::EventBody::RunCreated { config, .. }
+                            | yunta_domain::event::EventBody::RunEnvironmentRefreshed {
+                                config,
+                                ..
+                            } => {
                                 **config = config.redacted_for_remote_wire();
                             }
                             yunta_domain::event::EventBody::SessionOpened {
@@ -6611,7 +6615,11 @@ impl Dispatcher {
             let target_clone = Arc::clone(&target_engine);
             let target_validated = tokio::task::spawn_blocking(move || {
                 let rep = target_clone.validate_config_for_start(allow_person, is_remote)?;
-                Ok::<_, ProtocolError>((rep.effective, rep.revision))
+                Ok::<_, ProtocolError>(yunta_engine::engine::PreloadedStartConfig {
+                    config: rep.effective,
+                    revision: rep.revision,
+                    project_raw_bytes: rep.project_raw_bytes,
+                })
             })
             .await
             .map_err(|e| {
@@ -6621,7 +6629,7 @@ impl Dispatcher {
                 .active_policy()
                 .or_else(|| self.policy.active_policy());
             if live_policy.is_some() {
-                let cfg = (*target_validated.0).clone();
+                let cfg = (*target_validated.config).clone();
                 let wf_name = resolved_wf.trim();
                 let runners = if wf_name.is_empty() {
                     None
@@ -9534,18 +9542,30 @@ fn dynamic_gateway_ids_for_run(
     eng: &yunta_engine::engine::Engine,
     run_id: &RunId,
 ) -> Option<std::collections::BTreeSet<String>> {
-    let (first_page, _) = eng.events_for_run_page(run_id, 0, Some(1)).ok()?;
-    first_page.into_iter().find_map(|ev| match ev.body {
-        yunta_domain::event::EventBody::RunCreated { config, .. } => Some(
-            config
-                .gateways
-                .iter()
-                .filter(|(_, gw)| !matches!(gw.url, yunta_domain::config::GatewayUrl::Literal(_)))
-                .map(|(gid, _)| gid.to_string())
-                .collect(),
-        ),
-        _ => None,
-    })
+    let config_events = eng.config_events_for_run(run_id).ok()?;
+    let mut saw_run_created = false;
+    let mut ids = std::collections::BTreeSet::new();
+    for ev in config_events {
+        match ev.body {
+            yunta_domain::event::EventBody::RunCreated { config, .. } => {
+                saw_run_created = true;
+                for (gid, gw) in &config.gateways {
+                    if !matches!(gw.url, yunta_domain::config::GatewayUrl::Literal(_)) {
+                        ids.insert(gid.to_string());
+                    }
+                }
+            }
+            yunta_domain::event::EventBody::RunEnvironmentRefreshed { config, .. } => {
+                for (gid, gw) in &config.gateways {
+                    if !matches!(gw.url, yunta_domain::config::GatewayUrl::Literal(_)) {
+                        ids.insert(gid.to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    saw_run_created.then_some(ids)
 }
 
 fn redact_receipt_gateways_for_remote(

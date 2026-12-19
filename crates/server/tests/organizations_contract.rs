@@ -538,6 +538,7 @@ async fn gateway_injects_provider_key_publishes_jwks_and_adds_under_20ms_median(
                 merge_repair_item_id: None,
                 workflow_pack: None,
                 workflow_pack_digest: None,
+                project_config_blob: None,
             },
         })
         .unwrap();
