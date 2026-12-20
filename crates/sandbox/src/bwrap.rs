@@ -6,6 +6,15 @@
 //! isolation (`--unshare-net` + proxy Unix socket bridged via `yunta sandbox-helper`),
 //! socket covers (`--tmpfs` over `/run`, `/tmp`, `/var/tmp`, `/dev/shm`), and
 //! PID namespace teardown (`--unshare-pid`, `--die-with-parent`).
+//!
+//! It refuses a non-empty `replaceable` with a typed error, and
+//! `SandboxBackend::replaces_files` says so before launching. A rename over a
+//! bind-mounted file fails with `EBUSY`, and neither mount rules nor Landlock match
+//! names, so the only way to let the rename land would be to open the target's whole
+//! directory: the process could then plant files the person's own CLI loads later.
+//! A caller grants such a file as writable instead: the process can then change it only in place.
+//! Writable and readable entries are literal paths for the same reason; only
+//! `unreadable` takes a leaf glob, expanded against the directory at wrap time.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -13,8 +22,8 @@ use std::sync::{Mutex, OnceLock};
 
 use crate::confinement::{
     canonicalize_best_effort, canonicalize_parent_preserving_leaf, intermediate_ancestors,
-    open_nofollow_regular_file, verify_no_protected_symlink_escapes, Confinement, Network,
-    ProxyEndpoint, SandboxBackend, SandboxError, WrappedCommand,
+    open_nofollow_regular_file, verify_declared_paths, verify_no_protected_symlink_escapes,
+    Confinement, Network, ProxyEndpoint, SandboxBackend, SandboxError, WrappedCommand,
 };
 
 /// Strategy for mounting `/dev` and `/proc` selected once by [`crate::probe::probe_bwrap_mode`].
@@ -74,6 +83,13 @@ pub fn wrap_with_bin(
     bwrap_bin: PathBuf,
 ) -> Result<WrappedCommand, SandboxError> {
     verify_no_protected_symlink_escapes(confinement)?;
+    verify_declared_paths(confinement)?;
+    if let Some(file) = confinement.replaceable.first() {
+        return Err(SandboxError::ReplaceableFileUnsupported {
+            backend: "bubblewrap",
+            target: file.target.clone(),
+        });
+    }
 
     let mut bwrap_args: Vec<String> = vec![
         "--unshare-user".to_string(),
@@ -119,13 +135,11 @@ pub fn wrap_with_bin(
     let canon_readable: Vec<PathBuf> = confinement
         .readable
         .iter()
-        .filter(|p| !is_wildcard_path(p))
         .map(|p| canonicalize_best_effort(p))
         .collect();
     let canon_writable: Vec<PathBuf> = confinement
         .writable
         .iter()
-        .filter(|p| !is_wildcard_path(p))
         .map(|p| canonicalize_best_effort(p))
         .collect();
     let mut canon_unreadable: Vec<PathBuf> = Vec::new();
@@ -1372,6 +1386,7 @@ mod tests {
             denied_loopback_ports: Vec::new(),
             pinned_loopback: Vec::new(),
             readonly_file_overlays: Vec::new(),
+            replaceable: Vec::new(),
             external: false,
             helper_binary: None,
             session_dir: None,
@@ -1468,6 +1483,7 @@ mod tests {
             denied_loopback_ports: Vec::new(),
             pinned_loopback: Vec::new(),
             readonly_file_overlays: Vec::new(),
+            replaceable: Vec::new(),
             external: false,
             helper_binary: None,
             session_dir: None,
@@ -1663,6 +1679,7 @@ mod tests {
             denied_loopback_ports: Vec::new(),
             pinned_loopback: Vec::new(),
             readonly_file_overlays: Vec::new(),
+            replaceable: Vec::new(),
             external: false,
             helper_binary: None,
             session_dir: None,
@@ -1742,6 +1759,7 @@ mod tests {
             denied_loopback_ports: Vec::new(),
             pinned_loopback: Vec::new(),
             readonly_file_overlays: Vec::new(),
+            replaceable: Vec::new(),
             external: false,
             helper_binary: None,
             session_dir: Some(sess.clone()),
@@ -1782,6 +1800,7 @@ mod tests {
             denied_loopback_ports: Vec::new(),
             pinned_loopback: Vec::new(),
             readonly_file_overlays: Vec::new(),
+            replaceable: Vec::new(),
             external: false,
             helper_binary: None,
             session_dir: Some(sess.clone()),
@@ -1907,6 +1926,7 @@ mod tests {
             denied_loopback_ports: Vec::new(),
             pinned_loopback: Vec::new(),
             readonly_file_overlays: Vec::new(),
+            replaceable: Vec::new(),
             external: false,
             helper_binary: None,
             session_dir: Some(sess),
@@ -1970,6 +1990,7 @@ mod tests {
             denied_loopback_ports: Vec::new(),
             pinned_loopback: Vec::new(),
             readonly_file_overlays: Vec::new(),
+            replaceable: Vec::new(),
             external: false,
             helper_binary: None,
             session_dir: None,
@@ -2024,6 +2045,7 @@ mod tests {
             denied_loopback_ports: Vec::new(),
             pinned_loopback: Vec::new(),
             readonly_file_overlays: Vec::new(),
+            replaceable: Vec::new(),
             external: false,
             helper_binary: None,
             session_dir: None,
@@ -2052,6 +2074,88 @@ mod tests {
             ),
             "expected Unavailable(bwrap), got {err:?}"
         );
+    }
+
+    #[test]
+    fn wrap_with_bin_refuses_replaceable_files_and_wildcards_instead_of_dropping_them() {
+        use crate::confinement::ReplaceableFile;
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let tree = tmp.path().join("tree");
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&tree).expect("mkdir tree");
+        std::fs::create_dir_all(&home).expect("mkdir home");
+        let base = Confinement {
+            tree: tree.clone(),
+            writable: vec![tree.clone()],
+            replaceable: Vec::new(),
+            protected: Vec::new(),
+            unreadable: vec![home.clone()],
+            readable: vec![tree.clone()],
+            network: Network::None,
+            sockets: Vec::new(),
+            env_endpoints: Vec::new(),
+            env: BTreeMap::new(),
+            limits: ResourceLimits::default(),
+            loopback_ipc: false,
+            denied_loopback_ports: Vec::new(),
+            pinned_loopback: Vec::new(),
+            readonly_file_overlays: Vec::new(),
+            external: false,
+            helper_binary: None,
+            session_dir: None,
+            cache_templates: None,
+            marker_dir: None,
+        };
+        let wrap = |conf: &Confinement| {
+            wrap_with_bin(
+                conf,
+                Path::new("/bin/sh"),
+                &[],
+                DevProcMode::FreshDevProc,
+                PathBuf::from("/usr/bin/bwrap"),
+            )
+        };
+
+        let replaceable = Confinement {
+            replaceable: vec![ReplaceableFile {
+                target: home.join(".claude.json"),
+                temporary: home.join(".claude.json.tmp.*"),
+            }],
+            ..base.clone()
+        };
+        assert!(!SandboxBackend::Bubblewrap.replaces_files());
+        assert!(
+            matches!(
+                wrap(&replaceable),
+                Err(SandboxError::ReplaceableFileUnsupported {
+                    backend: "bubblewrap",
+                    ..
+                })
+            ),
+            "bwrap must refuse a replaceable file"
+        );
+
+        let mut wildcard_writable = base.clone();
+        wildcard_writable
+            .writable
+            .push(home.join(".claude.json.tmp.*"));
+        assert!(matches!(
+            wrap(&wildcard_writable),
+            Err(SandboxError::WildcardPath {
+                list: "writable",
+                ..
+            })
+        ));
+        let mut wildcard_readable = base;
+        wildcard_readable.readable.push(home.join(".cargo/*"));
+        assert!(matches!(
+            wrap(&wildcard_readable),
+            Err(SandboxError::WildcardPath {
+                list: "readable",
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -2101,6 +2205,7 @@ mod tests {
             denied_loopback_ports: Vec::new(),
             pinned_loopback: Vec::new(),
             readonly_file_overlays: Vec::new(),
+            replaceable: Vec::new(),
             external: false,
             helper_binary: None,
             session_dir: Some(session.clone()),
@@ -2209,6 +2314,7 @@ mod tests {
             denied_loopback_ports: Vec::new(),
             pinned_loopback: Vec::new(),
             readonly_file_overlays: Vec::new(),
+            replaceable: Vec::new(),
             external: false,
             helper_binary: None,
             session_dir: Some(session),
@@ -2273,6 +2379,7 @@ mod tests {
             denied_loopback_ports: Vec::new(),
             pinned_loopback: Vec::new(),
             readonly_file_overlays: Vec::new(),
+            replaceable: Vec::new(),
             external: false,
             helper_binary: None,
             session_dir: Some(session),
@@ -2326,6 +2433,7 @@ mod tests {
             denied_loopback_ports: Vec::new(),
             pinned_loopback: Vec::new(),
             readonly_file_overlays: Vec::new(),
+            replaceable: Vec::new(),
             external: false,
             helper_binary: None,
             session_dir: Some(session),
@@ -2378,6 +2486,7 @@ mod tests {
             denied_loopback_ports: Vec::new(),
             pinned_loopback: Vec::new(),
             readonly_file_overlays: Vec::new(),
+            replaceable: Vec::new(),
             external: false,
             helper_binary: None,
             session_dir: Some(session.clone()),
@@ -2501,6 +2610,7 @@ mod tests {
                 socket_path: Some(bridge_sock.clone()),
             }],
             readonly_file_overlays: vec![(stub.clone(), claude_json.clone())],
+            replaceable: Vec::new(),
             external: false,
             helper_binary: Some(helper.clone()),
             session_dir: Some(session.clone()),
@@ -2648,6 +2758,7 @@ mod tests {
             denied_loopback_ports: Vec::new(),
             pinned_loopback: Vec::new(),
             readonly_file_overlays: Vec::new(),
+            replaceable: Vec::new(),
             session_dir: Some(sess),
             cache_templates: None,
             marker_dir: Some(markers),

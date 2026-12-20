@@ -26,7 +26,6 @@ use axum::{Json, Router};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use yunta_client::http::HttpClient;
-use yunta_domain::config::Config;
 use yunta_domain::environment::{
     EnvResetStrategy, EnvServiceReadiness, EnvServiceResources, EnvServiceSpec, EnvironmentSpec,
 };
@@ -304,7 +303,11 @@ async fn https_rag_http_and_mcp_streamable_http_with_oidc_groups_and_offline_rep
     );
     engine
         .rag()
-        .add_extra_root_cert_pem(ca_cert.pem().as_bytes())
+        .set_ca_bundle(
+            yunta_sandbox::ca_bundle::CaBundle::from_pem(ca_cert.pem().as_bytes())
+                .unwrap()
+                .into(),
+        )
         .unwrap();
 
     // 1. DNS/IP anti-SSRF MUST block `127.0.0.1` when `allowed_internal_cidrs` is empty!
@@ -380,6 +383,45 @@ async fn https_rag_http_and_mcp_streamable_http_with_oidc_groups_and_offline_rep
             allowed_internal_cidrs: vec!["127.0.0.0/8".into()],
             ..Default::default()
         })
+        .unwrap();
+
+    // A daemon whose configuration gives no trust store refuses the search with that diagnostic
+    // instead of reaching the source with the system's roots alone.
+    let broken_layers = tempfile::tempdir().unwrap();
+    std::fs::write(
+        broken_layers.path().join("org-config.yaml"),
+        "version: 1\nnetwork: [\n",
+    )
+    .unwrap();
+    engine
+        .rag()
+        .set_ca_bundle(
+            yunta_engine::trust::DaemonCaBundle::load(
+                broken_layers.path(),
+                None,
+                broken_layers.path(),
+                false,
+            )
+            .await,
+        )
+        .unwrap();
+    let no_trust_store = engine
+        .query_rag_for_run("corp-http", "jwt", &base_ctx, &SecretRedactor::default())
+        .await
+        .unwrap_err();
+    assert_eq!(no_trust_store.rule.as_deref(), Some("config_invalid"));
+    assert!(
+        no_trust_store.fix.contains("org-config.yaml"),
+        "{}",
+        no_trust_store.fix
+    );
+    engine
+        .rag()
+        .set_ca_bundle(
+            yunta_sandbox::ca_bundle::CaBundle::from_pem(ca_cert.pem().as_bytes())
+                .unwrap()
+                .into(),
+        )
         .unwrap();
 
     let http_res = engine
@@ -588,7 +630,7 @@ async fn real_sql_median_flaky_counts_project_metrics_opt_out_and_learning_git_c
                 project: ProjectId::example(),
                 workflow: WorkflowName::parse("fragua").unwrap(),
                 workflow_digest: Digest::of_bytes(b"wf"),
-                config: Box::new(Config::default()),
+                config: Box::default(),
                 base_sha: "abc1234".into(),
                 inputs: BTreeMap::new(),
                 given_gates: BTreeMap::new(),
@@ -601,6 +643,7 @@ async fn real_sql_median_flaky_counts_project_metrics_opt_out_and_learning_git_c
                 workflow_pack: None,
                 workflow_pack_digest: None,
                 project_config_blob: None,
+                remote_caller: false,
             },
         };
         let finished = Event {
@@ -2163,7 +2206,11 @@ nodes:
     let engine = Arc::new(Engine::open(project, person, data, forge, fixed_clock(), true).unwrap());
     engine
         .rag()
-        .add_extra_root_cert_pem(ca_cert.pem().as_bytes())
+        .set_ca_bundle(
+            yunta_sandbox::ca_bundle::CaBundle::from_pem(ca_cert.pem().as_bytes())
+                .unwrap()
+                .into(),
+        )
         .unwrap();
     for sid in ["corp-rag", "secret-rag"] {
         engine

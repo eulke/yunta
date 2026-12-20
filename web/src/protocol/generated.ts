@@ -246,7 +246,6 @@ export type Config = {
   env_pass?: Array<string> | undefined;
   forge: ForgeConfig;
   gateway_violations?: Array<ConfigGatewayViolation> | undefined;
-  gateways?: Record<string, GatewayConfig> | undefined;
   guards?: Array<CommandName> | undefined;
   hooks: HooksConfig;
   ingestion_routes?: Array<IngestionRouteRule> | undefined;
@@ -263,6 +262,7 @@ export type Config = {
   pricing?: PricingConfig | undefined;
   project_base: string;
   providers?: Record<string, ProviderConfig> | undefined;
+  read?: ReadPermissions | undefined;
   runners?: Record<string, RunnerConfig> | undefined;
   sandbox_external?: boolean | undefined;
   secrets?: Record<string, SecretSource> | undefined;
@@ -580,7 +580,7 @@ export type Event = {
 export type EventBody = {
   ask_always?: boolean | undefined;
   base_sha: string;
-  config: Config;
+  config: RunConfig;
   effective_level?: number | null | undefined;
   given_gates?: Record<string, OptionId> | undefined;
   inputs?: Record<string, string> | undefined;
@@ -588,6 +588,7 @@ export type EventBody = {
   merge_repair_item_id?: string | null | undefined;
   project: ProjectId;
   project_config_blob?: Digest | null | undefined;
+  remote_caller?: boolean | undefined;
   runner_overrides?: Record<string, RunnerName> | undefined;
   spend_project?: string | null | undefined;
   work_item_fingerprint?: string | null | undefined;
@@ -957,10 +958,6 @@ export type EventBody = {
   kind: "deadline_reached";
   source_seq: Seq;
 } | {
-  config: Config;
-  kind: "run_environment_refreshed";
-  refreshed_fields?: Array<string> | undefined;
-} | {
   detail: string;
   fault_id: string;
   kind: "engine_fault";
@@ -1120,24 +1117,6 @@ export type ForgeConfig = {
 };
 
 export type GatewayAccess = "public" | "private";
-
-export type GatewayAuthConfig = {
-  env?: string | null | undefined;
-  secret: SecretName;
-  strip_keychain?: boolean | undefined;
-};
-
-export type GatewayConfig = {
-  access?: GatewayAccess | undefined;
-  auth?: GatewayAuthConfig | null | undefined;
-  base_url_env?: string | null | undefined;
-  ca_bundle?: string | null | undefined;
-  direct_egress?: boolean | undefined;
-  source_scope?: ConfigScope | null | undefined;
-  url: GatewayUrl;
-};
-
-export type GatewayId = string;
 
 export type GatewayStatusState = "configured" | "dynamic" | "invalid" | "policy_denied";
 
@@ -1890,9 +1869,6 @@ export type PermissionsConfig = {
   commands_deny?: Array<string> | undefined;
   org_paths_deny?: Array<string> | undefined;
   paths_deny?: Array<string> | undefined;
-  read_allow?: Array<string> | undefined;
-  read_deny?: Array<string> | undefined;
-  read_mode: ReadMode;
   scope_requests_allow?: Array<string> | undefined;
   scope_requests_max_files: number;
   scope_requests_mode: ScopeRequestMode;
@@ -1975,7 +1951,6 @@ export type PreflightIssueKind = {
   code: "maintenance_required";
 } | {
   code: "gateway_unavailable";
-  gateway: string;
   provider: string;
 };
 
@@ -2038,22 +2013,22 @@ export type ProviderConfig = {
   cli?: KnownCli | null | undefined;
   command?: Array<string> | undefined;
   env?: Record<string, string> | undefined;
-  gateway?: ProviderGatewayRef | null | undefined;
+  gateway?: ProviderGateway | null | undefined;
   hosts?: Array<string> | undefined;
-  secrets?: Array<SecretName> | undefined;
+  secrets?: Record<string, SecretName> | undefined;
   source_scope?: ConfigScope | null | undefined;
 };
 
-export type ProviderGatewayRef = {
-  id: GatewayId;
-  path?: string | null | undefined;
+export type ProviderGateway = {
+  access?: GatewayAccess | undefined;
+  base_url_env?: string | null | undefined;
+  url: GatewayUrl;
 };
 
 export type ProviderGatewayStatusView = {
   access: GatewayAccess;
+  builtin: boolean;
   detail?: string | null | undefined;
-  direct_egress: boolean;
-  id: string;
   origin?: string | null | undefined;
   state: GatewayStatusState;
 };
@@ -2147,6 +2122,12 @@ export type ReadBinding = {
 
 export type ReadMode = "open" | "private-home" | "allowlist";
 
+export type ReadPermissions = {
+  allow?: Array<string> | undefined;
+  deny?: Array<string> | undefined;
+  mode: ReadMode;
+};
+
 export type Receipt = {
   accepted_without_evidence?: Array<AcceptedDeviation> | undefined;
   cited_objects?: Array<Digest> | undefined;
@@ -2226,6 +2207,33 @@ export type RunChange = {
   revision: number;
   run_id: RunId;
   snapshot: RunView;
+};
+
+export type RunConfig = {
+  adoption_level?: number | null | undefined;
+  available_skills?: Array<SkillName> | undefined;
+  commands?: Record<string, CommandSpec> | undefined;
+  default_ask: AskPolicy;
+  default_loads: LoadsPolicy;
+  forge: ForgeConfig;
+  guards?: Array<CommandName> | undefined;
+  hooks: HooksConfig;
+  ingestion_routes?: Array<IngestionRouteRule> | undefined;
+  judges?: Array<string> | undefined;
+  knowledge_rag_sources?: Array<SourceId> | undefined;
+  knowledge_sources?: Array<SourceId> | undefined;
+  limits: LimitsConfig;
+  mcp?: Record<string, McpServerConfig> | undefined;
+  merge_queue?: MergeQueueConfig | undefined;
+  metrics_enabled?: boolean | undefined;
+  network_hosts?: Array<string> | undefined;
+  permissions: PermissionsConfig;
+  pricing?: PricingConfig | undefined;
+  project_base: string;
+  runners?: Record<string, RunnerConfig> | undefined;
+  silencers?: Array<string> | undefined;
+  skills_paths?: Array<string> | undefined;
+  workspace: WorkspaceConfig;
 };
 
 export type RunDeleteParams = {

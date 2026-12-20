@@ -367,6 +367,7 @@ async fn prepare_canary_session(
         denied_loopback_ports: Vec::new(),
         pinned_loopback: Vec::new(),
         readonly_file_overlays: Vec::new(),
+        replaceable: Vec::new(),
         session_dir: Some(sess_dir.clone()),
         cache_templates: None,
         marker_dir: None,

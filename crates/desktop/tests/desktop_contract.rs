@@ -7899,10 +7899,9 @@ fn providers_view_renders_gateway_metadata_and_gateway_unavailable_preflight(
                             loopback_ipc: false,
                             runner_models: Default::default(),
                             gateway: Some(ProviderGatewayStatusView {
-                                id: "corp".to_string(),
+                                builtin: false,
                                 origin: Some("http://127.0.0.1:18787".to_string()),
                                 access: GatewayAccess::Private,
-                                direct_egress: false,
                                 state: GatewayStatusState::Configured,
                                 detail: None,
                             }),
@@ -7915,10 +7914,9 @@ fn providers_view_renders_gateway_metadata_and_gateway_unavailable_preflight(
                             loopback_ipc: false,
                             runner_models: Default::default(),
                             gateway: Some(ProviderGatewayStatusView {
-                                id: "personal-priv".to_string(),
+                                builtin: false,
                                 origin: None,
                                 access: GatewayAccess::Private,
-                                direct_egress: false,
                                 state: GatewayStatusState::PolicyDenied,
                                 detail: Some("forbidden by policy".to_string()),
                             }),
@@ -7937,10 +7935,9 @@ fn providers_view_renders_gateway_metadata_and_gateway_unavailable_preflight(
                         issues: vec![PreflightIssue {
                             kind: PreflightIssueKind::GatewayUnavailable {
                                 provider: "claude-corp".to_string(),
-                                gateway: "corp".to_string(),
                             },
                             message:
-                                "provider `claude-corp` loopback gateway `corp` refused connection"
+                                "the loopback gateway of provider `claude-corp` refused connection"
                                     .to_string(),
                             fix: "start local gateway".to_string(),
                             remediation: None,
@@ -8047,7 +8044,7 @@ fn providers_view_renders_gateway_metadata_and_gateway_unavailable_preflight(
             Some(GatewayStatusState::PolicyDenied)
         );
         assert!(s.start_preflight.as_ref().is_some_and(|p| p.issues.iter().any(
-            |i| matches!(&i.kind, PreflightIssueKind::GatewayUnavailable { gateway, .. } if gateway == "corp")
+            |i| matches!(&i.kind, PreflightIssueKind::GatewayUnavailable { provider } if provider == "claude-corp")
         )));
     });
 }

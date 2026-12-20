@@ -72,13 +72,27 @@ pub struct ResourceLimits {
     pub processes: Option<u32>,
 }
 
+/// A file the process may replace atomically: it writes a sibling temporary file and renames it
+/// over the target. Not `writable`: nothing else in the directory is reachable, and the target
+/// stays a regular file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplaceableFile {
+    pub target: PathBuf,
+    /// Leaf glob of the sibling temporary files, in `target`'s directory.
+    pub temporary: PathBuf,
+}
+
 /// Complete declarative confinement specification enforced for one child process tree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Confinement {
     /// Session working directory (typically a worktree or temp directory).
     pub tree: PathBuf,
-    /// Only paths the process may write to.
+    /// Only paths the process may write to. Lock files go here.
     pub writable: Vec<PathBuf>,
+    /// Files the process may replace through a sibling temporary file. Only backends whose
+    /// [`SandboxBackend::replaces_files`] is `true` accept a non-empty list.
+    #[serde(default)]
+    pub replaceable: Vec<ReplaceableFile>,
     /// Read-only paths carved out inside `writable` (`.git`, `.yunta/`, `judges`, `spec`, etc.).
     pub protected: Vec<PathBuf>,
     /// Unreadable directories or files (user `$HOME`, Yunta data dir, checkout, etc.).
@@ -144,6 +158,29 @@ impl SandboxBackend {
             Self::External => "external",
         }
     }
+
+    /// The backend [`wrap_command`] confines with on this host, or `None` on a system that has
+    /// neither Seatbelt nor `bwrap`. Not a probe: it says which backend, not whether it works.
+    pub const fn on_host(external: bool) -> Option<Self> {
+        if external {
+            Some(Self::External)
+        } else if cfg!(target_os = "macos") {
+            Some(Self::Seatbelt)
+        } else if cfg!(target_os = "linux") {
+            Some(Self::Bubblewrap)
+        } else {
+            None
+        }
+    }
+
+    /// Whether a process confined by this backend can replace a [`ReplaceableFile`]. Callers
+    /// read it before launching: `bwrap` refuses a non-empty [`Confinement::replaceable`].
+    pub const fn replaces_files(self) -> bool {
+        match self {
+            Self::Seatbelt | Self::External => true,
+            Self::Bubblewrap => false,
+        }
+    }
 }
 
 /// Auditable summary of how a session was confined.
@@ -182,6 +219,15 @@ pub enum SandboxError {
     HardlinkAlias { path: PathBuf, nlink: u64 },
     #[error("protected path `{path}` traverses or targets an unsafe symlink: {detail}; replace the symlink with a regular file or directory copy, or move it outside the writable root")]
     ProtectedSymlinkEscape { path: PathBuf, detail: String },
+    #[error("`{list}` entry `{path}` contains `*`, which no sandbox backend matches there; list each path")]
+    WildcardPath { list: &'static str, path: PathBuf },
+    #[error("replaceable file `{target}` names its temporary files `{temporary}`, which is not a leaf glob in the target's own directory")]
+    ReplaceableTemporaryNotSibling { target: PathBuf, temporary: PathBuf },
+    #[error("{backend} cannot let a process replace `{target}` by renaming a sibling over it; grant the file as writable instead")]
+    ReplaceableFileUnsupported {
+        backend: &'static str,
+        target: PathBuf,
+    },
     #[error("proxy error: {0}")]
     Proxy(String),
     #[error("process error: {0}")]
@@ -311,9 +357,6 @@ fn relative_path_within_root(root: &Path, canon_root: &Path, target: &Path) -> O
 pub fn verify_no_protected_symlink_escapes(confinement: &Confinement) -> Result<(), SandboxError> {
     let mut roots: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut push_root = |raw: &Path| {
-        if raw.to_string_lossy().contains('*') {
-            return;
-        }
         if let Ok(canon) = std::fs::canonicalize(raw) {
             if canon.is_dir() && !roots.iter().any(|(_, existing)| existing == &canon) {
                 roots.push((raw.to_path_buf(), canon));
@@ -557,6 +600,53 @@ fn same_filesystem_entry(a: &Path, b: &Path) -> bool {
     false
 }
 
+fn has_wildcard(path: &Path) -> bool {
+    path.to_string_lossy().contains('*')
+}
+
+/// Whether `path` is a leaf glob: `*` in its final component and nowhere above it.
+pub(crate) fn is_leaf_glob(path: &Path) -> bool {
+    path.file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|name| name.contains('*'))
+        && !path.parent().is_some_and(has_wildcard)
+}
+
+/// Refuses what no backend can enforce as written: a `*` in `writable` or `readable`, which
+/// Seatbelt would read as a literal name and `bwrap` cannot mount, and a [`ReplaceableFile`]
+/// whose `temporary` is not a leaf glob beside its `target`. Every backend calls it before
+/// building its rules, so no entry is dropped silently.
+pub(crate) fn verify_declared_paths(confinement: &Confinement) -> Result<(), SandboxError> {
+    for (list, paths) in [
+        ("writable", &confinement.writable),
+        ("readable", &confinement.readable),
+    ] {
+        if let Some(path) = paths.iter().find(|path| has_wildcard(path)) {
+            return Err(SandboxError::WildcardPath {
+                list,
+                path: path.clone(),
+            });
+        }
+    }
+    for file in &confinement.replaceable {
+        if has_wildcard(&file.target) {
+            return Err(SandboxError::WildcardPath {
+                list: "replaceable",
+                path: file.target.clone(),
+            });
+        }
+        let beside_target = file.temporary.parent().map(normalize_lexical)
+            == file.target.parent().map(normalize_lexical);
+        if !beside_target || !is_leaf_glob(&file.temporary) {
+            return Err(SandboxError::ReplaceableTemporaryNotSibling {
+                target: file.target.clone(),
+                temporary: file.temporary.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
 fn protected_paths_within_writable_roots(confinement: &Confinement) -> Vec<PathBuf> {
     let mut roots: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut push_root = |raw: &Path| {
@@ -627,6 +717,7 @@ fn wrap_prepared(
     _cache_alias: Option<&Path>,
 ) -> Result<WrappedCommand, SandboxError> {
     if confinement.external {
+        verify_declared_paths(confinement)?;
         return Ok(WrappedCommand {
             cache: None,
             program: program.to_path_buf(),
@@ -680,9 +771,109 @@ pub fn open_nofollow_regular_file(path: &Path) -> std::io::Result<std::fs::File>
     Ok(file)
 }
 
+/// Expands a leading `~` or `~/` against `home`.
+#[must_use]
+pub fn expand_home_path(raw: &str, home: &Path) -> PathBuf {
+    let expanded = shellexpand::tilde_with_context(raw, || home.to_str());
+    if expanded.as_ref() != raw {
+        return PathBuf::from(expanded.as_ref());
+    }
+    if let Some(rest) = raw.strip_prefix("~/") {
+        home.join(rest)
+    } else if raw == "~" {
+        home.to_path_buf()
+    } else {
+        PathBuf::from(raw)
+    }
+}
+
+/// Whether a confined process may be granted read access to `candidate`: never `/`, the home,
+/// the data directory or any of their ancestors, anything inside the data directory, a glob, or a
+/// built-in credential directory or file.
+///
+/// Enclosing trusted paths such as `~/.config` stay grantable because Seatbelt and bwrap
+/// re-apply nested `unreadable` entries (`~/.config/gh`) last.
+#[must_use]
+pub fn is_safe_readable_override(candidate: &Path, home: &Path, data_dir: &Path) -> bool {
+    if candidate
+        .to_string_lossy()
+        .chars()
+        .any(|c| matches!(c, '*' | '?' | '[' | ']' | '{' | '}'))
+    {
+        return false;
+    }
+    let canon_cand = canonicalize_best_effort(candidate);
+    let canon_home = canonicalize_best_effort(home);
+    let canon_data = canonicalize_best_effort(data_dir);
+    if canon_cand == Path::new("/")
+        || canon_home.starts_with(&canon_cand)
+        || canon_data.starts_with(&canon_cand)
+        || canon_cand.starts_with(&canon_data)
+    {
+        return false;
+    }
+    !yunta_domain::config::KNOWN_CREDENTIAL_DIRS
+        .iter()
+        .chain(yunta_domain::config::KNOWN_CREDENTIAL_FILES)
+        .any(|cred| canon_cand.starts_with(canonicalize_best_effort(&canon_home.join(cred))))
+}
+
+/// Whether a `permissions.read.deny` entry hides `candidate`: the entry names it or an ancestor,
+/// or its leaf glob matches the name of an ancestor in the entry's parent directory.
+#[must_use]
+pub fn matches_read_deny(candidate: &Path, read_deny: &[String], home: &Path) -> bool {
+    read_deny.iter().any(|raw_deny| {
+        let expanded = expand_home_path(raw_deny, home);
+        let leaf_glob = expanded.file_name().and_then(|n| n.to_str()).filter(|s| {
+            s.chars()
+                .any(|c| matches!(c, '*' | '?' | '[' | ']' | '{' | '}'))
+        });
+        let Some(leaf_pattern) = leaf_glob else {
+            return candidate.starts_with(canonicalize_best_effort(&expanded))
+                || candidate.starts_with(&expanded);
+        };
+        let Some(deny_parent) = expanded.parent() else {
+            return false;
+        };
+        let Ok(glob) = globset::Glob::new(leaf_pattern) else {
+            return false;
+        };
+        let matcher = glob.compile_matcher();
+        let canon_deny_parent = canonicalize_best_effort(deny_parent);
+        candidate.ancestors().any(|ancestor| {
+            match (
+                ancestor.parent(),
+                ancestor.file_name().and_then(|n| n.to_str()),
+            ) {
+                (Some(parent), Some(name)) => {
+                    (parent == canon_deny_parent || parent == deny_parent) && matcher.is_match(name)
+                }
+                _ => false,
+            }
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_leaf_glob_read_deny_hides_every_descendant_of_a_matching_ancestor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = canonicalize_best_effort(tmp.path());
+        let nested_bin = home.join(".codex/packages/standalone/current/bin/codex");
+        assert!(matches_read_deny(
+            &nested_bin,
+            &["~/.codex/*".into()],
+            &home
+        ));
+        assert!(!matches_read_deny(
+            &home.join(".local/bin/codex"),
+            &["~/.codex/*".into()],
+            &home
+        ));
+    }
 
     #[test]
     fn normalize_lexical_preserves_leading_parent_dir_on_relative_paths() {
@@ -731,6 +922,7 @@ mod tests {
             denied_loopback_ports: Vec::new(),
             pinned_loopback: Vec::new(),
             readonly_file_overlays: Vec::new(),
+            replaceable: Vec::new(),
             session_dir: None,
             cache_templates: None,
             marker_dir: None,
@@ -756,5 +948,91 @@ mod tests {
             matches!(err, SandboxError::HardlinkAlias { .. }),
             "expected HardlinkAlias for protected file inside writable tree, got: {err:?}"
         );
+    }
+
+    #[test]
+    fn wrap_refuses_wildcards_in_writable_or_readable_and_temporaries_outside_the_target_directory()
+    {
+        let td = tempfile::tempdir().unwrap();
+        let home = td.path().join("home");
+        let target = home.join(".codex/auth.json");
+        let base = Confinement {
+            tree: td.path().to_path_buf(),
+            writable: Vec::new(),
+            replaceable: Vec::new(),
+            protected: Vec::new(),
+            unreadable: Vec::new(),
+            readable: Vec::new(),
+            network: Network::None,
+            sockets: Vec::new(),
+            env_endpoints: Vec::new(),
+            env: BTreeMap::new(),
+            limits: ResourceLimits::default(),
+            loopback_ipc: false,
+            denied_loopback_ports: Vec::new(),
+            pinned_loopback: Vec::new(),
+            readonly_file_overlays: Vec::new(),
+            session_dir: None,
+            cache_templates: None,
+            marker_dir: None,
+            external: true,
+            helper_binary: None,
+        };
+        let wrap = |conf: &Confinement| wrap_command(conf, Path::new("/bin/true"), &[]);
+
+        let wildcard_writable = Confinement {
+            writable: vec![home.join(".claude.json.tmp.*")],
+            ..base.clone()
+        };
+        assert!(matches!(
+            wrap(&wildcard_writable),
+            Err(SandboxError::WildcardPath {
+                list: "writable",
+                ..
+            })
+        ));
+        let wildcard_readable = Confinement {
+            readable: vec![home.join(".cargo/*")],
+            ..base.clone()
+        };
+        assert!(matches!(
+            wrap(&wildcard_readable),
+            Err(SandboxError::WildcardPath {
+                list: "readable",
+                ..
+            })
+        ));
+
+        for temporary in [
+            home.join(".auth-*"),
+            home.join(".codex/sub/.auth-*"),
+            home.join(".codex/.auth-tmp"),
+        ] {
+            let misplaced = Confinement {
+                replaceable: vec![ReplaceableFile {
+                    target: target.clone(),
+                    temporary: temporary.clone(),
+                }],
+                ..base.clone()
+            };
+            assert!(
+                matches!(
+                    wrap(&misplaced),
+                    Err(SandboxError::ReplaceableTemporaryNotSibling { .. })
+                ),
+                "`{}` must be refused as the temporary of `{}`",
+                temporary.display(),
+                target.display()
+            );
+        }
+
+        let sibling = Confinement {
+            replaceable: vec![ReplaceableFile {
+                target: target.clone(),
+                temporary: home.join(".codex/.auth-*"),
+            }],
+            ..base
+        };
+        assert!(wrap(&sibling).is_ok());
     }
 }

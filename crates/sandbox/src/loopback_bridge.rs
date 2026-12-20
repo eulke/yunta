@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use tokio::net::{TcpStream, UnixListener};
 use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinHandle;
-use yunta_domain::rag::is_any_loopback_ip;
+use yunta_domain::network_address::is_any_loopback_ip;
 
 use crate::confinement::SandboxError;
 

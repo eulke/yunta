@@ -521,27 +521,28 @@ pub fn render_config_value(val: &Value) -> Document {
         return render_generic_value("Configuration", val);
     };
     let mut doc = titled_doc("Configuration").with(kv_block(vec![
-        kv("base", &cfg.project_base),
-        kv("ask", ask_policy_label(cfg.default_ask)),
-        kv("loads", loads_policy_label(cfg.default_loads)),
-        kv("read mode", read_mode_label(cfg.permissions.read_mode)),
+        kv("base", &cfg.run.project_base),
+        kv("ask", ask_policy_label(cfg.run.default_ask)),
+        kv("loads", loads_policy_label(cfg.run.default_loads)),
+        kv("read mode", read_mode_label(cfg.host.read.mode)),
         kv(
             "run token cap",
-            cfg.limits.weighted_tokens_per_run.to_string(),
+            cfg.run.limits.weighted_tokens_per_run.to_string(),
         ),
         kv(
             "session token cap",
-            cfg.limits.weighted_tokens_per_session.to_string(),
+            cfg.run.limits.weighted_tokens_per_session.to_string(),
         ),
-        kv("parallel runs", cfg.limits.parallel_runs.to_string()),
+        kv("parallel runs", cfg.run.limits.parallel_runs.to_string()),
         kv(
             "parallel sessions",
-            cfg.limits.parallel_sessions.to_string(),
+            cfg.run.limits.parallel_sessions.to_string(),
         ),
     ]));
 
-    if !cfg.runners.is_empty() {
+    if !cfg.run.runners.is_empty() {
         let rows = cfg
+            .run
             .runners
             .iter()
             .map(|(name, runner)| {
@@ -567,8 +568,9 @@ pub fn render_config_value(val: &Value) -> Document {
         ));
     }
 
-    if !cfg.commands.is_empty() {
+    if !cfg.run.commands.is_empty() {
         let rows = cfg
+            .run
             .commands
             .iter()
             .map(|(name, spec)| {
@@ -584,10 +586,10 @@ pub fn render_config_value(val: &Value) -> Document {
         ));
     }
 
-    if !cfg.network_hosts.is_empty() {
+    if !cfg.run.network_hosts.is_empty() {
         doc = doc.with(kv_block(vec![kv(
             "network hosts",
-            cfg.network_hosts.join(", "),
+            cfg.run.network_hosts.join(", "),
         )]));
     }
 

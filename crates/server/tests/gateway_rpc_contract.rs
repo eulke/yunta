@@ -86,32 +86,33 @@ async fn server_gateway_rpc_contracts_redaction_config_check_preflight_and_box_r
         l.local_addr().unwrap().port()
     };
     let ca_file = tmp.path().join("corp-ca.pem");
-    std::fs::write(
-        &ca_file,
-        "-----BEGIN CERTIFICATE-----\nMIIBSERVER\n-----END CERTIFICATE-----\n",
-    )
-    .unwrap();
+    let ca_pem = {
+        let mut params = rcgen::CertificateParams::new(vec!["Corp Root".to_string()]).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params
+            .self_signed(&rcgen::KeyPair::generate().unwrap())
+            .unwrap()
+            .pem()
+    };
+    std::fs::write(&ca_file, ca_pem).unwrap();
     std::fs::write(
         data.join("org-config.yaml"),
         format!(
             "\
 version: 1
-gateways:
-  dyn:
-    url:
-      file: \"/etc/corp/secret-gateway-url\"
-    access: private
-    ca_bundle: {:?}
-  down:
-    url: \"http://127.0.0.1:{dead_port}\"
-    access: private
+network:
+  ca_bundle: {:?}
 providers:
   claude-dyn:
     cli: claude
-    gateway: dyn
+    gateway:
+      file: \"/etc/corp/secret-gateway-url\"
+      access: private
   claude-down:
     cli: claude
-    gateway: down
+    gateway:
+      url: \"http://127.0.0.1:{dead_port}\"
+      access: private
 ",
             ca_file.to_string_lossy()
         ),
@@ -193,7 +194,7 @@ nodes:
     let local_admin = AuthContext::local_admin("alice".into());
     let remote_admin = AuthContext::remote_principal("bob".into(), Role::Admin, None);
 
-    // 1. Remote `config.get` redacts `ca_bundle` and dynamic `GatewayUrl::File` payload.
+    // 1. Remote `config.get` redacts `network.ca_bundle` and a dynamic `GatewayUrl::File` payload.
     let remote_cfg: Config = serde_json::from_value(
         rpc_call(
             &disp,
@@ -208,17 +209,22 @@ nodes:
         .unwrap(),
     )
     .unwrap();
+    assert_eq!(
+        remote_cfg.host.network_ca_bundle.as_deref(),
+        Some("<redacted>")
+    );
     let dyn_gw = remote_cfg
-        .gateways
-        .get(&yunta_domain::id::GatewayId::parse("dyn").unwrap())
-        .expect("org gateway visible remotely");
-    assert_eq!(dyn_gw.ca_bundle.as_deref(), Some("<redacted>"));
+        .host
+        .providers
+        .get(&yunta_domain::id::ProviderId::parse("claude-dyn").unwrap())
+        .and_then(|p| p.gateway.as_ref())
+        .expect("org provider gateway visible remotely");
     assert_eq!(
         dyn_gw.url,
         yunta_domain::config::GatewayUrl::File("<redacted>".into())
     );
 
-    // 2. Remote `run.events` scrubs `EventBody::RunCreated.config` via `redacted_for_remote_wire`.
+    // 2. `EventBody::RunCreated.config` freezes no host value, so remote `run.events` carries none.
     let run = engine
         .start_run(
             &RunRequest {
@@ -256,22 +262,19 @@ nodes:
         .items
         .iter()
         .find_map(|ev| match &ev.body {
-            EventBody::RunCreated { config, .. } => Some(config.as_ref()),
+            EventBody::RunCreated { config, .. } => Some(serde_json::to_value(config).unwrap()),
             _ => None,
         })
         .expect("RunCreated event");
-    let created_dyn = created_cfg
-        .gateways
-        .get(&yunta_domain::id::GatewayId::parse("dyn").unwrap())
-        .unwrap();
-    assert_eq!(created_dyn.ca_bundle.as_deref(), Some("<redacted>"));
-    assert_eq!(
-        created_dyn.url,
-        yunta_domain::config::GatewayUrl::File("<redacted>".into())
+    assert!(created_cfg.get("gateways").is_none(), "{created_cfg}");
+    let page_text = serde_json::to_string(&ev_page.items).unwrap();
+    assert!(
+        !page_text.contains("/etc/corp/secret-gateway-url"),
+        "{page_text}"
     );
 
-    // 2b. Remote `run.events` also redacts dynamic and built-in `SessionOpened.gateway` origins
-    //     while keeping literal gateway origins visible and keeping full labels visible locally.
+    // 2b. Remote `run.events` hides every `SessionOpened.gateway` origin while keeping full labels
+    //     visible locally.
     let sess_run_id = yunta_domain::id::RunId::from_parts(1_760_000_000_500, 99);
     let seq1 = yunta_domain::id::Seq::new(1).unwrap();
     let recorded_cfg = engine.load_config();
@@ -286,7 +289,7 @@ nodes:
                 project: yunta_domain::id::ProjectId::example(),
                 workflow: yunta_domain::id::WorkflowName::parse("agent-wf").unwrap(),
                 workflow_digest: yunta_domain::id::Digest::of_bytes(b"agent-wf"),
-                config: Box::new(recorded_cfg),
+                config: Box::new(recorded_cfg.run),
                 base_sha: "0000000000000000000000000000000000000000".to_string(),
                 inputs: BTreeMap::new(),
                 given_gates: BTreeMap::new(),
@@ -299,6 +302,7 @@ nodes:
                 workflow_pack: None,
                 workflow_pack_digest: None,
                 project_config_blob: None,
+                remote_caller: false,
             },
         })
         .unwrap();
@@ -320,7 +324,7 @@ nodes:
                 requested_model: None,
                 review_role: None,
                 runner_name: None,
-                gateway: Some("dyn (https://secret-internal.corp:8443, private)".into()),
+                gateway: Some("claude-dyn (https://secret-internal.corp:8443, private)".into()),
             },
         })
         .unwrap();
@@ -372,7 +376,7 @@ nodes:
     assert_eq!(
         remote_gw_labels,
         vec![
-            "dyn (dynamic, private)".to_string(),
+            "claude-dyn (private)".to_string(),
             "yunta-server (private)".to_string(),
         ]
     );
@@ -402,13 +406,13 @@ nodes:
     assert_eq!(
         local_gw_labels,
         vec![
-            "dyn (https://secret-internal.corp:8443, private)".to_string(),
+            "claude-dyn (https://secret-internal.corp:8443, private)".to_string(),
             "yunta-server (http://127.0.0.1:41234, private)".to_string(),
         ]
     );
 
     // Finalize `sess_run_id` with a persisted receipt blob and verify BOTH `run.receipt` and
-    // `run.verify` redact dynamic and built-in gateway origins for remote callers while keeping
+    // `run.verify` redact every gateway origin for remote callers while keeping
     // them visible locally.
     let receipt_obj = yunta_domain::document::Receipt {
         pending_usage: Default::default(),
@@ -422,7 +426,7 @@ nodes:
                 provider: yunta_domain::id::ProviderId::parse("claude").unwrap(),
                 model: "sonnet".into(),
                 sandbox: "external".into(),
-                gateway: Some("dyn (https://secret-internal.corp:8443, private)".into()),
+                gateway: Some("claude-dyn (https://secret-internal.corp:8443, private)".into()),
             },
             yunta_domain::document::ReceiptSession {
                 provider: yunta_domain::id::ProviderId::parse("claude").unwrap(),
@@ -475,7 +479,7 @@ nodes:
     assert_eq!(
         remote_receipt_gws,
         vec![
-            Some("dyn (dynamic, private)".to_string()),
+            Some("claude-dyn (private)".to_string()),
             Some("yunta-server (private)".to_string()),
         ]
     );
@@ -502,10 +506,10 @@ nodes:
     assert_eq!(
         remote_verify_gws,
         vec![
-            Some("dyn (dynamic, private)".to_string()),
+            Some("claude-dyn (private)".to_string()),
             Some("yunta-server (private)".to_string()),
         ],
-        "run.verify must redact dynamic and built-in gateway origins for remote callers"
+        "run.verify must redact every gateway origin for remote callers"
     );
     let local_verify: VerifyReport = serde_json::from_value(
         rpc_call(
@@ -530,7 +534,7 @@ nodes:
     assert_eq!(
         local_verify_gws,
         vec![
-            Some("dyn (https://secret-internal.corp:8443, private)".to_string()),
+            Some("claude-dyn (https://secret-internal.corp:8443, private)".to_string()),
             Some("yunta-server (http://127.0.0.1:41234, private)".to_string()),
         ]
     );
@@ -565,15 +569,15 @@ nodes:
     assert!(
         preflight.issues.iter().any(|i| matches!(
             &i.kind,
-            PreflightIssueKind::GatewayUnavailable { provider, gateway }
-                if provider == "claude-down" && gateway == "down"
+            PreflightIssueKind::GatewayUnavailable { provider } if provider == "claude-down"
         )),
         "expected GatewayUnavailable for stopped loopback gateway: {:?}",
         preflight.issues
     );
 
-    // 4. `config.check` isolated `source` validates single-file syntax without failing on cross-layer
-    //    `unknown_gateway`, whereas merged mode validates cross-layer policy & gateway rules.
+    // 4. `config.check` isolated `source` validates single-file syntax without failing on a
+    //    credential secret another layer declares, whereas merged mode validates cross-layer
+    //    policy & gateway rules.
     let isolated_check: WorkflowCheckView = serde_json::from_value(
         rpc_call(
             &disp,
@@ -582,7 +586,7 @@ nodes:
             json!(ConfigCheckParams {
                 path: None,
                 source: Some(
-                    "version: 1\nproviders:\n  claude-p:\n    cli: claude\n    gateway: external-org-gw\n"
+                    "version: 1\nproviders:\n  claude-p:\n    cli: claude\n    gateway: https://gw.example.com\n    secrets:\n      - ANTHROPIC_AUTH_TOKEN: ORG_TOK\n"
                         .into()
                 ),
                 scope: Some("person".into()),
@@ -595,7 +599,7 @@ nodes:
     .unwrap();
     assert!(
         isolated_check.ok,
-        "isolated single-file config.check must allow cross-layer gateway refs: {:?}",
+        "isolated single-file config.check must allow a secret another layer declares: {:?}",
         isolated_check.diagnostics
     );
 
@@ -661,19 +665,15 @@ async fn server_and_engine_policy_agree_on_canonical_gateway_provider_id_in_prov
     std::fs::create_dir_all(&person).unwrap();
     std::fs::create_dir_all(&data).unwrap();
 
-    // Organization binds custom profile `claude-corp` (`cli: claude`, `gateway: corp`).
+    // Organization binds custom profile `claude-corp` (`cli: claude`) to a gateway.
     std::fs::write(
         data.join("org-config.yaml"),
         r#"
 version: 1
-gateways:
-  corp:
-    url: "https://gw.example.com"
-    access: public
 providers:
   claude-corp:
     cli: claude
-    gateway: corp
+    gateway: "https://gw.example.com"
 "#,
     )
     .unwrap();
@@ -906,8 +906,9 @@ nodes:
     assert_eq!(denied.rule.as_deref(), Some("policy_provider_denied"));
 }
 
+/// Reached by: `crates/server/src/dispatch.rs`
 #[tokio::test]
-async fn remote_run_events_redacts_run_environment_refreshed_and_tracks_added_dynamic_gateways() {
+async fn remote_run_events_hide_every_session_gateway_origin() {
     let tmp = TempDir::new().unwrap();
     let project = tmp.path().join("project");
     let person = tmp.path().join("person");
@@ -951,28 +952,29 @@ async fn remote_run_events_redacts_run_environment_refreshed_and_tracks_added_dy
         .unwrap();
     let run_id = started.id;
 
-    // Seed a RunEnvironmentRefreshed event introducing a dynamic-URL gateway + network.ca_bundle,
-    // followed by a SessionOpened referencing that dynamic gateway.
-    let mut refreshed_cfg = Config {
-        network_ca_bundle: Some("/etc/ssl/certs/secret-corp-ca.pem".to_string()),
-        ..Default::default()
-    };
-    refreshed_cfg.gateways.insert(
-        yunta_domain::id::GatewayId::parse("dyn-corp").unwrap(),
-        yunta_domain::config::GatewayConfig {
-            url: yunta_domain::config::GatewayUrl::File("/etc/yunta/secret-gw.url".to_string()),
-            access: yunta_domain::config::GatewayAccess::Private,
-            ca_bundle: Some("/etc/ssl/certs/gw-ca.pem".to_string()),
-            direct_egress: false,
-            base_url_env: None,
-            auth: None,
-            source_scope: Some(yunta_domain::config::ConfigScope::Organization),
-        },
-    );
+    // The run froze no gateway configuration, so a literal origin is hidden like a resolved one.
     let st = engine.events_for_run(&run_id).unwrap().iter().fold(
         yunta_domain::fold::RunState::default(),
         yunta_domain::fold::fold,
     );
+    let opened = |n: u128, gateway: &str| {
+        (
+            yunta_domain::event::Actor::engine(),
+            EventBody::SessionOpened {
+                session: yunta_domain::id::SessionId::from_parts(1_760_000_000_005, n),
+                task: None,
+                node: yunta_domain::id::NodePath::parse("work").unwrap(),
+                visit: 1,
+                provider: yunta_domain::id::ProviderId::parse("claude").unwrap(),
+                model: "sonnet".to_string(),
+                resume_handle: None,
+                requested_model: None,
+                review_role: None,
+                runner_name: None,
+                gateway: Some(gateway.to_string()),
+            },
+        )
+    };
     engine
         .store_arc()
         .append_decision_batch(
@@ -980,31 +982,8 @@ async fn remote_run_events_redacts_run_environment_refreshed_and_tracks_added_dy
             st.last_seq,
             Timestamp::from_millis(1_760_000_000_005),
             vec![
-                (
-                    yunta_domain::event::Actor::engine(),
-                    EventBody::RunEnvironmentRefreshed {
-                        config: Box::new(refreshed_cfg),
-                        refreshed_fields: vec!["gateways(organization)".to_string()],
-                    },
-                ),
-                (
-                    yunta_domain::event::Actor::engine(),
-                    EventBody::SessionOpened {
-                        session: yunta_domain::id::SessionId::from_parts(1_760_000_000_005, 1),
-                        task: None,
-                        node: yunta_domain::id::NodePath::parse("work").unwrap(),
-                        visit: 1,
-                        provider: yunta_domain::id::ProviderId::parse("claude").unwrap(),
-                        model: "sonnet".to_string(),
-                        resume_handle: None,
-                        requested_model: None,
-                        review_role: None,
-                        runner_name: None,
-                        gateway: Some(
-                            "dyn-corp (https://secret-internal.corp:8443, private)".to_string(),
-                        ),
-                    },
-                ),
+                opened(1, "dyn-corp (https://secret-internal.corp:8443, private)"),
+                opened(2, "literal-corp (https://gw.corp.example, public)"),
             ],
             None,
             None,
@@ -1027,18 +1006,20 @@ async fn remote_run_events_redacts_run_environment_refreshed_and_tracks_added_dy
         .unwrap(),
     )
     .unwrap();
-    let serialized = serde_json::to_string(&ev_page.items).unwrap();
-    assert!(
-        !serialized.contains("/etc/ssl/certs/secret-corp-ca.pem"),
-        "remote run.events must redact RunEnvironmentRefreshed.config.network_ca_bundle"
-    );
-    assert!(
-        !serialized.contains("/etc/yunta/secret-gw.url"),
-        "remote run.events must redact RunEnvironmentRefreshed.config.gateways dynamic URL source"
-    );
-    assert!(
-        !serialized.contains("secret-internal.corp"),
-        "dynamic_gateway_ids_for_run must include dynamic gateways introduced by RunEnvironmentRefreshed"
+    let labels: Vec<String> = ev_page
+        .items
+        .iter()
+        .filter_map(|ev| match &ev.body {
+            EventBody::SessionOpened { gateway, .. } => gateway.clone(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        labels,
+        vec![
+            "dyn-corp (private)".to_string(),
+            "literal-corp (public)".to_string()
+        ]
     );
 }
 
@@ -1068,7 +1049,7 @@ async fn provider_probe_rpc_enforces_admin_role_policy_tenancy_and_offline_confi
         std::fs::set_permissions(&fake_acp, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    // Write a secret file for external gateway auth testing so we prove secret resolution & redaction.
+    // Write a secret file the gateway-bound provider passes, so we prove it never leaks into output.
     let secret_file = tmp.path().join("gw-token.txt");
     let secret_val = "probe-super-secret-token-999";
     std::fs::write(&secret_file, format!("{secret_val}\n")).unwrap();
@@ -1090,22 +1071,21 @@ async fn provider_probe_rpc_enforces_admin_role_policy_tenancy_and_offline_confi
                 "secrets:\n",
                 "  GW_TOK:\n",
                 "    file: \"{}\"\n",
-                "gateways:\n",
-                "  corp-gw:\n",
-                "    url: \"http://127.0.0.1:{}\"\n",
-                "    access: private\n",
-                "    auth:\n",
-                "      secret: GW_TOK\n",
                 "providers:\n",
                 "  probe-acp:\n",
                 "    acp: [\"{}\"]\n",
-                "    gateway: corp-gw\n",
+                "    gateway:\n",
+                "      url: \"http://127.0.0.1:{}\"\n",
+                "      access: private\n",
+                "      base_url_env: PROBE_BASE_URL\n",
+                "    secrets:\n",
+                "      - PROBE_TOKEN: GW_TOK\n",
                 "  missing-acp:\n",
                 "    acp: [\"definitely-missing-probe-cli-xyz\"]\n",
             ),
             secret_file.display(),
-            gw_port,
             fake_acp.display(),
+            gw_port,
         ),
     )
     .unwrap();
@@ -1214,8 +1194,8 @@ async fn provider_probe_rpc_enforces_admin_role_policy_tenancy_and_offline_confi
     .await
     .unwrap();
 
-    // 6. Confined ACP probe succeeds offline (`Network::None`), resolves gateway secret without
-    //    leaking it, and defaults remote callers to `loads: "run"`.
+    // 6. Confined ACP probe succeeds offline (`Network::None`), never leaks the provider's secret,
+    //    and defaults remote callers to `loads: "run"`.
     let res: ProviderProbeResult = serde_json::from_value(
         rpc_call(
             &disp,

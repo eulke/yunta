@@ -1167,7 +1167,14 @@ fn render_provider_catalog_detail(
                 GatewayStatusState::PolicyDenied => ("policy_denied", Tone::Danger),
             };
             for chunk in hard_wrap_tokens(
-                &format!("Gateway: {} ({origin}, {access}) [{state_label}]", gw.id),
+                &format!(
+                    "Gateway: {} ({origin}, {access}) [{state_label}]",
+                    if gw.builtin {
+                        "yunta-server"
+                    } else {
+                        "declared"
+                    }
+                ),
                 inner_w,
             ) {
                 lines.push(Line::from(Span::styled(chunk, theme.tone(state_tone))));

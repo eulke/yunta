@@ -1254,7 +1254,7 @@ impl WorkflowStore {
             workflow_path,
             profile,
             allow_person,
-            config.limits.call_depth,
+            config.run.limits.call_depth,
         );
         match check_workflow(wf, config, &ctx) {
             Ok(_) => WorkflowCheckView {
@@ -1903,7 +1903,12 @@ mod tests {
             yunta_domain::config::ConfigScope::Project,
         )
         .expect("generated config.yaml must parse cleanly");
-        assert!(parsed.config.runners.values().all(|r| r.model.is_none()));
+        assert!(parsed
+            .config
+            .run
+            .runners
+            .values()
+            .all(|r| r.model.is_none()));
 
         let empty_store = WorkflowStore::new(empty_proj.clone(), tmp.path().join("person2"));
         let empty_summary = empty_store.init_project(false, false).unwrap();
@@ -1996,6 +2001,7 @@ mod tests {
         assert_eq!(
             parsed
                 .config
+                .run
                 .commands
                 .iter()
                 .find(|(k, _)| k.as_str() == "test")

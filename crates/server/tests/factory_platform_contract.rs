@@ -724,6 +724,7 @@ fn postgres_event_append_p95_under_15ms() {
             workflow_pack: None,
             workflow_pack_digest: None,
             project_config_blob: None,
+            remote_caller: false,
         },
     };
     pg.append(&init).unwrap();

@@ -58,6 +58,7 @@ yunta-workspace.workspace = true
 nix = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
+rcgen.workspace = true
 yunta-testkit.workspace = true
 
 [lints]

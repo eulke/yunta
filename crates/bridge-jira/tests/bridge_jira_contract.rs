@@ -206,11 +206,14 @@ async fn bridge_jira_contract_end_to_end_auth_dedup_delegated_approval_and_adf_s
     .await
     .unwrap();
     let secret = "jira-webhook-secret-123";
-    let api = JiraApiClient::new(JiraApiConfig {
-        base_url: format!("http://{jira_addr}"),
-        email: Some("bot@acme.test".into()),
-        api_token: "jira-api-tok".into(),
-    })
+    let api = JiraApiClient::new(
+        JiraApiConfig {
+            base_url: format!("http://{jira_addr}"),
+            email: Some("bot@acme.test".into()),
+            api_token: "jira-api-tok".into(),
+        },
+        &yunta_client::http::ClientCaBundle::default(),
+    )
     .unwrap();
     let bridge = JiraBridgeServer::bind(
         JiraBridgeConfig {
@@ -654,11 +657,14 @@ async fn jira_bridge_http_server_validates_jwt_qsh_delivers_adf_and_transitions_
     )
     .await
     .unwrap();
-    let api = JiraApiClient::new(JiraApiConfig {
-        base_url: format!("http://{jira_addr}"),
-        email: Some("bot@acme.test".into()),
-        api_token: "jira-api-tok".into(),
-    })
+    let api = JiraApiClient::new(
+        JiraApiConfig {
+            base_url: format!("http://{jira_addr}"),
+            email: Some("bot@acme.test".into()),
+            api_token: "jira-api-tok".into(),
+        },
+        &yunta_client::http::ClientCaBundle::default(),
+    )
     .unwrap();
     let bridge_srv = JiraBridgeServer::bind(
         JiraBridgeConfig {
@@ -912,11 +918,14 @@ async fn jira_bridge_http_server_validates_jwt_qsh_delivers_adf_and_transitions_
     );
 
     // 6. JiraApiClient remote link delivery hits `/rest/api/3/issue/<key>/remotelink`.
-    let link_api = JiraApiClient::new(JiraApiConfig {
-        base_url: format!("http://{jira_addr}"),
-        email: Some("bot@acme.test".into()),
-        api_token: "jira-api-tok".into(),
-    })
+    let link_api = JiraApiClient::new(
+        JiraApiConfig {
+            base_url: format!("http://{jira_addr}"),
+            email: Some("bot@acme.test".into()),
+            api_token: "jira-api-tok".into(),
+        },
+        &yunta_client::http::ClientCaBundle::default(),
+    )
     .unwrap();
     link_api
         .add_remote_link(
@@ -1214,11 +1223,14 @@ async fn jira_bridge_recovers_issue_mappings_including_finished_runs_across_rest
     let jira_task = tokio::spawn(async move {
         let _ = axum::serve(jira_listener, jira_api_app).await;
     });
-    let api3 = JiraApiClient::new(JiraApiConfig {
-        base_url: format!("http://{jira_addr}"),
-        email: Some("bot@acme.test".into()),
-        api_token: "jira-api-tok".into(),
-    })
+    let api3 = JiraApiClient::new(
+        JiraApiConfig {
+            base_url: format!("http://{jira_addr}"),
+            email: Some("bot@acme.test".into()),
+            api_token: "jira-api-tok".into(),
+        },
+        &yunta_client::http::ClientCaBundle::default(),
+    )
     .unwrap();
     let client3 = HttpClient::connect(&endpoint, &relay_tok, "jira-3", "0.1.0", Surface::Bridge)
         .await

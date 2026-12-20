@@ -492,6 +492,7 @@ mod tests {
             denied_loopback_ports: Vec::new(),
             pinned_loopback: Vec::new(),
             readonly_file_overlays: Vec::new(),
+            replaceable: Vec::new(),
             session_dir: None,
             cache_templates: None,
             marker_dir: None,

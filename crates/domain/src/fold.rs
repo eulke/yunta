@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
 
-use crate::config::Config;
+use crate::config::RunConfig;
 use crate::document::{FindingSeverity, TokenTotals};
 use crate::event::{
     CapKind, CriterionVerdict, DeadlineKind, DecisionKind, DecisionOption, Event, EventBody,
@@ -114,7 +114,10 @@ pub struct RunState {
     pub workflow_digest: Option<Digest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_config_blob: Option<Digest>,
-    pub config: Config,
+    /// Whether a remote caller started the run, so no launch of it reads the person layer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remote_caller: bool,
+    pub config: RunConfig,
     pub status: RunStatus,
     pub stop_reason: Option<StopReason>,
     pub outcome: Option<RunOutcome>,
@@ -189,7 +192,8 @@ impl Default for RunState {
             workflow: None,
             workflow_digest: None,
             project_config_blob: None,
-            config: Config::default(),
+            remote_caller: false,
+            config: RunConfig::default(),
             status: RunStatus::Running,
             stop_reason: None,
             outcome: None,
@@ -332,6 +336,7 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             workflow,
             workflow_digest,
             project_config_blob,
+            remote_caller,
             config,
             base_sha,
             inputs,
@@ -348,6 +353,7 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             state.workflow = Some(workflow.clone());
             state.workflow_digest = Some(workflow_digest.clone());
             state.project_config_blob = project_config_blob.clone();
+            state.remote_caller = *remote_caller;
             state.config = (**config).clone();
             state.base_sha = base_sha.clone();
             state.head_commit = base_sha.clone();
@@ -965,9 +971,6 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
                 }
             }
         }
-        EventBody::RunEnvironmentRefreshed { config, .. } => {
-            state.config = (**config).clone();
-        }
         EventBody::EngineFault { fault_id, .. } => {
             state.status = RunStatus::Stopped;
             state.stop_reason = Some(StopReason::EngineFault {
@@ -1221,7 +1224,7 @@ mod tests {
         .unwrap();
         let checked = crate::check::check_workflow(
             wf,
-            &Config::default(),
+            &crate::config::Config::default(),
             &crate::check::CheckContext::default(),
         )
         .unwrap();

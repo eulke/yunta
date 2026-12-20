@@ -12,7 +12,7 @@ use tokio_postgres::AsyncMessage;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
-use crate::postgres::{build_pg_config, build_rustls_connector, PostgresConfig};
+use crate::postgres::{build_pg_config, build_rustls_connector, with_causes, PostgresConfig};
 use crate::traits::StoreError;
 
 /// PostgreSQL `NOTIFY` channel carrying committed run-event notifications across API pods.
@@ -69,11 +69,13 @@ impl PgPubSub {
         // Perform the initial connect + LISTEN synchronously so callers know the
         // subscription is live before emitting events in tests or startup.
         let pg_cfg = build_pg_config(&config)?;
-        let tls = build_rustls_connector()?;
-        let (client, mut connection) = pg_cfg
-            .connect(tls)
-            .await
-            .map_err(|e| StoreError::Postgres(format!("postgres LISTEN connect failed: {e}")))?;
+        let tls = build_rustls_connector(&config)?;
+        let (client, mut connection) = pg_cfg.connect(tls).await.map_err(|e| {
+            StoreError::Postgres(format!(
+                "postgres LISTEN connect failed: {}",
+                with_causes(&e)
+            ))
+        })?;
 
         let (tx, _rx) = broadcast::channel(PUBSUB_BROADCAST_CAPACITY);
         let (voice_tx, _) = broadcast::channel(PUBSUB_BROADCAST_CAPACITY);
@@ -206,7 +208,7 @@ impl PgPubSub {
                 let Ok(cfg) = build_pg_config(&config_loop) else {
                     continue;
                 };
-                let Ok(tls) = build_rustls_connector() else {
+                let Ok(tls) = build_rustls_connector(&config_loop) else {
                     continue;
                 };
                 match cfg.connect(tls).await {

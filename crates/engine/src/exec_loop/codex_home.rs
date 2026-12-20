@@ -86,7 +86,8 @@ pub struct CodexBucketKey<'a> {
     pub task_id: Option<&'a str>,
     pub review_role: Option<&'a str>,
     pub strip_keychain: bool,
-    pub gateway_id: Option<&'a str>,
+    /// The gateway's base URL, built-in or declared: keyed with the provider id, it separates
+    /// the provider's buckets per gateway.
     pub effective_base_url: Option<&'a str>,
 }
 
@@ -266,13 +267,13 @@ impl CodexHomePreparation {
                 if self.has_packages_dir {
                     let pkg = host_codex.join("packages");
                     let canon_pkg = super::confinement::canonicalize_with_existing_ancestor(&pkg);
-                    if !super::gateway::matches_read_deny(
+                    if !yunta_sandbox::confinement::matches_read_deny(
                         &pkg,
-                        &config.permissions.read_deny,
+                        &config.host.read.deny,
                         host_home,
-                    ) && !super::gateway::matches_read_deny(
+                    ) && !yunta_sandbox::confinement::matches_read_deny(
                         &canon_pkg,
-                        &config.permissions.read_deny,
+                        &config.host.read.deny,
                         host_home,
                     ) {
                         push_unique(&mut confinement.readable, pkg);
@@ -345,13 +346,13 @@ impl CodexHomePreparation {
                 if self.has_packages_dir {
                     let pkg = host_codex.join("packages");
                     let canon_pkg = super::confinement::canonicalize_with_existing_ancestor(&pkg);
-                    if !super::gateway::matches_read_deny(
+                    if !yunta_sandbox::confinement::matches_read_deny(
                         &pkg,
-                        &config.permissions.read_deny,
+                        &config.host.read.deny,
                         host_home,
-                    ) && !super::gateway::matches_read_deny(
+                    ) && !yunta_sandbox::confinement::matches_read_deny(
                         &canon_pkg,
-                        &config.permissions.read_deny,
+                        &config.host.read.deny,
                         host_home,
                     ) {
                         plan.readable.push(pkg);
@@ -398,14 +399,14 @@ impl CodexHomePreparation {
                         }
                     }
                 } else if keychains.exists()
-                    && !super::gateway::matches_read_deny(
+                    && !yunta_sandbox::confinement::matches_read_deny(
                         &keychains,
-                        &config.permissions.read_deny,
+                        &config.host.read.deny,
                         host_home,
                     )
-                    && !super::gateway::matches_read_deny(
+                    && !yunta_sandbox::confinement::matches_read_deny(
                         &canon_keychains,
-                        &config.permissions.read_deny,
+                        &config.host.read.deny,
                         host_home,
                     )
                 {
@@ -466,7 +467,7 @@ pub fn resolve_trusted_codex_api_key_from_session(
     if pcfg.source_scope == Some(ConfigScope::Project) {
         return None;
     }
-    if pcfg.secrets.iter().any(|s| s.as_str() == "OPENAI_API_KEY") {
+    if pcfg.secrets.contains_key("OPENAI_API_KEY") {
         if let Some(val) = resolved_secrets
             .get("OPENAI_API_KEY")
             .map(|s| s.trim())
@@ -515,8 +516,8 @@ pub fn probe_trusted_provider_api_key_passive(
     let mut unresolved_reason: Option<String> = None;
 
     for &key in key_names {
-        if let Some(secret_name) = pcfg.secrets.iter().find(|s| s.as_str() == key) {
-            match trusted_cfg.secrets.get(secret_name) {
+        if let Some(secret_name) = pcfg.secrets.get(key) {
+            match trusted_cfg.host.secrets.get(secret_name) {
                 Some(SecretSource::Env(var)) => match std::env::var(var) {
                     Ok(val) if !val.trim().is_empty() => {
                         return PassiveApiKeyCheck::Resolved(val.trim().to_string());
@@ -529,7 +530,8 @@ pub fn probe_trusted_provider_api_key_passive(
                 },
                 Some(SecretSource::File(raw_path)) => {
                     let host_home = super::confinement::host_home_dir();
-                    let expanded = super::confinement::expand_home_path(raw_path, &host_home);
+                    let expanded =
+                        yunta_sandbox::confinement::expand_home_path(raw_path, &host_home);
                     let resolved = std::fs::canonicalize(&expanded).ok().and_then(|canon| {
                         let file =
                             yunta_sandbox::confinement::open_nofollow_regular_file(&canon).ok()?;
@@ -632,12 +634,12 @@ pub fn read_safe_host_codex_config_sync(
     config: &Config,
 ) -> Option<String> {
     let raw_path = host_home.join(".codex/config.toml");
-    if super::gateway::matches_read_deny(&raw_path, &config.permissions.read_deny, host_home) {
+    if yunta_sandbox::confinement::matches_read_deny(&raw_path, &config.host.read.deny, host_home) {
         return None;
     }
     let canon = std::fs::canonicalize(&raw_path).ok()?;
-    if !super::confinement::is_safe_readable_override(&canon, host_home, data_dir)
-        || super::gateway::matches_read_deny(&canon, &config.permissions.read_deny, host_home)
+    if !yunta_sandbox::confinement::is_safe_readable_override(&canon, host_home, data_dir)
+        || yunta_sandbox::confinement::matches_read_deny(&canon, &config.host.read.deny, host_home)
     {
         return None;
     }
@@ -2504,31 +2506,35 @@ pub async fn prepare_codex_home(
         let keychains_raw = host_home.join("Library/Keychains");
         let keychains_canon =
             super::confinement::canonicalize_with_existing_ancestor(&keychains_raw);
-        let keychains_denied = super::gateway::matches_read_deny(
+        let keychains_denied = yunta_sandbox::confinement::matches_read_deny(
             &keychains_raw,
-            &config.permissions.read_deny,
+            &config.host.read.deny,
             &host_home,
-        ) || super::gateway::matches_read_deny(
+        ) || yunta_sandbox::confinement::matches_read_deny(
             &keychains_canon,
-            &config.permissions.read_deny,
+            &config.host.read.deny,
             &host_home,
         );
         let pkg = host_home.join(".codex/packages");
         let canon_pkg = super::confinement::canonicalize_with_existing_ancestor(&pkg);
         let has_packages_dir = pkg.exists()
-            && !super::gateway::matches_read_deny(&pkg, &config.permissions.read_deny, &host_home)
-            && !super::gateway::matches_read_deny(
+            && !yunta_sandbox::confinement::matches_read_deny(
+                &pkg,
+                &config.host.read.deny,
+                &host_home,
+            )
+            && !yunta_sandbox::confinement::matches_read_deny(
                 &canon_pkg,
-                &config.permissions.read_deny,
+                &config.host.read.deny,
                 &host_home,
             );
 
         // Validate host auth.json safety when present.
         let host_auth_status = if !host_auth_exists {
             HostAuthStatus::Absent
-        } else if super::gateway::matches_read_deny(
+        } else if yunta_sandbox::confinement::matches_read_deny(
             &host_auth_raw,
-            &config.permissions.read_deny,
+            &config.host.read.deny,
             &host_home,
         ) {
             HostAuthStatus::DeniedOrUnsafe(
@@ -2537,13 +2543,13 @@ pub async fn prepare_codex_home(
         } else {
             match std::fs::canonicalize(&host_auth_raw) {
                 Ok(canon) => {
-                    if !super::confinement::is_safe_readable_override(&canon, &host_home, &data_dir)
-                        || super::gateway::matches_read_deny(
-                            &canon,
-                            &config.permissions.read_deny,
-                            &host_home,
-                        )
-                    {
+                    if !yunta_sandbox::confinement::is_safe_readable_override(
+                        &canon, &host_home, &data_dir,
+                    ) || yunta_sandbox::confinement::matches_read_deny(
+                        &canon,
+                        &config.host.read.deny,
+                        &host_home,
+                    ) {
                         HostAuthStatus::DeniedOrUnsafe(
                             "host `~/.codex/auth.json` points to a read-denied or unsafe location"
                                 .to_string(),
@@ -2570,19 +2576,19 @@ pub async fn prepare_codex_home(
         // Optional safe host `models_cache.json` copy bytes (only when `!strip_keychain && !has_gateway`).
         let models_cache_bytes = if !strip_keychain && !has_gateway {
             let mc_raw = host_home.join(".codex/models_cache.json");
-            if !super::gateway::matches_read_deny(
+            if !yunta_sandbox::confinement::matches_read_deny(
                 &mc_raw,
-                &config.permissions.read_deny,
+                &config.host.read.deny,
                 &host_home,
             ) {
                 std::fs::canonicalize(&mc_raw).ok().and_then(|canon| {
-                    if super::confinement::is_safe_readable_override(&canon, &host_home, &data_dir)
-                        && !super::gateway::matches_read_deny(
-                            &canon,
-                            &config.permissions.read_deny,
-                            &host_home,
-                        )
-                    {
+                    if yunta_sandbox::confinement::is_safe_readable_override(
+                        &canon, &host_home, &data_dir,
+                    ) && !yunta_sandbox::confinement::matches_read_deny(
+                        &canon,
+                        &config.host.read.deny,
+                        &host_home,
+                    ) {
                         read_bounded_regular_file(&canon, MAX_CODEX_MODELS_CACHE_BYTES).ok()
                     } else {
                         None
@@ -2696,8 +2702,6 @@ pub async fn prepare_codex_home(
         h.update(bk.review_role.unwrap_or("").as_bytes());
         h.update([0]);
         h.update([u8::from(bk.strip_keychain)]);
-        h.update([0]);
-        h.update(bk.gateway_id.unwrap_or("").as_bytes());
         h.update([0]);
         h.update(bk.effective_base_url.unwrap_or("").as_bytes());
         h.update([0]);
@@ -3422,8 +3426,9 @@ mod tests {
         assert!(gw_plan.unreadable.contains(&codex_dir.join("auth.json")));
         assert!(gw_plan.protected.contains(&codex_dir.join("auth.json")));
 
-        // With `strip_keychain == false` (no gateway, OR an auth-less / `strip_keychain: false`
-        // gateway that forwards the host login), Keychains stays readable and auth.json is not hidden.
+        // With `strip_keychain == false` (no gateway, OR a gateway whose provider declares no
+        // credential secret and so forwards the host login), Keychains stays readable and
+        // auth.json is not hidden.
         let plain_plan = prep.to_prepared_discovery_home(&home, &cfg, false);
         assert!(plain_plan.readable.contains(&keychains));
         assert!(!plain_plan.unreadable.contains(&codex_dir.join("auth.json")));
@@ -3457,7 +3462,7 @@ mod tests {
         assert_eq!(
             probe_trusted_provider_api_key_passive(
                 &Config::default(),
-                proj.providers.get(&claude_id),
+                proj.host.providers.get(&claude_id),
                 &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"],
             ),
             PassiveApiKeyCheck::NotConfigured
@@ -3473,7 +3478,7 @@ mod tests {
         assert!(matches!(
             probe_trusted_provider_api_key_passive(
                 &unset_cfg,
-                unset_cfg.providers.get(&claude_id),
+                unset_cfg.host.providers.get(&claude_id),
                 &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"],
             ),
             PassiveApiKeyCheck::Unresolved(_)
@@ -3492,7 +3497,7 @@ mod tests {
         assert_eq!(
             probe_trusted_provider_api_key_passive(
                 &file_cfg,
-                file_cfg.providers.get(&claude_id),
+                file_cfg.host.providers.get(&claude_id),
                 &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"],
             ),
             PassiveApiKeyCheck::Resolved("sk-ant-from-file".to_string())
@@ -3509,7 +3514,7 @@ mod tests {
         assert_eq!(
             probe_trusted_provider_api_key_passive(
                 &exec_cfg,
-                exec_cfg.providers.get(&codex_id),
+                exec_cfg.host.providers.get(&codex_id),
                 &["OPENAI_API_KEY"],
             ),
             PassiveApiKeyCheck::DeferredExec

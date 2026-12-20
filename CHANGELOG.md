@@ -2,6 +2,24 @@
 
 All notable product releases of Yunta are documented here.
 
+## Unreleased
+
+### Run and host configuration
+- A run freezes what the work is and never how this machine reaches a provider. Every launch of a run resolves gateways, provider profiles, secret sources, CA bundles, the upstream proxy, `env.pass`, and read permissions from the live `machine`, `organization`, and `person` layers over the project file the run started with, under the scope of the caller that started the run. A trusted-layer change reaches the next launch of a running or resumed run; an edit to `.yunta/config.yaml` after the start never does.
+- The `run_environment_refreshed` event is removed, and `run_created` holds no host value.
+- A launch whose host configuration does not resolve stops the run with the layer's diagnostic and fix (`config_invalid`). A launch that declares a secret the live layers do not give stops it the same way (`secret_unavailable`). The run resumes once the configuration resolves.
+
+### Provider gateways
+- A gateway is a property of its provider: `providers.<id>.gateway` is a URL, or a mapping with one of `url`, `env`, `file`, or `exec` plus `access` and, for an agent Yunta knows no base-URL setting for, `base_url_env`. The top-level `gateways:` map and its `ca_bundle`, `direct_egress`, `auth`, `id`, and `path` keys are removed; each fails as an unknown key.
+- The gateway's credential is one of the provider's `secrets`, written as a secret name or `VARIABLE: SECRET`. A secret in one of the CLI's credential variables withholds the person's own login from the session, with or without a gateway. Corporate roots go in `network.ca_bundle`, the base path goes in the URL, and a gateway-bound provider opens its CLI's public hosts only when `hosts:` lists them.
+- `provider.status` reports `builtin` instead of a gateway id and `direct_egress`; `gateway_unavailable` preflight issues name only the provider; session gateway labels name the provider.
+
+### One trust store
+- `network.ca_bundle` reaches every TLS client of the daemon as well as every launched process: knowledge search, webhook delivery, OIDC discovery and JWKS, the model gateway's upstream, the GitHub forge, the S3 blob store, and the PostgreSQL control store trust the system's roots plus the bundle from `yunta daemon start`. `YUNTA_WEBHOOK_CA_CERT`, `YUNTA_OIDC_CA_CERT`, and `YUNTA_GATEWAY_CA_CERT` are removed, and the daemon does not read `YUNTA_CA_CERT`.
+- A daemon whose trusted layers give no usable trust store (a layer that does not parse, a bundle that does not load) still starts, so `yunta check --config` can report the cause, and it refuses each of its own clients with that diagnostic instead of trusting the system's roots alone. OIDC, the S3 store, the PostgreSQL store, and the built-in gateway stop `yunta daemon start` with exit code 1.
+- A bundle must hold root certificates a TLS client accepts; a file that only looks like PEM is refused with `network_ca_bundle_invalid`.
+- Client-side processes (CLI, MCP, and TUI against a server, the bridges, `yunta worker`, and `yunta login`) trust the system's roots plus `YUNTA_CA_CERT`, the remote WebSocket included, which trusts the system's roots instead of a built-in root list.
+
 ## 0.1.1
 
 ### Provider gateways and confinement

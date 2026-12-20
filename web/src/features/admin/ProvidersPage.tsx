@@ -27,7 +27,9 @@ function ProviderGatewayBlock({ gateway }: { gateway: ProviderGatewayStatusView 
     <div className="space-y-1.5 border-t border-border-subtle pt-2.5 min-w-0">
       <div className="flex flex-wrap items-center gap-1.5">
         <span className="text-caption font-medium text-ink-muted mr-1">Gateway</span>
-        <span className="font-mono text-caption text-ink-primary">{gateway.id}</span>
+        <span className="font-mono text-caption text-ink-primary">
+          {gateway.builtin ? "yunta-server" : "declared"}
+        </span>
         <TonePill tone={stateMeta.tone}>{stateMeta.label}</TonePill>
         <TonePill tone="neutral">{gateway.access}</TonePill>
       </div>

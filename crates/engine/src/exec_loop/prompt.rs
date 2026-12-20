@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use yunta_contract::tools::SessionNodeKind;
 use yunta_domain::check::CheckedWorkflow;
-use yunta_domain::config::{Config, KnownCli, ProviderLookupError};
+use yunta_domain::config::{Config, KnownCli, ProviderLookupError, RunConfig};
 use yunta_domain::document::{DocumentKind, SpecDocument, TaskItem, TasksDocument};
 use yunta_domain::event::{Event, EventBody, NoteKey};
 use yunta_domain::expr::{eval_expr, extract_template_spans, Expr, ExprValue, MapValueEnv};
@@ -32,7 +32,7 @@ use yunta_store::traits::EventStore;
 
 use crate::engine::Engine;
 use crate::exec_loop::confinement::{
-    build_command_confinement, expand_home_path, host_home_dir, CommandConfinementInput,
+    build_command_confinement, host_home_dir, CommandConfinementInput,
 };
 use crate::exec_loop::session::SessionInvocation;
 use crate::exec_loop::{
@@ -43,6 +43,7 @@ use crate::projection::decision_diff_files;
 use crate::tools::session_handler::{CarriedNoteInfo, PlanDraft};
 use crate::tools::validate::is_safe_tree_relative_path;
 use crate::workflows::WorkflowStore;
+use yunta_sandbox::confinement::expand_home_path;
 
 /// Maximum characters kept from the last agent response inside a [`HandoverDigest`].
 const HANDOVER_SUMMARY_MAX_CHARS: usize = 800;
@@ -58,11 +59,12 @@ pub(crate) struct ResolvedRunner {
     pub(crate) program_override: Option<PathBuf>,
     pub(crate) extra_args: Vec<String>,
     pub(crate) provider_env: BTreeMap<String, String>,
-    pub(crate) provider_secrets: Vec<SecretName>,
+    /// Variable the provider process receives -> declared secret that fills it.
+    pub(crate) provider_secrets: BTreeMap<String, SecretName>,
 }
 
 pub(crate) fn resolve_runner_chain(
-    state: &RunState,
+    config: &Config,
     events: &[Event],
     node: &NodePath,
     node_runner: Option<&RunnerName>,
@@ -94,7 +96,7 @@ pub(crate) fn resolve_runner_chain(
     }
     let mut seeded_default_runner = false;
     if names.is_empty() {
-        if let Some(first) = state.config.runners.keys().next() {
+        if let Some(first) = config.run.runners.keys().next() {
             names.push(first.clone());
         } else {
             let default_rn = RunnerName::parse(KnownCli::DEFAULT.profile().id).map_err(|err| {
@@ -116,7 +118,7 @@ pub(crate) fn resolve_runner_chain(
         if !seen.insert(rn.clone()) {
             continue;
         }
-        if let Some(rc) = state.config.runners.get(&rn) {
+        if let Some(rc) = config.run.runners.get(&rn) {
             for fb in &rc.fallback {
                 if !seen.contains(fb) {
                     queue.push_back(fb.clone());
@@ -127,7 +129,7 @@ pub(crate) fn resolve_runner_chain(
                 &rc.provider,
                 rc.model.clone(),
                 rc.effort.clone(),
-                &state.config,
+                config,
             )?);
         } else {
             let pid = ProviderId::parse(rn.as_str()).map_err(|_| {
@@ -148,7 +150,7 @@ pub(crate) fn resolve_runner_chain(
                 &pid,
                 None,
                 None,
-                &state.config,
+                config,
             )?);
         }
     }
@@ -163,7 +165,7 @@ fn resolve_single_runner(
     config: &Config,
 ) -> Result<ResolvedRunner, ProtocolError> {
     let resolved = config
-        .resolve_provider_config(provider_id)
+        .host.resolve_provider_config(provider_id)
         .map_err(|err| match err {
             ProviderLookupError::UnknownProvider(id) => ProtocolError::invalid(
                 "unknown_provider",
@@ -186,7 +188,7 @@ fn resolve_single_runner(
     let mut program_override = None;
     let mut extra_args = Vec::new();
     let mut provider_env = BTreeMap::new();
-    let mut provider_secrets = Vec::new();
+    let mut provider_secrets = BTreeMap::new();
     if let Some(pcfg) = pcfg {
         if let Some((prog, rest)) = pcfg.launch_command().split_first() {
             if !prog.trim().is_empty() {
@@ -1047,7 +1049,7 @@ pub(crate) fn build_handover_digest(
 
 pub(crate) fn resolve_scope_patterns(
     scope: Option<&ScopeSpec>,
-    config: &Config,
+    config: &RunConfig,
     run_changed: &[String],
 ) -> Vec<String> {
     match scope {
@@ -1438,6 +1440,9 @@ pub(crate) async fn resolve_context_reads(
                     .join("r")
                     .join(short_run)
                     .join(format!("ctx-cmd-{nonce}"));
+                let Ok(launch_config) = engine.run_launch_config(state) else {
+                    continue;
+                };
                 let Ok(conf) = build_command_confinement(&CommandConfinementInput {
                     tree,
                     project_root: engine.project_root(),
@@ -1446,7 +1451,7 @@ pub(crate) async fn resolve_context_reads(
                     session_mark: &format!("ctx-{short_run}-{nonce}"),
                     step_id: Some("context-command"),
                     writable_tree: false,
-                    config: &state.config,
+                    config: &launch_config,
                     secrets: &BTreeMap::new(),
                     proxy: None,
                     external_sandbox: engine.is_external_sandbox(),
@@ -3377,10 +3382,6 @@ runners:
 "#,
         )
         .unwrap();
-        let state = RunState {
-            config,
-            ..RunState::default()
-        };
         let node = NodePath::parse("build").unwrap();
         let mut simple = TasksDocument::example().tasks[0].clone();
         simple.invariants.clear();
@@ -3405,7 +3406,7 @@ runners:
             ),
         ] {
             let runner = RunnerName::parse(name).unwrap();
-            let chain = resolve_runner_chain(&state, &[], &node, Some(&runner)).unwrap();
+            let chain = resolve_runner_chain(&config, &[], &node, Some(&runner)).unwrap();
             assert_eq!(
                 task_effort(&chain[0], Some(&simple), false).as_deref(),
                 narrow,
@@ -3454,7 +3455,7 @@ runners:
             ),
         ];
         let chain = resolve_runner_chain(
-            &state,
+            &config,
             &events,
             &node,
             Some(&RunnerName::parse("native").unwrap()),
@@ -3486,7 +3487,8 @@ nodes:
         )
         .expect("workflow");
         let mut state = RunState::default();
-        let checked = check_workflow(wf, &state.config, &CheckContext::default()).expect("checked");
+        let checked =
+            check_workflow(wf, &Config::default(), &CheckContext::default()).expect("checked");
         let raw = r#"{"findings": []}"#;
         state.inputs.insert("issues".into(), raw.into());
         assert_eq!(
@@ -3513,7 +3515,7 @@ nodes:
                 )
                 .unwrap()
                 .config;
-                let runner = cfg.runners.values().next().unwrap();
+                let runner = cfg.run.runners.values().next().unwrap();
                 assert_eq!(runner.effort.as_deref(), Some("Custom"));
                 assert!(matches!(
                     runner.model_selection(&cfg),
@@ -3535,7 +3537,7 @@ nodes:
     fn custom_acp_provider_uses_clean_generic_declaration_without_antigravity_leak() {
         let mut cfg = Config::default();
         let pid = ProviderId::parse("my-acp").expect("provider id");
-        cfg.providers.insert(
+        cfg.host.providers.insert(
             pid.clone(),
             ProviderConfig {
                 cli: None,
@@ -3543,7 +3545,7 @@ nodes:
                 command: Vec::new(),
                 hosts: vec!["api.example.com".to_string()],
                 env: BTreeMap::new(),
-                secrets: Vec::new(),
+                secrets: BTreeMap::new(),
                 gateway: None,
                 source_scope: None,
             },
@@ -4142,18 +4144,21 @@ nodes:
         )
         .expect("workflow");
         let cfg = Config {
-            skills_paths: vec![
-                "custom-skills".to_string(),
-                "../outside-skills".to_string(),
-                outside_skills.display().to_string(),
-            ],
-            ..Default::default()
+            run: RunConfig {
+                skills_paths: vec![
+                    "custom-skills".to_string(),
+                    "../outside-skills".to_string(),
+                    outside_skills.display().to_string(),
+                ],
+                ..RunConfig::default()
+            },
+            ..Config::default()
         };
+        let checked = check_workflow(wf, &cfg, &CheckContext::default()).expect("checked");
         let state = RunState {
-            config: cfg,
+            config: cfg.run,
             ..Default::default()
         };
-        let checked = check_workflow(wf, &state.config, &CheckContext::default()).expect("checked");
         let refs = vec![
             SkillRef {
                 span: SourceSpan::default(),
@@ -4403,12 +4408,12 @@ nodes:
         )
         .expect("workflow");
         let mut cfg = Config::default();
-        cfg.limits.inline_context = yunta_domain::id::ByteSize(256);
+        cfg.run.limits.inline_context = yunta_domain::id::ByteSize(256);
+        let checked = check_workflow(wf, &cfg, &CheckContext::default()).expect("checked");
         let state = RunState {
-            config: cfg,
+            config: cfg.run,
             ..Default::default()
         };
-        let checked = check_workflow(wf, &state.config, &CheckContext::default()).expect("checked");
         let skills = load_node_skills(
             &engine,
             &state,

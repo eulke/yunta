@@ -44,6 +44,7 @@ pub async fn execute_provision_env(
     step: &StepId,
 ) -> Result<ProvisionedEnvironment, ProtocolError> {
     let spec = config
+        .run
         .workspace
         .environments
         .get(env_name)
@@ -63,7 +64,7 @@ pub async fn execute_provision_env(
     // best-effort: align compose environment concurrency cap with current run config.
     let _ = engine
         .compose_envs()
-        .set_parallel_limit(config.limits.parallel_environments);
+        .set_parallel_limit(config.run.limits.parallel_environments);
     let provisioned = engine
         .compose_envs()
         .provision_async(run_id.as_str(), &spec, &allowed)
@@ -181,14 +182,14 @@ pub async fn provision_virgin_envs_for_delivery(
     // best-effort: align compose environment concurrency cap with active config.
     let _ = engine
         .compose_envs()
-        .set_parallel_limit(config.limits.parallel_environments);
+        .set_parallel_limit(config.run.limits.parallel_environments);
     let mut stack_ids = Vec::new();
     let mut stack_envs = Vec::new();
     let mut sandbox_endpoints = Vec::new();
     let mut env_vars = BTreeMap::new();
 
     for env_name in env_names {
-        let Some(spec) = config.workspace.environments.get(env_name) else {
+        let Some(spec) = config.run.workspace.environments.get(env_name) else {
             release_virgin_envs(engine, &stack_ids).await;
             return Err(ProtocolError::invalid(
                 "missing_environment",
@@ -262,7 +263,7 @@ pub async fn reset_virgin_envs_and_reseed(
             .map_err(|e| {
                 ProtocolError::new(ErrorCode::Internal, Some("env_reset"), e.to_string())
             })?;
-        if let Some(spec) = config.workspace.environments.get(env_name) {
+        if let Some(spec) = config.run.workspace.environments.get(env_name) {
             if let Some(ref seed_cmd) = spec.seed_command {
                 run_confined_seed_command(
                     engine,
@@ -309,7 +310,7 @@ async fn run_confined_seed_command(
             format!("invalid seed_command `{seed_command_name}`: {e}"),
         )
     })?;
-    let cmd_spec = config.commands.get(&cmd_name).ok_or_else(|| {
+    let cmd_spec = config.run.commands.get(&cmd_name).ok_or_else(|| {
         ProtocolError::invalid(
             "unknown_seed_command",
             format!("seed_command `{seed_command_name}` is not declared under `commands:`"),
@@ -330,7 +331,6 @@ async fn run_confined_seed_command(
         format!("seed-{run_id}-{}", provisioned.env_name),
         Some(cmd_spec),
         config,
-        engine.load_config().upstream_proxy,
         engine.is_external_sandbox(),
         engine.is_remote_mode(),
         active_policy.as_ref(),
@@ -354,9 +354,11 @@ async fn run_confined_seed_command(
         helper_binary: resolve_helper_binary(),
     })
     .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("sandbox"), e.to_string()))?;
-    if let Some(ref ca) = spec_runtime.staged_ca_bundle {
-        crate::exec_loop::gateway::apply_ca_bundle_to_confinement(ca, &mut conf);
-    }
+    spec_runtime
+        .ca_bundle
+        .stage(&sess_dir, &mut conf)
+        .await
+        .map_err(|err| crate::trust::ca_bundle_refusal(&err, engine.is_remote_mode()))?;
 
     let env_vars = env_vars_for_endpoints(&provisioned.endpoints);
     apply_env_endpoints(&mut conf, &provisioned.sandbox_endpoints, &env_vars);
@@ -366,7 +368,7 @@ async fn run_confined_seed_command(
         &cmd_spec.cmd,
         &format!("seed-{run_id}-{}", provisioned.env_name),
         Duration::from_secs(SEED_COMMAND_TIMEOUT_SECS),
-        crate::exec_loop::effective_inline_limit(config),
+        crate::exec_loop::effective_inline_limit(&config.run),
         &spec_runtime.redactor,
     )
     .await

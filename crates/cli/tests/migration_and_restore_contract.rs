@@ -341,31 +341,85 @@ async fn migrate_against_pre_migration_daemon_prints_daemon_restart_guidance() {
 }
 
 #[test]
-fn daemon_start_fails_fast_on_invalid_webhook_ca_and_remote_drift() {
+fn daemon_start_names_an_invalid_ca_bundle_and_fails_fast_on_remote_drift() {
     let tmp = TempDir::new().unwrap();
     let home = tmp.path().join("home");
     let repo = tmp.path().join("repo");
     setup_git_project(&repo);
 
-    // 1. Invalid YUNTA_WEBHOOK_CA_CERT PEM fails fast at daemon boot (exit 1, never enters Maintenance).
+    // 1. A `network.ca_bundle` that holds no certificate does not stop the daemon: it starts, so
+    //    a person can still see what is wrong, and its standard error names the cause.
     let bad_pem = tmp.path().join("bad-ca.pem");
     std::fs::write(&bad_pem, "NOT A VALID PEM").unwrap();
+    let bad_bundle_layer = format!(
+        "version: 1\nnetwork:\n  ca_bundle: {:?}\n",
+        bad_pem.display().to_string()
+    );
+    let person_config = home.join(".yunta/config.yaml");
+    std::fs::create_dir_all(person_config.parent().unwrap()).unwrap();
+    std::fs::write(&person_config, &bad_bundle_layer).unwrap();
     let sock1 = tmp.path().join("d1.sock");
     let out1 = Command::new(yunta_bin())
         .current_dir(&repo)
-        .args(["--socket", &sock1.to_string_lossy(), "daemon", "start"])
+        .args([
+            "--socket",
+            &sock1.to_string_lossy(),
+            "daemon",
+            "start",
+            "--idle-exit",
+            "300ms",
+        ])
         .env("HOME", &home)
-        .env("YUNTA_WEBHOOK_CA_CERT", &bad_pem)
+        .env_remove("YUNTA_HOME")
+        .env_remove("YUNTA_ORG_CONFIG")
         .stdin(Stdio::null())
         .output()
         .unwrap();
-    assert_eq!(out1.status.code(), Some(1));
+    let stderr1 = String::from_utf8_lossy(&out1.stderr);
     assert!(
-        String::from_utf8_lossy(&out1.stderr).contains("invalid webhook configuration"),
-        "stderr: {}",
-        String::from_utf8_lossy(&out1.stderr)
+        out1.status.success(),
+        "the daemon starts with any configuration: {stderr1}"
     );
-    assert!(!sock1.exists());
+    assert!(
+        stderr1.contains("network_ca_bundle_invalid")
+            && stderr1.contains("must contain at least one PEM certificate"),
+        "stderr: {stderr1}"
+    );
+    std::fs::remove_file(&person_config).unwrap();
+
+    // A component that needs the bundle while the daemon starts stops the start with the same
+    // cause: OIDC discovery on a remote listener, whose layers are the machine's and the
+    // organization's.
+    let org_config = tmp.path().join("org-config.yaml");
+    std::fs::write(&org_config, &bad_bundle_layer).unwrap();
+    let sock_oidc = tmp.path().join("d-oidc.sock");
+    let out_oidc = Command::new(yunta_bin())
+        .current_dir(&repo)
+        .args([
+            "--socket",
+            &sock_oidc.to_string_lossy(),
+            "daemon",
+            "start",
+            "--listen",
+            "127.0.0.1:0",
+            "--oidc-issuer",
+            "https://issuer.example.test",
+        ])
+        .env("HOME", &home)
+        .env_remove("YUNTA_HOME")
+        .env("YUNTA_ORG_CONFIG", &org_config)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let stderr_oidc = String::from_utf8_lossy(&out_oidc.stderr);
+    assert_eq!(out_oidc.status.code(), Some(1), "stderr: {stderr_oidc}");
+    assert!(
+        stderr_oidc.contains("network_ca_bundle_invalid")
+            && stderr_oidc.contains("OIDC cannot start without the daemon's trust store"),
+        "stderr: {stderr_oidc}"
+    );
+    assert!(!sock_oidc.exists());
+    std::fs::remove_file(&org_config).unwrap();
 
     // 2. Remote `--listen` fails closed on drifted SQLite DB (never enters Maintenance Mode).
     let db_path = home.join(".yunta/data/yunta.db");

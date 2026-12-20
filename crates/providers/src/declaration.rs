@@ -1,7 +1,8 @@
 //! Declarative provider capability and confinement profiles.
 //!
 //! Each supported coding CLI declares its binary, minimal API hosts, writable
-//! state paths, readable paths (such as macOS Keychain for subscription auth),
+//! state paths, files it replaces through a sibling temporary file (such as
+//! Claude Code's `.claude.json`), readable paths (such as macOS Keychain for subscription auth),
 //! protected paths inside its own state directory, native skill delivery
 //! mechanism, and whether it requires macOS loopback IPC for an internal
 //! language server.
@@ -11,8 +12,9 @@ use std::path::{Path, PathBuf};
 use semver::{Comparator, Op, Prerelease, VersionReq};
 use serde::{Deserialize, Serialize};
 use yunta_domain::config::KnownCli;
+use yunta_sandbox::confinement::ReplaceableFile;
 
-pub use yunta_provider_catalog::{ProviderKind, SkillDelivery};
+pub use yunta_provider_catalog::{BaseUrlSetting, ProviderKind, SkillDelivery};
 
 /// Capabilities reported by a provider driver for a live session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -54,6 +56,9 @@ pub struct ProviderDeclaration {
     pub hosts: Vec<String>,
     /// Relative paths under `$HOME` where the provider stores writable session state.
     pub state: Vec<String>,
+    /// Files under `$HOME`, as relative paths, that the provider replaces by renaming a sibling
+    /// temporary file over them.
+    pub replaceable: Vec<ReplaceableFile>,
     /// Relative paths under `$HOME` the provider needs read-only access to.
     pub readable: Vec<String>,
     /// Relative paths under `$HOME` kept read-only even inside writable state roots.
@@ -74,15 +79,12 @@ impl ProviderDeclaration {
 
     /// Returns the `$HOME`-relative directory paths from [`Self::state`] that should exist
     /// on the host before launching Linux `bwrap` so writable bind mounts do not vanish into
-    /// ephemeral `--tmpfs $HOME`. Omits wildcard patterns (such as `.claude.json.tmp.*`) and
-    /// maps file state entries (such as `.claude/.credentials.json`) to their parent directory.
+    /// ephemeral `--tmpfs $HOME`. Maps file state entries (such as `.claude/.credentials.json`)
+    /// to their parent directory.
     #[must_use]
     pub fn precreate_state_dirs(&self) -> Vec<String> {
         let mut dirs: Vec<String> = Vec::new();
         for entry in &self.state {
-            if entry.contains('*') {
-                continue;
-            }
             let dir = if is_file_state_entry(entry) {
                 match Path::new(entry).parent() {
                     Some(parent) if !parent.as_os_str().is_empty() => {
@@ -126,6 +128,7 @@ impl ProviderDeclaration {
             versions: VersionReq::STAR,
             hosts: Vec::new(),
             state: Vec::new(),
+            replaceable: Vec::new(),
             readable: Vec::new(),
             protected: Vec::new(),
             skills: SkillDelivery::PromptFallback,
@@ -197,6 +200,14 @@ impl From<KnownCli> for ProviderDeclaration {
             versions: min_version_req(major, minor, patch),
             hosts: owned(profile.hosts),
             state: owned(profile.state),
+            replaceable: profile
+                .replaceable
+                .iter()
+                .map(|file| ReplaceableFile {
+                    target: PathBuf::from(file.target),
+                    temporary: PathBuf::from(file.temporary),
+                })
+                .collect(),
             readable,
             protected,
             skills: profile.skills,
@@ -280,6 +291,27 @@ mod tests {
         assert!(declaration_for("unregistered").is_none());
     }
 
+    /// The sandbox refuses a `*` in a writable or readable path, so a pattern here would stop
+    /// every launch of that CLI.
+    #[test]
+    fn builtin_declarations_list_literal_paths() {
+        for decl in builtin_declarations() {
+            for path in decl
+                .state
+                .iter()
+                .chain(&decl.readable)
+                .chain(&decl.protected)
+            {
+                assert!(
+                    !path.contains('*'),
+                    "`{}` lists the pattern `{path}`; name each path, and declare a file the CLI \
+                     replaces through sibling temporaries in `replaceable`",
+                    decl.id
+                );
+            }
+        }
+    }
+
     #[test]
     fn builtin_declarations_match_minimal_host_and_ipc_contracts() {
         let claude = declaration_for("claude").unwrap();
@@ -298,13 +330,17 @@ mod tests {
             .state
             .iter()
             .any(|p| p == ".claude/.credentials.json"));
-        assert!(claude.state.iter().any(|p| p == ".claude.json.tmp.*"));
+        assert_eq!(
+            claude.replaceable,
+            vec![ReplaceableFile {
+                target: PathBuf::from(".claude.json"),
+                temporary: PathBuf::from(".claude.json.tmp.*"),
+            }]
+        );
         let claude_dirs = claude.precreate_state_dirs();
         assert!(claude_dirs.iter().any(|d| d == ".claude/debug"));
         assert!(claude_dirs.iter().any(|d| d == ".claude"));
-        assert!(!claude_dirs
-            .iter()
-            .any(|d| d.ends_with(".json") || d.contains('*')));
+        assert!(!claude_dirs.iter().any(|d| d.ends_with(".json")));
         assert!(!claude.loopback_ipc);
         assert!(!claude.terminal);
 

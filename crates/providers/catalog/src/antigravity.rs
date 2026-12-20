@@ -15,6 +15,7 @@ pub(super) const PROFILE: CliProfile = CliProfile {
     supports_auto: true,
     hosts: &["daily-cloudcode-pa.googleapis.com", "oauth2.googleapis.com", "cloudcode-pa.googleapis.com"],
     state: &[".config/antigravity", ".cache/antigravity", ".antigravity", ".gemini/antigravity", ".gemini/antigravity-cli"],
+    replaceable: &[],
     readable: &[".config/antigravity", ".gemini", ".antigravity"],
     mac_readable: &["Library/Application Support/Antigravity"],
     keychain: true,
@@ -22,4 +23,6 @@ pub(super) const PROFILE: CliProfile = CliProfile {
     personal: &[".gemini/antigravity-cli/skills"],
     skills: SkillDelivery::AcpAddDir,
     loopback_ipc: true,
+    base_url: None,
+    credential_env: &[],
 };

@@ -275,8 +275,12 @@ impl std::fmt::Debug for GitHubForge {
 }
 
 impl GitHubForge {
-    /// Creates a new [`GitHubForge`] client and spawns its dedicated HTTP/TLS worker runtime.
-    pub fn new(config: GitHubForgeConfig) -> Result<Self, ForgeError> {
+    /// Creates a new [`GitHubForge`] client from `http`, a builder that already trusts the roots
+    /// of its process, and spawns its dedicated HTTP/TLS worker runtime.
+    pub fn new(
+        config: GitHubForgeConfig,
+        http: reqwest::ClientBuilder,
+    ) -> Result<Self, ForgeError> {
         let mut default_headers = HeaderMap::new();
         default_headers.insert(
             ACCEPT,
@@ -306,7 +310,7 @@ impl GitHubForge {
 
         // Never follow HTTP redirects automatically so `Authorization: Bearer ...` cannot leak
         // to an untrusted redirect target.
-        let client = Client::builder()
+        let client = http
             .default_headers(default_headers)
             .redirect(reqwest::redirect::Policy::none())
             .timeout(config.timeout)

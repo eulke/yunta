@@ -585,7 +585,7 @@ async fn postgres_minio_multi_pod_failover_notify_backup_and_worker_recovery_e2e
     };
 
     // Ensure MinIO bucket exists before starting Control Planes.
-    let s3_setup = S3BlobStore::new(s3_cfg.clone()).expect("s3 setup");
+    let s3_setup = S3BlobStore::new(s3_cfg.clone(), reqwest::Client::builder()).expect("s3 setup");
     s3_setup
         .ensure_bucket_exists_async()
         .await
@@ -599,7 +599,9 @@ async fn postgres_minio_multi_pod_failover_notify_backup_and_worker_recovery_e2e
     let p1_data = tmp.path().join("pod1");
     std::fs::create_dir_all(&p1_data).unwrap();
     let store1 = ControlStore::connect_postgres(pg_cfg.clone()).expect("pod1 postgres");
-    let blobs1 = BlobBackend::S3(S3BlobStore::new(s3_cfg.clone()).expect("pod1 s3"));
+    let blobs1 = BlobBackend::S3(
+        S3BlobStore::new(s3_cfg.clone(), reqwest::Client::builder()).expect("pod1 s3"),
+    );
     let eng1 = Arc::new(
         Engine::open_with_backends(
             project.clone(),
@@ -637,7 +639,8 @@ async fn postgres_minio_multi_pod_failover_notify_backup_and_worker_recovery_e2e
     let p2_data = tmp.path().join("pod2");
     std::fs::create_dir_all(&p2_data).unwrap();
     let store2 = ControlStore::connect_postgres(pg_cfg.clone()).expect("pod2 postgres");
-    let blobs2 = BlobBackend::S3(S3BlobStore::new(s3_cfg).expect("pod2 s3"));
+    let blobs2 =
+        BlobBackend::S3(S3BlobStore::new(s3_cfg, reqwest::Client::builder()).expect("pod2 s3"));
     let eng2 = Arc::new(
         Engine::open_with_backends(
             project.clone(),

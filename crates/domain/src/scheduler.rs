@@ -291,6 +291,7 @@ pub fn project_call_state(
         workflow: Some(frame.workflow.clone()),
         workflow_digest: Some(frame.workflow_digest.clone()),
         project_config_blob: root_state.project_config_blob.clone(),
+        remote_caller: root_state.remote_caller,
         config: root_state.config.clone(),
         status: root_state.status,
         stop_reason: root_state.stop_reason.clone(),
@@ -902,7 +903,7 @@ fn next_inner(state: &RunState, plan: &CheckedWorkflow, is_subworkflow: bool) ->
 /// the node's own `environment:` field and (for command nodes) the referenced command spec.
 fn node_required_environment(
     node: &crate::workflow::Node,
-    config: &crate::config::Config,
+    config: &crate::config::RunConfig,
 ) -> Option<crate::id::EnvName> {
     match &node.kind {
         NodeKind::Agent(a) => a.environment.clone(),
@@ -1935,7 +1936,7 @@ pub fn run_pure_driver(
             project: crate::id::ProjectId::example(),
             workflow: crate::id::WorkflowName::example(),
             workflow_digest: Digest::example(),
-            config: Box::new(crate::config::Config::default()),
+            config: Box::new(crate::config::RunConfig::default()),
             base_sha: "0000000000000000000000000000000000000000".to_string(),
             inputs: script.inputs.clone(),
             given_gates,
@@ -1948,6 +1949,7 @@ pub fn run_pure_driver(
             workflow_pack: None,
             workflow_pack_digest: None,
             project_config_blob: None,
+            remote_caller: false,
         },
         &mut state,
         &mut events,
@@ -2259,7 +2261,7 @@ mod tests {
             workflow_digest: Digest::example(),
             inputs: BTreeMap::new(),
             given_gates: BTreeMap::new(),
-            config: Box::new(Config::default()),
+            config: Box::new(crate::config::RunConfig::default()),
             base_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
             work_item_fingerprint: None,
             effective_level: None,
@@ -2270,6 +2272,7 @@ mod tests {
             workflow_pack: None,
             workflow_pack_digest: None,
             project_config_blob: None,
+            remote_caller: false,
         }
     }
 
@@ -2352,7 +2355,7 @@ nodes:
 
     fn test_cfg() -> Config {
         let mut cfg = Config::default();
-        cfg.runners.insert(
+        cfg.run.runners.insert(
             crate::id::RunnerName::parse("builder").unwrap(),
             crate::config::RunnerConfig {
                 provider: crate::id::ProviderId::parse("claude").unwrap(),

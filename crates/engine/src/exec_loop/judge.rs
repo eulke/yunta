@@ -30,15 +30,15 @@ use yunta_exec::command::run_confined_command;
 use yunta_exec::judge::{CheckSpec, CheckStatus, CheckVerdict, JudgmentPhase};
 use yunta_forge::port::{CommitCheckSpec, PullRequestSpec};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
+use yunta_sandbox::ca_bundle::CaBundle;
 use yunta_sandbox::proxy::EgressProxy;
 use yunta_store::traits::BlobStore;
 use yunta_workspace::lease::LeaseKind;
 
 use crate::engine::Engine;
 use crate::exec_loop::confinement::{
-    bind_session_proxy_with_policy, build_command_confinement,
-    resolve_declared_secrets_with_patterns, unconditional_protected_patterns,
-    CommandConfinementInput,
+    bind_session_proxy_with_policy, build_command_confinement, resolve_declared_secrets,
+    unconditional_protected_patterns, CommandConfinementInput,
 };
 use crate::exec_loop::prompt::resolve_scope_patterns;
 use crate::exec_loop::{
@@ -366,8 +366,9 @@ pub async fn execute_run_command(
     let redaction_patterns = active_policy
         .as_ref()
         .map_or(&[][..], |p| p.redaction_patterns.as_slice());
-    let (secrets, _) =
-        resolve_declared_secrets_with_patterns(&state.config, &merged_secrets, redaction_patterns);
+    let launch_config = engine.run_launch_config(state)?;
+    let secrets = resolve_declared_secrets(&launch_config, &merged_secrets)
+        .map_err(|e| e.refusal(engine.is_remote_mode()))?;
     engine.remember_redaction_secrets(secrets.values().cloned());
     let mut redaction_vals = engine.collect_redaction_secrets();
     redaction_vals.extend(secrets.values().cloned());
@@ -390,18 +391,26 @@ pub async fn execute_run_command(
         .await
         .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
 
-    let mut proxy_config = state.config.clone();
-    let live_proxy = engine.load_config().upstream_proxy;
-    proxy_config.upstream_proxy = super::gateway::hydrate_upstream_proxy_credentials(
-        state.config.upstream_proxy.as_deref(),
-        live_proxy.as_deref(),
-    );
+    let ca_bundle = if matches!(
+        merged_network,
+        Some(NetworkSpec::Open | NetworkSpec::Hosts(_))
+    ) {
+        crate::trust::load_ca_bundle(
+            &launch_config.host,
+            &super::confinement::host_home_dir(),
+            engine.data_dir(),
+            &[engine.project_root(), &tree],
+        )
+        .map_err(|err| crate::trust::ca_bundle_refusal(&err, engine.is_remote_mode()))?
+    } else {
+        CaBundle::default()
+    };
     let proxy = bind_session_proxy_with_policy(
         &sess_dir,
         super::confinement::proxy_password()?,
         None,
         merged_network.as_ref(),
-        &proxy_config,
+        &launch_config,
         &[],
         engine.is_external_sandbox(),
         active_policy.as_ref(),
@@ -416,36 +425,6 @@ pub async fn execute_run_command(
     let redactor =
         yunta_sandbox::env::SecretRedactor::with_patterns(redaction_vals, redaction_patterns);
     let proxy_ep = proxy.as_ref().map(|p| p.endpoint().clone());
-    let staged_ca_bundle = if proxy.is_some() {
-        let ca_entries = super::gateway::collect_ca_bundle_entries(&state.config, None);
-        if ca_entries.is_empty() {
-            None
-        } else {
-            let host_home = super::confinement::host_home_dir();
-            match super::gateway::prepare_session_ca_bundles(
-                &ca_entries,
-                &sess_dir,
-                &state.config,
-                &host_home,
-                engine.data_dir(),
-                engine.project_root(),
-                &tree,
-                engine.is_remote_mode(),
-            )
-            .await
-            {
-                Ok(bundle) => bundle,
-                Err(err) => {
-                    if let Some(p) = proxy {
-                        p.close().await;
-                    }
-                    return Err(err);
-                }
-            }
-        }
-    } else {
-        None
-    };
 
     let run_res: Result<_, ProtocolError> = async {
         let run_changed_before = if writable && tree.join(".git").exists() {
@@ -476,7 +455,7 @@ pub async fn execute_run_command(
             session_mark: &session_mark,
             step_id: Some(step.as_str()),
             writable_tree: writable,
-            config: &state.config,
+            config: &launch_config,
             secrets: &secrets,
             proxy: proxy_ep.as_ref(),
             external_sandbox: engine.is_external_sandbox(),
@@ -485,9 +464,10 @@ pub async fn execute_run_command(
         .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("sandbox"), e.to_string()))?;
         let (run_env_eps, run_env_vars) = engine.active_run_env_bindings(run_id);
         super::confinement::apply_env_endpoints(&mut conf, &run_env_eps, &run_env_vars);
-        if let Some(ref ca) = staged_ca_bundle {
-            super::gateway::apply_ca_bundle_to_confinement(ca, &mut conf);
-        }
+        ca_bundle
+            .stage(&sess_dir, &mut conf)
+            .await
+            .map_err(|err| crate::trust::ca_bundle_refusal(&err, engine.is_remote_mode()))?;
 
         if !context_sections.is_empty() {
             let ctx_path = sess_dir.join("context.md");
@@ -950,6 +930,7 @@ pub async fn execute_delivery_judge(
         extra_invariant_plans,
     );
     let dp_token = sanitize_dir_token(&delivery_point);
+    let launch_config = engine.run_launch_config(state)?;
 
     let nonce = next_temp_nonce();
     // Prepare clean judgment tree at `commit` (linking warm caches ONLY from trusted base repo,
@@ -985,7 +966,7 @@ pub async fn execute_delivery_judge(
     let missing = if missing.is_none() && !pending_proofs.is_empty() {
         let base = super::closing::ProofBase {
             run_id,
-            config: &state.config,
+            config: &launch_config,
             commit: &state.base_sha,
             candidate: &judge_tree_path,
         };
@@ -1053,7 +1034,7 @@ pub async fn execute_delivery_judge(
             match crate::environments::provision_virgin_envs_for_delivery(
                 engine,
                 run_id,
-                &state.config,
+                &launch_config,
                 &required_envs,
                 &judge_tree_path,
                 nonce,
@@ -1090,7 +1071,7 @@ pub async fn execute_delivery_judge(
             &sess_dir,
             &format!("judge-{run_id}-{delivery_point}-{nonce}"),
             Some(step.as_str()),
-            &state.config,
+            &launch_config,
             env_endpoints.as_ref(),
             state.config.limits.judgment_timeout(),
             clone_ms,
@@ -1226,7 +1207,7 @@ pub async fn execute_delivery_judge(
                             if crate::environments::reset_virgin_envs_and_reseed(
                                 engine,
                                 run_id,
-                                &state.config,
+                                &launch_config,
                                 stab_tree_path,
                                 lease,
                             )
@@ -1261,7 +1242,7 @@ pub async fn execute_delivery_judge(
                                 &stab_sess_dir,
                                 &format!("judge-{run_id}-{delivery_point}-{nonce}-s{pass}"),
                                 Some(step.as_str()),
-                                &state.config,
+                                &launch_config,
                                 stab_env.as_ref(),
                                 state.config.limits.judgment_timeout(),
                                 0,
@@ -2346,10 +2327,11 @@ fn build_and_store_receipt(
     let base_sandbox_label = yunta_sandbox::probe::probe_sandbox(engine.is_external_sandbox())
         .map(|report| report.backend.as_str())
         .unwrap_or("unavailable");
-    let sandbox_label = if state.config.permissions.read_mode == ReadMode::Open {
-        format!("{base_sandbox_label} (read.mode=open)")
-    } else {
-        base_sandbox_label.to_string()
+    // The run froze no read mode: the label reports this machine's live host config.
+    let sandbox_label = match engine.run_host_config(state).map(|host| host.read.mode) {
+        Ok(ReadMode::Open) => format!("{base_sandbox_label} (read.mode=open)"),
+        Ok(_) => base_sandbox_label.to_string(),
+        Err(_) => format!("{base_sandbox_label} (read.mode unresolved)"),
     };
     let mut seen_sessions: BTreeSet<SessionId> = BTreeSet::new();
     let mut sessions: Vec<ReceiptSession> = Vec::new();
@@ -3463,6 +3445,7 @@ async fn run_single_base_flake_pass(
     if state.base_sha.is_empty() || !engine.project_root().join(".git").exists() {
         return None;
     }
+    let launch_config = engine.run_launch_config(state).ok()?;
     let label = format!("{}-baseflake-{nonce}-p{pass}", short_run_id(run_id));
     let jt = engine
         .workspace()
@@ -3477,7 +3460,7 @@ async fn run_single_base_flake_pass(
         if crate::environments::reset_virgin_envs_and_reseed(
             engine,
             run_id,
-            &state.config,
+            &launch_config,
             &jt.path,
             lease,
         )
@@ -3505,7 +3488,7 @@ async fn run_single_base_flake_pass(
         &sess_dir,
         &format!("bf-{run_id}-{nonce}-p{pass}"),
         Some("base-flake"),
-        &state.config,
+        &launch_config,
         env_bindings.as_ref(),
         state.config.limits.judgment_timeout(),
         0,
@@ -3572,7 +3555,7 @@ mod tests {
         let seed_marker = td.path().join("seed-count.txt");
         let pinned_img = format!("postgres@sha256:{}", "a".repeat(64));
         let mut cfg = Config::default();
-        cfg.commands.insert(
+        cfg.run.commands.insert(
             yunta_domain::id::CommandName::parse("seed-db").expect("cmd name"),
             yunta_domain::config::CommandSpec {
                 cmd: format!("echo seeded >> {}", seed_marker.display()),
@@ -3584,7 +3567,7 @@ mod tests {
                 secrets: Vec::new(),
             },
         );
-        cfg.workspace.environments.insert(
+        cfg.run.workspace.environments.insert(
             env_name.clone(),
             EnvironmentSpec {
                 name: "db".to_string(),
@@ -3616,7 +3599,7 @@ mod tests {
                     project: yunta_domain::id::ProjectId::example(),
                     workflow: yunta_domain::id::WorkflowName::parse("ci").expect("wf name"),
                     workflow_digest: Digest::example(),
-                    config: Box::new(cfg.clone()),
+                    config: Box::new(cfg.run.clone()),
                     base_sha: base_sha.clone(),
                     inputs: BTreeMap::new(),
                     given_gates: BTreeMap::new(),
@@ -3629,6 +3612,7 @@ mod tests {
                     workflow_pack: None,
                     workflow_pack_digest: None,
                     project_config_blob: None,
+                    remote_caller: false,
                 },
             })
             .expect("seed run created");
@@ -3661,7 +3645,7 @@ mod tests {
         //    `PreexistingBaseFlake` when failing head JUnit tests also fail on `base_sha`.
         let state = RunState {
             base_sha,
-            config: cfg,
+            config: cfg.run,
             ..Default::default()
         };
         let spec = CheckSpec {
@@ -3685,8 +3669,17 @@ mod tests {
         };
         // A red JUnit compile guard can be cleared by the base comparison below.
         // A separate command confinement must still run every required guard.
-        let mut isolated = state.config.clone();
-        isolated.commands.insert(
+        let mut isolated = Config {
+            run: state.config.clone(),
+            host: cfg.host.clone(),
+        };
+        let guard_token = td.path().join("guard-token");
+        std::fs::write(&guard_token, "guard-token-value\n").expect("guard token");
+        isolated.host.secrets.insert(
+            yunta_domain::id::SecretName::parse("TEST_GUARD_TOKEN").unwrap(),
+            yunta_domain::config::SecretSource::File(guard_token.display().to_string()),
+        );
+        isolated.run.commands.insert(
             yunta_domain::id::CommandName::parse("check").unwrap(),
             yunta_domain::config::CommandSpec {
                 cmd: spec.command.clone(),
@@ -3721,7 +3714,7 @@ mod tests {
             None,
             &isolated,
             None,
-            isolated.limits.judgment_timeout(),
+            isolated.run.limits.judgment_timeout(),
             0,
         )
         .await
@@ -3815,7 +3808,8 @@ mod tests {
                     workflow_pack: None,
                     workflow_pack_digest: None,
                     project_config_blob: None,
-                    config: Box::new(yunta_domain::config::Config::default()),
+                    remote_caller: false,
+                    config: Box::default(),
                 },
             })
             .unwrap();

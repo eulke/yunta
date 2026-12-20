@@ -45,7 +45,7 @@ pub(crate) const FALLBACK_EPOCH_MS: u64 = 1_700_000_000_000;
 
 /// Returns the effective inline tool/command output byte ceiling from `config.limits.tool_output_inline`,
 /// falling back to [`DEFAULT_INLINE_LIMIT_BYTES`] only when unset (`0`).
-pub(crate) fn effective_inline_limit(config: &yunta_domain::config::Config) -> usize {
+pub(crate) fn effective_inline_limit(config: &yunta_domain::config::RunConfig) -> usize {
     usize::try_from(config.limits.tool_output_inline.0)
         .ok()
         .filter(|&n| n > 0)

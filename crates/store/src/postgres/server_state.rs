@@ -309,67 +309,6 @@ impl PostgresStore {
         })
     }
 
-    /// Reads all configuration-defining events (`run_created`, `run_environment_refreshed`)
-    /// for `run`, ordered by `seq ASC`, backed by `idx_events_run_kind`.
-    pub fn config_events_for_run(&self, run: &RunId) -> Result<Vec<Event>, StoreError> {
-        let pool = self.pool();
-        let run_clone = run.clone();
-        self.block_on(async move {
-            let client = get_client(&pool).await?;
-            let stmt = client
-                .prepare_cached(
-                    "SELECT seq, at_ms, actor_json::text, body_json::text
-                     FROM events
-                     WHERE run_id = $1 AND kind IN ('run_created', 'run_environment_refreshed')
-                     ORDER BY seq ASC",
-                )
-                .await
-                .map_err(pg_err)?;
-            let rows = client
-                .query(&stmt, &[&run_clone.as_str()])
-                .await
-                .map_err(pg_err)?;
-            let mut out = Vec::with_capacity(rows.len());
-            for row in rows {
-                let seq_i: i64 = row.get(0);
-                let at_ms: i64 = row.get(1);
-                let actor_json: String = row.get(2);
-                let body_json: String = row.get(3);
-                out.push(Event {
-                    run: run_clone.clone(),
-                    seq: Seq::new(u64::try_from(seq_i).unwrap_or(1))?,
-                    at: Timestamp::from_millis(at_ms),
-                    actor: serde_json::from_str(&actor_json)?,
-                    body: deserialize_event_body(&body_json)?,
-                });
-            }
-            Ok(out)
-        })
-    }
-
-    /// Returns the highest sequence number among configuration-defining events
-    /// (`run_created`, `run_environment_refreshed`) for `run`, backed by `idx_events_run_kind`.
-    pub fn latest_config_event_seq(&self, run: &RunId) -> Result<Option<u64>, StoreError> {
-        let pool = self.pool();
-        let run_id = run.as_str().to_string();
-        self.block_on(async move {
-            let client = get_client(&pool).await?;
-            let stmt = client
-                .prepare_cached(
-                    "SELECT MAX(seq) FROM events
-                     WHERE run_id = $1 AND kind IN ('run_created', 'run_environment_refreshed')",
-                )
-                .await
-                .map_err(pg_err)?;
-            let row = client
-                .query_one(&stmt, &[&run_id.as_str()])
-                .await
-                .map_err(pg_err)?;
-            let max_seq: Option<i64> = row.get(0);
-            Ok(max_seq.and_then(|v| u64::try_from(v).ok()))
-        })
-    }
-
     /// Returns `(running, waiting)` run counts directly from PostgreSQL.
     pub fn count_live_and_waiting_runs(&self) -> Result<(usize, usize), StoreError> {
         let pool = self.pool();

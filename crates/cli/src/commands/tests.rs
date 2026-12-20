@@ -2172,9 +2172,8 @@ async fn preflight_exit_code_distinguishes_caller_input_or_override_errors_from_
             vec![PreflightIssue {
                 kind: PreflightIssueKind::GatewayUnavailable {
                     provider: "claude".into(),
-                    gateway: "corp".into(),
                 },
-                message: "provider `claude` loopback gateway `corp` refused connection".into(),
+                message: "the loopback gateway of provider `claude` refused connection".into(),
                 fix: "start the local gateway listener".into(),
                 remediation: Some(yunta_protocol::views::RemediationAction::CheckProviders),
             }],
@@ -2282,10 +2281,9 @@ async fn doctor_box_provider_and_gateway_status_readiness() {
             loopback_ipc: false,
             runner_models: Default::default(),
             gateway: Some(ProviderGatewayStatusView {
-                id: "corp".into(),
+                builtin: false,
                 origin: Some("http://127.0.0.1:18787".into()),
                 access: GatewayAccess::Private,
-                direct_egress: false,
                 state: GatewayStatusState::PolicyDenied,
                 detail: Some("forbidden by policy".into()),
             }),
@@ -2298,12 +2296,11 @@ async fn doctor_box_provider_and_gateway_status_readiness() {
             loopback_ipc: false,
             runner_models: Default::default(),
             gateway: Some(ProviderGatewayStatusView {
-                id: "missing-gw".into(),
+                builtin: false,
                 origin: None,
                 access: GatewayAccess::Public,
-                direct_egress: false,
                 state: GatewayStatusState::Invalid,
-                detail: Some("gateway not defined".into()),
+                detail: Some("gateway secret not declared".into()),
             }),
         },
     ])
@@ -2328,14 +2325,14 @@ async fn doctor_box_provider_and_gateway_status_readiness() {
     assert!(
         out_doc
             .stdout
-            .contains("gateway\tclaude-corp\tcorp\tpolicy_denied\thttp://127.0.0.1:18787"),
+            .contains("gateway\tclaude-corp\tdeclared\tpolicy_denied\thttp://127.0.0.1:18787"),
         "expected gateway TSV row in stdout: {}",
         out_doc.stdout
     );
     assert!(
         out_doc
             .stdout
-            .contains("gateway\tcodex-broken\tmissing-gw\tinvalid\tunavailable"),
+            .contains("gateway\tcodex-broken\tdeclared\tinvalid\tunavailable"),
         "expected invalid gateway with no origin to render `unavailable`, got: {}",
         out_doc.stdout
     );

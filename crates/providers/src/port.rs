@@ -415,7 +415,7 @@ impl PolicyBroker for DefaultPolicyBroker {
 pub struct ClaudeGatewaySettings {
     /// Environment overrides written into the session `--settings` JSON file when enabled.
     pub env: BTreeMap<String, String>,
-    /// When `true` (active gateway `auth` or built-in gateway), emit top-level `"apiKeyHelper": ""`
+    /// When `true` (a gateway credential from the provider's secrets, or the built-in gateway), emit top-level `"apiKeyHelper": ""`
     /// and set `CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST=1`.
     pub blank_api_key_helper: bool,
     /// When `true`, `env` carries an authentication secret so `--settings` is omitted under `loads: run`.

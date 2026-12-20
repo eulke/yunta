@@ -1798,17 +1798,13 @@
                     "const": "gateway_unavailable",
                     "type": "string"
                   },
-                  "gateway": {
-                    "type": "string"
-                  },
                   "provider": {
                     "type": "string"
                   }
                 },
                 "required": [
                   "code",
-                  "provider",
-                  "gateway"
+                  "provider"
                 ],
                 "type": "object"
               }
@@ -13277,68 +13273,6 @@
               }
             ]
           },
-          "CliGatewayResolution": {
-            "description": "Resolved highest-rank trusted gateway binding for a built-in [`KnownCli`].",
-            "oneOf": [
-              {
-                "description": "Exactly one gateway-bound profile governs bare references and lower-rank aliases for this CLI.",
-                "properties": {
-                  "kind": {
-                    "const": "unique",
-                    "type": "string"
-                  },
-                  "provider": {
-                    "$ref": "#/$defs/ProviderId"
-                  },
-                  "source_scope": {
-                    "anyOf": [
-                      {
-                        "$ref": "#/$defs/ConfigScope"
-                      },
-                      {
-                        "type": "null"
-                      }
-                    ]
-                  }
-                },
-                "required": [
-                  "kind",
-                  "provider"
-                ],
-                "type": "object"
-              },
-              {
-                "description": "Multiple non-equivalent gateway-bound profiles share this CLI at the highest trusted tier;\nrunners must select an explicit profile id.",
-                "properties": {
-                  "kind": {
-                    "const": "ambiguous",
-                    "type": "string"
-                  },
-                  "profiles": {
-                    "items": {
-                      "$ref": "#/$defs/ProviderId"
-                    },
-                    "type": "array"
-                  },
-                  "source_scope": {
-                    "anyOf": [
-                      {
-                        "$ref": "#/$defs/ConfigScope"
-                      },
-                      {
-                        "type": "null"
-                      }
-                    ]
-                  }
-                },
-                "required": [
-                  "kind",
-                  "profiles"
-                ],
-                "type": "object"
-              }
-            ]
-          },
           "CommandName": {
             "description": "Identifier of a configured project command.",
             "type": "string"
@@ -13399,259 +13333,6 @@
               "cmd"
             ],
             "type": "object"
-          },
-          "Config": {
-            "description": "Resolved frozen configuration attached to a run in `run_created`.",
-            "properties": {
-              "adoption_level": {
-                "default": null,
-                "format": "uint8",
-                "maximum": 255,
-                "minimum": 0,
-                "type": [
-                  "integer",
-                  "null"
-                ]
-              },
-              "available_skills": {
-                "default": [],
-                "items": {
-                  "$ref": "#/$defs/SkillName"
-                },
-                "type": "array",
-                "uniqueItems": true
-              },
-              "cli_gateway_bindings": {
-                "additionalProperties": false,
-                "properties": {
-                  "antigravity": {
-                    "$ref": "#/$defs/CliGatewayResolution"
-                  },
-                  "claude": {
-                    "$ref": "#/$defs/CliGatewayResolution"
-                  },
-                  "codex": {
-                    "$ref": "#/$defs/CliGatewayResolution"
-                  }
-                },
-                "type": "object"
-              },
-              "commands": {
-                "additionalProperties": {
-                  "$ref": "#/$defs/CommandSpec"
-                },
-                "default": {},
-                "type": "object"
-              },
-              "default_ask": {
-                "$ref": "#/$defs/AskPolicy"
-              },
-              "default_loads": {
-                "$ref": "#/$defs/LoadsPolicy"
-              },
-              "env_pass": {
-                "default": [],
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              "forge": {
-                "$ref": "#/$defs/ForgeConfig"
-              },
-              "gateway_violations": {
-                "items": {
-                  "$ref": "#/$defs/ConfigGatewayViolation"
-                },
-                "type": "array"
-              },
-              "gateways": {
-                "additionalProperties": {
-                  "$ref": "#/$defs/GatewayConfig"
-                },
-                "type": "object"
-              },
-              "guards": {
-                "default": [],
-                "items": {
-                  "$ref": "#/$defs/CommandName"
-                },
-                "type": "array"
-              },
-              "hooks": {
-                "$ref": "#/$defs/HooksConfig"
-              },
-              "ingestion_routes": {
-                "default": [],
-                "items": {
-                  "$ref": "#/$defs/IngestionRouteRule"
-                },
-                "type": "array"
-              },
-              "judges": {
-                "default": [],
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              "knowledge_rag_sources": {
-                "default": [],
-                "items": {
-                  "$ref": "#/$defs/SourceId"
-                },
-                "type": "array",
-                "uniqueItems": true
-              },
-              "knowledge_sources": {
-                "default": [],
-                "items": {
-                  "$ref": "#/$defs/SourceId"
-                },
-                "type": "array",
-                "uniqueItems": true
-              },
-              "limits": {
-                "$ref": "#/$defs/LimitsConfig"
-              },
-              "mcp": {
-                "additionalProperties": {
-                  "$ref": "#/$defs/McpServerConfig"
-                },
-                "default": {},
-                "type": "object"
-              },
-              "merge_queue": {
-                "$ref": "#/$defs/MergeQueueConfig",
-                "default": {
-                  "max_repairs": 2,
-                  "mode": "pr_api_strict",
-                  "on_stale_approval": "sync_before_approval"
-                }
-              },
-              "metrics_enabled": {
-                "default": true,
-                "type": "boolean"
-              },
-              "network_ca_bundle": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "network_hosts": {
-                "default": [],
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              "permissions": {
-                "$ref": "#/$defs/PermissionsConfig"
-              },
-              "pricing": {
-                "$ref": "#/$defs/PricingConfig"
-              },
-              "project_base": {
-                "type": "string"
-              },
-              "providers": {
-                "additionalProperties": {
-                  "$ref": "#/$defs/ProviderConfig"
-                },
-                "default": {},
-                "type": "object"
-              },
-              "runners": {
-                "additionalProperties": {
-                  "$ref": "#/$defs/RunnerConfig"
-                },
-                "default": {},
-                "type": "object"
-              },
-              "sandbox_external": {
-                "default": false,
-                "type": "boolean"
-              },
-              "secrets": {
-                "additionalProperties": {
-                  "$ref": "#/$defs/SecretSource"
-                },
-                "default": {},
-                "type": "object"
-              },
-              "silencers": {
-                "default": [],
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              "skills_paths": {
-                "default": [],
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              "upstream_proxy": {
-                "default": null,
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "workspace": {
-                "$ref": "#/$defs/WorkspaceConfig"
-              }
-            },
-            "required": [
-              "project_base",
-              "default_ask",
-              "default_loads",
-              "limits",
-              "permissions",
-              "workspace",
-              "hooks",
-              "forge"
-            ],
-            "type": "object"
-          },
-          "ConfigGatewayViolation": {
-            "description": "Layer-merge gateway trust violation recorded by [`resolve_layers`].",
-            "properties": {
-              "message": {
-                "type": "string"
-              },
-              "project_scoped": {
-                "default": false,
-                "description": "`true` for untrusted `project` bypass attempts (always fails); `false` for lower trusted\nalias drops under an `Ambiguous` binding (fails only when referenced or in `config.check`).",
-                "type": "boolean"
-              },
-              "provider": {
-                "$ref": "#/$defs/ProviderId"
-              },
-              "rule": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "rule",
-              "provider",
-              "message"
-            ],
-            "type": "object"
-          },
-          "ConfigScope": {
-            "description": "Configuration layer precedence from most general to nearest.",
-            "enum": [
-              "machine",
-              "organization",
-              "person",
-              "project",
-              "run_flags"
-            ],
-            "type": "string"
           },
           "CriterionJudgment": {
             "description": "Per-criterion judgment entry recorded in `criteria_judged` and `delivery_judged`.",
@@ -14047,7 +13728,7 @@
                     "type": "string"
                   },
                   "config": {
-                    "$ref": "#/$defs/Config"
+                    "$ref": "#/$defs/RunConfig"
                   },
                   "effective_level": {
                     "default": null,
@@ -14096,7 +13777,11 @@
                         "type": "null"
                       }
                     ],
-                    "description": "Content digest of the frozen project `.yunta/config.yaml` bytes (empty when absent\nor skipped on an unsafe implicit root) captured at run start for four-tier environment refresh."
+                    "description": "Content digest of the project `.yunta/config.yaml` bytes the run started with (empty\nwhen absent or skipped on an unsafe implicit root). Each launch resolves its host\nconfig from this file and the live trusted layers, never from the live project file."
+                  },
+                  "remote_caller": {
+                    "description": "Whether a remote caller started the run. Such a run never reads the person\nconfiguration layer, neither at start nor at any later launch.",
+                    "type": "boolean"
                   },
                   "runner_overrides": {
                     "additionalProperties": {
@@ -16236,29 +15921,6 @@
                 "type": "object"
               },
               {
-                "description": "Records an audited refresh of trusted host execution-environment configuration\non retry or resume, re-running four-tier resolution against live trusted host\nlayers and the frozen project config blob while keeping workflow governance\nand contract ceilings strictly frozen.",
-                "properties": {
-                  "config": {
-                    "$ref": "#/$defs/Config"
-                  },
-                  "kind": {
-                    "const": "run_environment_refreshed",
-                    "type": "string"
-                  },
-                  "refreshed_fields": {
-                    "items": {
-                      "type": "string"
-                    },
-                    "type": "array"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "config"
-                ],
-                "type": "object"
-              },
-              {
                 "properties": {
                   "detail": {
                     "type": "string"
@@ -16825,169 +16487,6 @@
             ],
             "type": "object"
           },
-          "GatewayAccess": {
-            "description": "Network access class permitted for a configured provider gateway.",
-            "oneOf": [
-              {
-                "const": "public",
-                "description": "Public internet host; refuses RFC1918, loopback, link-local, and `.local` endpoints.",
-                "type": "string"
-              },
-              {
-                "const": "private",
-                "description": "Private RFC1918, ULA, internal DNS, or canonical loopback (`localhost`, `127.0.0.1`, `::1`).",
-                "type": "string"
-              }
-            ]
-          },
-          "GatewayAuthConfig": {
-            "description": "Optional host-resolved authentication token injected for a provider gateway.",
-            "properties": {
-              "env": {
-                "description": "Target environment variable receiving the secret inside the provider process.",
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "secret": {
-                "$ref": "#/$defs/SecretName",
-                "description": "Secret name declared in `secrets:` (resolved strictly on the host outside the sandbox)."
-              },
-              "strip_keychain": {
-                "default": true,
-                "description": "When `true` (default), strips host Keychain and CLI credential files (`.claude/.credentials.json`,\n`.claude.json`, `.claude/backups`, `.codex/auth.json`) so personal logins cannot leak.",
-                "type": "boolean"
-              }
-            },
-            "required": [
-              "secret"
-            ],
-            "type": "object"
-          },
-          "GatewayConfig": {
-            "description": "Top-level entry in `gateways:` routing provider sessions through an enterprise or local gateway.",
-            "properties": {
-              "access": {
-                "$ref": "#/$defs/GatewayAccess",
-                "default": "public",
-                "description": "Network reach class (`public` default, or `private` for RFC1918 / loopback gateways)."
-              },
-              "auth": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/GatewayAuthConfig"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "description": "Optional host-resolved gateway authentication token configuration."
-              },
-              "base_url_env": {
-                "description": "Optional environment variable name receiving the resolved gateway base URL.",
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "ca_bundle": {
-                "description": "Optional host PEM root CA bundle copied into the session directory and exposed via TLS env vars.",
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "direct_egress": {
-                "default": false,
-                "description": "When `false` (default), suppresses built-in vendor API hosts not explicitly listed on the provider.",
-                "type": "boolean"
-              },
-              "source_scope": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/ConfigScope"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "description": "Internal provenance recorded by `parse_config` / `resolve_layers` (rejected in YAML)."
-              },
-              "url": {
-                "$ref": "#/$defs/GatewayUrl",
-                "description": "Gateway endpoint URL (literal string or host-resolved `{ env | file | exec }` source)."
-              }
-            },
-            "required": [
-              "url"
-            ],
-            "type": "object"
-          },
-          "GatewayId": {
-            "description": "Identifier of a configured provider gateway.",
-            "type": "string"
-          },
-          "GatewayUrl": {
-            "description": "Endpoint URL source for a configured provider gateway (literal or host-resolved).",
-            "oneOf": [
-              {
-                "additionalProperties": false,
-                "description": "Static `http://` or `https://` endpoint URL.",
-                "properties": {
-                  "literal": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "literal"
-                ],
-                "type": "object"
-              },
-              {
-                "additionalProperties": false,
-                "description": "Host environment variable holding the endpoint URL.",
-                "properties": {
-                  "env": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "env"
-                ],
-                "type": "object"
-              },
-              {
-                "additionalProperties": false,
-                "description": "Host file path whose contents hold the endpoint URL.",
-                "properties": {
-                  "file": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "file"
-                ],
-                "type": "object"
-              },
-              {
-                "additionalProperties": false,
-                "description": "Host command argv whose stdout prints the endpoint URL.",
-                "properties": {
-                  "exec": {
-                    "items": {
-                      "type": "string"
-                    },
-                    "type": "array"
-                  }
-                },
-                "required": [
-                  "exec"
-                ],
-                "type": "object"
-              }
-            ]
-          },
           "HookFailPolicy": {
             "description": "Hook failure behavior for `before` and `after` hooks.",
             "enum": [
@@ -17210,15 +16709,6 @@
               "ok",
               "timeout",
               "error"
-            ],
-            "type": "string"
-          },
-          "KnownCli": {
-            "description": "Known built-in provider CLI identifier.",
-            "enum": [
-              "claude",
-              "codex",
-              "antigravity"
             ],
             "type": "string"
           },
@@ -17771,7 +17261,7 @@
             "type": "object"
           },
           "PermissionsConfig": {
-            "description": "Permissions and read-mode policy.",
+            "description": "Edit, command and scope-request policy of the work.",
             "properties": {
               "commands_allow": {
                 "default": [],
@@ -17801,23 +17291,6 @@
                 },
                 "type": "array"
               },
-              "read_allow": {
-                "default": [],
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              "read_deny": {
-                "default": [],
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              "read_mode": {
-                "$ref": "#/$defs/ReadMode"
-              },
               "scope_requests_allow": {
                 "default": [],
                 "items": {
@@ -17835,7 +17308,6 @@
               }
             },
             "required": [
-              "read_mode",
               "scope_requests_mode",
               "scope_requests_max_files"
             ],
@@ -17869,99 +17341,6 @@
             "description": "Stable project identifier derived by hashing the git remote URL (or canonical local path).",
             "type": "string"
           },
-          "ProviderConfig": {
-            "description": "Provider entry in `providers:` (either a known CLI or an arbitrary ACP agent command).",
-            "properties": {
-              "acp": {
-                "default": [],
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              "cli": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/KnownCli"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "default": null
-              },
-              "command": {
-                "default": [],
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              "env": {
-                "additionalProperties": {
-                  "type": "string"
-                },
-                "default": {},
-                "type": "object"
-              },
-              "gateway": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/ProviderGatewayRef"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "hosts": {
-                "default": [],
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              "secrets": {
-                "default": [],
-                "items": {
-                  "$ref": "#/$defs/SecretName"
-                },
-                "type": "array"
-              },
-              "source_scope": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/ConfigScope"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "description": "Internal provenance recorded by `parse_config` / `resolve_layers` (rejected in YAML)."
-              }
-            },
-            "type": "object"
-          },
-          "ProviderGatewayRef": {
-            "description": "Reference binding a configured provider to a named gateway in `gateways:`.",
-            "properties": {
-              "id": {
-                "$ref": "#/$defs/GatewayId",
-                "description": "Gateway identifier defined in top-level `gateways:`."
-              },
-              "path": {
-                "description": "Optional leading-`/` URL path prefix joined onto the gateway URL.",
-                "type": [
-                  "string",
-                  "null"
-                ]
-              }
-            },
-            "required": [
-              "id"
-            ],
-            "type": "object"
-          },
           "ProviderId": {
             "description": "Identifier of a configured provider.",
             "type": "string"
@@ -17988,14 +17367,157 @@
             ],
             "type": "object"
           },
-          "ReadMode": {
-            "description": "Home read confinement mode ordered from loosest (`Open`) to strictest (`Allowlist`).",
-            "enum": [
-              "open",
-              "private-home",
-              "allowlist"
+          "RunConfig": {
+            "description": "What the work is. Frozen in `run_created`: replay and judgment depend on it.",
+            "properties": {
+              "adoption_level": {
+                "default": null,
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "available_skills": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/SkillName"
+                },
+                "type": "array",
+                "uniqueItems": true
+              },
+              "commands": {
+                "additionalProperties": {
+                  "$ref": "#/$defs/CommandSpec"
+                },
+                "default": {},
+                "type": "object"
+              },
+              "default_ask": {
+                "$ref": "#/$defs/AskPolicy"
+              },
+              "default_loads": {
+                "$ref": "#/$defs/LoadsPolicy"
+              },
+              "forge": {
+                "$ref": "#/$defs/ForgeConfig"
+              },
+              "guards": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/CommandName"
+                },
+                "type": "array"
+              },
+              "hooks": {
+                "$ref": "#/$defs/HooksConfig"
+              },
+              "ingestion_routes": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/IngestionRouteRule"
+                },
+                "type": "array"
+              },
+              "judges": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "knowledge_rag_sources": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/SourceId"
+                },
+                "type": "array",
+                "uniqueItems": true
+              },
+              "knowledge_sources": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/SourceId"
+                },
+                "type": "array",
+                "uniqueItems": true
+              },
+              "limits": {
+                "$ref": "#/$defs/LimitsConfig"
+              },
+              "mcp": {
+                "additionalProperties": {
+                  "$ref": "#/$defs/McpServerConfig"
+                },
+                "default": {},
+                "type": "object"
+              },
+              "merge_queue": {
+                "$ref": "#/$defs/MergeQueueConfig",
+                "default": {
+                  "max_repairs": 2,
+                  "mode": "pr_api_strict",
+                  "on_stale_approval": "sync_before_approval"
+                }
+              },
+              "metrics_enabled": {
+                "default": true,
+                "type": "boolean"
+              },
+              "network_hosts": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "permissions": {
+                "$ref": "#/$defs/PermissionsConfig"
+              },
+              "pricing": {
+                "$ref": "#/$defs/PricingConfig"
+              },
+              "project_base": {
+                "type": "string"
+              },
+              "runners": {
+                "additionalProperties": {
+                  "$ref": "#/$defs/RunnerConfig"
+                },
+                "default": {},
+                "type": "object"
+              },
+              "silencers": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "skills_paths": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "workspace": {
+                "$ref": "#/$defs/WorkspaceConfig"
+              }
+            },
+            "required": [
+              "project_base",
+              "default_ask",
+              "default_loads",
+              "limits",
+              "permissions",
+              "workspace",
+              "hooks",
+              "forge"
             ],
-            "type": "string"
+            "type": "object"
           },
           "RunId": {
             "description": "Unique ULID identifier of a workflow run.",
@@ -25103,20 +24625,16 @@
                 "$ref": "#/$defs/GatewayAccess",
                 "description": "Network access class (`public` or `private`)."
               },
+              "builtin": {
+                "description": "`true` for Yunta's built-in key-through-gateway; `false` for the provider's own\n`providers.<id>.gateway`.",
+                "type": "boolean"
+              },
               "detail": {
                 "description": "Operator diagnostic when `state` is `invalid` or `policy_denied` (sanitized remotely).",
                 "type": [
                   "string",
                   "null"
                 ]
-              },
-              "direct_egress": {
-                "description": "Whether direct vendor egress remains enabled alongside the gateway.",
-                "type": "boolean"
-              },
-              "id": {
-                "description": "Gateway identifier (`\"yunta-server\"` for the built-in key-through-gateway).",
-                "type": "string"
               },
               "origin": {
                 "description": "Static scheme, host, and port origin when known (`None` for dynamic or invalid URLs).",
@@ -25131,9 +24649,8 @@
               }
             },
             "required": [
-              "id",
+              "builtin",
               "access",
-              "direct_egress",
               "state"
             ],
             "type": "object"
@@ -25403,20 +24920,16 @@
                 "$ref": "#/$defs/GatewayAccess",
                 "description": "Network access class (`public` or `private`)."
               },
+              "builtin": {
+                "description": "`true` for Yunta's built-in key-through-gateway; `false` for the provider's own\n`providers.<id>.gateway`.",
+                "type": "boolean"
+              },
               "detail": {
                 "description": "Operator diagnostic when `state` is `invalid` or `policy_denied` (sanitized remotely).",
                 "type": [
                   "string",
                   "null"
                 ]
-              },
-              "direct_egress": {
-                "description": "Whether direct vendor egress remains enabled alongside the gateway.",
-                "type": "boolean"
-              },
-              "id": {
-                "description": "Gateway identifier (`\"yunta-server\"` for the built-in key-through-gateway).",
-                "type": "string"
               },
               "origin": {
                 "description": "Static scheme, host, and port origin when known (`None` for dynamic or invalid URLs).",
@@ -25431,9 +24944,8 @@
               }
             },
             "required": [
-              "id",
+              "builtin",
               "access",
-              "direct_egress",
               "state"
             ],
             "type": "object"
@@ -25786,7 +25298,7 @@
             "type": "object"
           },
           "Config": {
-            "description": "Resolved frozen configuration attached to a run in `run_created`.",
+            "description": "What the layers resolve to: the work and how this machine runs it.",
             "properties": {
               "adoption_level": {
                 "default": null,
@@ -25849,12 +25361,6 @@
                   "$ref": "#/$defs/ConfigGatewayViolation"
                 },
                 "type": "array"
-              },
-              "gateways": {
-                "additionalProperties": {
-                  "$ref": "#/$defs/GatewayConfig"
-                },
-                "type": "object"
               },
               "guards": {
                 "default": [],
@@ -25946,6 +25452,14 @@
                 },
                 "default": {},
                 "type": "object"
+              },
+              "read": {
+                "$ref": "#/$defs/ReadPermissions",
+                "default": {
+                  "allow": [],
+                  "deny": [],
+                  "mode": "private-home"
+                }
               },
               "runners": {
                 "additionalProperties": {
@@ -26255,94 +25769,6 @@
                 "type": "string"
               }
             ]
-          },
-          "GatewayAuthConfig": {
-            "description": "Optional host-resolved authentication token injected for a provider gateway.",
-            "properties": {
-              "env": {
-                "description": "Target environment variable receiving the secret inside the provider process.",
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "secret": {
-                "$ref": "#/$defs/SecretName",
-                "description": "Secret name declared in `secrets:` (resolved strictly on the host outside the sandbox)."
-              },
-              "strip_keychain": {
-                "default": true,
-                "description": "When `true` (default), strips host Keychain and CLI credential files (`.claude/.credentials.json`,\n`.claude.json`, `.claude/backups`, `.codex/auth.json`) so personal logins cannot leak.",
-                "type": "boolean"
-              }
-            },
-            "required": [
-              "secret"
-            ],
-            "type": "object"
-          },
-          "GatewayConfig": {
-            "description": "Top-level entry in `gateways:` routing provider sessions through an enterprise or local gateway.",
-            "properties": {
-              "access": {
-                "$ref": "#/$defs/GatewayAccess",
-                "default": "public",
-                "description": "Network reach class (`public` default, or `private` for RFC1918 / loopback gateways)."
-              },
-              "auth": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/GatewayAuthConfig"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "description": "Optional host-resolved gateway authentication token configuration."
-              },
-              "base_url_env": {
-                "description": "Optional environment variable name receiving the resolved gateway base URL.",
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "ca_bundle": {
-                "description": "Optional host PEM root CA bundle copied into the session directory and exposed via TLS env vars.",
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "direct_egress": {
-                "default": false,
-                "description": "When `false` (default), suppresses built-in vendor API hosts not explicitly listed on the provider.",
-                "type": "boolean"
-              },
-              "source_scope": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/ConfigScope"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "description": "Internal provenance recorded by `parse_config` / `resolve_layers` (rejected in YAML)."
-              },
-              "url": {
-                "$ref": "#/$defs/GatewayUrl",
-                "description": "Gateway endpoint URL (literal string or host-resolved `{ env | file | exec }` source)."
-              }
-            },
-            "required": [
-              "url"
-            ],
-            "type": "object"
-          },
-          "GatewayId": {
-            "description": "Identifier of a configured provider gateway.",
-            "type": "string"
           },
           "GatewayUrl": {
             "description": "Endpoint URL source for a configured provider gateway (literal or host-resolved).",
@@ -26785,7 +26211,7 @@
             ]
           },
           "PermissionsConfig": {
-            "description": "Permissions and read-mode policy.",
+            "description": "Edit, command and scope-request policy of the work.",
             "properties": {
               "commands_allow": {
                 "default": [],
@@ -26815,23 +26241,6 @@
                 },
                 "type": "array"
               },
-              "read_allow": {
-                "default": [],
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              "read_deny": {
-                "default": [],
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              "read_mode": {
-                "$ref": "#/$defs/ReadMode"
-              },
               "scope_requests_allow": {
                 "default": [],
                 "items": {
@@ -26849,7 +26258,6 @@
               }
             },
             "required": [
-              "read_mode",
               "scope_requests_mode",
               "scope_requests_max_files"
             ],
@@ -26917,7 +26325,7 @@
               "gateway": {
                 "anyOf": [
                   {
-                    "$ref": "#/$defs/ProviderGatewayRef"
+                    "$ref": "#/$defs/ProviderGateway"
                   },
                   {
                     "type": "null"
@@ -26932,11 +26340,12 @@
                 "type": "array"
               },
               "secrets": {
-                "default": [],
-                "items": {
+                "additionalProperties": {
                   "$ref": "#/$defs/SecretName"
                 },
-                "type": "array"
+                "default": {},
+                "description": "Variable the provider process receives -> declared secret that fills it. A secret in one\nof the CLI's credential variables makes these secrets the provider's credential.",
+                "type": "object"
               },
               "source_scope": {
                 "anyOf": [
@@ -26952,23 +26361,28 @@
             },
             "type": "object"
           },
-          "ProviderGatewayRef": {
-            "description": "Reference binding a configured provider to a named gateway in `gateways:`.",
+          "ProviderGateway": {
+            "description": "`providers.<id>.gateway`: where this provider's model traffic goes instead of the CLI's public\nhosts. Its trust is the rank of the layer that declares the provider.\nNot a credential: the provider's `secrets` carry the token the gateway expects.",
             "properties": {
-              "id": {
-                "$ref": "#/$defs/GatewayId",
-                "description": "Gateway identifier defined in top-level `gateways:`."
+              "access": {
+                "$ref": "#/$defs/GatewayAccess",
+                "default": "public",
+                "description": "Network reach class (`public` default, or `private` for RFC1918 and loopback gateways)."
               },
-              "path": {
-                "description": "Optional leading-`/` URL path prefix joined onto the gateway URL.",
+              "base_url_env": {
+                "description": "The variable an agent reads its base URL from, for an agent the catalog names none for.",
                 "type": [
                   "string",
                   "null"
                 ]
+              },
+              "url": {
+                "$ref": "#/$defs/GatewayUrl",
+                "description": "Gateway URL: a literal, or the host source that prints it."
               }
             },
             "required": [
-              "id"
+              "url"
             ],
             "type": "object"
           },
@@ -26984,6 +26398,32 @@
               "allowlist"
             ],
             "type": "string"
+          },
+          "ReadPermissions": {
+            "description": "What a confined process may read on this machine: `permissions.read.mode`, `.allow` and\n`.deny`.\nNot `PermissionsConfig`: these paths describe the machine, not the work, so a run resolves\nthem at each launch instead of freezing them.",
+            "properties": {
+              "allow": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "deny": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "mode": {
+                "$ref": "#/$defs/ReadMode"
+              }
+            },
+            "required": [
+              "mode"
+            ],
+            "type": "object"
           },
           "RunnerConfig": {
             "description": "Named runner mapping to a provider, optional model pin (`None` means provider automatic default),\noptional reasoning effort, and fallback chain.",
@@ -36418,68 +35858,6 @@
               }
             ]
           },
-          "CliGatewayResolution": {
-            "description": "Resolved highest-rank trusted gateway binding for a built-in [`KnownCli`].",
-            "oneOf": [
-              {
-                "description": "Exactly one gateway-bound profile governs bare references and lower-rank aliases for this CLI.",
-                "properties": {
-                  "kind": {
-                    "const": "unique",
-                    "type": "string"
-                  },
-                  "provider": {
-                    "$ref": "#/$defs/ProviderId"
-                  },
-                  "source_scope": {
-                    "anyOf": [
-                      {
-                        "$ref": "#/$defs/ConfigScope"
-                      },
-                      {
-                        "type": "null"
-                      }
-                    ]
-                  }
-                },
-                "required": [
-                  "kind",
-                  "provider"
-                ],
-                "type": "object"
-              },
-              {
-                "description": "Multiple non-equivalent gateway-bound profiles share this CLI at the highest trusted tier;\nrunners must select an explicit profile id.",
-                "properties": {
-                  "kind": {
-                    "const": "ambiguous",
-                    "type": "string"
-                  },
-                  "profiles": {
-                    "items": {
-                      "$ref": "#/$defs/ProviderId"
-                    },
-                    "type": "array"
-                  },
-                  "source_scope": {
-                    "anyOf": [
-                      {
-                        "$ref": "#/$defs/ConfigScope"
-                      },
-                      {
-                        "type": "null"
-                      }
-                    ]
-                  }
-                },
-                "required": [
-                  "kind",
-                  "profiles"
-                ],
-                "type": "object"
-              }
-            ]
-          },
           "CommandName": {
             "description": "Identifier of a configured project command.",
             "type": "string"
@@ -36540,259 +35918,6 @@
               "cmd"
             ],
             "type": "object"
-          },
-          "Config": {
-            "description": "Resolved frozen configuration attached to a run in `run_created`.",
-            "properties": {
-              "adoption_level": {
-                "default": null,
-                "format": "uint8",
-                "maximum": 255,
-                "minimum": 0,
-                "type": [
-                  "integer",
-                  "null"
-                ]
-              },
-              "available_skills": {
-                "default": [],
-                "items": {
-                  "$ref": "#/$defs/SkillName"
-                },
-                "type": "array",
-                "uniqueItems": true
-              },
-              "cli_gateway_bindings": {
-                "additionalProperties": false,
-                "properties": {
-                  "antigravity": {
-                    "$ref": "#/$defs/CliGatewayResolution"
-                  },
-                  "claude": {
-                    "$ref": "#/$defs/CliGatewayResolution"
-                  },
-                  "codex": {
-                    "$ref": "#/$defs/CliGatewayResolution"
-                  }
-                },
-                "type": "object"
-              },
-              "commands": {
-                "additionalProperties": {
-                  "$ref": "#/$defs/CommandSpec"
-                },
-                "default": {},
-                "type": "object"
-              },
-              "default_ask": {
-                "$ref": "#/$defs/AskPolicy"
-              },
-              "default_loads": {
-                "$ref": "#/$defs/LoadsPolicy"
-              },
-              "env_pass": {
-                "default": [],
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              "forge": {
-                "$ref": "#/$defs/ForgeConfig"
-              },
-              "gateway_violations": {
-                "items": {
-                  "$ref": "#/$defs/ConfigGatewayViolation"
-                },
-                "type": "array"
-              },
-              "gateways": {
-                "additionalProperties": {
-                  "$ref": "#/$defs/GatewayConfig"
-                },
-                "type": "object"
-              },
-              "guards": {
-                "default": [],
-                "items": {
-                  "$ref": "#/$defs/CommandName"
-                },
-                "type": "array"
-              },
-              "hooks": {
-                "$ref": "#/$defs/HooksConfig"
-              },
-              "ingestion_routes": {
-                "default": [],
-                "items": {
-                  "$ref": "#/$defs/IngestionRouteRule"
-                },
-                "type": "array"
-              },
-              "judges": {
-                "default": [],
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              "knowledge_rag_sources": {
-                "default": [],
-                "items": {
-                  "$ref": "#/$defs/SourceId"
-                },
-                "type": "array",
-                "uniqueItems": true
-              },
-              "knowledge_sources": {
-                "default": [],
-                "items": {
-                  "$ref": "#/$defs/SourceId"
-                },
-                "type": "array",
-                "uniqueItems": true
-              },
-              "limits": {
-                "$ref": "#/$defs/LimitsConfig"
-              },
-              "mcp": {
-                "additionalProperties": {
-                  "$ref": "#/$defs/McpServerConfig"
-                },
-                "default": {},
-                "type": "object"
-              },
-              "merge_queue": {
-                "$ref": "#/$defs/MergeQueueConfig",
-                "default": {
-                  "max_repairs": 2,
-                  "mode": "pr_api_strict",
-                  "on_stale_approval": "sync_before_approval"
-                }
-              },
-              "metrics_enabled": {
-                "default": true,
-                "type": "boolean"
-              },
-              "network_ca_bundle": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "network_hosts": {
-                "default": [],
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              "permissions": {
-                "$ref": "#/$defs/PermissionsConfig"
-              },
-              "pricing": {
-                "$ref": "#/$defs/PricingConfig"
-              },
-              "project_base": {
-                "type": "string"
-              },
-              "providers": {
-                "additionalProperties": {
-                  "$ref": "#/$defs/ProviderConfig"
-                },
-                "default": {},
-                "type": "object"
-              },
-              "runners": {
-                "additionalProperties": {
-                  "$ref": "#/$defs/RunnerConfig"
-                },
-                "default": {},
-                "type": "object"
-              },
-              "sandbox_external": {
-                "default": false,
-                "type": "boolean"
-              },
-              "secrets": {
-                "additionalProperties": {
-                  "$ref": "#/$defs/SecretSource"
-                },
-                "default": {},
-                "type": "object"
-              },
-              "silencers": {
-                "default": [],
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              "skills_paths": {
-                "default": [],
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              "upstream_proxy": {
-                "default": null,
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "workspace": {
-                "$ref": "#/$defs/WorkspaceConfig"
-              }
-            },
-            "required": [
-              "project_base",
-              "default_ask",
-              "default_loads",
-              "limits",
-              "permissions",
-              "workspace",
-              "hooks",
-              "forge"
-            ],
-            "type": "object"
-          },
-          "ConfigGatewayViolation": {
-            "description": "Layer-merge gateway trust violation recorded by [`resolve_layers`].",
-            "properties": {
-              "message": {
-                "type": "string"
-              },
-              "project_scoped": {
-                "default": false,
-                "description": "`true` for untrusted `project` bypass attempts (always fails); `false` for lower trusted\nalias drops under an `Ambiguous` binding (fails only when referenced or in `config.check`).",
-                "type": "boolean"
-              },
-              "provider": {
-                "$ref": "#/$defs/ProviderId"
-              },
-              "rule": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "rule",
-              "provider",
-              "message"
-            ],
-            "type": "object"
-          },
-          "ConfigScope": {
-            "description": "Configuration layer precedence from most general to nearest.",
-            "enum": [
-              "machine",
-              "organization",
-              "person",
-              "project",
-              "run_flags"
-            ],
-            "type": "string"
           },
           "CriterionJudgment": {
             "description": "Per-criterion judgment entry recorded in `criteria_judged` and `delivery_judged`.",
@@ -37160,7 +36285,7 @@
                     "type": "string"
                   },
                   "config": {
-                    "$ref": "#/$defs/Config"
+                    "$ref": "#/$defs/RunConfig"
                   },
                   "effective_level": {
                     "default": null,
@@ -37209,7 +36334,11 @@
                         "type": "null"
                       }
                     ],
-                    "description": "Content digest of the frozen project `.yunta/config.yaml` bytes (empty when absent\nor skipped on an unsafe implicit root) captured at run start for four-tier environment refresh."
+                    "description": "Content digest of the project `.yunta/config.yaml` bytes the run started with (empty\nwhen absent or skipped on an unsafe implicit root). Each launch resolves its host\nconfig from this file and the live trusted layers, never from the live project file."
+                  },
+                  "remote_caller": {
+                    "description": "Whether a remote caller started the run. Such a run never reads the person\nconfiguration layer, neither at start nor at any later launch.",
+                    "type": "boolean"
                   },
                   "runner_overrides": {
                     "additionalProperties": {
@@ -39349,29 +38478,6 @@
                 "type": "object"
               },
               {
-                "description": "Records an audited refresh of trusted host execution-environment configuration\non retry or resume, re-running four-tier resolution against live trusted host\nlayers and the frozen project config blob while keeping workflow governance\nand contract ceilings strictly frozen.",
-                "properties": {
-                  "config": {
-                    "$ref": "#/$defs/Config"
-                  },
-                  "kind": {
-                    "const": "run_environment_refreshed",
-                    "type": "string"
-                  },
-                  "refreshed_fields": {
-                    "items": {
-                      "type": "string"
-                    },
-                    "type": "array"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "config"
-                ],
-                "type": "object"
-              },
-              {
                 "properties": {
                   "detail": {
                     "type": "string"
@@ -39938,169 +39044,6 @@
             ],
             "type": "object"
           },
-          "GatewayAccess": {
-            "description": "Network access class permitted for a configured provider gateway.",
-            "oneOf": [
-              {
-                "const": "public",
-                "description": "Public internet host; refuses RFC1918, loopback, link-local, and `.local` endpoints.",
-                "type": "string"
-              },
-              {
-                "const": "private",
-                "description": "Private RFC1918, ULA, internal DNS, or canonical loopback (`localhost`, `127.0.0.1`, `::1`).",
-                "type": "string"
-              }
-            ]
-          },
-          "GatewayAuthConfig": {
-            "description": "Optional host-resolved authentication token injected for a provider gateway.",
-            "properties": {
-              "env": {
-                "description": "Target environment variable receiving the secret inside the provider process.",
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "secret": {
-                "$ref": "#/$defs/SecretName",
-                "description": "Secret name declared in `secrets:` (resolved strictly on the host outside the sandbox)."
-              },
-              "strip_keychain": {
-                "default": true,
-                "description": "When `true` (default), strips host Keychain and CLI credential files (`.claude/.credentials.json`,\n`.claude.json`, `.claude/backups`, `.codex/auth.json`) so personal logins cannot leak.",
-                "type": "boolean"
-              }
-            },
-            "required": [
-              "secret"
-            ],
-            "type": "object"
-          },
-          "GatewayConfig": {
-            "description": "Top-level entry in `gateways:` routing provider sessions through an enterprise or local gateway.",
-            "properties": {
-              "access": {
-                "$ref": "#/$defs/GatewayAccess",
-                "default": "public",
-                "description": "Network reach class (`public` default, or `private` for RFC1918 / loopback gateways)."
-              },
-              "auth": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/GatewayAuthConfig"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "description": "Optional host-resolved gateway authentication token configuration."
-              },
-              "base_url_env": {
-                "description": "Optional environment variable name receiving the resolved gateway base URL.",
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "ca_bundle": {
-                "description": "Optional host PEM root CA bundle copied into the session directory and exposed via TLS env vars.",
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "direct_egress": {
-                "default": false,
-                "description": "When `false` (default), suppresses built-in vendor API hosts not explicitly listed on the provider.",
-                "type": "boolean"
-              },
-              "source_scope": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/ConfigScope"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "description": "Internal provenance recorded by `parse_config` / `resolve_layers` (rejected in YAML)."
-              },
-              "url": {
-                "$ref": "#/$defs/GatewayUrl",
-                "description": "Gateway endpoint URL (literal string or host-resolved `{ env | file | exec }` source)."
-              }
-            },
-            "required": [
-              "url"
-            ],
-            "type": "object"
-          },
-          "GatewayId": {
-            "description": "Identifier of a configured provider gateway.",
-            "type": "string"
-          },
-          "GatewayUrl": {
-            "description": "Endpoint URL source for a configured provider gateway (literal or host-resolved).",
-            "oneOf": [
-              {
-                "additionalProperties": false,
-                "description": "Static `http://` or `https://` endpoint URL.",
-                "properties": {
-                  "literal": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "literal"
-                ],
-                "type": "object"
-              },
-              {
-                "additionalProperties": false,
-                "description": "Host environment variable holding the endpoint URL.",
-                "properties": {
-                  "env": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "env"
-                ],
-                "type": "object"
-              },
-              {
-                "additionalProperties": false,
-                "description": "Host file path whose contents hold the endpoint URL.",
-                "properties": {
-                  "file": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "file"
-                ],
-                "type": "object"
-              },
-              {
-                "additionalProperties": false,
-                "description": "Host command argv whose stdout prints the endpoint URL.",
-                "properties": {
-                  "exec": {
-                    "items": {
-                      "type": "string"
-                    },
-                    "type": "array"
-                  }
-                },
-                "required": [
-                  "exec"
-                ],
-                "type": "object"
-              }
-            ]
-          },
           "HookFailPolicy": {
             "description": "Hook failure behavior for `before` and `after` hooks.",
             "enum": [
@@ -40323,15 +39266,6 @@
               "ok",
               "timeout",
               "error"
-            ],
-            "type": "string"
-          },
-          "KnownCli": {
-            "description": "Known built-in provider CLI identifier.",
-            "enum": [
-              "claude",
-              "codex",
-              "antigravity"
             ],
             "type": "string"
           },
@@ -40884,7 +39818,7 @@
             "type": "object"
           },
           "PermissionsConfig": {
-            "description": "Permissions and read-mode policy.",
+            "description": "Edit, command and scope-request policy of the work.",
             "properties": {
               "commands_allow": {
                 "default": [],
@@ -40914,23 +39848,6 @@
                 },
                 "type": "array"
               },
-              "read_allow": {
-                "default": [],
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              "read_deny": {
-                "default": [],
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              "read_mode": {
-                "$ref": "#/$defs/ReadMode"
-              },
               "scope_requests_allow": {
                 "default": [],
                 "items": {
@@ -40948,7 +39865,6 @@
               }
             },
             "required": [
-              "read_mode",
               "scope_requests_mode",
               "scope_requests_max_files"
             ],
@@ -40982,99 +39898,6 @@
             "description": "Stable project identifier derived by hashing the git remote URL (or canonical local path).",
             "type": "string"
           },
-          "ProviderConfig": {
-            "description": "Provider entry in `providers:` (either a known CLI or an arbitrary ACP agent command).",
-            "properties": {
-              "acp": {
-                "default": [],
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              "cli": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/KnownCli"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "default": null
-              },
-              "command": {
-                "default": [],
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              "env": {
-                "additionalProperties": {
-                  "type": "string"
-                },
-                "default": {},
-                "type": "object"
-              },
-              "gateway": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/ProviderGatewayRef"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "hosts": {
-                "default": [],
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              "secrets": {
-                "default": [],
-                "items": {
-                  "$ref": "#/$defs/SecretName"
-                },
-                "type": "array"
-              },
-              "source_scope": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/ConfigScope"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "description": "Internal provenance recorded by `parse_config` / `resolve_layers` (rejected in YAML)."
-              }
-            },
-            "type": "object"
-          },
-          "ProviderGatewayRef": {
-            "description": "Reference binding a configured provider to a named gateway in `gateways:`.",
-            "properties": {
-              "id": {
-                "$ref": "#/$defs/GatewayId",
-                "description": "Gateway identifier defined in top-level `gateways:`."
-              },
-              "path": {
-                "description": "Optional leading-`/` URL path prefix joined onto the gateway URL.",
-                "type": [
-                  "string",
-                  "null"
-                ]
-              }
-            },
-            "required": [
-              "id"
-            ],
-            "type": "object"
-          },
           "ProviderId": {
             "description": "Identifier of a configured provider.",
             "type": "string"
@@ -41101,14 +39924,157 @@
             ],
             "type": "object"
           },
-          "ReadMode": {
-            "description": "Home read confinement mode ordered from loosest (`Open`) to strictest (`Allowlist`).",
-            "enum": [
-              "open",
-              "private-home",
-              "allowlist"
+          "RunConfig": {
+            "description": "What the work is. Frozen in `run_created`: replay and judgment depend on it.",
+            "properties": {
+              "adoption_level": {
+                "default": null,
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "available_skills": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/SkillName"
+                },
+                "type": "array",
+                "uniqueItems": true
+              },
+              "commands": {
+                "additionalProperties": {
+                  "$ref": "#/$defs/CommandSpec"
+                },
+                "default": {},
+                "type": "object"
+              },
+              "default_ask": {
+                "$ref": "#/$defs/AskPolicy"
+              },
+              "default_loads": {
+                "$ref": "#/$defs/LoadsPolicy"
+              },
+              "forge": {
+                "$ref": "#/$defs/ForgeConfig"
+              },
+              "guards": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/CommandName"
+                },
+                "type": "array"
+              },
+              "hooks": {
+                "$ref": "#/$defs/HooksConfig"
+              },
+              "ingestion_routes": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/IngestionRouteRule"
+                },
+                "type": "array"
+              },
+              "judges": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "knowledge_rag_sources": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/SourceId"
+                },
+                "type": "array",
+                "uniqueItems": true
+              },
+              "knowledge_sources": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/SourceId"
+                },
+                "type": "array",
+                "uniqueItems": true
+              },
+              "limits": {
+                "$ref": "#/$defs/LimitsConfig"
+              },
+              "mcp": {
+                "additionalProperties": {
+                  "$ref": "#/$defs/McpServerConfig"
+                },
+                "default": {},
+                "type": "object"
+              },
+              "merge_queue": {
+                "$ref": "#/$defs/MergeQueueConfig",
+                "default": {
+                  "max_repairs": 2,
+                  "mode": "pr_api_strict",
+                  "on_stale_approval": "sync_before_approval"
+                }
+              },
+              "metrics_enabled": {
+                "default": true,
+                "type": "boolean"
+              },
+              "network_hosts": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "permissions": {
+                "$ref": "#/$defs/PermissionsConfig"
+              },
+              "pricing": {
+                "$ref": "#/$defs/PricingConfig"
+              },
+              "project_base": {
+                "type": "string"
+              },
+              "runners": {
+                "additionalProperties": {
+                  "$ref": "#/$defs/RunnerConfig"
+                },
+                "default": {},
+                "type": "object"
+              },
+              "silencers": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "skills_paths": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "workspace": {
+                "$ref": "#/$defs/WorkspaceConfig"
+              }
+            },
+            "required": [
+              "project_base",
+              "default_ask",
+              "default_loads",
+              "limits",
+              "permissions",
+              "workspace",
+              "hooks",
+              "forge"
             ],
-            "type": "string"
+            "type": "object"
           },
           "RunId": {
             "description": "Unique ULID identifier of a workflow run.",

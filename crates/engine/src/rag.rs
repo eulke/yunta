@@ -9,9 +9,10 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::trust::DaemonCaBundle;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::redirect::Policy as RedirectPolicy;
-use reqwest::{Certificate, Client};
+use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use url::Url;
@@ -22,6 +23,7 @@ use yunta_domain::rag::{
     RagChunk, RagError, RagReplayKey, RagSourceConfig, RagTransport, RagTrustLevel,
 };
 use yunta_protocol::error::{ErrorCode, ProtocolError};
+use yunta_sandbox::ca_bundle::CaBundle;
 use yunta_sandbox::env::SecretRedactor;
 use yunta_store::traits::BlobStore;
 
@@ -146,12 +148,12 @@ impl Resolve for SsrfSafeDnsResolver {
 }
 
 /// Control-Plane broker owning registered `kind: rag` sources, per-`source_id`
-/// credentials, optional custom CA roots, and the deterministic replay cache.
+/// credentials, the roots its HTTPS client trusts, and the deterministic replay cache.
 pub struct RagBroker {
     sources: Mutex<BTreeMap<String, RagSourceConfig>>,
     credentials: Mutex<BTreeMap<String, String>>,
     replay_cache: Mutex<BTreeMap<RagReplayKey, Digest>>,
-    extra_root_certs: Mutex<Vec<Certificate>>,
+    ca_bundle: Mutex<DaemonCaBundle>,
 }
 
 impl Default for RagBroker {
@@ -168,18 +170,13 @@ impl RagBroker {
             sources: Mutex::new(BTreeMap::new()),
             credentials: Mutex::new(BTreeMap::new()),
             replay_cache: Mutex::new(BTreeMap::new()),
-            extra_root_certs: Mutex::new(Vec::new()),
+            ca_bundle: Mutex::new(DaemonCaBundle::default()),
         }
     }
 
-    /// Registers an additional trusted PEM CA certificate for internal enterprise or test
-    /// HTTPS RAG endpoints (never disabling TLS certificate verification).
-    pub fn add_extra_root_cert_pem(&self, pem: &[u8]) -> Result<(), ProtocolError> {
-        let cert = Certificate::from_pem(pem).map_err(|e| {
-            ProtocolError::invalid("rag_ca_cert", format!("invalid PEM root certificate: {e}"))
-        })?;
-        let mut guard = self.extra_root_certs.lock().map_err(|_| lock_err())?;
-        guard.push(cert);
+    /// Sets the roots every knowledge search over HTTPS trusts: the daemon's `network.ca_bundle`.
+    pub fn set_ca_bundle(&self, ca_bundle: DaemonCaBundle) -> Result<(), ProtocolError> {
+        *self.ca_bundle.lock().map_err(|_| lock_err())? = ca_bundle;
         Ok(())
     }
 
@@ -370,14 +367,11 @@ impl RagBroker {
             "groups": ctx.actor_groups,
         });
 
-        let extra_certs = self
-            .extra_root_certs
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default();
+        let ca_bundle = self.ca_bundle.lock().map_err(|_| lock_err())?.clone();
         let timeout = Duration::from_secs(spec.timeout_secs.max(1));
-        let client = build_ssrf_safe_client(&spec.allowed_internal_cidrs, timeout, &extra_certs)
-            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("rag_client"), e))?;
+        let client =
+            build_ssrf_safe_client(&spec.allowed_internal_cidrs, timeout, ca_bundle.bundle()?)
+                .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("rag_client"), e))?;
 
         let (status, chunks) = match execute_rag_request(
             &client,
@@ -440,21 +434,20 @@ enum RagCallFailure {
 fn build_ssrf_safe_client(
     allowed_internal_cidrs: &[String],
     timeout: Duration,
-    extra_certs: &[Certificate],
+    ca_bundle: &CaBundle,
 ) -> Result<Client, String> {
     let resolver = Arc::new(SsrfSafeDnsResolver {
         allowed_internal_cidrs: allowed_internal_cidrs.to_vec(),
     });
-    let mut builder = Client::builder()
-        .dns_resolver(resolver)
-        .redirect(RedirectPolicy::none())
-        .timeout(timeout)
-        .connect_timeout(timeout);
-    for cert in extra_certs {
-        builder = builder.add_root_certificate(cert.clone());
-    }
-    builder
-        .build()
+    crate::trust::http_client_builder(ca_bundle)
+        .and_then(|builder| {
+            builder
+                .dns_resolver(resolver)
+                .redirect(RedirectPolicy::none())
+                .timeout(timeout)
+                .connect_timeout(timeout)
+                .build()
+        })
         .map_err(|e| format!("failed to build RAG HTTPS client: {e}"))
 }
 

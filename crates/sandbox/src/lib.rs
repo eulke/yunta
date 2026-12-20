@@ -2,6 +2,7 @@
 //!
 //! Its map:
 //!
+//! - `ca_bundle`: The one trust store ([`ca_bundle::CaBundle`]): `network.ca_bundle` loaded once, staged into launched processes, and handed to HTTP clients.
 //! - `confinement`: Declarative [`confinement::Confinement`] model, path canonicalization, and backend dispatch.
 //! - `cache`: Process-scoped private cache directories seeded from operator templates.
 //! - `compose`: Egress-blocked Compose ephemeral environment lifecycle, concurrency caps, and forwarder bindings.
@@ -16,6 +17,7 @@
 //! - `probe`: Cached host confinement verification and actionable remediation reporting.
 
 pub mod bwrap;
+pub mod ca_bundle;
 #[cfg(unix)]
 mod cache;
 pub mod compose;

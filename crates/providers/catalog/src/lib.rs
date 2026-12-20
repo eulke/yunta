@@ -58,6 +58,26 @@ pub enum Discovery {
     CodexAppServer,
 }
 
+/// A state file the CLI replaces atomically: it writes a sibling temporary file and renames it
+/// over `target`. Not `state`: nothing else in the file's directory becomes writable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplaceableState {
+    pub target: &'static str,
+    /// Leaf glob of the sibling temporary files, in `target`'s directory.
+    pub temporary: &'static str,
+}
+
+/// How a CLI is told where its model traffic goes. A provider gateway reaches the CLI through
+/// this setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BaseUrlSetting {
+    /// The CLI reads its base URL from this environment variable.
+    Env(&'static str),
+    /// The CLI takes its base URL from a model-provider entry of its own configuration, which
+    /// the launch overrides on the command line.
+    ModelProviderOverride,
+}
+
 /// Declarative facts about a built-in CLI. Paths are relative to the user's home.
 #[derive(Debug)]
 pub struct CliProfile {
@@ -70,7 +90,9 @@ pub struct CliProfile {
     pub discovery: Discovery,
     pub supports_auto: bool,
     pub hosts: &'static [&'static str],
+    /// Literal paths the CLI writes; no entry is a pattern.
     pub state: &'static [&'static str],
+    pub replaceable: &'static [ReplaceableState],
     pub readable: &'static [&'static str],
     pub mac_readable: &'static [&'static str],
     pub keychain: bool,
@@ -80,6 +102,13 @@ pub struct CliProfile {
     pub personal: &'static [&'static str],
     pub skills: SkillDelivery,
     pub loopback_ipc: bool,
+    /// How the CLI is told its base URL; `None` when no setting is known, and then a gateway
+    /// needs `providers.<id>.gateway.base_url_env`.
+    pub base_url: Option<BaseUrlSetting>,
+    /// Environment variables the CLI reads a credential from. A declared secret landing in one
+    /// of them makes the provider's secrets its credential, so the person's login is not
+    /// offered to the session.
+    pub credential_env: &'static [&'static str],
 }
 
 impl CliProfile {

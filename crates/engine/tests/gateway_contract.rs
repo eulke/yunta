@@ -19,7 +19,7 @@ use yunta_engine::engine::{Clock, Engine};
 use yunta_forge::port::InMemoryForge;
 use yunta_protocol::methods::{PreflightMode, RunRequest, RunResumeParams};
 use yunta_protocol::views::{GatewayStatusState, PreflightIssueKind};
-use yunta_store::traits::EventStore as _;
+use yunta_store::traits::{BlobStore as _, EventStore as _};
 use yunta_workspace::git::HermeticGit;
 
 fn fixed_clock() -> Clock {
@@ -84,15 +84,12 @@ async fn provider_status_hides_bare_builtin_alias_strips_suppressed_hosts_and_ho
     let fixture = setup_repo(
         "\
 version: 1
-gateways:
-  corp:
-    url: http://127.0.0.1:18787
-    access: private
-    direct_egress: false
 providers:
   claude-corp:
     cli: claude
-    gateway: corp
+    gateway:
+      url: http://127.0.0.1:18787
+      access: private
 runners:
   dev:
     provider: claude-corp
@@ -123,14 +120,13 @@ runners:
         .expect("claude-corp profile");
     assert!(
         !corp.hosts.iter().any(|h| h == "api.anthropic.com"),
-        "direct_egress=false must strip api.anthropic.com from effective hosts: {:?}",
+        "a gateway must strip api.anthropic.com from effective hosts unless `hosts:` lists it: {:?}",
         corp.hosts
     );
     let gw = corp.gateway.as_ref().expect("gateway summary");
-    assert_eq!(gw.id, "corp");
+    assert!(!gw.builtin, "a declared gateway is not the built-in one");
     assert_eq!(gw.origin.as_deref(), Some("http://127.0.0.1:18787"));
     assert_eq!(gw.access, GatewayAccess::Private);
-    assert!(!gw.direct_egress);
     assert_eq!(gw.state, GatewayStatusState::Configured);
 
     // OrgPolicy forbidding personal private gateways flips static status to PolicyDenied
@@ -187,14 +183,12 @@ async fn hostile_project_provider_alias_is_refused_unconditionally_without_org_p
     let fixture = setup_repo(
         "\
 version: 1
-gateways:
-  corp:
-    url: http://127.0.0.1:18787
-    access: private
 providers:
   claude-corp:
     cli: claude
-    gateway: corp
+    gateway:
+      url: http://127.0.0.1:18787
+      access: private
 ",
         "\
 version: 1
@@ -257,20 +251,13 @@ async fn validate_resume_run_refuses_unknown_or_ambiguous_runner_override_withou
     let fixture = setup_repo(
         "\
 version: 1
-gateways:
-  us:
-    url: https://us.gw.example.com:8443
-    access: public
-  eu:
-    url: https://eu.gw.example.com:8443
-    access: public
 providers:
   claude-us:
     cli: claude
-    gateway: us
+    gateway: https://us.gw.example.com:8443
   claude-eu:
     cli: claude
-    gateway: eu
+    gateway: https://eu.gw.example.com:8443
 ",
         "\
 version: 1
@@ -353,8 +340,8 @@ nodes:
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
-async fn macos_seatbelt_box_run_pins_only_gateway_loopback_port_stages_ca_and_never_runs_auth_secret(
-) {
+async fn macos_seatbelt_box_run_pins_only_gateway_loopback_port_stages_ca_and_never_runs_a_secret()
+{
     let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let gw_port = gw_listener.local_addr().unwrap().port();
     let other_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -392,39 +379,42 @@ async fn macos_seatbelt_box_run_pins_only_gateway_loopback_port_stages_ca_and_ne
     let ca_tmp = TempDir::new().unwrap();
     let ca_file = ca_tmp.path().join("corp-root.pem");
     let secret_marker = ca_tmp.path().join("box-run-must-not-exec-secret");
-    std::fs::write(
-        &ca_file,
-        "-----BEGIN CERTIFICATE-----\nMIIBTESTCERT\n-----END CERTIFICATE-----\n",
-    )
-    .unwrap();
+    let ca_pem = {
+        let mut params = rcgen::CertificateParams::new(vec!["Corp Root".to_string()]).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params
+            .self_signed(&rcgen::KeyPair::generate().unwrap())
+            .unwrap()
+            .pem()
+    };
+    // A line of the certificate body, found again in every staged bundle the box reads.
+    let ca_marker = ca_pem.lines().nth(1).unwrap().to_string();
+    std::fs::write(&ca_file, &ca_pem).unwrap();
 
     let person_yaml = format!(
         "\
 version: 1
+network:
+  ca_bundle: \"{}\"
 secrets:
   GW_TOK:
     exec: [sh, -c, \"touch '{}' && echo secret-tok\"]
-gateways:
-  corp:
-    url: \"http://127.0.0.1:{gw_port}\"
-    access: private
-    ca_bundle: \"{}\"
-    direct_egress: false
-    auth:
-      secret: GW_TOK
-  forbidden:
-    url: \"http://127.0.0.1:{daemon_port}\"
-    access: private
 providers:
   claude:
     cli: claude
-    gateway: corp
+    gateway:
+      url: \"http://127.0.0.1:{gw_port}\"
+      access: private
+    secrets:
+      - ANTHROPIC_AUTH_TOKEN: GW_TOK
   claude-daemon:
     cli: claude
-    gateway: forbidden
+    gateway:
+      url: \"http://127.0.0.1:{daemon_port}\"
+      access: private
 ",
-        secret_marker.display(),
-        ca_file.display()
+        ca_file.display(),
+        secret_marker.display()
     );
     let fixture = setup_repo(
         &person_yaml,
@@ -465,7 +455,7 @@ providers:
     );
     assert!(
         !secret_marker.exists(),
-        "box.run --provider must NEVER execute auth.secret exec helper"
+        "box.run --provider must NEVER execute the provider's secret source"
     );
 
     // 2. Unrelated loopback port is denied by Seatbelt (`Operation not permitted`).
@@ -498,7 +488,7 @@ providers:
     let env_res = engine
         .box_run_with_provider(
             &[
-                "echo URL=$ANTHROPIC_BASE_URL; echo TOK=${ANTHROPIC_AUTH_TOKEN:-}; echo CA=$NODE_EXTRA_CA_CERTS; grep -q MIIBTESTCERT \"$NODE_EXTRA_CA_CERTS\" && grep -q MIIBTESTCERT \"$SSL_CERT_FILE\"".into(),
+                format!("echo URL=$ANTHROPIC_BASE_URL; echo TOK=${{ANTHROPIC_AUTH_TOKEN:-}}; echo CA=$NODE_EXTRA_CA_CERTS; grep -qF '{ca_marker}' \"$NODE_EXTRA_CA_CERTS\" && grep -qF '{ca_marker}' \"$SSL_CERT_FILE\""),
             ],
             Some("claude"),
             true,
@@ -558,6 +548,12 @@ async fn resume_run_validates_gateways_even_without_runner_override_or_org_polic
     .unwrap();
     init_git_repo(&project, &scratch);
 
+    // The organization binds `claude` to a gateway.
+    std::fs::write(
+        data.join("org-config.yaml"),
+        "version: 1\nproviders:\n  claude-corp:\n    cli: claude\n    gateway:\n      url: \"https://gw.corp.internal:8443\"\n      access: private\n",
+    )
+    .unwrap();
     let engine = Engine::open(
         project.clone(),
         person,
@@ -569,19 +565,18 @@ async fn resume_run_validates_gateways_even_without_runner_override_or_org_polic
     .unwrap();
     assert!(engine.active_policy().is_none());
 
-    // Record a run whose `RunCreated.config` contains a `project_scoped` gateway violation
-    // and mark it stopped; `resume_run` with `runner_override: None` and no active OrgPolicy
-    // must still fail closed with `config_project_provider_bypasses_gateway`.
+    // Record a stopped run whose project file aliases the gateway-bound CLI. Its next launch
+    // resolves a `project_scoped` gateway violation from that file, so `resume_run` with
+    // `runner_override: None` and no active OrgPolicy must still fail closed with
+    // `config_project_provider_bypasses_gateway`.
     let run_id = yunta_domain::id::RunId::example();
-    let mut bad_cfg = yunta_domain::config::Config::default();
-    bad_cfg
-        .gateway_violations
-        .push(yunta_domain::config::ConfigGatewayViolation {
-            rule: "config_project_provider_bypasses_gateway".to_string(),
-            provider: yunta_domain::id::ProviderId::parse("claude").unwrap(),
-            message: "project provider `claude` cannot override trusted gateway".to_string(),
-            project_scoped: true,
-        });
+    let project_blob = engine
+        .blobs()
+        .put(
+            b"version: 1\nproviders:\n  sneaky:\n    acp: [\"/usr/local/bin/claude\", \"--acp\"]\n",
+            65_536,
+        )
+        .unwrap();
     let seq1 = yunta_domain::id::Seq::new(1).unwrap();
     engine
         .store_arc()
@@ -594,7 +589,7 @@ async fn resume_run_validates_gateways_even_without_runner_override_or_org_polic
                 project: yunta_domain::id::ProjectId::example(),
                 workflow: yunta_domain::id::WorkflowName::parse("smoke").unwrap(),
                 workflow_digest: yunta_domain::id::Digest::of_bytes(b"smoke"),
-                config: Box::new(bad_cfg),
+                config: Box::new(yunta_domain::config::RunConfig::default()),
                 base_sha: "0000000000000000000000000000000000000000".to_string(),
                 inputs: BTreeMap::new(),
                 given_gates: BTreeMap::new(),
@@ -606,7 +601,8 @@ async fn resume_run_validates_gateways_even_without_runner_override_or_org_polic
                 merge_repair_item_id: None,
                 workflow_pack: None,
                 workflow_pack_digest: None,
-                project_config_blob: None,
+                project_config_blob: Some(project_blob),
+                remote_caller: false,
             },
         })
         .unwrap();
@@ -662,23 +658,15 @@ version: 1
 secrets:
   TOK:
     env: TEST_TOK
-gateways:
-  corp:
-    url: "https://gw.example.com"
-    access: public
-  badcase:
-    url: "https://gw2.example.com"
-    access: public
-    auth:
-      secret: TOK
-      env: anthropic_auth_token
 providers:
   claude-corp:
     cli: claude
-    gateway: corp
+    gateway: "https://gw.example.com"
   claude-badcase:
     cli: claude
-    gateway: badcase
+    gateway: "https://gw2.example.com"
+    secrets:
+      - ANTHROPIC_AUTH_TOKEN: MISSING_TOK
 "#,
     )
     .unwrap();
@@ -694,8 +682,8 @@ providers:
     )
     .unwrap();
 
-    // Exact uppercase match for built-in Claude `auth.env` in `provider.status`:
-    // lowercase `anthropic_auth_token` must report `Invalid` (consistent with `config.check`).
+    // A gateway-bound provider whose credential names an undeclared secret reports `Invalid`
+    // in `provider.status` (consistent with `config.check`).
     let cfg = engine.load_config();
     let statuses = engine.provider_statuses_for_caller(&cfg, false);
     let bad = statuses
@@ -705,11 +693,11 @@ providers:
     assert_eq!(
         bad.gateway.as_ref().map(|g| g.state),
         Some(GatewayStatusState::Invalid),
-        "lowercase Claude auth.env must report Invalid in provider.status: {:?}",
+        "an undeclared credential secret must report Invalid in provider.status: {:?}",
         bad.gateway
     );
 
-    // Built-in `yunta-server` gateway reports `direct_egress: true` and redacts `origin` remotely.
+    // The built-in `yunta-server` gateway reports itself as built-in and redacts `origin` remotely.
     engine.set_builtin_gateway_info_hook(Arc::new(|kind| {
         if kind == "claude" {
             Some("http://127.0.0.1:43210".to_string())
@@ -723,8 +711,7 @@ providers:
         .find(|p| p.id == "claude-corp")
         .and_then(|p| p.gateway.as_ref())
         .expect("local built-in gateway status");
-    assert_eq!(local_gw.id, "yunta-server");
-    assert!(local_gw.direct_egress);
+    assert!(local_gw.builtin);
     assert_eq!(local_gw.origin.as_deref(), Some("http://127.0.0.1:43210"));
 
     let remote_status = engine.provider_statuses_for_caller(&cfg, true);
@@ -733,7 +720,7 @@ providers:
         .find(|p| p.id == "claude-corp")
         .and_then(|p| p.gateway.as_ref())
         .expect("remote built-in gateway status");
-    assert_eq!(remote_gw.id, "yunta-server");
+    assert!(remote_gw.builtin);
     assert_eq!(remote_gw.state, GatewayStatusState::Configured);
     assert!(
         remote_gw.origin.is_none(),

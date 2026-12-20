@@ -526,53 +526,6 @@ impl SqliteStore {
         Ok((out, has_more))
     }
 
-    /// Reads all configuration-defining events (`run_created`, `run_environment_refreshed`)
-    /// for `run`, ordered by `seq ASC`, backed by `idx_events_run_kind`.
-    pub fn config_events_for_run(&self, run: &RunId) -> Result<Vec<Event>, StoreError> {
-        let conn = self.lock()?;
-        let mut stmt = conn.prepare_cached(
-            "SELECT seq, at_ms, actor_json, body_json
-             FROM events
-             WHERE run_id = ?1 AND kind IN ('run_created', 'run_environment_refreshed')
-             ORDER BY seq ASC",
-        )?;
-        let rows = stmt.query_map(params![run.as_str()], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-            ))
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (seq_i, at_ms, actor_json, body_json) = row?;
-            let seq = Seq::new(u64::try_from(seq_i).unwrap_or(1))?;
-            let actor: Actor = serde_json::from_str(&actor_json)?;
-            let body = deserialize_event_body(&body_json)?;
-            out.push(Event {
-                run: run.clone(),
-                seq,
-                at: Timestamp::from_millis(at_ms),
-                actor,
-                body,
-            });
-        }
-        Ok(out)
-    }
-
-    /// Returns the highest sequence number among configuration-defining events
-    /// (`run_created`, `run_environment_refreshed`) for `run`, backed by `idx_events_run_kind`.
-    pub fn latest_config_event_seq(&self, run: &RunId) -> Result<Option<u64>, StoreError> {
-        let conn = self.lock()?;
-        let mut stmt = conn.prepare_cached(
-            "SELECT MAX(seq) FROM events
-             WHERE run_id = ?1 AND kind IN ('run_created', 'run_environment_refreshed')",
-        )?;
-        let max_seq: Option<i64> = stmt.query_row(params![run.as_str()], |row| row.get(0))?;
-        Ok(max_seq.and_then(|v| u64::try_from(v).ok()))
-    }
-
     // -------------------------------------------------------------------------
     // Tokens
     // -------------------------------------------------------------------------

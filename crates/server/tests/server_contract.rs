@@ -129,14 +129,14 @@ fn seed_waiting_turn(dispatcher: &Dispatcher, kind: yunta_domain::event::Decisio
     let session = SessionId::example();
     let decision = DecisionId::example();
     let mut config = engine.load_config();
-    config.limits.weighted_tokens_per_run = 1_000;
-    config.limits.weighted_tokens_per_session = 600;
+    config.run.limits.weighted_tokens_per_run = 1_000;
+    config.run.limits.weighted_tokens_per_session = 600;
     let mut bodies = vec![
         EventBody::RunCreated {
             project: ProjectId::example(),
             workflow: WorkflowName::parse("quick").unwrap(),
             workflow_digest: Digest::of_bytes(SIMPLE_WORKFLOW.as_bytes()),
-            config: Box::new(config),
+            config: Box::new(config.run),
             base_sha: "a".repeat(40),
             inputs: BTreeMap::new(),
             given_gates: BTreeMap::new(),
@@ -149,6 +149,7 @@ fn seed_waiting_turn(dispatcher: &Dispatcher, kind: yunta_domain::event::Decisio
             workflow_pack: None,
             workflow_pack_digest: None,
             project_config_blob: None,
+            remote_caller: false,
         },
         EventBody::NodeStarted {
             node: node.clone(),
@@ -752,10 +753,10 @@ async fn webhooks_sign_hmac_retry_dead_letter_and_surface_in_healthz() {
         poll_interval: std::time::Duration::from_millis(50),
         request_timeout: std::time::Duration::from_secs(5),
         max_attempts: MAX_WEBHOOK_ATTEMPTS as u32,
-        ca_pem: None,
         allow_private_ips: true,
     };
-    let wh_client = build_webhook_http_client(&wh_cfg).unwrap();
+    let wh_client =
+        build_webhook_http_client(&wh_cfg, &yunta_sandbox::ca_bundle::CaBundle::default()).unwrap();
     let mut now = jiff::Timestamp::now()
         .as_millisecond()
         .saturating_add(1_000);
@@ -1168,10 +1169,11 @@ async fn remote_viewer_cannot_probe_host_paths_or_person_config_and_gateway_v1_r
     let loaded_remote_cfg = disp.engine().load_config();
     assert!(
         !loaded_remote_cfg
+            .run
             .commands
             .keys()
             .any(|k| k.as_str() == "host-secret-cmd")
-            && loaded_remote_cfg.skills_paths.is_empty(),
+            && loaded_remote_cfg.run.skills_paths.is_empty(),
         "remote engine load_config must skip host person config.yaml"
     );
 
@@ -1609,7 +1611,7 @@ async fn remote_viewer_cannot_probe_host_paths_or_person_config_and_gateway_v1_r
                 project: yunta_domain::id::ProjectId::example(),
                 workflow: yunta_domain::id::WorkflowName::parse("quick").unwrap(),
                 workflow_digest: yunta_domain::id::Digest::of_bytes(b"quick"),
-                config: Box::new(yunta_domain::config::Config::default()),
+                config: Box::default(),
                 base_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
                 inputs: std::collections::BTreeMap::new(),
                 given_gates: std::collections::BTreeMap::new(),
@@ -1622,6 +1624,7 @@ async fn remote_viewer_cannot_probe_host_paths_or_person_config_and_gateway_v1_r
                 workflow_pack: None,
                 workflow_pack_digest: None,
                 project_config_blob: None,
+                remote_caller: false,
             },
         })
         .unwrap();
@@ -1672,13 +1675,17 @@ async fn remote_viewer_cannot_probe_host_paths_or_person_config_and_gateway_v1_r
     };
     append(3, receipt(450, true));
     disp.gateway()
-        .configure(yunta_server::gateway::GatewayConfig {
-            enabled: true,
-            upstream_endpoint: "127.0.0.1:1".into(),
-            upstream_path: "/messages".into(),
-            provider_api_key: "sk-test".into(),
-            provider_header: "x-api-key".into(),
-        });
+        .configure(
+            yunta_server::gateway::GatewayConfig {
+                enabled: true,
+                upstream_endpoint: "127.0.0.1:1".into(),
+                upstream_path: "/messages".into(),
+                provider_api_key: "sk-test".into(),
+                provider_header: "x-api-key".into(),
+            },
+            &yunta_sandbox::ca_bundle::CaBundle::default(),
+        )
+        .unwrap();
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()

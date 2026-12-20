@@ -91,34 +91,43 @@ Each entry under `runners:` in `.yunta/config.yaml` declares a `provider`, an op
 
 A named profile in `providers:` takes precedence over a built-in name. A profile with `cli: claude` uses Claude's model families and effort levels. A profile with `acp:` uses the specified agent's command and permissions, even if you call it `claude`. Only the built-in Codex command runs a live model probe.
 
-### Provider gateways (`gateways:` and `providers.<id>.gateway`)
+### Provider gateways and secrets (`providers.<id>.gateway`, `providers.<id>.secrets`)
 
-Trusted configuration layers (`machine`, `organization`, and `person`) can declare named entries under `gateways:` and bind providers to them with `providers.<id>.gateway` (either a gateway id string or `{ id, path }`):
+A gateway is a property of the provider whose model traffic it carries. Trusted configuration layers (`machine`, `organization`, and `person`) set it on the provider, and the provider's `secrets` carry its credential:
 
 ```yaml
-gateways:
-  corp:
-    url: "http://127.0.0.1:18787"
-    access: private          # public (default) | private
-    ca_bundle: "/etc/ssl/certs/corp-ca.pem"
-    direct_egress: false     # default: false
-    base_url_env: "ANTHROPIC_BASE_URL"
-    auth:
-      secret: CORP_GATEWAY_TOKEN
-      env: "ANTHROPIC_AUTH_TOKEN"
-      strip_keychain: true   # default: true when auth is set
+network:
+  ca_bundle: "/etc/ssl/certs/corp-ca.pem"   # one trust store for launches and the daemon's clients; a bundle holds many roots
 
 providers:
   claude:
     cli: claude
-    gateway: corp
+    gateway:
+      url: "http://127.0.0.1:18787/anthropic"
+      access: private          # public (default) | private
+    secrets:
+      - ANTHROPIC_AUTH_TOKEN: CORP_GATEWAY_TOKEN
+  codex-corp:
+    cli: codex
+    gateway: "https://gw.corp.example"   # a bare URL is the same as `{ url: ... }`
+    secrets:
+      - OPENAI_API_KEY
+  my-agent:
+    acp: [my-agent, --acp]
+    gateway:
+      env: MY_AGENT_GATEWAY_URL
+      base_url_env: MY_AGENT_BASE_URL
 ```
 
-- `url` accepts a literal `http://` or `https://` string or a host-resolved `{ env }`, `{ file }`, or `{ exec }` source. Embedded userinfo, query strings, and fragments are rejected.
-- `access: public` forbids RFC1918, loopback, link-local, `.local`, and cloud metadata endpoints. `access: private` allows RFC1918, internal DNS, and canonical loopback hosts (`localhost`, `127.0.0.1`, `[::1]`) while keeping cloud metadata and unspecified addresses unconditionally blocked.
-- Strict four-tier precedence (`machine > organization > person > project`) locks gateway definitions, referenced upper-layer secrets, gateway-bound provider profiles, and built-in CLI bindings. Project `.yunta/config.yaml` cannot define `gateways:`, bind `providers.<id>.gateway`, override trusted gateway-bound profiles, or shadow a gateway-bound built-in CLI.
+- `gateway` is a URL string, or a mapping with exactly one of `url`, `env`, `file`, or `exec`, plus optional `access` and `base_url_env`. A literal URL is `http://` or `https://` without userinfo, query string, or fragment; a host-resolved `env`, `file`, or `exec` source is read when a session launches and checked the same way. The URL's path is the base path the agent calls; Codex keeps its default API path when the URL has none.
+- `access: public` forbids RFC1918, loopback, link-local, `.local`, and cloud metadata endpoints. `access: private` allows RFC1918, internal DNS, and canonical loopback hosts (`localhost`, `127.0.0.1`, `[::1]`) while keeping cloud metadata, unspecified, multicast, and broadcast addresses unconditionally blocked.
+- Yunta tells each CLI its base URL the way the CLI reads it: Claude Code through `ANTHROPIC_BASE_URL`, Codex through its model-provider override. `base_url_env` names the variable for an agent Yunta knows no setting for (a custom `acp:` agent or Antigravity); it is refused on Claude Code and Codex, and a gateway on an agent with neither is refused with the fix.
+- With a gateway, the CLI's public hosts are opened only when the provider's `hosts:` lists them.
+- Each `secrets` entry is a secret name, passed in the variable named like it, or `VARIABLE: SECRET` when the names differ. A secret that lands in one of the CLI's credential variables (Claude Code: `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`; Codex: `OPENAI_API_KEY`) makes the provider's secrets its credential, and the person's own login is never offered to the session. A secret in any other variable is just passed, and the CLI's own login stays the credential. A gateway-bound provider may name only declared secrets.
+- Strict four-tier precedence (`machine > organization > person > project`) locks gateway-bound provider profiles, the secrets they name, and built-in CLI bindings. Project `.yunta/config.yaml` cannot set `providers.<id>.gateway`, override a trusted gateway-bound profile, alias or shadow a gateway-bound built-in CLI, or re-point a secret a higher layer's gateway-bound provider names.
 - When multiple non-equivalent gateway profiles for the same built-in CLI exist at the highest trusted tier, runners must name an explicit profile id rather than the bare CLI name.
-- `OrgPolicy.allow_personal_private_gateways` (default `true`) lets organizations forbid `person`-scoped `access: private` gateways while preserving pre-existing signed policy bundles.
+- `OrgPolicy.allow_personal_private_gateways` (default `true`) lets organizations forbid `access: private` gateways on providers a `person` layer declares while preserving pre-existing signed policy bundles. The policy's network ceiling and denied hosts also apply to every gateway.
+- A loopback gateway's exact port is the only loopback port the sandbox opens (forwarded on Linux); a gateway on the daemon's own ports, and on a privileged port under Linux confinement, is refused.
 
 `yunta provider status` shows each runner's selection under its provider profile. If project pins match an earlier starter template, `yunta doctor`, preflight and `yunta run` show a warning. A match can also be intentional. Review the affected runners with `yunta migrate`. To switch **all matching project pins** to automatic selection, run `yunta migrate --apply --id config.project.auto_models` or choose **Apply migration** in Settings. To keep some matches, edit only the runners you want to change instead. Starting a run leaves the file untouched.
 
@@ -146,7 +155,8 @@ cargo run -p yunta-domain --example walk -- packs/fragua/workflows/fragua-guided
 ## Event log, fold, and SQLite store
 
 - Every run transition is recorded in `events` ordered strictly by `(run_id, seq)` with a `PublicEvent` stream in `public_events`.
-- Each `RunCreated` event pins the exact raw `.yunta/config.yaml` bytes as an immutable `project_config_blob` in the object store. On failure retry (`DecisionKind::Failure` with `"retry"`, excluding worker-interruption retries) or `Stopped` resume, the engine re-evaluates live trusted host layers (`machine`, `organization`, and local `person`) against that frozen project config blob and active organization policy, validating the frozen root workflow and any active `kind: call` frames before recording an audited `RunEnvironmentRefreshed` event covering strictly host-environment fields (`gateways`, `providers`, `cli_gateway_bindings`, `gateway_violations`, `network.ca_bundle`, `network.upstream_proxy`, `secrets`, `env.pass`, `network.hosts`, `defaults.loads`, and `permissions.read.*`). Live edits to `.yunta/config.yaml`, frozen limits, runners, commands, guards, and path-deny contracts never change mid-run. Upstream proxy credentials hydrate from live trusted layers only when the normalized target matches the run's recorded `network.upstream_proxy`.
+- `RunCreated.config` freezes what the work is (commands, guards, judges, runners, limits, network hosts, write and scope permissions, workspace) and nothing about how this machine reaches a provider, so replay never depends on a host value. The event also pins the exact raw `.yunta/config.yaml` bytes as an immutable `project_config_blob` and records whether a remote caller started the run (`remote_caller`).
+- Every launch of a run (agent and task sessions, command nodes, judges, proofs, environment seeds) resolves its host configuration, such as gateways, provider profiles, secret sources, CA bundles, the upstream proxy, `env.pass` and read permissions, from the live trusted layers (`machine`, `organization`, and `person` unless a remote caller started the run) over that `project_config_blob`, clamped by the active organization policy. A trusted-layer change reaches the next launch without any event; live edits to `.yunta/config.yaml` never reach a running run. A host configuration that no longer resolves fails the launch with the layer's diagnostic and fix and stops the run with the `config_invalid` engine fault, and `run.resume` reports the same diagnostic until the layer resolves again. A secret the launch declares that the live layers do not declare, or whose source gives no value, fails that launch with `secret_unavailable` and stops the run the same way; the run resumes once the secret resolves.
 - `fold(RunState, &Event) -> RunState` handles every event variant explicitly without wildcards; `next(&RunState, &CheckedWorkflow) -> Vec<Step>` derives deterministic next steps with stable `StepId` values.
 - `yunta-store` persists events in WAL-mode SQLite, updates derived `runs`, `decisions`, and `object_refs` tables in the same transaction, stores content-addressed objects under `objects/<aa>/<sha256>`, supports `VACUUM INTO` backups, refuses databases newer than the binary schema version, and rebuilds run-derived projections cleanly while preserving ingestion and merge-queue object roots.
 - Public [JSON Schemas](../../schemas) include [events](../../schemas/event.schema.json) and [receipts](../../schemas/receipt.schema.json) and stay synchronized via `cargo xtask schema --check`.

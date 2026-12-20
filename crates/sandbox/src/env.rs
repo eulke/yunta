@@ -75,38 +75,16 @@ fn git_config_control(name: &str) -> bool {
         || upper == "GIT_CONFIG_PARAMETERS"
 }
 
-/// TLS CA trust-store environment variables reserved for Yunta's confinement layer.
-pub const CA_TRUST_ENV_VARS: &[&str] = &[
-    "NODE_EXTRA_CA_CERTS",
-    "SSL_CERT_FILE",
-    "SSL_CERT_DIR",
-    "REQUESTS_CA_BUNDLE",
-    "CURL_CA_BUNDLE",
-    "GIT_SSL_CAINFO",
-    "CARGO_HTTP_CAINFO",
-    "CODEX_CA_CERTIFICATE",
-];
-
 /// Returns `true` for confinement-owned variables (isolated provider homes, temporary dirs,
-/// and TLS CA trust-store variables) that must not be injected via `env.pass`, provider env,
-/// declared secrets, or cache bindings.
+/// and the TLS trust variables a staged [`crate::ca_bundle::CaBundle`] sets) that must not be
+/// injected via `env.pass`, provider env, declared secrets, or cache bindings.
 #[must_use]
 pub fn is_confinement_owned_env_var(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
     matches!(
         upper.as_str(),
-        "CODEX_HOME"
-            | "CLAUDE_CODE_TMPDIR"
-            | "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST"
-            | "NODE_EXTRA_CA_CERTS"
-            | "SSL_CERT_FILE"
-            | "SSL_CERT_DIR"
-            | "REQUESTS_CA_BUNDLE"
-            | "CURL_CA_BUNDLE"
-            | "GIT_SSL_CAINFO"
-            | "CARGO_HTTP_CAINFO"
-            | "CODEX_CA_CERTIFICATE"
-    )
+        "CODEX_HOME" | "CLAUDE_CODE_TMPDIR" | "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST"
+    ) || crate::ca_bundle::is_tls_trust_variable(name)
 }
 
 /// A cache binding contains only a generated path. Unlike env.pass, it never

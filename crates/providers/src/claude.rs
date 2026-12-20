@@ -63,7 +63,7 @@ pub const CLAUDE_CLOUD_PROVIDER_SWITCHES: &[&str] = &[
 ];
 
 /// Competing Claude Code credential and custom-header environment variables stripped whenever
-/// gateway authentication is active (except the exact configured `auth.env`).
+/// a gateway carries the provider's credential (except the variable that credential lands in).
 pub const CLAUDE_COMPETING_CREDENTIAL_ENVS: &[&str] = &[
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
@@ -1443,6 +1443,7 @@ json.dump({{'args': args, 'env': dict(os.environ), 'settings': settings_content,
                 denied_loopback_ports: Vec::new(),
                 pinned_loopback: Vec::new(),
                 readonly_file_overlays: Vec::new(),
+                replaceable: Vec::new(),
                 external: true,
                 helper_binary: None,
                 session_dir: Some(sess_person.clone()),
@@ -1549,6 +1550,7 @@ json.dump({{'args': args, 'env': dict(os.environ), 'settings': settings_content,
                 denied_loopback_ports: Vec::new(),
                 pinned_loopback: Vec::new(),
                 readonly_file_overlays: Vec::new(),
+                replaceable: Vec::new(),
                 external: true,
                 helper_binary: None,
                 session_dir: Some(sess_run_auth.clone()),
@@ -1620,6 +1622,7 @@ json.dump({{'args': args, 'env': dict(os.environ), 'settings': settings_content,
                 denied_loopback_ports: Vec::new(),
                 pinned_loopback: Vec::new(),
                 readonly_file_overlays: Vec::new(),
+                replaceable: Vec::new(),
                 external: true,
                 helper_binary: None,
                 session_dir: Some(sess_run_no_auth.clone()),

@@ -729,9 +729,7 @@ function PreflightNotice({
                       {issue.kind.active}/{issue.kind.limit} active runs
                     </span>
                   ) : issue.kind.code === "gateway_unavailable" ? (
-                    <span className="font-mono text-ink-muted">
-                      {issue.kind.provider} / {issue.kind.gateway}
-                    </span>
+                    <span className="font-mono text-ink-muted">{issue.kind.provider}</span>
                   ) : null}
                 </div>
                 <p className="text-body text-ink-primary break-words">{issue.message}</p>

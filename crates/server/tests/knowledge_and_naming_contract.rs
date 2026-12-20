@@ -513,6 +513,7 @@ async fn workspace_preview_custom_branch_and_manual_rename_rebind_replay_cleanly
                 workflow_pack: None,
                 workflow_pack_digest: None,
                 project_config_blob: None,
+                remote_caller: false,
             },
         })
         .unwrap();

@@ -805,10 +805,12 @@ impl PolicyManager {
         }
         for req_guard in &policy.guards_required {
             let in_guards = config
+                .run
                 .guards
                 .iter()
                 .any(|g| g.as_str() == req_guard.as_str());
             let in_cmds = config
+                .run
                 .commands
                 .keys()
                 .any(|k| k.as_str() == req_guard.as_str());
@@ -921,12 +923,13 @@ impl PolicyManager {
                         continue;
                     }
                     if let Some((_, runner)) =
-                        config.runners.iter().find(|(k, _)| k.as_str() == name)
+                        config.run.runners.iter().find(|(k, _)| k.as_str() == name)
                     {
                         for fb in &runner.fallback {
                             queue.push_back(fb.as_str().to_string());
                         }
                         let effective_provider = config
+                            .host
                             .resolve_provider_config(&runner.provider)
                             .ok()
                             .flatten()
@@ -943,7 +946,9 @@ impl PolicyManager {
                         // or unknown runner names instead of silently skipping policy checks.
                         let effective_provider = yunta_domain::id::ProviderId::parse(&name)
                             .ok()
-                            .and_then(|pid| config.resolve_provider_config(&pid).ok().flatten())
+                            .and_then(|pid| {
+                                config.host.resolve_provider_config(&pid).ok().flatten()
+                            })
                             .map(|(cid, _)| cid.as_str())
                             .unwrap_or(name.as_str());
                         if let Err((rule, msg)) =
@@ -955,8 +960,9 @@ impl PolicyManager {
                 }
             }
             None => {
-                for runner in config.runners.values() {
+                for runner in config.run.runners.values() {
                     let effective_provider = config
+                        .host
                         .resolve_provider_config(&runner.provider)
                         .ok()
                         .flatten()

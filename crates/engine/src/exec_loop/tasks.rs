@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use yunta_contract::tools::SessionNodeKind;
 use yunta_domain::check::CheckedWorkflow;
-use yunta_domain::config::LoadsPolicy;
+use yunta_domain::config::{Config, LoadsPolicy, RunConfig};
 use yunta_domain::document::{DocumentKind, SpecDocument, TaskCriterion, TaskItem, TasksDocument};
 use yunta_domain::event::{
     Actor, Event, EventBody, Failure, SessionFailureCause as DomainSessionFailureCause,
@@ -92,6 +92,7 @@ pub async fn execute_run_tasks(
         })?;
 
     let base_commit = state.head_commit.clone();
+    let launch_config = engine.run_launch_config(state)?;
     if !engine.claim_visit(run_id, state, &node, visit)? {
         return Ok(false);
     }
@@ -99,7 +100,7 @@ pub async fn execute_run_tasks(
     ensure_run_tree_leased(engine, run_id, state, &node, true)?;
     let run_tree = engine.resolve_tree_for_run(run_id);
     let runners = resolve_runner_chain(
-        state,
+        &launch_config,
         events,
         &node,
         tasks_node
@@ -190,6 +191,7 @@ pub async fn execute_run_tasks(
                 SessionInvocation {
                     run_id: run_id.clone(),
                     state: state.clone(),
+                    launch_config: launch_config.clone(),
                     checked: checked.clone(),
                     node: node.clone(),
                     visit,
@@ -623,6 +625,7 @@ pub async fn execute_run_tasks(
                                 shared.contains(&task.id),
                                 Some(contract_sequence),
                                 &runners,
+                                &launch_config,
                                 load_person_config,
                                 tasks_node,
                                 &node_secrets,
@@ -743,6 +746,7 @@ pub async fn execute_run_tasks(
                                             .map_or(contract_sequence, |(_, _, s)| *s),
                                     ),
                                     &runners,
+                                    &launch_config,
                                     load_person_config,
                                     tasks_node,
                                     &node_secrets,
@@ -1450,6 +1454,7 @@ async fn run_single_plan_task(
     restored_tree: bool,
     tree_binding_seq: Option<u64>,
     runners: &[ResolvedRunner],
+    launch_config: &Config,
     load_person_config: bool,
     tasks_node: &yunta_domain::workflow::TasksNode,
     node_secrets: &[yunta_domain::id::SecretName],
@@ -1531,7 +1536,7 @@ async fn run_single_plan_task(
                 let evaluation = eval_criterion_command(
                     &rt,
                     run_id,
-                    &state.config,
+                    launch_config,
                     tree,
                     prior_base.unwrap_or(base_commit),
                     &command,
@@ -1720,6 +1725,7 @@ async fn run_single_plan_task(
     let mut inv = SessionInvocation {
         run_id: run_id.clone(),
         state: assignment,
+        launch_config: launch_config.clone(),
         checked: checked.clone(),
         node: node.clone(),
         visit,
@@ -2774,7 +2780,14 @@ pub(crate) fn delivery_tasks(
     checked: &CheckedWorkflow,
     config: &yunta_domain::config::Config,
 ) -> Result<TaskChecks, String> {
-    applied_checks(engine, state, events, checked, config, Checkpoint::Delivery)
+    applied_checks(
+        engine,
+        state,
+        events,
+        checked,
+        &config.run,
+        Checkpoint::Delivery,
+    )
 }
 
 pub(super) fn applied_checks(
@@ -2782,7 +2795,7 @@ pub(super) fn applied_checks(
     state: &RunState,
     events: &[Event],
     checked: &CheckedWorkflow,
-    config: &yunta_domain::config::Config,
+    config: &RunConfig,
     point: Checkpoint<'_>,
 ) -> Result<TaskChecks, String> {
     let contracts = applied_contracts(engine, state, events, checked, point)?;
@@ -2914,7 +2927,7 @@ impl ClosedTasks {
 
     pub(super) fn append_guards(
         &self,
-        config: &yunta_domain::config::Config,
+        config: &RunConfig,
         spec: Option<&SpecDocument>,
         waived: &BTreeSet<String>,
         commands: &mut Vec<CheckSpec>,
@@ -3104,6 +3117,7 @@ async fn verify_integrated_tasks_hold(
             .join(short_run_id(run_id))
             .join(format!("integrate-judge-{nonce}"));
         let env_bindings = engine.active_run_env_bindings(run_id);
+        let launch_config = engine.run_launch_config(state)?;
         let report = judge_specs_with_command_specs(
             engine,
             JudgmentPhase::Work,
@@ -3112,7 +3126,7 @@ async fn verify_integrated_tasks_hold(
             &sess_dir,
             &format!("int-{run_id}-{nonce}"),
             Some("integrate"),
-            &state.config,
+            &launch_config,
             Some(&env_bindings),
             state.config.limits.judgment_timeout(),
             0,
@@ -3466,7 +3480,13 @@ nodes:
                 .fold(RunState::default(), yunta_domain::fold::fold);
             let guards = ClosedTasks::for_editor(&engine, &snapshot, history, &checked).unwrap();
             let mut commands = Vec::new();
-            guards.append_guards(&cfg, None, &BTreeSet::new(), &mut commands, &mut Vec::new());
+            guards.append_guards(
+                &cfg.run,
+                None,
+                &BTreeSet::new(),
+                &mut commands,
+                &mut Vec::new(),
+            );
             assert!(commands.iter().all(|command| command.is_guard));
             commands
                 .into_iter()
@@ -3486,7 +3506,7 @@ nodes:
         .unwrap();
         let mut inherited_specs = Vec::new();
         inherited.append_guards(
-            &cfg,
+            &cfg.run,
             None,
             &BTreeSet::from(["task:edit:c1".into()]),
             &mut inherited_specs,
@@ -3726,8 +3746,15 @@ nodes:
         let state = events
             .iter()
             .fold(RunState::default(), yunta_domain::fold::fold);
-        let current =
-            applied_checks(&engine, &state, &events, &checked, &cfg, Checkpoint::Edit).unwrap();
+        let current = applied_checks(
+            &engine,
+            &state,
+            &events,
+            &checked,
+            &cfg.run,
+            Checkpoint::Edit,
+        )
+        .unwrap();
         assert!(current.proofs.is_empty() && current.specs.is_empty());
         assert!(delivery_tasks(&engine, &state, &events, &checked, &cfg).is_err());
     }

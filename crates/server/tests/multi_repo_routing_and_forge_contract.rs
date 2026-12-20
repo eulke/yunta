@@ -387,7 +387,7 @@ async fn per_project_forge_factory_trusted_token_scope_and_per_project_resume() 
 
     let trusted = load_trusted_machine_person_config(&machine_cfg, &person);
     assert_eq!(
-        trusted.forge.token,
+        trusted.run.forge.token,
         Some(yunta_domain::config::SecretSource::Env(
             "PERSON_FORGE_TOKEN".into()
         )),
@@ -396,7 +396,7 @@ async fn per_project_forge_factory_trusted_token_scope_and_per_project_resume() 
     std::fs::remove_file(person.join("config.yaml")).unwrap();
     let trusted_machine_only = load_trusted_machine_person_config(&machine_cfg, &person);
     assert_eq!(
-        trusted_machine_only.forge.token,
+        trusted_machine_only.run.forge.token,
         Some(yunta_domain::config::SecretSource::Env(
             "MACHINE_FORGE_TOKEN".into()
         )),
@@ -405,7 +405,7 @@ async fn per_project_forge_factory_trusted_token_scope_and_per_project_resume() 
     std::fs::remove_file(&machine_cfg).unwrap();
     let trusted_none = load_trusted_machine_person_config(&machine_cfg, &person);
     assert_eq!(
-        trusted_none.forge.token, None,
+        trusted_none.run.forge.token, None,
         "Project `.yunta/config.yaml` forge.token must NEVER be loaded by trusted config"
     );
 
@@ -513,7 +513,7 @@ async fn per_project_forge_factory_trusted_token_scope_and_per_project_resume() 
                 project: ProjectId::from_origin("proj-b"),
                 workflow: WorkflowName::parse("gate-b").unwrap(),
                 workflow_digest: wf_digest_b,
-                config: Box::new(engine_b.load_config()),
+                config: Box::new(engine_b.load_config().run),
                 base_sha: head_b.clone(),
                 inputs: BTreeMap::new(),
                 given_gates: BTreeMap::new(),
@@ -526,6 +526,7 @@ async fn per_project_forge_factory_trusted_token_scope_and_per_project_resume() 
                 workflow_pack: None,
                 workflow_pack_digest: None,
                 project_config_blob: None,
+                remote_caller: false,
             },
         })
         .unwrap();
@@ -1153,7 +1154,7 @@ async fn multi_repo_isolation_guards_idempotency_branches_draft_prs_unregistered
                     project: ProjectId::from_origin("proj-b"),
                     workflow: WorkflowName::parse("wf-b").unwrap(),
                     workflow_digest: wf_digest_b.clone(),
-                    config: Box::new(engine.load_config()),
+                    config: Box::new(engine.load_config().run),
                     base_sha: head_b.clone(),
                     inputs: BTreeMap::new(),
                     given_gates: BTreeMap::new(),
@@ -1166,6 +1167,7 @@ async fn multi_repo_isolation_guards_idempotency_branches_draft_prs_unregistered
                     workflow_pack: None,
                     workflow_pack_digest: None,
                     project_config_blob: None,
+                    remote_caller: false,
                 },
             })
             .unwrap();
@@ -1493,7 +1495,7 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
                     project: ProjectId::from_origin("alpha-repo"),
                     workflow: WorkflowName::parse("wf-a").unwrap(),
                     workflow_digest: snap.clone(),
-                    config: Box::new(eng1.load_config()),
+                    config: Box::new(eng1.load_config().run),
                     base_sha: head_a.clone(),
                     inputs: BTreeMap::new(),
                     given_gates: BTreeMap::new(),
@@ -1506,6 +1508,7 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
                     workflow_pack: None,
                     workflow_pack_digest: None,
                     project_config_blob: None,
+                    remote_caller: false,
                 },
             })
             .unwrap();
@@ -1587,7 +1590,7 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
                     project: ProjectId::from_origin("alpha-repo"),
                     workflow: WorkflowName::parse("wf-a").unwrap(),
                     workflow_digest: snap2,
-                    config: Box::new(eng2.load_config()),
+                    config: Box::new(eng2.load_config().run),
                     base_sha: head_a.clone(),
                     inputs: BTreeMap::new(),
                     given_gates: BTreeMap::new(),
@@ -1600,6 +1603,7 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
                     workflow_pack: None,
                     workflow_pack_digest: None,
                     project_config_blob: None,
+                    remote_caller: false,
                 },
             })
             .unwrap();

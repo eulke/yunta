@@ -3166,10 +3166,9 @@ nodes:
                 loopback_ipc: false,
                 runner_models: Default::default(),
                 gateway: Some(yunta_protocol::views::ProviderGatewayStatusView {
-                    id: "corp".into(),
+                    builtin: false,
                     origin: Some("http://127.0.0.1:18787".into()),
                     access: yunta_domain::config::GatewayAccess::Private,
-                    direct_egress: false,
                     state: yunta_protocol::views::GatewayStatusState::PolicyDenied,
                     detail: Some("forbidden by policy".into()),
                 }),
@@ -3178,7 +3177,7 @@ nodes:
         gw_app.handle_key(KeyEvent::plain(KeyCode::Char('7')), false);
         let prov_txt = assert_exact_grid_geometry(&mut gw_app, 100, 28, &uni);
         assert!(
-            prov_txt.contains("Gateway: corp (http://127.0.0.1:18787, private)")
+            prov_txt.contains("Gateway: declared (http://127.0.0.1:18787, private)")
                 && prov_txt.contains("[policy_denied]"),
             "TUI Providers screen must render gateway summary:\n{prov_txt}"
         );
@@ -3200,9 +3199,8 @@ nodes:
                 issues: vec![PreflightIssue {
                     kind: PreflightIssueKind::GatewayUnavailable {
                         provider: "claude-corp".into(),
-                        gateway: "corp".into(),
                     },
-                    message: "provider `claude-corp` loopback gateway `corp` refused connection"
+                    message: "the loopback gateway of provider `claude-corp` refused connection"
                         .into(),
                     fix: "start local gateway".into(),
                     remediation: None,

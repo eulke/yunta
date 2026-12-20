@@ -1,7 +1,8 @@
 //! End-to-end integration tests for enterprise runtime confinement:
 //! top-level `network.ca_bundle` staging, isolated per-run `CODEX_HOME` (Mode A/B),
-//! daemon-shared rotating Codex OAuth pool reconciliation & crash recovery, and
-//! static provider confinement conflict detection.
+//! daemon-shared rotating Codex OAuth pool reconciliation & crash recovery,
+//! static provider confinement conflict detection, and the host config each launch of a run
+//! resolves from the live trusted layers.
 
 #![allow(
     clippy::unwrap_used,
@@ -16,7 +17,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tempfile::TempDir;
-use yunta_domain::config::{Config, LoadsPolicy};
+use yunta_domain::config::{Config, HostConfig, LoadsPolicy};
 use yunta_domain::id::{RunId, Timestamp};
 use yunta_engine::engine::{Clock, Engine};
 use yunta_engine::exec_loop::codex_home::{
@@ -28,13 +29,11 @@ use yunta_engine::exec_loop::confinement::{
     build_session_confinement_with_home, check_provider_confinement_conflicts,
     SessionConfinementInput,
 };
-use yunta_engine::exec_loop::gateway::{
-    apply_ca_bundle_to_confinement, collect_ca_bundle_entries, prepare_session_ca_bundles,
-};
 use yunta_forge::port::InMemoryForge;
 use yunta_protocol::methods::{PreflightMode, RunRequest};
 use yunta_protocol::views::PreflightIssueKind;
 use yunta_providers::declaration::ProviderDeclaration;
+use yunta_store::traits::BlobStore as _;
 use yunta_workspace::git::HermeticGit;
 
 fn fixed_clock() -> Clock {
@@ -108,7 +107,7 @@ async fn codex_mode_a_isolates_host_codex_and_agents_skills_while_exposing_packa
     .unwrap();
 
     let mut cfg = Config::default();
-    cfg.permissions.read_mode = yunta_domain::config::ReadMode::Open;
+    cfg.host.read.mode = yunta_domain::config::ReadMode::Open;
     let allowed_hosts = BTreeSet::from(["chatgpt.com".to_string(), "api.openai.com".to_string()]);
     let bucket_parent = data_dir.join("r/run1/ch");
 
@@ -123,7 +122,6 @@ async fn codex_mode_a_isolates_host_codex_and_agents_skills_while_exposing_packa
             task_id: Some("t1"),
             review_role: None,
             strip_keychain: false,
-            gateway_id: None,
             effective_base_url: None,
         }),
         run_id: Some(RunId::parse("01J00000000000000000000001").unwrap()),
@@ -274,7 +272,7 @@ async fn codex_mode_a_case_a1_fail_closed_on_denied_auth_and_disjoint_buckets() 
     .unwrap();
 
     let mut cfg = Config::default();
-    cfg.permissions.read_deny = vec!["~/.codex/auth.json".to_string()];
+    cfg.host.read.deny = vec!["~/.codex/auth.json".to_string()];
     let allowed_hosts = BTreeSet::from(["api.openai.com".to_string()]);
     let bucket_parent = data_dir.join("r/run1/ch");
 
@@ -290,7 +288,6 @@ async fn codex_mode_a_case_a1_fail_closed_on_denied_auth_and_disjoint_buckets() 
             task_id: Some("t1"),
             review_role: None,
             strip_keychain: false,
-            gateway_id: None,
             effective_base_url: None,
         }),
         run_id: None,
@@ -324,7 +321,6 @@ async fn codex_mode_a_case_a1_fail_closed_on_denied_auth_and_disjoint_buckets() 
             task_id: Some("t1"),
             review_role: None,
             strip_keychain: false,
-            gateway_id: None,
             effective_base_url: None,
         }),
         run_id: None,
@@ -354,7 +350,6 @@ async fn codex_mode_a_case_a1_fail_closed_on_denied_auth_and_disjoint_buckets() 
             task_id: Some("t2"),
             review_role: None,
             strip_keychain: false,
-            gateway_id: None,
             effective_base_url: None,
         }),
         run_id: None,
@@ -485,7 +480,7 @@ fn confinement_conflicts_catch_glob_shadowing_and_preflight_surfaces_config_inva
     }
 
     let mut cfg = Config::default();
-    cfg.permissions.read_deny = vec!["~/.codex/*".to_string()];
+    cfg.host.read.deny = vec!["~/.codex/*".to_string()];
     let conflicts = check_provider_confinement_conflicts(
         &cfg,
         &[("codex".to_string(), None)],
@@ -569,39 +564,13 @@ async fn network_ca_bundle_stages_0444_and_sets_all_seven_tls_env_vars() {
     std::fs::create_dir_all(&ca_dir).unwrap();
 
     let ca_file = ca_dir.join("corp.pem");
-    std::fs::write(
-        &ca_file,
-        "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n",
-    )
-    .unwrap();
-
-    let cfg = Config {
+    std::fs::write(&ca_file, root_pem("corp-root")).unwrap();
+    let host = HostConfig {
         network_ca_bundle: Some(ca_file.to_string_lossy().into_owned()),
-        ..Default::default()
+        ..HostConfig::default()
     };
-    let entries = collect_ca_bundle_entries(&cfg, None);
-    let staged =
-        prepare_session_ca_bundles(&entries, &sess, &cfg, &home, &data, &repo, &repo, false)
-            .await
-            .expect("CA bundle staging")
-            .expect("staged CA bundle");
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let corp_mode = std::fs::metadata(&staged.corp_ca_path)
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        let combined_mode = std::fs::metadata(&staged.combined_bundle_path)
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(corp_mode, 0o444);
-        assert_eq!(combined_mode, 0o444);
-    }
+    let bundle =
+        yunta_engine::trust::load_ca_bundle(&host, &home, &data, &[&repo]).expect("CA bundle load");
 
     let mut conf = yunta_sandbox::confinement::Confinement {
         tree: repo.clone(),
@@ -618,20 +587,35 @@ async fn network_ca_bundle_stages_0444_and_sets_all_seven_tls_env_vars() {
         denied_loopback_ports: Vec::new(),
         pinned_loopback: Vec::new(),
         readonly_file_overlays: Vec::new(),
+        replaceable: Vec::new(),
         session_dir: Some(sess.clone()),
         cache_templates: None,
         marker_dir: None,
         external: false,
         helper_binary: None,
     };
-    apply_ca_bundle_to_confinement(&staged, &mut conf);
-    assert!(conf.protected.contains(&staged.corp_ca_path));
-    assert!(conf.protected.contains(&staged.combined_bundle_path));
-    assert!(!conf.readable.contains(&staged.corp_ca_path));
-    assert!(!conf.readable.contains(&staged.combined_bundle_path));
+    bundle
+        .stage(&sess, &mut conf)
+        .await
+        .expect("CA bundle staging");
+    let corp_ca_path = sess.join("corp-ca.pem");
+    let combined_bundle_path = sess.join("ca-bundle.pem");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        for staged in [&corp_ca_path, &combined_bundle_path] {
+            let mode = std::fs::metadata(staged).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o444);
+        }
+    }
+    assert!(conf.protected.contains(&corp_ca_path));
+    assert!(conf.protected.contains(&combined_bundle_path));
+    assert!(!conf.readable.contains(&corp_ca_path));
+    assert!(!conf.readable.contains(&combined_bundle_path));
     assert_eq!(
         conf.env.get("NODE_EXTRA_CA_CERTS").map(String::as_str),
-        Some(staged.corp_ca_path.to_string_lossy().as_ref())
+        Some(corp_ca_path.to_string_lossy().as_ref())
     );
     for var in [
         "SSL_CERT_FILE",
@@ -643,671 +627,426 @@ async fn network_ca_bundle_stages_0444_and_sets_all_seven_tls_env_vars() {
     ] {
         assert_eq!(
             conf.env.get(var).map(String::as_str),
-            Some(staged.combined_bundle_path.to_string_lossy().as_ref()),
+            Some(combined_bundle_path.to_string_lossy().as_ref()),
             "missing TLS env var {var}"
         );
     }
 }
 
-#[tokio::test]
-async fn audited_environment_refresh_on_retry_and_resume_preserves_frozen_project_contract() {
-    use yunta_domain::event::{
-        Actor, DecisionKind, DecisionOption, EventBody, StopReason, Surface,
-    };
-    use yunta_domain::fold::{fold, RunState};
-    use yunta_domain::id::{DecisionId, Digest, NodePath, OptionId, RunnerName};
-    use yunta_domain::policy::{NetworkCeiling, OrgPolicy};
-    use yunta_protocol::methods::{DecisionResolveParams, DecisionSubmission, RunResumeParams};
-    use yunta_store::traits::BlobStore as _;
+/// A self-signed root certificate named `name`, in PEM.
+fn root_pem(name: &str) -> String {
+    let mut params = rcgen::CertificateParams::new(vec![name.to_string()]).unwrap();
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    params
+        .self_signed(&rcgen::KeyPair::generate().unwrap())
+        .unwrap()
+        .pem()
+}
 
-    let fold_run = |engine: &Engine, run_id: &RunId| -> RunState {
-        engine
-            .events_for_run(run_id)
-            .unwrap()
-            .iter()
-            .fold(RunState::default(), fold)
-    };
+/// A repository whose `demo` workflow waits at a gate, then runs the project command `check`,
+/// which reads the secret `APP_TOKEN` through an egress proxy for `example.com`. Its `outer`
+/// workflow does the same through a call to `demo`.
+struct HostConfigRepo {
+    td: TempDir,
+    repo: std::path::PathBuf,
+    person: std::path::PathBuf,
+    data: std::path::PathBuf,
+}
 
-    let td = TempDir::new().unwrap();
-    let repo = td.path().join("repo");
-    let person = td.path().join("person");
-    let data = td.path().join("data");
-    let scratch = td.path().join("git-scratch");
-    let ca_dir = td.path().join("certs");
-    std::fs::create_dir_all(repo.join(".yunta/workflows")).unwrap();
-    std::fs::create_dir_all(&person).unwrap();
-    std::fs::create_dir_all(&data).unwrap();
-    std::fs::create_dir_all(&scratch).unwrap();
-    std::fs::create_dir_all(&ca_dir).unwrap();
-
-    let ca_a = ca_dir.join("corp-a.pem");
-    let ca_b = ca_dir.join("corp-b.pem");
-    std::fs::write(
-        &ca_a,
-        "-----BEGIN CERTIFICATE-----\nCERTA\n-----END CERTIFICATE-----\n",
-    )
-    .unwrap();
-    std::fs::write(
-        &ca_b,
-        "-----BEGIN CERTIFICATE-----\nCERTB\n-----END CERTIFICATE-----\n",
-    )
-    .unwrap();
-
-    // Organization layer sets initial CA bundle, proxy (with credentials), and host allowlist.
-    std::fs::write(
-        data.join("org-config.yaml"),
-        format!(
-            "version: 1\nnetwork:\n  ca_bundle: \"{}\"\n  upstream_proxy: \"http://svc:secret@proxy.corp:8080\"\n  hosts:\n    - \"api.allowed.example\"\n    - \"blocked.corp.example\"\nsecrets:\n  APP_TOKEN:\n    env: APP_TOKEN\n",
-            ca_a.display()
-        ),
-    )
-    .unwrap();
-
-    // Project config pins limits, paths_deny, runners, and narrow network.hosts.
-    let initial_project_yaml = concat!(
-        "version: 1\n",
-        "limits:\n",
-        "  visits: 4\n",
-        "commands:\n",
-        "  ok: \"true\"\n",
-        "runners:\n",
-        "  dev:\n",
-        "    provider: claude\n",
-        "permissions:\n",
-        "  paths:\n",
-        "    deny:\n",
-        "      - \"secrets/**\"\n",
-        "network:\n",
-        "  hosts:\n",
-        "    - \"api.allowed.example\"\n",
-    );
-    std::fs::write(repo.join(".yunta/config.yaml"), initial_project_yaml).unwrap();
-    std::fs::write(
-        repo.join(".yunta/workflows/demo.yaml"),
-        concat!(
-            "version: 1\n",
-            "defaults:\n",
-            "  on_failure: { \"*\": ask }\n",
-            "nodes:\n",
-            "  entry:\n",
-            "    kind: gate\n",
-            "    options:\n",
-            "      - id: go\n",
-            "        label: Go\n",
-            "  step:\n",
-            "    kind: command\n",
-            "    after: [entry]\n",
-            "    run: ok\n",
-            "    secrets: [APP_TOKEN]\n",
-            "  sub:\n",
-            "    kind: call\n",
-            "    after: [step]\n",
-            "    workflow: child\n",
-        ),
-    )
-    .unwrap();
-    std::fs::write(
-        repo.join(".yunta/workflows/child.yaml"),
-        concat!(
-            "version: 1\n",
-            "defaults:\n",
-            "  on_failure: { \"*\": ask }\n",
-            "nodes:\n",
-            "  work:\n",
-            "    kind: agent\n",
-            "    runner: dev\n",
-            "    prompt: \"hi\"\n",
-            "    secrets: [APP_TOKEN]\n",
-            "  approve:\n",
-            "    kind: gate\n",
-            "    after: [work]\n",
-            "    shows: [findings]\n",
-            "    options:\n",
-            "      - id: ok\n",
-            "        label: OK\n",
-        ),
-    )
-    .unwrap();
-    init_git_repo(&repo, &scratch);
-
-    let engine = Engine::open(
-        repo.clone(),
-        person.clone(),
-        data.clone(),
-        Arc::new(InMemoryForge::new()),
-        fixed_clock(),
-        false,
-    )
-    .unwrap();
-
-    // Start a run and confirm `project_config_blob` is stored, referenced in object_refs, and survives GC.
-    let started = engine
-        .start_run(
-            &RunRequest {
-                workflow: "demo".to_string(),
-                request: Some("refresh test".to_string()),
-                ..Default::default()
-            },
-            Actor::person("alice", Surface::Cli),
-        )
-        .await
-        .unwrap();
-    let run_id = started.id.clone();
-
-    let initial_events = engine.events_for_run(&run_id).unwrap();
-    let proj_digest = match &initial_events[0].body {
-        EventBody::RunCreated {
-            project_config_blob,
-            ..
-        } => project_config_blob
-            .clone()
-            .expect("RunCreated must persist project_config_blob"),
-        other => panic!("expected RunCreated, got {other:?}"),
-    };
-    assert_eq!(
-        engine.blobs().get(&proj_digest).unwrap(),
-        initial_project_yaml.as_bytes()
-    );
-    let _gc = engine.gc(false).unwrap();
-    assert!(
-        engine.blobs().get(&proj_digest).is_ok(),
-        "project_config_blob must survive daemon GC via object_refs"
-    );
-
-    // Pause the run so we can test no-op resume first (zero spurious RunEnvironmentRefreshed).
-    engine
-        .stop_run(&run_id, Actor::person("alice", Surface::Cli))
-        .await
-        .unwrap();
-    engine
-        .resume_run(
-            &RunResumeParams {
-                run_id: run_id.clone(),
-                runner_override: None,
-                grant_tokens: None,
-                delegated_actor: None,
-            },
-            Actor::person("alice", Surface::Cli),
-        )
-        .await
-        .unwrap();
-    assert!(
-        !engine
-            .events_for_run(&run_id)
-            .unwrap()
-            .iter()
-            .any(|ev| matches!(ev.body, EventBody::RunEnvironmentRefreshed { .. })),
-        "untouched host config must emit zero spurious RunEnvironmentRefreshed events"
-    );
-
-    // Mutate project `.yunta/config.yaml` hostilely (trying to raise visits, widen paths_deny,
-    // and add evil.example to network.hosts) AND update trusted org-config.yaml CA bundle.
-    std::fs::write(
-        repo.join(".yunta/config.yaml"),
-        concat!(
-            "version: 1\n",
-            "limits:\n",
-            "  visits: 99\n",
-            "runners:\n",
-            "  dev:\n",
-            "    provider: claude\n",
-            "permissions:\n",
-            "  paths:\n",
-            "    deny: []\n",
-            "network:\n",
-            "  hosts:\n",
-            "    - \"evil.example\"\n",
-        ),
-    )
-    .unwrap();
-    std::fs::write(
-        data.join("org-config.yaml"),
-        format!(
-            "version: 1\nnetwork:\n  ca_bundle: \"{}\"\n  upstream_proxy: \"http://svc:rotated@proxy.corp:8080\"\n  hosts:\n    - \"api.allowed.example\"\n    - \"blocked.corp.example\"\nsecrets:\n  APP_TOKEN:\n    env: APP_TOKEN\n",
-            ca_b.display()
-        ),
-    )
-    .unwrap();
-
-    // Activate an OrgPolicy clamping `blocked.corp.example` and tightening `max_tokens_per_run`
-    // and `permissions_paths_deny` (frozen limits and paths_deny must stay untouched, while
-    // refreshed network.hosts must respect org policy).
-    let org_pol = OrgPolicy {
-        network_ceiling: NetworkCeiling::Allowlist,
-        network_hosts_deny: vec!["blocked.corp.example".to_string()],
-        max_tokens_per_run: Some(1000),
-        permissions_paths_deny: vec!["org-only/**".to_string()],
-        ..Default::default()
-    };
-    engine.set_active_policy(Some(org_pol));
-
-    // Stop and resume: validate_resume_run + resume_run must emit RunEnvironmentRefreshed before RunResumed.
-    engine
-        .stop_run(&run_id, Actor::person("alice", Surface::Cli))
-        .await
-        .unwrap();
-    engine
-        .validate_resume_run(&RunResumeParams {
-            run_id: run_id.clone(),
-            runner_override: None,
-            grant_tokens: None,
-            delegated_actor: None,
-        })
-        .unwrap();
-    engine
-        .resume_run(
-            &RunResumeParams {
-                run_id: run_id.clone(),
-                runner_override: None,
-                grant_tokens: None,
-                delegated_actor: None,
-            },
-            Actor::person("alice", Surface::Cli),
-        )
-        .await
-        .unwrap();
-
-    let events_after_resume = engine.events_for_run(&run_id).unwrap();
-    let refresh_pos = events_after_resume
-        .iter()
-        .position(|ev| matches!(ev.body, EventBody::RunEnvironmentRefreshed { .. }))
-        .expect("resume must emit RunEnvironmentRefreshed");
-    let resume_pos = events_after_resume
-        .iter()
-        .rposition(|ev| matches!(ev.body, EventBody::RunResumed { .. }))
-        .expect("RunResumed must be recorded");
-    assert!(
-        refresh_pos < resume_pos,
-        "RunEnvironmentRefreshed must precede RunResumed"
-    );
-
-    let folded = fold_run(&engine, &run_id);
-    assert_eq!(
-        folded.config.network_ca_bundle.as_deref(),
-        Some(ca_b.to_string_lossy().as_ref())
-    );
-    // Live hostile edits to `.yunta/config.yaml` must be completely ignored.
-    assert_eq!(folded.config.limits.visits, 4);
-    assert_eq!(
-        folded.config.permissions.paths_deny,
-        vec!["secrets/**".to_string()]
-    );
-    assert!(!folded
-        .config
-        .network_hosts
-        .contains(&"evil.example".to_string()));
-    assert!(!folded
-        .config
-        .network_hosts
-        .contains(&"blocked.corp.example".to_string()));
-    assert!(folded
-        .config
-        .network_hosts
-        .contains(&"api.allowed.example".to_string()));
-    // Credentials in upstream_proxy must remain redacted in the event log.
-    assert_eq!(
-        folded.config.upstream_proxy.as_deref(),
-        Some("http://proxy.corp:8080/")
-    );
-
-    // Removing a secret referenced by the frozen workflow must be refused before persistence!
-    std::fs::write(
-        data.join("org-config.yaml"),
-        format!(
-            "version: 1\nnetwork:\n  ca_bundle: \"{}\"\n",
-            ca_a.display()
-        ),
-    )
-    .unwrap();
-    engine
-        .stop_run(&run_id, Actor::person("alice", Surface::Cli))
-        .await
-        .unwrap();
-    let err = engine
-        .validate_resume_run(&RunResumeParams {
-            run_id: run_id.clone(),
-            runner_override: None,
-            grant_tokens: None,
-            delegated_actor: None,
-        })
-        .expect_err("removing referenced secret APP_TOKEN must fail check_workflow before refresh");
-    assert_eq!(err.rule.as_deref(), Some("workflow_check"));
-
-    // Restore APP_TOKEN, clear network.ca_bundle, and test DecisionKind::Failure Retry refresh!
-    std::fs::write(
-        data.join("org-config.yaml"),
-        "version: 1\nsecrets:\n  APP_TOKEN:\n    env: APP_TOKEN\n",
-    )
-    .unwrap();
-    engine
-        .resume_run(
-            &RunResumeParams {
-                run_id: run_id.clone(),
-                runner_override: None,
-                grant_tokens: None,
-                delegated_actor: None,
-            },
-            Actor::person("alice", Surface::Cli),
-        )
-        .await
-        .unwrap();
-    assert_eq!(fold_run(&engine, &run_id).config.network_ca_bundle, None);
-
-    // Open a Failure decision on node `step`, update trusted CA bundle to ca_a, and resolve with `retry`.
-    let fail_dec_id = DecisionId::from_parts(1_760_000_000_001, 42);
-    let step_path = NodePath::parse("step").unwrap();
-    let cur_state = fold_run(&engine, &run_id);
-    engine
-        .store_arc()
-        .append_decision_batch(
-            &run_id,
-            cur_state.last_seq,
-            Timestamp::from_millis(1_760_000_000_001),
-            vec![(
-                Actor::engine(),
-                EventBody::DecisionOpened {
-                    decision: fail_dec_id.clone(),
-                    decision_kind: DecisionKind::Failure,
-                    node: step_path.clone(),
-                    menu: vec![
-                        DecisionOption {
-                            id: OptionId::parse("retry").unwrap(),
-                            label: "Retry".to_string(),
-                            offered: true,
-                            withheld_reason: None,
-                            to: Some(step_path.clone()),
-                        },
-                        DecisionOption {
-                            id: OptionId::parse("stop").unwrap(),
-                            label: "Stop".to_string(),
-                            offered: true,
-                            withheld_reason: None,
-                            to: None,
-                        },
-                    ],
-                    commit: None,
-                    expires_at: None,
-                    parked_session: None,
-                    discarded_auto: None,
-                    allowed_approvers: Some(Vec::new()),
-                },
-            )],
-            None,
-            None,
-            None,
+impl HostConfigRepo {
+    fn new(check_cmd: &str) -> Self {
+        let td = TempDir::new().unwrap();
+        let repo = td.path().join("repo");
+        let person = td.path().join("person");
+        let data = td.path().join("data");
+        let scratch = td.path().join("git-scratch");
+        for dir in [&repo.join(".yunta/workflows"), &person, &data, &scratch] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(
+            repo.join(".yunta/config.yaml"),
+            format!(
+                "version: 1\ncommands:\n  check:\n    cmd: '{check_cmd}'\n    secrets: [APP_TOKEN]\n    network: [example.com]\n"
+            ),
         )
         .unwrap();
-
-    std::fs::write(
-        data.join("org-config.yaml"),
-        format!(
-            "version: 1\nnetwork:\n  ca_bundle: \"{}\"\nsecrets:\n  APP_TOKEN:\n    env: APP_TOKEN\n",
-            ca_a.display()
-        ),
-    )
-    .unwrap();
-    engine
-        .commit_decision(
-            &DecisionSubmission::scoped(DecisionResolveParams {
-                run_id: run_id.clone(),
-                decision_id: fail_dec_id,
-                option: OptionId::parse("retry").unwrap(),
-                text: None,
-                answers: BTreeMap::new(),
-                delegated_actor: None,
-                expected_revision: None,
-            }),
-            Actor::person("alice", Surface::Cli),
-            &[],
-            None,
+        std::fs::write(
+            repo.join(".yunta/workflows/demo.yaml"),
+            concat!(
+                "version: 1\n",
+                "defaults:\n",
+                "  on_failure: { \"*\": ask }\n",
+                "nodes:\n",
+                "  entry:\n",
+                "    kind: gate\n",
+                "    options:\n",
+                "      - id: go\n",
+                "        label: Go\n",
+                "  step:\n",
+                "    kind: command\n",
+                "    after: [entry]\n",
+                "    run: check\n",
+            ),
         )
         .unwrap();
-
-    let post_retry_events = engine.events_for_run(&run_id).unwrap();
-    let last_refresh_pos = post_retry_events
-        .iter()
-        .rposition(|ev| matches!(ev.body, EventBody::RunEnvironmentRefreshed { .. }))
-        .expect("failure retry must emit RunEnvironmentRefreshed");
-    let last_route_pos = post_retry_events
-        .iter()
-        .rposition(|ev| matches!(ev.body, EventBody::NodeRouted { .. }))
-        .expect("failure retry must emit NodeRouted");
-    assert!(
-        last_refresh_pos < last_route_pos,
-        "RunEnvironmentRefreshed must precede NodeRouted"
-    );
-    assert_eq!(
-        fold_run(&engine, &run_id)
-            .config
-            .network_ca_bundle
-            .as_deref(),
-        Some(ca_a.to_string_lossy().as_ref())
-    );
-
-    // `checked_workflow_for_run` cache must stay coherent after refresh.
-    assert!(engine.workflow_for_run(&run_id).is_some());
-
-    // Test active `kind: call` frame validation: inject a CallEntered frame requiring `CHILD_ONLY_SECRET`,
-    // then verify refreshing with a config lacking `CHILD_ONLY_SECRET` fails cleanly.
-    let child_src = concat!(
-        "version: 1\n",
-        "defaults:\n",
-        "  on_failure: { \"*\": ask }\n",
-        "nodes:\n",
-        "  work:\n",
-        "    kind: command\n",
-        "    run: ok\n",
-        "    secrets: [CHILD_ONLY_SECRET]\n",
-    );
-    let child_digest = engine.blobs().put(child_src.as_bytes(), 1_048_576).unwrap();
-    let call_path = NodePath::parse("sub").unwrap();
-    let st_before_call = fold_run(&engine, &run_id);
-    engine
-        .store_arc()
-        .append_decision_batch(
-            &run_id,
-            st_before_call.last_seq,
-            Timestamp::from_millis(1_760_000_000_002),
-            vec![
-                (
-                    Actor::engine(),
-                    EventBody::CallEntered {
-                        node: call_path,
-                        visit: 1,
-                        workflow: yunta_domain::id::WorkflowName::parse("child").unwrap(),
-                        workflow_digest: child_digest,
-                        workflow_pack: None,
-                        workflow_pack_digest: None,
-                        inputs: BTreeMap::new(),
-                        given_gates: BTreeMap::new(),
-                        call_depth: 1,
-                        input_documents: BTreeMap::new(),
-                        prompt_files: BTreeMap::new(),
-                    },
-                ),
-                (
-                    Actor::engine(),
-                    EventBody::RunStopped {
-                        reason: StopReason::Person,
-                    },
-                ),
-            ],
-            None,
-            None,
-            None,
+        std::fs::write(
+            repo.join(".yunta/workflows/outer.yaml"),
+            concat!(
+                "version: 1\n",
+                "defaults:\n",
+                "  on_failure: { \"*\": ask }\n",
+                "nodes:\n",
+                "  sub:\n",
+                "    kind: call\n",
+                "    workflow: demo\n",
+            ),
         )
         .unwrap();
-    std::fs::write(
-        data.join("org-config.yaml"),
-        format!(
-            "version: 1\nnetwork:\n  ca_bundle: \"{}\"\nsecrets:\n  APP_TOKEN:\n    env: APP_TOKEN\n",
-            ca_b.display()
-        ),
-    )
-    .unwrap();
-    let call_err = engine
-        .validate_resume_run(&RunResumeParams {
-            run_id: run_id.clone(),
-            runner_override: None,
-            grant_tokens: None,
-            delegated_actor: None,
-        })
-        .expect_err("missing secret in active kind: call frame must fail refresh validation");
-    assert_eq!(call_err.rule.as_deref(), Some("workflow_check"));
-
-    // Now supply CHILD_ONLY_SECRET too AND corrupt/remove `project_config_blob` on disk to prove
-    // conservative pre-upgrade fallback works cleanly without failing resume!
-    std::fs::write(
-        data.join("org-config.yaml"),
-        format!(
-            "version: 1\nnetwork:\n  ca_bundle: \"{}\"\nsecrets:\n  APP_TOKEN:\n    env: APP_TOKEN\n  CHILD_ONLY_SECRET:\n    env: CHILD_ONLY_SECRET\n",
-            ca_b.display()
-        ),
-    )
-    .unwrap();
-    let blob_path = data
-        .join("objects")
-        .join(&proj_digest.hex()[..2])
-        .join(proj_digest.hex());
-    if blob_path.exists() {
-        std::fs::write(&blob_path, b"not: [valid: yaml").unwrap();
+        init_git_repo(&repo, &scratch);
+        Self {
+            td,
+            repo,
+            person,
+            data,
+        }
     }
-    engine
-        .resume_run(
-            &RunResumeParams {
-                run_id: run_id.clone(),
-                runner_override: Some(RunnerName::parse("dev").unwrap()),
-                grant_tokens: None,
-                delegated_actor: None,
-            },
-            Actor::person("alice", Surface::Cli),
-        )
-        .await
-        .expect("corrupt project_config_blob falls back cleanly to conservative host refresh");
-    assert_eq!(
-        fold_run(&engine, &run_id)
-            .config
-            .network_ca_bundle
-            .as_deref(),
-        Some(ca_b.to_string_lossy().as_ref())
-    );
-    assert!(Digest::of_bytes(initial_project_yaml.as_bytes()) == proj_digest);
 
-    // Finish a real run that undergoes RunEnvironmentRefreshed and prove `run.verify` is green!
-    let repo2 = td.path().join("repo2");
-    let scratch2 = td.path().join("git-scratch2");
-    std::fs::create_dir_all(repo2.join(".yunta/workflows")).unwrap();
-    std::fs::create_dir_all(&scratch2).unwrap();
-    // Absence of `.yunta/config.yaml` records an empty `project_config_blob`.
-    std::fs::write(
-        repo2.join(".yunta/workflows/simple.yaml"),
-        concat!(
-            "version: 1\n",
-            "defaults:\n",
-            "  on_failure: { \"*\": ask }\n",
-            "nodes:\n",
-            "  entry:\n",
-            "    kind: gate\n",
-            "    options:\n",
-            "      - id: go\n",
-            "        label: Go\n",
-        ),
-    )
-    .unwrap();
-    init_git_repo(&repo2, &scratch2);
-    let data2 = td.path().join("data2");
-    std::fs::create_dir_all(&data2).unwrap();
-    std::fs::write(
-        data2.join("org-config.yaml"),
-        format!(
-            "version: 1\nrunners:\n  dev:\n    provider: claude\nnetwork:\n  ca_bundle: \"{}\"\n",
-            ca_a.display()
-        ),
-    )
-    .unwrap();
-    let engine2 = Engine::open(
-        repo2,
-        person,
-        data2.clone(),
-        Arc::new(InMemoryForge::new()),
-        fixed_clock(),
-        false,
-    )
-    .unwrap();
-    let run2 = engine2
-        .start_run(
-            &RunRequest {
-                workflow: "simple".to_string(),
-                request: Some("verify after refresh".to_string()),
-                ..Default::default()
-            },
-            Actor::person("alice", Surface::Cli),
-        )
-        .await
-        .unwrap();
-    let ev2 = engine2.events_for_run(&run2.id).unwrap();
-    let empty_blob_digest = match &ev2[0].body {
-        EventBody::RunCreated {
-            project_config_blob,
-            ..
-        } => project_config_blob
-            .clone()
-            .expect("absent .yunta/config.yaml still records empty project_config_blob"),
-        other => panic!("expected RunCreated, got {other:?}"),
-    };
-    assert!(
-        engine2.blobs().get(&empty_blob_digest).unwrap().is_empty(),
-        "absent .yunta/config.yaml must persist empty bytes"
-    );
+    /// Writes `body` to a file under the temporary directory and returns its path.
+    fn file(&self, name: &str, body: &str) -> String {
+        let path = self.td.path().join(name);
+        std::fs::write(&path, body).unwrap();
+        path.to_string_lossy().into_owned()
+    }
 
-    engine2
-        .stop_run(&run2.id, Actor::person("alice", Surface::Cli))
-        .await
-        .unwrap();
-    std::fs::write(
-        data2.join("org-config.yaml"),
-        format!(
-            "version: 1\nrunners:\n  dev:\n    provider: claude\nnetwork:\n  ca_bundle: \"{}\"\n",
-            ca_b.display()
-        ),
-    )
-    .unwrap();
-    engine2
-        .resume_run(
-            &RunResumeParams {
-                run_id: run2.id.clone(),
-                runner_override: None,
-                grant_tokens: None,
-                delegated_actor: None,
-            },
-            Actor::person("alice", Surface::Cli),
+    fn org_layer(&self, yaml: &str) {
+        std::fs::write(self.data.join("org-config.yaml"), yaml).unwrap();
+    }
+
+    fn person_layer(&self, yaml: &str) {
+        std::fs::write(self.person.join("config.yaml"), yaml).unwrap();
+    }
+
+    fn engine(&self) -> Engine {
+        Engine::open(
+            self.repo.clone(),
+            self.person.clone(),
+            self.data.clone(),
+            Arc::new(InMemoryForge::new()),
+            fixed_clock(),
+            true,
         )
-        .await
-        .unwrap();
-    let open_dec_id = fold_run(&engine2, &run2.id)
+        .unwrap()
+    }
+}
+
+fn run_created_bytes(engine: &Engine, run_id: &RunId) -> Vec<u8> {
+    let events = engine.events_for_run(run_id).unwrap();
+    assert!(matches!(
+        events[0].body,
+        yunta_domain::event::EventBody::RunCreated { .. }
+    ));
+    serde_json::to_vec(&events[0]).unwrap()
+}
+
+async fn pass_gate(
+    engine: &Engine,
+    run_id: &RunId,
+) -> Result<yunta_protocol::views::RunView, yunta_protocol::error::ProtocolError> {
+    let state = engine.fold_run_state(run_id).unwrap();
+    let decision_id = state
         .open_decisions
         .keys()
         .next()
         .cloned()
         .expect("entry gate open");
-    engine2
+    engine
         .resolve_decision(
-            &DecisionResolveParams {
-                run_id: run2.id.clone(),
-                decision_id: open_dec_id,
-                option: OptionId::parse("go").unwrap(),
+            &yunta_protocol::methods::DecisionResolveParams {
+                run_id: run_id.clone(),
+                decision_id,
+                option: yunta_domain::id::OptionId::parse("go").unwrap(),
                 text: None,
                 answers: BTreeMap::new(),
                 delegated_actor: None,
                 expected_revision: None,
             },
+            yunta_domain::event::Actor::person("alice", yunta_domain::event::Surface::Cli),
+        )
+        .await
+}
+
+fn resume_params(run_id: &RunId) -> yunta_protocol::methods::RunResumeParams {
+    yunta_protocol::methods::RunResumeParams {
+        run_id: run_id.clone(),
+        runner_override: None,
+        grant_tokens: None,
+        delegated_actor: None,
+    }
+}
+
+/// Reached by: `crates/engine/src/exec_loop/judge.rs`, `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/exec_loop/closing.rs`, `crates/engine/src/exec_loop/tasks.rs`, `crates/engine/src/environments.rs`
+#[tokio::test]
+async fn a_resumed_run_launches_with_the_trusted_layers_it_finds_and_keeps_its_run_created() {
+    use yunta_domain::event::{Actor, RunStatus, Surface};
+
+    let pem_b = root_pem("corp-b");
+    // A base64 line of the certificate body: shell-safe unquoted inside the YAML-quoted command.
+    let marker_b = pem_b.lines().nth(1).unwrap().to_string();
+    let fx = HostConfigRepo::new(&format!(
+        r#"test "$APP_TOKEN" = rotated && grep -qF {marker_b} "$NODE_EXTRA_CA_CERTS""#
+    ));
+    let token_a = fx.file("token-a", "original");
+    let token_b = fx.file("token-b", "rotated");
+    let ca_a = fx.file("corp-a.pem", &root_pem("corp-a"));
+    let ca_b = fx.file("corp-b.pem", &pem_b);
+    fx.org_layer(&format!(
+        "version: 1\nnetwork:\n  ca_bundle: \"{ca_a}\"\n  upstream_proxy: \"http://svc:secret@proxy.corp:8080\"\nsecrets:\n  APP_TOKEN: {{ file: \"{token_a}\" }}\n"
+    ));
+    let engine = fx.engine();
+    let run = engine
+        .start_run(
+            &RunRequest {
+                workflow: "demo".into(),
+                ..Default::default()
+            },
             Actor::person("alice", Surface::Cli),
         )
         .await
         .unwrap();
-    let verify2 = engine2.verify_run(&run2.id).unwrap();
+    let created = run_created_bytes(&engine, &run.id);
+    let created_text = String::from_utf8(created.clone()).unwrap();
+    for host_value in [&token_a, &ca_a, "proxy.corp"] {
+        assert!(
+            !created_text.contains(host_value),
+            "run_created must freeze no host value, found `{host_value}` in {created_text}"
+        );
+    }
+    let project_blob = engine
+        .fold_run_state(&run.id)
+        .unwrap()
+        .project_config_blob
+        .expect("the run records the project file it started with");
+    engine.gc(false).unwrap();
     assert!(
-        verify2.ok,
-        "run.verify must pass with a verified receipt after RunEnvironmentRefreshed: {verify2:?}"
+        engine.blobs().get(&project_blob).is_ok(),
+        "the project file a run started with survives GC, because every launch reads it"
     );
+
+    engine
+        .stop_run(&run.id, Actor::person("alice", Surface::Cli))
+        .await
+        .unwrap();
+    // The trusted layer rotates the secret source, the CA bundle and the proxy credential.
+    fx.org_layer(&format!(
+        "version: 1\nnetwork:\n  ca_bundle: \"{ca_b}\"\n  upstream_proxy: \"http://svc:rotated@proxy.corp:8080\"\nsecrets:\n  APP_TOKEN: {{ file: \"{token_b}\" }}\n"
+    ));
+    // A live project file the run did not start with changes nothing, even when it no longer parses.
+    std::fs::write(
+        fx.repo.join(".yunta/config.yaml"),
+        "version: 1\ncommands: [",
+    )
+    .unwrap();
+    engine.validate_resume_run(&resume_params(&run.id)).unwrap();
+    engine
+        .resume_run(
+            &resume_params(&run.id),
+            Actor::person("alice", Surface::Cli),
+        )
+        .await
+        .unwrap();
+    let view = pass_gate(&engine, &run.id).await.unwrap();
+    let events = engine.events_for_run(&run.id).unwrap();
+    assert_eq!(
+        view.status,
+        RunStatus::Finished,
+        "the command must launch with the rotated secret source and CA bundle: {events:#?}"
+    );
+    assert_eq!(
+        run_created_bytes(&engine, &run.id),
+        created,
+        "run_created stays byte-identical across launches that read a changed host config"
+    );
+}
+
+/// Reached by: `crates/engine/src/exec_loop/judge.rs`, `crates/engine/src/engine.rs`
+#[tokio::test]
+async fn a_host_config_broken_after_start_fails_the_next_launch_with_its_diagnostic() {
+    use yunta_domain::event::{Actor, RunStatus, StopReason, Surface};
+
+    let fx = HostConfigRepo::new(r#"test "$APP_TOKEN" = original"#);
+    let token = fx.file("token", "original");
+    let org_yaml = format!("version: 1\nsecrets:\n  APP_TOKEN: {{ file: \"{token}\" }}\n");
+    fx.org_layer(&org_yaml);
+    let engine = fx.engine();
+    let run = engine
+        .start_run(
+            &RunRequest {
+                workflow: "demo".into(),
+                ..Default::default()
+            },
+            Actor::person("alice", Surface::Cli),
+        )
+        .await
+        .unwrap();
+    let created = run_created_bytes(&engine, &run.id);
+
+    fx.org_layer("version: 1\nsecrets: [\n");
+    let err = pass_gate(&engine, &run.id)
+        .await
+        .expect_err("a launch whose host config does not resolve must fail");
+    assert_eq!(err.rule.as_deref(), Some("config_invalid"), "{err:?}");
+    assert!(err.fix.contains("org-config.yaml"), "{}", err.fix);
+    let state = engine.fold_run_state(&run.id).unwrap();
+    assert_eq!(state.status, RunStatus::Stopped);
+    assert_eq!(
+        state.stop_reason,
+        Some(StopReason::EngineFault {
+            fault_id: "config_invalid".into()
+        })
+    );
+    let resume_err = engine
+        .validate_resume_run(&resume_params(&run.id))
+        .expect_err("resume reports the same diagnostic before it launches anything");
+    assert_eq!(resume_err.rule.as_deref(), Some("config_invalid"));
+
+    fx.org_layer(&org_yaml);
+    let view = engine
+        .resume_run(
+            &resume_params(&run.id),
+            Actor::person("alice", Surface::Cli),
+        )
+        .await
+        .unwrap();
+    let events = engine.events_for_run(&run.id).unwrap();
+    assert_eq!(view.status, RunStatus::Finished, "{events:#?}");
+    assert_eq!(run_created_bytes(&engine, &run.id), created);
+}
+
+/// Reached by: `crates/engine/src/exec_loop/confinement.rs`, `crates/engine/src/exec_loop/judge.rs`, `crates/engine/src/exec_loop/session.rs`
+#[tokio::test]
+async fn a_secret_the_host_config_stops_giving_fails_the_launch_that_declares_it() {
+    use yunta_domain::event::{Actor, RunStatus, StopReason, Surface};
+
+    #[derive(Clone, Copy, Debug)]
+    enum Loss {
+        /// The trusted layer no longer declares the name.
+        Undeclared,
+        /// The trusted layer points the name at a source that gives no value.
+        NoValue,
+    }
+
+    // `outer` reaches the command through a call, so the secret belongs to an active call frame.
+    for (workflow, loss) in [
+        ("demo", Loss::Undeclared),
+        ("demo", Loss::NoValue),
+        ("outer", Loss::Undeclared),
+    ] {
+        let fx = HostConfigRepo::new(r#"test "$APP_TOKEN" = original"#);
+        let token = fx.file("token", "original");
+        let org_yaml = format!("version: 1\nsecrets:\n  APP_TOKEN: {{ file: \"{token}\" }}\n");
+        fx.org_layer(&org_yaml);
+        let engine = fx.engine();
+        let run = engine
+            .start_run(
+                &RunRequest {
+                    workflow: workflow.into(),
+                    ..Default::default()
+                },
+                Actor::person("alice", Surface::Cli),
+            )
+            .await
+            .unwrap();
+
+        let (lost_yaml, why) = match loss {
+            Loss::Undeclared => ("version: 1\n".to_string(), "is not declared"),
+            Loss::NoValue => (
+                format!(
+                    "version: 1\nsecrets:\n  APP_TOKEN: {{ file: \"{}\" }}\n",
+                    fx.td.path().join("absent-token").display()
+                ),
+                "gives no value",
+            ),
+        };
+        fx.org_layer(&lost_yaml);
+        let err = pass_gate(&engine, &run.id)
+            .await
+            .expect_err("a launch must not start without a secret it declares");
+        assert_eq!(
+            err.rule.as_deref(),
+            Some("secret_unavailable"),
+            "{workflow} {loss:?}: {err:?}"
+        );
+        assert!(
+            err.fix.contains("`APP_TOKEN`") && err.fix.contains(why),
+            "{workflow} {loss:?}: {}",
+            err.fix
+        );
+        let state = engine.fold_run_state(&run.id).unwrap();
+        assert_eq!(state.status, RunStatus::Stopped, "{workflow} {loss:?}");
+        assert_eq!(
+            state.stop_reason,
+            Some(StopReason::EngineFault {
+                fault_id: "secret_unavailable".into()
+            }),
+            "{workflow} {loss:?}"
+        );
+
+        fx.org_layer(&org_yaml);
+        let view = engine
+            .resume_run(
+                &resume_params(&run.id),
+                Actor::person("alice", Surface::Cli),
+            )
+            .await
+            .unwrap();
+        let events = engine.events_for_run(&run.id).unwrap();
+        assert_eq!(
+            view.status,
+            RunStatus::Finished,
+            "{workflow} {loss:?}: {events:#?}"
+        );
+    }
+}
+
+/// Reached by: `crates/engine/src/engine.rs`, `crates/server/src/dispatch.rs`
+#[tokio::test]
+async fn a_run_a_remote_caller_started_never_reads_the_person_layer() {
+    use yunta_domain::event::{Actor, EventBody, RunStatus, Surface};
+
+    for (remote, expected) in [(false, "person"), (true, "organization")] {
+        let fx = HostConfigRepo::new(&format!(r#"test "$APP_TOKEN" = {expected}"#));
+        let org_token = fx.file("org-token", "organization");
+        let person_token = fx.file("person-token", "person");
+        fx.org_layer(&format!(
+            "version: 1\nsecrets:\n  APP_TOKEN: {{ file: \"{org_token}\" }}\n"
+        ));
+        fx.person_layer(&format!(
+            "version: 1\nsecrets:\n  APP_TOKEN: {{ file: \"{person_token}\" }}\n"
+        ));
+        let engine = fx.engine();
+        let run = engine
+            .start_run_for_project_scoped(
+                &RunRequest {
+                    workflow: "demo".into(),
+                    ..Default::default()
+                },
+                None,
+                Actor::person("alice", Surface::Cli),
+                !remote,
+            )
+            .await
+            .unwrap();
+        let events = engine.events_for_run(&run.id).unwrap();
+        assert!(matches!(
+            events[0].body,
+            EventBody::RunCreated { remote_caller, .. } if remote_caller == remote
+        ));
+        let view = pass_gate(&engine, &run.id).await.unwrap();
+        let events = engine.events_for_run(&run.id).unwrap();
+        assert_eq!(
+            view.status,
+            RunStatus::Finished,
+            "remote={remote}: the command must read the `{expected}` secret source: {events:#?}"
+        );
+    }
 }

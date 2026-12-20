@@ -833,15 +833,14 @@ pub enum GatewayStatusState {
 /// Static gateway summary attached to one [`ProviderStatusView`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ProviderGatewayStatusView {
-    /// Gateway identifier (`"yunta-server"` for the built-in key-through-gateway).
-    pub id: String,
+    /// `true` for Yunta's built-in key-through-gateway; `false` for the provider's own
+    /// `providers.<id>.gateway`.
+    pub builtin: bool,
     /// Static scheme, host, and port origin when known (`None` for dynamic or invalid URLs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
     /// Network access class (`public` or `private`).
     pub access: yunta_domain::config::GatewayAccess,
-    /// Whether direct vendor egress remains enabled alongside the gateway.
-    pub direct_egress: bool,
     /// Static configuration or policy readiness state.
     pub state: GatewayStatusState,
     /// Operator diagnostic when `state` is `invalid` or `policy_denied` (sanitized remotely).
@@ -940,7 +939,6 @@ pub enum PreflightIssueKind {
     MaintenanceRequired,
     GatewayUnavailable {
         provider: String,
-        gateway: String,
     },
 }
 

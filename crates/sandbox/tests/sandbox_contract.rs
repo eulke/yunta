@@ -22,9 +22,10 @@ mod unix_contract {
     use tempfile::TempDir;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::{TcpListener, TcpStream, UnixListener};
+    use yunta_sandbox::ca_bundle::{CaBundle, CaBundleSite};
     use yunta_sandbox::confinement::{
-        wrap_command, CacheTemplates, Confinement, Network, ProxyEndpoint, ResourceLimits,
-        SandboxError,
+        wrap_command, CacheTemplates, Confinement, Network, ProxyEndpoint, ReplaceableFile,
+        ResourceLimits, SandboxBackend, SandboxError,
     };
     use yunta_sandbox::env::{build_session_env, write_session_git_config, SessionEnvSpec};
     use yunta_sandbox::probe::probe_sandbox;
@@ -75,6 +76,7 @@ mod unix_contract {
             denied_loopback_ports: Vec::new(),
             pinned_loopback: Vec::new(),
             readonly_file_overlays: Vec::new(),
+            replaceable: Vec::new(),
             session_dir: Some(session_dir.to_path_buf()),
             cache_templates: None,
             marker_dir: None,
@@ -406,6 +408,82 @@ mod unix_contract {
         .await;
         assert!(ok, "negative control read must succeed: {err}");
         assert!(out.contains("TOP-SECRET-DECOY"));
+    }
+
+    #[tokio::test]
+    async fn staged_ca_bundle_is_read_from_inside_while_the_host_bundle_stays_hidden() {
+        let root = TempDir::new().unwrap();
+        let fake_home = root.path().join("home");
+        let host_certs = root.path().join("host-certs");
+        let data = root.path().join("data");
+        let tree = root.path().join("work");
+        let sess = root.path().join("sess");
+        for dir in [&fake_home, &host_certs, &data, &tree, &sess] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let mut params = rcgen::CertificateParams::new(vec!["corp-root".to_string()]).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let root_pem = params
+            .self_signed(&rcgen::KeyPair::generate().unwrap())
+            .unwrap()
+            .pem();
+        let host_bundle = host_certs.join("corp.pem");
+        std::fs::write(&host_bundle, &root_pem).unwrap();
+        let bundle = CaBundle::load(
+            Some(&host_bundle.to_string_lossy()),
+            &CaBundleSite {
+                home: &fake_home,
+                data_dir: &data,
+                repository: &[&tree],
+                read_deny: &[],
+            },
+        )
+        .unwrap();
+
+        let mut conf = base_confinement(
+            &tree,
+            vec![tree.clone(), sess.clone()],
+            Vec::new(),
+            vec![fake_home.clone(), host_certs.clone()],
+            Vec::new(),
+            Network::None,
+            Vec::new(),
+            "contract-ca",
+            &sess,
+        );
+        bundle.stage(&sess, &mut conf).await.unwrap();
+
+        let body = root_pem.lines().nth(1).unwrap();
+        let (ok, out, err) = run_sh(
+            &conf,
+            &format!(
+                r#"for var in NODE_EXTRA_CA_CERTS SSL_CERT_FILE REQUESTS_CA_BUNDLE CURL_CA_BUNDLE GIT_SSL_CAINFO CARGO_HTTP_CAINFO CODEX_CA_CERTIFICATE; do
+                     eval "file=\${{$var}}"
+                     test -n "$file" || {{ echo "unset $var"; exit 1; }}
+                     grep -q '{body}' "$file" || {{ echo "no root in $var"; exit 1; }}
+                   done
+                   echo staged"#
+            ),
+            "contract-ca-1",
+        )
+        .await;
+        assert!(ok, "the staged bundle must be readable inside: {out} {err}");
+        assert_eq!(out.trim(), "staged");
+
+        let (ok, out, _) = run_sh(
+            &conf,
+            &format!("cat '{}'", host_bundle.display()),
+            "contract-ca-2",
+        )
+        .await;
+        assert!(!ok, "the host bundle must stay unreadable inside");
+        assert!(!out.contains(body));
+
+        let (ok, _, _) = run_sh(&conf, r#"echo planted > "$SSL_CERT_FILE""#, "contract-ca-3").await;
+        assert!(!ok, "a session must not replace its staged roots");
+        assert!(std::fs::read_to_string(sess.join("ca-bundle.pem"))
+            .unwrap()
+            .contains(body));
     }
 
     #[test]
@@ -879,6 +957,7 @@ mod unix_contract {
             denied_loopback_ports: Vec::new(),
             pinned_loopback: Vec::new(),
             readonly_file_overlays: Vec::new(),
+            replaceable: Vec::new(),
             session_dir: Some(sess.clone()),
             cache_templates: None,
             marker_dir: None,
@@ -1001,8 +1080,7 @@ mod unix_contract {
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
-    async fn seatbelt_blocks_home_metadata_probing_allows_leaf_glob_and_denies_scoped_loopback_port(
-    ) {
+    async fn seatbelt_blocks_home_metadata_probing_and_denies_scoped_loopback_port() {
         let root = TempDir::new().unwrap();
         let fake_home = root.path().join("home");
         let data_dir = fake_home.join(".yunta/data");
@@ -1026,11 +1104,7 @@ mod unix_contract {
 
         let mut conf = base_confinement(
             &tree,
-            vec![
-                tree.clone(),
-                sess.clone(),
-                fake_home.join(".claude.json.tmp.*"),
-            ],
+            vec![tree.clone(), sess.clone()],
             Vec::new(),
             vec![
                 fake_home.clone(),
@@ -1059,27 +1133,7 @@ mod unix_contract {
             "file-read-metadata under unreadable $HOME/.ssh must be denied"
         );
 
-        // 2. Writing to leaf-glob `.claude.json.tmp.*` must succeed while sibling `.bashrc` fails.
-        let tmp_target = fake_home.join(".claude.json.tmp.12345");
-        let (ok_glob, _, err_glob) = run_sh(
-            &conf,
-            &format!("printf OK > '{}'", tmp_target.display()),
-            "contract-seatbelt-hardening",
-        )
-        .await;
-        assert!(ok_glob, "leaf glob write must succeed: {err_glob}");
-        let (ok_sibling, _, _) = run_sh(
-            &conf,
-            &format!("printf BAD > '{}'", fake_home.join(".bashrc").display()),
-            "contract-seatbelt-hardening",
-        )
-        .await;
-        assert!(
-            !ok_sibling,
-            "non-matching sibling write under $HOME must fail"
-        );
-
-        // 3. `loopback_ipc` allows unblocked ephemeral ports while denying `denied_loopback_ports`.
+        // 2. `loopback_ipc` allows unblocked ephemeral ports while denying `denied_loopback_ports`.
         let (ok_blocked, _, _) = run_sh(
             &conf,
             &format!(
@@ -1105,35 +1159,7 @@ mod unix_contract {
             "unblocked loopback IPC port {allowed_port} must stay reachable: {err_allowed}"
         );
 
-        // 4. Equal-depth credential deny must beat a leaf-glob allow (`~/.cargo/*` vs `~/.cargo/credentials.toml`).
-        let cargo_dir = fake_home.join(".cargo");
-        std::fs::create_dir_all(&cargo_dir).unwrap();
-        let cargo_creds = cargo_dir.join("credentials.toml");
-        std::fs::write(&cargo_creds, "CARGO_GLOB_BYPASS_SECRET").unwrap();
-        let mut glob_conf = base_confinement(
-            &tree,
-            vec![tree.clone(), sess.clone()],
-            Vec::new(),
-            vec![fake_home.clone(), cargo_creds.clone()],
-            vec![tree.clone(), sess.clone(), cargo_dir.join("*")],
-            Network::None,
-            Vec::new(),
-            "contract-seatbelt-glob-deny",
-            &sess,
-        );
-        glob_conf.session_dir = Some(sess.clone());
-        let (_, out_creds, _) = run_sh(
-            &glob_conf,
-            &format!("cat '{}'", cargo_creds.display()),
-            "contract-seatbelt-glob-deny",
-        )
-        .await;
-        assert!(
-            !out_creds.contains("CARGO_GLOB_BYPASS_SECRET"),
-            "leaf glob allow must never override equal-depth credential deny: out={out_creds:?}"
-        );
-
-        // 5. Escaping symlink in `protected` (`tree/AGENTS.md -> <unreadable_home>/.ssh/id_ed25519`)
+        // 3. Escaping symlink in `protected` (`tree/AGENTS.md -> <unreadable_home>/.ssh/id_ed25519`)
         //    must fail closed during `wrap_command` before launching any sandboxed child.
         let ssh_dir = fake_home.join(".ssh");
         std::fs::create_dir_all(&ssh_dir).unwrap();
@@ -1168,5 +1194,173 @@ mod unix_contract {
 
         drop(blocked_listener);
         let _ = accept_allowed.await;
+    }
+
+    /// A Codex-shaped login directory: the login file, its lock, and a sibling the person's
+    /// own CLI loads, all under an unreadable home.
+    struct LoginDir {
+        _root: TempDir,
+        codex: PathBuf,
+        target: PathBuf,
+        sibling: PathBuf,
+        conf: Confinement,
+    }
+
+    fn login_dir(mark: &str) -> LoginDir {
+        let root = TempDir::new().unwrap();
+        let home = root.path().join("home");
+        let codex = home.join(".codex");
+        let tree = root.path().join("work");
+        let sess = root.path().join("sess");
+        for dir in [&codex, &tree, &sess] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let target = codex.join("auth.json");
+        let sibling = codex.join("config.toml");
+        std::fs::write(&target, "OLD_LOGIN").unwrap();
+        std::fs::write(&sibling, "PERSON_CONFIG").unwrap();
+        let mut conf = base_confinement(
+            &tree,
+            vec![tree.clone(), sess.clone(), codex.join("auth.lock")],
+            Vec::new(),
+            vec![home],
+            vec![tree.clone(), sess.clone()],
+            Network::None,
+            Vec::new(),
+            mark,
+            &sess,
+        );
+        conf.replaceable = vec![ReplaceableFile {
+            target: target.clone(),
+            temporary: codex.join(".auth-*"),
+        }];
+        conf.env
+            .insert("CODEX".into(), codex.to_str().unwrap().into());
+        conf.env
+            .insert("WORK".into(), tree.to_str().unwrap().into());
+        LoginDir {
+            _root: root,
+            codex,
+            target,
+            sibling,
+            conf,
+        }
+    }
+
+    /// The stand-in does what Codex does on a token refresh: `create_dir_all` on its home, open
+    /// `auth.lock` for writing and hold it, open the login file for writing without truncating
+    /// it, write a `.auth-*` sibling, and rename that sibling over the login file.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn replaceable_file_takes_a_renamed_sibling_and_keeps_every_other_sibling_out_of_reach() {
+        assert!(SandboxBackend::on_host(false).is_some_and(SandboxBackend::replaces_files));
+        let login = login_dir("contract-replaceable");
+
+        let (ok, out, err) = run_sh(
+            &login.conf,
+            r#"
+            set -e
+            mkdir "$CODEX" 2>/dev/null || test -d "$CODEX"
+            exec 9<>"$CODEX/auth.lock"
+            exec 8>>"$CODEX/auth.json"
+            exec 8>&-
+            tmp=$(mktemp "$CODEX/.auth-XXXXXX")
+            printf NEW_LOGIN > "$tmp"
+            mv -f "$tmp" "$CODEX/auth.json"
+            cat "$CODEX/auth.json"
+            "#,
+            "contract-replaceable",
+        )
+        .await;
+        assert!(ok, "the stand-in must replace the login file: {err}");
+        assert_eq!(out, "NEW_LOGIN", "the new login must be readable inside");
+        assert_eq!(std::fs::read_to_string(&login.target).unwrap(), "NEW_LOGIN");
+        assert!(login.codex.join("auth.lock").is_file());
+        let leftovers: Vec<_> = std::fs::read_dir(&login.codex)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with(".auth-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "the rename must consume the temporary: {leftovers:?}"
+        );
+
+        for (what, script) in [
+            (
+                "create a sibling that does not match the temporary glob",
+                r#"printf PLANTED > "$CODEX/planted.toml""#,
+            ),
+            ("read another sibling", r#"cat "$CODEX/config.toml""#),
+            (
+                "rename the temporary over another sibling",
+                r#"tmp=$(mktemp "$CODEX/.auth-XXXXXX") && printf PLANTED > "$tmp" && mv -f "$tmp" "$CODEX/config.toml""#,
+            ),
+            ("delete another sibling", r#"rm -f "$CODEX/config.toml""#),
+            (
+                "create a symbolic link at a temporary name",
+                r#"ln -s "$CODEX/config.toml" "$CODEX/.auth-link""#,
+            ),
+            (
+                "rename a symbolic link from the tree over the login file",
+                r#"ln -s "$CODEX/config.toml" "$WORK/link" && mv -f "$WORK/link" "$CODEX/auth.json""#,
+            ),
+            (
+                "create a directory at a temporary name",
+                r#"mkdir "$CODEX/.auth-dir""#,
+            ),
+        ] {
+            let (ok, out, _) = run_sh(&login.conf, script, "contract-replaceable").await;
+            assert!(!ok, "the sandbox must refuse to {what}");
+            assert!(
+                !out.contains("PERSON_CONFIG"),
+                "the sandbox must not leak the sibling while trying to {what}"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(&login.sibling).unwrap(),
+            "PERSON_CONFIG"
+        );
+        assert!(!login.codex.join("planted.toml").exists());
+        assert!(
+            std::fs::symlink_metadata(&login.target)
+                .unwrap()
+                .file_type()
+                .is_file(),
+            "the login file must stay a regular file"
+        );
+        assert_eq!(std::fs::read_to_string(&login.target).unwrap(), "NEW_LOGIN");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bubblewrap_refuses_a_replaceable_file_before_launch() {
+        assert!(!SandboxBackend::on_host(false).is_some_and(SandboxBackend::replaces_files));
+        let login = login_dir("contract-replaceable");
+        let err = wrap_command(
+            &login.conf,
+            Path::new("/bin/sh"),
+            &["-c".into(), "true".into()],
+        )
+        .expect_err("bwrap must refuse a replaceable file");
+        assert!(
+            matches!(
+                err,
+                SandboxError::ReplaceableFileUnsupported {
+                    backend: "bubblewrap",
+                    ..
+                }
+            ),
+            "expected the typed refusal, got {err:?}"
+        );
+        assert!(
+            !login.codex.join("auth.lock").exists(),
+            "nothing may launch"
+        );
+        assert_eq!(std::fs::read_to_string(&login.target).unwrap(), "OLD_LOGIN");
+        assert_eq!(
+            std::fs::read_to_string(&login.sibling).unwrap(),
+            "PERSON_CONFIG"
+        );
     }
 }

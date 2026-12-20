@@ -878,7 +878,7 @@ async fn run_ref_suffix_resolves_uniquely_and_fails_closed_on_ambiguity() {
             project: ProjectId::from_origin("test-proj"),
             workflow: WorkflowName::parse("quick").unwrap(),
             workflow_digest: wf_digest.clone(),
-            config: Box::new((*cfg).clone()),
+            config: Box::new(cfg.run.clone()),
             base_sha: "abc1234".into(),
             inputs: BTreeMap::new(),
             given_gates: BTreeMap::new(),
@@ -891,6 +891,7 @@ async fn run_ref_suffix_resolves_uniquely_and_fails_closed_on_ambiguity() {
             workflow_pack: None,
             workflow_pack_digest: None,
             project_config_blob: None,
+            remote_caller: false,
         },
     };
     engine.store_arc().append(&make_created(&run_a)).unwrap();

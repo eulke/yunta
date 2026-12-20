@@ -176,11 +176,11 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
     ));
 
     let mut cfg = Config::default();
-    cfg.permissions.scope_requests_mode = ScopeRequestMode::Rules;
-    cfg.permissions.scope_requests_allow = vec!["tests/**".to_string()];
-    cfg.permissions.scope_requests_max_files = 4;
-    cfg.permissions.paths_deny = vec!["*.lock".to_string()];
-    cfg.judges = vec![".github/**".to_string()];
+    cfg.run.permissions.scope_requests_mode = ScopeRequestMode::Rules;
+    cfg.run.permissions.scope_requests_allow = vec!["tests/**".to_string()];
+    cfg.run.permissions.scope_requests_max_files = 4;
+    cfg.run.permissions.paths_deny = vec!["*.lock".to_string()];
+    cfg.run.judges = vec![".github/**".to_string()];
 
     let events_log: Arc<Mutex<Vec<EventBody>>> = Arc::new(Mutex::new(Vec::new()));
     let events_sink = Arc::clone(&events_log);
@@ -7203,7 +7203,7 @@ nodes:
         "premature clean exit must emit NodeFailed(Failure::Session): {evs_eof:#?}"
     );
 
-    // Also verify `RunCreated.config` preserved YAML-layered forge/env/loads/scope_requests!
+    // Also verify `RunCreated.config` preserved YAML-layered forge/loads/scope_requests!
     let created_cfg = evs_eof
         .iter()
         .find_map(|e| match &e.body {
@@ -7214,7 +7214,6 @@ nodes:
     assert_eq!(created_cfg.forge.remote, "upstream");
     assert_eq!(created_cfg.forge.repo.as_deref(), Some("acme/demo"));
     assert!(created_cfg.forge.token.is_some());
-    assert_eq!(created_cfg.env_pass, vec!["CARGO_HOME"]);
     assert_eq!(
         created_cfg.default_loads,
         yunta_domain::config::LoadsPolicy::Person

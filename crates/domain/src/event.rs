@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::config::Config;
+use crate::config::RunConfig;
 use crate::document::{
     DocumentKind, FindingLocation, FindingSeverity, PackManifest, PacksLock, Part, Passage,
     Receipt, RejudgmentReceipt, SpecDocument, TasksDocument, TokenTotals,
@@ -636,7 +636,7 @@ pub enum EventBody {
         project: ProjectId,
         workflow: WorkflowName,
         workflow_digest: Digest,
-        config: Box<Config>,
+        config: Box<RunConfig>,
         base_sha: String,
         #[serde(default)]
         inputs: BTreeMap<String, String>,
@@ -665,10 +665,15 @@ pub enum EventBody {
         /// Content digest of the originating pack directory captured at run creation.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         workflow_pack_digest: Option<Digest>,
-        /// Content digest of the frozen project `.yunta/config.yaml` bytes (empty when absent
-        /// or skipped on an unsafe implicit root) captured at run start for four-tier environment refresh.
+        /// Content digest of the project `.yunta/config.yaml` bytes the run started with (empty
+        /// when absent or skipped on an unsafe implicit root). Each launch resolves its host
+        /// config from this file and the live trusted layers, never from the live project file.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project_config_blob: Option<Digest>,
+        /// Whether a remote caller started the run. Such a run never reads the person
+        /// configuration layer, neither at start nor at any later launch.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        remote_caller: bool,
     },
     RunStopped {
         reason: StopReason,
@@ -1136,15 +1141,6 @@ pub enum EventBody {
         source_seq: Seq,
         deadline_kind: DeadlineKind,
     },
-    /// Records an audited refresh of trusted host execution-environment configuration
-    /// on retry or resume, re-running four-tier resolution against live trusted host
-    /// layers and the frozen project config blob while keeping workflow governance
-    /// and contract ceilings strictly frozen.
-    RunEnvironmentRefreshed {
-        config: Box<Config>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        refreshed_fields: Vec<String>,
-    },
     EngineFault {
         fault_id: String,
         detail: String,
@@ -1223,7 +1219,6 @@ impl EventBody {
             Self::HookRan { .. } => "hook_ran",
             Self::HostSuspended { .. } => "host_suspended",
             Self::DeadlineReached { .. } => "deadline_reached",
-            Self::RunEnvironmentRefreshed { .. } => "run_environment_refreshed",
             Self::EngineFault { .. } => "engine_fault",
             Self::Unknown { original_kind, .. } => original_kind.as_str(),
         }

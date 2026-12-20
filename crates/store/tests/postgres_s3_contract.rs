@@ -67,6 +67,7 @@ fn run_created_event(run: &RunId) -> Event {
             workflow_pack: None,
             workflow_pack_digest: None,
             project_config_blob: None,
+            remote_caller: false,
         },
     }
 }
@@ -869,15 +870,18 @@ async fn s3_real_sigv4_crud_list_and_presigned_put_get_roundtrip() {
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "minioadmin".to_string());
 
-    let s3 = S3BlobStore::new(S3Config {
-        endpoint,
-        bucket,
-        region: "us-east-1".to_string(),
-        access_key,
-        secret_key,
-        session_token: None,
-        force_path_style: true,
-    })
+    let s3 = S3BlobStore::new(
+        S3Config {
+            endpoint,
+            bucket,
+            region: "us-east-1".to_string(),
+            access_key,
+            secret_key,
+            session_token: None,
+            force_path_style: true,
+        },
+        reqwest::Client::builder(),
+    )
     .expect("construct S3BlobStore");
     s3.ensure_bucket_exists_async()
         .await

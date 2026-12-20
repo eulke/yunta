@@ -63,27 +63,39 @@ network:
   ca_bundle: "/etc/ssl/certs/corp-root-ca.pem"
 ```
 
-Yunta stages the corporate PEM (`corp-ca.pem`) and a combined OS-root plus corporate bundle (`ca-bundle.pem`) read-only (`0444`) inside each session directory and exports `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `GIT_SSL_CAINFO`, `CARGO_HTTP_CAINFO`, and `CODEX_CA_CERTIFICATE` across agent sessions, model discovery, `yunta doctor --box`, networked command judges, closing checks, and environment seed commands. When a gateway also sets `gateways.<id>.ca_bundle`, Yunta deduplicates and combines both bundles automatically.
+`network.ca_bundle` is the one trust store of everything Yunta runs, and one bundle holds every root you trust, including the root of a corporate gateway. Each holds the system's roots plus the bundle's:
+
+- **Every process Yunta launches:** Yunta stages the corporate PEM (`corp-ca.pem`) and a combined OS-root plus corporate bundle (`ca-bundle.pem`) read-only (`0444`) inside each session directory and exports `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `GIT_SSL_CAINFO`, `CARGO_HTTP_CAINFO`, and `CODEX_CA_CERTIFICATE` across agent sessions, model discovery, `yunta doctor --box` and `--provider`, networked command judges, closing checks, and environment seed commands. Each launch reads the bundle its live trusted layers name, so a rotated bundle reaches the next launch.
+- **Every TLS client of the daemon:** knowledge search (`kind: rag`), webhook delivery, OIDC discovery and JWKS, the built-in model gateway's upstream, the GitHub forge, the S3 blob store, and the PostgreSQL control store trust the bundle the trusted layers name when `yunta daemon start` runs (machine, organization, and personal, or machine and organization under `--listen`). A changed bundle reaches them at the next daemon restart. When a trusted layer does not parse or the bundle does not load, the daemon still starts, so that `yunta check --config` can report the cause, and it trusts nothing in the bundle's place: the forge, webhook deliveries, and knowledge searches fail with the configuration's diagnostic until `yunta daemon restart` finds a bundle it can load, and a daemon that needs a client to start (OIDC, the S3 store, the PostgreSQL store, the built-in gateway) exits with code 1. `yunta migrate --postgres-url` trusts the same roots.
+
+The bundle must be a regular PEM file of root certificates outside the repository, outside credential directories, and outside `permissions.read.deny`.
+
+Client-side processes that run where no host configuration exists (CLI, MCP, and TUI against `--server`, the bridges, `yunta worker`, and `yunta login`) trust the system's roots plus the PEM file `YUNTA_CA_CERT` names.
 
 Confinement blocks TLS CA trust-store variables (`SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `GIT_SSL_CAINFO`, `CARGO_HTTP_CAINFO`, `CODEX_CA_CERTIFICATE`, `SSL_CERT_DIR`) in `env.pass` so untrusted layers cannot hijack trust anchors; `yunta doctor` emits a non-blocking warning if `env.pass` still lists them or if ambient `HTTPS_PROXY`/`HTTP_PROXY` is set while `network.upstream_proxy` is unset.
 
 ### Routing through a local or corporate gateway
 
-When your environment routes Claude Code, Codex, or ACP sessions through a local loopback proxy or an internal corporate gateway, declare the gateway in `~/.yunta/config.yaml` (personal scope) or an organization/machine layer—never in repository `.yunta/config.yaml`:
+When your environment routes Claude Code, Codex, or ACP sessions through a local loopback proxy or an internal corporate gateway, set the provider's `gateway` in `~/.yunta/config.yaml` (personal scope) or an organization/machine layer—never in repository `.yunta/config.yaml`. The gateway's credential is one of the provider's `secrets`, and its root CA goes in `network.ca_bundle`:
 
 ```yaml
 version: 1
-gateways:
-  corp:
-    url: "http://127.0.0.1:18787"
-    access: private
-    ca_bundle: "/etc/ssl/certs/corp-ca.pem"
-    direct_egress: false
+network:
+  ca_bundle: "/etc/ssl/certs/corp-ca.pem"
+secrets:
+  CORP_GATEWAY_TOKEN:
+    env: CORP_GATEWAY_TOKEN
 providers:
   claude:
     cli: claude
-    gateway: corp
+    gateway:
+      url: "http://127.0.0.1:18787"
+      access: private
+    secrets:
+      - ANTHROPIC_AUTH_TOKEN: CORP_GATEWAY_TOKEN
 ```
+
+Because the secret lands in a Claude Code credential variable, the session never sees your own Claude login. With a gateway, Claude's public hosts stay closed unless the provider's `hosts:` lists them. The [configuration reference](../reference/language.md) lists every gateway key.
 
 When a Claude profile binds to a gateway under `loads: person`, Yunta passes `--setting-sources user` so untrusted repository `.claude/` settings cannot override gateway routing while personal `~/.claude/settings.json`, enterprise `managed-settings.json`, and Yunta's skills and MCP tools stay active.
 

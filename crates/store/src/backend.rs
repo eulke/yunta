@@ -894,14 +894,6 @@ impl ControlStore {
         dispatch_store!(self, events_for_run_page(run, after_seq, limit))
     }
 
-    pub fn config_events_for_run(&self, run: &RunId) -> Result<Vec<Event>, StoreError> {
-        dispatch_store!(self, config_events_for_run(run))
-    }
-
-    pub fn latest_config_event_seq(&self, run: &RunId) -> Result<Option<u64>, StoreError> {
-        dispatch_store!(self, latest_config_event_seq(run))
-    }
-
     pub fn insert_token(&self, row: &PersistedTokenRow) -> Result<(), StoreError> {
         dispatch_store!(self, insert_token(row))
     }

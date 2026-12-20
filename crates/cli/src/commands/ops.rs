@@ -514,7 +514,12 @@ pub(super) async fn handle_doctor(
                     out.push_str(&super::tsv_line(&[
                         "gateway".to_string(),
                         provider.id.clone(),
-                        gw.id.clone(),
+                        if gw.builtin {
+                            "yunta-server"
+                        } else {
+                            "declared"
+                        }
+                        .to_string(),
                         state.to_string(),
                         gw.origin
                             .clone()

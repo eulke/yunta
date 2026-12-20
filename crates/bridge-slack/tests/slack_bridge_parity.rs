@@ -506,7 +506,12 @@ async fn slack_bridge_http_server_verifies_v0_signature_posts_block_kit_and_hand
     )
     .await
     .unwrap();
-    let api = SlackApiClient::new(&format!("http://{slack_addr}/api"), "xoxb-wire-token").unwrap();
+    let api = SlackApiClient::new(
+        &format!("http://{slack_addr}/api"),
+        "xoxb-wire-token",
+        &yunta_client::http::ClientCaBundle::default(),
+    )
+    .unwrap();
     let clock_ms = Arc::new(AtomicI64::new(jiff::Timestamp::now().as_millisecond()));
     let clock_fn: SlackClock = {
         let c = Arc::clone(&clock_ms);

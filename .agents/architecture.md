@@ -52,4 +52,5 @@ Yunta separates pure workflow semantics, OS confinement, provider drivers, daemo
 - Production code forbids `unsafe`, `unwrap`, `expect`, `panic`, `todo`, `unimplemented`, `indexing_slicing`, `exit`, and `dbg_macro`. [smell let_underscore_in_prod]
 - `yunta-tui` and `yunta-desktop` never name `RunState`/`RunEvent`/`fold`/`next`; `yunta-render` never shadows Surco names. [smell ui_names_run_state] [smell surco_shadow_type]
 - Fold reducers handle every event variant explicitly without `_ =>`. [smell wildcard_in_fold]
+- Every HTTP client starts from a trust-store builder. [smell http_client_outside_owner]
 - Smell counters never rise above `xtask/smells.baseline` or `origin/main`. [smell version_words]

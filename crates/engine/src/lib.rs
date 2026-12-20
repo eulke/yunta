@@ -16,6 +16,7 @@
 //! - `tools`: Per-session Unix-socket MCP run-tool server (`session-bridge` endpoint).
 //! - `exec_loop`: Real run execution loop (confinement, proxy, workspace leasing, 4-phase delivery judgment, live provider sessions, fallback handover, and parallel task integration).
 //! - `projection`: Pure event-log folding into [`yunta_protocol::views::RunView`], [`yunta_protocol::views::DecisionView`], stats, and receipt verification.
+//! - `trust`: The daemon's side of the one trust store: the CA bundle a launch or the daemon trusts, and the one constructor of the daemon's HTTP clients.
 //! - `engine`: [`engine::Engine`] orchestrating runs, decisions, notes, forge sync, and recovery.
 
 pub mod backup;
@@ -31,4 +32,5 @@ pub mod packs;
 pub mod projection;
 pub mod rag;
 pub mod tools;
+pub mod trust;
 pub mod workflows;

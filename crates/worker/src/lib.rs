@@ -18,7 +18,7 @@ pub mod executor;
 
 use std::time::{Duration, Instant};
 
-use yunta_client::http::HttpClient;
+use yunta_client::http::{http_client_builder, ClientCaBundle, HttpClient};
 use yunta_domain::cluster::{
     validate_checkpoint_artifact, CheckpointArtifact, WorkerCapabilities, WorkerLeaseRecord,
     WorkerNodeRecord, MAX_CHECKPOINT_BYTES,
@@ -79,11 +79,14 @@ impl WorkerRunner {
                 },
             )
             .await?;
-        let blob_http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(BLOB_TRANSFER_TIMEOUT_SECS))
-            .timeout(Duration::from_secs(BLOB_TRANSFER_TIMEOUT_SECS))
-            .no_proxy()
-            .build()
+        let blob_http = http_client_builder(&ClientCaBundle::from_env().await?)
+            .and_then(|builder| {
+                builder
+                    .connect_timeout(Duration::from_secs(BLOB_TRANSFER_TIMEOUT_SECS))
+                    .timeout(Duration::from_secs(BLOB_TRANSFER_TIMEOUT_SECS))
+                    .no_proxy()
+                    .build()
+            })
             .map_err(|e| {
                 ProtocolError::new(
                     ErrorCode::Internal,

@@ -188,7 +188,7 @@ pub fn trigger_learning_proposals(
     //    against the authoritative `base_branch` content (never trusting caller-supplied `before`).
     let cfg = engine.load_config();
     let base_branch = engine.resolve_default_base_branch(None);
-    let judge_patterns = cfg.judges;
+    let judge_patterns = cfg.run.judges;
     let target_source = params
         .target_source_id
         .clone()
@@ -511,7 +511,7 @@ fn commit_learning_branch(
             .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("git"), e.to_string()))?
             .unwrap_or_else(|| base_sha.clone());
         // Push the branch if a configured remote exists.
-        let remote = engine.load_config().forge.remote;
+        let remote = engine.load_config().run.forge.remote;
         if git
             .run(&wt_path, &["remote", "get-url", "--", &remote])
             .is_ok()

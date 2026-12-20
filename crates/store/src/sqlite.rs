@@ -4494,16 +4494,14 @@ fn apply_event_to_projections(tx: &Connection, event: &Event) -> Result<(), Stor
         EventBody::RunCreated {
             project,
             workflow,
-            config,
             spend_project,
             ..
         } => {
-            let confined = i64::from(u8::from(!config.sandbox_external));
             tx.prepare_cached(
-                "INSERT INTO runs (run_id, project_id, workflow, status, outcome, last_seq, created_at_ms, updated_at_ms, confined)
-                 VALUES (?1, ?2, ?3, 'running', NULL, ?4, ?5, ?5, ?6)",
+                "INSERT INTO runs (run_id, project_id, workflow, status, outcome, last_seq, created_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, ?3, 'running', NULL, ?4, ?5, ?5)",
             )?
-            .execute(params![run_id, project.as_str(), workflow.as_str(), seq, at_ms, confined])?;
+            .execute(params![run_id, project.as_str(), workflow.as_str(), seq, at_ms])?;
             let starter_project = spend_project
                 .as_deref()
                 .map(str::trim)
@@ -4925,7 +4923,6 @@ pub(crate) fn event_digests(body: &EventBody) -> Vec<&Digest> {
         | EventBody::PullRequestChanged { receipt: None, .. }
         | EventBody::HookStarted { .. }
         | EventBody::HookRan { .. }
-        | EventBody::RunEnvironmentRefreshed { .. }
         | EventBody::HostSuspended { .. }
         | EventBody::DeadlineReached { .. }
         | EventBody::EngineFault { .. }
@@ -4968,7 +4965,6 @@ fn claim_relay_key(tx: &Connection, key: Option<&str>, at: Timestamp) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use yunta_domain::config::Config;
     use yunta_domain::document::DocumentKind;
     use yunta_domain::event::{DecisionOption, DecisionResolutionHow};
     use yunta_domain::id::{OptionId, OutputName};
@@ -5001,7 +4997,7 @@ mod tests {
                     project: ProjectId::example(),
                     workflow: WorkflowName::example(),
                     workflow_digest: wf_digest.clone(),
-                    config: Box::new(Config::default()),
+                    config: Box::default(),
                     base_sha: "abc".to_string(),
                     inputs: BTreeMap::new(),
                     given_gates: BTreeMap::new(),
@@ -5014,6 +5010,7 @@ mod tests {
                     workflow_pack: None,
                     workflow_pack_digest: None,
                     project_config_blob: None,
+                    remote_caller: false,
                 },
             },
             Event {
@@ -5174,7 +5171,7 @@ mod tests {
                 project: ProjectId::example(),
                 workflow: WorkflowName::example(),
                 workflow_digest: Digest::of_bytes(b"wf"),
-                config: Box::new(Config::default()),
+                config: Box::default(),
                 base_sha: "abc123".to_string(),
                 inputs: BTreeMap::new(),
                 given_gates: BTreeMap::new(),
@@ -5187,6 +5184,7 @@ mod tests {
                 workflow_pack: None,
                 workflow_pack_digest: None,
                 project_config_blob: None,
+                remote_caller: false,
             },
         };
 
@@ -5303,7 +5301,7 @@ mod tests {
                     project: ProjectId::example(),
                     workflow: WorkflowName::example(),
                     workflow_digest: Digest::of_bytes(b"wf"),
-                    config: Box::new(Config::default()),
+                    config: Box::default(),
                     base_sha: "abc".to_string(),
                     inputs: BTreeMap::new(),
                     given_gates: BTreeMap::new(),
@@ -5316,6 +5314,7 @@ mod tests {
                     workflow_pack: None,
                     workflow_pack_digest: None,
                     project_config_blob: None,
+                    remote_caller: false,
                 },
             })
             .unwrap();
@@ -5371,7 +5370,7 @@ mod tests {
                     project: ProjectId::example(),
                     workflow: WorkflowName::parse("fragua").unwrap(),
                     workflow_digest: Digest::of_bytes(b"wf"),
-                    config: Box::new(Config::default()),
+                    config: Box::default(),
                     base_sha: "abc".to_string(),
                     inputs: BTreeMap::new(),
                     given_gates: BTreeMap::new(),
@@ -5384,6 +5383,7 @@ mod tests {
                     workflow_pack: None,
                     workflow_pack_digest: None,
                     project_config_blob: None,
+                    remote_caller: false,
                 },
             })
             .unwrap();
@@ -5482,7 +5482,7 @@ mod tests {
                     project: ProjectId::example(),
                     workflow: WorkflowName::parse("fragua").unwrap(),
                     workflow_digest: Digest::of_bytes(b"wf"),
-                    config: Box::new(Config::default()),
+                    config: Box::default(),
                     base_sha: "abc".to_string(),
                     inputs: BTreeMap::new(),
                     given_gates: BTreeMap::new(),
@@ -5495,6 +5495,7 @@ mod tests {
                     workflow_pack: None,
                     workflow_pack_digest: None,
                     project_config_blob: None,
+                    remote_caller: false,
                 },
             })
             .unwrap();
@@ -5512,7 +5513,7 @@ mod tests {
                     project: ProjectId::example(),
                     workflow: WorkflowName::parse("fragua").unwrap(),
                     workflow_digest: Digest::of_bytes(b"wf"),
-                    config: Box::new(Config::default()),
+                    config: Box::default(),
                     base_sha: "def".to_string(),
                     inputs: BTreeMap::new(),
                     given_gates: BTreeMap::new(),
@@ -5525,6 +5526,7 @@ mod tests {
                     workflow_pack: None,
                     workflow_pack_digest: None,
                     project_config_blob: None,
+                    remote_caller: false,
                 },
             })
             .unwrap();
@@ -5628,7 +5630,7 @@ mod tests {
     }
 
     #[test]
-    fn project_config_blob_persists_in_object_refs_and_config_events_are_indexed() {
+    fn project_config_blob_stays_referenced_so_launches_can_read_it() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("cfg-events.db");
         let store = SqliteStore::open(&db_path).unwrap();
@@ -5647,7 +5649,7 @@ mod tests {
                     project: ProjectId::example(),
                     workflow: WorkflowName::parse("demo").unwrap(),
                     workflow_digest: wf_digest.clone(),
-                    config: Box::new(Config::default()),
+                    config: Box::default(),
                     base_sha: "abc".to_string(),
                     inputs: BTreeMap::new(),
                     given_gates: BTreeMap::new(),
@@ -5660,59 +5662,15 @@ mod tests {
                     workflow_pack: None,
                     workflow_pack_digest: None,
                     project_config_blob: Some(proj_digest.clone()),
+                    remote_caller: false,
                 },
             })
             .unwrap();
-        store
-            .append(&Event {
-                run: run.clone(),
-                seq: Seq::FIRST.next(),
-                at,
-                actor: Actor::engine(),
-                body: EventBody::RunStopped {
-                    reason: yunta_domain::event::StopReason::Person,
-                },
-            })
-            .unwrap();
-        let refreshed_cfg = Config {
-            network_ca_bundle: Some("/etc/ssl/certs/corp.pem".to_string()),
-            ..Default::default()
-        };
-        store
-            .append(&Event {
-                run: run.clone(),
-                seq: Seq::FIRST.next().next(),
-                at,
-                actor: Actor::engine(),
-                body: EventBody::RunEnvironmentRefreshed {
-                    config: Box::new(refreshed_cfg),
-                    refreshed_fields: vec!["network.ca_bundle(organization)".to_string()],
-                },
-            })
-            .unwrap();
-
         let refs = store.referenced_objects().unwrap();
         assert!(refs.contains(&wf_digest));
         assert!(
             refs.contains(&proj_digest),
-            "project_config_blob must be tracked in object_refs so GC preserves it"
+            "project_config_blob must be tracked in object_refs: every launch of the run resolves its host config from it"
         );
-
-        let cfg_events = store.config_events_for_run(&run).unwrap();
-        assert_eq!(cfg_events.len(), 2);
-        assert_eq!(cfg_events[0].seq.get(), 1);
-        assert_eq!(cfg_events[1].seq.get(), 3);
-        assert_eq!(store.latest_config_event_seq(&run).unwrap(), Some(3));
-
-        // Verify Migration 11 created idx_events_run_kind.
-        let conn = rusqlite::Connection::open(&db_path).unwrap();
-        let idx_count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_events_run_kind'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(idx_count, 1);
     }
 }

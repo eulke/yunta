@@ -649,6 +649,7 @@ async fn github_bridge_http_server_verifies_hmac_relays_delegated_commands_and_p
         GitHubForge::new(
             GitHubForgeConfig::new("acme", "app", "ghs_wire_token")
                 .with_api_base_url(format!("http://{gh_addr}")),
+            reqwest::Client::builder(),
         )
         .unwrap(),
     );

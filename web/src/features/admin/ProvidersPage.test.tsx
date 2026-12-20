@@ -166,10 +166,9 @@ describe("ProvidersPage", () => {
         loopback_ipc: false,
         hosts: [],
         gateway: {
-          id: "corp",
+          builtin: false,
           origin: "http://127.0.0.1:18787",
           access: "private",
-          direct_egress: false,
           state: "configured",
         },
       },
@@ -180,9 +179,8 @@ describe("ProvidersPage", () => {
         loopback_ipc: false,
         hosts: [],
         gateway: {
-          id: "personal-priv",
+          builtin: true,
           access: "private",
-          direct_egress: false,
           state: "policy_denied",
           detail: "personal private gateways are disabled by organization policy",
         },
@@ -208,7 +206,8 @@ describe("ProvidersPage", () => {
     await waitFor(() => {
       expect(screen.getByText("claude-corp")).toBeTruthy();
     });
-    expect(screen.getByText("corp")).toBeTruthy();
+    expect(screen.getByText("declared")).toBeTruthy();
+    expect(screen.getByText("yunta-server")).toBeTruthy();
     expect(screen.getByText("http://127.0.0.1:18787")).toBeTruthy();
     expect(screen.getByText("Configured")).toBeTruthy();
     expect(screen.getByText("Policy denied")).toBeTruthy();

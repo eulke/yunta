@@ -19,11 +19,11 @@ pub fn run() -> Result<(), String> {
         .map_err(|e| format!("cannot read `{}`: {e}", packs_dir.display()))?;
 
     let mut cfg = Config::default();
-    cfg.workspace.test_paths.push("tests/**".to_string());
+    cfg.run.workspace.test_paths.push("tests/**".to_string());
     for runner in ["builder", "triage", "reviewer", "reviewer-alt", "fixer"] {
         let name = RunnerName::parse(runner).map_err(|e| e.to_string())?;
         let provider = ProviderId::parse("codex").map_err(|e| e.to_string())?;
-        cfg.runners.insert(
+        cfg.run.runners.insert(
             name,
             RunnerConfig {
                 provider,
@@ -34,7 +34,7 @@ pub fn run() -> Result<(), String> {
         );
     }
     let test_cmd = CommandName::parse("test").map_err(|e| e.to_string())?;
-    cfg.commands.insert(
+    cfg.run.commands.insert(
         test_cmd,
         CommandSpec {
             cmd: "cargo test".to_string(),

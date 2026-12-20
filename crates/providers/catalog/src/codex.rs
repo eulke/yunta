@@ -1,6 +1,6 @@
 //! Codex CLI configuration and confinement profile.
 
-use crate::{CliProfile, Discovery, ProviderKind, SkillDelivery};
+use crate::{BaseUrlSetting, CliProfile, Discovery, ProviderKind, SkillDelivery};
 
 const ID: &str = "codex";
 
@@ -15,6 +15,7 @@ pub(super) const PROFILE: CliProfile = CliProfile {
     supports_auto: true,
     hosts: &["chatgpt.com", "api.openai.com", "auth.openai.com"],
     state: &[".codex"],
+    replaceable: &[],
     readable: &[".codex"],
     mac_readable: &[],
     keychain: true,
@@ -35,4 +36,6 @@ pub(super) const PROFILE: CliProfile = CliProfile {
     ],
     skills: SkillDelivery::AppServerRoots,
     loopback_ipc: false,
+    base_url: Some(BaseUrlSetting::ModelProviderOverride),
+    credential_env: &["OPENAI_API_KEY"],
 };

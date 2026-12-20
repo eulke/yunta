@@ -564,7 +564,12 @@ fn build_worker_confinement(
     let mut idle_secs = timeout_secs;
 
     if let Some(ref cfg) = project_cfg {
-        for raw in cfg.judges.iter().chain(cfg.permissions.paths_deny.iter()) {
+        for raw in cfg
+            .run
+            .judges
+            .iter()
+            .chain(cfg.run.permissions.paths_deny.iter())
+        {
             let raw_trimmed = raw.trim();
             let explicit_dir = raw_trimmed.ends_with('/');
             let trimmed = raw_trimmed.trim_start_matches("./").trim_end_matches('/');
@@ -606,17 +611,17 @@ fn build_worker_confinement(
                 }
             }
         }
-        if let Some(m) = cfg.limits.session_memory {
+        if let Some(m) = cfg.run.limits.session_memory {
             mem_limit = ByteSize(mem_limit.0.min(m.0));
         }
-        if let Some(p) = cfg.limits.session_processes {
+        if let Some(p) = cfg.run.limits.session_processes {
             proc_limit = proc_limit.min(p);
         }
-        if let Some(w) = cfg.limits.session_wall {
+        if let Some(w) = cfg.run.limits.session_wall {
             wall_secs = wall_secs.min(w.0.max(1));
         }
-        if cfg.limits.session_idle.0 > 0 {
-            idle_secs = idle_secs.min(cfg.limits.session_idle.0);
+        if cfg.run.limits.session_idle.0 > 0 {
+            idle_secs = idle_secs.min(cfg.run.limits.session_idle.0);
         }
     }
 
@@ -658,6 +663,7 @@ fn build_worker_confinement(
         denied_loopback_ports: Vec::new(),
         pinned_loopback: Vec::new(),
         readonly_file_overlays: Vec::new(),
+        replaceable: Vec::new(),
         session_dir: Some(session_tmp.to_path_buf()),
         cache_templates: None,
         marker_dir: worker_marker_dir,

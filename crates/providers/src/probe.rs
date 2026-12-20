@@ -1189,7 +1189,7 @@ mod tests {
         )
         .unwrap();
         let pid = yunta_domain::id::ProviderId::parse("custom-acp").unwrap();
-        let pcfg = parsed_layer.config.providers.get(&pid).unwrap();
+        let pcfg = parsed_layer.config.host.providers.get(&pid).unwrap();
         let custom = ProviderDeclaration::resolve_checked("custom-acp", Some(pcfg)).unwrap();
         let custom_args = build_acp_probe_args(&custom, Some(pcfg), false);
         assert_eq!(custom_args, vec!["--stdio".to_string()]);
@@ -1218,6 +1218,7 @@ mod tests {
             denied_loopback_ports: Vec::new(),
             pinned_loopback: Vec::new(),
             readonly_file_overlays: Vec::new(),
+            replaceable: Vec::new(),
             external: true,
             helper_binary: None,
             session_dir: None,

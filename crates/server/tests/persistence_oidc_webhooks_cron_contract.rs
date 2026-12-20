@@ -609,10 +609,11 @@ nodes:
     // 1. Config clamping reflects permissions_paths_deny and max_tokens_per_run.
     let effective_cfg = disp.engine().load_config();
     assert!(effective_cfg
+        .run
         .permissions
         .paths_deny
         .contains(&"secrets/**".to_string()));
-    assert_eq!(effective_cfg.limits.weighted_tokens_per_run, 123_456);
+    assert_eq!(effective_cfg.run.limits.weighted_tokens_per_run, 123_456);
 
     // 2. Redaction patterns apply to daemon logs / redactor.
     disp.append_log("leaked token CORP-9876 in stdout");
@@ -1021,7 +1022,8 @@ async fn oidc_jwks_verification_rs256_es256_eddsa_and_real_pkce_device_login() {
     cfg.role_map.insert("eng-approvers".into(), Role::Approver);
     cfg.role_map.insert("eng-admins".into(), Role::Admin);
 
-    let verifier = Arc::new(OidcVerifier::new(cfg).unwrap());
+    let verifier =
+        Arc::new(OidcVerifier::new(cfg, &yunta_sandbox::ca_bundle::CaBundle::default()).unwrap());
 
     // 1. Verify RS256, ES256, and EdDSA via live discovery + JWKS fetch!
     let claims_ok = json!({
@@ -1440,9 +1442,9 @@ async fn background_http_webhook_delivery_hmac_retry_and_dead_letter() {
                 poll_interval: Duration::from_millis(20),
                 request_timeout: Duration::from_secs(5),
                 max_attempts: 3,
-                ca_pem: None,
                 allow_private_ips: true,
             },
+            &yunta_engine::trust::DaemonCaBundle::default(),
             disp.subscribe_shutdown(),
         )
         .unwrap();
@@ -1908,9 +1910,9 @@ runners:
                 poll_interval: Duration::from_millis(20),
                 request_timeout: Duration::from_secs(5),
                 max_attempts: 2,
-                ca_pem: None,
                 allow_private_ips: true,
             },
+            &yunta_engine::trust::DaemonCaBundle::default(),
             disp.subscribe_shutdown(),
         )
         .unwrap();
@@ -2332,7 +2334,7 @@ async fn oidc_pkce_scheme_favicon_remote_cron_and_restart_resume_contract() {
                 project: yunta_domain::id::ProjectId::example(),
                 base_sha: head_sha,
                 inputs: BTreeMap::new(),
-                config: Box::new(disp.engine().load_config()),
+                config: Box::new(disp.engine().load_config().run),
                 given_gates: BTreeMap::new(),
                 work_item_fingerprint: None,
                 effective_level: None,
@@ -2343,6 +2345,7 @@ async fn oidc_pkce_scheme_favicon_remote_cron_and_restart_resume_contract() {
                 workflow_pack: None,
                 workflow_pack_digest: None,
                 project_config_blob: None,
+                remote_caller: false,
             },
         })
         .unwrap();
@@ -2436,7 +2439,11 @@ limits:
     )
     .await;
     assert_eq!(
-        disp.engine().load_config().limits.weighted_tokens_per_run,
+        disp.engine()
+            .load_config()
+            .run
+            .limits
+            .weighted_tokens_per_run,
         50_000,
         "policy.max_tokens_per_run must clamp weighted_tokens_per_run: 0"
     );

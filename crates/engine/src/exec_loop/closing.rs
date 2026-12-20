@@ -9,7 +9,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use yunta_contract::tools::SessionNodeKind;
 use yunta_domain::check::CheckedWorkflow;
-use yunta_domain::config::Config;
+use yunta_domain::config::{Config, RunConfig};
 use yunta_domain::document::{
     FindingSeverity, SpecDocument, TaskCriterion, TaskItem, TasksDocument,
 };
@@ -92,7 +92,6 @@ pub(crate) async fn judge_specs_with_command_specs(
     clone_ms: u64,
 ) -> Result<JudgmentReport, ProtocolError> {
     let active_policy = engine.active_policy();
-    let live_upstream_proxy = engine.load_config().upstream_proxy;
     let base_secrets = engine.collect_redaction_secrets();
     let res = judge_specs_core(
         phase,
@@ -104,7 +103,6 @@ pub(crate) async fn judge_specs_with_command_specs(
         session_mark,
         step_id,
         config,
-        live_upstream_proxy,
         engine.is_external_sandbox(),
         engine.is_remote_mode(),
         active_policy.as_ref(),
@@ -129,7 +127,6 @@ async fn judge_specs_core(
     session_mark: &str,
     step_id: Option<&str>,
     config: &Config,
-    live_upstream_proxy: Option<String>,
     external_sandbox: bool,
     is_remote: bool,
     active_policy: Option<&yunta_domain::policy::OrgPolicy>,
@@ -145,7 +142,7 @@ async fn judge_specs_core(
         s.command_name
             .as_deref()
             .and_then(|n| CommandName::parse(n).ok())
-            .and_then(|cn| config.commands.get(&cn))
+            .and_then(|cn| config.run.commands.get(&cn))
             .is_some_and(|c| !c.network.is_empty() || !c.secrets.is_empty())
     });
     let redaction_patterns = active_policy.map_or(&[][..], |p| p.redaction_patterns.as_slice());
@@ -181,7 +178,7 @@ async fn judge_specs_core(
             &JudgeOptions {
                 session_mark,
                 timeout,
-                inline_limit: effective_inline_limit(config),
+                inline_limit: effective_inline_limit(&config.run),
                 redactor: &redactor,
                 clone_ms,
             },
@@ -190,7 +187,6 @@ async fn judge_specs_core(
         .map_err(|e| e.to_string());
     }
 
-    let live_upstream_proxy = &live_upstream_proxy;
     let existing_redaction_secrets = &existing_redaction_secrets;
     let helper = &helper;
     yunta_exec::judge::judge_phase_with(phase, specs, clone_ms, |idx, spec| async move {
@@ -198,7 +194,7 @@ async fn judge_specs_core(
             .command_name
             .as_deref()
             .and_then(|n| CommandName::parse(n).ok())
-            .and_then(|cn| config.commands.get(&cn));
+            .and_then(|cn| config.run.commands.get(&cn));
         let spec_dir = sess_dir.join(format!("s{idx}"));
         let spec_mark = format!("{session_mark}-{idx}");
         let runtime = prepare_command_spec_runtime(
@@ -209,7 +205,6 @@ async fn judge_specs_core(
             spec_mark.clone(),
             cmd_spec,
             config,
-            live_upstream_proxy.clone(),
             external_sandbox,
             is_remote,
             active_policy,
@@ -231,9 +226,11 @@ async fn judge_specs_core(
             helper_binary: helper.clone(),
         })
         .map_err(|e| e.to_string())?;
-        if let Some(ref ca) = runtime.staged_ca_bundle {
-            super::gateway::apply_ca_bundle_to_confinement(ca, &mut conf);
-        }
+        runtime
+            .ca_bundle
+            .stage(&spec_dir, &mut conf)
+            .await
+            .map_err(|e| e.message(is_remote))?;
         if let Some((eps, vars)) = env_bindings {
             super::confinement::apply_env_endpoints(&mut conf, eps, vars);
         }
@@ -244,7 +241,7 @@ async fn judge_specs_core(
             &JudgeOptions {
                 session_mark: &spec_mark,
                 timeout,
-                inline_limit: effective_inline_limit(config),
+                inline_limit: effective_inline_limit(&config.run),
                 redactor: &runtime.redactor,
                 clone_ms,
             },
@@ -605,7 +602,7 @@ pub(crate) async fn evaluate_closing_judgment(
         let proof_base = inv.prior_proof_base.as_deref().unwrap_or(&inv.base_commit);
         let base = ProofBase {
             run_id: &inv.run_id,
-            config: &inv.state.config,
+            config: &inv.launch_config,
             commit: proof_base,
             candidate: &inv.tree,
         };
@@ -853,7 +850,7 @@ pub(crate) async fn evaluate_closing_judgment(
                 &sess_dir,
                 &format!("cj-{}-{}-{nonce}", inv.run_id, inv.visit),
                 Some(step.as_str()),
-                &inv.state.config,
+                &inv.launch_config,
                 Some(&env_bindings),
                 inv.state.config.limits.judgment_timeout(),
                 0,
@@ -1138,7 +1135,7 @@ pub(crate) async fn eval_criterion_command(
                 .prepare_judgment_tree_with_warm(
                     &format!("base-{short_run}-{nonce}"),
                     base_sha,
-                    &config.workspace.warm,
+                    &config.run.workspace.warm,
                     None,
                 )
                 .map_err(|e| format!("cannot prepare base judgment tree: {e}"))?;
@@ -1177,7 +1174,7 @@ pub(crate) async fn eval_criterion_command(
                     None,
                     &[],
                     &files,
-                    &config.workspace.warm,
+                    &config.run.workspace.warm,
                 )
                 .map_err(|e| format!("cannot prepare proof judgment tree: {e}"))?;
             let p = jt.path.clone();
@@ -1191,7 +1188,7 @@ pub(crate) async fn eval_criterion_command(
         .join(short_run)
         .join(format!("tool-eval-{nonce}"));
     let active_policy = engine.active_policy.lock().ok().and_then(|g| g.clone());
-    let cmd_spec = command_name.and_then(|cn| config.commands.get(cn));
+    let cmd_spec = command_name.and_then(|cn| config.run.commands.get(cn));
     let mut existing_secrets: Vec<String> = engine
         .cached_resolved_secrets
         .lock()
@@ -1205,19 +1202,6 @@ pub(crate) async fn eval_criterion_command(
     {
         existing_secrets.extend(hook());
     }
-    let data_dir_for_proxy = engine.data_dir.clone();
-    let person_root_for_proxy = engine.person_root.clone();
-    let include_person_for_proxy = !engine.is_remote_mode();
-    let live_proxy = tokio::task::spawn_blocking(move || {
-        crate::engine::load_live_trusted_upstream_proxy(
-            &data_dir_for_proxy,
-            &person_root_for_proxy,
-            include_person_for_proxy,
-        )
-    })
-    .await
-    .ok()
-    .flatten();
     let spec_runtime = match prepare_command_spec_runtime(
         &sess_dir,
         &eval_tree,
@@ -1226,7 +1210,6 @@ pub(crate) async fn eval_criterion_command(
         format!("eval-{short_run}-{nonce}"),
         cmd_spec,
         config,
-        live_proxy,
         engine.external_sandbox,
         engine.is_remote_mode(),
         active_policy.as_ref(),
@@ -1248,7 +1231,7 @@ pub(crate) async fn eval_criterion_command(
             return Err(format!("cannot prepare command runtime: {e}"));
         }
     };
-    let mut conf = match build_command_confinement(&CommandConfinementInput {
+    let built = build_command_confinement(&CommandConfinementInput {
         tree: &eval_tree,
         project_root: &engine.project_root,
         data_dir: &engine.data_dir,
@@ -1261,7 +1244,18 @@ pub(crate) async fn eval_criterion_command(
         proxy: spec_runtime.proxy.as_ref().map(|p| p.endpoint()),
         external_sandbox: engine.external_sandbox,
         helper_binary: crate::exec_loop::confinement::resolve_helper_binary(),
-    }) {
+    })
+    .map_err(|e| e.to_string());
+    let built = match built {
+        Ok(mut c) => spec_runtime
+            .ca_bundle
+            .stage(&sess_dir, &mut c)
+            .await
+            .map(|()| c)
+            .map_err(|e| e.message(engine.is_remote_mode())),
+        Err(e) => Err(e),
+    };
+    let conf = match built {
         Ok(c) => c,
         Err(e) => {
             drop(spec_runtime.proxy);
@@ -1277,16 +1271,12 @@ pub(crate) async fn eval_criterion_command(
             return Err(format!("cannot build confinement: {e}"));
         }
     };
-    if let Some(ref ca) = spec_runtime.staged_ca_bundle {
-        super::gateway::apply_ca_bundle_to_confinement(ca, &mut conf);
-    }
-
     let res = run_confined_command(
         &conf,
         cmd,
         &format!("eval-{short_run}-{nonce}"),
-        config.limits.judgment_timeout(),
-        effective_inline_limit(config),
+        config.run.limits.judgment_timeout(),
+        effective_inline_limit(&config.run),
         &spec_runtime.redactor,
     )
     .await;
@@ -1358,7 +1348,7 @@ async fn audit_tree_against_policy(
     workspace: &yunta_workspace::manager::WorkspaceManager,
     tree: &Path,
     base_commit: &str,
-    config: &Config,
+    config: &RunConfig,
     scope: &[String],
     level0_test_paths: Option<&[String]>,
     current_task: Option<&TaskItem>,
@@ -1501,11 +1491,11 @@ pub(crate) async fn run_live_check(
     let mut gone_checks = Vec::new();
     let mut expect_checks = Vec::new();
     if let Some(t) = current_task {
-        specs.extend(task_check_specs(t, config, accepted_spec));
+        specs.extend(task_check_specs(t, &config.run, accepted_spec));
         gone_checks.extend(task_gone_specs(t));
     } else if let Some(plan) = plan_self_tasks {
         for t in &plan.tasks {
-            specs.extend(task_check_specs(t, config, accepted_spec));
+            specs.extend(task_check_specs(t, &config.run, accepted_spec));
             gone_checks.extend(task_gone_specs(t));
         }
     }
@@ -1521,7 +1511,7 @@ pub(crate) async fn run_live_check(
                 ..CheckSpec::default()
             }),
             NodeCriterion::Run { run, proves, .. } => {
-                if let Some(def) = config.commands.get(run) {
+                if let Some(def) = config.run.commands.get(run) {
                     specs.push(CheckSpec {
                         id: format!("{node}:c{}", idx + 1),
                         proves: proves.clone(),
@@ -1551,8 +1541,8 @@ pub(crate) async fn run_live_check(
         }
     }
     if writes_tree {
-        for g in &config.guards {
-            if let Some(def) = config.commands.get(g) {
+        for g in &config.run.guards {
+            if let Some(def) = config.run.commands.get(g) {
                 specs.push(CheckSpec {
                     id: format!("guard:{g}"),
                     proves: format!("Guard `{g}` passes"),
@@ -1577,7 +1567,7 @@ pub(crate) async fn run_live_check(
     expect_checks.retain(|(id, _, _, _)| !accepted_contested.contains(id));
     if writes_tree {
         closed_task_guards.append_guards(
-            config,
+            &config.run,
             accepted_spec,
             &accepted_contested,
             &mut specs,
@@ -1601,7 +1591,7 @@ pub(crate) async fn run_live_check(
             &engine.workspace,
             tree,
             base_commit,
-            config,
+            &config.run,
             scope,
             level0_test_paths,
             current_task,
@@ -1646,19 +1636,6 @@ pub(crate) async fn run_live_check(
         {
             existing_secrets.extend(hook());
         }
-        let data_dir_for_proxy = engine.data_dir.clone();
-        let person_root_for_proxy = engine.person_root.clone();
-        let include_person_for_proxy = !engine.is_remote_mode();
-        let live_proxy = tokio::task::spawn_blocking(move || {
-            crate::engine::load_live_trusted_upstream_proxy(
-                &data_dir_for_proxy,
-                &person_root_for_proxy,
-                include_person_for_proxy,
-            )
-        })
-        .await
-        .ok()
-        .flatten();
         let env_bindings = engine.active_run_env_bindings(run_id);
         let report = judge_specs_core(
             JudgmentPhase::Work,
@@ -1670,13 +1647,12 @@ pub(crate) async fn run_live_check(
             &format!("chk-{short_run}-{nonce}"),
             Some("check"),
             config,
-            live_proxy,
             engine.external_sandbox,
             engine.is_remote_mode(),
             active_policy.as_ref(),
             existing_secrets,
             Some(&env_bindings),
-            config.limits.judgment_timeout(),
+            config.run.limits.judgment_timeout(),
             0,
         )
         .await?;
@@ -1795,7 +1771,7 @@ impl ProofBase<'_> {
             Some(self.candidate),
             files,
             &[],
-            &self.config.workspace.warm,
+            &self.config.run.workspace.warm,
         )?;
         let result = async {
             let lease = match (task_step, spec.environment.as_deref()) {
@@ -1835,7 +1811,7 @@ impl ProofBase<'_> {
                 task_step.map(StepId::as_str),
                 self.config,
                 bindings.as_ref(),
-                self.config.limits.judgment_timeout(),
+                self.config.run.limits.judgment_timeout(),
                 u64::try_from(jt.clone_duration.as_millis()).unwrap_or(0),
             )
             .await;
@@ -1896,7 +1872,7 @@ pub(crate) fn proof_checks<'a>(
 
 pub(crate) fn task_check_specs(
     task: &TaskItem,
-    config: &Config,
+    config: &RunConfig,
     accepted_spec: Option<&SpecDocument>,
 ) -> Vec<CheckSpec> {
     task_checks_with_files(task, config, accepted_spec)
@@ -1907,7 +1883,7 @@ pub(crate) fn task_check_specs(
 
 fn task_proof_specs(
     task: &TaskItem,
-    config: &Config,
+    config: &RunConfig,
     accepted_spec: Option<&SpecDocument>,
 ) -> Vec<(CheckSpec, Vec<String>)> {
     task_checks_with_files(task, config, accepted_spec)
@@ -1918,7 +1894,7 @@ fn task_proof_specs(
 
 pub(super) fn task_checks_with_files(
     task: &TaskItem,
-    config: &Config,
+    config: &RunConfig,
     accepted_spec: Option<&SpecDocument>,
 ) -> Vec<(CheckSpec, Vec<String>)> {
     let mut out = Vec::new();
@@ -2123,7 +2099,7 @@ mod tests {
             &ws,
             &repo,
             &base_commit,
-            &cfg,
+            &cfg.run,
             &session_scope,
             Some(&level0_test_paths),
             None,

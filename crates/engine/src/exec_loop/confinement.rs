@@ -5,13 +5,17 @@ use std::path::{Path, PathBuf};
 
 #[cfg(test)]
 use yunta_domain::config::KnownCli;
-use yunta_domain::config::{Config, ReadMode, KNOWN_CREDENTIAL_DIRS, KNOWN_CREDENTIAL_FILES};
+use yunta_domain::config::{
+    Config, ReadMode, RunConfig, KNOWN_CREDENTIAL_DIRS, KNOWN_CREDENTIAL_FILES,
+};
 use yunta_domain::workflow::NetworkSpec;
 use yunta_providers::declaration::{
     expand_home_path as expand_provider_home_path, ProviderDeclaration,
 };
+use yunta_sandbox::ca_bundle::CaBundle;
 use yunta_sandbox::confinement::{
-    CacheTemplates, Confinement, Network, ProxyEndpoint, ResourceLimits,
+    expand_home_path, is_safe_readable_override, CacheTemplates, Confinement, Network,
+    ProxyEndpoint, ReplaceableFile, ResourceLimits, SandboxBackend,
 };
 use yunta_sandbox::env::{
     build_session_env, resolve_secret_source, write_session_git_config, SecretRedactor,
@@ -22,37 +26,94 @@ use yunta_sandbox::proxy::{EgressProxy, ProxyConfig};
 /// Default host PATH fallback when `PATH` is absent from the daemon environment.
 const FALLBACK_PATH_VAR: &str = "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin";
 
-/// Resolves declared secret names from `config.secrets` (never including `forge.token`).
+/// A secret a launch declares that the live host config gives no value for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SecretUnavailable {
+    /// No trusted layer declares the name under `secrets:`.
+    Undeclared {
+        /// The name the node, command, judge or guard declares.
+        name: yunta_domain::id::SecretName,
+    },
+    /// The declared source gives no value.
+    Unresolved {
+        /// The name the node, command, judge or guard declares.
+        name: yunta_domain::id::SecretName,
+        /// The source's own error.
+        detail: String,
+    },
+}
+
+impl SecretUnavailable {
+    /// What a person reads: the secret, why it has no value, and the fix. A remote caller gets no
+    /// source detail, which can name a path or a helper on the daemon's machine.
+    #[must_use]
+    pub fn message(&self, is_remote: bool) -> String {
+        match self {
+            Self::Undeclared { name } if is_remote => format!(
+                "secret `{name}` is not declared on the server; contact a server administrator to declare `secrets.{name}`"
+            ),
+            Self::Undeclared { name } => format!(
+                "secret `{name}` is not declared; declare `secrets.{name}` in machine, organization, or person config"
+            ),
+            Self::Unresolved { name, .. } if is_remote => format!(
+                "secret `{name}` gives no value on the server; contact a server administrator to repair its source"
+            ),
+            Self::Unresolved { name, detail } => format!(
+                "secret `{name}` gives no value ({detail}); repair the source of `secrets.{name}`"
+            ),
+        }
+    }
+
+    /// The refusal of the launch that needs the secret.
+    #[must_use]
+    pub fn refusal(&self, is_remote: bool) -> yunta_protocol::error::ProtocolError {
+        yunta_protocol::error::ProtocolError::refused("secret_unavailable", self.message(is_remote))
+    }
+}
+
+/// Resolves the secrets a launch declares from the live `secrets:` (never `forge.token`).
+///
+/// A name no trusted layer declares, or whose source gives no value, fails the launch: a run
+/// checks its secret names when it starts, but the host config is read again at every launch,
+/// so a name can disappear in between, and a process launched without a secret it declares fails
+/// later with an error that names nothing.
 pub fn resolve_declared_secrets(
     config: &Config,
     names: &[yunta_domain::id::SecretName],
-) -> (BTreeMap<String, String>, SecretRedactor) {
-    resolve_declared_secrets_with_patterns(config, names, &[])
-}
-
-/// Resolves declared secret names from `config.secrets` and attaches organization
-/// `redaction.patterns` regexes to the returned [`SecretRedactor`].
-pub fn resolve_declared_secrets_with_patterns(
-    config: &Config,
-    names: &[yunta_domain::id::SecretName],
-    redaction_patterns: &[String],
-) -> (BTreeMap<String, String>, SecretRedactor) {
+) -> Result<BTreeMap<String, String>, SecretUnavailable> {
     let mut resolved = BTreeMap::new();
     for name in names {
-        if let Some(src) = config.secrets.get(name) {
-            if let Ok(val) = resolve_secret_source(src) {
-                resolved.insert(name.to_string(), val);
-            }
-        }
+        let Some(src) = config.host.secrets.get(name) else {
+            return Err(SecretUnavailable::Undeclared { name: name.clone() });
+        };
+        let val = resolve_secret_source(src).map_err(|detail| SecretUnavailable::Unresolved {
+            name: name.clone(),
+            detail,
+        })?;
+        resolved.insert(name.to_string(), val);
     }
-    let redactor = SecretRedactor::with_patterns(resolved.values().cloned(), redaction_patterns);
-    (resolved, redactor)
+    Ok(resolved)
+}
+
+/// Resolves a provider's `secrets` (variable -> declared secret) into variable -> value, skipping
+/// a secret that is undeclared or does not resolve.
+pub fn resolve_provider_secrets(
+    config: &Config,
+    secrets: &BTreeMap<String, yunta_domain::id::SecretName>,
+) -> BTreeMap<String, String> {
+    secrets
+        .iter()
+        .filter_map(|(var, name)| {
+            let val = resolve_secret_source(config.host.secrets.get(name)?).ok()?;
+            Some((var.clone(), val))
+        })
+        .collect()
 }
 
 /// Collects non-secret `env.pass` values from the daemon environment.
 fn collect_pass_vars(config: &Config) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
-    for var in &config.env_pass {
+    for var in &config.host.env_pass {
         if let Ok(val) = std::env::var(var) {
             out.insert(var.clone(), val);
         }
@@ -60,24 +121,9 @@ fn collect_pass_vars(config: &Config) -> BTreeMap<String, String> {
     out
 }
 
-/// Expands leading `~/` relative to the host's `$HOME`.
-pub fn expand_home_path(raw: &str, host_home: &Path) -> PathBuf {
-    let expanded = shellexpand::tilde_with_context(raw, || host_home.to_str());
-    if expanded.as_ref() != raw {
-        return PathBuf::from(expanded.as_ref());
-    }
-    if let Some(rest) = raw.strip_prefix("~/") {
-        host_home.join(rest)
-    } else if raw == "~" {
-        host_home.to_path_buf()
-    } else {
-        PathBuf::from(raw)
-    }
-}
-
 /// Returns the unconditional repository-relative protected path patterns (`.git`, `.yunta`,
 /// `AGENTS.md`, `CLAUDE.md`, and `permissions.paths.deny`) for non-exemptible contexts.
-pub(crate) fn unconditional_protected_patterns(config: &Config) -> Vec<String> {
+pub(crate) fn unconditional_protected_patterns(config: &RunConfig) -> Vec<String> {
     let mut patterns = hard_unconditional_protected_patterns(config);
     for p in &config.permissions.paths_deny {
         if !patterns.contains(p) {
@@ -90,7 +136,7 @@ pub(crate) fn unconditional_protected_patterns(config: &Config) -> Vec<String> {
 /// Returns strictly non-exemptible protected path patterns (`.git`, `.yunta`, `AGENTS.md`,
 /// `CLAUDE.md`, and organization-mandated `permissions.org_paths_deny`) that can never be
 /// waived by human `JudgeChange` approval or `allows_protected_proposal`.
-pub(crate) fn hard_unconditional_protected_patterns(config: &Config) -> Vec<String> {
+pub(crate) fn hard_unconditional_protected_patterns(config: &RunConfig) -> Vec<String> {
     let mut patterns = vec![
         ".git".to_string(),
         ".yunta".to_string(),
@@ -109,7 +155,7 @@ pub(crate) fn hard_unconditional_protected_patterns(config: &Config) -> Vec<Stri
 /// `permissions.paths_deny` excluding organization-mandated `org_paths_deny`) that remain
 /// protected by default and may be exempted only for exact paths explicitly approved via a
 /// human `JudgeChange` decision.
-pub(crate) fn exemptible_protected_patterns(config: &Config) -> Vec<String> {
+pub(crate) fn exemptible_protected_patterns(config: &RunConfig) -> Vec<String> {
     let mut patterns = config.judges.clone();
     for p in &config.permissions.paths_deny {
         if !config.permissions.org_paths_deny.contains(p) && !patterns.contains(p) {
@@ -136,7 +182,7 @@ fn insert_protected_path(out: &mut BTreeSet<PathBuf>, path: PathBuf) {
 /// organization-mandated `org_paths_deny`).
 pub(crate) fn expand_protected_paths_with_judges(
     tree: &Path,
-    config: &Config,
+    config: &RunConfig,
     approved_judge_paths: &BTreeSet<String>,
 ) -> Vec<PathBuf> {
     let mut out: BTreeSet<PathBuf> = BTreeSet::new();
@@ -455,12 +501,13 @@ pub async fn bind_session_proxy_with_policy(
     .await
 }
 
-/// Resolved per-command secrets, optional live egress proxy, optional staged CA bundle,
-/// and secret redactor for a configured [`yunta_domain::config::CommandSpec`].
+/// Resolved per-command secrets, optional live egress proxy, the CA bundle a networked command
+/// stages, and secret redactor for a configured [`yunta_domain::config::CommandSpec`].
 pub(crate) struct CommandSpecRuntime {
     pub(crate) secrets: BTreeMap<String, String>,
     pub(crate) proxy: Option<EgressProxy>,
-    pub(crate) staged_ca_bundle: Option<super::gateway::PreparedCaBundle>,
+    /// The system's roots alone unless the command reaches the network.
+    pub(crate) ca_bundle: CaBundle,
     pub(crate) redactor: SecretRedactor,
 }
 
@@ -477,7 +524,6 @@ pub(crate) async fn prepare_command_spec_runtime(
     token: String,
     cmd_spec: Option<&yunta_domain::config::CommandSpec>,
     config: &Config,
-    live_upstream_proxy: Option<String>,
     external_sandbox: bool,
     is_remote: bool,
     policy: Option<&yunta_domain::policy::OrgPolicy>,
@@ -490,27 +536,29 @@ pub(crate) async fn prepare_command_spec_runtime(
         return Ok(CommandSpecRuntime {
             secrets: BTreeMap::new(),
             proxy: None,
-            staged_ca_bundle: None,
+            ca_bundle: CaBundle::default(),
             redactor,
         });
     };
 
-    let (secrets, _) =
-        resolve_declared_secrets_with_patterns(config, &spec.secrets, redaction_patterns);
+    let secrets =
+        resolve_declared_secrets(config, &spec.secrets).map_err(|e| e.message(is_remote))?;
     existing_redaction_secrets.extend(secrets.values().cloned());
     let redactor = SecretRedactor::with_patterns(existing_redaction_secrets, redaction_patterns);
 
-    let proxy = if spec.network.is_empty() {
-        None
+    let (proxy, ca_bundle) = if spec.network.is_empty() {
+        (None, CaBundle::default())
     } else {
+        let ca_bundle = crate::trust::load_ca_bundle(
+            &config.host,
+            &host_home_dir(),
+            data_dir,
+            &[project_root, tree],
+        )
+        .map_err(|err| crate::trust::ca_bundle_refusal(&err, is_remote).fix)?;
         tokio::fs::create_dir_all(session_dir)
             .await
             .map_err(|e| format!("cannot create command confinement dir: {e}"))?;
-        let mut proxy_config = config.clone();
-        proxy_config.upstream_proxy = super::gateway::hydrate_upstream_proxy_credentials(
-            config.upstream_proxy.as_deref(),
-            live_upstream_proxy.as_deref(),
-        );
         let net_spec = if spec
             .network
             .iter()
@@ -520,54 +568,24 @@ pub(crate) async fn prepare_command_spec_runtime(
         } else {
             NetworkSpec::Hosts(spec.network.clone())
         };
-        bind_session_proxy_with_policy(
+        let proxy = bind_session_proxy_with_policy(
             session_dir,
             token,
             None,
             Some(&net_spec),
-            &proxy_config,
+            config,
             &[],
             external_sandbox,
             policy,
         )
-        .await?
-    };
-
-    let staged_ca_bundle = if proxy.is_some() {
-        let ca_entries = super::gateway::collect_ca_bundle_entries(config, None);
-        if ca_entries.is_empty() {
-            None
-        } else {
-            let host_home = host_home_dir();
-            match super::gateway::prepare_session_ca_bundles(
-                &ca_entries,
-                session_dir,
-                config,
-                &host_home,
-                data_dir,
-                project_root,
-                tree,
-                is_remote,
-            )
-            .await
-            {
-                Ok(bundle) => bundle,
-                Err(err) => {
-                    if let Some(p) = proxy {
-                        p.close().await;
-                    }
-                    return Err(err.fix);
-                }
-            }
-        }
-    } else {
-        None
+        .await?;
+        (proxy, ca_bundle)
     };
 
     Ok(CommandSpecRuntime {
         secrets,
         proxy,
-        staged_ca_bundle,
+        ca_bundle,
         redactor,
     })
 }
@@ -733,7 +751,7 @@ pub async fn bind_session_proxy_with_gateway_extras(
             }
             allow_open_public = ceiling == NetworkCeiling::Open;
             if declaration.is_some() {
-                for h in &config.network_hosts {
+                for h in &config.run.network_hosts {
                     let norm = normalize_proxy_host(h);
                     if !norm.is_empty() {
                         allowed.insert(norm);
@@ -754,7 +772,7 @@ pub async fn bind_session_proxy_with_gateway_extras(
                 }
             } else {
                 if declaration.is_some() {
-                    for h in &config.network_hosts {
+                    for h in &config.run.network_hosts {
                         let norm = normalize_proxy_host(h);
                         if !norm.is_empty() {
                             allowed.insert(norm);
@@ -772,7 +790,7 @@ pub async fn bind_session_proxy_with_gateway_extras(
         None => {
             if declaration.is_some() {
                 if ceiling != NetworkCeiling::None {
-                    for h in &config.network_hosts {
+                    for h in &config.run.network_hosts {
                         let norm = normalize_proxy_host(h);
                         if !norm.is_empty() {
                             allowed.insert(norm);
@@ -820,7 +838,7 @@ pub async fn bind_session_proxy_with_gateway_extras(
         external_non_loopback_private_endpoints,
         allowed_public_endpoints,
         denied_loopback_ports,
-        upstream_proxy: config.upstream_proxy.clone(),
+        upstream_proxy: config.host.upstream_proxy.clone(),
         ..ProxyConfig::default()
     };
 
@@ -900,7 +918,8 @@ fn build_command_confinement_with_home(
         writable.push(input.tree.to_path_buf());
     }
 
-    let protected = expand_protected_paths_with_judges(input.tree, input.config, &BTreeSet::new());
+    let protected =
+        expand_protected_paths_with_judges(input.tree, &input.config.run, &BTreeSet::new());
 
     let (unreadable, mut readable) = build_read_boundaries(
         input.config,
@@ -938,15 +957,16 @@ fn build_command_confinement_with_home(
         env_endpoints: Vec::new(),
         env,
         limits: ResourceLimits {
-            idle: Some(input.config.limits.session_idle),
-            wall: input.config.limits.session_wall,
-            memory: input.config.limits.session_memory,
-            processes: input.config.limits.session_processes,
+            idle: Some(input.config.run.limits.session_idle),
+            wall: input.config.run.limits.session_wall,
+            memory: input.config.run.limits.session_memory,
+            processes: input.config.run.limits.session_processes,
         },
         loopback_ipc: false,
         denied_loopback_ports: Vec::new(),
         pinned_loopback: Vec::new(),
         readonly_file_overlays: Vec::new(),
+        replaceable: Vec::new(),
         session_dir: Some(input.session_dir.to_path_buf()),
         cache_templates: Some(CacheTemplates::Command(
             input.data_dir.join("cache-templates"),
@@ -1028,9 +1048,28 @@ pub fn build_session_confinement_with_home(
     for st in &input.declaration.state {
         writable.push(expand_provider_home_path(&host_home, st));
     }
+    // A backend that cannot let a rename land on the file grants it writable: the file can then
+    // change only in place.
+    let replaces_files =
+        SandboxBackend::on_host(input.external_sandbox).is_some_and(SandboxBackend::replaces_files);
+    let mut replaceable = Vec::new();
+    for file in &input.declaration.replaceable {
+        let target = host_home.join(&file.target);
+        if replaces_files {
+            replaceable.push(ReplaceableFile {
+                target,
+                temporary: host_home.join(&file.temporary),
+            });
+        } else {
+            writable.push(target);
+        }
+    }
 
-    let mut protected =
-        expand_protected_paths_with_judges(input.tree, input.config, input.approved_judge_paths);
+    let mut protected = expand_protected_paths_with_judges(
+        input.tree,
+        &input.config.run,
+        input.approved_judge_paths,
+    );
     for sp in input.spec_protected_files {
         protected.push(sp.clone());
     }
@@ -1058,13 +1097,13 @@ pub fn build_session_confinement_with_home(
     {
         let expanded = expand_provider_home_path(&host_home, p);
         let canon_expanded = canonicalize_with_existing_ancestor(&expanded);
-        if !super::gateway::matches_read_deny(
+        if !yunta_sandbox::confinement::matches_read_deny(
             &expanded,
-            &input.config.permissions.read_deny,
+            &input.config.host.read.deny,
             &host_home,
-        ) && !super::gateway::matches_read_deny(
+        ) && !yunta_sandbox::confinement::matches_read_deny(
             &canon_expanded,
-            &input.config.permissions.read_deny,
+            &input.config.host.read.deny,
             &host_home,
         ) {
             // Provider-declared auth paths (such as `Library/Keychains` for macOS subscription
@@ -1085,7 +1124,7 @@ pub fn build_session_confinement_with_home(
         readable.push(helper.clone());
     }
     let mut toolchain_denied: Vec<PathBuf> = vec![input.data_dir.to_path_buf()];
-    for deny in &input.config.permissions.read_deny {
+    for deny in &input.config.host.read.deny {
         toolchain_denied.push(expand_home_path(deny, &host_home));
     }
     if let Some(prog) = input.program_override {
@@ -1128,6 +1167,7 @@ pub fn build_session_confinement_with_home(
     Ok(Confinement {
         tree: input.tree.to_path_buf(),
         writable,
+        replaceable,
         protected,
         unreadable,
         readable,
@@ -1136,10 +1176,10 @@ pub fn build_session_confinement_with_home(
         env_endpoints: Vec::new(),
         env,
         limits: ResourceLimits {
-            idle: Some(input.config.limits.session_idle),
-            wall: input.config.limits.session_wall,
-            memory: input.config.limits.session_memory,
-            processes: input.config.limits.session_processes,
+            idle: Some(input.config.run.limits.session_idle),
+            wall: input.config.run.limits.session_wall,
+            memory: input.config.run.limits.session_memory,
+            processes: input.config.run.limits.session_processes,
         },
         loopback_ipc: input.declaration.loopback_ipc,
         denied_loopback_ports: Vec::new(),
@@ -1212,19 +1252,13 @@ fn has_trusted_claude_api_key(pcfg: Option<&yunta_domain::config::ProviderConfig
     if pcfg.source_scope == Some(yunta_domain::config::ConfigScope::Project) {
         return false;
     }
-    let has_secret = pcfg.secrets.iter().any(|s| {
-        matches!(
-            s.as_str(),
-            "ANTHROPIC_API_KEY" | "ANTHROPIC_AUTH_TOKEN" | "CLAUDE_CODE_OAUTH_TOKEN"
-        )
-    });
-    let has_env = [
-        "ANTHROPIC_API_KEY",
-        "ANTHROPIC_AUTH_TOKEN",
-        "CLAUDE_CODE_OAUTH_TOKEN",
-    ]
-    .iter()
-    .any(|k| pcfg.env.get(*k).is_some_and(|v| !v.trim().is_empty()));
+    let claude = yunta_domain::config::KnownCli::Claude;
+    let has_secret = pcfg.credential_secrets(Some(claude)).next().is_some();
+    let has_env = claude
+        .profile()
+        .credential_env
+        .iter()
+        .any(|k| pcfg.env.get(*k).is_some_and(|v| !v.trim().is_empty()));
     has_secret || has_env
 }
 
@@ -1253,7 +1287,7 @@ pub fn check_provider_confinement_conflicts(
     let effective_loads = loads_override.unwrap_or(if is_remote {
         LoadsPolicy::Run
     } else {
-        config.default_loads
+        config.run.default_loads
     });
     let load_person_config = effective_loads == LoadsPolicy::Person && !is_remote;
 
@@ -1275,24 +1309,17 @@ pub fn check_provider_confinement_conflicts(
             continue;
         };
         let has_builtin_gw = builtin_gateways.contains_key(decl.kind.as_str());
-        let ext_gw = if has_builtin_gw {
-            None
-        } else {
-            pcfg_opt
-                .as_ref()
-                .and_then(|p| p.gateway.as_ref())
-                .and_then(|gr| config.gateways.get(&gr.id))
-        };
-        let has_gateway = has_builtin_gw || ext_gw.is_some();
-        let strip_keychain = has_builtin_gw
-            || ext_gw.is_some_and(|gw| gw.auth.as_ref().is_some_and(|a| a.strip_keychain));
+        let has_ext_gw = !has_builtin_gw && pcfg_opt.as_ref().is_some_and(|p| p.gateway.is_some());
+        let has_gateway = has_builtin_gw || has_ext_gw;
+        let strip_keychain =
+            has_builtin_gw || super::gateway::credential_is_secrets(&decl, pcfg_opt.as_ref());
 
         let is_denied_path = |abs: &Path| {
             let canon = canonicalize_with_existing_ancestor(abs);
-            super::gateway::matches_read_deny(abs, &config.permissions.read_deny, host_home)
-                || super::gateway::matches_read_deny(
+            yunta_sandbox::confinement::matches_read_deny(abs, &config.host.read.deny, host_home)
+                || yunta_sandbox::confinement::matches_read_deny(
                     &canon,
-                    &config.permissions.read_deny,
+                    &config.host.read.deny,
                     host_home,
                 )
         };
@@ -1366,6 +1393,7 @@ pub fn check_provider_confinement_conflicts(
                     denied_loopback_ports: Vec::new(),
                     pinned_loopback: Vec::new(),
                     readonly_file_overlays: Vec::new(),
+                    replaceable: Vec::new(),
                     session_dir: None,
                     cache_templates: None,
                     marker_dir: None,
@@ -1481,15 +1509,22 @@ pub fn check_provider_confinement_conflicts(
                 if strip_keychain
                     && matches!(
                         rel.as_str(),
-                        ".claude/.credentials.json"
-                            | ".claude.json"
-                            | ".claude.json.tmp.*"
-                            | ".codex/auth.json"
+                        ".claude/.credentials.json" | ".codex/auth.json"
                     )
                 {
                     continue;
                 }
                 checked_rels.push(rel.as_str());
+            }
+            for rel in decl
+                .replaceable
+                .iter()
+                .filter_map(|file| file.target.to_str())
+            {
+                if strip_keychain && rel == ".claude.json" {
+                    continue;
+                }
+                checked_rels.push(rel);
             }
             for rel in &decl.readable {
                 if (strip_keychain || api_key_auth)
@@ -1522,9 +1557,6 @@ pub fn check_provider_confinement_conflicts(
             }
 
             for rel in checked_rels {
-                if rel.contains('*') {
-                    continue;
-                }
                 let abs = expand_provider_home_path(host_home, rel);
                 if is_denied_path(&abs) {
                     let logical = if rel.starts_with('/') || rel.starts_with("~/") {
@@ -1597,48 +1629,6 @@ pub(crate) fn canonicalize_with_existing_ancestor(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-pub(crate) fn is_safe_readable_override(
-    candidate: &Path,
-    host_home: &Path,
-    data_dir: &Path,
-) -> bool {
-    if candidate
-        .to_string_lossy()
-        .chars()
-        .any(|c| matches!(c, '*' | '?' | '[' | ']' | '{' | '}'))
-    {
-        return false;
-    }
-    let canon_cand = canonicalize_with_existing_ancestor(candidate);
-    let canon_home = canonicalize_with_existing_ancestor(host_home);
-    let canon_data = canonicalize_with_existing_ancestor(data_dir);
-
-    // Reject `/`, `$HOME`, `data_dir`, and any ancestor of `$HOME` or `data_dir`.
-    if canon_cand == Path::new("/")
-        || canon_home.starts_with(&canon_cand)
-        || canon_data.starts_with(&canon_cand)
-        || canon_cand.starts_with(&canon_data)
-    {
-        return false;
-    }
-    // Reject any candidate equal to or inside well-known credential directories/files
-    // (including `~/.yunta`, `~/.cargo/credentials.toml`, and `~/Library/Keychains`).
-    // Enclosing trusted paths such as `~/.config` remain permitted because Seatbelt and bwrap
-    // re-apply nested `unreadable` entries (`~/.config/gh`, `~/.config/gcloud`) last.
-    for cred in KNOWN_CREDENTIAL_DIRS
-        .iter()
-        .copied()
-        .chain(KNOWN_CREDENTIAL_FILES.iter().copied())
-    {
-        let cred_path = canon_home.join(cred);
-        let canon_cred = canonicalize_with_existing_ancestor(&cred_path);
-        if canon_cand.starts_with(&canon_cred) {
-            return false;
-        }
-    }
-    true
-}
-
 fn push_safe_resolved_binary(
     binary: &Path,
     path_var: &str,
@@ -1689,13 +1679,13 @@ fn build_read_boundaries(
     let mask_project_root = !canon_project_root.starts_with(&canon_home)
         && !canon_project_root.starts_with(&canon_tree);
 
-    match config.permissions.read_mode {
+    match config.host.read.mode {
         ReadMode::PrivateHome => {
             unreadable.push(host_home.to_path_buf());
             if mask_project_root {
                 unreadable.push(project_root.to_path_buf());
             }
-            for allow in &config.permissions.read_allow {
+            for allow in &config.host.read.allow {
                 if !allow.split(['/', '\\']).any(|seg| seg == "..") {
                     let expanded = expand_home_path(allow, host_home);
                     if is_safe_readable_override(&expanded, host_home, data_dir) {
@@ -1703,12 +1693,12 @@ fn build_read_boundaries(
                     }
                 }
             }
-            for deny in &config.permissions.read_deny {
+            for deny in &config.host.read.deny {
                 unreadable.push(expand_home_path(deny, host_home));
             }
         }
         ReadMode::Open => {
-            for deny in &config.permissions.read_deny {
+            for deny in &config.host.read.deny {
                 unreadable.push(expand_home_path(deny, host_home));
             }
         }
@@ -1717,7 +1707,7 @@ fn build_read_boundaries(
             if mask_project_root {
                 unreadable.push(project_root.to_path_buf());
             }
-            for allow in &config.permissions.read_allow {
+            for allow in &config.host.read.allow {
                 if !allow.split(['/', '\\']).any(|seg| seg == "..") {
                     let expanded = expand_home_path(allow, host_home);
                     if is_safe_readable_override(&expanded, host_home, data_dir) {
@@ -1746,7 +1736,7 @@ fn build_read_boundaries(
                     }
                 }
             }
-            for deny in &config.permissions.read_deny {
+            for deny in &config.host.read.deny {
                 unreadable.push(expand_home_path(deny, host_home));
             }
         }
@@ -1773,10 +1763,13 @@ mod tests {
         std::fs::create_dir_all(&kb).expect("kb");
 
         let mut cfg = Config::default();
-        cfg.judges.push("judge.sh".to_string());
-        cfg.judges.push("tests/golden/**".to_string());
-        cfg.judges.push(".github/**".to_string());
-        cfg.permissions.paths_deny.push("secrets.env".to_string());
+        cfg.run.judges.push("judge.sh".to_string());
+        cfg.run.judges.push("tests/golden/**".to_string());
+        cfg.run.judges.push(".github/**".to_string());
+        cfg.run
+            .permissions
+            .paths_deny
+            .push("secrets.env".to_string());
         std::fs::create_dir_all(tree.join("tests/golden")).expect("golden");
         std::fs::write(tree.join("tests/golden/a.snap"), "a").expect("a.snap");
         std::fs::write(tree.join("tests/golden/b.snap"), "b").expect("b.snap");
@@ -1935,8 +1928,9 @@ mod tests {
             .protected
             .contains(&tree.join(".github/scripts")));
 
-        let uncond = unconditional_protected_patterns(&cfg);
-        let broker_protected = expand_protected_paths_with_judges(&tree, &cfg, &nested_approved);
+        let uncond = unconditional_protected_patterns(&cfg.run);
+        let broker_protected =
+            expand_protected_paths_with_judges(&tree, &cfg.run, &nested_approved);
         let approved_vec: Vec<String> = nested_approved.iter().cloned().collect();
         let broker = yunta_providers::port::DefaultPolicyBroker::new(
             tree.clone(),
@@ -1945,7 +1939,7 @@ mod tests {
             true,
         )
         .and_then(|b| b.with_protected_patterns(&uncond))
-        .and_then(|b| b.with_judge_patterns(&cfg.judges, &approved_vec))
+        .and_then(|b| b.with_judge_patterns(&cfg.run.judges, &approved_vec))
         .expect("broker");
         use yunta_providers::port::{PermissionDecision, PolicyBroker};
         assert!(matches!(
@@ -1979,12 +1973,8 @@ mod tests {
         // in `unreadable`; `load_person_config == true` keeps them readable.
         // Also verifies `build_read_boundaries` drops `..` traversal entries in `read_allow`.
         let mut cfg = Config::default();
-        cfg.permissions
-            .read_allow
-            .push("~/.cargo/../.ssh".to_string());
-        cfg.permissions
-            .read_allow
-            .push("~/.cargo/registry".to_string());
+        cfg.host.read.allow.push("~/.cargo/../.ssh".to_string());
+        cfg.host.read.allow.push("~/.cargo/registry".to_string());
         let decl = ProviderDeclaration::from(KnownCli::Codex);
         let empty = BTreeSet::new();
 
@@ -2088,7 +2078,9 @@ mod tests {
         // 2. Workflow `network: ["169.254.169.254", "metadata.google.internal", "127.0.0.1"]`
         // MUST NEVER auto-promote into `private_hosts`; proxy must reject CONNECT with 403,
         // and a command node (`declaration: None`) must NOT inherit `config.network_hosts`.
-        cfg.network_hosts.push("config-only.example".to_string());
+        cfg.run
+            .network_hosts
+            .push("config-only.example".to_string());
         let spec = NetworkSpec::Hosts(vec![
             "169.254.169.254".to_string(),
             "metadata.google.internal".to_string(),
@@ -2222,13 +2214,13 @@ mod tests {
     #[test]
     fn expand_protected_paths_with_judges_preserves_directory_markers_when_exemptions_active() {
         let td = tempfile::tempdir().unwrap();
-        let cfg = Config {
+        let cfg = RunConfig {
             judges: vec![
                 "acceptance/**".to_string(),
                 "specs/".to_string(),
                 "tests/approved.rs".to_string(),
             ],
-            ..Config::default()
+            ..RunConfig::default()
         };
         let mut approved = BTreeSet::new();
         approved.insert("tests/approved.rs".to_string());
@@ -2259,9 +2251,9 @@ mod tests {
             "expand_protected_paths must preserve trailing slash over bare path: {direct:?}"
         );
         let mut cfg_dup = Config::default();
-        cfg_dup.permissions.paths_deny = vec!["docs".to_string()];
-        cfg_dup.judges = vec!["docs/**".to_string()];
-        let merged = expand_protected_paths_with_judges(td.path(), &cfg_dup, &BTreeSet::new());
+        cfg_dup.run.permissions.paths_deny = vec!["docs".to_string()];
+        cfg_dup.run.judges = vec!["docs/**".to_string()];
+        let merged = expand_protected_paths_with_judges(td.path(), &cfg_dup.run, &BTreeSet::new());
         assert!(
             merged
                 .iter()
@@ -2350,11 +2342,8 @@ mod tests {
         // With `read_deny: ["~/.config", "~/.tool-versions"]`: both denied paths are suppressed
         // from `readable` while `~/.local/share/mise/shims` remains granted.
         let mut cfg_deny = Config::default();
-        cfg_deny.permissions.read_deny.push("~/.config".to_string());
-        cfg_deny
-            .permissions
-            .read_deny
-            .push("~/.tool-versions".to_string());
+        cfg_deny.host.read.deny.push("~/.config".to_string());
+        cfg_deny.host.read.deny.push("~/.tool-versions".to_string());
         let conf_deny = build_for(&cfg_deny);
         assert!(
             conf_deny
@@ -2398,8 +2387,8 @@ mod tests {
 
         for mode in [ReadMode::Open, ReadMode::PrivateHome, ReadMode::Allowlist] {
             let mut cfg = Config::default();
-            cfg.permissions.read_mode = mode;
-            cfg.permissions.read_allow = vec![
+            cfg.host.read.mode = mode;
+            cfg.host.read.allow = vec![
                 "/".to_string(),
                 "~".to_string(),
                 "~/.ssh".to_string(),
@@ -2467,8 +2456,8 @@ mod tests {
 
         for mode in [ReadMode::PrivateHome, ReadMode::Open, ReadMode::Allowlist] {
             let mut cfg = Config::default();
-            cfg.permissions.read_mode = mode;
-            cfg.permissions.read_allow = vec!["~/.cargo".to_string()];
+            cfg.host.read.mode = mode;
+            cfg.host.read.allow = vec!["~/.cargo".to_string()];
 
             let conf = build_session_confinement_with_home(
                 &SessionConfinementInput {
@@ -2658,7 +2647,7 @@ mod tests {
 
         for mode in [ReadMode::PrivateHome, ReadMode::Allowlist] {
             let mut cfg = Config::default();
-            cfg.permissions.read_mode = mode;
+            cfg.host.read.mode = mode;
 
             let conf = build_command_confinement_with_home(
                 &CommandConfinementInput {
@@ -2792,8 +2781,9 @@ mod tests {
         // 2. Explicit `permissions.read.deny: ["~/Library/Keychains"]` overrides provider declaration.
         let mut cfg_deny = Config::default();
         cfg_deny
-            .permissions
-            .read_deny
+            .host
+            .read
+            .deny
             .push("~/Library/Keychains".to_string());
         let prof_deny = render_for(&cfg_deny, &kc_decl);
         assert!(
@@ -2812,7 +2802,7 @@ mod tests {
             .readable
             .retain(|p| p != "Library/Keychains");
         let mut cfg_open = Config::default();
-        cfg_open.permissions.read_mode = ReadMode::Open;
+        cfg_open.host.read.mode = ReadMode::Open;
         for (label, decl) in [
             ("gateway-claude", &gw_claude),
             ("gateway-codex", &gw_codex),
@@ -2840,7 +2830,7 @@ mod tests {
         assert!(fake_home.join(".claude/debug").is_dir());
         assert!(fake_home.join(".claude/todos").is_dir());
         assert!(fake_home.join(".claude/session-env").is_dir());
-        assert!(!fake_home.join(".claude.json.tmp.*").exists());
+        assert!(!fake_home.join(".claude.json").exists());
 
         #[cfg(unix)]
         {
@@ -2856,6 +2846,83 @@ mod tests {
     }
 
     #[test]
+    fn claude_json_is_replaceable_where_the_backend_renames_and_writable_on_bubblewrap() {
+        let td = tempfile::tempdir().unwrap();
+        let home = td.path().join("home");
+        let tree = td.path().join("tree");
+        let data = td.path().join("data");
+        let session = td.path().join("sess");
+        let knowledge = td.path().join("ro");
+        for dir in [&home, &tree, &data, &knowledge] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let decl = ProviderDeclaration::from(KnownCli::Claude);
+        let cfg = Config::default();
+        let (empty_approved, empty_env, empty_secrets) =
+            (BTreeSet::new(), BTreeMap::new(), BTreeMap::new());
+        let build = |external_sandbox: bool| {
+            build_session_confinement_with_home(
+                &SessionConfinementInput {
+                    tree: &tree,
+                    project_root: &tree,
+                    data_dir: &data,
+                    session_dir: &session,
+                    knowledge_ro_dir: &knowledge,
+                    session_mark: "replaceable-test",
+                    step_id: Some("node@1"),
+                    writable_tree: true,
+                    approved_judge_paths: &empty_approved,
+                    spec_protected_files: &[],
+                    declaration: &decl,
+                    config: &cfg,
+                    provider_env: &empty_env,
+                    secrets: &empty_secrets,
+                    proxy: None,
+                    mcp_socket: None,
+                    external_sandbox,
+                    helper_binary: None,
+                    program_override: None,
+                    load_person_config: false,
+                },
+                home.clone(),
+            )
+            .unwrap()
+        };
+        let target = home.join(".claude.json");
+        let replaceable = ReplaceableFile {
+            target: target.clone(),
+            temporary: home.join(".claude.json.tmp.*"),
+        };
+
+        // An outer VM or container confines nothing per file, so the rename always lands.
+        let external = build(true);
+        assert_eq!(external.replaceable, vec![replaceable.clone()]);
+        assert!(!external.writable.contains(&target));
+        assert!(
+            yunta_sandbox::confinement::wrap_command(&external, Path::new("/bin/true"), &[])
+                .is_ok(),
+            "the catalog's temporary glob must sit beside its target"
+        );
+
+        let native = build(false);
+        assert!(
+            native
+                .writable
+                .iter()
+                .chain(&native.readable)
+                .all(|p| !p.to_string_lossy().contains('*')),
+            "no wildcard may reach a writable or readable path"
+        );
+        if cfg!(target_os = "linux") {
+            assert!(native.replaceable.is_empty());
+            assert!(native.writable.contains(&target));
+        } else {
+            assert_eq!(native.replaceable, vec![replaceable]);
+            assert!(!native.writable.contains(&target));
+        }
+    }
+
+    #[test]
     fn allows_protected_proposal_exempts_project_paths_deny_but_never_hard_or_org_paths() {
         let td = tempfile::tempdir().unwrap();
         let tree = td.path().join("tree");
@@ -2867,8 +2934,8 @@ mod tests {
         std::fs::write(tree.join("proj-guarded/app.yaml"), "v: 1\n").unwrap();
 
         let mut cfg = Config::default();
-        cfg.permissions.org_paths_deny = vec!["org-locked/**".to_string()];
-        cfg.permissions.paths_deny =
+        cfg.run.permissions.org_paths_deny = vec!["org-locked/**".to_string()];
+        cfg.run.permissions.paths_deny =
             vec!["org-locked/**".to_string(), "proj-guarded/**".to_string()];
 
         let approved: BTreeSet<String> = [
@@ -2880,7 +2947,7 @@ mod tests {
         .collect();
 
         let tree = std::fs::canonicalize(&tree).unwrap();
-        let protected = expand_protected_paths_with_judges(&tree, &cfg, &approved);
+        let protected = expand_protected_paths_with_judges(&tree, &cfg.run, &approved);
         assert!(
             protected.iter().any(|p| p == &tree.join(".yunta")),
             ".yunta must stay unconditionally protected despite approval: {protected:?}"
@@ -2925,7 +2992,6 @@ mod tests {
             "tok-open".into(),
             Some(&spec),
             &cfg,
-            None,
             false,
             false,
             Some(&restricted_policy),
@@ -2947,7 +3013,6 @@ mod tests {
             "tok-open-ok".into(),
             Some(&spec),
             &cfg,
-            None,
             false,
             false,
             None,
@@ -2979,7 +3044,7 @@ mod tests {
 
         // 1. `~/.codex/*` shadows BOTH `~/.codex/packages` standalone binary AND `~/.codex/auth.json` in Mode A.
         let mut cfg = Config::default();
-        cfg.permissions.read_deny.push("~/.codex/*".into());
+        cfg.host.read.deny.push("~/.codex/*".into());
         let conflicts = check_provider_confinement_conflicts(
             &cfg,
             &[("codex".into(), None)],
@@ -3016,11 +3081,8 @@ mod tests {
         std::fs::write(&clean_codex, "#!/bin/sh\nexit 0\n").unwrap();
         std::fs::set_permissions(&clean_codex, std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut cfg_gw = Config::default();
-        cfg_gw.permissions.read_deny.push("~/.codex".into());
-        cfg_gw
-            .permissions
-            .read_deny
-            .push("~/Library/Keychains".into());
+        cfg_gw.host.read.deny.push("~/.codex".into());
+        cfg_gw.host.read.deny.push("~/Library/Keychains".into());
         let gw_conflicts = check_provider_confinement_conflicts(
             &cfg_gw,
             &[("codex".into(), None)],
@@ -3063,7 +3125,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn check_provider_confinement_conflicts_skips_claude_credentials_when_strip_keychain_active() {
+    fn check_provider_confinement_conflicts_skips_claude_credentials_when_the_login_is_withheld() {
         use std::os::unix::fs::PermissionsExt as _;
 
         let td = tempfile::tempdir().unwrap();
@@ -3078,9 +3140,10 @@ mod tests {
         std::fs::set_permissions(&claude_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let mut cfg = Config::default();
-        cfg.permissions.read_deny.push("~/.claude.json".into());
-        cfg.permissions
-            .read_deny
+        cfg.host.read.deny.push("~/.claude.json".into());
+        cfg.host
+            .read
+            .deny
             .push("~/.claude/.credentials.json".into());
 
         // Built-in gateway (`strip_keychain == true`) strips host Claude credential files, so
@@ -3100,7 +3163,8 @@ mod tests {
             "Claude built-in gateway with strip_keychain must not flag denied host credentials: {builtin_gw_conflicts:?}"
         );
 
-        // External gateway with `auth.strip_keychain: true` (default) also produces zero conflicts.
+        // A declared gateway whose credential is the provider's secrets also produces zero
+        // conflicts: the person's login is never offered.
         let mut ext_cfg = yunta_domain::config::parse_config(
             r#"
 version: 1
@@ -3112,22 +3176,19 @@ permissions:
 secrets:
   GW_TOK:
     env: YUNTA_TEST_GW_TOK
-gateways:
-  corp:
-    url: https://gw.example.com
-    auth:
-      secret: GW_TOK
 providers:
   claude:
     cli: claude
-    gateway: corp
+    gateway: https://gw.example.com
+    secrets:
+      - ANTHROPIC_AUTH_TOKEN: GW_TOK
 "#,
             yunta_domain::config::ConfigScope::Organization,
         )
         .unwrap()
         .config;
         let claude_id = yunta_domain::id::ProviderId::parse("claude").unwrap();
-        let claude_pcfg = ext_cfg.providers.get(&claude_id).cloned();
+        let claude_pcfg = ext_cfg.host.providers.get(&claude_id).cloned();
         let ext_conflicts = check_provider_confinement_conflicts(
             &ext_cfg,
             &[("claude".into(), claude_pcfg)],
@@ -3140,12 +3201,12 @@ providers:
         );
         assert!(
             ext_conflicts.is_empty(),
-            "Claude external gateway with strip_keychain must not flag denied host credentials: {ext_conflicts:?}"
+            "Claude gateway whose credential is its secrets must not flag denied host credentials: {ext_conflicts:?}"
         );
 
-        // Without any gateway (`strip_keychain == false`), denying `~/.claude.json` MUST still flag a conflict.
-        ext_cfg.providers.clear();
-        ext_cfg.gateways.clear();
+        // Without a gateway or a credential secret, the person's login is offered, so denying
+        // `~/.claude.json` MUST still flag a conflict.
+        ext_cfg.host.providers.clear();
         let no_gw_conflicts = check_provider_confinement_conflicts(
             &ext_cfg,
             &[("claude".into(), None)],
@@ -3159,6 +3220,35 @@ providers:
         assert!(
             no_gw_conflicts.iter().any(|c| c.path == "~/.claude.json"),
             "Claude without gateway must still report denied ~/.claude.json: {no_gw_conflicts:?}"
+        );
+
+        // A credential secret withholds the login without a gateway too.
+        let secret_pcfg = yunta_domain::config::ProviderConfig {
+            cli: Some(yunta_domain::config::KnownCli::Claude),
+            acp: Vec::new(),
+            command: Vec::new(),
+            hosts: Vec::new(),
+            env: BTreeMap::new(),
+            secrets: BTreeMap::from([(
+                "ANTHROPIC_API_KEY".to_string(),
+                yunta_domain::id::SecretName::parse("GW_TOK").unwrap(),
+            )]),
+            gateway: None,
+            source_scope: Some(yunta_domain::config::ConfigScope::Organization),
+        };
+        let secret_conflicts = check_provider_confinement_conflicts(
+            &ext_cfg,
+            &[("claude".into(), Some(secret_pcfg))],
+            &home,
+            &data_dir,
+            &bin_dir.to_string_lossy(),
+            &BTreeMap::new(),
+            false,
+            Some(yunta_domain::config::LoadsPolicy::Run),
+        );
+        assert!(
+            secret_conflicts.is_empty(),
+            "a Claude credential secret must not flag denied host credentials: {secret_conflicts:?}"
         );
     }
 }

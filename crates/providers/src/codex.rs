@@ -198,13 +198,12 @@ pub const BUILTIN_CODEX_GATEWAY_KEY: &str = "yunta_gw_builtin";
 /// while staying compact and identical across restarts for native `thread/resume`).
 const CODEX_GATEWAY_KEY_HEX_LEN: usize = 12;
 
-/// Computes the deterministic TOML bare `model_provider` key (`yunta_gw_<12hex>`) for an external
-/// `(canonical_provider_id, gateway_id)` pair so native Codex `thread/resume` stays stable across
-/// process restarts while avoiding collisions with user tables in `~/.codex/config.toml`.
+/// Computes the deterministic TOML bare `model_provider` key (`yunta_gw_<12hex>`) for the gateway
+/// of `canonical_provider_id` so native Codex `thread/resume` stays stable across process
+/// restarts while avoiding collisions with user tables in `~/.codex/config.toml`.
 #[must_use]
-pub fn deterministic_codex_gateway_key(provider_id: &str, gateway_id: &str) -> String {
-    let input = format!("{provider_id}\0{gateway_id}");
-    let digest = yunta_domain::id::Digest::of_bytes(input.as_bytes());
+pub fn deterministic_codex_gateway_key(provider_id: &str) -> String {
+    let digest = yunta_domain::id::Digest::of_bytes(provider_id.as_bytes());
     let hex = digest.hex();
     let prefix = hex.get(..CODEX_GATEWAY_KEY_HEX_LEN).unwrap_or(hex);
     format!("yunta_gw_{prefix}")
@@ -1880,9 +1879,9 @@ mod tests {
 
     #[test]
     fn deterministic_codex_gateway_key_and_c_flags_format_cleanly() {
-        let k1 = deterministic_codex_gateway_key("codex-corp", "corp");
-        let k2 = deterministic_codex_gateway_key("codex-corp", "corp");
-        let k3 = deterministic_codex_gateway_key("codex-eu", "corp");
+        let k1 = deterministic_codex_gateway_key("codex-corp");
+        let k2 = deterministic_codex_gateway_key("codex-corp");
+        let k3 = deterministic_codex_gateway_key("codex-eu");
         assert_eq!(k1, k2);
         assert_ne!(k1, k3);
         assert!(k1.starts_with("yunta_gw_"));
@@ -1967,7 +1966,7 @@ for line in sys.stdin:
         .unwrap();
         std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let gw_key = deterministic_codex_gateway_key("codex-corp", "corp");
+        let gw_key = deterministic_codex_gateway_key("codex-corp");
         let make_spec = |sess_name: &str, resume: Option<String>, mock_mp: &str, nested: bool| {
             let sess_dir = tmp.path().join(sess_name);
             let mut env = BTreeMap::new();
@@ -1999,6 +1998,7 @@ for line in sys.stdin:
                     denied_loopback_ports: Vec::new(),
                     pinned_loopback: Vec::new(),
                     readonly_file_overlays: Vec::new(),
+                    replaceable: Vec::new(),
                     external: true,
                     helper_binary: None,
                     session_dir: Some(sess_dir),

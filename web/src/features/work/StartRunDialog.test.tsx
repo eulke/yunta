@@ -925,8 +925,8 @@ describe("StartRunDialog", () => {
           warnings: [],
           issues: [
             {
-              kind: { code: "gateway_unavailable", provider: "claude", gateway: "corp" },
-              message: "provider `claude` loopback gateway `corp` refused connection",
+              kind: { code: "gateway_unavailable", provider: "claude-corp" },
+              message: "the loopback gateway of provider `claude-corp` refused connection",
               fix: "start the local gateway listener at http://127.0.0.1:18787",
             },
           ],
@@ -942,7 +942,7 @@ describe("StartRunDialog", () => {
 
     await waitFor(() => {
       expect(screen.getByText("gateway unavailable")).toBeTruthy();
-      expect(screen.getByText("claude / corp")).toBeTruthy();
+      expect(screen.getByText("claude-corp")).toBeTruthy();
     });
     expect(screen.getByRole("button", { name: "Open Providers" })).toBeTruthy();
   });

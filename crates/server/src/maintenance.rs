@@ -23,6 +23,7 @@ use tokio::sync::broadcast;
 use yunta_domain::event::Surface;
 use yunta_domain::policy::PolicyKeyPair;
 use yunta_engine::engine::{store_error_to_protocol, Clock, Engine, ReceiptBodyRenderer};
+use yunta_engine::trust::DaemonCaBundle;
 use yunta_forge::port::{ForgeFactory, ForgePort};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
@@ -212,7 +213,10 @@ pub struct DaemonRuntimeConfig {
     pub env_backend_pref: Option<String>,
     pub storage_secrets: Vec<String>,
     pub oidc_verifier: Option<Arc<OidcVerifier>>,
-    pub gateway: Option<(GatewayConfig, Option<Vec<u8>>)>,
+    /// The roots every HTTP client of the daemon trusts (knowledge search, webhooks and the
+    /// built-in gateway's upstream), or why the daemon has none.
+    pub ca_bundle: DaemonCaBundle,
+    pub gateway: Option<GatewayConfig>,
     pub webhook_cfg: WebhookWorkerConfig,
     pub schedule_poll: Duration,
     pub receipt_renderer: Option<ReceiptBodyRenderer>,
@@ -228,6 +232,7 @@ impl Default for DaemonRuntimeConfig {
             env_backend_pref: None,
             storage_secrets: Vec::new(),
             oidc_verifier: None,
+            ca_bundle: DaemonCaBundle::default(),
             gateway: None,
             webhook_cfg: WebhookWorkerConfig::default(),
             schedule_poll: Duration::from_secs(crate::dispatch::DEFAULT_SCHEDULE_POLL_SECS),
@@ -269,13 +274,14 @@ pub fn configure_dispatcher(
     if let Some(ref verifier) = cfg.oidc_verifier {
         dispatcher.set_oidc_verifier(Arc::clone(verifier));
     }
-    if let Some((ref gw_cfg, ref gw_ca)) = cfg.gateway {
+    engine.rag().set_ca_bundle(cfg.ca_bundle.clone())?;
+    if let Some(ref gw_cfg) = cfg.gateway {
         if !gw_cfg.provider_api_key.is_empty() {
             dispatcher.register_secret(gw_cfg.provider_api_key.clone());
         }
         dispatcher
             .gateway()
-            .configure_with_ca_pem(gw_cfg.clone(), gw_ca.as_deref())?;
+            .configure(gw_cfg.clone(), cfg.ca_bundle.bundle()?)?;
     }
     Ok(())
 }
@@ -477,7 +483,7 @@ impl MaintenanceRuntime {
 
     fn redactor(&self) -> SecretRedactor {
         let mut secrets = self.ctx.runtime_cfg.storage_secrets.clone();
-        if let Some((ref gw_cfg, _)) = self.ctx.runtime_cfg.gateway {
+        if let Some(ref gw_cfg) = self.ctx.runtime_cfg.gateway {
             if !gw_cfg.provider_api_key.is_empty() {
                 secrets.push(gw_cfg.provider_api_key.clone());
             }
@@ -1555,6 +1561,7 @@ impl DaemonService {
 
         let handles = match dispatcher.spawn_background_workers(
             maint.ctx.runtime_cfg.webhook_cfg.clone(),
+            &maint.ctx.runtime_cfg.ca_bundle,
             maint.ctx.runtime_cfg.schedule_poll,
         ) {
             Ok(h) => h,

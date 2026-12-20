@@ -488,13 +488,18 @@ async fn gateway_injects_provider_key_publishes_jwks_and_adds_under_20ms_median(
     });
 
     // Enable the server's included gateway.
-    disp.gateway().configure(GatewayConfig {
-        enabled: true,
-        upstream_endpoint: upstream_addr.to_string(),
-        upstream_path: "/messages".into(),
-        provider_api_key: real_provider_key.into(),
-        provider_header: "x-api-key".into(),
-    });
+    disp.gateway()
+        .configure(
+            GatewayConfig {
+                enabled: true,
+                upstream_endpoint: upstream_addr.to_string(),
+                upstream_path: "/messages".into(),
+                provider_api_key: real_provider_key.into(),
+                provider_header: "x-api-key".into(),
+            },
+            &yunta_sandbox::ca_bundle::CaBundle::default(),
+        )
+        .unwrap();
 
     let srv = RemoteServer::bind("127.0.0.1:0".parse::<SocketAddr>().unwrap(), disp.clone())
         .await
@@ -526,7 +531,7 @@ async fn gateway_injects_provider_key_publishes_jwks_and_adds_under_20ms_median(
                 project: yunta_domain::id::ProjectId::example(),
                 workflow: yunta_domain::id::WorkflowName::parse("ship").unwrap(),
                 workflow_digest: yunta_domain::id::Digest::of_bytes(b"ship"),
-                config: Box::new(yunta_domain::config::Config::default()),
+                config: Box::default(),
                 base_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
                 inputs: BTreeMap::new(),
                 given_gates: BTreeMap::new(),
@@ -539,6 +544,7 @@ async fn gateway_injects_provider_key_publishes_jwks_and_adds_under_20ms_median(
                 workflow_pack: None,
                 workflow_pack_digest: None,
                 project_config_blob: None,
+                remote_caller: false,
             },
         })
         .unwrap();

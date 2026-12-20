@@ -1430,7 +1430,9 @@ async fn multi_repo_rpc_params_oidc_browser_login_and_rest_rate_limit_contract()
     oidc_cfg
         .role_map
         .insert("eng-approvers".into(), Role::Approver);
-    let verifier = Arc::new(OidcVerifier::new(oidc_cfg).unwrap());
+    let verifier = Arc::new(
+        OidcVerifier::new(oidc_cfg, &yunta_sandbox::ca_bundle::CaBundle::default()).unwrap(),
+    );
     // Distinct `client_id` vs API `audience`: the browser `id_token` (aud = `yunta-web-client`)
     // must be rejected as an API bearer token while succeeding in the `/auth/callback` flow below.
     let id_token_as_bearer_err = verifier
@@ -2256,14 +2258,15 @@ nodes:
     let loaded = engine.load_config();
     assert!(
         loaded
+            .run
             .available_skills
             .iter()
             .any(|s| s.as_str() == "audit-check"),
         "available_skills must auto-discover .yunta/skills/audit-check"
     );
-    assert_eq!(loaded.merge_queue.max_repairs, 2);
+    assert_eq!(loaded.run.merge_queue.max_repairs, 2);
     assert_eq!(
-        loaded.merge_queue.on_stale_approval,
+        loaded.run.merge_queue.on_stale_approval,
         yunta_domain::merge_queue::StaleApprovalPolicy::RequireReapproval
     );
     let skill_check: yunta_protocol::views::WorkflowCheckView = rpc_ok(
@@ -2291,8 +2294,12 @@ nodes:
     )
     .unwrap();
     let merged = resolve_layers(&[upper, lower]);
-    assert!(merged.network_hosts.iter().any(|h| h == "index.crates.io"));
-    assert!(!merged.network_hosts.iter().any(|h| h == "evil.example"));
+    assert!(merged
+        .run
+        .network_hosts
+        .iter()
+        .any(|h| h == "index.crates.io"));
+    assert!(!merged.run.network_hosts.iter().any(|h| h == "evil.example"));
 
     // 2. Bundled official packs install by name, `--yes` required on update, `pack.audit --run` wired.
     for pack_name in [
@@ -3036,7 +3043,7 @@ nodes:
                 project: yunta_domain::id::ProjectId::example(),
                 workflow: yunta_domain::id::WorkflowName::parse("two-node").unwrap(),
                 workflow_digest: wf_blob,
-                config: Box::new(engine.load_config().redacted_for_wire()),
+                config: Box::new(engine.load_config().run),
                 base_sha: engine.workspace().resolve_base(None).unwrap(),
                 inputs: BTreeMap::new(),
                 given_gates: BTreeMap::new(),
@@ -3049,6 +3056,7 @@ nodes:
                 workflow_pack: None,
                 workflow_pack_digest: None,
                 project_config_blob: None,
+                remote_caller: false,
             },
         },
     )
@@ -3717,7 +3725,7 @@ nodes:
                 project: yunta_domain::id::ProjectId::from_origin("default"),
                 workflow: yunta_domain::id::WorkflowName::parse("wf-cmd").unwrap(),
                 workflow_digest: wf_digest,
-                config: Box::new(engine.load_config().redacted_for_wire()),
+                config: Box::new(engine.load_config().run),
                 base_sha: base_sha.clone(),
                 inputs: BTreeMap::from([
                     ("parent-run-id".to_string(), parent_run.id.to_string()),
@@ -3734,6 +3742,7 @@ nodes:
                 workflow_pack: None,
                 workflow_pack_digest: None,
                 project_config_blob: None,
+                remote_caller: false,
             },
         },
         Event {
@@ -4006,7 +4015,7 @@ contents:
                 project: yunta_domain::id::ProjectId::from_origin("default"),
                 workflow: yunta_domain::id::WorkflowName::parse("wf-gate").unwrap(),
                 workflow_digest: gate_digest,
-                config: Box::new(engine.load_config().redacted_for_wire()),
+                config: Box::new(engine.load_config().run),
                 base_sha: base_sha.clone(),
                 inputs: BTreeMap::new(),
                 given_gates,
@@ -4019,6 +4028,7 @@ contents:
                 workflow_pack: None,
                 workflow_pack_digest: None,
                 project_config_blob: None,
+                remote_caller: false,
             },
         })
         .unwrap();

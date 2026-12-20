@@ -225,18 +225,18 @@ async fn hostile_repo_config_and_remote_config_isolation_contract() {
     .unwrap();
     let resolved = resolve_layers(&[machine_layer, person_layer, project_layer.clone()]);
     assert_eq!(
-        resolved.env_pass,
+        resolved.host.env_pass,
         vec!["RUST_LOG".to_string()],
         "lower layers must monotonically narrow env.pass without widening"
     );
     assert_eq!(
-        resolved.upstream_proxy.as_deref(),
+        resolved.host.upstream_proxy.as_deref(),
         Some("http://corp-proxy.internal:8080"),
         "lower layers must not override higher-precedence network.upstream_proxy"
     );
     let project_only_resolved = resolve_layers(&[project_layer]);
     assert!(
-        project_only_resolved.env_pass.is_empty(),
+        project_only_resolved.host.env_pass.is_empty(),
         "project layer alone must never establish a fresh env.pass allowlist"
     );
 

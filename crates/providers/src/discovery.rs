@@ -24,6 +24,7 @@ use futures_util::StreamExt;
 use serde_json::{json, Value};
 use yunta_domain::config::KnownCli;
 use yunta_domain::policy::{NetworkCeiling, OrgPolicy};
+use yunta_sandbox::ca_bundle::CaBundle;
 use yunta_sandbox::confinement::{
     canonicalize_best_effort, wrap_command, Confinement, Network, PinnedLoopbackEndpoint,
     ResourceLimits,
@@ -113,12 +114,10 @@ static DISCOVERY_MARK_SEQ: AtomicU64 = AtomicU64::new(1);
 #[derive(Debug, Clone)]
 pub struct CodexGatewayDiscoveryConfig {
     pub codex_override: CodexGatewayOverride,
-    /// Gateway environment variables (`base_url_env`, optional `auth.env` credential).
+    /// Gateway environment variables (the base URL variable and the credential from `secrets`).
     pub env: BTreeMap<String, String>,
-    /// When `false`, built-in Codex hosts (unless listed in `extra_trusted_hosts`) and user
-    /// `~/.codex/config.toml` custom model providers are excluded and suppressed.
-    pub direct_egress: bool,
-    /// When `true`, `~/.codex/auth.json` is omitted from ephemeral `CODEX_HOME` and marked unreadable.
+    /// When `true` (the provider's credential is its secrets), `~/.codex/auth.json` is omitted
+    /// from the ephemeral `CODEX_HOME` and marked unreadable.
     pub strip_keychain: bool,
     /// Explicit trusted `providers.<id>.hosts` allowed alongside the gateway.
     pub extra_trusted_hosts: Vec<String>,
@@ -163,8 +162,8 @@ pub struct CodexDiscoveryInput {
     pub policy: Option<OrgPolicy>,
     pub gateway_host: Option<String>,
     pub upstream_proxy: Option<String>,
-    pub corp_ca_pem: Option<Vec<u8>>,
-    pub combined_ca_pem: Option<Vec<u8>>,
+    /// The roots the discovery process trusts, staged into its scratch directory.
+    pub ca_bundle: CaBundle,
     pub load_person_config: bool,
     pub marker_dir: Option<PathBuf>,
     pub prepared_home: Option<PreparedCodexHome>,
@@ -731,6 +730,7 @@ pub async fn discover_codex_models_confined(
             input.marker_dir.clone(),
             input.external_sandbox,
             input.helper_binary.clone(),
+            &input.ca_bundle,
         )
         .await;
         match offline_res {
@@ -907,6 +907,7 @@ pub async fn discover_codex_models_confined(
         input.marker_dir.clone(),
         input.external_sandbox,
         input.helper_binary.clone(),
+        &input.ca_bundle,
     )
     .await;
     #[cfg(target_os = "linux")]
@@ -1131,11 +1132,7 @@ fn prepare_codex_discovery(input: &CodexDiscoveryInput) -> Result<PreparedCodexD
             let mut omitted: Vec<&str> = Vec::new();
             if let Some(g) = gw_cfg {
                 omitted.push("models_cache.json");
-                if g.direct_egress {
-                    names.push("config.toml");
-                } else {
-                    omitted.push("config.toml");
-                }
+                omitted.push("config.toml");
                 if g.strip_keychain || input.external_sandbox {
                     omitted.push("auth.json");
                 } else {
@@ -1189,46 +1186,6 @@ fn prepare_codex_discovery(input: &CodexDiscoveryInput) -> Result<PreparedCodexD
         }
         Some(canonicalize_best_effort(&fallback_home))
     };
-
-    if let Some(ref pem) = input.corp_ca_pem {
-        let corp_ca_path = temp_dir.path().join("corp-ca.pem");
-        std::fs::write(&corp_ca_path, pem)
-            .map_err(|e| format!("failed to write discovery corp CA bundle: {e}"))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            // best-effort: keep staged corporate root certificate read-only inside confinement.
-            let _ = std::fs::set_permissions(&corp_ca_path, std::fs::Permissions::from_mode(0o444));
-        }
-        protected.push(corp_ca_path.clone());
-        extra_env.insert(
-            "NODE_EXTRA_CA_CERTS".to_string(),
-            corp_ca_path.to_string_lossy().into_owned(),
-        );
-    }
-    if let Some(ref combined) = input.combined_ca_pem {
-        let bundle_path = temp_dir.path().join("ca-bundle.pem");
-        std::fs::write(&bundle_path, combined)
-            .map_err(|e| format!("failed to write discovery combined CA bundle: {e}"))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            // best-effort: keep staged combined CA bundle read-only inside confinement.
-            let _ = std::fs::set_permissions(&bundle_path, std::fs::Permissions::from_mode(0o444));
-        }
-        protected.push(bundle_path.clone());
-        let bundle_str = bundle_path.to_string_lossy().into_owned();
-        for var in [
-            "SSL_CERT_FILE",
-            "REQUESTS_CA_BUNDLE",
-            "CURL_CA_BUNDLE",
-            "GIT_SSL_CAINFO",
-            "CARGO_HTTP_CAINFO",
-            "CODEX_CA_CERTIFICATE",
-        ] {
-            extra_env.insert(var.to_string(), bundle_str.clone());
-        }
-    }
 
     for extra in &input.extra_readable {
         push_safe_readable(
@@ -1289,29 +1246,7 @@ fn prepare_codex_discovery(input: &CodexDiscoveryInput) -> Result<PreparedCodexD
     };
 
     let allowed_hosts = if let Some(g) = gw_cfg {
-        let mut allowed: BTreeSet<String> = if g.direct_egress {
-            let mut set: BTreeSet<String> = allowed_codex_discovery_hosts(
-                &input.home,
-                input.policy.as_ref(),
-                input.gateway_host.as_deref(),
-                input.load_person_config,
-            )
-            .into_iter()
-            .collect();
-            let ceiling_none = input
-                .policy
-                .as_ref()
-                .is_some_and(|p| p.network_ceiling == NetworkCeiling::None);
-            if !ceiling_none {
-                for h in &input.extra_allowed_hosts {
-                    let norm = normalize_hostname(h);
-                    if !norm.is_empty() {
-                        set.insert(norm);
-                    }
-                }
-            }
-            set
-        } else {
+        let mut allowed: BTreeSet<String> = {
             let mut set = BTreeSet::new();
             if let Some(gw) = input
                 .gateway_host
@@ -1462,6 +1397,7 @@ async fn probe_codex_model_list_once(
     marker_dir: Option<PathBuf>,
     external_sandbox: bool,
     helper_binary: Option<PathBuf>,
+    ca_bundle: &CaBundle,
 ) -> Result<(Vec<String>, Option<String>), CodexProbeError> {
     let seq = DISCOVERY_MARK_SEQ.fetch_add(1, Ordering::Relaxed);
     let session_mark = format!("codex-disc-{}-{seq}", std::process::id());
@@ -1510,7 +1446,7 @@ async fn probe_codex_model_list_once(
         sockets.push(socket_path.clone());
     }
 
-    let confinement = Confinement {
+    let mut confinement = Confinement {
         tree: temp_dir.to_path_buf(),
         writable: writable.to_vec(),
         protected: protected.to_vec(),
@@ -1525,12 +1461,17 @@ async fn probe_codex_model_list_once(
         denied_loopback_ports: denied_loopback_ports.to_vec(),
         pinned_loopback: pinned_loopback.to_vec(),
         readonly_file_overlays: Vec::new(),
+        replaceable: Vec::new(),
         session_dir: Some(temp_dir.to_path_buf()),
         cache_templates: None,
         marker_dir,
         external: external_sandbox,
         helper_binary,
     };
+    ca_bundle
+        .stage(temp_dir, &mut confinement)
+        .await
+        .map_err(|e| CodexProbeError::ConfinementUnavailable(e.message(false)))?;
 
     let mut args = vec!["app-server".to_string(), "--stdio".to_string()];
     for kv in pre_mcp_overrides {
@@ -2131,8 +2072,7 @@ base_url = "https://meta.internal./api"
             policy: None,
             gateway_host: None,
             upstream_proxy: None,
-            corp_ca_pem: None,
-            combined_ca_pem: None,
+            ca_bundle: CaBundle::default(),
             load_person_config: false,
             marker_dir: None,
             prepared_home: None,
@@ -2169,8 +2109,7 @@ base_url = "https://meta.internal./api"
             policy: None,
             gateway_host: None,
             upstream_proxy: None,
-            corp_ca_pem: None,
-            combined_ca_pem: None,
+            ca_bundle: CaBundle::default(),
             load_person_config: false,
             marker_dir: None,
             prepared_home: None,
@@ -2315,7 +2254,7 @@ base_url = "https://meta.internal./api"
             command: Vec::new(),
             hosts: Vec::new(),
             env: BTreeMap::new(),
-            secrets: Vec::new(),
+            secrets: BTreeMap::new(),
             gateway: None,
             source_scope: None,
         };
@@ -2365,12 +2304,7 @@ base_url = "https://meta.internal./api"
             policy: None,
             gateway_host: Some("gw.corp.internal".into()),
             upstream_proxy: None,
-            corp_ca_pem: Some(
-                b"-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----\n".to_vec(),
-            ),
-            combined_ca_pem: Some(
-                b"-----BEGIN CERTIFICATE-----\nCOMBINED\n-----END CERTIFICATE-----\n".to_vec(),
-            ),
+            ca_bundle: CaBundle::default(),
             load_person_config: false,
             marker_dir: None,
             prepared_home: None,
@@ -2383,7 +2317,6 @@ base_url = "https://meta.internal./api"
                     env_key: Some("OPENAI_API_KEY".into()),
                 },
                 env: BTreeMap::from([("OPENAI_API_KEY".into(), "gw-secret".into())]),
-                direct_egress: false,
                 strip_keychain: true,
                 extra_trusted_hosts: vec!["auth.openai.com".into()],
                 suppressed_builtin_hosts: vec!["api.openai.com".into(), "chatgpt.com".into()],
@@ -2422,18 +2355,9 @@ base_url = "https://meta.internal./api"
             .contains(&"personal.example.com".to_string()));
         assert!(prep.denied_hosts.contains("api.openai.com"));
         assert!(prep.denied_hosts.contains("chatgpt.com"));
-        // Session-local CA bundles are protected and exported via TLS env vars.
-        assert!(prep.extra_env.contains_key("NODE_EXTRA_CA_CERTS"));
-        assert!(prep.extra_env.contains_key("SSL_CERT_FILE"));
-        assert!(prep.extra_env.contains_key("REQUESTS_CA_BUNDLE"));
-        assert!(prep.extra_env.contains_key("CURL_CA_BUNDLE"));
-        assert!(prep.extra_env.contains_key("GIT_SSL_CAINFO"));
-        assert!(prep.extra_env.contains_key("CARGO_HTTP_CAINFO"));
-        assert!(prep.extra_env.contains_key("CODEX_CA_CERTIFICATE"));
-        assert_eq!(prep.protected.len(), 2);
 
-        // Under `OrgPolicy.network_ceiling == NetworkCeiling::None` with `direct_egress: false`,
-        // non-builtin `extra_trusted_hosts` must be filtered out while built-in Codex hosts stay.
+        // Under `OrgPolicy.network_ceiling == NetworkCeiling::None` with a gateway, non-builtin
+        // `extra_trusted_hosts` must be filtered out while built-in Codex hosts stay.
         let restrictive = yunta_domain::policy::OrgPolicy {
             network_ceiling: NetworkCeiling::None,
             ..Default::default()
@@ -2450,8 +2374,7 @@ base_url = "https://meta.internal./api"
             policy: Some(restrictive),
             gateway_host: None,
             upstream_proxy: None,
-            corp_ca_pem: None,
-            combined_ca_pem: None,
+            ca_bundle: CaBundle::default(),
             load_person_config: false,
             marker_dir: None,
             prepared_home: None,
@@ -2464,7 +2387,6 @@ base_url = "https://meta.internal./api"
                     env_key: Some("OPENAI_API_KEY".into()),
                 },
                 env: BTreeMap::new(),
-                direct_egress: false,
                 strip_keychain: true,
                 extra_trusted_hosts: vec![
                     "auth.openai.com".into(),
@@ -2559,8 +2481,7 @@ for raw in sys.stdin:
             policy: None,
             gateway_host: None,
             upstream_proxy: None,
-            corp_ca_pem: None,
-            combined_ca_pem: None,
+            ca_bundle: CaBundle::default(),
             load_person_config: false,
             marker_dir: None,
             prepared_home: None,
@@ -2573,7 +2494,6 @@ for raw in sys.stdin:
                     env_key: Some("OPENAI_API_KEY".into()),
                 },
                 env: BTreeMap::from([("OPENAI_API_KEY".into(), "gw-secret".into())]),
-                direct_egress: false,
                 strip_keychain: true,
                 extra_trusted_hosts: Vec::new(),
                 suppressed_builtin_hosts: vec!["api.openai.com".into(), "chatgpt.com".into()],
@@ -2594,7 +2514,7 @@ for raw in sys.stdin:
         assert_eq!(
             out.source,
             DiscoverySource::Live,
-            "external non-loopback private endpoint with direct_egress=false must reach probe; note={:?}",
+            "external non-loopback private endpoint behind a gateway must reach probe; note={:?}",
             out.note
         );
         assert_eq!(out.default_model.as_deref(), Some("corp-gpt-5"));
@@ -2637,8 +2557,7 @@ for raw in sys.stdin:
             policy: None,
             gateway_host: None,
             upstream_proxy: None,
-            corp_ca_pem: None,
-            combined_ca_pem: None,
+            ca_bundle: CaBundle::default(),
             load_person_config: true,
             marker_dir: None,
             prepared_home: Some(prepared),
@@ -2651,7 +2570,6 @@ for raw in sys.stdin:
                     env_key: Some("OPENAI_API_KEY".into()),
                 },
                 env: BTreeMap::from([("OPENAI_API_KEY".into(), "gw-secret".into())]),
-                direct_egress: false,
                 strip_keychain: true,
                 extra_trusted_hosts: Vec::new(),
                 suppressed_builtin_hosts: vec!["api.openai.com".into(), "chatgpt.com".into()],

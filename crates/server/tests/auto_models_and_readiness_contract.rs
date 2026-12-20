@@ -295,7 +295,7 @@ async fn corrupt_config_keeps_daemon_bootable_blocks_runs_and_redacts_remote_pat
 
     // Daemon boot config loading stays tolerant so clients can connect and repair config.
     let boot_cfg = load_effective_config(&repo, &person);
-    assert!(boot_cfg.runners.is_empty());
+    assert!(boot_cfg.run.runners.is_empty());
 
     let forge = Arc::new(InMemoryForge::new());
     let engine = Engine::open(
@@ -1969,8 +1969,22 @@ async fn remote_viewer_four_method_matrix_leaks_zero_host_paths_person_items_or_
         "remote Viewer calls across all 4 methods must trigger ZERO host subprocess spawns"
     );
 
-    // Positive control: a local Admin `provider.models` call DOES spawn the spy codex binary,
-    // proving the zero-spawn check above is non-vacuous.
+    // A local Admin `provider.models` call launches no discovery while a layer is broken: it
+    // lists the built-in CLIs as unavailable with the layer's diagnostic.
+    let broken_models = call_rpc(&disp, &local_admin(), "provider.models", json!({}))
+        .await
+        .unwrap();
+    assert!(
+        !spawn_log.exists(),
+        "a broken layer must stop discovery before any spawn"
+    );
+    let broken_raw = serde_json::to_string(&broken_models).unwrap();
+    assert!(broken_raw.contains("is invalid"), "{broken_raw}");
+
+    // Positive control: with valid layers a local Admin `provider.models` call DOES spawn the
+    // spy codex binary, proving the zero-spawn check above is non-vacuous.
+    std::fs::write(repo.join(".yunta/config.yaml"), passes[0].1).unwrap();
+    std::fs::write(person.join("config.yaml"), passes[0].2).unwrap();
     let _local_models = call_rpc(&disp, &local_admin(), "provider.models", json!({}))
         .await
         .unwrap();

@@ -1534,7 +1534,7 @@ pub(crate) fn provider_status_blocks(providers: &[ProviderStatusView]) -> Vec<Bl
         if let Some(ref gw) = provider.gateway {
             if let Some(ref detail) = gw.detail {
                 blocks.push(problem_callout(
-                    format!("{} gateway `{}`", provider.id, gw.id),
+                    format!("{} gateway ({})", provider.id, gateway_kind(gw)),
                     Some(detail),
                 ));
             }
@@ -1553,6 +1553,16 @@ pub(crate) fn provider_status_blocks(providers: &[ProviderStatusView]) -> Vec<Bl
         }
     }
     blocks
+}
+
+/// Names which gateway a provider's traffic goes through: the server's built-in one, or the one
+/// the provider declares.
+fn gateway_kind(gw: &yunta_protocol::views::ProviderGatewayStatusView) -> &'static str {
+    if gw.builtin {
+        "yunta-server"
+    } else {
+        "declared"
+    }
 }
 
 fn provider_status_table(providers: &[ProviderStatusView]) -> Block {
@@ -1593,7 +1603,7 @@ fn provider_status_table(providers: &[ProviderStatusView]) -> Block {
                     };
                     cells.push(cell_toned(
                         gw_tone,
-                        format!("{} ({origin}, {access}, {gw_state})", gw.id),
+                        format!("{} ({origin}, {access}, {gw_state})", gateway_kind(gw)),
                     ));
                 } else {
                     cells.push(cell_plain("direct"));

@@ -578,7 +578,7 @@ async fn solo_capabilities_lazy_signing_key_dynamic_pr_base_shutdown_reaper_and_
                 project: ProjectId::from_origin("default"),
                 workflow: WorkflowName::parse("check").unwrap(),
                 workflow_digest: wf_digest,
-                config: Box::new(lease_eng_1.load_config()),
+                config: Box::new(lease_eng_1.load_config().run),
                 base_sha: base_sha.into(),
                 inputs: BTreeMap::new(),
                 given_gates: BTreeMap::new(),
@@ -591,6 +591,7 @@ async fn solo_capabilities_lazy_signing_key_dynamic_pr_base_shutdown_reaper_and_
                 workflow_pack: None,
                 workflow_pack_digest: None,
                 project_config_blob: None,
+                remote_caller: false,
             },
         })
         .unwrap();
@@ -820,7 +821,7 @@ async fn solo_capabilities_lazy_signing_key_dynamic_pr_base_shutdown_reaper_and_
     );
     let parsed_ok = parse_config(ok_yaml, ConfigScope::Project).unwrap();
     let resolved_ok = resolve_layers(&[parsed_ok]);
-    assert_eq!(resolved_ok.permissions.read_allow.len(), 9);
+    assert_eq!(resolved_ok.host.read.allow.len(), 9);
     for cred in [
         "~/.m2/settings.xml",
         "~/.m2/settings-security.xml",
@@ -833,7 +834,7 @@ async fn solo_capabilities_lazy_signing_key_dynamic_pr_base_shutdown_reaper_and_
         let parsed_bad = parse_config(&bad_yaml, ConfigScope::Project).unwrap();
         let resolved_bad = resolve_layers(&[parsed_bad]);
         assert!(
-            resolved_bad.permissions.read_allow.is_empty(),
+            resolved_bad.host.read.allow.is_empty(),
             "project read.allow must strip credential file `{cred}` during layer resolution"
         );
     }

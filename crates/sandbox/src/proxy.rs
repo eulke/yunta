@@ -31,7 +31,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 use url::Url;
-use yunta_domain::rag::{
+use yunta_domain::network_address::{
     is_any_loopback_ip, is_canonical_loopback_host, is_non_global_ip,
     is_unconditionally_forbidden_ip,
 };
@@ -228,7 +228,7 @@ fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
 
 /// Returns `true` if `ip` lies in any non-global, private, loopback, link-local,
 /// CGNAT, NAT64, IPv4-mapped, ULA, benchmarking, documentation, unspecified, or
-/// multicast CIDR range (delegates to [`yunta_domain::rag::is_non_global_ip`]).
+/// multicast CIDR range (delegates to [`yunta_domain::network_address::is_non_global_ip`]).
 pub fn is_forbidden_ip(ip: IpAddr) -> bool {
     is_unconditionally_forbidden_ip(ip) || is_non_global_ip(ip)
 }
