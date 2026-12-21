@@ -10,6 +10,15 @@
 //! instead would let the process plant any file there. Both grants hold for regular
 //! files only: a symbolic link renamed over the target would send the next writer of
 //! that file, confined or not, to whatever the link names.
+//!
+//! Every path is granted by its canonical form, so a symbolic link standing at a writable
+//! root when the next launch canonicalizes it would hand that launch a grant on whatever
+//! the link names, the whole home included. Each writable root therefore carries a rule
+//! that refuses a symbolic link at the root itself, created there or renamed onto it.
+//! The rules follow every write allow, so a wider writable root that contains a narrower
+//! one cannot lift the narrower root's rule. Creating the root as a directory or a file,
+//! and writing beneath it, stay allowed; a link beneath a root is harmless, because the
+//! sandbox checks the path a write resolves to.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -17,9 +26,10 @@ use std::path::{Path, PathBuf};
 use crate::confinement::{
     canonicalize_best_effort, canonicalize_parent_preserving_leaf, intermediate_ancestors,
     intermediate_ancestors_preserving_leaf, is_leaf_glob, verify_declared_paths,
-    verify_no_protected_symlink_escapes, Confinement, Network, ProxyEndpoint, SandboxBackend,
-    SandboxError, WrappedCommand,
+    verify_no_nested_writable_link, verify_no_protected_symlink_escapes, Confinement, Network,
+    ProxyEndpoint, SandboxError, WrappedCommand,
 };
+use yunta_domain::launch::SandboxBackend;
 
 /// Path to the macOS Seatbelt launcher binary.
 pub const SANDBOX_EXEC_BIN: &str = "/usr/bin/sandbox-exec";
@@ -156,6 +166,13 @@ pub fn render_profile_for(confinement: &Confinement, program: Option<&Path>) -> 
             ));
         }
         canon_replaceable.push(canon);
+    }
+
+    for root in &canon_writable {
+        lines.push(format!(
+            "(deny file-write* (require-all (literal \"{}\") (vnode-type SYMLINK)))",
+            escape_scheme(root)
+        ));
     }
 
     for p in &confinement.protected {
@@ -409,6 +426,7 @@ pub(crate) fn wrap_with_alias(
 ) -> Result<WrappedCommand, SandboxError> {
     verify_no_protected_symlink_escapes(confinement)?;
     verify_declared_paths(confinement)?;
+    verify_no_nested_writable_link(&confinement.writable)?;
     let bin = PathBuf::from(SANDBOX_EXEC_BIN);
     if !bin.is_file() {
         return Err(SandboxError::Unavailable {
@@ -781,6 +799,58 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    /// Each writable root refuses a symbolic link at the root itself, and that rule follows every
+    /// write allow: a wider root holding a narrower one, and a replaceable file's grants, come
+    /// first, so neither lifts it.
+    #[test]
+    fn every_writable_root_refuses_a_link_at_itself_after_every_write_allow() {
+        let roots = [
+            PathBuf::from("/tmp/yunta-link-rule/work"),
+            PathBuf::from("/tmp/yunta-link-rule/work/nested"),
+            PathBuf::from("/tmp/yunta-link-rule/home/.codex/auth.lock"),
+        ];
+        let conf = Confinement {
+            tree: roots[0].clone(),
+            writable: roots.to_vec(),
+            replaceable: vec![ReplaceableFile {
+                target: PathBuf::from("/tmp/yunta-link-rule/home/.codex/auth.json"),
+                temporary: PathBuf::from("/tmp/yunta-link-rule/home/.codex/.auth-*"),
+            }],
+            protected: Vec::new(),
+            unreadable: Vec::new(),
+            readable: Vec::new(),
+            network: Network::None,
+            sockets: Vec::new(),
+            env_endpoints: Vec::new(),
+            env: BTreeMap::new(),
+            limits: Default::default(),
+            loopback_ipc: false,
+            denied_loopback_ports: Vec::new(),
+            pinned_loopback: Vec::new(),
+            readonly_file_overlays: Vec::new(),
+            external: false,
+            helper_binary: None,
+            session_dir: None,
+            cache_templates: None,
+            marker_dir: None,
+        };
+        let profile = render_profile(&conf);
+        let last_allow = profile.rfind("(allow file-write*").expect("a write allow");
+        for root in &roots {
+            let rule = format!(
+                "(deny file-write* (require-all (literal \"{}\") (vnode-type SYMLINK)))",
+                escape_scheme(&canonicalize_best_effort(root))
+            );
+            let at = profile
+                .find(&rule)
+                .unwrap_or_else(|| panic!("{rule} is missing:\n{profile}"));
+            assert!(
+                at > last_allow,
+                "{rule} must follow every write allow:\n{profile}"
+            );
+        }
     }
 
     #[test]

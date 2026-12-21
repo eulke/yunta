@@ -10,6 +10,12 @@
 //!   process's TLS variables at them. The host path never enters the confinement.
 //! - An HTTP client the daemon builds: [`CaBundle::extra_roots`] hands the bundle's certificates to
 //!   the client builder, whose platform verifier supplies the system's roots.
+//! - A handshake the daemon makes to judge an endpoint as a session would: [`CaBundle::root_store`]
+//!   holds the system's roots file staging reads plus the bundle, and nothing the platform adds.
+//!
+//! The system's roots file is looked up once, by [`CaBundle::load`], under the machine's
+//! [`HostPaths::system_root`]: staging, the root store and `daemon.status` read that one answer,
+//! so a test's machine and the real one are told apart in one place.
 //!
 //! The variables a launched process reads its roots from are a closed set owned here, so no other
 //! layer may set them. Not one CA setting per client: one bundle holds every root, so a person
@@ -20,11 +26,13 @@ use std::sync::Arc;
 
 use rustls_pki_types::pem::PemObject as _;
 use rustls_pki_types::CertificateDer;
+use yunta_domain::launch::{ReadStep, TrustStoreIssue};
 
 use crate::confinement::{
-    canonicalize_best_effort, expand_home_path, is_safe_readable_override, matches_read_deny,
+    canonicalize_best_effort, is_safe_readable_override, matches_read_deny,
     open_nofollow_regular_file, Confinement,
 };
+use crate::host_paths::HostPaths;
 
 /// 2 MiB bounds the bundle a person configures: thousands of roots fit, a runaway file does not.
 const MAX_CA_BUNDLE_BYTES: u64 = 2 * 1024 * 1024;
@@ -83,10 +91,14 @@ pub fn is_tls_trust_variable(name: &str) -> bool {
 }
 
 /// The roots every TLS client Yunta starts or builds trusts: the system's plus the certificates
-/// `network.ca_bundle` names. The default is the system's roots alone.
+/// `network.ca_bundle` names. The default adds no roots and knows no system roots file: a launch
+/// takes [`CaBundle::load`]'s, which finds that file on the machine it launches on.
 /// Not a file path: the bundle is read and checked once, and travels as its content.
 #[derive(Debug, Clone, Default)]
 pub struct CaBundle {
+    /// The system's roots file on the machine the bundle was loaded for; `None` on a machine with
+    /// none.
+    system_roots: Option<PathBuf>,
     extra: Option<Arc<ExtraRoots>>,
 }
 
@@ -102,8 +114,8 @@ struct ExtraRoots {
 /// The places a bundle may not be read from.
 #[derive(Debug, Clone, Copy)]
 pub struct CaBundleSite<'a> {
-    /// The home a leading `~/` expands to.
-    pub home: &'a Path,
+    /// The account whose home a leading `~/` expands to.
+    pub host_paths: &'a HostPaths,
     /// Yunta's data directory: a confined process never reads from it.
     pub data_dir: &'a Path,
     /// The repository and the active tree: a session can write there, so roots from there would be
@@ -111,64 +123,6 @@ pub struct CaBundleSite<'a> {
     pub repository: &'a [&'a Path],
     /// `permissions.read.deny`: what a person hid from every launched process.
     pub read_deny: &'a [String],
-}
-
-/// Why a bundle cannot be loaded or staged. What it may say depends on who reads it, so it has
-/// no `Display`: [`CaBundleError::message`] renders it for its reader.
-#[derive(Debug)]
-pub enum CaBundleError {
-    /// The path or the content cannot be a CA bundle. The text names nothing of the host.
-    Invalid(String),
-    /// The path names a place a launched process must not be handed roots from.
-    Forbidden(String),
-    /// The file the path names cannot be reached on this machine.
-    Unreadable {
-        /// The path as `network.ca_bundle` writes it.
-        path: String,
-        /// The step that failed.
-        step: ReadStep,
-        /// What the operating system answered.
-        error: std::io::Error,
-    },
-    /// The session directory refused the staged files.
-    Staging(std::io::Error),
-}
-
-/// The step of reading a bundle's file that failed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReadStep {
-    /// The path does not resolve to a file.
-    Resolve,
-    /// The resolved file cannot be read as a regular file.
-    Read,
-}
-
-impl CaBundleError {
-    /// What the error says to its reader. A remote reader learns no host path and no OS error.
-    #[must_use]
-    pub fn message(&self, remote: bool) -> String {
-        match self {
-            Self::Invalid(message) | Self::Forbidden(message) => message.clone(),
-            Self::Unreadable { path, step, error } => {
-                let what = match step {
-                    ReadStep::Resolve => "cannot be resolved",
-                    ReadStep::Read => "cannot be read as a regular file",
-                };
-                if remote {
-                    format!("`network.ca_bundle` {what}")
-                } else {
-                    format!("`network.ca_bundle` `{path}` {what}: {error}")
-                }
-            }
-            Self::Staging(error) => {
-                if remote {
-                    "cannot stage the CA bundle".to_string()
-                } else {
-                    format!("cannot stage the CA bundle: {error}")
-                }
-            }
-        }
-    }
 }
 
 impl CaBundle {
@@ -179,30 +133,34 @@ impl CaBundle {
     /// names a credential location, the home, the data directory or an ancestor of them; a file
     /// that is not a regular file of at most `MAX_CA_BUNDLE_BYTES`; and content that is not PEM
     /// certificates a TLS client accepts as roots.
-    pub fn load(path: Option<&str>, site: &CaBundleSite<'_>) -> Result<Self, CaBundleError> {
+    pub fn load(path: Option<&str>, site: &CaBundleSite<'_>) -> Result<Self, TrustStoreIssue> {
+        let system_roots = system_roots_file(&site.host_paths.system_root);
         let Some(raw) = path.map(str::trim).filter(|raw| !raw.is_empty()) else {
-            return Ok(Self::default());
+            return Ok(Self {
+                system_roots,
+                extra: None,
+            });
         };
         let unreadable = |step: ReadStep| {
-            move |error: std::io::Error| CaBundleError::Unreadable {
+            move |error: std::io::Error| TrustStoreIssue::Unreadable {
                 path: raw.to_string(),
                 step,
-                error,
+                error: error.to_string(),
             }
         };
         if !yunta_domain::config::is_valid_ca_bundle_path_lexical(raw) {
-            return Err(CaBundleError::Invalid(
-                "`network.ca_bundle` must be an absolute or `~/` path without `..`, globs, or control characters".to_string(),
-            ));
+            return Err(TrustStoreIssue::Invalid {
+                detail: "`network.ca_bundle` must be an absolute or `~/` path without `..`, globs, or control characters".to_string(),
+            });
         }
         let hidden = || {
-            CaBundleError::Forbidden(
-                "`network.ca_bundle` points to a protected, credential, or read-denied host location"
+            TrustStoreIssue::Forbidden {
+                detail: "`network.ca_bundle` points to a protected, credential, or read-denied host location"
                     .to_string(),
-            )
+            }
         };
-        let expanded = expand_home_path(raw, site.home);
-        if matches_read_deny(&expanded, site.read_deny, site.home) {
+        let expanded = site.host_paths.expand_tilde(raw);
+        if matches_read_deny(&expanded, site.read_deny, site.host_paths) {
             return Err(hidden());
         }
         let canon = std::fs::canonicalize(&expanded).map_err(unreadable(ReadStep::Resolve))?;
@@ -211,48 +169,54 @@ impl CaBundle {
             .iter()
             .any(|root| canon.starts_with(canonicalize_best_effort(root)))
         {
-            return Err(CaBundleError::Forbidden(
-                "`network.ca_bundle` cannot reside inside the repository or active worktree"
-                    .to_string(),
-            ));
+            return Err(TrustStoreIssue::Forbidden {
+                detail:
+                    "`network.ca_bundle` cannot reside inside the repository or active worktree"
+                        .to_string(),
+            });
         }
-        if !is_safe_readable_override(&canon, site.home, site.data_dir)
-            || matches_read_deny(&canon, site.read_deny, site.home)
+        if !is_safe_readable_override(&canon, &site.host_paths.home, site.data_dir)
+            || matches_read_deny(&canon, site.read_deny, site.host_paths)
         {
             return Err(hidden());
         }
         let bytes = read_bounded_regular_file(&canon).map_err(unreadable(ReadStep::Read))?;
-        Self::from_pem(&bytes)
+        Ok(Self {
+            system_roots,
+            ..Self::from_pem(&bytes)?
+        })
     }
 
-    /// A bundle of the certificates in `pem`.
+    /// A bundle of the certificates in `pem`, on a machine with no system roots file.
     ///
     /// Refuses content larger than `MAX_CA_BUNDLE_BYTES`, with no certificate, or with one a TLS
     /// client would not accept as a root.
-    pub fn from_pem(pem: &[u8]) -> Result<Self, CaBundleError> {
+    pub fn from_pem(pem: &[u8]) -> Result<Self, TrustStoreIssue> {
         if u64::try_from(pem.len()).unwrap_or(u64::MAX) > MAX_CA_BUNDLE_BYTES {
-            return Err(CaBundleError::Invalid(format!(
-                "`network.ca_bundle` exceeds maximum size of {MAX_CA_BUNDLE_BYTES} bytes"
-            )));
+            return Err(TrustStoreIssue::Invalid {
+                detail: format!(
+                    "`network.ca_bundle` exceeds maximum size of {MAX_CA_BUNDLE_BYTES} bytes"
+                ),
+            });
         }
         let certs = CertificateDer::pem_slice_iter(pem)
             .collect::<Result<Vec<_>, _>>()
-            .map_err(|err| {
-                CaBundleError::Invalid(format!(
-                    "`network.ca_bundle` holds a malformed PEM certificate: {err}"
-                ))
+            .map_err(|err| TrustStoreIssue::Invalid {
+                detail: format!("`network.ca_bundle` holds a malformed PEM certificate: {err}"),
             })?;
         if certs.is_empty() {
-            return Err(CaBundleError::Invalid(
-                "`network.ca_bundle` must contain at least one PEM certificate (`-----BEGIN CERTIFICATE-----`)".to_string(),
-            ));
+            return Err(TrustStoreIssue::Invalid {
+                detail: "`network.ca_bundle` must contain at least one PEM certificate (`-----BEGIN CERTIFICATE-----`)".to_string(),
+            });
         }
         let mut roots = rustls::RootCertStore::empty();
         for cert in &certs {
             roots.add(cert.clone()).map_err(|err| {
-                CaBundleError::Invalid(format!(
+                TrustStoreIssue::Invalid {
+                    detail: format!(
                     "`network.ca_bundle` holds a certificate a TLS client cannot trust as a root: {err}"
-                ))
+                    ),
+                }
             })?;
         }
         let mut pem = pem.to_vec();
@@ -260,6 +224,7 @@ impl CaBundle {
             pem.push(b'\n');
         }
         Ok(Self {
+            system_roots: None,
             extra: Some(Arc::new(ExtraRoots { pem, certs })),
         })
     }
@@ -268,6 +233,13 @@ impl CaBundle {
     #[must_use]
     pub fn has_extra_roots(&self) -> bool {
         self.extra.is_some()
+    }
+
+    /// Whether the bundle adds roots on a machine with no system roots file, so the staged file a
+    /// tool that replaces its own roots reads holds the bundle alone.
+    #[must_use]
+    pub fn bundle_without_system_roots(&self) -> bool {
+        self.extra.is_some() && self.system_roots.is_none()
     }
 
     /// The roots the bundle adds to the system's, for an HTTP client builder; empty for the
@@ -279,6 +251,22 @@ impl CaBundle {
             .map_or(&[], |extra| extra.certs.as_slice())
     }
 
+    /// The roots a launched process is given, as a TLS client verifier holds them: the system's
+    /// roots file staging reads, plus the bundle's certificates. A certificate of the system's
+    /// file that a verifier cannot use is skipped, as a launched process skips it.
+    /// Not the platform verifier: a handshake checked against this store trusts exactly what a
+    /// session trusts.
+    #[must_use]
+    pub fn root_store(&self) -> rustls::RootCertStore {
+        let mut roots = rustls::RootCertStore::empty();
+        let system = self.system_roots_pem();
+        roots.add_parsable_certificates(
+            CertificateDer::pem_slice_iter(&system).filter_map(Result::ok),
+        );
+        roots.add_parsable_certificates(self.extra_roots().iter().cloned());
+        roots
+    }
+
     /// Stages the bundle for the process `confinement` launches: writes the bundle alone and the
     /// system's roots plus the bundle read-only (`0444`) into `session_dir`, protects both files,
     /// and points every TLS variable at the file it names. Changes nothing for the system's roots
@@ -287,17 +275,21 @@ impl CaBundle {
         &self,
         session_dir: &Path,
         confinement: &mut Confinement,
-    ) -> Result<(), CaBundleError> {
+    ) -> Result<(), TrustStoreIssue> {
         let Some(extra) = self.extra.clone() else {
             return Ok(());
         };
         let dir = session_dir.to_path_buf();
-        let (bundle_file, system_and_bundle_file) =
-            tokio::task::spawn_blocking(move || write_staged_files(&dir, &extra.pem))
-                .await
-                .map_err(std::io::Error::other)
-                .and_then(std::convert::identity)
-                .map_err(CaBundleError::Staging)?;
+        let system = self.clone();
+        let (bundle_file, system_and_bundle_file) = tokio::task::spawn_blocking(move || {
+            write_staged_files(&dir, &system.system_roots_pem(), &extra.pem)
+        })
+        .await
+        .map_err(std::io::Error::other)
+        .and_then(std::convert::identity)
+        .map_err(|error| TrustStoreIssue::Staging {
+            error: error.to_string(),
+        })?;
         for (name, names) in TRUST_VARIABLES {
             let file = match names {
                 TrustVariable::AddsToOwnRoots => &bundle_file,
@@ -312,6 +304,15 @@ impl CaBundle {
         confinement.protected.push(system_and_bundle_file);
         Ok(())
     }
+
+    /// The content of the system's roots file [`CaBundle::load`] found, or nothing on a machine
+    /// with none.
+    fn system_roots_pem(&self) -> Vec<u8> {
+        self.system_roots
+            .as_deref()
+            .and_then(|path| std::fs::read(path).ok())
+            .unwrap_or_default()
+    }
 }
 
 fn read_bounded_regular_file(path: &Path) -> std::io::Result<Vec<u8>> {
@@ -324,12 +325,23 @@ fn read_bounded_regular_file(path: &Path) -> std::io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn write_staged_files(session_dir: &Path, bundle: &[u8]) -> std::io::Result<(PathBuf, PathBuf)> {
-    std::fs::create_dir_all(session_dir)?;
-    let mut system_and_bundle = SYSTEM_ROOTS_FILES
+/// The system roots file staging puts before a bundle: the first of `SYSTEM_ROOTS_FILES` present
+/// and not empty under `system_root`. `None` on a machine with none, where the staged file a tool
+/// that replaces its own roots reads holds the bundle alone.
+fn system_roots_file(system_root: &Path) -> Option<PathBuf> {
+    SYSTEM_ROOTS_FILES
         .iter()
-        .find_map(|path| std::fs::read(path).ok().filter(|bytes| !bytes.is_empty()))
-        .unwrap_or_default();
+        .map(|file| system_root.join(file.trim_start_matches('/')))
+        .find(|path| std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() > 0))
+}
+
+fn write_staged_files(
+    session_dir: &Path,
+    system: &[u8],
+    bundle: &[u8],
+) -> std::io::Result<(PathBuf, PathBuf)> {
+    std::fs::create_dir_all(session_dir)?;
+    let mut system_and_bundle = system.to_vec();
     if !system_and_bundle.is_empty() && !system_and_bundle.ends_with(b"\n") {
         system_and_bundle.push(b'\n');
     }
@@ -399,7 +411,7 @@ mod tests {
 
     struct Machine {
         _tmp: tempfile::TempDir,
-        home: PathBuf,
+        host_paths: HostPaths,
         data_dir: PathBuf,
         project: PathBuf,
         tree: PathBuf,
@@ -415,7 +427,12 @@ mod tests {
                 dir
             };
             Self {
-                home: at("home"),
+                host_paths: HostPaths {
+                    home: at("home"),
+                    path_var: String::new(),
+                    system_root: at("system-root"),
+                    administrator_uid: 0,
+                },
                 data_dir: at("data"),
                 project: at("project"),
                 tree: at("tree"),
@@ -424,11 +441,11 @@ mod tests {
             }
         }
 
-        fn load(&self, path: &Path, read_deny: &[String]) -> Result<CaBundle, CaBundleError> {
+        fn load(&self, path: &Path, read_deny: &[String]) -> Result<CaBundle, TrustStoreIssue> {
             CaBundle::load(
                 Some(&path.to_string_lossy()),
                 &CaBundleSite {
-                    home: &self.home,
+                    host_paths: &self.host_paths,
                     data_dir: &self.data_dir,
                     repository: &[&self.project, &self.tree],
                     read_deny,
@@ -449,7 +466,7 @@ mod tests {
         let unset = CaBundle::load(
             None,
             &CaBundleSite {
-                home: &m.home,
+                host_paths: &m.host_paths,
                 data_dir: &m.data_dir,
                 repository: &[],
                 read_deny: &[],
@@ -465,20 +482,20 @@ mod tests {
             std::fs::write(&inside, root_pem("evil")).unwrap();
             assert!(matches!(
                 m.load(&inside, &[]),
-                Err(CaBundleError::Forbidden(_))
+                Err(TrustStoreIssue::Forbidden { .. })
             ));
         }
 
         let deny = vec![m.certs.join("*.pem").to_string_lossy().into_owned()];
         assert!(matches!(
             m.load(&good, &deny),
-            Err(CaBundleError::Forbidden(_))
+            Err(TrustStoreIssue::Forbidden { .. })
         ));
 
         let not_pem = m.certs.join("not-a-cert.pem");
         std::fs::write(&not_pem, "plain text without pem header\n").unwrap();
         let err = m.load(&not_pem, &[]).unwrap_err();
-        assert!(matches!(err, CaBundleError::Invalid(_)));
+        assert!(matches!(err, TrustStoreIssue::Invalid { .. }));
         let message = err.message(false);
         assert!(message.contains("BEGIN CERTIFICATE"), "got: {message}");
 
@@ -490,12 +507,12 @@ mod tests {
         .unwrap();
         assert!(matches!(
             m.load(&not_a_root, &[]),
-            Err(CaBundleError::Invalid(_))
+            Err(TrustStoreIssue::Invalid { .. })
         ));
 
         assert!(matches!(
             m.load(Path::new("relative/ca.pem"), &[]),
-            Err(CaBundleError::Invalid(_))
+            Err(TrustStoreIssue::Invalid { .. })
         ));
     }
 
@@ -583,6 +600,41 @@ mod tests {
             .unwrap();
         assert_eq!(untouched, confinement(&m.tree));
         assert!(!m.tree.join("other").exists());
+    }
+
+    /// Staging puts the roots file found under the machine's system root before the bundle; on
+    /// a machine with none the staged file holds the bundle alone, and the bundle says so.
+    #[tokio::test]
+    async fn staging_reads_the_system_roots_under_the_machines_system_root() {
+        let m = Machine::new();
+        let bundle_pem = root_pem("corp-root");
+        let net_ca = m.certs.join("net-ca.pem");
+        std::fs::write(&net_ca, &bundle_pem).unwrap();
+
+        let bare = m.load(&net_ca, &[]).unwrap();
+        assert!(bare.bundle_without_system_roots());
+        let alone = m.tree.join("alone");
+        bare.stage(&alone, &mut confinement(&m.tree)).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(alone.join(SYSTEM_AND_BUNDLE_FILE)).unwrap(),
+            bundle_pem
+        );
+
+        let system_pem = root_pem("system-root");
+        let roots_file = m.host_paths.system_root.join("etc/ssl/cert.pem");
+        std::fs::create_dir_all(roots_file.parent().unwrap()).unwrap();
+        std::fs::write(&roots_file, &system_pem).unwrap();
+        let with_system = m.load(&net_ca, &[]).unwrap();
+        assert!(!with_system.bundle_without_system_roots());
+        let session = m.tree.join("with-system");
+        with_system
+            .stage(&session, &mut confinement(&m.tree))
+            .await
+            .unwrap();
+        let combined = std::fs::read_to_string(session.join(SYSTEM_AND_BUNDLE_FILE)).unwrap();
+        assert!(combined.starts_with(&system_pem), "{combined}");
+        assert!(combined.ends_with(&bundle_pem), "{combined}");
+        assert_eq!(with_system.root_store().len(), 2);
     }
 
     #[test]

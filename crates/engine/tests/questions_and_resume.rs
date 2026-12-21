@@ -20,6 +20,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use yunta_domain::event::{Actor, DecisionKind, EventBody, RunStatus, Surface};
 use yunta_domain::id::{OptionId, Timestamp};
+use yunta_domain::launch::SandboxBackend;
 use yunta_engine::engine::{Clock, Engine};
 use yunta_forge::port::InMemoryForge;
 use yunta_protocol::error::ErrorCode;
@@ -30,7 +31,6 @@ use yunta_providers::port::{
     ProviderError, ProviderRuntime, Session, SessionControl, SessionEnd, SessionEvent,
     SessionFailureCause, SessionSpec, StopReason as ProviderStopReason, Turn, Usage,
 };
-use yunta_sandbox::confinement::SandboxBackend;
 use yunta_workspace::git::HermeticGit;
 
 fn fixed_clock() -> Clock {
@@ -38,7 +38,8 @@ fn fixed_clock() -> Clock {
 }
 
 fn init_git_repo(dir: &Path, scratch: &Path) {
-    let git = HermeticGit::new(scratch.to_path_buf()).expect("hermetic git");
+    let git = HermeticGit::new(scratch.to_path_buf(), &yunta_testkit::host::path_var())
+        .expect("hermetic git");
     git.run(dir, &["init", "-b", "main"]).expect("git init");
     git.run(dir, &["add", "."]).expect("git add");
     git.run(dir, &["commit", "-m", "initial"])
@@ -71,6 +72,8 @@ async fn socket_rpc(
 #[derive(Debug, Clone)]
 struct RecordedOpen {
     resume_handle: Option<String>,
+    /// The `CODEX_HOME` the launch points the CLI at, when the provider is Codex.
+    codex_home: Option<String>,
     prompts: Vec<String>,
 }
 
@@ -150,6 +153,7 @@ impl ProviderRuntime for QuestionsTestDriver {
                 let mut log = recorded.lock().unwrap();
                 log.push(RecordedOpen {
                     resume_handle: incoming_handle.clone(),
+                    codex_home: spec.launch.confinement.env.get("CODEX_HOME").cloned(),
                     prompts: Vec::new(),
                 });
             }
@@ -342,6 +346,12 @@ impl ProviderRuntime for QuestionsTestDriver {
 }
 
 fn setup_engine() -> (TempDir, Engine) {
+    setup_engine_with_config(
+        "version: 1\nproviders:\n  claude:\n    cli: claude\nrunners:\n  builder:\n    provider: claude\n    model: sonnet\n",
+    )
+}
+
+fn setup_engine_with_config(config: &str) -> (TempDir, Engine) {
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path().join("repo");
     let data = tmp.path().join("data");
@@ -353,11 +363,7 @@ fn setup_engine() -> (TempDir, Engine) {
     std::fs::create_dir_all(&person).unwrap();
     std::fs::create_dir_all(&scratch).unwrap();
     std::fs::write(repo.join("src/lib.rs"), "pub fn init() {}\n").unwrap();
-    std::fs::write(
-        repo.join(".yunta/config.yaml"),
-        "version: 1\nproviders:\n  claude:\n    cli: claude\nrunners:\n  builder:\n    provider: claude\n    model: sonnet\n",
-    )
-    .unwrap();
+    std::fs::write(repo.join(".yunta/config.yaml"), config).unwrap();
     init_git_repo(&repo, &scratch);
 
     let engine = Engine::open(
@@ -367,6 +373,7 @@ fn setup_engine() -> (TempDir, Engine) {
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .expect("open engine");
     (tmp, engine)
@@ -374,6 +381,11 @@ fn setup_engine() -> (TempDir, Engine) {
 
 fn setup_engine_with_workflow(name: &str) -> (TempDir, Engine) {
     let (tmp, engine) = setup_engine();
+    save_ask_workflow(&engine, name);
+    (tmp, engine)
+}
+
+fn save_ask_workflow(engine: &Engine, name: &str) {
     let yaml = r#"version: 1
 description: Ask clarifying questions then edit
 defaults:
@@ -396,7 +408,6 @@ nodes:
             &ExpectedRevision::Absent,
         )
         .expect("save workflow");
-    (tmp, engine)
 }
 
 /// Reached by: `crates/engine/src/tools/session_handler.rs`, `crates/engine/src/engine.rs`, `crates/engine/src/exec_loop/closing.rs`, `crates/engine/src/exec_loop/judge.rs`
@@ -940,6 +951,86 @@ async fn parked_resume_degrades_cleanly_when_driver_open_fails_with_handle() {
     );
 }
 
+/// A Codex conversation keeps its home: the session that parks and the native resume of its
+/// conversation share one `CODEX_HOME`, and the fresh session that follows a failed resume starts
+/// a conversation with a home of its own.
+/// Reached by: `crates/engine/src/exec_loop/session.rs`
+#[tokio::test]
+async fn a_codex_resume_reuses_its_conversation_home_and_a_new_conversation_gets_another() {
+    let (_tmp, engine) = setup_engine_with_config(
+        "version: 1\nproviders:\n  codex:\n    cli: codex\nrunners:\n  builder:\n    provider: codex\n",
+    );
+    save_ask_workflow(&engine, "codex-conversations");
+    let recorded = Arc::new(Mutex::new(Vec::<RecordedOpen>::new()));
+    let driver = QuestionsTestDriver {
+        mode: ResumeMode::FailOpenOnResume,
+        tool_payload: json!({
+            "questions": [{
+                "id": "target",
+                "text": "Target env?",
+                "type": "choice",
+                "values": ["staging", "prod"],
+                "required": true
+            }]
+        }),
+        open_calls: Arc::new(AtomicUsize::new(0)),
+        recorded: Arc::clone(&recorded),
+    };
+    engine.set_provider_factory(Arc::new(move |_| Box::new(driver.clone())));
+
+    let waiting = engine
+        .start_run(
+            &RunRequest {
+                workflow: "codex-conversations".into(),
+                ..Default::default()
+            },
+            Actor::person("alice", Surface::Cli),
+        )
+        .await
+        .expect("start_run");
+    let q_dec = waiting
+        .decisions
+        .iter()
+        .find(|d| d.open && d.kind == DecisionKind::Questions)
+        .expect("open questions decision");
+    engine
+        .resolve_decision(
+            &DecisionResolveParams {
+                run_id: waiting.id.clone(),
+                decision_id: q_dec.id.clone(),
+                option: OptionId::parse("answer").unwrap(),
+                text: None,
+                answers: BTreeMap::from([("target".into(), json!("staging"))]),
+                delegated_actor: None,
+                expected_revision: None,
+            },
+            Actor::person("alice", Surface::Cli),
+        )
+        .await
+        .expect("resolve_decision");
+
+    let opens = recorded.lock().unwrap().clone();
+    assert_eq!(opens.len(), 3, "initial + failed resume + fresh session");
+    let homes: Vec<&str> = opens
+        .iter()
+        .map(|open| {
+            open.codex_home
+                .as_deref()
+                .expect("a Codex launch names its home")
+        })
+        .collect();
+    assert_eq!(opens[1].resume_handle.as_deref(), Some("stale-handle-1"));
+    assert_eq!(
+        homes[0], homes[1],
+        "the resume of a conversation reuses the home its first session was given"
+    );
+    assert_eq!(opens[2].resume_handle, None);
+    assert_ne!(
+        homes[2], homes[0],
+        "a new conversation gets a home of its own"
+    );
+}
+
 #[tokio::test]
 async fn parked_resume_captures_late_handle_on_close_and_falls_back_when_turn1_fails() {
     let (_tmp, engine) = setup_engine_with_workflow("resume-turn1-fallback");
@@ -1259,6 +1350,7 @@ async fn native_resume_preserves_accepted_outputs_submitted_before_parking() {
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .expect("open engine");
     let yaml = r#"version: 1
@@ -1449,6 +1541,7 @@ async fn parked_resume_handles_capabilities_false_runner_mismatch_and_minimal_ev
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp2.path().join("home")),
     )
     .unwrap();
     let wf2 = r#"version: 1

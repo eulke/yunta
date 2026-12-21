@@ -429,7 +429,7 @@ pub const fn cli_command_for_method(method: Method) -> Option<&'static str> {
         Method::ProviderList => Some("provider list"),
         Method::ProviderModels => Some("provider models"),
         Method::ProviderStatus => Some("provider status"),
-        Method::ProviderProbe => Some("doctor --provider"),
+        Method::ProviderProbe => Some("provider probe"),
         Method::ConfigGet => Some("config show"),
         Method::ConfigCheck => Some("check --config"),
         Method::ConfigSave => Some("config save"),
@@ -764,14 +764,22 @@ pub async fn execute_parsed(
         Command::Events(args) => runs::handle_events(&ctx, args).await,
         Command::Open { run } => runs::handle_open(&ctx, run.as_deref()).await,
         Command::Pack { action } => ops::handle_pack(&ctx, action).await,
-        Command::Provider { action } => {
-            let method = match action {
-                ProviderAction::List => Method::ProviderList,
-                ProviderAction::Models => Method::ProviderModels,
-                ProviderAction::Status => Method::ProviderStatus,
-            };
-            ctx.exec(method, json!({})).await
-        }
+        Command::Provider { action } => match action {
+            ProviderAction::List => ctx.exec(Method::ProviderList, json!({})).await,
+            ProviderAction::Models => ctx.exec(Method::ProviderModels, json!({})).await,
+            ProviderAction::Status => ctx.exec(Method::ProviderStatus, json!({})).await,
+            ProviderAction::Probe {
+                provider,
+                loads,
+                turn,
+            } => {
+                ctx.exec(
+                    Method::ProviderProbe,
+                    json!({ "provider": provider, "loads": loads, "turn": turn }),
+                )
+                .await
+            }
+        },
         Command::Config { action } => ops::handle_config(&ctx, action).await,
         Command::Schedule { action } => ops::handle_schedule(&ctx, action).await,
         Command::Webhook { action } => ops::handle_webhook(&ctx, action).await,
@@ -781,9 +789,8 @@ pub async fn execute_parsed(
             rebuild,
             box_mode,
             provider,
-            loads,
             command,
-        } => ops::handle_doctor(&ctx, rebuild, box_mode, provider, loads, command).await,
+        } => ops::handle_doctor(&ctx, rebuild, box_mode, provider, command).await,
         Command::Gc { dry_run } => {
             ctx.exec(Method::DaemonGc, json!({ "dry_run": dry_run }))
                 .await
@@ -915,7 +922,7 @@ pub(crate) fn preflight_exit_code(report: &PreflightReport) -> u8 {
             | PreflightIssueKind::ConfigInvalid { .. }
             | PreflightIssueKind::MissingRunners { .. }
             | PreflightIssueKind::MissingCommands { .. }
-            | PreflightIssueKind::NoProvidersAvailable
+            | PreflightIssueKind::Provider { .. }
             | PreflightIssueKind::PolicyDenied { .. }
             | PreflightIssueKind::ParallelRunsCap { .. }
             | PreflightIssueKind::BaseRefInvalid
@@ -954,14 +961,13 @@ pub fn format_method_output(
     } else {
         None
     };
-    let check_failed = matches!(
+    let check_failed = (matches!(
         method,
-        Method::RunVerify
-            | Method::MergeQueueVerify
-            | Method::InitiativeCheck
-            | Method::PackAudit
-            | Method::ProviderProbe
-    ) && val.get("ok").and_then(Value::as_bool) == Some(false);
+        Method::RunVerify | Method::MergeQueueVerify | Method::InitiativeCheck | Method::PackAudit
+    ) && val.get("ok").and_then(Value::as_bool) == Some(false))
+        || (method == Method::ProviderProbe
+            && serde_json::from_value::<yunta_protocol::methods::ProviderProbeResult>(val.clone())
+                .map_or(true, |probe| !probe.ready()));
     let box_exit_code = if method == Method::BoxRun {
         match val.get("exit_code").and_then(Value::as_i64) {
             Some(0) => None,
@@ -1315,14 +1321,29 @@ fn format_tsv_output(method: Method, val: &Value) -> Option<String> {
                 serde_json::from_value::<yunta_protocol::methods::ProviderProbeResult>(val.clone())
                     .ok()?;
             let mut out = String::new();
-            for c in probe.checks {
+            for line in probe.plan.lines {
+                let (state, last) = match line.problem {
+                    Some(problem) => ("problem", problem.fix),
+                    None => ("ok", line.detail.unwrap_or_default()),
+                };
                 out.push_str(&tsv_line(&[
-                    c.name,
-                    if c.ok { "ok" } else { "fail" }.to_string(),
-                    c.detail,
-                    c.fix.unwrap_or_default(),
+                    "plan".to_string(),
+                    line.part.as_str().to_string(),
+                    state.to_string(),
+                    line.text,
+                    last,
                 ]));
             }
+            for step in probe.proof {
+                out.push_str(&tsv_line(&[
+                    "proof".to_string(),
+                    step.step.as_str().to_string(),
+                    step.state.as_str().to_string(),
+                    step.text,
+                    step.fix.unwrap_or_default(),
+                ]));
+            }
+            out.push_str(&tsv_line(&["verdict".to_string(), probe.verdict]));
             Some(out)
         }
         Method::DaemonStatus => {

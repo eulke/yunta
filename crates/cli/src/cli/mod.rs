@@ -358,19 +358,16 @@ pub enum Command {
         /// Run a command inside the project confinement box.
         #[arg(long = "box", conflicts_with = "rebuild")]
         box_mode: bool,
-        /// Run a confined zero-token readiness probe for one provider, or apply its network gateway confinement to `--box`.
-        #[arg(long, value_name = "PROVIDER", conflicts_with = "rebuild")]
-        provider: Option<String>,
-        /// Override config load mode (`run` or `person`) for `--provider` readiness probes.
+        /// Apply a provider's network gateway confinement to `--box`.
+        // `requires` alone lets `--rebuild --provider` through: clap waives a requirement that
+        // conflicts with an argument given.
         #[arg(
             long,
-            value_name = "MODE",
-            value_parser = ["run", "person"],
-            requires = "provider",
-            conflicts_with = "box_mode",
+            value_name = "PROVIDER",
+            requires = "box_mode",
             conflicts_with = "rebuild"
         )]
-        loads: Option<String>,
+        provider: Option<String>,
         /// Command and arguments executed by `--box`.
         #[arg(last = true, value_name = "CMD", requires = "box_mode")]
         command: Vec<String>,

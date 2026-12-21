@@ -24,6 +24,7 @@ use yunta_client::http::HttpClient;
 use yunta_domain::config::Config;
 use yunta_domain::event::{Actor, Event, EventBody, RunStatus, Surface};
 use yunta_domain::id::{Digest, ProjectId, RunId, Seq, Timestamp, WorkflowName};
+use yunta_domain::launch::SandboxBackend;
 use yunta_domain::policy::OrgPolicy;
 use yunta_engine::engine::{Clock, Engine};
 use yunta_forge::port::InMemoryForge;
@@ -39,7 +40,6 @@ use yunta_providers::port::{
     ProviderError, ProviderRuntime, Session, SessionControl, SessionEvent, SessionSpec,
     StopReason as ProviderStopReason, Turn,
 };
-use yunta_sandbox::confinement::SandboxBackend;
 use yunta_server::auth::AuthContext;
 use yunta_server::dispatch::Dispatcher;
 use yunta_server::http::RemoteServer;
@@ -136,6 +136,7 @@ fn setup_fixture() -> (TempDir, PathBuf, Arc<Engine>, Arc<Dispatcher>) {
             forge,
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .expect("engine open"),
     );

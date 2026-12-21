@@ -15,9 +15,10 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 use tempfile::TempDir;
-use yunta_domain::config::Config;
+use yunta_domain::config::{Config, GatewayAccess};
 use yunta_domain::event::{Event, EventBody, Surface};
 use yunta_domain::id::Timestamp;
+use yunta_domain::launch::GatewaySource;
 use yunta_domain::policy::OrgPolicy;
 use yunta_engine::engine::{Clock, Engine};
 use yunta_forge::port::InMemoryForge;
@@ -50,7 +51,11 @@ fn init_git_repo(dir: &Path, config_yaml: &str, workflows: &[(&str, &str)]) {
         .unwrap();
     }
     let scratch = TempDir::new().unwrap();
-    let git = HermeticGit::new(scratch.path().to_path_buf()).unwrap();
+    let git = HermeticGit::new(
+        scratch.path().to_path_buf(),
+        &yunta_testkit::host::path_var(),
+    )
+    .unwrap();
     git.run(dir, &["init", "-b", "main"]).unwrap();
     git.commit_all(dir, "init").unwrap();
 }
@@ -166,30 +171,23 @@ nodes:
             Arc::new(InMemoryForge::new()),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap(),
     );
-    // Plant a stale `claude-gateway-settings.json` under the real session layout
-    // `<data_dir>/r/<run>/s/<session>/` BEFORE constructing `Dispatcher::new` to verify that
-    // daemon startup sweeps orphaned secret-bearing settings files.
-    let stale_settings_dir = data.join("r/stale-run/s/sess-1");
-    std::fs::create_dir_all(&stale_settings_dir).unwrap();
-    let stale_settings =
-        stale_settings_dir.join(yunta_providers::claude::CLAUDE_GATEWAY_SETTINGS_FILENAME);
-    std::fs::write(
-        &stale_settings,
-        r#"{"env":{"ANTHROPIC_AUTH_TOKEN":"leaked"}}"#,
-    )
-    .unwrap();
-    assert!(stale_settings.exists());
-
+    // A secret-bearing Claude Code settings file a crashed daemon left in a session directory
+    // and in the probe's scratch directory is gone once the next daemon starts.
+    let left = [data.join("r/stale-run/s/sess-1"), data.join("b/p1/s")].map(|dir| {
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(yunta_providers::claude::CLAUDE_GATEWAY_SETTINGS_FILENAME);
+        std::fs::write(&file, r#"{"env":{"ANTHROPIC_AUTH_TOKEN":"leaked"}}"#).unwrap();
+        file
+    });
     let disp =
         Arc::new(Dispatcher::new(engine.clone(), data.join("d.sock"), "admin".into()).unwrap());
-    #[cfg(unix)]
-    assert!(
-        !stale_settings.exists(),
-        "Dispatcher::new must sweep `<data_dir>/r/<run>/s/<session>/claude-gateway-settings.json`"
-    );
+    for file in &left {
+        assert!(!file.exists(), "{} must go at daemon start", file.display());
+    }
 
     let local_admin = AuthContext::local_admin("alice".into());
     let remote_admin = AuthContext::remote_principal("bob".into(), Role::Admin, None);
@@ -273,8 +271,8 @@ nodes:
         "{page_text}"
     );
 
-    // 2b. Remote `run.events` hides every `SessionOpened.gateway` origin while keeping full labels
-    //     visible locally.
+    // 2b. Remote `run.events` hides a gateway origin a host source gave and keeps the built-in
+    //     gateway's; a local reader sees both.
     let sess_run_id = yunta_domain::id::RunId::from_parts(1_760_000_000_500, 99);
     let seq1 = yunta_domain::id::Seq::new(1).unwrap();
     let recorded_cfg = engine.load_config();
@@ -324,7 +322,11 @@ nodes:
                 requested_model: None,
                 review_role: None,
                 runner_name: None,
-                gateway: Some("claude-dyn (https://secret-internal.corp:8443, private)".into()),
+                launch: launch_through(
+                    "https://secret-internal.corp:8443",
+                    GatewaySource::Dynamic,
+                    GatewayAccess::Private,
+                ),
             },
         })
         .unwrap();
@@ -346,7 +348,11 @@ nodes:
                 requested_model: None,
                 review_role: None,
                 runner_name: None,
-                gateway: Some("yunta-server (http://127.0.0.1:41234, private)".into()),
+                launch: launch_through(
+                    "http://127.0.0.1:41234",
+                    GatewaySource::Builtin,
+                    GatewayAccess::Private,
+                ),
             },
         })
         .unwrap();
@@ -365,20 +371,18 @@ nodes:
         .unwrap(),
     )
     .unwrap();
-    let remote_gw_labels: Vec<String> = remote_sess_page
-        .items
-        .iter()
-        .filter_map(|ev| match &ev.body {
-            EventBody::SessionOpened { gateway, .. } => gateway.clone(),
-            _ => None,
-        })
-        .collect();
     assert_eq!(
-        remote_gw_labels,
+        event_gateway_origins(&remote_sess_page),
         vec![
-            "claude-dyn (private)".to_string(),
-            "yunta-server (private)".to_string(),
+            "<redacted>".to_string(),
+            "http://127.0.0.1:41234".to_string()
         ]
+    );
+    // A remote reader still learns which keys the machine's managed settings set: they are
+    // keys, never a value.
+    assert_eq!(
+        event_managed_keys(&remote_sess_page),
+        vec![MANAGED_KEYS.map(str::to_string).to_vec(); 2]
     );
     let local_sess_page: Page<Event> = serde_json::from_value(
         rpc_call(
@@ -395,25 +399,16 @@ nodes:
         .unwrap(),
     )
     .unwrap();
-    let local_gw_labels: Vec<String> = local_sess_page
-        .items
-        .iter()
-        .filter_map(|ev| match &ev.body {
-            EventBody::SessionOpened { gateway, .. } => gateway.clone(),
-            _ => None,
-        })
-        .collect();
     assert_eq!(
-        local_gw_labels,
+        event_gateway_origins(&local_sess_page),
         vec![
-            "claude-dyn (https://secret-internal.corp:8443, private)".to_string(),
-            "yunta-server (http://127.0.0.1:41234, private)".to_string(),
+            "https://secret-internal.corp:8443".to_string(),
+            "http://127.0.0.1:41234".to_string()
         ]
     );
 
-    // Finalize `sess_run_id` with a persisted receipt blob and verify BOTH `run.receipt` and
-    // `run.verify` redact every gateway origin for remote callers while keeping
-    // them visible locally.
+    // Finalize `sess_run_id` with a persisted receipt blob: `run.receipt` and `run.verify` hide
+    // the origin a host source gave from a remote caller and keep it for a local one.
     let receipt_obj = yunta_domain::document::Receipt {
         pending_usage: Default::default(),
         run: sess_run_id.clone(),
@@ -426,13 +421,21 @@ nodes:
                 provider: yunta_domain::id::ProviderId::parse("claude").unwrap(),
                 model: "sonnet".into(),
                 sandbox: "external".into(),
-                gateway: Some("claude-dyn (https://secret-internal.corp:8443, private)".into()),
+                launch: launch_through(
+                    "https://secret-internal.corp:8443",
+                    GatewaySource::Dynamic,
+                    GatewayAccess::Private,
+                ),
             },
             yunta_domain::document::ReceiptSession {
                 provider: yunta_domain::id::ProviderId::parse("claude").unwrap(),
                 model: "sonnet".into(),
                 sandbox: "external".into(),
-                gateway: Some("yunta-server (http://127.0.0.1:41234, private)".into()),
+                launch: launch_through(
+                    "http://127.0.0.1:41234",
+                    GatewaySource::Builtin,
+                    GatewayAccess::Private,
+                ),
             },
         ],
         tokens: yunta_domain::document::TokenTotals::default(),
@@ -471,16 +474,11 @@ nodes:
         .unwrap(),
     )
     .unwrap();
-    let remote_receipt_gws: Vec<Option<String>> = remote_receipt
-        .sessions
-        .iter()
-        .map(|s| s.gateway.clone())
-        .collect();
     assert_eq!(
-        remote_receipt_gws,
+        receipt_gateway_origins(&remote_receipt),
         vec![
-            Some("claude-dyn (private)".to_string()),
-            Some("yunta-server (private)".to_string()),
+            "<redacted>".to_string(),
+            "http://127.0.0.1:41234".to_string()
         ]
     );
     let remote_verify: VerifyReport = serde_json::from_value(
@@ -496,20 +494,17 @@ nodes:
         .unwrap(),
     )
     .unwrap();
-    let remote_verify_gws: Vec<Option<String>> = remote_verify
-        .receipt
-        .expect("verify report includes receipt")
-        .sessions
-        .iter()
-        .map(|s| s.gateway.clone())
-        .collect();
     assert_eq!(
-        remote_verify_gws,
+        receipt_gateway_origins(
+            &remote_verify
+                .receipt
+                .expect("verify report includes receipt")
+        ),
         vec![
-            Some("claude-dyn (private)".to_string()),
-            Some("yunta-server (private)".to_string()),
+            "<redacted>".to_string(),
+            "http://127.0.0.1:41234".to_string()
         ],
-        "run.verify must redact every gateway origin for remote callers"
+        "run.verify hides the origin a host source gave from a remote caller"
     );
     let local_verify: VerifyReport = serde_json::from_value(
         rpc_call(
@@ -524,18 +519,15 @@ nodes:
         .unwrap(),
     )
     .unwrap();
-    let local_verify_gws: Vec<Option<String>> = local_verify
-        .receipt
-        .expect("local verify report includes receipt")
-        .sessions
-        .iter()
-        .map(|s| s.gateway.clone())
-        .collect();
     assert_eq!(
-        local_verify_gws,
+        receipt_gateway_origins(
+            &local_verify
+                .receipt
+                .expect("local verify report includes receipt")
+        ),
         vec![
-            Some("claude-dyn (https://secret-internal.corp:8443, private)".to_string()),
-            Some("yunta-server (http://127.0.0.1:41234, private)".to_string()),
+            "https://secret-internal.corp:8443".to_string(),
+            "http://127.0.0.1:41234".to_string()
         ]
     );
 
@@ -739,6 +731,7 @@ nodes:
             Arc::new(InMemoryForge::new()),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap(),
     );
@@ -906,25 +899,23 @@ nodes:
     assert_eq!(denied.rule.as_deref(), Some("policy_provider_denied"));
 }
 
-/// Reached by: `crates/server/src/dispatch.rs`
+/// A remote reader's events, receipt, verification and decision keep a literal gateway origin,
+/// lose one a host command printed, and hold no daemon-side detail of an issue that stopped a
+/// launch: only the code, message and fix written for a remote reader.
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/engine/src/engine.rs`
 #[tokio::test]
-async fn remote_run_events_hide_every_session_gateway_origin() {
+async fn a_remote_reader_keeps_literal_gateway_origins_and_no_launch_issue_detail() {
+    use yunta_domain::event::{DecisionKind, DecisionOption, Failure};
+    use yunta_domain::launch::{LaunchIssue, ReadStep, SecretIssue, TrustStoreIssue};
+    use yunta_engine::engine::{sanitize_config_layer_error, ConfigLayerLoadState};
+
     let tmp = TempDir::new().unwrap();
     let project = tmp.path().join("project");
     let person = tmp.path().join("person");
     let data = tmp.path().join("data");
     std::fs::create_dir_all(&person).unwrap();
     std::fs::create_dir_all(&data).unwrap();
-
-    init_git_repo(
-        &project,
-        "version: 1\ncommands:\n  ok: \"true\"\nrunners:\n  dev:\n    provider: claude\n",
-        &[(
-            "demo",
-            "version: 1\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  entry:\n    kind: gate\n    options:\n      - id: go\n        label: Go\n  work:\n    kind: command\n    after: [entry]\n    run: ok\n",
-        )],
-    );
-
+    init_git_repo(&project, "version: 1\n", &[]);
     let engine = Arc::new(
         Engine::open(
             project.clone(),
@@ -933,99 +924,349 @@ async fn remote_run_events_hide_every_session_gateway_origin() {
             Arc::new(InMemoryForge::new()),
             fixed_clock(),
             false,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap(),
     );
     let disp = Dispatcher::new(Arc::clone(&engine), data.join("d.sock"), "admin".into()).unwrap();
-    let remote_auth = AuthContext::remote_principal("bob".into(), Role::Admin, None);
+    let remote = AuthContext::remote_principal("bob".into(), Role::Admin, None);
+    let local = AuthContext::local_admin("alice".into());
 
-    let started = engine
-        .start_run(
-            &RunRequest {
-                workflow: "demo".to_string(),
-                request: Some("redaction check".to_string()),
-                ..Default::default()
-            },
-            yunta_domain::event::Actor::person("bob", Surface::Cli),
-        )
-        .await
-        .unwrap();
-    let run_id = started.id;
-
-    // The run froze no gateway configuration, so a literal origin is hidden like a resolved one.
-    let st = engine.events_for_run(&run_id).unwrap().iter().fold(
-        yunta_domain::fold::RunState::default(),
-        yunta_domain::fold::fold,
-    );
-    let opened = |n: u128, gateway: &str| {
-        (
-            yunta_domain::event::Actor::engine(),
-            EventBody::SessionOpened {
-                session: yunta_domain::id::SessionId::from_parts(1_760_000_000_005, n),
-                task: None,
-                node: yunta_domain::id::NodePath::parse("work").unwrap(),
-                visit: 1,
-                provider: yunta_domain::id::ProviderId::parse("claude").unwrap(),
-                model: "sonnet".to_string(),
-                resume_handle: None,
-                requested_model: None,
-                review_role: None,
-                runner_name: None,
-                gateway: Some(gateway.to_string()),
-            },
-        )
+    // What only this machine may know: a layer's path and parser words, a trust store path and
+    // the OS answer, and what a secret's source printed.
+    let daemon_details = [
+        "/srv/daemon-home/machine.yaml",
+        "machine-parser-words",
+        "/srv/daemon-home/corp-ca.pem",
+        "os error 13",
+        "vault printed token-shaped-output",
+        "secret-internal.corp",
+    ];
+    let layer_state = ConfigLayerLoadState::Invalid {
+        path: std::path::PathBuf::from("/srv/daemon-home/machine.yaml"),
+        rule: "config_unknown_key".into(),
+        message: "machine-parser-words".into(),
+        fix: None,
+        line: Some(3),
+        column: Some(1),
+        length: None,
     };
-    engine
-        .store_arc()
-        .append_decision_batch(
-            &run_id,
-            st.last_seq,
-            Timestamp::from_millis(1_760_000_000_005),
-            vec![
-                opened(1, "dyn-corp (https://secret-internal.corp:8443, private)"),
-                opened(2, "literal-corp (https://gw.corp.example, public)"),
-            ],
-            None,
-            None,
-            None,
+    let layer = yunta_domain::launch::InvalidConfigLayer {
+        local: sanitize_config_layer_error(
+            yunta_domain::config::ConfigScope::Machine,
+            &layer_state,
+            false,
         )
-        .unwrap();
-
-    let ev_page: Page<Event> = serde_json::from_value(
-        rpc_call(
-            &disp,
-            &remote_auth,
-            "run.events",
-            json!(RunEventsParams {
-                run_id: run_id.clone(),
-                cursor: None,
-                limit: Some(50),
-            }),
-        )
-        .await
         .unwrap(),
-    )
-    .unwrap();
-    let labels: Vec<String> = ev_page
-        .items
+        remote: sanitize_config_layer_error(
+            yunta_domain::config::ConfigScope::Machine,
+            &layer_state,
+            true,
+        )
+        .unwrap(),
+    };
+    let issues: Vec<LaunchIssue> = vec![
+        layer.into(),
+        TrustStoreIssue::Unreadable {
+            path: "/srv/daemon-home/corp-ca.pem".into(),
+            step: ReadStep::Read,
+            error: "Permission denied (os error 13)".into(),
+        }
+        .into(),
+        SecretIssue::Unresolved {
+            name: yunta_domain::id::SecretName::parse("GW_TOKEN").unwrap(),
+            detail: "vault printed token-shaped-output".into(),
+        }
+        .into(),
+    ];
+
+    let run_id = yunta_domain::id::RunId::from_parts(1_760_000_000_700, 7);
+    let node = yunta_domain::id::NodePath::parse("work").unwrap();
+    let decision = yunta_domain::id::DecisionId::example();
+    let opened = |n: u128, launch: yunta_domain::launch::SessionLaunch| EventBody::SessionOpened {
+        session: yunta_domain::id::SessionId::from_parts(1_760_000_000_700, n),
+        task: None,
+        node: node.clone(),
+        visit: 1,
+        provider: yunta_domain::id::ProviderId::parse("claude").unwrap(),
+        model: "sonnet".to_string(),
+        resume_handle: None,
+        requested_model: None,
+        review_role: None,
+        runner_name: None,
+        launch,
+    };
+    let dynamic = launch_through(
+        "https://secret-internal.corp:8443",
+        GatewaySource::Dynamic,
+        GatewayAccess::Private,
+    );
+    let literal = launch_through(
+        "https://gw.corp.example:443",
+        GatewaySource::Literal,
+        GatewayAccess::Public,
+    );
+    let receipt = yunta_domain::document::Receipt {
+        pending_usage: Default::default(),
+        run: run_id.clone(),
+        through: yunta_domain::id::Seq::new(5).unwrap(),
+        log_digest: yunta_domain::id::Digest::of_bytes(b"log"),
+        delivered_commit: None,
+        accepted_without_evidence: Vec::new(),
+        sessions: [&dynamic, &literal]
+            .into_iter()
+            .map(|launch| yunta_domain::document::ReceiptSession {
+                provider: yunta_domain::id::ProviderId::parse("claude").unwrap(),
+                model: "sonnet".into(),
+                sandbox: "seatbelt".into(),
+                launch: launch.clone(),
+            })
+            .collect(),
+        tokens: yunta_domain::document::TokenTotals::default(),
+        cited_objects: Vec::new(),
+        knowledge_pins: Vec::new(),
+        workflow_outputs: BTreeMap::new(),
+        created_at: Timestamp::from_millis(1_760_000_000_706),
+    };
+    let receipt_digest = engine
+        .blobs()
+        .put(&serde_json::to_vec(&receipt).unwrap(), 65_536)
+        .unwrap();
+    let bodies = vec![
+        EventBody::RunCreated {
+            project: yunta_domain::id::ProjectId::example(),
+            workflow: yunta_domain::id::WorkflowName::parse("agent-wf").unwrap(),
+            workflow_digest: yunta_domain::id::Digest::of_bytes(b"agent-wf"),
+            config: Box::new(engine.load_config().run),
+            base_sha: "0000000000000000000000000000000000000000".to_string(),
+            inputs: BTreeMap::new(),
+            given_gates: BTreeMap::new(),
+            runner_overrides: BTreeMap::new(),
+            ask_always: false,
+            work_item_fingerprint: None,
+            effective_level: None,
+            spend_project: None,
+            merge_repair_item_id: None,
+            workflow_pack: None,
+            workflow_pack_digest: None,
+            project_config_blob: None,
+            remote_caller: false,
+        },
+        opened(1, dynamic.clone()),
+        opened(2, literal.clone()),
+        EventBody::NodeFailed {
+            node: node.clone(),
+            visit: 2,
+            failure: Failure::LaunchRefused {
+                issues: issues.clone(),
+            },
+            retry_at: None,
+        },
+        EventBody::DecisionOpened {
+            decision: decision.clone(),
+            decision_kind: DecisionKind::Failure,
+            node: node.clone(),
+            menu: ["retry", "stop"]
+                .into_iter()
+                .map(|id| DecisionOption {
+                    id: yunta_domain::id::OptionId::parse(id).unwrap(),
+                    label: id.to_string(),
+                    offered: true,
+                    withheld_reason: None,
+                    to: None,
+                })
+                .collect(),
+            commit: None,
+            expires_at: None,
+            parked_session: None,
+            discarded_auto: None,
+            allowed_approvers: None,
+        },
+        EventBody::RunFinished {
+            outcome: yunta_domain::event::RunOutcome::NoChanges,
+            receipt: receipt_digest,
+        },
+    ];
+    for (i, body) in bodies.into_iter().enumerate() {
+        engine
+            .store_arc()
+            .append(&Event {
+                run: run_id.clone(),
+                seq: yunta_domain::id::Seq::new(u64::try_from(i).unwrap() + 1).unwrap(),
+                at: Timestamp::from_millis(1_760_000_000_700 + i64::try_from(i).unwrap()),
+                actor: yunta_domain::event::Actor::engine(),
+                body,
+            })
+            .unwrap();
+    }
+
+    let read = |auth: AuthContext, method: &'static str, params: Value| {
+        let disp = &disp;
+        async move { rpc_call(disp, &auth, method, params).await.unwrap() }
+    };
+    let events_params = json!(RunEventsParams {
+        run_id: run_id.clone(),
+        cursor: None,
+        limit: Some(50),
+    });
+    let run_params = json!(RunIdParams {
+        run_id: run_id.clone(),
+    });
+    let decision_params = json!(yunta_protocol::methods::DecisionGetParams {
+        run_id: run_id.clone(),
+        decision_id: decision.clone(),
+    });
+
+    let remote_events = read(remote.clone(), "run.events", events_params.clone()).await;
+    let remote_receipt = read(remote.clone(), "run.receipt", run_params.clone()).await;
+    let remote_verify = read(remote.clone(), "run.verify", run_params.clone()).await;
+    let remote_decision = read(remote.clone(), "decision.get", decision_params.clone()).await;
+    for (method, answer) in [
+        ("run.events", &remote_events),
+        ("run.receipt", &remote_receipt),
+        ("run.verify", &remote_verify),
+        ("decision.get", &remote_decision),
+    ] {
+        let text = answer.to_string();
+        for detail in daemon_details {
+            assert!(
+                !text.contains(detail),
+                "remote `{method}` carries daemon-side `{detail}`: {text}"
+            );
+        }
+    }
+    let remote_page: Page<Event> = serde_json::from_value(remote_events).unwrap();
+    assert_eq!(
+        event_gateway_origins(&remote_page),
+        vec![
+            "<redacted>".to_string(),
+            "https://gw.corp.example:443".to_string()
+        ]
+    );
+    let remote_receipt: yunta_domain::document::Receipt =
+        serde_json::from_value(remote_receipt).unwrap();
+    assert_eq!(
+        receipt_gateway_origins(&remote_receipt),
+        vec![
+            "<redacted>".to_string(),
+            "https://gw.corp.example:443".to_string()
+        ]
+    );
+    let remote_verify: VerifyReport = serde_json::from_value(remote_verify).unwrap();
+    assert_eq!(
+        receipt_gateway_origins(&remote_verify.receipt.unwrap()),
+        vec![
+            "<redacted>".to_string(),
+            "https://gw.corp.example:443".to_string()
+        ]
+    );
+    let remote_decision: yunta_protocol::views::DecisionView =
+        serde_json::from_value(remote_decision).unwrap();
+    let remote_fixes: Vec<(String, String, String)> = issues
         .iter()
-        .filter_map(|ev| match &ev.body {
-            EventBody::SessionOpened { gateway, .. } => gateway.clone(),
-            _ => None,
+        .map(|issue| {
+            (
+                issue.code().to_string(),
+                issue.message(true),
+                issue.fix(true),
+            )
         })
         .collect();
     assert_eq!(
-        labels,
+        remote_decision
+            .launch_issues
+            .iter()
+            .map(|issue| (issue.code.clone(), issue.message.clone(), issue.fix.clone()))
+            .collect::<Vec<_>>(),
+        remote_fixes
+    );
+
+    // A local reader sees every origin and the full text of each issue.
+    let local_page: Page<Event> =
+        serde_json::from_value(read(local.clone(), "run.events", events_params).await).unwrap();
+    assert_eq!(
+        event_gateway_origins(&local_page),
         vec![
-            "dyn-corp (private)".to_string(),
-            "literal-corp (public)".to_string()
+            "https://secret-internal.corp:8443".to_string(),
+            "https://gw.corp.example:443".to_string()
         ]
     );
+    let local_decision: yunta_protocol::views::DecisionView =
+        serde_json::from_value(read(local, "decision.get", decision_params).await).unwrap();
+    assert_eq!(
+        local_decision
+            .launch_issues
+            .iter()
+            .map(|issue| issue.message.clone())
+            .collect::<Vec<_>>(),
+        issues
+            .iter()
+            .map(|issue| issue.message(false))
+            .collect::<Vec<_>>()
+    );
+    assert!(local_decision.launch_issues[1]
+        .message
+        .contains("/srv/daemon-home/corp-ca.pem"));
+}
+
+/// The keys a launch on a machine with managed settings records.
+const MANAGED_KEYS: [&str; 2] = ["env.ANTHROPIC_BASE_URL", "apiKeyHelper"];
+
+/// A launch through a gateway on a machine whose managed settings set `MANAGED_KEYS`, otherwise
+/// the example launch.
+fn launch_through(
+    origin: &str,
+    source: GatewaySource,
+    access: GatewayAccess,
+) -> yunta_domain::launch::SessionLaunch {
+    yunta_domain::launch::SessionLaunch {
+        gateway: Some(yunta_domain::launch::LaunchGateway {
+            origin: origin.to_string(),
+            source,
+            access,
+        }),
+        managed_keys: MANAGED_KEYS.map(str::to_string).to_vec(),
+        ..yunta_domain::launch::SessionLaunch::example()
+    }
+}
+
+/// The managed keys each `session_opened` of a page records, in order.
+fn event_managed_keys(page: &Page<Event>) -> Vec<Vec<String>> {
+    page.items
+        .iter()
+        .filter_map(|ev| match &ev.body {
+            EventBody::SessionOpened { launch, .. } => Some(launch.managed_keys.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The gateway origin each `session_opened` of a page records, in order.
+fn event_gateway_origins(page: &Page<Event>) -> Vec<String> {
+    page.items
+        .iter()
+        .filter_map(|ev| match &ev.body {
+            EventBody::SessionOpened { launch, .. } => {
+                launch.gateway.as_ref().map(|gw| gw.origin.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The gateway origin each session of a receipt records, in order.
+fn receipt_gateway_origins(receipt: &yunta_domain::document::Receipt) -> Vec<String> {
+    receipt
+        .sessions
+        .iter()
+        .filter_map(|s| s.launch.gateway.as_ref().map(|gw| gw.origin.clone()))
+        .collect()
 }
 
 #[tokio::test]
-async fn provider_probe_rpc_enforces_admin_role_policy_tenancy_and_offline_confinement() {
-    use yunta_protocol::methods::{ProviderProbeParams, ProviderProbeResult};
+async fn provider_probe_rpc_enforces_admin_role_policy_tenancy_and_proves_each_step() {
+    use yunta_domain::config::LoadsPolicy;
+    use yunta_protocol::methods::{ProbeStepState, ProviderProbeParams, ProviderProbeResult};
 
     let tmp = TempDir::new().unwrap();
     let project = tmp.path().join("project");
@@ -1104,10 +1345,20 @@ async fn provider_probe_rpc_enforces_admin_role_policy_tenancy_and_offline_confi
             Arc::new(InMemoryForge::new()),
             fixed_clock(),
             false,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap(),
     );
     let disp = Dispatcher::new(Arc::clone(&engine), data.join("d.sock"), "admin".into()).unwrap();
+
+    let probe = |provider: &str, loads: Option<LoadsPolicy>, project: Option<&str>| {
+        json!(ProviderProbeParams {
+            provider: provider.into(),
+            project: project.map(str::to_string),
+            loads,
+            turn: false,
+        })
+    };
 
     // 1. Non-admin role is refused with Forbidden.
     let viewer = AuthContext::remote_principal("viewer".into(), Role::Viewer, None);
@@ -1115,11 +1366,7 @@ async fn provider_probe_rpc_enforces_admin_role_policy_tenancy_and_offline_confi
         &disp,
         &viewer,
         "provider.probe",
-        json!(ProviderProbeParams {
-            provider: "probe-acp".into(),
-            project: None,
-            loads: None,
-        }),
+        probe("probe-acp", None, None),
     )
     .await
     .expect_err("viewer must be refused provider.probe");
@@ -1131,33 +1378,24 @@ async fn provider_probe_rpc_enforces_admin_role_policy_tenancy_and_offline_confi
         &disp,
         &remote_admin,
         "provider.probe",
-        json!(ProviderProbeParams {
-            provider: "probe-acp".into(),
-            project: None,
-            loads: Some("person".into()),
-        }),
+        probe("probe-acp", Some(LoadsPolicy::Person), None),
     )
     .await
     .expect_err("remote loads: person must be forbidden");
     assert_eq!(err.code, yunta_protocol::error::ErrorCode::Forbidden);
     assert_eq!(err.rule.as_deref(), Some("remote_loads_person_forbidden"));
 
-    // 3. Invalid `loads` value returns Invalid(invalid_loads).
+    // 3. A `loads` value that names no policy is refused as invalid parameters.
     let local_admin = AuthContext::local_admin("admin".into());
     let err = rpc_call(
         &disp,
         &local_admin,
         "provider.probe",
-        json!(ProviderProbeParams {
-            provider: "probe-acp".into(),
-            project: None,
-            loads: Some("invalid-mode".into()),
-        }),
+        json!({ "provider": "probe-acp", "loads": "invalid-mode" }),
     )
     .await
     .expect_err("invalid loads must be rejected");
     assert_eq!(err.code, yunta_protocol::error::ErrorCode::Invalid);
-    assert_eq!(err.rule.as_deref(), Some("invalid_loads"));
 
     // 4. Project-scoped remote admin cannot probe another project.
     let scoped_admin =
@@ -1166,11 +1404,7 @@ async fn provider_probe_rpc_enforces_admin_role_policy_tenancy_and_offline_confi
         &disp,
         &scoped_admin,
         "provider.probe",
-        json!(ProviderProbeParams {
-            provider: "probe-acp".into(),
-            project: Some("beta".into()),
-            loads: None,
-        }),
+        probe("probe-acp", None, Some("beta")),
     )
     .await
     .expect_err("cross-project probe must be forbidden");
@@ -1194,55 +1428,75 @@ async fn provider_probe_rpc_enforces_admin_role_policy_tenancy_and_offline_confi
     .await
     .unwrap();
 
-    // 6. Confined ACP probe succeeds offline (`Network::None`), never leaks the provider's secret,
-    //    and defaults remote callers to `loads: "run"`.
+    // 6. The probe of a remote caller proves each step offline, defaults to `loads: run`, names
+    //    no path of the server and never leaks the provider's secret.
     let res: ProviderProbeResult = serde_json::from_value(
         rpc_call(
             &disp,
             &remote_admin,
             "provider.probe",
-            json!(ProviderProbeParams {
-                provider: "probe-acp".into(),
-                project: None,
-                loads: None,
-            }),
+            probe("probe-acp", None, None),
         )
         .await
         .expect("provider.probe must succeed even when guards_required is set"),
     )
     .unwrap();
-    assert!(res.ok, "probe should pass: {res:?}");
-    assert_eq!(res.loads, "run");
-    assert_eq!(res.kind, "acp");
-    assert!(res.checks.iter().any(|c| c.name == "binary" && c.ok));
-    assert!(res.checks.iter().any(|c| c.name == "confinement" && c.ok));
-    assert!(res.checks.iter().any(|c| c.name == "gateway" && c.ok));
-    assert!(res.checks.iter().any(|c| c.name == "startup" && c.ok));
-    assert!(res.checks.iter().any(|c| c.name == "auth" && c.ok));
+    assert!(res.ready(), "probe should pass: {res:#?}");
+    assert_eq!(res.verdict, "Ready.");
+    assert_eq!(res.plan.loads, LoadsPolicy::Run);
+    assert_eq!(res.cli.path, None, "{res:#?}");
+    let states: Vec<(&str, ProbeStepState)> = res
+        .proof
+        .iter()
+        .map(|step| (step.step.as_str(), step.state))
+        .collect();
+    assert_eq!(
+        states,
+        vec![
+            ("starts", ProbeStepState::Passed),
+            ("login", ProbeStepState::Passed),
+            ("handshake", ProbeStepState::Passed),
+            ("host", ProbeStepState::Passed),
+            ("turn", ProbeStepState::NotRun),
+        ],
+        "{res:#?}"
+    );
     let res_json = serde_json::to_string(&res).unwrap();
     assert!(
         !res_json.contains(secret_val),
         "gateway secret must never appear in probe output"
     );
+    assert!(
+        !res_json.contains(&tmp.path().display().to_string()),
+        "a remote caller learns no path of the server: {res_json}"
+    );
 
-    // 7. Missing binary returns `ok: false` with a failing `binary` check.
+    // 7. A missing binary is a problem on the plan's `cli` line, and nothing is proven.
     let missing: ProviderProbeResult = serde_json::from_value(
         rpc_call(
             &disp,
             &local_admin,
             "provider.probe",
-            json!(ProviderProbeParams {
-                provider: "missing-acp".into(),
-                project: None,
-                loads: None,
-            }),
+            probe("missing-acp", None, None),
         )
         .await
         .unwrap(),
     )
     .unwrap();
-    assert!(!missing.ok);
-    assert!(missing.checks.iter().any(|c| c.name == "binary" && !c.ok));
+    assert!(!missing.ready());
+    assert_eq!(missing.verdict, "Not ready: 1 problem.");
+    let cli_line = missing
+        .plan
+        .lines
+        .iter()
+        .find(|line| line.part == yunta_domain::launch::LaunchPart::Cli)
+        .unwrap_or_else(|| panic!("a `cli` line: {missing:#?}"));
+    assert_eq!(
+        cli_line.problem.as_ref().map(|p| p.code.as_str()),
+        Some("provider_binary_not_found"),
+        "{missing:#?}"
+    );
+    assert!(missing.proof.is_empty(), "{missing:#?}");
 
     // 8. `execution: remote_only` refuses local `provider.probe`.
     let remote_only_pol = OrgPolicy {
@@ -1264,11 +1518,7 @@ async fn provider_probe_rpc_enforces_admin_role_policy_tenancy_and_offline_confi
         &disp,
         &local_admin,
         "provider.probe",
-        json!(ProviderProbeParams {
-            provider: "probe-acp".into(),
-            project: None,
-            loads: None,
-        }),
+        probe("probe-acp", None, None),
     )
     .await
     .expect_err("execution: remote_only must refuse local provider.probe");

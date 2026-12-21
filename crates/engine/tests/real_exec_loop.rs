@@ -53,7 +53,8 @@ fn fixed_clock() -> Clock {
 }
 
 fn init_git_repo(dir: &Path, scratch: &Path) {
-    let git = HermeticGit::new(scratch.to_path_buf()).expect("hermetic git");
+    let git = HermeticGit::new(scratch.to_path_buf(), &yunta_testkit::host::path_var())
+        .expect("hermetic git");
     git.run(dir, &["init", "-b", "main"]).expect("git init");
     git.run(dir, &["add", "."]).expect("git add");
     git.run(dir, &["commit", "-m", "initial"])
@@ -1088,6 +1089,7 @@ done
         forge,
         fixed_clock(),
         external,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
     // Deliberately do NOT call `set_provider_factory`: uses real `yunta_providers::driver_for_kind`!
@@ -1242,6 +1244,7 @@ async fn judgment_deadline_routes_to_infra_without_an_agent_repair_turn() {
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
     let trace = TestProviderTrace::new();
@@ -1349,6 +1352,7 @@ nodes:
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
     let trace1 = TestProviderTrace::new();
@@ -1400,6 +1404,7 @@ nodes:
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
     let trace2 = TestProviderTrace::new();
@@ -1474,6 +1479,7 @@ async fn live_steer_session_delivers_message_to_active_running_session() {
             Arc::new(InMemoryForge::new()),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap(),
     );
@@ -1593,6 +1599,7 @@ async fn decision_notes_validate_proof_files_and_diff_hunk_lines() {
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
 
@@ -1873,6 +1880,7 @@ async fn run_tasks_parallel_wave_proof_phase_and_regression_rollback() {
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
 
@@ -2195,7 +2203,7 @@ async fn run_tasks_parallel_wave_proof_phase_and_regression_rollback() {
                 Ok(yunta_providers::port::Session {
                     control: Arc::new(Ctrl(turns_tx)),
                     events: events_rx,
-                    backend: yunta_sandbox::confinement::SandboxBackend::External,
+                    backend: yunta_domain::launch::SandboxBackend::External,
                     capabilities: yunta_providers::declaration::CapabilitySet::default(),
                 })
             })
@@ -2591,7 +2599,9 @@ nodes:
     // never becomes a code regression or an automatic repair request.
     let cfg_path = proj.join(".yunta/config.yaml");
     let original = std::fs::read_to_string(&cfg_path).unwrap();
-    for pattern in ["int-*", "judge-*-s1"] {
+    // A process mark is the data directory's hex digest followed by the
+    // launch's name, so each pattern skips the digest.
+    for pattern in ["*-int-*", "*-judge-*-s1"] {
         let config = format!("{original}commands:\n  verify-a:\n    flake_sensitive: true\n    cmd: |\n      case \"$YUNTA_SESSION\" in {pattern}) kill -TERM $$ ;; esac\n      sh tests/test_a.sh\n");
         std::fs::write(&cfg_path, config).unwrap();
         let mut plan = plan_doc.clone();
@@ -2624,7 +2634,7 @@ nodes:
         assert!(!log
             .iter()
             .any(|e| matches!(e.body, EventBody::FlakeDiagnosed { .. })));
-        if pattern == "int-*" {
+        if pattern == "*-int-*" {
             assert!(log.iter().any(|e| matches!(
                 e.body,
                 EventBody::NodeFailed {
@@ -2662,6 +2672,7 @@ nodes:
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
     let refused_plan = plan_reg.clone();
@@ -2822,7 +2833,11 @@ async fn open_pull_request_pushes_to_bare_remote_renders_receipt_and_refuses_no_
         "version: 1\nrunners:\n  builder:\n    provider: claude\n    model: sonnet\nsilencers:\n  - '#\\[allow\\('\n",
     )
     .unwrap();
-    let git = HermeticGit::new(tmp.path().join("git-scratch")).unwrap();
+    let git = HermeticGit::new(
+        tmp.path().join("git-scratch"),
+        &yunta_testkit::host::path_var(),
+    )
+    .unwrap();
     git.run(&bare, &["init", "--bare"]).unwrap();
     init_git_repo(&proj, &tmp.path().join("git-init"));
     git.run(&proj, &["remote", "add", "origin", bare.to_str().unwrap()])
@@ -2839,6 +2854,7 @@ async fn open_pull_request_pushes_to_bare_remote_renders_receipt_and_refuses_no_
         forge_a,
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
     let wf_no_changes = r#"
@@ -2893,6 +2909,7 @@ nodes:
         Arc::clone(&forge_b) as Arc<dyn yunta_forge::port::ForgePort>,
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
     let wf_ship = r#"
@@ -2974,6 +2991,7 @@ async fn on_failure_retry_stop_lease_upgrade_and_reopen_gate_auto_by_fit() {
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
 
@@ -3171,6 +3189,7 @@ async fn exercise_proof_revision(revise: bool) {
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
 
@@ -3555,7 +3574,7 @@ nodes:
                     control: Arc::new(Ctrl(turns_tx)),
                     events: events_rx,
                     capabilities: yunta_providers::declaration::CapabilitySet::default(),
-                    backend: yunta_sandbox::confinement::SandboxBackend::External,
+                    backend: yunta_domain::launch::SandboxBackend::External,
                 })
             })
         }
@@ -3760,6 +3779,7 @@ async fn parallel_wave_in_session_integration_repair_and_new_task_regression() {
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
 
@@ -3977,7 +3997,7 @@ nodes:
                     control: Arc::new(Ctrl(turns_tx)),
                     events: events_rx,
                     capabilities: yunta_providers::declaration::CapabilitySet::default(),
-                    backend: yunta_sandbox::confinement::SandboxBackend::External,
+                    backend: yunta_domain::launch::SandboxBackend::External,
                 })
             })
         }
@@ -4181,6 +4201,7 @@ async fn scope_run_restricts_to_run_changed_and_denied_scope_is_never_granted() 
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
 
@@ -4405,7 +4426,7 @@ nodes:
                     control: Arc::new(Ctrl(turns_tx)),
                     events: events_rx,
                     capabilities: yunta_providers::declaration::CapabilitySet::default(),
-                    backend: yunta_sandbox::confinement::SandboxBackend::External,
+                    backend: yunta_domain::launch::SandboxBackend::External,
                 })
             })
         }
@@ -4498,6 +4519,7 @@ async fn fits_reopen_counts_submitted_tasks_and_context_delivers_full_document()
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
 
@@ -4694,7 +4716,7 @@ nodes:
                     control: Arc::new(Ctrl(turns_tx)),
                     events: events_rx,
                     capabilities: yunta_providers::declaration::CapabilitySet::default(),
-                    backend: yunta_sandbox::confinement::SandboxBackend::External,
+                    backend: yunta_domain::launch::SandboxBackend::External,
                 })
             })
         }
@@ -4798,6 +4820,7 @@ async fn sync_run_routes_changes_requested_back_to_fix_node() {
         forge.clone(),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
 
@@ -4917,7 +4940,7 @@ nodes:
                     control: Arc::new(Ctrl(turns_tx)),
                     events: events_rx,
                     capabilities: yunta_providers::declaration::CapabilitySet::default(),
-                    backend: yunta_sandbox::confinement::SandboxBackend::External,
+                    backend: yunta_domain::launch::SandboxBackend::External,
                 })
             })
         }
@@ -4988,6 +5011,7 @@ async fn judge_change_deny_blocks_document_and_approve_allows_judge_edit() {
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
 
@@ -5214,7 +5238,7 @@ nodes:
                     control: Arc::new(Ctrl(turns_tx)),
                     events: events_rx,
                     capabilities: yunta_providers::declaration::CapabilitySet::default(),
-                    backend: yunta_sandbox::confinement::SandboxBackend::External,
+                    backend: yunta_domain::launch::SandboxBackend::External,
                 })
             })
         }
@@ -5330,6 +5354,7 @@ async fn sync_run_refuses_non_external_human_gate_and_honors_strict_object_size(
         forge.clone(),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
 
@@ -5479,7 +5504,7 @@ nodes:
                     control: Arc::new(Ctrl(turns_tx)),
                     events: events_rx,
                     capabilities: yunta_providers::declaration::CapabilitySet::default(),
-                    backend: yunta_sandbox::confinement::SandboxBackend::External,
+                    backend: yunta_domain::launch::SandboxBackend::External,
                 })
             })
         }
@@ -5607,7 +5632,7 @@ nodes:
     .unwrap();
 
     init_git_repo(&proj, tmp.path());
-    let git = HermeticGit::new(tmp.path().to_path_buf()).unwrap();
+    let git = HermeticGit::new(tmp.path().to_path_buf(), &yunta_testkit::host::path_var()).unwrap();
     std::fs::create_dir_all(&bare_remote).unwrap();
     git.run(&bare_remote, &["init", "--bare"]).unwrap();
     git.run(
@@ -5735,7 +5760,7 @@ nodes:
                     control: Arc::new(Ctrl(turns_tx)),
                     events: events_rx,
                     capabilities: yunta_providers::declaration::CapabilitySet::default(),
-                    backend: yunta_sandbox::confinement::SandboxBackend::External,
+                    backend: yunta_domain::launch::SandboxBackend::External,
                 })
             })
         }
@@ -5763,6 +5788,7 @@ nodes:
             forge.clone(),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap();
         engine1.set_provider_factory(make_factory());
@@ -5790,6 +5816,7 @@ nodes:
             forge.clone(),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap();
         engine2.set_provider_factory(make_factory());
@@ -5842,6 +5869,7 @@ nodes:
             forge.clone(),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap();
         engine3.set_provider_factory(make_factory());
@@ -5883,6 +5911,7 @@ nodes:
             forge.clone(),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap();
         engine4.set_provider_factory(make_factory());
@@ -6008,6 +6037,7 @@ runners:
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
 
@@ -6221,7 +6251,7 @@ nodes:
                     control: Arc::new(Ctrl(turns_tx)),
                     events: events_rx,
                     capabilities: yunta_providers::declaration::CapabilitySet::default(),
-                    backend: yunta_sandbox::confinement::SandboxBackend::External,
+                    backend: yunta_domain::launch::SandboxBackend::External,
                 })
             })
         }
@@ -6310,6 +6340,7 @@ runners:
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp_a.path().join("home")),
     )
     .unwrap();
     engine_a
@@ -6409,6 +6440,7 @@ runners:
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp_b.path().join("home")),
     )
     .unwrap();
     engine_b
@@ -6503,6 +6535,7 @@ runners:
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
 
@@ -6727,7 +6760,9 @@ nodes:
                     }
                 }
                 let step_id = spec.step_id.clone().unwrap_or_default();
-                if step_id.starts_with("implement@") && spec.load_person_config {
+                if step_id.starts_with("implement@")
+                    && spec.provider.loads == yunta_domain::config::LoadsPolicy::Person
+                {
                     saw_person_loads.store(true, Ordering::SeqCst);
                 }
                 let sock = spec.mcp_socket.clone().unwrap();
@@ -6820,7 +6855,7 @@ nodes:
                     control: Arc::new(Ctrl(turns_tx)),
                     events: events_rx,
                     capabilities: yunta_providers::declaration::CapabilitySet::default(),
-                    backend: yunta_sandbox::confinement::SandboxBackend::External,
+                    backend: yunta_domain::launch::SandboxBackend::External,
                 })
             })
         }
@@ -6858,7 +6893,7 @@ nodes:
     assert_eq!(run1.status, RunStatus::Finished, "events: {evs1:#?}");
     assert!(
         saw_person_loads.load(Ordering::SeqCst),
-        "`loads: person` on `implement` must set `SessionSpec.load_person_config = true`"
+        "`loads: person` on `implement` must resolve the provider with `LoadsPolicy::Person`"
     );
     let rendered = captured_task_prompt.lock().unwrap().clone();
     assert!(
@@ -6928,6 +6963,7 @@ async fn token_caps_enforce_session_node_run_budgets_and_turn_end_usage() {
                 Arc::new(InMemoryForge::new()),
                 fixed_clock(),
                 true,
+                yunta_testkit::host::host_paths(tmp.path().join("home")),
             )
             .unwrap();
             engine
@@ -7140,6 +7176,7 @@ permissions:
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
     engine
@@ -7300,6 +7337,7 @@ nodes:
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
     for (inputs, field) in [
@@ -7355,6 +7393,7 @@ async fn readiness_preflight_passes_on_all_native_pack_workflows_and_returns_inp
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
     engine.set_provider_factory(ProtocolTestProvider::factory(
@@ -7505,6 +7544,7 @@ nodes:
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
     engine.set_provider_factory(ProtocolTestProvider::factory(
@@ -7675,6 +7715,7 @@ nodes:
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
     let actor = Actor::person("alice", Surface::Cli);
@@ -7784,6 +7825,7 @@ nodes:
             Arc::new(InMemoryForge::new()),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap();
         let mut req = RunRequest {
@@ -7869,6 +7911,7 @@ runners:
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp1.path().join("home")),
     )
     .unwrap();
     engine1
@@ -7913,7 +7956,7 @@ nodes:
             Result<yunta_providers::port::Session, yunta_providers::port::ProviderError>,
         > {
             Box::pin(async move {
-                let proxy_url = &spec.confinement.env["HTTPS_PROXY"];
+                let proxy_url = &spec.launch.confinement.env["HTTPS_PROXY"];
                 let (mut reader, mut writer) =
                     connect_mcp_socket(spec.mcp_socket.as_ref().unwrap()).await;
                 for to in ["full", "keep", "unknown", "small"] {
@@ -7996,7 +8039,7 @@ nodes:
                     control: Arc::new(Ctrl(turns_tx)),
                     events: events_rx,
                     capabilities: yunta_providers::declaration::CapabilitySet::default(),
-                    backend: yunta_sandbox::confinement::SandboxBackend::External,
+                    backend: yunta_domain::launch::SandboxBackend::External,
                 })
             })
         }
@@ -8058,6 +8101,7 @@ runners:
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp2.path().join("home")),
     )
     .unwrap();
     engine2
@@ -8278,7 +8322,7 @@ nodes:
                     control: Arc::new(Ctrl(turns_tx)),
                     events: events_rx,
                     capabilities: yunta_providers::declaration::CapabilitySet::default(),
-                    backend: yunta_sandbox::confinement::SandboxBackend::External,
+                    backend: yunta_domain::launch::SandboxBackend::External,
                 })
             })
         }
@@ -8507,6 +8551,7 @@ commands:
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp3.path().join("home")),
     )
     .unwrap();
     engine3
@@ -8574,6 +8619,7 @@ nodes:
             Arc::new(InMemoryForge::new()),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap();
         let run = engine
@@ -8653,6 +8699,7 @@ nodes:
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
     for workflow in ["logged", "structured"] {
@@ -8762,6 +8809,7 @@ nodes:
             Arc::new(InMemoryForge::new()),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap()
     }
@@ -8812,7 +8860,7 @@ nodes:
                     .opened_providers
                     .lock()
                     .unwrap()
-                    .push(spec.provider.id);
+                    .push(spec.provider.declaration.id);
                 // Delivery can include a turn error and its terminal cause together.
                 let (tx, events) = mpsc::channel(2);
                 Ok(Session {
@@ -8831,7 +8879,7 @@ nodes:
                     }),
                     events,
                     capabilities: Default::default(),
-                    backend: yunta_sandbox::confinement::SandboxBackend::External,
+                    backend: yunta_domain::launch::SandboxBackend::External,
                 })
             })
         }

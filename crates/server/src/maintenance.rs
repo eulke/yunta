@@ -33,11 +33,12 @@ use yunta_protocol::methods::{
 };
 use yunta_protocol::rpc::{RpcNotification, RpcRequest, RpcResponse};
 use yunta_protocol::views::{
-    AppliedMigrationView, DaemonStatusView, MigrationApplyParams, MigrationApplyResult,
-    MigrationDomain, MigrationPlanParams, MigrationPlanView, MigrationRisk, MigrationSeverity,
-    PendingMigrationView,
+    daemon_notices, AppliedMigrationView, DaemonStatusView, MigrationApplyParams,
+    MigrationApplyResult, MigrationDomain, MigrationPlanParams, MigrationPlanView, MigrationRisk,
+    MigrationSeverity, PendingMigrationView,
 };
 use yunta_sandbox::env::SecretRedactor;
+use yunta_sandbox::host_paths::HostPaths;
 use yunta_store::backend::{BlobBackend, ControlStore};
 use yunta_store::blobs::LocalBlobStore;
 use yunta_store::migrations::{
@@ -256,11 +257,12 @@ pub fn configure_dispatcher(
         engine.set_receipt_renderer(Arc::clone(renderer));
     }
     if cfg.env_backend_pref.as_deref() != Some("inmemory") {
-        if let Some(endpoint) = yunta_sandbox::compose::ComposeBackend::detect_bollard_endpoint() {
+        if let Some(endpoint) = yunta_sandbox::compose::ComposeBackend::detect_bollard_endpoint(
+            &engine.host_paths().home,
+        ) {
             // best-effort: activate Docker/Podman socket backend when detected on host.
-            let _ = engine.set_compose_backend(yunta_sandbox::compose::ComposeBackend::Bollard {
-                endpoint: Some(endpoint),
-            });
+            let _ = engine
+                .set_compose_backend(yunta_sandbox::compose::ComposeBackend::Bollard { endpoint });
         }
     }
     for secret in &cfg.storage_secrets {
@@ -416,6 +418,8 @@ pub struct MaintenanceContext {
     pub socket_path: PathBuf,
     pub actor_id: String,
     pub external_sandbox: bool,
+    /// The account the daemon runs as, handed to the engine it opens once migration applies.
+    pub host_paths: HostPaths,
     pub forge: Arc<dyn ForgePort>,
     pub forge_factory: Option<Arc<dyn ForgeFactory>>,
     pub clock: Clock,
@@ -927,9 +931,11 @@ impl DaemonService {
     ) -> Result<LocalProjectContext, ProtocolError> {
         match self.runtime() {
             DaemonRuntime::Ready(disp) => disp.validate_local_project_root(raw),
-            DaemonRuntime::Maintenance(maint) => {
-                validate_local_project_root_without_store(raw, &maint.ctx.person_dir)
-            }
+            DaemonRuntime::Maintenance(maint) => validate_local_project_root_without_store(
+                raw,
+                &maint.ctx.person_dir,
+                &maint.ctx.host_paths.home,
+            ),
         }
     }
 
@@ -1056,6 +1062,7 @@ impl DaemonService {
                     drop(validate_local_project_root_without_store(
                         raw_root,
                         &maint.ctx.person_dir,
+                        &maint.ctx.host_paths.home,
                     )?);
                 }
                 let (build_id, exe_path, exe_fingerprint) = if auth.remote {
@@ -1094,6 +1101,7 @@ impl DaemonService {
                         maint.ctx.socket_path.display().to_string(),
                     )
                 };
+                let trust = maint.ctx.runtime_cfg.ca_bundle.view(auth.remote);
                 to_val(DaemonStatusView {
                     version: env!("CARGO_PKG_VERSION").to_string(),
                     uptime_secs: maint.started_at.elapsed().as_secs(),
@@ -1108,7 +1116,9 @@ impl DaemonService {
                     active_clients: self.active_clients(),
                     failed_deliveries: 0,
                     maintenance_reason: Some(maint.ctx.reason.clone()),
+                    notices: daemon_notices(&[], &trust),
                     warnings: Vec::new(),
+                    trust,
                 })
             }
             "daemon.stop" => {
@@ -1154,6 +1164,7 @@ impl DaemonService {
                 if !yunta_engine::workflows::is_unsafe_implicit_init_root(
                     effective_project_root,
                     &maint.ctx.person_dir,
+                    &maint.ctx.host_paths.home,
                 ) {
                     let proj_root = effective_project_root.to_path_buf();
                     if let Ok(Ok(text)) = tokio::task::spawn_blocking(move || {
@@ -1503,6 +1514,7 @@ impl DaemonService {
         let socket_path = maint.ctx.socket_path.clone();
         let actor_id = maint.ctx.actor_id.clone();
         let external_sandbox = maint.ctx.external_sandbox;
+        let host_paths = maint.ctx.host_paths.clone();
         let forge = Arc::clone(&maint.ctx.forge);
         let forge_factory = maint.ctx.forge_factory.clone();
         let clock = Arc::clone(&maint.ctx.clock);
@@ -1530,6 +1542,7 @@ impl DaemonService {
                     forge,
                     clock,
                     external_sandbox,
+                    host_paths,
                 )?);
                 if let Some(factory) = forge_factory {
                     engine.set_forge_factory(factory);
@@ -1634,9 +1647,10 @@ pub fn sanitize_items_for_remote(items: &mut Vec<PendingMigrationView>, redactor
 fn validate_local_project_root_without_store(
     raw: &str,
     person_dir: &Path,
+    home: &Path,
 ) -> Result<LocalProjectContext, ProtocolError> {
     let canon = validate_local_project_root_path(raw)?;
-    if yunta_engine::workflows::is_unsafe_implicit_init_root(&canon, person_dir) {
+    if yunta_engine::workflows::is_unsafe_implicit_init_root(&canon, person_dir, home) {
         return Ok(LocalProjectContext::Unregistered(canon));
     }
     if yunta_engine::workflows::is_git_toplevel(&canon) {

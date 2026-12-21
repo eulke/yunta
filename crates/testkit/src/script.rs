@@ -75,6 +75,10 @@ pub enum TurnAction {
     },
     /// Blocks silently reading stdin until closed/killed (tests idle watchdog -> Silent).
     HangSilent,
+    /// Keeps the turn open until the test lets it go, by [`wait_for_release`].
+    WaitForRelease {
+        fifo: String,
+    },
     RequestWrite {
         call_id: String,
         path: String,
@@ -117,6 +121,9 @@ pub enum TurnAction {
         arg: String,
     },
     PrintEnv,
+    /// Loads the person's own content from where the real CLI loads it and says what it loaded
+    /// as voice, by [`crate::personal::personal_report`].
+    ReportPersonalContent,
     WaitForInterrupt,
     FailTurn {
         message: String,
@@ -132,6 +139,15 @@ pub fn load_script(path: &Path) -> Result<DoubleScript, String> {
     let raw = std::fs::read_to_string(path)
         .map_err(|e| format!("cannot read script `{}`: {e}", path.display()))?;
     serde_json::from_str(&raw).map_err(|e| format!("invalid script JSON: {e}"))
+}
+
+/// Reads the FIFO at `fifo` to its end. Opening it waits for a writer, and its end comes when
+/// the writer closes it, so a test that opens the FIFO for writing knows the double is waiting,
+/// and lets it go by closing it.
+pub fn wait_for_release(fifo: &str) -> Result<(), String> {
+    std::fs::read(fifo)
+        .map(drop)
+        .map_err(|e| format!("cannot wait on `{fifo}`: {e}"))
 }
 
 /// Parses `--script <path>` from process arguments.
@@ -223,4 +239,23 @@ pub fn invoke_bridge_tool(
         .unwrap_or("")
         .to_string();
     Ok(text)
+}
+
+/// `actions` with [`TurnAction::ReportPersonalContent`] answered as the voice line a double of
+/// `cli`, started with `args`, says.
+#[must_use]
+pub fn with_personal_report(
+    actions: Vec<TurnAction>,
+    cli: crate::personal::PersonalCli,
+    args: &[String],
+) -> Vec<TurnAction> {
+    actions
+        .into_iter()
+        .map(|action| match action {
+            TurnAction::ReportPersonalContent => TurnAction::Voice {
+                text: crate::personal::personal_report(cli, args),
+            },
+            other => other,
+        })
+        .collect()
 }

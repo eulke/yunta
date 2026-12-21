@@ -119,9 +119,21 @@ nodes:
         }
 
         let forge = Arc::new(InMemoryForge::new());
-        let engine =
-            Arc::new(Engine::open(proj.clone(), person, data, forge, fixed_clock(), true).unwrap());
-        engine.set_provider_search_path(fake_bin.display().to_string());
+        let engine = Arc::new(
+            Engine::open(
+                proj.clone(),
+                person,
+                data,
+                forge,
+                fixed_clock(),
+                true,
+                yunta_sandbox::host_paths::HostPaths {
+                    path_var: format!("{}:/usr/bin:/bin", fake_bin.display()),
+                    ..yunta_testkit::host::host_paths(root.join("home"))
+                },
+            )
+            .unwrap(),
+        );
         let dispatcher =
             Arc::new(Dispatcher::new(engine.clone(), sock.clone(), "alice".to_string()).unwrap());
         let daemon = LocalDaemon::bind(sock, dispatcher).await.unwrap();
@@ -824,8 +836,8 @@ nodes:
             .expect("unreadable --config in --json mode must emit pure JSON on stderr");
         assert_eq!(bad_cfg_err["rule"], "unreadable_config_file");
 
-        // With zero available provider binaries on PATH, `yunta --json doctor` truthfully exits 1.
-        engine.set_provider_search_path("");
+        // With the only provider binary gone from the daemon's PATH, `yunta --json doctor` exits 1.
+        std::fs::remove_file(tmp.path().join("fake-bin/claude")).unwrap();
         let unready_doc = tokio::task::spawn_blocking({
             let s = sock.clone();
             let p = proj.clone();

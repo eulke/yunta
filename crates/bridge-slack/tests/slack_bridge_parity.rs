@@ -90,8 +90,18 @@ fn setup_repo() -> (TempDir, Arc<Dispatcher>) {
     }
 
     let forge = Arc::new(InMemoryForge::new());
-    let engine =
-        Arc::new(Engine::open(project, person, data.clone(), forge, fixed_clock(), true).unwrap());
+    let engine = Arc::new(
+        Engine::open(
+            project,
+            person,
+            data.clone(),
+            forge,
+            fixed_clock(),
+            true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
+        )
+        .unwrap(),
+    );
     engine.set_provider_factory(
         yunta_testkit::agent_double::ProtocolTestProvider::auto_fulfill_factory(),
     );
@@ -1508,8 +1518,18 @@ async fn slack_confirmation_modal_detects_same_build_daemon_restart_via_instance
     drop(disp1);
 
     let forge2 = Arc::new(InMemoryForge::new());
-    let engine2 =
-        Arc::new(Engine::open(project, person, data.clone(), forge2, fixed_clock(), true).unwrap());
+    let engine2 = Arc::new(
+        Engine::open(
+            project,
+            person,
+            data.clone(),
+            forge2,
+            fixed_clock(),
+            true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
+        )
+        .unwrap(),
+    );
     let disp2 =
         Arc::new(Dispatcher::new(engine2, data.join("daemon.sock"), "admin".into()).unwrap());
     disp2

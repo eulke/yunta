@@ -183,6 +183,17 @@ pub enum LoadsPolicy {
     Person,
 }
 
+impl LoadsPolicy {
+    /// The policy as the configuration spells it.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Run => "run",
+            Self::Person => "person",
+        }
+    }
+}
+
 /// Home read confinement mode ordered from loosest (`Open`) to strictest (`Allowlist`).
 #[derive(
     Debug,
@@ -390,6 +401,10 @@ pub struct ProviderConfig {
     pub secrets: BTreeMap<String, SecretName>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gateway: Option<ProviderGateway>,
+    /// What every session of this provider loads, in place of the session's own policy. Only a
+    /// trusted layer sets it: a project cannot hand itself the person's configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loads: Option<LoadsPolicy>,
     /// Internal provenance recorded by `parse_config` / `resolve_layers` (rejected in YAML).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_scope: Option<ConfigScope>,
@@ -683,6 +698,9 @@ pub struct ReadPermissions {
     pub mode: ReadMode,
     #[serde(default)]
     pub allow: Vec<String>,
+    /// Paths no launched process reads: each `~`, `~/...` or absolute, and `*` in the last
+    /// component matches any run of characters in a name. No other character is a pattern;
+    /// parsing refuses an entry that would hide less than it says.
     #[serde(default)]
     pub deny: Vec<String>,
 }
@@ -2052,7 +2070,7 @@ fn parse_provider_config(node: &YamlNode, scope: ConfigScope) -> Result<Provider
     reject_unknown_keys(
         map,
         &[
-            "cli", "acp", "command", "hosts", "env", "secrets", "gateway",
+            "cli", "acp", "command", "hosts", "env", "secrets", "gateway", "loads",
         ],
         "provider",
     )?;
@@ -2128,6 +2146,23 @@ fn parse_provider_config(node: &YamlNode, scope: ConfigScope) -> Result<Provider
         }
         None => None,
     };
+    let loads = match map.get("loads") {
+        Some((kspan, l)) => {
+            if scope == ConfigScope::Project {
+                return Err(YamlError::at(
+                    "config_project_provider_loads",
+                    *kspan,
+                    "project configuration cannot set `providers.<id>.loads`",
+                    Some(
+                        "set it in machine, organization, or person config, or use the workflow's `loads`"
+                            .to_string(),
+                    ),
+                ));
+            }
+            Some(parse_loads_policy(l)?)
+        }
+        None => None,
+    };
     Ok(ProviderConfig {
         cli,
         acp,
@@ -2136,6 +2171,7 @@ fn parse_provider_config(node: &YamlNode, scope: ConfigScope) -> Result<Provider
         env,
         secrets,
         gateway,
+        loads,
         source_scope: Some(scope),
     })
 }
@@ -2451,6 +2487,51 @@ fn parse_limits(node: &YamlNode, layer: &mut ConfigLayer) -> Result<(), YamlErro
     Ok(())
 }
 
+/// A `permissions.read.deny` entry the sandbox enforces as written: a path on this machine (`~`,
+/// `~/...` or absolute) whose only pattern is `*` in its last component, the one pattern both
+/// sandboxes match. Refused otherwise, with what to write instead, so no entry hides less than
+/// the person wrote.
+fn check_read_deny_entry(entry: &str) -> Result<(), (String, String)> {
+    let trimmed = entry.trim();
+    if trimmed.is_empty() {
+        return Err((
+            "`permissions.read.deny` has an empty entry".to_string(),
+            "remove it, or name a path that starts with `~/` or `/`".to_string(),
+        ));
+    }
+    if trimmed != "~" && !trimmed.starts_with("~/") && !std::path::Path::new(trimmed).is_absolute()
+    {
+        return Err((
+            format!("`permissions.read.deny` entry `{entry}` is not a path on this machine"),
+            format!("start `{entry}` with `~/` or `/`"),
+        ));
+    }
+    if let Some(special) = trimmed
+        .chars()
+        .find(|c| matches!(c, '?' | '[' | ']' | '{' | '}'))
+    {
+        return Err((
+            format!(
+                "`permissions.read.deny` entry `{entry}` uses `{special}`, which the sandbox does not match"
+            ),
+            "write one entry per path; `*` in the last component is the one pattern".to_string(),
+        ));
+    }
+    let (parent, _) = trimmed
+        .trim_end_matches(['/', '\\'])
+        .rsplit_once(['/', '\\'])
+        .unwrap_or(("", trimmed));
+    if parent.contains('*') {
+        return Err((
+            format!(
+                "`permissions.read.deny` entry `{entry}` has `*` above its last component, which the sandbox does not match"
+            ),
+            "name the directory itself, or keep `*` in the last component".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 fn parse_permissions(node: &YamlNode, layer: &mut ConfigLayer) -> Result<(), YamlError> {
     let map = node.as_mapping("permissions")?;
     reject_unknown_keys(
@@ -2490,12 +2571,16 @@ fn parse_permissions(node: &YamlNode, layer: &mut ConfigLayer) -> Result<(), Yam
         }
         if let Some((_, d)) = rmap.get("deny") {
             for item in d.as_seq("permissions.read.deny")? {
-                layer
-                    .config
-                    .host
-                    .read
-                    .deny
-                    .push(item.as_str("path")?.to_string());
+                let entry = item.as_str("path")?;
+                if let Err((message, fix)) = check_read_deny_entry(entry) {
+                    return Err(YamlError::at(
+                        "read-deny-entry",
+                        item.span,
+                        message,
+                        Some(fix),
+                    ));
+                }
+                layer.config.host.read.deny.push(entry.to_string());
             }
         }
     }
@@ -3653,6 +3738,7 @@ fn provider_config_equivalent(a: &ProviderConfig, b: &ProviderConfig) -> bool {
         && a.env == b.env
         && a.secrets == b.secrets
         && a.gateway == b.gateway
+        && a.loads == b.loads
 }
 
 /// Returns every built-in [`KnownCli`] targeted or aliased by `(id, cfg)` across `cfg.cli`,
@@ -5561,6 +5647,38 @@ runners:
         assert_eq!(replay.judgment_timeout, DurationSpec(600));
     }
 
+    /// A `permissions.read.deny` entry the sandbox would not enforce as written is refused when
+    /// its layer parses, naming the entry and what to write instead; a path, and `*` in the last
+    /// component, parse as written.
+    #[test]
+    fn a_read_deny_entry_the_sandbox_cannot_enforce_is_refused_when_its_layer_parses() {
+        let layer = |entry: &str| {
+            parse_config(
+                &format!("version: 1\npermissions:\n  read:\n    deny: [\"{entry}\"]\n"),
+                ConfigScope::Person,
+            )
+        };
+        for entry in ["~/.ssh", "~/.config/*.key", "/etc/corp", "~"] {
+            assert_eq!(
+                layer(entry).unwrap().config.host.read.deny,
+                vec![entry.to_string()]
+            );
+        }
+        for (entry, said) in [
+            ("", "empty"),
+            ("secrets/key", "not a path"),
+            ("~/.config/{gh,gcloud}", "`{`"),
+            ("~/.ssh/id_?sa", "`?`"),
+            ("~/*/token", "above its last component"),
+        ] {
+            let err = layer(entry).unwrap_err();
+            assert_eq!(err.rule, "read-deny-entry", "{entry}");
+            assert!(err.message.contains(said), "{entry}: {}", err.message);
+            assert!(err.message.contains(entry), "{entry}: {}", err.message);
+            assert!(err.fix.is_some(), "{entry}");
+        }
+    }
+
     #[test]
     fn project_layer_cannot_loosen_security_posture_or_erase_positive_ceilings() {
         let upper = parse_config(
@@ -5754,6 +5872,32 @@ permissions:
             !resolved.run.pricing.models.contains_key("claude-opus-4-7"),
             "person layer must not add zero-cost prefix overrides under org/machine pricing"
         );
+    }
+
+    /// `providers.<id>.loads` replaces a session's `loads:` for that provider, so only a trusted
+    /// layer may set it: a project would hand itself the person's configuration.
+    #[test]
+    fn provider_loads_comes_from_a_trusted_layer_only() {
+        let yaml = "version: 1\nproviders:\n  codex:\n    cli: codex\n    loads: person\n";
+        let person = parse_config(yaml, ConfigScope::Person).unwrap();
+        let codex = ProviderId::parse("codex").unwrap();
+        assert_eq!(
+            person
+                .config
+                .host
+                .providers
+                .get(&codex)
+                .and_then(|p| p.loads),
+            Some(LoadsPolicy::Person)
+        );
+        let project = parse_config(yaml, ConfigScope::Project).unwrap_err();
+        assert_eq!(project.rule, "config_project_provider_loads");
+        let invalid = parse_config(
+            "version: 1\nproviders:\n  codex:\n    cli: codex\n    loads: everything\n",
+            ConfigScope::Person,
+        )
+        .unwrap_err();
+        assert_eq!(invalid.rule, "invalid-value");
     }
 
     #[test]
@@ -5997,6 +6141,7 @@ providers:
                     access: GatewayAccess::Public,
                     base_url_env: Some("OPENAI_BASE_URL".to_string()),
                 }),
+                loads: None,
                 source_scope: Some(ConfigScope::Organization),
             },
         );

@@ -105,8 +105,18 @@ nodes:
         }
 
         let forge = Arc::new(InMemoryForge::new());
-        let engine =
-            Arc::new(Engine::open(proj, person, data, forge.clone(), fixed_clock(), true).unwrap());
+        let engine = Arc::new(
+            Engine::open(
+                proj,
+                person,
+                data,
+                forge.clone(),
+                fixed_clock(),
+                true,
+                yunta_testkit::host::host_paths(root.join("home")),
+            )
+            .unwrap(),
+        );
         engine.set_provider_factory(
             yunta_testkit::agent_double::ProtocolTestProvider::auto_fulfill_factory(),
         );

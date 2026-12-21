@@ -23,5 +23,8 @@ walkdir.workspace = true
 yunta-domain.workspace = true
 yunta-sandbox.workspace = true
 
+[dev-dependencies]
+yunta-testkit.workspace = true
+
 [lints]
 workspace = true

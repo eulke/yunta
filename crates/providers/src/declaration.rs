@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use yunta_domain::config::KnownCli;
 use yunta_sandbox::confinement::ReplaceableFile;
 
-pub use yunta_provider_catalog::{BaseUrlSetting, ProviderKind, SkillDelivery};
+pub use yunta_provider_catalog::{BaseUrlSetting, PersonalSwitch, ProviderKind, SkillDelivery};
 
 /// Capabilities reported by a provider driver for a live session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -173,6 +173,12 @@ impl ProviderDeclaration {
     }
 }
 
+/// What a CLI that keeps its login in the macOS Keychain reads there, relative to the home.
+pub const KEYCHAIN_PATHS: &[&str] = &[
+    "Library/Keychains",
+    "Library/Preferences/com.apple.security.plist",
+];
+
 fn owned(values: &[&str]) -> Vec<String> {
     values.iter().map(|value| (*value).to_string()).collect()
 }
@@ -184,8 +190,7 @@ impl From<KnownCli> for ProviderDeclaration {
         let mut readable = owned(profile.readable);
         if cfg!(target_os = "macos") {
             if profile.keychain {
-                readable.push("Library/Keychains".to_string());
-                readable.push("Library/Preferences/com.apple.security.plist".to_string());
+                readable.extend(owned(KEYCHAIN_PATHS));
             }
             readable.extend(owned(profile.mac_readable));
         }
@@ -241,30 +246,6 @@ fn min_version_req(major: u64, minor: u64, patch: u64) -> VersionReq {
             pre: Prerelease::EMPTY,
         }],
     }
-}
-
-/// Expands one `$HOME`-relative entry (or leading `~/` / `~` path) against `home`,
-/// preserving already-absolute paths.
-pub fn expand_home_path(home: &Path, entry: &str) -> PathBuf {
-    let expanded = shellexpand::tilde_with_context(entry, || home.to_str());
-    let p = Path::new(expanded.as_ref());
-    if p.is_absolute() {
-        p.to_path_buf()
-    } else if let Some(rest) = entry.strip_prefix("~/") {
-        home.join(rest)
-    } else if entry == "~" {
-        home.to_path_buf()
-    } else {
-        home.join(p)
-    }
-}
-
-/// Expands relative `$HOME` paths from a [`ProviderDeclaration`] against `home`.
-pub fn expand_home_paths(home: &Path, entries: &[String]) -> Vec<PathBuf> {
-    entries
-        .iter()
-        .map(|entry| expand_home_path(home, entry))
-        .collect()
 }
 
 #[cfg(test)]
@@ -349,7 +330,7 @@ mod tests {
             codex.hosts,
             vec!["chatgpt.com", "api.openai.com", "auth.openai.com"]
         );
-        assert!(codex.protected.iter().any(|p| p == ".codex/skills"));
+        assert!(codex.protected.iter().any(|p| p == ".codex/skills/"));
         #[cfg(target_os = "macos")]
         assert!(codex.readable.iter().any(|p| p == "Library/Keychains"));
         assert!(!codex.loopback_ipc);

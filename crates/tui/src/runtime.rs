@@ -1058,6 +1058,10 @@ pub async fn execute_effect(transport: &dyn TuiTransport, effect: Effect) -> New
                 News::MigrationFailed(err)
             }
             (Effect::GetProviderModels, _) => News::ProviderModelsFailed(err),
+            (Effect::ProbeProvider { provider }, _) => News::ProviderProbeFailed {
+                provider: provider.clone(),
+                error: err,
+            },
             (Effect::GetMetricsSummary, ErrorCode::Forbidden | ErrorCode::Refused) => {
                 News::MetricsPolicyDisabled(err.fix)
             }
@@ -1921,6 +1925,8 @@ mod tests {
                                 failed_deliveries: 0,
                                 maintenance_reason: maint.then(|| "schema drift".to_string()),
                                 warnings: Vec::new(),
+                                trust: Default::default(),
+                                notices: Vec::new(),
                             };
                             Ok(serde_json::to_value(status).expect("status"))
                         }
@@ -2165,6 +2171,8 @@ mod tests {
                             failed_deliveries: 0,
                             maintenance_reason: Some("schema drift".into()),
                             warnings: Vec::new(),
+                            trust: Default::default(),
+                            notices: Vec::new(),
                         })
                         .expect("status")),
                         Method::MigrationPlan => Err(ProtocolError::new(
@@ -2252,6 +2260,8 @@ mod tests {
                             failed_deliveries: 0,
                             maintenance_reason: None,
                             warnings: Vec::new(),
+                            trust: Default::default(),
+                            notices: Vec::new(),
                         })
                         .unwrap()),
                         Method::RunList | Method::WorkflowList => {

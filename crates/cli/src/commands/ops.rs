@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use yunta_protocol::error::ErrorCode;
 use yunta_protocol::methods::{DiagnoseBundle, Method};
 use yunta_protocol::views::{
-    DaemonStatusView, ExpectedRevision, ProviderStatusView, WorkflowCheckView,
+    daemon_notices, DaemonStatusView, ExpectedRevision, ProviderStatusView, WorkflowCheckView,
 };
 
 use super::{CliOutput, CommandCtx};
@@ -258,7 +258,6 @@ pub(super) async fn handle_doctor(
     rebuild: bool,
     box_mode: bool,
     provider: Option<String>,
-    loads: Option<String>,
     command: Vec<String>,
 ) -> CliOutput {
     if rebuild {
@@ -277,17 +276,6 @@ pub(super) async fn handle_doctor(
             .exec(Method::BoxRun, serde_json::Value::Object(params))
             .await;
     }
-    if let Some(prov) = provider {
-        let mut params = serde_json::Map::new();
-        params.insert("provider".to_string(), json!(prov));
-        if let Some(mode) = loads {
-            params.insert("loads".to_string(), json!(mode));
-        }
-        return ctx
-            .exec(Method::ProviderProbe, serde_json::Value::Object(params))
-            .await;
-    }
-
     let mut daemon_val = match ctx.invoke(Method::DaemonStatus, json!({})).await {
         Ok(v) => v,
         Err(err) => return ctx.render_error(&err),
@@ -408,6 +396,7 @@ pub(super) async fn handle_doctor(
                 );
                 if let Some(ref mut daemon) = parsed_daemon {
                     daemon.warnings.push(advisory.clone());
+                    daemon.notices = daemon_notices(&daemon.warnings, &daemon.trust);
                 }
                 if let Some(obj) = daemon_val.as_object_mut() {
                     let arr = obj
@@ -415,6 +404,9 @@ pub(super) async fn handle_doctor(
                         .or_insert_with(|| json!([]));
                     if let Some(vec) = arr.as_array_mut() {
                         vec.push(json!(advisory));
+                    }
+                    if let Some(daemon) = &parsed_daemon {
+                        obj.insert("notices".to_string(), json!(daemon.notices));
                     }
                 }
             }
@@ -450,7 +442,7 @@ pub(super) async fn handle_doctor(
         && !has_invalid_gateway
         && parsed_daemon
             .as_ref()
-            .is_none_or(|d| d.maintenance_reason.is_none());
+            .is_none_or(|d| d.maintenance_reason.is_none() && d.trust.missing.is_none());
 
     if ctx.flags.json {
         let combined = json!({

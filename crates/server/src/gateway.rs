@@ -102,23 +102,12 @@ impl Default for GatewayConfig {
 }
 
 impl GatewayConfig {
-    /// Returns `true` when this gateway's configured `upstream_path` speaks the API
-    /// protocol expected by `provider_kind` (`"claude"` for `/messages` or `/v1/messages`;
-    /// `"codex"` / `"acp"` for `/responses`, `/v1/responses`, `/chat/completions`, or
-    /// `/v1/chat/completions`).
+    /// The model API this gateway's `upstream_path` speaks (`/messages` or `/v1/messages`,
+    /// `/responses` or `/v1/responses`), which decides the CLIs it serves: the provider catalog
+    /// states the API each CLI speaks. `None` for a path that names neither.
     #[must_use]
-    pub fn serves_provider_kind(&self, provider_kind: &str) -> bool {
-        let p = self.upstream_path.trim().trim_end_matches('/');
-        let is_anthropic = p.ends_with("/messages") || p == "messages";
-        let is_openai = p.ends_with("/chat/completions")
-            || p == "chat/completions"
-            || p.ends_with("/responses")
-            || p == "responses";
-        match provider_kind {
-            "claude" => is_anthropic,
-            "codex" | "acp" => is_openai,
-            _ => false,
-        }
+    pub fn api(&self) -> Option<yunta_providers::launch::ModelApi> {
+        yunta_providers::launch::ModelApi::of_endpoint_path(&self.upstream_path)
     }
 
     /// Builds an enabled [`GatewayConfig`] from `YUNTA_GATEWAY_*` environment variables when
@@ -1395,6 +1384,7 @@ fn extract_usage_tokens(val: &Value) -> Option<u64> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use yunta_providers::launch::ModelApi;
 
     fn test_claims() -> RunTokenClaims {
         RunTokenClaims {
@@ -1508,25 +1498,22 @@ mod tests {
             Some("gateway_token_cap_required")
         );
 
-        // `serves_provider_kind` matches both slash-prefixed and relative upstream paths symmetrically.
-        for path in [
-            "/responses",
-            "responses",
-            "/v1/responses",
-            "/chat/completions",
-            "chat/completions",
-            "/v1/chat/completions",
+        // The API an upstream path speaks is read from its last segments, slash-prefixed or not;
+        // a chat-completions upstream speaks no API a catalog CLI speaks.
+        for (path, api) in [
+            ("/responses", Some(ModelApi::OpenAiResponses)),
+            ("responses", Some(ModelApi::OpenAiResponses)),
+            ("/v1/responses", Some(ModelApi::OpenAiResponses)),
+            ("/messages", Some(ModelApi::AnthropicMessages)),
+            ("api/v1/messages/", Some(ModelApi::AnthropicMessages)),
+            ("/chat/completions", None),
+            ("/v1/chat/completions", None),
         ] {
             let c = GatewayConfig {
                 upstream_path: path.to_string(),
                 ..GatewayConfig::default()
             };
-            assert!(c.serves_provider_kind("codex"), "codex must match {path}");
-            assert!(c.serves_provider_kind("acp"), "acp must match {path}");
-            assert!(
-                !c.serves_provider_kind("claude"),
-                "claude must not match {path}"
-            );
+            assert_eq!(c.api(), api, "{path}");
         }
 
         let forged_hdr = URL_SAFE_NO_PAD.encode(r#"{"alg":"none","typ":"JWT","kid":"kid-1"}"#);

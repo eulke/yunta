@@ -208,6 +208,8 @@ export type CliGatewayResolution = {
   source_scope?: ConfigScope | null | undefined;
 };
 
+export type CliHome = "person" | "in_place" | "built";
+
 export type CollisionStrategy = "fallback_template" | "fail";
 
 export type CommandName = string;
@@ -310,6 +312,8 @@ export type ConfigSourceView = {
 
 export type ContentTrust = "internal" | "external_untrusted";
 
+export type CredentialSource = "cli_login" | "login_file" | "secrets" | "run_token";
+
 export type CriterionJudgment = {
   duration_ms: number;
   name: string;
@@ -335,6 +339,14 @@ export type CriterionVerdict = {
   status: "skipped";
 };
 
+export type DaemonNotice = {
+  fix?: string | null | undefined;
+  text: string;
+  tone: DaemonNoticeTone;
+};
+
+export type DaemonNoticeTone = "problem" | "warning" | "note";
+
 export type DaemonStatusView = {
   active_clients?: number | undefined;
   build_id?: string | null | undefined;
@@ -344,8 +356,10 @@ export type DaemonStatusView = {
   instance_id?: string | null | undefined;
   live_runs: number;
   maintenance_reason?: string | null | undefined;
+  notices?: Array<DaemonNotice> | undefined;
   sandbox_backend: string;
   socket_path: string;
+  trust?: DaemonTrustView | undefined;
   uptime_secs: number;
   version: string;
   waiting_runs: number;
@@ -354,6 +368,11 @@ export type DaemonStatusView = {
 
 export type DaemonStopParams = {
   only_if_idle?: boolean | undefined;
+};
+
+export type DaemonTrustView = {
+  bundle_without_system_roots?: boolean | undefined;
+  missing?: LaunchIssueView | null | undefined;
 };
 
 export type DeadlineKind = "decision_expiry" | "come_back" | "retry_wait" | "park_affinity" | "preempt_grace";
@@ -446,6 +465,7 @@ export type DecisionView = {
   findings?: Array<FindingView> | undefined;
   id: DecisionId;
   kind: DecisionKind;
+  launch_issues?: Array<LaunchIssueView> | undefined;
   menu: Array<DecisionMenuEntry>;
   node: NodePath;
   notes?: Array<NoteView> | undefined;
@@ -651,8 +671,8 @@ export type EventBody = {
   workflow_pack?: string | null | undefined;
   workflow_pack_digest?: Digest | null | undefined;
 } | {
-  gateway?: string | null | undefined;
   kind: "session_opened";
+  launch: SessionLaunch;
   model: string;
   node: NodePath;
   provider: ProviderId;
@@ -1022,7 +1042,6 @@ export type Failure = {
   exit_code?: number | null | undefined;
   kind: "command";
   output?: Digest | null | undefined;
-  rule?: string | null | undefined;
 } | {
   broken_criteria: Array<string>;
   conflicts: Array<string>;
@@ -1057,6 +1076,9 @@ export type Failure = {
   detail: string;
   kind: "infra";
   retries: number;
+} | {
+  issues: Array<LaunchIssue>;
+  kind: "launch_refused";
 };
 
 export type FinalTiebreaker = "ulid" | "fail";
@@ -1117,6 +1139,19 @@ export type ForgeConfig = {
 };
 
 export type GatewayAccess = "public" | "private";
+
+export type GatewayDenial = {
+  rule: "personal_private_gateway";
+} | {
+  rule: "ceiling_none";
+} | {
+  host: string;
+  rule: "host_denied";
+};
+
+export type GatewayPortDenial = "reserved" | "privileged";
+
+export type GatewaySource = "literal" | "dynamic" | "builtin";
 
 export type GatewayStatusState = "configured" | "dynamic" | "invalid" | "policy_denied";
 
@@ -1182,6 +1217,17 @@ export type HooksConfig = {
   before?: Array<HookStep> | undefined;
   failed?: Array<HookStep> | undefined;
   finished?: Array<HookStep> | undefined;
+};
+
+export type ImposedUrlDefect = {
+  kind: "unparsable";
+} | {
+  kind: "credentials";
+} | {
+  kind: "query";
+} | {
+  detail: string;
+  kind: "refused";
 };
 
 export type IngestionRouteMatch = {
@@ -1295,6 +1341,11 @@ export type InitiativeView = {
   updated_at_ms: number;
 };
 
+export type InvalidConfigLayer = {
+  local: SanitizedConfigLayerError;
+  remote: SanitizedConfigLayerError;
+};
+
 export type KnowledgeGetParams = {
   actor_groups?: Array<string> | undefined;
   max_lines?: number | null | undefined;
@@ -1388,6 +1439,42 @@ export type KnowledgeSyncResult = {
 };
 
 export type KnownCli = "claude" | "codex" | "antigravity";
+
+export type LaunchGateway = {
+  access: GatewayAccess;
+  origin: string;
+  source: GatewaySource;
+};
+
+export type LaunchIssue = {
+  layer: InvalidConfigLayer;
+  source: "config_layer";
+} | {
+  issue: TrustStoreIssue;
+  source: "trust_store";
+} | {
+  issue: SecretIssue;
+  source: "secret";
+} | {
+  issue: ProviderIssue;
+  source: "provider";
+} | {
+  issue: NetworkCeilingIssue;
+  source: "network_ceiling";
+} | {
+  code: string;
+  fix: string;
+  message: string;
+  source: "redacted";
+};
+
+export type LaunchIssueView = {
+  code: string;
+  fix: string;
+  message: string;
+};
+
+export type LaunchPart = "cli" | "config" | "sandbox" | "home" | "credential" | "route" | "trust";
 
 export type LearningCluster = {
   area: string;
@@ -1667,6 +1754,17 @@ export type NamingContext = {
 
 export type NetworkCeiling = "none" | "allowlist" | "open";
 
+export type NetworkCeilingIssue = {
+  kind: "mcp_hosts";
+} | {
+  host: string;
+  kind: "provider_host";
+} | {
+  kind: "open_network";
+} | {
+  kind: "extra_hosts";
+};
+
 export type NodePath = string;
 
 export type NodeRouteView = {
@@ -1927,7 +2025,9 @@ export type PreflightIssueKind = {
   code: "missing_commands";
   commands: Array<string>;
 } | {
-  code: "no_providers_available";
+  code: "provider";
+  issue: string;
+  provider: string;
 } | {
   code: "workflow_not_found";
   workflow: string;
@@ -1972,6 +2072,61 @@ export type PricingConfig = {
   weighted_tokens_per_cent?: number | null | undefined;
 };
 
+export type ProbeCli = {
+  name: string;
+  path?: string | null | undefined;
+  version?: string | null | undefined;
+};
+
+export type ProbeMachine = {
+  files: Array<string>;
+  note: string;
+  settings: Array<ProbeSetting>;
+  unreadable?: Array<string> | undefined;
+};
+
+export type ProbePlan = {
+  lines: Array<ProbePlanLine>;
+  loads: LoadsPolicy;
+};
+
+export type ProbePlanLine = {
+  detail?: string | null | undefined;
+  part: LaunchPart;
+  problem?: LaunchIssueView | null | undefined;
+  text: string;
+};
+
+export type ProbeSetting = {
+  key: string;
+  value?: string | null | undefined;
+};
+
+export type ProbeStep = {
+  fix?: string | null | undefined;
+  seen?: Array<string> | undefined;
+  state: ProbeStepState;
+  step: ProbeStepKind;
+  text: string;
+};
+
+export type ProbeStepKind = {
+  kind: "starts";
+} | {
+  kind: "login";
+} | {
+  kind: "helper";
+} | {
+  kind: "handshake";
+} | {
+  host: string;
+  kind: "host";
+} | {
+  kind: "turn";
+};
+
+export type ProbeStepState = "passed" | "failed" | "not_run";
+
 export type ProjectId = string;
 
 export type ProjectInitParams = {
@@ -2015,6 +2170,7 @@ export type ProviderConfig = {
   env?: Record<string, string> | undefined;
   gateway?: ProviderGateway | null | undefined;
   hosts?: Array<string> | undefined;
+  loads?: LoadsPolicy | null | undefined;
   secrets?: Record<string, SecretName> | undefined;
   source_scope?: ConfigScope | null | undefined;
 };
@@ -2028,12 +2184,130 @@ export type ProviderGateway = {
 export type ProviderGatewayStatusView = {
   access: GatewayAccess;
   builtin: boolean;
-  detail?: string | null | undefined;
   origin?: string | null | undefined;
   state: GatewayStatusState;
 };
 
 export type ProviderId = string;
+
+export type ProviderIssue = {
+  kind: "unknown_provider";
+  provider: string;
+} | {
+  kind: "ambiguous_cli_gateway";
+  profiles: Array<string>;
+  provider: string;
+} | {
+  kind: "project_bypasses_gateway";
+  provider: string;
+} | {
+  allowed: Array<string>;
+  kind: "provider_not_allowed";
+  provider: string;
+} | {
+  binary: string;
+  kind: "binary_not_found";
+  provider: string;
+} | {
+  kind: "secret_undeclared";
+  provider: string;
+  secret: string;
+  variable: string;
+} | {
+  kind: "codex_login_in_keyring";
+  provider: string;
+  store: string;
+} | {
+  backend: SandboxBackend;
+  kind: "login_file_not_shareable";
+  provider: string;
+} | {
+  kind: "no_login";
+  login_file: string;
+  provider: string;
+} | {
+  cli_home: string;
+  kind: "login_file_outside_cli_home";
+  login_file: string;
+  provider: string;
+} | {
+  kind: "login_file_hard_linked";
+  links: number;
+  login_file: string;
+  provider: string;
+} | {
+  kind: "login_file_not_writable";
+  login_file: string;
+  provider: string;
+} | {
+  config_file: string;
+  detail: string;
+  kind: "codex_config_unreadable";
+  provider: string;
+} | {
+  kind: "login_lock_not_regular";
+  lock: string;
+  provider: string;
+} | {
+  fix: string;
+  kind: "gateway_invalid";
+  message: string;
+  provider: string;
+  rule: string;
+} | {
+  detail: string;
+  kind: "gateway_url_invalid";
+  provider: string;
+} | {
+  detail: string;
+  kind: "gateway_url_unavailable";
+  provider: string;
+} | {
+  denial: GatewayDenial;
+  kind: "gateway_denied";
+  provider: string;
+} | {
+  denial: GatewayPortDenial;
+  kind: "gateway_port_denied";
+  port: number;
+  provider: string;
+} | {
+  kind: "person_loads_from_remote";
+  provider: string;
+} | {
+  kind: "external_sandbox_forbidden";
+  provider: string;
+} | {
+  entry: string;
+  kind: "read_deny_hides";
+  path: string;
+  provider: string;
+} | {
+  entry: string;
+  kind: "read_allow_unsafe";
+} | {
+  entry: string;
+  kind: "protected_symlink_escape";
+  provider: string;
+} | {
+  kind: "credential_unavailable";
+  provider: string;
+  variable: string;
+} | {
+  kind: "upstream_proxy_invalid";
+  provider: string;
+} | {
+  access: GatewayAccess;
+  kind: "machine_base_url_undeclared";
+  provider: string;
+  setting: string;
+  url: string;
+} | {
+  defect: ImposedUrlDefect;
+  kind: "machine_base_url_unusable";
+  provider: string;
+  setting: string;
+};
 
 export type ProviderModelCatalogView = {
   default_model?: string | null | undefined;
@@ -2044,27 +2318,21 @@ export type ProviderModelCatalogView = {
   supports_auto: boolean;
 };
 
-export type ProviderProbeCheck = {
-  detail: string;
-  fix?: string | null | undefined;
-  name: string;
-  ok: boolean;
-};
-
 export type ProviderProbeParams = {
-  loads?: string | null | undefined;
+  loads?: LoadsPolicy | null | undefined;
   project?: string | null | undefined;
   provider: string;
+  turn?: boolean | undefined;
 };
 
 export type ProviderProbeResult = {
-  canonical_provider: string;
-  checks: Array<ProviderProbeCheck>;
-  kind: string;
-  loads: string;
-  ok: boolean;
+  cli: ProbeCli;
+  machine?: ProbeMachine | null | undefined;
+  plan: ProbePlan;
+  problems: number;
+  proof: Array<ProbeStep>;
   provider: string;
-  sandbox_backend: string;
+  verdict: string;
 };
 
 export type ProviderStatusView = {
@@ -2073,6 +2341,7 @@ export type ProviderStatusView = {
   gateway?: ProviderGatewayStatusView | null | undefined;
   hosts: Array<string>;
   id: string;
+  issues?: Array<LaunchIssueView> | undefined;
   loopback_ipc: boolean;
   runner_models?: Record<string, ModelSelection> | undefined;
 };
@@ -2128,6 +2397,8 @@ export type ReadPermissions = {
   mode: ReadMode;
 };
 
+export type ReadStep = "resolve" | "read";
+
 export type Receipt = {
   accepted_without_evidence?: Array<AcceptedDeviation> | undefined;
   cited_objects?: Array<Digest> | undefined;
@@ -2144,7 +2415,7 @@ export type Receipt = {
 };
 
 export type ReceiptSession = {
-  gateway?: string | null | undefined;
+  launch: SessionLaunch;
   model: string;
   provider: ProviderId;
   sandbox: string;
@@ -2368,6 +2639,19 @@ export type RunnerConfig = {
 
 export type RunnerName = string;
 
+export type SandboxBackend = "seatbelt" | "bubblewrap" | "external";
+
+export type SanitizedConfigLayerError = {
+  column?: number | null | undefined;
+  fix?: string | null | undefined;
+  length?: number | null | undefined;
+  line?: number | null | undefined;
+  message: string;
+  path: string;
+  rule: string;
+  scope: string;
+};
+
 export type ScheduleCatchup = "skip" | "once";
 
 export type ScheduleEntry = {
@@ -2413,6 +2697,15 @@ export type ScheduleSetParams = {
 };
 
 export type ScopeRequestMode = "rules" | "ask" | "deny";
+
+export type SecretIssue = {
+  kind: "undeclared";
+  name: SecretName;
+} | {
+  detail: string;
+  kind: "unresolved";
+  name: SecretName;
+};
 
 export type SecretName = string;
 
@@ -2465,9 +2758,28 @@ export type SessionFailureCause = {
 } | {
   cause: "limit";
   come_back_at: Timestamp;
+} | {
+  cause: "untrusted_certificate";
+  gateway?: GatewaySource | null | undefined;
+  host: string;
+} | {
+  cause: "login_account_changed";
+  provider: ProviderId;
 };
 
 export type SessionId = string;
+
+export type SessionLaunch = {
+  ca_bundle: boolean;
+  cli_home: CliHome;
+  credential: CredentialSource;
+  gateway?: LaunchGateway | null | undefined;
+  loads: LoadsPolicy;
+  managed_keys?: Array<string> | undefined;
+  read_mode: ReadMode;
+  sandbox: SandboxBackend;
+  upstream_proxy: boolean;
+};
 
 export type SessionMessageParams = {
   delegated_actor?: DelegatedActor | null | undefined;
@@ -2479,7 +2791,7 @@ export type SessionMessageParams = {
 export type SessionView = {
   accounting?: SessionAccounting | null | undefined;
   active: boolean;
-  backend: string;
+  backend: SandboxBackend;
   id: SessionId;
   model: string;
   node: NodePath;
@@ -2690,6 +3002,22 @@ export type TreeView = {
   holder: string;
   mode: string;
   path: string;
+};
+
+export type TrustStoreIssue = {
+  detail: string;
+  kind: "invalid";
+} | {
+  detail: string;
+  kind: "forbidden";
+} | {
+  error: string;
+  kind: "unreadable";
+  path: string;
+  step: ReadStep;
+} | {
+  error: string;
+  kind: "staging";
 };
 
 export type TurnAllocation = {

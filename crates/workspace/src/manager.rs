@@ -93,11 +93,16 @@ pub struct WorkspaceManager {
 }
 
 impl WorkspaceManager {
-    /// Creates a workspace manager for `repo_root` storing worktrees under `worktrees_root`.
-    pub fn new(repo_root: PathBuf, worktrees_root: PathBuf) -> Result<Self, WorkspaceError> {
+    /// Creates a workspace manager for `repo_root` storing worktrees under `worktrees_root`,
+    /// running `git` from the daemon account's `path_var`.
+    pub fn new(
+        repo_root: PathBuf,
+        worktrees_root: PathBuf,
+        path_var: &str,
+    ) -> Result<Self, WorkspaceError> {
         let scratch = worktrees_root.join(".git-hermetic");
         std::fs::create_dir_all(&worktrees_root)?;
-        let git = HermeticGit::new(scratch)?;
+        let git = HermeticGit::new(scratch, path_var)?;
         Ok(Self {
             repo_root,
             worktrees_root,
@@ -1414,7 +1419,8 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let repo = dir.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
-        let git = HermeticGit::new(dir.path().join("scratch")).unwrap();
+        let git =
+            HermeticGit::new(dir.path().join("scratch"), &yunta_testkit::host::path_var()).unwrap();
         git.run(&repo, &["init"]).unwrap();
         std::fs::write(repo.join("hello.txt"), "base\n").unwrap();
         git.commit_all(&repo, "initial").unwrap();
@@ -1424,7 +1430,12 @@ mod tests {
     #[test]
     fn binary_and_delete_conflicts_keep_both_index_stages_until_explicit_resolution() {
         let (dir, repo) = init_temp_repo();
-        let wm = WorkspaceManager::new(repo.clone(), dir.path().join("trees")).unwrap();
+        let wm = WorkspaceManager::new(
+            repo.clone(),
+            dir.path().join("trees"),
+            &yunta_testkit::host::path_var(),
+        )
+        .unwrap();
         let from = wm.git.rev_parse(&repo, "HEAD").unwrap();
         let tree = wm.prepare_task_tree("run", "task", &from).unwrap();
         std::fs::write(tree.join("hello.txt"), "edited\n").unwrap();
@@ -1454,7 +1465,12 @@ mod tests {
     #[test]
     fn trailing_space_cannot_resolve_a_task_deletion_or_block_a_staged_repair() {
         let (dir, repo) = init_temp_repo();
-        let wm = WorkspaceManager::new(repo.clone(), dir.path().join("trees")).unwrap();
+        let wm = WorkspaceManager::new(
+            repo.clone(),
+            dir.path().join("trees"),
+            &yunta_testkit::host::path_var(),
+        )
+        .unwrap();
         std::fs::write(
             repo.join(".gitattributes"),
             "*.txt whitespace=trailing-space\n",
@@ -1490,7 +1506,12 @@ mod tests {
     #[test]
     fn interrupted_repair_keeps_edits_on_both_sides_of_checkout() {
         let (dir, repo) = init_temp_repo();
-        let wm = WorkspaceManager::new(repo.clone(), dir.path().join("trees")).unwrap();
+        let wm = WorkspaceManager::new(
+            repo.clone(),
+            dir.path().join("trees"),
+            &yunta_testkit::host::path_var(),
+        )
+        .unwrap();
         std::fs::write(
             repo.join(".gitattributes"),
             "shared.txt conflict-marker-size=10\nrenamed.txt -diff\n",
@@ -1561,7 +1582,12 @@ mod tests {
     #[test]
     fn prepare_commit_audit_with_changes_integrate_and_gc() {
         let (dir, repo) = init_temp_repo();
-        let wm = WorkspaceManager::new(repo.clone(), dir.path().join("wts")).unwrap();
+        let wm = WorkspaceManager::new(
+            repo.clone(),
+            dir.path().join("wts"),
+            &yunta_testkit::host::path_var(),
+        )
+        .unwrap();
         let base = wm.resolve_base(None).unwrap();
 
         // Dirty file in checkout copied via --with-changes without mutating checkout.
@@ -1642,7 +1668,12 @@ mod tests {
     #[test]
     fn gc_preserves_nested_short_id_and_dirty_worktrees() {
         let (dir, repo) = init_temp_repo();
-        let wm = WorkspaceManager::new(repo.clone(), dir.path().join("wts")).unwrap();
+        let wm = WorkspaceManager::new(
+            repo.clone(),
+            dir.path().join("wts"),
+            &yunta_testkit::host::path_var(),
+        )
+        .unwrap();
         let base = wm.resolve_base(None).unwrap();
 
         let active_id = "run12345abcdef";
@@ -1692,7 +1723,12 @@ mod tests {
     #[test]
     fn proof_overlays_require_regular_files_inside_both_trees() {
         let (dir, repo) = init_temp_repo();
-        let manager = WorkspaceManager::new(repo.clone(), dir.path().join("trees")).unwrap();
+        let manager = WorkspaceManager::new(
+            repo.clone(),
+            dir.path().join("trees"),
+            &yunta_testkit::host::path_var(),
+        )
+        .unwrap();
         let outside = dir.path().join("outside");
         let candidate = dir.path().join("candidate");
         std::fs::create_dir_all(&candidate).unwrap();
@@ -1733,7 +1769,12 @@ mod tests {
         let (dir, repo) = init_temp_repo();
         let bare = dir.path().join("remote.git");
         std::fs::create_dir_all(&bare).unwrap();
-        let wm = WorkspaceManager::new(repo.clone(), dir.path().join("wts")).unwrap();
+        let wm = WorkspaceManager::new(
+            repo.clone(),
+            dir.path().join("wts"),
+            &yunta_testkit::host::path_var(),
+        )
+        .unwrap();
         wm.git().run(&bare, &["init", "--bare"]).unwrap();
         wm.git()
             .run(&repo, &["remote", "add", "origin", &bare.to_string_lossy()])
@@ -1785,7 +1826,12 @@ mod tests {
     #[test]
     fn audit_tree_keeps_valid_protected_globs_and_literal_brackets_when_one_glob_is_invalid() {
         let (dir, repo) = init_temp_repo();
-        let wm = WorkspaceManager::new(repo, dir.path().join("wt")).unwrap();
+        let wm = WorkspaceManager::new(
+            repo,
+            dir.path().join("wt"),
+            &yunta_testkit::host::path_var(),
+        )
+        .unwrap();
         let base = wm.resolve_base(None).unwrap();
         let tree = wm
             .prepare_named_run_tree("r/audit-invalid-glob", &base, None)
@@ -1822,7 +1868,12 @@ mod tests {
     #[test]
     fn handles_spaces_arrows_utf8_renames_packed_refs_and_ref_validation() {
         let (dir, repo) = init_temp_repo();
-        let wm = WorkspaceManager::new(repo.clone(), dir.path().join("wts")).unwrap();
+        let wm = WorkspaceManager::new(
+            repo.clone(),
+            dir.path().join("wts"),
+            &yunta_testkit::host::path_var(),
+        )
+        .unwrap();
 
         // Pack all refs and verify `gix-ref` resolves HEAD without spawning `git`.
         wm.git().run(&repo, &["pack-refs", "--all"]).unwrap();
@@ -1954,7 +2005,12 @@ mod tests {
     #[test]
     fn head_cache_invalidates_across_commits_branch_switch_pack_and_detach() {
         let (dir, repo) = init_temp_repo();
-        let wm = WorkspaceManager::new(repo.clone(), dir.path().join("wts")).unwrap();
+        let wm = WorkspaceManager::new(
+            repo.clone(),
+            dir.path().join("wts"),
+            &yunta_testkit::host::path_var(),
+        )
+        .unwrap();
 
         let sha1 = wm.resolve_base(None).unwrap();
         assert_eq!(wm.resolve_base(None).unwrap(), sha1);
@@ -1991,7 +2047,12 @@ mod tests {
     fn remove_run_tree_confines_traversal_and_symlinks_to_worktrees_root() {
         let (dir, repo) = init_temp_repo();
         let wt_root = dir.path().join("wts");
-        let wm = WorkspaceManager::new(repo.clone(), wt_root.clone()).unwrap();
+        let wm = WorkspaceManager::new(
+            repo.clone(),
+            wt_root.clone(),
+            &yunta_testkit::host::path_var(),
+        )
+        .unwrap();
 
         let outside = dir.path().join("outside-target");
         std::fs::create_dir_all(&outside).unwrap();
@@ -2040,7 +2101,8 @@ mod tests {
     fn prepare_judgment_tree_with_warm_rejects_injection_traversal_and_symlinks() {
         let (dir, repo) = init_temp_repo();
         let wt_root = dir.path().join("wts");
-        let wm = WorkspaceManager::new(repo.clone(), wt_root).unwrap();
+        let wm =
+            WorkspaceManager::new(repo.clone(), wt_root, &yunta_testkit::host::path_var()).unwrap();
 
         let outside = dir.path().join("outside-secret");
         std::fs::create_dir_all(&outside).unwrap();
@@ -2084,7 +2146,12 @@ mod tests {
     fn gc_protects_live_judgment_trees_active_leases_and_fails_closed_on_dirty_errors() {
         let (dir, repo) = init_temp_repo();
         let wt_root = dir.path().join("wts");
-        let wm = WorkspaceManager::new(repo.clone(), wt_root.clone()).unwrap();
+        let wm = WorkspaceManager::new(
+            repo.clone(),
+            wt_root.clone(),
+            &yunta_testkit::host::path_var(),
+        )
+        .unwrap();
         let head = wm.resolve_base(None).unwrap();
 
         // 1. Live `JudgmentTree` holds an active lease so `gc` preserves it even with empty `keep_runs`.
@@ -2144,8 +2211,12 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let empty_repo = tmp.path().join("empty-repo");
         std::fs::create_dir_all(&empty_repo).unwrap();
-        let wm_empty =
-            WorkspaceManager::new(empty_repo.clone(), tmp.path().join("empty-wts")).unwrap();
+        let wm_empty = WorkspaceManager::new(
+            empty_repo.clone(),
+            tmp.path().join("empty-wts"),
+            &yunta_testkit::host::path_var(),
+        )
+        .unwrap();
         wm_empty
             .git()
             .run(&empty_repo, &["init", "-b", "main"])
@@ -2164,7 +2235,12 @@ mod tests {
         #[cfg(unix)]
         {
             let (dir, repo) = init_temp_repo();
-            let wm = WorkspaceManager::new(repo.clone(), dir.path().join("wts")).unwrap();
+            let wm = WorkspaceManager::new(
+                repo.clone(),
+                dir.path().join("wts"),
+                &yunta_testkit::host::path_var(),
+            )
+            .unwrap();
             // Seed tracked paths for directory <-> file/symlink replacement regression checks.
             std::fs::create_dir_all(repo.join("dir_to_file")).unwrap();
             std::fs::write(repo.join("dir_to_file/nested.txt"), "old\n").unwrap();

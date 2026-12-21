@@ -12,6 +12,9 @@ use path_clean::PathClean;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use yunta_domain::id::{ByteSize, DurationSpec};
+use yunta_domain::launch::SandboxBackend;
+
+use crate::host_paths::HostPaths;
 
 /// Local seed and lifetime policy for private tool directories.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,14 +35,35 @@ pub enum Network {
     Proxy(ProxyEndpoint),
 }
 
-/// Endpoint of a per-session egress proxy.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Endpoint of a per-session egress proxy. Its `Debug` prints where the proxy listens and never
+/// the token, which is the session's only key to the network.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "transport", rename_all = "snake_case")]
 pub enum ProxyEndpoint {
     /// Loopback TCP proxy on `127.0.0.1:<port>` (macOS Seatbelt allows `localhost:<port>`).
     LoopbackTcp { port: u16, token: String },
     /// Host Unix domain socket mounted inside Linux `--unshare-net` and exposed via `sandbox-helper`.
     UnixSocket { socket_path: PathBuf, token: String },
+}
+
+impl std::fmt::Debug for ProxyEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::LoopbackTcp { port, token: _ } => f
+                .debug_struct("LoopbackTcp")
+                .field("port", port)
+                .field("token", &"<redacted>")
+                .finish(),
+            Self::UnixSocket {
+                socket_path,
+                token: _,
+            } => f
+                .debug_struct("UnixSocket")
+                .field("socket_path", socket_path)
+                .field("token", &"<redacted>")
+                .finish(),
+        }
+    }
 }
 
 /// Dedicated forwarder endpoint for one declared ephemeral environment service.
@@ -82,8 +106,9 @@ pub struct ReplaceableFile {
     pub temporary: PathBuf,
 }
 
-/// Complete declarative confinement specification enforced for one child process tree.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Complete declarative confinement specification enforced for one child process tree. Its
+/// `Debug` prints the keys of `env` and none of its values, which carry secrets and run tokens.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Confinement {
     /// Session working directory (typically a worktree or temp directory).
     pub tree: PathBuf,
@@ -140,61 +165,58 @@ pub struct Confinement {
     pub marker_dir: Option<PathBuf>,
 }
 
-/// Active OS confinement backend recorded in `session_opened` and receipts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum SandboxBackend {
-    Seatbelt,
-    Bubblewrap,
-    External,
+impl std::fmt::Debug for Confinement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            tree,
+            writable,
+            replaceable,
+            protected,
+            unreadable,
+            readable,
+            network,
+            sockets,
+            env_endpoints,
+            env,
+            limits,
+            loopback_ipc,
+            denied_loopback_ports,
+            pinned_loopback,
+            readonly_file_overlays,
+            external,
+            helper_binary,
+            session_dir,
+            cache_templates,
+            marker_dir,
+        } = self;
+        f.debug_struct("Confinement")
+            .field("tree", tree)
+            .field("writable", writable)
+            .field("replaceable", replaceable)
+            .field("protected", protected)
+            .field("unreadable", unreadable)
+            .field("readable", readable)
+            .field("network", network)
+            .field("sockets", sockets)
+            .field("env_endpoints", env_endpoints)
+            .field("env", &env.keys().collect::<Vec<_>>())
+            .field("limits", limits)
+            .field("loopback_ipc", loopback_ipc)
+            .field("denied_loopback_ports", denied_loopback_ports)
+            .field("pinned_loopback", pinned_loopback)
+            .field("readonly_file_overlays", readonly_file_overlays)
+            .field("external", external)
+            .field("helper_binary", helper_binary)
+            .field("session_dir", session_dir)
+            .field("cache_templates", cache_templates)
+            .field("marker_dir", marker_dir)
+            .finish()
+    }
 }
 
-impl SandboxBackend {
-    /// Canonical string recorded in receipts and confinement records.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Seatbelt => "seatbelt",
-            Self::Bubblewrap => "bubblewrap",
-            Self::External => "external",
-        }
-    }
-
-    /// The backend [`wrap_command`] confines with on this host, or `None` on a system that has
-    /// neither Seatbelt nor `bwrap`. Not a probe: it says which backend, not whether it works.
-    pub const fn on_host(external: bool) -> Option<Self> {
-        if external {
-            Some(Self::External)
-        } else if cfg!(target_os = "macos") {
-            Some(Self::Seatbelt)
-        } else if cfg!(target_os = "linux") {
-            Some(Self::Bubblewrap)
-        } else {
-            None
-        }
-    }
-
-    /// Whether a process confined by this backend can replace a [`ReplaceableFile`]. Callers
-    /// read it before launching: `bwrap` refuses a non-empty [`Confinement::replaceable`].
-    pub const fn replaces_files(self) -> bool {
-        match self {
-            Self::Seatbelt | Self::External => true,
-            Self::Bubblewrap => false,
-        }
-    }
-}
-
-/// Auditable summary of how a session was confined.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ConfinementRecord {
-    pub backend: SandboxBackend,
-    pub read_mode: String,
-    pub network_mode: String,
-    pub loopback_ipc: bool,
-    pub allowed_hosts: Vec<String>,
-}
-
-/// Command line prepared to launch a confined process.
-#[derive(Debug)]
+/// Command line prepared to launch a confined process. Its `Debug` prints the environment's keys
+/// and the number of arguments: the values, and on Linux the arguments that pass them to the
+/// sandbox, hold the session's secrets.
 pub struct WrappedCommand {
     pub(crate) cache: Option<tempfile::TempDir>,
     pub program: PathBuf,
@@ -204,6 +226,28 @@ pub struct WrappedCommand {
     pub backend: SandboxBackend,
     /// Marker files created for absent protected paths (cleaned up on session drop).
     pub cleanup_markers: Vec<PathBuf>,
+}
+
+impl std::fmt::Debug for WrappedCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            cache: _,
+            program,
+            args,
+            env,
+            cwd,
+            backend,
+            cleanup_markers,
+        } = self;
+        f.debug_struct("WrappedCommand")
+            .field("program", program)
+            .field("args", &args.len())
+            .field("env", &env.keys().collect::<Vec<_>>())
+            .field("cwd", cwd)
+            .field("backend", backend)
+            .field("cleanup_markers", cleanup_markers)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Error returned when confinement cannot be built, verified, or enforced.
@@ -223,6 +267,8 @@ pub enum SandboxError {
     WildcardPath { list: &'static str, path: PathBuf },
     #[error("replaceable file `{target}` names its temporary files `{temporary}`, which is not a leaf glob in the target's own directory")]
     ReplaceableTemporaryNotSibling { target: PathBuf, temporary: PathBuf },
+    #[error("writable entry `{path}` is a symbolic link inside another writable entry, where an earlier launch could have planted it; grant the path it points at instead, or remove the link")]
+    NestedWritableLink { path: PathBuf },
     #[error("{backend} cannot let a process replace `{target}` by renaming a sibling over it; grant the file as writable instead")]
     ReplaceableFileUnsupported {
         backend: &'static str,
@@ -313,9 +359,10 @@ pub(crate) fn intermediate_ancestors_preserving_leaf(root: &Path, target: &Path)
     out
 }
 
-/// Canonicalizes `path`'s parent directory while keeping the final path component literal
-/// so symlinked protected entries can be denied at their lexical location too.
-pub(crate) fn canonicalize_parent_preserving_leaf(path: &Path) -> PathBuf {
+/// Canonicalizes `path`'s parent directory while keeping the final path component literal: a
+/// symlinked protected entry is denied at its lexical location too, and a path granted where it
+/// stands is never resolved through a link at its own name.
+pub fn canonicalize_parent_preserving_leaf(path: &Path) -> PathBuf {
     let norm = normalize_lexical(path);
     match (norm.parent(), norm.file_name()) {
         (Some(parent), Some(leaf)) if !parent.as_os_str().is_empty() => {
@@ -355,20 +402,73 @@ fn relative_path_within_root(root: &Path, canon_root: &Path, target: &Path) -> O
 /// root traverses a symlinked intermediate ancestor, is a dangling symlink, or resolves via
 /// a symlink to a target outside its enclosing root.
 pub fn verify_no_protected_symlink_escapes(confinement: &Confinement) -> Result<(), SandboxError> {
-    let mut roots: Vec<(PathBuf, PathBuf)> = Vec::new();
-    let mut push_root = |raw: &Path| {
+    verify_protected_links_stay_inside(
+        std::iter::once(confinement.tree.as_path())
+            .chain(confinement.writable.iter().map(PathBuf::as_path)),
+        &confinement.protected,
+    )
+}
+
+/// Refuses a protected path that is a symbolic link strictly inside an existing writable
+/// directory, the rule Linux `bwrap` adds: `mount(MS_BIND)` follows a link on its target and
+/// cannot mount over the link itself, so the CLI could unlink it and put a file of its own there
+/// (for example `CLAUDE.md -> AGENTS.md`). The launch value states this refusal before a launch
+/// on `bwrap` starts.
+///
+/// # Errors
+///
+/// [`SandboxError::ProtectedSymlinkEscape`] naming the first such protected path.
+pub fn verify_no_protected_link_in_writable_dir(
+    writable: &[PathBuf],
+    protected: &[PathBuf],
+) -> Result<(), SandboxError> {
+    let existing_writable_dirs: Vec<PathBuf> = writable
+        .iter()
+        .map(|w| canonicalize_best_effort(w))
+        .filter(|w| {
+            std::fs::symlink_metadata(w)
+                .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
+        })
+        .collect();
+    for p in protected {
+        let lexical = canonicalize_parent_preserving_leaf(p);
+        if existing_writable_dirs
+            .iter()
+            .any(|w| lexical.starts_with(w) && lexical != *w)
+            && std::fs::symlink_metadata(&lexical).is_ok_and(|m| m.file_type().is_symlink())
+        {
+            return Err(SandboxError::ProtectedSymlinkEscape {
+                path: p.clone(),
+                detail: "Linux bubblewrap cannot bind-mount a symlink entry read-only inside a writable root"
+                    .to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// The rule of [`verify_no_protected_symlink_escapes`] over `roots` (the directories a launch
+/// writes) and `protected`, for a caller that decides a launch before its box exists: the
+/// launch value states this refusal before a launch starts.
+///
+/// # Errors
+///
+/// [`SandboxError::ProtectedSymlinkEscape`] naming the first protected path the rule refuses.
+pub fn verify_protected_links_stay_inside<'a>(
+    roots: impl IntoIterator<Item = &'a Path>,
+    protected: &[PathBuf],
+) -> Result<(), SandboxError> {
+    let mut roots_seen: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for raw in roots {
         if let Ok(canon) = std::fs::canonicalize(raw) {
-            if canon.is_dir() && !roots.iter().any(|(_, existing)| existing == &canon) {
-                roots.push((raw.to_path_buf(), canon));
+            if canon.is_dir() && !roots_seen.iter().any(|(_, existing)| existing == &canon) {
+                roots_seen.push((raw.to_path_buf(), canon));
             }
         }
-    };
-    push_root(&confinement.tree);
-    for w in &confinement.writable {
-        push_root(w);
     }
+    let roots = roots_seen;
 
-    for p in &confinement.protected {
+    for p in protected {
         let mut best: Option<(&Path, &Path, PathBuf)> = None;
         for (raw_root, canon_root) in &roots {
             if let Some(rel) = relative_path_within_root(raw_root, canon_root, p) {
@@ -647,6 +747,35 @@ pub(crate) fn verify_declared_paths(confinement: &Confinement) -> Result<(), San
     Ok(())
 }
 
+/// Refuses a writable entry that lies inside another writable entry and whose last component is
+/// a symbolic link. A confined process may create anything inside a writable entry, so a nested
+/// entry absent at one launch could be planted there as a link, and the next launch, which grants
+/// an entry by the path it resolves to, would grant whatever the link names. An existing entry
+/// is safe on Linux, where it is a mount point the process cannot replace, but not one created
+/// between launches. Both backends call it before building their rules.
+///
+/// # Errors
+///
+/// [`SandboxError::NestedWritableLink`] naming the first such entry.
+pub(crate) fn verify_no_nested_writable_link(writable: &[PathBuf]) -> Result<(), SandboxError> {
+    let roots: Vec<PathBuf> = writable
+        .iter()
+        .map(|entry| canonicalize_best_effort(entry))
+        .collect();
+    for entry in writable {
+        let lexical = canonicalize_parent_preserving_leaf(entry);
+        let nested = roots
+            .iter()
+            .any(|root| lexical != *root && lexical.starts_with(root));
+        if nested && std::fs::symlink_metadata(&lexical).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(SandboxError::NestedWritableLink {
+                path: entry.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
 fn protected_paths_within_writable_roots(confinement: &Confinement) -> Vec<PathBuf> {
     let mut roots: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut push_root = |raw: &Path| {
@@ -771,22 +900,6 @@ pub fn open_nofollow_regular_file(path: &Path) -> std::io::Result<std::fs::File>
     Ok(file)
 }
 
-/// Expands a leading `~` or `~/` against `home`.
-#[must_use]
-pub fn expand_home_path(raw: &str, home: &Path) -> PathBuf {
-    let expanded = shellexpand::tilde_with_context(raw, || home.to_str());
-    if expanded.as_ref() != raw {
-        return PathBuf::from(expanded.as_ref());
-    }
-    if let Some(rest) = raw.strip_prefix("~/") {
-        home.join(rest)
-    } else if raw == "~" {
-        home.to_path_buf()
-    } else {
-        PathBuf::from(raw)
-    }
-}
-
 /// Whether a confined process may be granted read access to `candidate`: never `/`, the home,
 /// the data directory or any of their ancestors, anything inside the data directory, a glob, or a
 /// built-in credential directory or file.
@@ -819,39 +932,71 @@ pub fn is_safe_readable_override(candidate: &Path, home: &Path, data_dir: &Path)
 }
 
 /// Whether a `permissions.read.deny` entry hides `candidate`: the entry names it or an ancestor,
-/// or its leaf glob matches the name of an ancestor in the entry's parent directory.
+/// or, for an entry whose last component holds `*`, an ancestor's name in the entry's directory
+/// matches that component. Every entry counts: configuration parsing refuses an entry the
+/// sandbox would not enforce as written, so there is nothing to skip here.
 #[must_use]
-pub fn matches_read_deny(candidate: &Path, read_deny: &[String], home: &Path) -> bool {
+pub fn matches_read_deny(candidate: &Path, read_deny: &[String], host_paths: &HostPaths) -> bool {
     read_deny.iter().any(|raw_deny| {
-        let expanded = expand_home_path(raw_deny, home);
-        let leaf_glob = expanded.file_name().and_then(|n| n.to_str()).filter(|s| {
-            s.chars()
-                .any(|c| matches!(c, '*' | '?' | '[' | ']' | '{' | '}'))
-        });
-        let Some(leaf_pattern) = leaf_glob else {
-            return candidate.starts_with(canonicalize_best_effort(&expanded))
-                || candidate.starts_with(&expanded);
-        };
-        let Some(deny_parent) = expanded.parent() else {
-            return false;
-        };
-        let Ok(glob) = globset::Glob::new(leaf_pattern) else {
-            return false;
-        };
-        let matcher = glob.compile_matcher();
-        let canon_deny_parent = canonicalize_best_effort(deny_parent);
-        candidate.ancestors().any(|ancestor| {
-            match (
-                ancestor.parent(),
-                ancestor.file_name().and_then(|n| n.to_str()),
-            ) {
-                (Some(parent), Some(name)) => {
-                    (parent == canon_deny_parent || parent == deny_parent) && matcher.is_match(name)
-                }
-                _ => false,
+        let expanded = host_paths.expand_tilde(raw_deny);
+        let leaf_pattern = expanded
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|leaf| leaf.contains('*'));
+        match (expanded.parent(), leaf_pattern) {
+            (Some(deny_parent), Some(leaf_pattern)) => {
+                let canon_deny_parent = canonicalize_best_effort(deny_parent);
+                candidate.ancestors().any(|ancestor| {
+                    match (
+                        ancestor.parent(),
+                        ancestor.file_name().and_then(|n| n.to_str()),
+                    ) {
+                        (Some(parent), Some(name)) => {
+                            (parent == canon_deny_parent || parent == deny_parent)
+                                && leaf_glob_matches(leaf_pattern, name)
+                        }
+                        _ => false,
+                    }
+                })
             }
-        })
+            _ => {
+                candidate.starts_with(canonicalize_best_effort(&expanded))
+                    || candidate.starts_with(&expanded)
+            }
+        }
     })
+}
+
+/// Whether `name` matches a leaf glob in which `*` stands for any run of characters and every
+/// other character for itself: the one pattern language of `permissions.read.deny` and of a
+/// replaceable file's temporaries, which Seatbelt renders as a regular expression and `bwrap`
+/// expands against the directory.
+pub(crate) fn leaf_glob_matches(pattern: &str, name: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = name.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_idx: Option<usize> = None;
+    let mut match_idx = 0usize;
+    while ti < t.len() {
+        if p.get(pi) == Some(&'*') {
+            star_idx = Some(pi);
+            match_idx = ti;
+            pi += 1;
+        } else if pi < p.len() && p.get(pi) == t.get(ti) {
+            pi += 1;
+            ti += 1;
+        } else if let Some(si) = star_idx {
+            pi = si + 1;
+            match_idx += 1;
+            ti = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p.get(pi) == Some(&'*') {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 #[cfg(test)]
@@ -861,17 +1006,24 @@ mod tests {
     #[test]
     fn a_leaf_glob_read_deny_hides_every_descendant_of_a_matching_ancestor() {
         let tmp = tempfile::tempdir().unwrap();
-        let home = canonicalize_best_effort(tmp.path());
-        let nested_bin = home.join(".codex/packages/standalone/current/bin/codex");
+        let host_paths = HostPaths {
+            home: canonicalize_best_effort(tmp.path()),
+            path_var: String::new(),
+            system_root: tmp.path().join("system-root"),
+            administrator_uid: 0,
+        };
+        let nested_bin = host_paths
+            .home
+            .join(".codex/packages/standalone/current/bin/codex");
         assert!(matches_read_deny(
             &nested_bin,
             &["~/.codex/*".into()],
-            &home
+            &host_paths
         ));
         assert!(!matches_read_deny(
-            &home.join(".local/bin/codex"),
+            &host_paths.home.join(".local/bin/codex"),
             &["~/.codex/*".into()],
-            &home
+            &host_paths
         ));
     }
 
@@ -1034,5 +1186,151 @@ mod tests {
             ..base
         };
         assert!(wrap(&sibling).is_ok());
+    }
+
+    fn writable_box(tree: &Path, writable: Vec<PathBuf>) -> Confinement {
+        Confinement {
+            tree: tree.to_path_buf(),
+            writable,
+            replaceable: Vec::new(),
+            protected: Vec::new(),
+            unreadable: Vec::new(),
+            readable: Vec::new(),
+            network: Network::None,
+            sockets: Vec::new(),
+            env_endpoints: Vec::new(),
+            env: BTreeMap::new(),
+            limits: ResourceLimits::default(),
+            loopback_ipc: false,
+            denied_loopback_ports: Vec::new(),
+            pinned_loopback: Vec::new(),
+            readonly_file_overlays: Vec::new(),
+            external: false,
+            helper_binary: None,
+            session_dir: None,
+            cache_templates: None,
+            marker_dir: None,
+        }
+    }
+
+    /// A writable entry inside another writable entry that is a symbolic link refuses the box on
+    /// both backends, naming the entry, while a plain nested directory passes the rule.
+    #[cfg(unix)]
+    #[test]
+    fn a_nested_writable_entry_that_is_a_link_refuses_the_box_on_both_backends() {
+        let td = tempfile::tempdir().unwrap();
+        let root = canonicalize_best_effort(td.path()).join("work");
+        let elsewhere = canonicalize_best_effort(td.path()).join("elsewhere");
+        let nested_dir = root.join("dir");
+        let nested_link = root.join("link");
+        std::fs::create_dir_all(&nested_dir).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &nested_link).unwrap();
+        type Wrap = fn(&Confinement) -> Result<WrappedCommand, SandboxError>;
+        let wraps: [(&str, Wrap); 2] = [
+            ("seatbelt", |conf| {
+                crate::seatbelt::wrap(conf, Path::new("/bin/sh"), &[])
+            }),
+            ("bubblewrap", |conf| {
+                crate::bwrap::wrap_with_bin(
+                    conf,
+                    Path::new("/bin/sh"),
+                    &[],
+                    crate::bwrap::DevProcMode::FreshDevProc,
+                    PathBuf::from("/usr/bin/bwrap"),
+                )
+            }),
+        ];
+
+        let linked = writable_box(&root, vec![root.clone(), nested_link.clone()]);
+        let plain = writable_box(&root, vec![root.clone(), nested_dir]);
+        for (backend, wrap) in wraps {
+            match wrap(&linked) {
+                Err(SandboxError::NestedWritableLink { path }) => {
+                    assert_eq!(path, nested_link, "{backend} names the entry");
+                }
+                other => panic!("{backend} must refuse the nested link, got {other:?}"),
+            }
+            assert!(
+                !matches!(wrap(&plain), Err(SandboxError::NestedWritableLink { .. })),
+                "{backend} must not refuse a plain nested directory"
+            );
+        }
+        assert!(verify_no_nested_writable_link(&plain.writable).is_ok());
+    }
+
+    /// A box's `Debug` names each environment variable and prints none of their values.
+    #[test]
+    fn a_box_prints_its_environment_keys_and_no_value() {
+        let mut conf = writable_box(Path::new("/tmp/tree"), Vec::new());
+        conf.env.insert(
+            "ANTHROPIC_API_KEY".to_string(),
+            "sk-secret-value".to_string(),
+        );
+        conf.env.insert(
+            "YUNTA_GATEWAY_HEADER".to_string(),
+            "run-token-value".to_string(),
+        );
+        let printed = format!("{conf:?}");
+        assert!(printed.contains("ANTHROPIC_API_KEY"), "{printed}");
+        assert!(printed.contains("YUNTA_GATEWAY_HEADER"), "{printed}");
+        assert!(!printed.contains("sk-secret-value"), "{printed}");
+        assert!(!printed.contains("run-token-value"), "{printed}");
+    }
+
+    /// A wrapped command's `Debug` names each environment variable and prints neither a value nor
+    /// an argument, since the Linux sandbox receives the values as arguments.
+    #[test]
+    fn a_wrapped_command_prints_its_environment_keys_and_no_value() {
+        let wrapped = WrappedCommand {
+            cache: None,
+            program: PathBuf::from("/usr/bin/bwrap"),
+            args: vec![
+                "--setenv".to_string(),
+                "ANTHROPIC_API_KEY".to_string(),
+                "sk-secret-value".to_string(),
+            ],
+            env: BTreeMap::from([(
+                "ANTHROPIC_API_KEY".to_string(),
+                "sk-secret-value".to_string(),
+            )]),
+            cwd: PathBuf::from("/tmp/tree"),
+            backend: SandboxBackend::External,
+            cleanup_markers: Vec::new(),
+        };
+        let printed = format!("{wrapped:?}");
+        assert!(printed.contains("ANTHROPIC_API_KEY"), "{printed}");
+        assert!(printed.contains("/usr/bin/bwrap"), "{printed}");
+        assert!(!printed.contains("sk-secret-value"), "{printed}");
+    }
+
+    /// Neither kind of proxy endpoint prints its token, alone or inside the box that holds it,
+    /// and each still prints where the proxy listens.
+    #[test]
+    fn a_proxy_endpoint_never_prints_its_token() {
+        let endpoints = [
+            (
+                ProxyEndpoint::LoopbackTcp {
+                    port: 41234,
+                    token: "proxy-token-value".to_string(),
+                },
+                "41234",
+            ),
+            (
+                ProxyEndpoint::UnixSocket {
+                    socket_path: PathBuf::from("/run/yunta/proxy.sock"),
+                    token: "proxy-token-value".to_string(),
+                },
+                "/run/yunta/proxy.sock",
+            ),
+        ];
+        for (endpoint, listens_at) in endpoints {
+            let mut conf = writable_box(Path::new("/tmp/tree"), Vec::new());
+            conf.network = Network::Proxy(endpoint.clone());
+            for printed in [format!("{endpoint:?}"), format!("{conf:?}")] {
+                assert!(printed.contains(listens_at), "{printed}");
+                assert!(!printed.contains("proxy-token-value"), "{printed}");
+            }
+        }
     }
 }

@@ -33,10 +33,10 @@ use yunta_protocol::methods::{
     KnowledgeSearchParams, KnowledgeSearchResult, KnowledgeSourcesResult, KnowledgeSyncParams,
     LearningDismissParams, LearningProposalsResult, MergeQueueEvictParams, MergeQueueItemIdParams,
     MergeQueueStatusParams, MergeQueueStatusView, Method, PackParams, PolicyStatusView,
-    PreflightMode, ProjectInitParams, ProjectParams, Role, RunActionParams, RunDeleteParams,
-    RunDeleteResult, RunIdParams, RunListParams, RunPreflightParams, RunRequest, RunResumeParams,
-    SessionMessageParams, WorkflowCheckParams, WorkflowGetParams, WorkflowSaveParams,
-    WorkflowSaveResult,
+    PreflightMode, ProjectInitParams, ProjectParams, ProviderProbeParams, ProviderProbeResult,
+    Role, RunActionParams, RunDeleteParams, RunDeleteResult, RunIdParams, RunListParams,
+    RunPreflightParams, RunRequest, RunResumeParams, SessionMessageParams, WorkflowCheckParams,
+    WorkflowGetParams, WorkflowSaveParams, WorkflowSaveResult,
 };
 use yunta_protocol::rpc::RpcNotification;
 use yunta_protocol::views::{
@@ -49,7 +49,8 @@ use yunta_protocol::views::{
 
 use crate::workspace::{
     read_only_role_notice, ConfigScope, ConfigScopeEditorState, ConnectionState, DaemonOption,
-    DesktopStore, FactorySection, OperationalState, StatusNotice, TabKind, WorkflowEditorState,
+    DesktopStore, FactorySection, OperationalState, ProviderProbe, StatusNotice, TabKind,
+    WorkflowEditorState,
 };
 #[cfg(unix)]
 use crate::workspace::{FocusedPane, TerminalLaunchRequest};
@@ -5460,6 +5461,60 @@ impl DaemonConnection {
                             None => s.global_packs.clear(),
                         }
                     }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// Probes how `provider` would launch on the daemon's machine (`provider.probe`) and keeps the
+    /// typed answer for the provider's card; no turn is sent.
+    pub fn probe_provider(&self, provider: String, cx: &mut Context<Self>) {
+        let transport = Arc::clone(&self.transport);
+        let runtime = self.runtime.clone();
+        let epoch_ref = Arc::clone(&self.epoch);
+        let req_epoch = epoch_ref.load(Ordering::Acquire);
+        let store = self.store.clone();
+        store.update(cx, |s, cx| {
+            s.provider_probes
+                .insert(provider.clone(), ProviderProbe::Running);
+            cx.notify();
+        });
+        let params = json!(ProviderProbeParams {
+            provider: provider.clone(),
+            project: None,
+            loads: None,
+            turn: false,
+        });
+        cx.spawn(async move |_entity, cx| {
+            let res = runtime
+                .spawn(async move {
+                    transport
+                        .invoke(Method::ProviderProbe, params)
+                        .await
+                        .and_then(|val| {
+                            serde_json::from_value::<ProviderProbeResult>(val).map_err(|e| {
+                                ProtocolError::new(
+                                    ErrorCode::Internal,
+                                    Some("decode"),
+                                    e.to_string(),
+                                )
+                            })
+                        })
+                })
+                .await;
+            if epoch_ref.load(Ordering::Acquire) != req_epoch {
+                return;
+            }
+            let probe = match res {
+                Ok(Ok(result)) => ProviderProbe::Answered(Box::new(result)),
+                Ok(Err(err)) => ProviderProbe::Failed(err.fix),
+                Err(join) => ProviderProbe::Failed(join.to_string()),
+            };
+            cx.update(|cx: &mut App| {
+                store.update(cx, |s, cx| {
+                    s.provider_probes.insert(provider, probe);
                     cx.notify();
                 });
             });

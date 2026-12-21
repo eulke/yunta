@@ -407,8 +407,18 @@ nodes:
         }
 
         let forge = Arc::new(InMemoryForge::new());
-        let engine =
-            Arc::new(Engine::open(proj.clone(), person, data, forge, fixed_clock(), true).unwrap());
+        let engine = Arc::new(
+            Engine::open(
+                proj.clone(),
+                person,
+                data,
+                forge,
+                fixed_clock(),
+                true,
+                yunta_testkit::host::host_paths(root.join("home")),
+            )
+            .unwrap(),
+        );
         engine.set_provider_factory(
             yunta_testkit::agent_double::ProtocolTestProvider::auto_fulfill_factory(),
         );
@@ -1139,8 +1149,18 @@ fi
         }
 
         let forge = Arc::new(InMemoryForge::new());
-        let engine =
-            Arc::new(Engine::open(proj.clone(), person, data, forge, fixed_clock(), true).unwrap());
+        let engine = Arc::new(
+            Engine::open(
+                proj.clone(),
+                person,
+                data,
+                forge,
+                fixed_clock(),
+                true,
+                yunta_testkit::host::host_paths(tmp.path().join("home")),
+            )
+            .unwrap(),
+        );
         let trace = yunta_testkit::agent_double::TestProviderTrace::new();
         engine.set_provider_factory(yunta_testkit::agent_double::ProtocolTestProvider::factory(
             yunta_testkit::agent_double::ProtocolTestMode::AskQuestions,
@@ -1295,8 +1315,18 @@ fi
         }
 
         let forge = Arc::new(InMemoryForge::new());
-        let engine =
-            Arc::new(Engine::open(proj.clone(), person, data, forge, fixed_clock(), true).unwrap());
+        let engine = Arc::new(
+            Engine::open(
+                proj.clone(),
+                person,
+                data,
+                forge,
+                fixed_clock(),
+                true,
+                yunta_testkit::host::host_paths(tmp.path().join("home")),
+            )
+            .unwrap(),
+        );
         let trace = yunta_testkit::agent_double::TestProviderTrace::new();
         engine.set_provider_factory(yunta_testkit::agent_double::ProtocolTestProvider::factory(
             yunta_testkit::agent_double::ProtocolTestMode::WaitForSteerOrInterrupt,
@@ -1666,10 +1696,13 @@ nodes:
                 forge,
                 fixed_clock(),
                 true,
+                yunta_sandbox::host_paths::HostPaths {
+                    path_var: format!("{}:/usr/bin:/bin", fake_bin.display()),
+                    ..yunta_testkit::host::host_paths(tmp.path().join("home"))
+                },
             )
             .unwrap(),
         );
-        engine.set_provider_search_path(fake_bin.to_string_lossy().to_string());
         engine.set_provider_factory(
             yunta_testkit::agent_double::ProtocolTestProvider::auto_fulfill_with_resolved_model_factory(
                 RESOLVED_MODEL,

@@ -26,7 +26,7 @@ use yunta_domain::policy::{OrgPolicy, SignedPolicyBundle};
 use crate::error::ErrorCode;
 use crate::views::{
     ConfigGetResult, DaemonStatusView, DecisionSummaryView, DecisionView, ExpectedRevision,
-    PackSummary, Page, PreflightReport, ProjectInitView, ProviderModelCatalogView,
+    LaunchIssueView, PackSummary, Page, PreflightReport, ProjectInitView, ProviderModelCatalogView,
     ProviderStatusView, RunView, StatsView, SubscriptionEvent, VerifyReport, WorkflowCheckView,
     WorkflowGraphView, WorkflowPlace, WorkflowSourceView, WorkflowSummaryView,
     SUBSCRIPTION_EVENT_METHOD,
@@ -1454,31 +1454,336 @@ pub struct ProviderProbeParams {
     pub provider: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
-    /// Optional load mode override (`"run"` or `"person"`).
+    /// The `loads:` the probe launches with in place of the run's default; a remote caller never
+    /// gets `person`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub loads: Option<String>,
+    pub loads: Option<yunta_domain::config::LoadsPolicy>,
+    /// Sends one turn to the CLI, which spends tokens. Without it no turn is sent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub turn: bool,
 }
 
-/// One structured readiness check inside [`ProviderProbeResult`].
+/// What `provider.probe` found: how the provider would launch on this machine, what the machine
+/// imposes, and the proof of each step. Every surface paints this value as it is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct ProviderProbeCheck {
+pub struct ProviderProbeResult {
+    /// The canonical provider id.
+    pub provider: String,
+    pub cli: ProbeCli,
+    /// What this machine's managed settings impose; `None` when the catalog names none for the
+    /// CLI or the machine has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<ProbeMachine>,
+    pub plan: ProbePlan,
+    /// Each step in the order it ran.
+    pub proof: Vec<ProbeStep>,
+    /// The plan's problems plus the failed steps; the provider is ready when there are none.
+    pub problems: usize,
+    /// `Ready.` or `Not ready: N problems.`
+    pub verdict: String,
+}
+
+impl ProviderProbeResult {
+    /// Whether the provider is ready to launch on this machine.
+    #[must_use]
+    pub const fn ready(&self) -> bool {
+        self.problems == 0
+    }
+
+    /// The rows a provider screen paints for this result, in order: the CLI, what the machine
+    /// imposes, the plan part by part, the proof step by step and the verdict.
+    #[must_use]
+    pub fn rows(&self) -> Vec<ProbeRow> {
+        use ProbeRowTone::{Body, Heading, Muted, Problem, Ready, Warning};
+
+        let mut rows = Vec::new();
+        let cli = [
+            Some(self.cli.name.as_str()),
+            self.cli.version.as_deref(),
+            self.cli.path.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("  ");
+        rows.push(ProbeRow::plain(cli, Heading));
+        if let Some(machine) = &self.machine {
+            rows.push(ProbeRow::plain("This machine".to_string(), Heading));
+            for file in &machine.files {
+                rows.push(ProbeRow::plain(format!("  managed settings  {file}"), Body));
+            }
+            for setting in &machine.settings {
+                let value = setting.value.as_deref().unwrap_or("set, not shown");
+                rows.push(ProbeRow::plain(format!("  {}  {value}", setting.key), Body));
+            }
+            for unreadable in &machine.unreadable {
+                rows.push(ProbeRow::plain(
+                    format!("  unreadable  {unreadable}"),
+                    Warning,
+                ));
+            }
+            rows.push(ProbeRow::plain(format!("  {}", machine.note), Muted));
+        }
+        rows.push(ProbeRow::plain(
+            format!("Plan (loads: {})", self.plan.loads.as_str()),
+            Heading,
+        ));
+        for line in &self.plan.lines {
+            let part = line.part.as_str();
+            match &line.problem {
+                Some(problem) => {
+                    rows.push(ProbeRow::marked(
+                        format!("  {part:<10}  "),
+                        ProbeStepState::Failed,
+                        problem.message.clone(),
+                        Problem,
+                    ));
+                    rows.push(ProbeRow::plain(
+                        format!("  {:<10}  fix: {}", "", problem.fix),
+                        Muted,
+                    ));
+                }
+                None => {
+                    let detail = line
+                        .detail
+                        .as_deref()
+                        .map_or_else(String::new, |d| format!("  {d}"));
+                    rows.push(ProbeRow::plain(
+                        format!("  {part:<10}  {}{detail}", line.text),
+                        Body,
+                    ));
+                }
+            }
+        }
+        if !self.proof.is_empty() {
+            rows.push(ProbeRow::plain("Proof".to_string(), Heading));
+            for step in &self.proof {
+                let tone = match step.state {
+                    ProbeStepState::Passed => Ready,
+                    ProbeStepState::Failed => Problem,
+                    ProbeStepState::NotRun => Muted,
+                };
+                rows.push(ProbeRow::marked(
+                    "  ".to_string(),
+                    step.state,
+                    step.text.clone(),
+                    tone,
+                ));
+                for seen in &step.seen {
+                    rows.push(ProbeRow::plain(format!("      {seen}"), Muted));
+                }
+                if let Some(fix) = &step.fix {
+                    rows.push(ProbeRow::plain(format!("      fix: {fix}"), Muted));
+                }
+            }
+        }
+        let verdict_tone = if self.ready() { Ready } else { Problem };
+        rows.push(ProbeRow::plain(self.verdict.clone(), verdict_tone));
+        rows
+    }
+}
+
+/// One row of a probe result as every provider screen paints it, from
+/// [`ProviderProbeResult::rows`].
+/// Not a render block: a surface maps `tone` to its own style and writes a marked row's step
+/// state in its own glyph.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeRow {
+    /// The row's words, or a marked row's words before its mark.
+    lead: String,
+    /// The step state a surface writes as a glyph after `lead`, then a space and `rest`.
+    mark: Option<ProbeStepState>,
+    rest: String,
+    pub tone: ProbeRowTone,
+}
+
+impl ProbeRow {
+    fn plain(text: String, tone: ProbeRowTone) -> Self {
+        Self {
+            lead: text,
+            mark: None,
+            rest: String::new(),
+            tone,
+        }
+    }
+
+    fn marked(lead: String, mark: ProbeStepState, rest: String, tone: ProbeRowTone) -> Self {
+        Self {
+            lead,
+            mark: Some(mark),
+            rest,
+            tone,
+        }
+    }
+
+    /// The row's words, with its mark written as `glyph` spells the step state.
+    #[must_use]
+    pub fn text<G: std::fmt::Display>(&self, glyph: impl FnOnce(ProbeStepState) -> G) -> String {
+        match self.mark {
+            Some(state) => format!("{}{} {}", self.lead, glyph(state), self.rest),
+            None => self.lead.clone(),
+        }
+    }
+}
+
+/// How a [`ProbeRow`] is painted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeRowTone {
+    /// The CLI and each section's title.
+    Heading,
+    /// A fact of the machine or the plan.
+    Body,
+    /// A managed settings file that could not be read.
+    Warning,
+    /// A part of the plan that stops the launch, a failed step, or a verdict that is not ready.
+    Problem,
+    /// A note, a fix, what a step saw, or a step that did not run.
+    Muted,
+    /// A step that passed, or a ready verdict.
+    Ready,
+}
+
+/// The verdict of a provider with `problems` problems, as the probe and `yunta doctor` say it:
+/// `Ready.` or `Not ready: N problems.`
+#[must_use]
+pub fn readiness_verdict(problems: usize) -> String {
+    match problems {
+        0 => "Ready.".to_string(),
+        1 => "Not ready: 1 problem.".to_string(),
+        n => format!("Not ready: {n} problems."),
+    }
+}
+
+/// The CLI as the person would write it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProbeCli {
+    /// The binary's name.
     pub name: String,
-    pub ok: bool,
-    pub detail: String,
+    /// The version the CLI printed when it started; `None` when it did not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Where the binary is, with the home written as `~`; `None` for a remote reader or when the
+    /// binary is not found.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+/// What this machine's administrator imposes on the CLI through its managed settings, read for
+/// display. The CLI applies them above anything Yunta passes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProbeMachine {
+    /// The managed settings files read, in the order the CLI merges them; empty for a remote
+    /// reader.
+    pub files: Vec<String>,
+    /// Each value that changes a launch.
+    pub settings: Vec<ProbeSetting>,
+    /// Each managed settings file that exists and could not be read, with why; a remote reader
+    /// gets the reason without the path. What it imposes is unknown.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreadable: Vec<String>,
+    /// Who applies these and above what.
+    pub note: String,
+}
+
+/// One value a managed settings file sets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProbeSetting {
+    /// The key as the CLI spells it.
+    pub key: String,
+    /// The value as the file writes it; `None` for a credential, which is never shown, and for a
+    /// remote reader.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+}
+
+/// The launch the configuration resolves to on this machine, part by part.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProbePlan {
+    pub loads: yunta_domain::config::LoadsPolicy,
+    /// Each part of the launch, or the issue that stops it, in the order a screen shows them.
+    pub lines: Vec<ProbePlanLine>,
+}
+
+/// One part of the launch: its words, or the issue that stops it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProbePlanLine {
+    pub part: yunta_domain::launch::LaunchPart,
+    /// The part in words; for a problem, the issue's message.
+    pub text: String,
+    /// What this machine adds to the words: a path, the hosts, the CLI's flags.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// The issue that stops this part, written for the reader.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<LaunchIssueView>,
+}
+
+/// One step of the proof.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProbeStep {
+    pub step: ProbeStepKind,
+    pub state: ProbeStepState,
+    /// What the step proved, what failed, or why it did not run.
+    pub text: String,
+    /// What was seen, one line each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub seen: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fix: Option<String>,
 }
 
-/// Structured result of a confined zero-token `provider.probe` readiness check.
+/// The steps a probe proves, in the order it runs them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct ProviderProbeResult {
-    pub provider: String,
-    pub canonical_provider: String,
-    pub kind: String,
-    pub loads: String,
-    pub sandbox_backend: String,
-    pub ok: bool,
-    pub checks: Vec<ProviderProbeCheck>,
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ProbeStepKind {
+    /// The CLI starts inside the sandbox.
+    Starts,
+    /// The login the plan names is found.
+    Login,
+    /// The credential helper the machine's managed settings name works inside the sandbox.
+    Helper,
+    /// The CLI answers its protocol's handshake.
+    Handshake,
+    /// A host the launch reaches answers through the session's exit with a trusted certificate.
+    Host { host: String },
+    /// One turn, sent only when asked.
+    Turn,
+}
+
+impl ProbeStepKind {
+    /// The step's name as its `kind` tag spells it.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Starts => "starts",
+            Self::Login => "login",
+            Self::Helper => "helper",
+            Self::Handshake => "handshake",
+            Self::Host { .. } => "host",
+            Self::Turn => "turn",
+        }
+    }
+}
+
+/// How a probe step ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ProbeStepState {
+    Passed,
+    Failed,
+    NotRun,
+}
+
+impl ProbeStepState {
+    /// The state as its wire value spells it.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Passed => "passed",
+            Self::Failed => "failed",
+            Self::NotRun => "not_run",
+        }
+    }
 }
 
 /// Empty parameter object for parameterless methods.

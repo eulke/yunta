@@ -63,7 +63,7 @@ use yunta_protocol::methods::{
 };
 use yunta_protocol::rpc::{RpcNotification, RpcRequest, RpcResponse};
 use yunta_protocol::views::{
-    AppliedMigrationView, ConfigSourceView, DaemonStatusView, ExpectedRevision,
+    daemon_notices, AppliedMigrationView, ConfigSourceView, DaemonStatusView, ExpectedRevision,
     MigrationApplyParams, MigrationApplyResult, MigrationDomain, MigrationPlanParams,
     MigrationPlanView, MigrationRisk, MigrationSeverity, Page, PendingMigrationView,
     PreflightIssue, PreflightIssueKind, RunChange, VoiceMessage, WorkflowCheckView,
@@ -308,6 +308,9 @@ pub struct Dispatcher {
     default_engine_stale: AtomicBool,
     last_forge_poll_ms: Mutex<BTreeMap<String, i64>>,
     daemon_log: Mutex<Vec<String>>,
+    /// The trust store the daemon's own clients use, recorded when its background workers start
+    /// with it; the system's roots alone until then.
+    daemon_trust: Mutex<yunta_engine::trust::DaemonCaBundle>,
     secrets: Arc<Mutex<SecretRedactorCache>>,
     config_write_locks: Mutex<BTreeMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
     workflow_draft_locks: WorkflowDraftLocks,
@@ -378,7 +381,7 @@ impl Dispatcher {
         shared: Arc<SharedDaemonState>,
     ) -> Result<Self, ProtocolError> {
         let store = engine.store_arc();
-        store.set_pg_dump_executor(pg_dump_executor());
+        store.set_pg_dump_executor(pg_dump_executor(engine.host_paths().path_var.clone()));
         policy.attach_store(Arc::clone(&store))?;
         engine.set_active_policy(policy.active_policy());
 
@@ -581,15 +584,7 @@ impl Dispatcher {
             // best-effort: stale crash-recovery sweep ignores unreadable entries.
             let _ = yunta_sandbox::bwrap::sweep_stale_markers(engine.data_dir());
         }
-        // Sweep any leftover `claude-gateway-settings.json` files under `<data_dir>/r` across
-        // all Unix platforms so an abrupt crash never leaves session gateway settings on disk.
-        #[cfg(unix)]
-        {
-            yunta_providers::claude::sweep_stale_claude_gateway_settings(engine.data_dir());
-        }
-        // Recover any unsynced rotating Codex OAuth pools and unlink orphaned static bucket
-        // auth copies before RPC listeners bind (strictly non-blocking single try_lock per file).
-        yunta_engine::exec_loop::codex_home::recover_unsynced_codex_auth_pools(engine.data_dir());
+        yunta_providers::launch::remove_private_files_left_by_a_crash(engine.data_dir());
         // Warm the process-wide sandbox backend probe once at dispatcher startup so the
         // first `daemon.status` RPC never blocks an async worker spawning OS probe commands.
         // best-effort: report unavailability lazily on preflight/status if the host cannot sandbox.
@@ -621,6 +616,7 @@ impl Dispatcher {
             default_engine_stale: AtomicBool::new(false),
             last_forge_poll_ms: Mutex::new(BTreeMap::new()),
             daemon_log: Mutex::new(Vec::new()),
+            daemon_trust: Mutex::new(yunta_engine::trust::DaemonCaBundle::default()),
             secrets,
             config_write_locks: Mutex::new(BTreeMap::new()),
             workflow_draft_locks: Mutex::new(BTreeMap::new()),
@@ -683,9 +679,10 @@ impl Dispatcher {
     }
 
     /// Attaches the live model-gateway session token hook to the engine using `server_base_url`
-    /// (for example `https://yunta.internal:8443`). When the included model gateway is enabled and
-    /// its configured upstream path matches the session's provider protocol, every newly opened
-    /// session receives a short-lived RFC 7515 EdDSA JWT run token scoped to the run.
+    /// (for example `https://yunta.internal:8443`). When the included model gateway is enabled,
+    /// the engine learns its URL and the model API its upstream speaks, and the launch value
+    /// decides from the provider catalog which CLIs it serves; every session it serves receives a
+    /// short-lived RFC 7515 EdDSA JWT run token scoped to the run.
     pub fn attach_gateway_session_hook(&self, server_base_url: String) {
         /// Minimum gateway session JWT lifetime (1 hour in milliseconds).
         const MIN_GATEWAY_SESSION_TOKEN_TTL_MS: i64 = 60 * 60 * 1_000;
@@ -699,19 +696,20 @@ impl Dispatcher {
         let gw_base = format!("{}/gateway", server_base_url.trim_end_matches('/'));
         let gateway_info = Arc::clone(&self.gateway);
         let gw_base_info = gw_base.clone();
-        self.engine
-            .set_builtin_gateway_info_hook(Arc::new(move |provider_kind| {
-                let cfg = gateway_info.snapshot();
-                if cfg.enabled && cfg.serves_provider_kind(provider_kind) {
-                    Some(gw_base_info.clone())
-                } else {
-                    None
-                }
-            }));
+        self.engine.set_builtin_gateway_info_hook(Arc::new(move || {
+            let cfg = gateway_info.snapshot();
+            if !cfg.enabled {
+                return None;
+            }
+            Some(yunta_providers::launch::BuiltinGateway {
+                url: gw_base_info.clone(),
+                api: cfg.api()?,
+            })
+        }));
         self.engine.set_gateway_token_hook(Arc::new(
-            move |run_id, _session_id, project_id, actor_id, provider_kind, max_tokens, ttl_ms| {
+            move |run_id, _session_id, project_id, actor_id, max_tokens, ttl_ms| {
                 let cfg = gateway.snapshot();
-                if !cfg.enabled || !cfg.serves_provider_kind(provider_kind) {
+                if !cfg.enabled {
                     return None;
                 }
                 let allowed_models = policy
@@ -1556,8 +1554,11 @@ impl Dispatcher {
         raw: &str,
     ) -> Result<LocalProjectContext, ProtocolError> {
         let canon = validate_local_project_root_path(raw)?;
-        if yunta_engine::workflows::is_unsafe_implicit_init_root(&canon, self.engine.person_root())
-        {
+        if yunta_engine::workflows::is_unsafe_implicit_init_root(
+            &canon,
+            self.engine.person_root(),
+            &self.engine.host_paths().home,
+        ) {
             return Ok(LocalProjectContext::Unregistered(canon));
         }
         if yunta_engine::workflows::is_git_toplevel(&canon)
@@ -1598,6 +1599,7 @@ impl Dispatcher {
             && !yunta_engine::workflows::is_unsafe_implicit_init_root(
                 self.engine.project_root(),
                 self.engine.person_root(),
+                &self.engine.host_paths().home,
             )
         {
             self.default_engine_stale.store(true, Ordering::Release);
@@ -1618,6 +1620,7 @@ impl Dispatcher {
         if !yunta_engine::workflows::is_unsafe_implicit_init_root(
             self.engine.project_root(),
             self.engine.person_root(),
+            &self.engine.host_paths().home,
         ) {
             self.default_engine_stale.store(true, Ordering::Release);
         }
@@ -1953,6 +1956,7 @@ impl Dispatcher {
                                 yunta_engine::engine::load_effective_config(
                                     root,
                                     self.engine.person_root(),
+                                    &self.engine.host_paths().home,
                                 )
                                 .run
                                 .merge_queue
@@ -2075,6 +2079,7 @@ impl Dispatcher {
                 if yunta_engine::workflows::is_unsafe_implicit_init_root(
                     path_ref,
                     self.engine.person_root(),
+                    &self.engine.host_paths().home,
                 ) {
                     return Err(ProtocolError::refused(
                         "unsafe_project_root",
@@ -2527,12 +2532,9 @@ impl Dispatcher {
                     false,
                     "preflight run in project",
                 )?;
-                let mut report = target_engine.preflight_for_caller_with_mode(
-                    &p.run,
-                    p.mode,
-                    !auth.remote,
-                    auth.remote,
-                )?;
+                let mut report = target_engine
+                    .preflight_dialing_gateways(&p.run, p.mode, !auth.remote, auth.remote)
+                    .await?;
                 let has_config_blocker = report.issues.iter().any(|i| {
                     matches!(
                         i.kind,
@@ -2560,8 +2562,12 @@ impl Dispatcher {
                         now_epoch_ms(),
                     ) {
                         let rule = err.rule.unwrap_or_else(|| "policy".to_string());
-                        let already_reported = report.issues.iter().any(|i| {
-                            matches!(&i.kind, PreflightIssueKind::PolicyDenied { rule: r } if r == &rule)
+                        // A provider the policy refuses is reported already as that provider's
+                        // launch issue, under the same code.
+                        let already_reported = report.issues.iter().any(|i| match &i.kind {
+                            PreflightIssueKind::PolicyDenied { rule: r } => r == &rule,
+                            PreflightIssueKind::Provider { issue, .. } => issue == &rule,
+                            _ => false,
                         });
                         if !already_reported {
                             report.errors.push(format!("[{rule}] {}", err.fix));
@@ -2574,45 +2580,6 @@ impl Dispatcher {
                             });
                         }
                         report.ok = false;
-                    }
-                    let probe_runners: Vec<yunta_domain::id::RunnerName> = runners
-                        .as_deref()
-                        .unwrap_or(&[])
-                        .iter()
-                        .filter_map(|s| yunta_domain::id::RunnerName::parse(s).ok())
-                        .collect();
-                    let builtin_hook = target_engine.builtin_gateway_info_hook();
-                    let effective_pol = self
-                        .policy
-                        .active_policy()
-                        .or_else(|| target_engine.active_policy());
-                    let gw_issues = yunta_engine::exec_loop::gateway::probe_preflight_gateways(
-                        &cfg,
-                        &probe_runners,
-                        effective_pol.as_ref(),
-                        &target_engine.all_denied_loopback_ports(),
-                        builtin_hook.as_deref(),
-                        target_engine.is_external_sandbox(),
-                        auth.remote,
-                    )
-                    .await;
-                    for issue in gw_issues {
-                        let dup = report
-                            .issues
-                            .iter()
-                            .any(|existing| existing.kind == issue.kind);
-                        if !dup {
-                            let code = match &issue.kind {
-                                PreflightIssueKind::PolicyDenied { rule } => rule.as_str(),
-                                PreflightIssueKind::GatewayUnavailable { .. } => {
-                                    "gateway_unavailable"
-                                }
-                                _ => "gateway",
-                            };
-                            report.errors.push(format!("[{code}] {}", issue.message));
-                            report.issues.push(issue);
-                            report.ok = false;
-                        }
                     }
                 }
                 to_val(report)
@@ -2904,13 +2871,7 @@ impl Dispatcher {
                     eng.events_for_run_page(&p.run_id, after_seq, p.limit)?;
                 if auth.remote {
                     for ev in &mut items {
-                        if let yunta_domain::event::EventBody::SessionOpened {
-                            gateway: Some(label),
-                            ..
-                        } = &mut ev.body
-                        {
-                            *label = redact_session_gateway_label_for_remote(label);
-                        }
+                        ev.body.redact_launch_for_remote();
                     }
                 }
                 let next_cursor = if has_more {
@@ -2929,7 +2890,7 @@ impl Dispatcher {
                 )?;
                 let mut receipt = eng.get_receipt(&p.run_id)?;
                 if auth.remote {
-                    redact_receipt_gateways_for_remote(&mut receipt);
+                    redact_receipt_launches_for_remote(&mut receipt);
                 }
                 to_val(receipt)
             }
@@ -2964,7 +2925,7 @@ impl Dispatcher {
                 let mut report = eng.verify_run(&p.run_id)?;
                 if auth.remote {
                     if let Some(ref mut receipt) = report.receipt {
-                        redact_receipt_gateways_for_remote(receipt);
+                        redact_receipt_launches_for_remote(receipt);
                     }
                 }
                 to_val(report)
@@ -3010,7 +2971,7 @@ impl Dispatcher {
                     &p.run_id,
                     "read decision for run",
                 )?;
-                to_val(eng.get_decision(&p.run_id, &p.decision_id)?)
+                to_val(eng.get_decision_for_reader(&p.run_id, &p.decision_id, auth.remote)?)
             }
             "decision.note" => {
                 let req_note: DecisionNoteRequest = parse_params(params)?;
@@ -3061,7 +3022,7 @@ impl Dispatcher {
                         if let Ok(run) = eng.get_run(&first.run_id) {
                             self.publish_decisions_change(&run);
                         }
-                        to_val(dec)
+                        to_val(decision_for_reader(&eng, dec, auth.remote)?)
                     }
                     DecisionNoteRequest::Single(p) => {
                         let (effective_actor, _, replay) = self.prepare_delegated_bridge_actor(
@@ -3083,7 +3044,7 @@ impl Dispatcher {
                         if let Ok(run) = eng.get_run(&p.run_id) {
                             self.publish_decisions_change(&run);
                         }
-                        to_val(dec)
+                        to_val(decision_for_reader(&eng, dec, auth.remote)?)
                     }
                 }
             }
@@ -3807,48 +3768,25 @@ impl Dispatcher {
                 let allow_live_probe = !auth.remote
                     || (auth.role == yunta_protocol::methods::Role::Admin
                         && auth.project.is_none());
-                let gw_cfg = self.gateway.snapshot();
-                let gateway_host = if gw_cfg.enabled && gw_cfg.serves_provider_kind("codex") {
-                    extract_endpoint_host(&gw_cfg.upstream_endpoint)
-                } else {
-                    None
-                };
                 let (_, target_engine) =
                     self.resolve_request_project_or_default_engine(auth, local_ctx)?;
                 let catalogs = target_engine
-                    .discover_provider_models(allow_live_probe, auth.remote, gateway_host)
+                    .discover_provider_models(allow_live_probe, auth.remote)
                     .await;
                 to_val(catalogs)
             }
             "provider.probe" => {
                 let p: yunta_protocol::methods::ProviderProbeParams = parse_params(params)?;
-                let loads_override = match p.loads.as_deref().map(str::trim) {
-                    None => {
-                        if auth.remote {
-                            Some(yunta_domain::config::LoadsPolicy::Run)
-                        } else {
-                            None
-                        }
-                    }
-                    Some("run") => Some(yunta_domain::config::LoadsPolicy::Run),
-                    Some("person") => {
-                        if auth.remote {
-                            return Err(ProtocolError::new(
-                                ErrorCode::Forbidden,
-                                Some("remote_loads_person_forbidden"),
-                                "remote servers forbid `loads: person` provider probes",
-                            ));
-                        }
-                        Some(yunta_domain::config::LoadsPolicy::Person)
-                    }
-                    Some(other) => {
-                        return Err(ProtocolError::invalid(
-                            "invalid_loads",
-                            format!(
-                                "unsupported `loads` value `{other}`; expected `run` or `person`"
-                            ),
+                let loads = match (p.loads, auth.remote) {
+                    (Some(yunta_domain::config::LoadsPolicy::Person), true) => {
+                        return Err(ProtocolError::new(
+                            ErrorCode::Forbidden,
+                            Some("remote_loads_person_forbidden"),
+                            "remote servers forbid `loads: person` provider probes",
                         ));
                     }
+                    (None, true) => Some(yunta_domain::config::LoadsPolicy::Run),
+                    (loads, _) => loads,
                 };
                 let (include_project, target_engine) = if p.project.is_some() {
                     let (_, eng) = self.resolve_project_override_engine(
@@ -3868,21 +3806,16 @@ impl Dispatcher {
                     now_epoch_ms(),
                 )?;
                 let mut res = target_engine
-                    .probe_provider(
-                        &p.provider,
-                        loads_override,
+                    .probe_provider(&yunta_engine::provider_probe::ProbeRequest {
+                        provider: &p.provider,
+                        loads,
+                        turn: p.turn,
                         include_project,
-                        !auth.remote,
-                        auth.remote,
-                    )
+                        allow_person: !auth.remote,
+                        remote: auth.remote,
+                    })
                     .await?;
-                let redactor = self.redactor();
-                for check in &mut res.checks {
-                    check.detail = redactor.redact(&check.detail);
-                    if let Some(ref mut fix) = check.fix {
-                        *fix = redactor.redact(fix);
-                    }
-                }
+                yunta_engine::provider_probe::redact_probe_result(&mut res, &self.redactor());
                 to_val(res)
             }
             "config.get" => {
@@ -3914,6 +3847,7 @@ impl Dispatcher {
                             if yunta_engine::workflows::is_unsafe_implicit_init_root(
                                 target_engine.project_root(),
                                 target_engine.person_root(),
+                                &target_engine.host_paths().home,
                             ) {
                                 return to_val(ConfigSourceView {
                                     scope: scope_name,
@@ -4129,161 +4063,47 @@ impl Dispatcher {
                             });
                         }
                     }
-                    if let Err(err) = yunta_engine::trust::load_ca_bundle(
-                        &report.effective.host,
-                        &yunta_engine::exec_loop::confinement::host_home_dir(),
-                        target_engine.data_dir(),
-                        &[target_engine.project_root()],
-                    ) {
-                        let err = yunta_engine::trust::ca_bundle_refusal(&err, auth.remote);
-                        diagnostics.push(WorkflowDiagnosticView {
-                            rule: err
-                                .rule
-                                .unwrap_or_else(|| "network_ca_bundle_invalid".to_string()),
-                            message: err.fix,
-                            fix: if auth.remote {
-                                "contact a server administrator to repair `network.ca_bundle`"
-                                    .to_string()
-                            } else {
-                                "fix `network.ca_bundle` in machine, organization, or person config"
-                                    .to_string()
-                            },
-                            line: None,
-                            column: None,
-                            length: None,
-                        });
-                    }
-                    // Detect blocking `permissions.read.deny` and escaping protected symlink
-                    // conflicts across configured runner providers (or default provider if empty).
+                    // What stops a session of each configured provider and an edit to a
+                    // configuration layer fixes, from the launch value a session builds, each
+                    // issue once with its own code, message and fix: the trust store's among
+                    // them. What the machine lacks is the preflight's and `provider.status`'s.
                     {
-                        let cfg_for_conf = (*report.effective).clone();
-                        let data_dir_for_conf = target_engine.data_dir().to_path_buf();
-                        let path_var_for_conf = target_engine.effective_provider_search_path();
-                        let builtin_gws = target_engine.builtin_gateway_map();
+                        let effective = (*report.effective).clone();
+                        let check_engine = Arc::clone(&target_engine);
                         let is_remote = auth.remote;
-                        let mut providers_to_check: Vec<(
-                            String,
-                            Option<yunta_domain::config::ProviderConfig>,
-                        )> = Vec::new();
-                        let mut seen_pids: BTreeSet<String> = BTreeSet::new();
-                        let mut push_pid = |pid_str: &str| {
-                            if let Ok(pid) = yunta_domain::id::ProviderId::parse(pid_str) {
-                                if let Ok(Some((cid, pcfg))) =
-                                    cfg_for_conf.host.resolve_provider_config(&pid)
-                                {
-                                    if seen_pids.insert(cid.to_string()) {
-                                        providers_to_check
-                                            .push((cid.to_string(), Some(pcfg.clone())));
-                                    }
-                                    return;
-                                }
-                            }
-                            if seen_pids.insert(pid_str.to_string()) {
-                                providers_to_check.push((pid_str.to_string(), None));
-                            }
-                        };
-                        if cfg_for_conf.run.runners.is_empty() {
-                            push_pid(yunta_domain::config::KnownCli::DEFAULT.profile().id);
-                            for pid in cfg_for_conf.host.providers.keys() {
-                                push_pid(pid.as_str());
-                            }
-                        } else {
-                            let mut queue: std::collections::VecDeque<
-                                yunta_domain::id::RunnerName,
-                            > = cfg_for_conf.run.runners.keys().cloned().collect();
-                            let mut seen_rns = BTreeSet::new();
-                            while let Some(rn) = queue.pop_front() {
-                                if !seen_rns.insert(rn.clone()) {
-                                    continue;
-                                }
-                                if let Some(rc) = cfg_for_conf.run.runners.get(&rn) {
-                                    for fb in &rc.fallback {
-                                        queue.push_back(fb.clone());
-                                    }
-                                    push_pid(rc.provider.as_str());
-                                }
-                            }
-                        }
-                        if let Ok(conflicts) = tokio::task::spawn_blocking(move || {
-                            let host_home = yunta_engine::exec_loop::confinement::host_home_dir();
-                            yunta_engine::exec_loop::confinement::check_provider_confinement_conflicts(
-                                &cfg_for_conf,
-                                &providers_to_check,
-                                &host_home,
-                                &data_dir_for_conf,
-                                &path_var_for_conf,
-                                &builtin_gws,
+                        if let Ok(provider_issues) = tokio::task::spawn_blocking(move || {
+                            let check = yunta_engine::launch_check::LaunchCheck::new(
+                                &check_engine,
+                                &effective,
                                 is_remote,
-                                None,
-                            )
+                            );
+                            let mut found = Vec::new();
+                            for provider in
+                                yunta_engine::launch_check::configured_providers(&effective)
+                            {
+                                for issue in check
+                                    .configuration_issues(&provider, effective.run.default_loads)
+                                {
+                                    if !found.contains(&issue) {
+                                        found.push(issue);
+                                    }
+                                }
+                            }
+                            if let Some(issue) = check
+                                .trust_store_issue()
+                                .filter(|issue| !found.contains(issue))
+                            {
+                                found.push(issue);
+                            }
+                            found
                         })
                         .await
                         {
-                            for conflict in conflicts {
+                            for issue in provider_issues {
                                 diagnostics.push(WorkflowDiagnosticView {
-                                    rule: "provider_confinement_conflict".to_string(),
-                                    message: conflict.message,
-                                    fix: if auth.remote {
-                                        "contact a server administrator to resolve the provider confinement conflict"
-                                            .to_string()
-                                    } else {
-                                        conflict.fix
-                                    },
-                                    line: None,
-                                    column: None,
-                                    length: None,
-                                });
-                            }
-                        }
-                    }
-                    // Always run cross-layer gateway validation and active OrgPolicy gateway rules
-                    // in merged-config mode regardless of `p.scope`.
-                    if let Err(issue) = yunta_domain::config::validate_effective_config_gateways(
-                        &report.effective,
-                        None,
-                    ) {
-                        diagnostics.push(WorkflowDiagnosticView {
-                            rule: issue.rule.to_string(),
-                            message: issue.message,
-                            fix: issue.fix,
-                            line: None,
-                            column: None,
-                            length: None,
-                        });
-                    }
-                    if let Some(pol) = self
-                        .policy
-                        .active_policy()
-                        .or_else(|| target_engine.active_policy())
-                    {
-                        for (pid, pcfg) in &report.effective.host.providers {
-                            let Some(ref gw) = pcfg.gateway else {
-                                continue;
-                            };
-                            let parsed = match &gw.url {
-                                yunta_domain::config::GatewayUrl::Literal(raw) => {
-                                    yunta_domain::config::parse_and_validate_gateway_url(
-                                        raw, gw.access,
-                                    )
-                                    .ok()
-                                }
-                                _ => None,
-                            };
-                            if let Err(err) =
-                                yunta_engine::exec_loop::gateway::evaluate_gateway_policy(
-                                    pid.as_str(),
-                                    gw,
-                                    pcfg.source_scope,
-                                    parsed.as_ref(),
-                                    &pol,
-                                    auth.remote,
-                                )
-                            {
-                                diagnostics.push(WorkflowDiagnosticView {
-                                    rule: err.rule.unwrap_or_else(|| "policy_gateway".to_string()),
-                                    message: err.fix,
-                                    fix: "update gateway configuration or contact an organization administrator"
-                                        .to_string(),
+                                    rule: issue.code().to_string(),
+                                    message: issue.message(auth.remote),
+                                    fix: issue.fix(auth.remote),
                                     line: None,
                                     column: None,
                                     length: None,
@@ -4367,6 +4187,7 @@ impl Dispatcher {
                         if yunta_engine::workflows::is_unsafe_implicit_init_root(
                             target_engine.project_root(),
                             target_engine.person_root(),
+                            &target_engine.host_paths().home,
                         ) {
                             return Err(ProtocolError::refused(
                                 "unsafe_project_root",
@@ -4517,8 +4338,12 @@ impl Dispatcher {
                             blocked_ca_vars.join(", ")
                         ));
                     }
-                    warnings.extend(self.engine.codex_auth_pools().diverged_warnings());
                 }
+                let trust = self
+                    .daemon_trust
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .view(auth.remote);
                 to_val(DaemonStatusView {
                     version: env!("CARGO_PKG_VERSION").to_string(),
                     uptime_secs: self.started_at.elapsed().as_secs(),
@@ -4533,7 +4358,9 @@ impl Dispatcher {
                     active_clients,
                     failed_deliveries,
                     maintenance_reason: None,
+                    notices: daemon_notices(&warnings, &trust),
                     warnings,
+                    trust,
                 })
             }
             "migration.plan" => {
@@ -6953,6 +6780,7 @@ impl Dispatcher {
             && !yunta_engine::workflows::is_unsafe_implicit_init_root(
                 engine.project_root(),
                 engine.person_root(),
+                &engine.host_paths().home,
             )
         {
             if let Ok(safe_cfg) = yunta_engine::workflows::ensure_no_symlink_escape_under(
@@ -7476,6 +7304,10 @@ impl Dispatcher {
         ca_bundle: &yunta_engine::trust::DaemonCaBundle,
         schedule_poll: Duration,
     ) -> Result<Vec<tokio::task::JoinHandle<()>>, ProtocolError> {
+        *self
+            .daemon_trust
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = ca_bundle.clone();
         let mut handles = Vec::new();
         let wh_disp = Arc::clone(self);
         let wh_handle = self.outbox.spawn_delivery_worker_with_gate(
@@ -8200,10 +8032,10 @@ impl Dispatcher {
                 }
             }
             Some(LocalProjectContext::Unregistered(canon))
-                if yunta_engine::workflows::is_unsafe_implicit_init_root(
-                    canon,
-                    self.engine.person_root(),
-                ) =>
+                if yunta_engine::workflows::is_unsafe_implicit_init_root(canon,
+self.engine.person_root(),
+&self.engine.host_paths().home,
+) =>
             {
                 Err(ProtocolError::refused(
                     "unsafe_project_root",
@@ -8256,6 +8088,7 @@ impl Dispatcher {
                 if !yunta_engine::workflows::is_unsafe_implicit_init_root(
                     canon,
                     self.engine.person_root(),
+                    &self.engine.host_paths().home,
                 ) && self.is_registered_project_path(canon)? =>
             {
                 let (proj, _) = self.resolve_or_predict_local_project_id(canon)?;
@@ -8279,6 +8112,7 @@ impl Dispatcher {
                     if yunta_engine::workflows::is_unsafe_implicit_init_root(
                         canon,
                         self.engine.person_root(),
+                        &self.engine.host_paths().home,
                     ) || !self.is_registered_project_path(canon)? =>
                 {
                     return Ok((false, self.active_default_engine()));
@@ -9108,11 +8942,6 @@ fn canonical_config_lock_key(path: &Path) -> PathBuf {
         .unwrap_or_else(|| path.to_path_buf())
 }
 
-fn extract_endpoint_host(endpoint: &str) -> Option<String> {
-    let parsed = reqwest::Url::parse(endpoint.trim()).ok()?;
-    parsed.host_str().map(str::to_ascii_lowercase)
-}
-
 fn random_draft_lease_holder_id() -> Result<String, ProtocolError> {
     /// Number of OS CSPRNG entropy bytes (`128` bits) embedded in each draft mutation lease holder ID.
     const DRAFT_LEASE_ENTROPY_BYTES: usize = 16;
@@ -9579,30 +9408,24 @@ fn load_remote_workflow_draft_view_sync(
     }))
 }
 
-/// Hides every session gateway origin from a remote caller.
-fn redact_receipt_gateways_for_remote(receipt: &mut yunta_domain::document::Receipt) {
-    for s in &mut receipt.sessions {
-        if let Some(ref mut label) = s.gateway {
-            *label = redact_session_gateway_label_for_remote(label);
-        }
+/// A decision view as `remote` reads it: a remote reader's view is projected again from events
+/// redacted for a remote reader.
+fn decision_for_reader(
+    eng: &yunta_engine::engine::Engine,
+    view: yunta_protocol::views::DecisionView,
+    remote: bool,
+) -> Result<yunta_protocol::views::DecisionView, ProtocolError> {
+    if remote {
+        eng.get_decision_for_reader(&view.run, &view.id, true)
+    } else {
+        Ok(view)
     }
 }
 
-/// Keeps a session gateway label's name (the provider, or `yunta-server`) and access and drops
-/// its origin. The run froze no gateway configuration, so nothing tells a literal origin from one
-/// a host command resolved.
-fn redact_session_gateway_label_for_remote(label: &str) -> String {
-    let Some((name, rest)) = label.split_once(" (") else {
-        return label.to_string();
-    };
-    let access = rest
-        .trim_end_matches(')')
-        .rsplit_once(", ")
-        .map(|(_, a)| a.trim())
-        .filter(|a| !a.is_empty());
-    match access {
-        Some(a) => format!("{name} ({a})"),
-        None => name.to_string(),
+/// Takes out of a receipt what a remote reader may not see of each session's launch.
+fn redact_receipt_launches_for_remote(receipt: &mut yunta_domain::document::Receipt) {
+    for s in &mut receipt.sessions {
+        s.launch = s.launch.redacted_for_remote();
     }
 }
 
@@ -9651,6 +9474,7 @@ mod outbox_redactor_tests {
                 Arc::new(yunta_forge::port::InMemoryForge::default()),
                 Arc::clone(&clock),
                 false,
+                yunta_testkit::host::host_paths(tmp.path().join("home")),
             )
             .expect("engine_a"),
         );
@@ -9668,6 +9492,7 @@ mod outbox_redactor_tests {
                 Arc::new(yunta_forge::port::InMemoryForge::default()),
                 clock,
                 false,
+                yunta_testkit::host::host_paths(tmp.path().join("home")),
             )
             .expect("peer engine_b"),
         );

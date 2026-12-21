@@ -22,6 +22,8 @@ use yunta_sandbox::env::{
     build_session_env, is_secret_shaped_var, write_session_git_config, SecretRedactor,
     SessionEnvSpec,
 };
+use yunta_sandbox::host_paths::HostPaths;
+use yunta_sandbox::process::ProcessMark;
 use yunta_workspace::git::HermeticGit;
 
 use crate::checkpoint::{build_checkpoint_with_limit, restore_checkpoint};
@@ -29,9 +31,6 @@ use crate::WorkerRunner;
 
 /// Default inline bytes streamed over `worker.voice_stream` per finished step (`8 KiB`).
 const WORKER_VOICE_INLINE_BYTES: usize = 8 * 1024;
-
-/// Default PATH exposed inside confined worker sessions when no custom PATH is specified.
-const DEFAULT_CONFINED_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 
 /// Default memory cap (`4 GiB`) enforced by the worker confinement watchdog when project config sets none.
 const DEFAULT_WORKER_MEMORY_BYTES: u64 = 4 * 1024 * 1024 * 1024;
@@ -58,6 +57,7 @@ pub async fn execute_claimed_run(
     claim: &WorkerClaimResult,
     work_root: Option<&Path>,
     external_sandbox: bool,
+    host_paths: &HostPaths,
     lease_cancel: CancellationToken,
 ) -> Result<WorkerExecutionOutcome, ProtocolError> {
     execute_claimed_run_with_steering(
@@ -65,6 +65,7 @@ pub async fn execute_claimed_run(
         claim,
         work_root,
         external_sandbox,
+        host_paths,
         lease_cancel,
         None,
     )
@@ -73,11 +74,15 @@ pub async fn execute_claimed_run(
 
 /// Executes a claimed run while forwarding any incoming `WorkerControlSignal::Steer`
 /// messages received on `steer_rx` into the confined session's `$YUNTA_STEER_FILE`.
+///
+/// `host_paths` is the account the worker runs as: the confined command's `PATH`, and the home
+/// it cannot read.
 pub async fn execute_claimed_run_with_steering(
     runner: &mut WorkerRunner,
     claim: &WorkerClaimResult,
     work_root: Option<&Path>,
     external_sandbox: bool,
+    host_paths: &HostPaths,
     lease_cancel: CancellationToken,
     steer_rx: Option<tokio::sync::mpsc::UnboundedReceiver<String>>,
 ) -> Result<WorkerExecutionOutcome, ProtocolError> {
@@ -97,7 +102,7 @@ pub async fn execute_claimed_run_with_steering(
     .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
 
     let git_scratch = temp_root.path().join("git-scratch");
-    let git = HermeticGit::new(git_scratch).map_err(ws_err)?;
+    let git = HermeticGit::new(git_scratch, &host_paths.path_var).map_err(ws_err)?;
     let workspace_dir = temp_root.path().join("repo");
 
     // 1. Materialize repository from the Control Plane's read-only git bundle (or initialize empty repo).
@@ -267,15 +272,22 @@ pub async fn execute_claimed_run_with_steering(
         .timeout_secs
         .unwrap_or(DEFAULT_COMMAND_TIMEOUT_SECS)
         .max(1);
+    // The lease's own directory stands for the daemon's data directory: no other worker on
+    // this machine shares it.
+    let process_mark = ProcessMark::new(
+        temp_root.path(),
+        &format!("yunta-worker-{}-e{lease_epoch}", run_id.as_str()),
+    );
     let mut confinement = build_worker_confinement(
         &workspace_dir,
         &session_home,
         &session_tmp,
         &git_cfg,
-        &run_id,
+        &process_mark,
         lease_epoch,
         timeout_secs,
         external_sandbox,
+        host_paths,
     );
     let steer_dir = temp_root.path().join("steer");
     tokio::fs::create_dir_all(&steer_dir)
@@ -313,7 +325,6 @@ pub async fn execute_claimed_run_with_steering(
             }
         })
     });
-    let session_mark = format!("yunta-worker-{}-e{lease_epoch}", run_id.as_str());
     let timeout = Duration::from_secs(timeout_secs);
     let redactor = build_worker_redactor(runner.worker_token(), &[]);
 
@@ -323,7 +334,7 @@ pub async fn execute_claimed_run_with_steering(
         exec_res = run_confined_command(
             &confinement,
             &work_spec.command,
-            &session_mark,
+            &process_mark,
             timeout,
             DEFAULT_TOOL_OUTPUT_INLINE_BYTES,
             &redactor,
@@ -496,23 +507,22 @@ fn build_worker_confinement(
     session_home: &Path,
     session_tmp: &Path,
     git_cfg: &Path,
-    run_id: &RunId,
+    process_mark: &ProcessMark,
     lease_epoch: u64,
     timeout_secs: u64,
     external_sandbox: bool,
+    host_paths: &HostPaths,
 ) -> Confinement {
     let empty = BTreeMap::new();
-    let session_mark = format!("yunta-worker-{}-e{lease_epoch}", run_id.as_str());
     let step_id = format!("worker-e{lease_epoch}");
-    let path_var = std::env::var("PATH").unwrap_or_else(|_| DEFAULT_CONFINED_PATH.to_string());
     let env = build_session_env(&SessionEnvSpec {
         home: session_home,
         tmpdir: session_tmp,
         git_config_global: git_cfg,
-        path_var: &path_var,
+        path_var: &host_paths.path_var,
         user: "yunta-worker",
         shell: "/bin/sh",
-        session_mark: &session_mark,
+        process_mark,
         step_id: Some(&step_id),
         pass_vars: &empty,
         provider_env: &empty,
@@ -626,8 +636,7 @@ fn build_worker_confinement(
     }
 
     let protected: Vec<PathBuf> = protected_set.into_iter().collect();
-    let unreadable = std::env::var_os("HOME")
-        .map(PathBuf::from)
+    let unreadable = Some(host_paths.home.clone())
         .filter(|h| h != session_home && h != workspace_dir)
         .into_iter()
         .collect();
@@ -734,16 +743,19 @@ mod tests {
 
         let git_cfg = tmp.path().join("gitconfig");
         std::fs::write(&git_cfg, "").unwrap();
+        let host_paths = yunta_testkit::host::host_paths(tmp.path().join("host-home"));
         let conf = build_worker_confinement(
             &ws,
             &home,
             &tmpdir,
             &git_cfg,
-            &RunId::example(),
+            &ProcessMark::new(tmp.path(), "worker-test"),
             1,
             300,
             false,
+            &host_paths,
         );
+        assert_eq!(conf.unreadable, vec![host_paths.home.clone()]);
         assert_eq!(conf.limits.memory, Some(ByteSize(512 * 1024 * 1024)));
         assert_eq!(conf.limits.processes, Some(64));
         assert_eq!(conf.limits.wall, Some(DurationSpec(90)));

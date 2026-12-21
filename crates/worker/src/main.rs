@@ -142,6 +142,7 @@ fn main() -> ExitCode {
         poll_interval: Duration::from_millis(cli.poll_ms.max(25)),
         work_dir: cli.work_dir,
         external_sandbox: cli.external_sandbox,
+        host_paths: yunta_sandbox::host_paths::HostPaths::from_process(),
         once: cli.once,
     };
 

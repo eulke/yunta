@@ -400,6 +400,7 @@ async fn daemon_restart_parks_and_resumes_running_run() {
             Arc::new(InMemoryForge::new()),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap(),
     );
@@ -712,6 +713,7 @@ async fn stale_build_handoff_respects_exe_path_and_active_clients() {
             Arc::new(InMemoryForge::new()),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap(),
     );
@@ -917,6 +919,7 @@ async fn handoff_handles_fingerprint_rebuild_pre_build_id_unlinked_exe_and_in_pr
             Arc::new(InMemoryForge::new()),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap(),
     );

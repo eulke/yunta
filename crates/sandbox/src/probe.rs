@@ -6,7 +6,8 @@
 use std::sync::OnceLock;
 
 use crate::bwrap::DevProcMode;
-use crate::confinement::{SandboxBackend, SandboxError};
+use crate::confinement::SandboxError;
+use yunta_domain::launch::SandboxBackend;
 
 /// Verified host confinement capabilities returned by [`probe_sandbox`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

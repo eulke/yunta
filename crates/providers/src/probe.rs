@@ -1,10 +1,21 @@
-//! Confined zero-token session readiness probes (`provider.probe`) for Codex,
-//! Claude, and ACP CLIs.
+//! The probe's commands (`provider.probe`): the CLI started inside the sandbox (its version, or an
+//! ACP agent's `initialize`), its startup handshake, its offline login status, and a credential
+//! helper the machine's managed settings name, for Codex, Claude Code and ACP agents.
 //!
-//! All provider probe subprocesses run strictly inside `yunta-providers` under
-//! the caller's real OS `Confinement` (`Network::None`, zero token spend,
-//! read-only host credentials, zero host Codex auth locks) with hard timeouts
-//! and guaranteed process-group cleanup.
+//! A credential helper prints the credential, so its standard output is drained into a sink as it
+//! arrives and never read into a value; only its exit and the first line of its error output are
+//! kept. It runs inside the launch's box ([`run_helper_confined`]) and, when the caller allows it,
+//! on the host with only the account's `HOME` and `PATH` ([`run_helper_on_host`]).
+//!
+//! Each command runs under the launch a session of the same provider gets
+//! ([`crate::launch::derive_launch`] on a read-only [`crate::launch::ResolvedProvider`]), so a probe
+//! that passes says the session's own box, home, grants and credential start the CLI; it builds no
+//! confinement of its own. The caller derives that launch with no network and writes its files
+//! before the first command. A startup handshake runs the program with the launch's arguments
+//! around its own protocol flags, as a session does; a one-shot command (`--version`,
+//! `login status`, `auth status`) runs the program with its own arguments alone, because the
+//! launch's trailing arguments belong to a session and a subcommand may refuse them. Every
+//! command has a hard timeout and its process group is swept when it ends.
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -13,19 +24,15 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 use tokio::io::AsyncReadExt as _;
-use yunta_domain::config::ProviderConfig;
-use yunta_sandbox::confinement::{wrap_command, Confinement, SandboxBackend};
+use yunta_sandbox::confinement::{wrap_command, Confinement};
 use yunta_sandbox::env::SecretRedactor;
-use yunta_sandbox::process::ConfinedChild;
+use yunta_sandbox::host_paths::HostPaths;
+use yunta_sandbox::process::{ConfinedChild, ProcessMark};
 
 use crate::acp::acp_initialize_request;
-use crate::claude::{
-    apply_claude_gateway_launch_overrides, pin_claude_tmpdir, write_claude_gateway_settings_file,
-    GatewaySettingsCleanupGuard, CLAUDE_GATEWAY_SETTINGS_FILENAME,
-};
-use crate::codex::append_codex_gateway_args;
-use crate::declaration::{ProviderDeclaration, SkillDelivery};
-use crate::port::{ClaudeGatewaySettings, CodexGatewayOverride};
+use crate::claude::pin_claude_tmpdir;
+use crate::declaration::{ProviderDeclaration, ProviderKind};
+use crate::launch::ProviderLaunch;
 use crate::transport::{
     bounded_line_reader, finalize_session_process, parse_jsonrpc_line, spawn_stderr_tail_task,
     IncomingJsonRpc, JsonRpcClient, StdioWriter,
@@ -47,7 +54,6 @@ const MAX_PROBE_ERROR_DETAIL_CHARS: usize = 400;
 
 /// Result of running a one-shot confined CLI command (`--version`, `auth status`, `login status`).
 struct ConfinedOneshotOutput {
-    backend: SandboxBackend,
     exit_code: Option<i32>,
     stdout: String,
     stderr: String,
@@ -90,12 +96,11 @@ async fn run_confined_oneshot(
     confinement: &Confinement,
     program: &Path,
     args: &[String],
-    session_mark: &str,
+    process_mark: &ProcessMark,
     timeout: Duration,
 ) -> Result<ConfinedOneshotOutput, String> {
     let wrapped = wrap_command(confinement, program, args).map_err(|e| e.to_string())?;
-    let backend = wrapped.backend;
-    let mut confined = ConfinedChild::spawn(wrapped, session_mark.to_string())
+    let mut confined = ConfinedChild::spawn(wrapped, process_mark.clone())
         .map_err(|e| format!("failed to spawn confined probe command: {e}"))?;
     let killer = confined.killer();
 
@@ -158,7 +163,6 @@ async fn run_confined_oneshot(
     let stderr = take_shared_utf8(&stderr_buf);
 
     Ok(ConfinedOneshotOutput {
-        backend,
         exit_code,
         stdout,
         stderr,
@@ -210,209 +214,327 @@ pub fn parse_semver_from_output(output: &str) -> Option<semver::Version> {
     None
 }
 
-/// Outcome of a confined binary minimum-version check.
+/// Outcome of starting the CLI inside the launch's box with `--version`.
 #[derive(Debug, Clone)]
-pub struct BinaryVersionProbe {
-    pub ok: bool,
-    pub backend: Option<SandboxBackend>,
-    pub detail: String,
-    pub fix: Option<String>,
+pub struct StartProbe {
+    /// The version the CLI printed, when it printed one.
+    pub version: Option<semver::Version>,
+    /// What was seen and the fix when the CLI did not start, or printed a version outside the
+    /// provider's range.
+    pub failure: Option<(String, Option<String>)>,
 }
 
-/// Verifies minimum CLI version inside the real OS sandbox when `decl.versions`
-/// specifies a constraint beyond `*`.
-pub async fn probe_binary_version_confined(
-    confinement: &Confinement,
+/// Starts the CLI inside the launch's box with `<program> --version`, the first thing a session's
+/// process does, and checks the version it prints against `decl.versions`. An ACP agent has no
+/// version flag: it is started as a session starts it and answers `initialize`.
+pub async fn probe_start_confined(
+    launch: &ProviderLaunch,
     decl: &ProviderDeclaration,
-    program: &Path,
-    session_mark: &str,
+    process_mark: &ProcessMark,
     redactor: &SecretRedactor,
     is_remote: bool,
-) -> BinaryVersionProbe {
-    let display_bin = if is_remote {
-        program
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| decl.binary.clone())
-    } else {
-        program.display().to_string()
-    };
-
-    if decl.versions == semver::VersionReq::STAR {
-        return BinaryVersionProbe {
-            ok: true,
-            backend: None,
-            detail: format!("executable `{display_bin}` found"),
-            fix: None,
+) -> StartProbe {
+    if decl.kind == ProviderKind::Acp {
+        return StartProbe {
+            version: None,
+            failure: probe_acp_startup(launch, process_mark, redactor, is_remote)
+                .await
+                .err()
+                .map(|seen| {
+                    (
+                        seen,
+                        Some("check the agent's command and `permissions.read.deny`".to_string()),
+                    )
+                }),
         };
     }
-
+    let program = launch.program.as_path();
+    let display_bin = program
+        .file_name()
+        .map_or_else(|| decl.binary.clone(), |n| n.to_string_lossy().into_owned());
+    let failed = |seen: String, fix: &str| StartProbe {
+        version: None,
+        failure: Some((seen, Some(fix.to_string()))),
+    };
     let args = vec!["--version".to_string()];
     let out = match run_confined_oneshot(
-        confinement,
+        &launch.confinement,
         program,
         &args,
-        session_mark,
+        process_mark,
         Duration::from_secs(DEFAULT_PROBE_TIMEOUT_SECS),
     )
     .await
     {
         Ok(o) => o,
         Err(err) => {
-            let detail = if is_remote {
-                format!("failed to execute `{display_bin} --version`")
+            let seen = if is_remote {
+                format!("`{display_bin} --version` could not start")
             } else {
                 format!(
-                    "failed to execute `{display_bin} --version`: {}",
+                    "`{display_bin} --version` could not start: {}",
                     trim_detail(&redactor.redact(&err))
                 )
             };
-            return BinaryVersionProbe {
-                ok: false,
-                backend: None,
-                detail,
-                fix: Some("verify provider binary permissions and sandbox confinement".to_string()),
-            };
+            return failed(
+                seen,
+                "check the binary's permissions and the sandbox on this machine",
+            );
         }
     };
-
     if out.timed_out {
-        return BinaryVersionProbe {
-            ok: false,
-            backend: Some(out.backend),
-            detail: format!(
-                "`{display_bin} --version` timed out after {DEFAULT_PROBE_TIMEOUT_SECS}s"
-            ),
-            fix: Some("check provider CLI health on the host".to_string()),
-        };
+        return failed(
+            format!("`{display_bin} --version` did not finish in {DEFAULT_PROBE_TIMEOUT_SECS}s"),
+            "check that the CLI runs on this machine",
+        );
     }
-
     let combined = format!("{}\n{}", out.stdout, out.stderr);
-    if let Some(ver) = parse_semver_from_output(&combined) {
-        if decl.versions.matches(&ver) {
-            return BinaryVersionProbe {
-                ok: true,
-                backend: Some(out.backend),
-                detail: format!("`{display_bin}` version {ver} (requires {})", decl.versions),
-                fix: None,
-            };
-        }
-        return BinaryVersionProbe {
-            ok: false,
-            backend: Some(out.backend),
-            detail: format!(
-                "`{display_bin}` version {ver} does not satisfy required {}",
-                decl.versions
-            ),
-            fix: Some(format!(
-                "upgrade `{}` to satisfy {}",
-                decl.binary, decl.versions
+    let version = parse_semver_from_output(&combined);
+    if out.exit_code != Some(0) {
+        let seen = if is_remote {
+            format!(
+                "`{display_bin} --version` {}",
+                format_exit_status(out.exit_code)
+            )
+        } else {
+            let tail = first_line(&redactor.redact(&out.stderr));
+            match tail {
+                Some(tail) => format!(
+                    "`{display_bin} --version` {}: {tail}",
+                    format_exit_status(out.exit_code)
+                ),
+                None => format!(
+                    "`{display_bin} --version` {}",
+                    format_exit_status(out.exit_code)
+                ),
+            }
+        };
+        return StartProbe {
+            version,
+            failure: Some((
+                seen,
+                Some("inspect `permissions.read.deny` and the CLI's installation".to_string()),
             )),
         };
     }
+    match &version {
+        Some(ver) if !decl.versions.matches(ver) => StartProbe {
+            failure: Some((
+                format!("version {ver} is outside {}", decl.versions),
+                Some(format!("upgrade `{}` to {}", decl.binary, decl.versions)),
+            )),
+            version,
+        },
+        _ => StartProbe {
+            version,
+            failure: None,
+        },
+    }
+}
 
-    if out.exit_code == Some(0) {
-        return BinaryVersionProbe {
-            ok: true,
-            backend: Some(out.backend),
-            detail: format!(
-                "`{display_bin}` exited 0 (version string unrecognized; requires {})",
-                decl.versions
-            ),
-            fix: None,
+/// What a credential helper did: its exit and the first line of its error output. Its standard
+/// output is the credential, so it is read and dropped, never kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HelperRun {
+    /// The exit code; `None` when a signal ended it or it ran out of time.
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    /// The first non-empty line of its error output, redacted.
+    pub first_error_line: Option<String>,
+}
+
+impl HelperRun {
+    /// Whether the helper exited 0 in time.
+    #[must_use]
+    pub fn succeeded(&self) -> bool {
+        !self.timed_out && self.exit_code == Some(0)
+    }
+
+    /// `exit <code>`, `signal` or `timed out`, then the first error line.
+    #[must_use]
+    pub fn summary(&self) -> String {
+        let status = if self.timed_out {
+            format!("timed out after {HELPER_TIMEOUT_SECS}s")
+        } else {
+            format_exit_status(self.exit_code)
         };
-    }
-
-    let detail = if is_remote {
-        format!(
-            "`{display_bin} --version` failed ({})",
-            format_exit_status(out.exit_code)
-        )
-    } else {
-        let err_tail = trim_detail(&redactor.redact(&combined));
-        if err_tail.is_empty() {
-            format!(
-                "`{display_bin} --version` failed ({})",
-                format_exit_status(out.exit_code)
-            )
-        } else {
-            format!(
-                "`{display_bin} --version` failed ({}): {err_tail}",
-                format_exit_status(out.exit_code)
-            )
+        match &self.first_error_line {
+            Some(line) => format!("{status}  {line}"),
+            None => status,
         }
+    }
+}
+
+/// 20 s bounds one credential helper run: a helper that fetches a token from a vault answers in
+/// seconds, and Claude Code itself warns after 10.
+pub const HELPER_TIMEOUT_SECS: u64 = 20;
+
+/// Runs a managed credential helper inside the launch's box, as the CLI would run it there:
+/// `/bin/sh -c <command>` with the launch's environment.
+pub async fn run_helper_confined(
+    launch: &ProviderLaunch,
+    command: &str,
+    process_mark: &ProcessMark,
+    redactor: &SecretRedactor,
+) -> Result<HelperRun, String> {
+    let args = vec!["-c".to_string(), command.to_string()];
+    let wrapped = wrap_command(&launch.confinement, Path::new("/bin/sh"), &args)
+        .map_err(|e| e.to_string())?;
+    let mut confined = ConfinedChild::spawn(wrapped, process_mark.clone())
+        .map_err(|e| format!("failed to spawn the helper: {e}"))?;
+    confined.child.stdin.take();
+    let stdout = confined.child.stdout.take();
+    let stderr = confined.child.stderr.take();
+    let result = drain_helper(
+        stdout,
+        stderr,
+        tokio::time::timeout(
+            Duration::from_secs(HELPER_TIMEOUT_SECS),
+            confined.wait_command_status(),
+        ),
+    )
+    .await;
+    confined.terminate_and_sweep().await;
+    let (status, stderr) = result;
+    Ok(helper_run(status, &stderr, redactor))
+}
+
+/// Runs a managed credential helper on this machine outside any sandbox, as the CLI would run it
+/// outside one: `/bin/sh -c <command>` with only the account's `HOME` and `PATH`, in `cwd`.
+pub async fn run_helper_on_host(
+    command: &str,
+    host_paths: &HostPaths,
+    cwd: &Path,
+    redactor: &SecretRedactor,
+) -> Result<HelperRun, String> {
+    let mut child = tokio::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(command)
+        .current_dir(cwd)
+        .env_clear()
+        .env("HOME", &host_paths.home)
+        .env("PATH", &host_paths.path_var)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("failed to spawn the helper: {e}"))?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let (status, stderr) = drain_helper(
+        stdout,
+        stderr,
+        tokio::time::timeout(Duration::from_secs(HELPER_TIMEOUT_SECS), child.wait()),
+    )
+    .await;
+    if status.is_none() {
+        // best-effort: a helper that ran out of time is killed before it is reaped.
+        let _ = child.kill().await;
+    }
+    Ok(helper_run(status, &stderr, redactor))
+}
+
+/// Waits for `wait`, dropping every byte of `stdout` and keeping a bounded `stderr`. `None`: out of
+/// time or no status.
+async fn drain_helper<O, E, W, F>(
+    stdout: Option<O>,
+    stderr: Option<E>,
+    wait: W,
+) -> (Option<Option<i32>>, String)
+where
+    O: tokio::io::AsyncRead + Unpin + Send + 'static,
+    E: tokio::io::AsyncRead + Unpin + Send + 'static,
+    W: std::future::Future<
+        Output = Result<Result<std::process::ExitStatus, F>, tokio::time::error::Elapsed>,
+    >,
+{
+    let drop_stdout = tokio::spawn(async move {
+        if let Some(mut out) = stdout {
+            let mut sink = tokio::io::sink();
+            // best-effort: the helper's output is the credential, discarded as it arrives.
+            let _ = tokio::io::copy(&mut out, &mut sink).await;
+        }
+    });
+    let stderr_buf = Arc::new(Mutex::new(Vec::new()));
+    let stderr_bg = Arc::clone(&stderr_buf);
+    let keep_stderr = tokio::spawn(async move {
+        if let Some(err) = stderr {
+            read_bounded_into(err, stderr_bg, MAX_PROBE_OUTPUT_BYTES).await;
+        }
+    });
+    let status = match wait.await {
+        Ok(Ok(status)) => Some(status.code()),
+        Ok(Err(_)) => Some(None),
+        Err(_) => None,
     };
-    BinaryVersionProbe {
-        ok: false,
-        backend: Some(out.backend),
-        detail,
-        fix: Some(format!("verify `{}` works on this host", decl.binary)),
+    let drain = Duration::from_secs(1);
+    for task in [drop_stdout, keep_stderr] {
+        // best-effort: a pipe a descendant still holds open stops being read after `drain`.
+        let _ = tokio::time::timeout(drain, task).await;
+    }
+    (status, take_shared_utf8(&stderr_buf))
+}
+
+fn helper_run(status: Option<Option<i32>>, stderr: &str, redactor: &SecretRedactor) -> HelperRun {
+    HelperRun {
+        exit_code: status.flatten(),
+        timed_out: status.is_none(),
+        first_error_line: first_line(&redactor.redact(stderr)),
     }
 }
 
-/// Inputs for confined Codex `app-server --stdio` zero-token startup verification.
-pub struct CodexStartupProbeInput<'a> {
-    pub confinement: &'a Confinement,
-    pub tree: &'a Path,
-    pub program: &'a Path,
-    pub pre_mcp_overrides: &'a [String],
-    pub extra_args: &'a [String],
-    pub codex_gateway: Option<&'a CodexGatewayOverride>,
-    pub session_mark: &'a str,
-    pub redactor: &'a SecretRedactor,
-    pub is_remote: bool,
+/// The first non-empty line of `text`, trimmed and bounded.
+fn first_line(text: &str) -> Option<String> {
+    text.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(trim_detail)
 }
 
-/// Spawns `codex app-server --stdio` under real session confinement (`Network::None`),
-/// performs `initialize` -> `initialized` -> `thread/start { ephemeral: true }`, and
-/// classifies success strictly by JSON-RPC responses (ignoring harmless stderr lines).
+/// Starts Codex as a session does (`app-server --stdio` with the launch's arguments), performs
+/// `initialize` -> `initialized` -> `thread/start { ephemeral: true }` in `tree`, and classifies
+/// success strictly by the JSON-RPC responses, ignoring harmless stderr lines. `Err` is the
+/// failure's detail.
 pub async fn probe_codex_startup(
-    input: CodexStartupProbeInput<'_>,
-) -> Result<(SandboxBackend, String), (Option<SandboxBackend>, String)> {
-    let mut args = vec!["app-server".to_string(), "--stdio".to_string()];
-    for kv in input.pre_mcp_overrides {
-        args.push("-c".to_string());
-        args.push(kv.clone());
-    }
-    args.extend(input.extra_args.iter().cloned());
-    if let Some(gw) = input.codex_gateway {
-        append_codex_gateway_args(&mut args, gw);
-    }
-
-    let wrapped = wrap_command(input.confinement, input.program, &args).map_err(|e| {
-        if input.is_remote {
-            (None, "failed to prepare confined Codex probe".to_string())
+    launch: &ProviderLaunch,
+    tree: &Path,
+    process_mark: &ProcessMark,
+    redactor: &SecretRedactor,
+    is_remote: bool,
+) -> Result<String, String> {
+    let args = launch.args(["app-server".to_string(), "--stdio".to_string()]);
+    let wrapped = wrap_command(&launch.confinement, &launch.program, &args).map_err(|e| {
+        if is_remote {
+            "failed to prepare confined Codex probe".to_string()
         } else {
-            (None, e.to_string())
+            e.to_string()
         }
     })?;
-    let backend = wrapped.backend;
-    let mut confined =
-        ConfinedChild::spawn(wrapped, input.session_mark.to_string()).map_err(|e| {
-            let detail = if input.is_remote {
-                "failed to spawn confined Codex probe".to_string()
-            } else {
-                format!("failed to spawn codex probe: {e}")
-            };
-            (Some(backend), detail)
-        })?;
+    let mut confined = ConfinedChild::spawn(wrapped, process_mark.clone()).map_err(|e| {
+        if is_remote {
+            "failed to spawn confined Codex probe".to_string()
+        } else {
+            format!("failed to spawn codex probe: {e}")
+        }
+    })?;
     let killer = confined.killer();
 
     let stdin = confined
         .child
         .stdin
         .take()
-        .ok_or_else(|| (Some(backend), "missing child stdin".to_string()))?;
+        .ok_or_else(|| "missing child stdin".to_string())?;
     let stdout = confined
         .child
         .stdout
         .take()
-        .ok_or_else(|| (Some(backend), "missing child stdout".to_string()))?;
+        .ok_or_else(|| "missing child stdout".to_string())?;
     let stderr = confined
         .child
         .stderr
         .take()
-        .ok_or_else(|| (Some(backend), "missing child stderr".to_string()))?;
+        .ok_or_else(|| "missing child stderr".to_string())?;
 
     let writer = StdioWriter::new(stdin);
     let rpc = JsonRpcClient::new(writer.clone(), "codex-probe");
@@ -456,7 +578,7 @@ pub async fn probe_codex_startup(
             .call(
                 "thread/start",
                 json!({
-                    "cwd": input.tree.to_string_lossy(),
+                    "cwd": tree.to_string_lossy(),
                     "approvalPolicy": "on-request",
                     "ephemeral": true,
                 }),
@@ -483,56 +605,49 @@ pub async fn probe_codex_startup(
         finalize_session_process(confined, &killer, stderr_handle, true).await;
 
     match handshake {
-        Ok(Ok(())) => Ok((
-            backend,
+        Ok(Ok(())) => Ok(
             "codex app-server initialize and ephemeral thread/start succeeded offline".to_string(),
-        )),
-        Ok(Err(err)) => {
-            let detail = if input.is_remote {
-                "codex app-server startup probe failed".to_string()
+        ),
+        Ok(Err(err)) => Err(if is_remote {
+            "codex app-server startup probe failed".to_string()
+        } else {
+            let redacted_err = redactor.redact(&err);
+            let redacted_stderr = trim_detail(&redactor.redact(&raw_stderr));
+            if redacted_stderr.is_empty() {
+                redacted_err
             } else {
-                let redacted_err = input.redactor.redact(&err);
-                let redacted_stderr = trim_detail(&input.redactor.redact(&raw_stderr));
-                if redacted_stderr.is_empty() {
-                    redacted_err
-                } else {
-                    format!("{redacted_err} (stderr: {redacted_stderr})")
-                }
-            };
-            Err((Some(backend), detail))
-        }
-        Err(_) => {
-            let detail = if input.is_remote {
+                format!("{redacted_err} (stderr: {redacted_stderr})")
+            }
+        }),
+        Err(_) => Err(if is_remote {
+            format!("codex app-server probe timed out after {CODEX_PROBE_TIMEOUT_SECS}s")
+        } else {
+            let redacted_stderr = trim_detail(&redactor.redact(&raw_stderr));
+            if redacted_stderr.is_empty() {
                 format!("codex app-server probe timed out after {CODEX_PROBE_TIMEOUT_SECS}s")
             } else {
-                let redacted_stderr = trim_detail(&input.redactor.redact(&raw_stderr));
-                if redacted_stderr.is_empty() {
-                    format!("codex app-server probe timed out after {CODEX_PROBE_TIMEOUT_SECS}s")
-                } else {
-                    format!(
-                        "codex app-server probe timed out after {CODEX_PROBE_TIMEOUT_SECS}s (stderr: {redacted_stderr})"
-                    )
-                }
-            };
-            Err((Some(backend), detail))
-        }
+                format!(
+                    "codex app-server probe timed out after {CODEX_PROBE_TIMEOUT_SECS}s (stderr: {redacted_stderr})"
+                )
+            }
+        }),
     }
 }
 
-/// Runs `codex login status` inside the exact same confined sandbox (`Network::None`).
+/// Runs `codex login status` inside the launch's box, which offers Codex the login a session
+/// would use.
 pub async fn probe_codex_login_status(
-    confinement: &Confinement,
-    program: &Path,
-    session_mark: &str,
+    launch: &ProviderLaunch,
+    process_mark: &ProcessMark,
     redactor: &SecretRedactor,
     is_remote: bool,
 ) -> (bool, String, Option<String>) {
     let args = vec!["login".to_string(), "status".to_string()];
     let out = match run_confined_oneshot(
-        confinement,
-        program,
+        &launch.confinement,
+        &launch.program,
         &args,
-        session_mark,
+        process_mark,
         Duration::from_secs(DEFAULT_PROBE_TIMEOUT_SECS),
     )
     .await
@@ -611,10 +726,10 @@ pub async fn probe_codex_login_status(
     }
 }
 
-/// Output of confined Claude startup verification plus optional parsed auth JSON.
+/// Output of the Claude startup check, with the parsed `auth status` JSON when the login was
+/// asked.
 #[derive(Debug, Clone)]
 pub struct ClaudeConfinedProbeResult {
-    pub backend: Option<SandboxBackend>,
     pub startup_ok: bool,
     pub startup_detail: String,
     pub startup_fix: Option<String>,
@@ -640,26 +755,21 @@ fn is_unknown_auth_subcommand_stderr(stderr: &str) -> bool {
         || lower.contains("unknown option")
 }
 
-/// Runs the confined Claude startup probe (`Network::None`, zero tokens, read-only host state):
-/// - When `strip_keychain == true`: stages `--settings` (if required) and runs `claude --settings <staged> --version`.
-/// - When `!strip_keychain`: runs `claude auth status --json`, classifying strictly by JSON stdout
-///   (falling back to `claude --version` only on older CLIs whose stderr reports an unknown `auth` subcommand).
-#[allow(clippy::too_many_arguments)]
+/// Runs the Claude startup check inside the launch's box, its temporary directory pinned under
+/// `session_dir`: `claude auth status --json`, classified strictly by its JSON stdout, falling
+/// back to `claude --version` only on an older CLI whose stderr reports an unknown `auth`
+/// subcommand.
 pub async fn probe_claude_confined(
-    confinement: &Confinement,
-    program: &Path,
-    strip_keychain: bool,
-    load_person_config: bool,
-    claude_gateway: Option<&ClaudeGatewaySettings>,
+    launch: &ProviderLaunch,
     session_dir: &Path,
-    session_mark: &str,
+    process_mark: &ProcessMark,
     redactor: &SecretRedactor,
     is_remote: bool,
 ) -> ClaudeConfinedProbeResult {
-    let mut conf = confinement.clone();
+    let mut conf = launch.confinement.clone();
+    let program = launch.program.as_path();
     if let Err(err) = pin_claude_tmpdir(session_dir, &mut conf.env).await {
         return ClaudeConfinedProbeResult {
-            backend: None,
             startup_ok: false,
             startup_detail: if is_remote {
                 "failed to prepare confined Claude temporary directory".to_string()
@@ -671,123 +781,23 @@ pub async fn probe_claude_confined(
         };
     }
 
-    if strip_keychain {
-        let mut args = Vec::new();
-        let settings_payload = match apply_claude_gateway_launch_overrides(
-            load_person_config,
-            claude_gateway,
-            &mut conf.env,
-            &mut args,
-        ) {
-            Ok(p) => p,
-            Err(err) => {
-                return ClaudeConfinedProbeResult {
-                    backend: None,
-                    startup_ok: false,
-                    startup_detail: if is_remote {
-                        "failed preparing Claude gateway settings".to_string()
-                    } else {
-                        format!("failed preparing Claude gateway settings: {err}")
-                    },
-                    startup_fix: Some("verify gateway configuration".to_string()),
-                    auth_json: None,
-                };
-            }
-        };
-        let settings_path = settings_payload
-            .as_ref()
-            .map(|_| session_dir.join(CLAUDE_GATEWAY_SETTINGS_FILENAME));
-        let _guard = GatewaySettingsCleanupGuard::new(settings_path.clone());
-        if let (Some(ref path), Some(ref payload)) = (&settings_path, &settings_payload) {
-            if let Err(err) = write_claude_gateway_settings_file(path, payload).await {
-                return ClaudeConfinedProbeResult {
-                    backend: None,
-                    startup_ok: false,
-                    startup_detail: if is_remote {
-                        "failed staging Claude gateway settings".to_string()
-                    } else {
-                        format!("failed staging Claude gateway settings: {err}")
-                    },
-                    startup_fix: Some("check daemon data directory permissions".to_string()),
-                    auth_json: None,
-                };
-            }
-            conf.protected.push(path.clone());
-            args.push("--settings".to_string());
-            args.push(path.to_string_lossy().into_owned());
-        }
-        args.push("--version".to_string());
-
-        match run_confined_oneshot(
-            &conf,
-            program,
-            &args,
-            session_mark,
-            Duration::from_secs(DEFAULT_PROBE_TIMEOUT_SECS),
-        )
-        .await
-        {
-            Ok(out) if !out.timed_out && out.exit_code == Some(0) => {
-                let ver_text = if is_remote {
-                    String::new()
-                } else {
-                    trim_detail(&redactor.redact(&out.stdout))
-                };
-                ClaudeConfinedProbeResult {
-                    backend: Some(out.backend),
-                    startup_ok: true,
-                    startup_detail: if ver_text.is_empty() {
-                        "claude gateway-confined startup check succeeded".to_string()
-                    } else {
-                        format!("claude gateway-confined startup check succeeded ({ver_text})")
-                    },
-                    startup_fix: None,
-                    auth_json: None,
-                }
-            }
-            Ok(out) if out.timed_out => ClaudeConfinedProbeResult {
-                backend: Some(out.backend),
-                startup_ok: false,
-                startup_detail: format!(
-                    "claude gateway-confined startup check timed out after {DEFAULT_PROBE_TIMEOUT_SECS}s"
-                ),
-                startup_fix: Some("verify Claude CLI runs cleanly under confinement".to_string()),
-                auth_json: None,
-            },
-            Ok(out) => {
-                let startup_detail = if is_remote {
-                    format!(
-                        "claude gateway-confined startup failed ({})",
-                        format_exit_status(out.exit_code)
-                    )
-                } else {
-                    let tail =
-                        trim_detail(&redactor.redact(&format!("{}\n{}", out.stdout, out.stderr)));
-                    if tail.is_empty() {
-                        format!(
-                            "claude gateway-confined startup failed ({})",
-                            format_exit_status(out.exit_code)
-                        )
-                    } else {
-                        format!(
-                            "claude gateway-confined startup failed ({}): {tail}",
-                            format_exit_status(out.exit_code)
-                        )
-                    }
-                };
-                ClaudeConfinedProbeResult {
-                    backend: Some(out.backend),
-                    startup_ok: false,
-                    startup_detail,
-                    startup_fix: Some(
-                        "inspect `permissions.read.deny`, CA bundle, and gateway settings"
-                            .to_string(),
-                    ),
-                    auth_json: None,
-                }
-            }
-            Err(err) => ClaudeConfinedProbeResult {
-                backend: None,
+    let auth_args = vec![
+        "auth".to_string(),
+        "status".to_string(),
+        "--json".to_string(),
+    ];
+    let out = match run_confined_oneshot(
+        &conf,
+        program,
+        &auth_args,
+        process_mark,
+        Duration::from_secs(DEFAULT_PROBE_TIMEOUT_SECS),
+    )
+    .await
+    {
+        Ok(o) => o,
+        Err(err) => {
+            return ClaudeConfinedProbeResult {
                 startup_ok: false,
                 startup_detail: if is_remote {
                     "failed to run confined Claude startup probe".to_string()
@@ -796,125 +806,88 @@ pub async fn probe_claude_confined(
                 },
                 startup_fix: Some("verify sandbox backend and Claude CLI binary".to_string()),
                 auth_json: None,
-            },
+            };
         }
-    } else {
-        let auth_args = vec![
-            "auth".to_string(),
-            "status".to_string(),
-            "--json".to_string(),
-        ];
-        let out = match run_confined_oneshot(
+    };
+
+    if out.timed_out {
+        return ClaudeConfinedProbeResult {
+            startup_ok: false,
+            startup_detail: format!(
+                "`claude auth status --json` timed out after {DEFAULT_PROBE_TIMEOUT_SECS}s"
+            ),
+            startup_fix: Some("verify Claude CLI runs cleanly under confinement".to_string()),
+            auth_json: None,
+        };
+    }
+
+    if let Some(parsed) = parse_claude_auth_status_json(&out.stdout) {
+        return ClaudeConfinedProbeResult {
+            startup_ok: true,
+            startup_detail: "claude confined startup and auth status check succeeded".to_string(),
+            startup_fix: None,
+            auth_json: Some(parsed),
+        };
+    }
+
+    if is_unknown_auth_subcommand_stderr(&out.stderr) {
+        let ver_args = vec!["--version".to_string()];
+        if let Ok(ver_out) = run_confined_oneshot(
             &conf,
             program,
-            &auth_args,
-            session_mark,
+            &ver_args,
+            process_mark,
             Duration::from_secs(DEFAULT_PROBE_TIMEOUT_SECS),
         )
         .await
         {
-            Ok(o) => o,
-            Err(err) => {
+            if !ver_out.timed_out && ver_out.exit_code == Some(0) {
+                let ver_text = if is_remote {
+                    String::new()
+                } else {
+                    trim_detail(&redactor.redact(&ver_out.stdout))
+                };
                 return ClaudeConfinedProbeResult {
-                    backend: None,
-                    startup_ok: false,
-                    startup_detail: if is_remote {
-                        "failed to run confined Claude startup probe".to_string()
+                    startup_ok: true,
+                    startup_detail: if ver_text.is_empty() {
+                        "claude confined `--version` fallback succeeded".to_string()
                     } else {
-                        trim_detail(&redactor.redact(&err))
+                        format!("claude confined `--version` fallback succeeded ({ver_text})")
                     },
-                    startup_fix: Some("verify sandbox backend and Claude CLI binary".to_string()),
+                    startup_fix: None,
                     auth_json: None,
                 };
             }
-        };
-
-        if out.timed_out {
-            return ClaudeConfinedProbeResult {
-                backend: Some(out.backend),
-                startup_ok: false,
-                startup_detail: format!(
-                    "`claude auth status --json` timed out after {DEFAULT_PROBE_TIMEOUT_SECS}s"
-                ),
-                startup_fix: Some("verify Claude CLI runs cleanly under confinement".to_string()),
-                auth_json: None,
-            };
         }
+    }
 
-        if let Some(parsed) = parse_claude_auth_status_json(&out.stdout) {
-            return ClaudeConfinedProbeResult {
-                backend: Some(out.backend),
-                startup_ok: true,
-                startup_detail: "claude confined startup and auth status check succeeded"
-                    .to_string(),
-                startup_fix: None,
-                auth_json: Some(parsed),
-            };
-        }
-
-        if is_unknown_auth_subcommand_stderr(&out.stderr) {
-            let ver_args = vec!["--version".to_string()];
-            if let Ok(ver_out) = run_confined_oneshot(
-                &conf,
-                program,
-                &ver_args,
-                session_mark,
-                Duration::from_secs(DEFAULT_PROBE_TIMEOUT_SECS),
-            )
-            .await
-            {
-                if !ver_out.timed_out && ver_out.exit_code == Some(0) {
-                    let ver_text = if is_remote {
-                        String::new()
-                    } else {
-                        trim_detail(&redactor.redact(&ver_out.stdout))
-                    };
-                    return ClaudeConfinedProbeResult {
-                        backend: Some(ver_out.backend),
-                        startup_ok: true,
-                        startup_detail: if ver_text.is_empty() {
-                            "claude confined `--version` fallback succeeded".to_string()
-                        } else {
-                            format!("claude confined `--version` fallback succeeded ({ver_text})")
-                        },
-                        startup_fix: None,
-                        auth_json: None,
-                    };
-                }
-            }
-        }
-
-        // Never echo raw `auth status` stdout (which may contain email, configDirectory, or
-        // other unallowlisted fields if stdout was truncated or partially non-JSON); report
-        // redacted stderr only on local callers and a fixed message on remote callers.
-        let startup_detail = if is_remote {
+    // Never echo raw `auth status` stdout (which may contain email, configDirectory, or
+    // other unallowlisted fields if stdout was truncated or partially non-JSON); report
+    // redacted stderr only on local callers and a fixed message on remote callers.
+    let startup_detail = if is_remote {
+        format!(
+            "`claude auth status --json` did not return valid auth JSON ({})",
+            format_exit_status(out.exit_code)
+        )
+    } else {
+        let err_tail = trim_detail(&redactor.redact(&out.stderr));
+        if err_tail.is_empty() {
             format!(
                 "`claude auth status --json` did not return valid auth JSON ({})",
                 format_exit_status(out.exit_code)
             )
         } else {
-            let err_tail = trim_detail(&redactor.redact(&out.stderr));
-            if err_tail.is_empty() {
-                format!(
-                    "`claude auth status --json` did not return valid auth JSON ({})",
-                    format_exit_status(out.exit_code)
-                )
-            } else {
-                format!(
-                    "`claude auth status --json` did not return valid auth JSON ({}): {err_tail}",
-                    format_exit_status(out.exit_code)
-                )
-            }
-        };
-        ClaudeConfinedProbeResult {
-            backend: Some(out.backend),
-            startup_ok: false,
-            startup_detail,
-            startup_fix: Some(
-                "verify Claude CLI version and confinement read permissions".to_string(),
-            ),
-            auth_json: None,
+            format!(
+                "`claude auth status --json` did not return valid auth JSON ({}): {err_tail}",
+                format_exit_status(out.exit_code)
+            )
         }
+    };
+    ClaudeConfinedProbeResult {
+        startup_ok: false,
+        startup_detail,
+        startup_fix: Some("verify Claude CLI version and confinement read permissions".to_string()),
+        auth_json: None,
     }
 }
 
@@ -981,55 +954,29 @@ pub fn extract_claude_auth_check(
     }
 }
 
-/// Builds the exact ACP CLI arguments for `provider.probe`, appending
-/// `--include-default-customizations=false` strictly when
-/// `decl.skills == SkillDelivery::AcpAddDir && !load_person_config`.
-#[must_use]
-pub fn build_acp_probe_args(
-    decl: &ProviderDeclaration,
-    pcfg: Option<&ProviderConfig>,
-    load_person_config: bool,
-) -> Vec<String> {
-    let mut args = decl.default_args.clone();
-    if let Some(extra) = pcfg.and_then(|p| p.launch_command().get(1..)) {
-        args.extend(extra.iter().cloned());
-    }
-    if decl.skills == SkillDelivery::AcpAddDir && !load_person_config {
-        args.push("--include-default-customizations=false".to_string());
-    }
-    args
-}
-
-/// Spawns an ACP provider (Antigravity or custom ACP CLI) inside real session confinement
-/// (`Network::None`), sends ACP `initialize` (zero `session/prompt`), verifies a valid JSON-RPC
-/// response, and closes cleanly.
-#[allow(clippy::too_many_arguments)]
+/// Starts an ACP agent as a session does (the launch's arguments), sends ACP `initialize` (no
+/// `session/prompt`), verifies a valid JSON-RPC response, and closes it. `Err` is the failure's
+/// detail.
 pub async fn probe_acp_startup(
-    confinement: &Confinement,
-    decl: &ProviderDeclaration,
-    pcfg: Option<&ProviderConfig>,
-    load_person_config: bool,
-    program: &Path,
-    session_mark: &str,
+    launch: &ProviderLaunch,
+    process_mark: &ProcessMark,
     redactor: &SecretRedactor,
     is_remote: bool,
-) -> Result<(SandboxBackend, String), (Option<SandboxBackend>, String)> {
-    let args = build_acp_probe_args(decl, pcfg, load_person_config);
-    let wrapped = wrap_command(confinement, program, &args).map_err(|e| {
+) -> Result<String, String> {
+    let args = launch.args(Vec::new());
+    let wrapped = wrap_command(&launch.confinement, &launch.program, &args).map_err(|e| {
         if is_remote {
-            (None, "failed to prepare confined ACP probe".to_string())
+            "failed to prepare confined ACP probe".to_string()
         } else {
-            (None, e.to_string())
+            e.to_string()
         }
     })?;
-    let backend = wrapped.backend;
-    let mut confined = ConfinedChild::spawn(wrapped, session_mark.to_string()).map_err(|e| {
-        let detail = if is_remote {
+    let mut confined = ConfinedChild::spawn(wrapped, process_mark.clone()).map_err(|e| {
+        if is_remote {
             "failed to spawn confined ACP probe".to_string()
         } else {
             format!("failed to spawn ACP probe: {e}")
-        };
-        (Some(backend), detail)
+        }
     })?;
     let killer = confined.killer();
 
@@ -1037,17 +984,17 @@ pub async fn probe_acp_startup(
         .child
         .stdin
         .take()
-        .ok_or_else(|| (Some(backend), "missing child stdin".to_string()))?;
+        .ok_or_else(|| "missing child stdin".to_string())?;
     let stdout = confined
         .child
         .stdout
         .take()
-        .ok_or_else(|| (Some(backend), "missing child stdout".to_string()))?;
+        .ok_or_else(|| "missing child stdout".to_string())?;
     let stderr = confined
         .child
         .stderr
         .take()
-        .ok_or_else(|| (Some(backend), "missing child stderr".to_string()))?;
+        .ok_or_else(|| "missing child stderr".to_string())?;
 
     let writer = StdioWriter::new(stdin);
     let rpc = JsonRpcClient::new(writer.clone(), "acp-probe");
@@ -1081,46 +1028,36 @@ pub async fn probe_acp_startup(
         finalize_session_process(confined, &killer, stderr_handle, true).await;
 
     match res {
-        Ok(Ok(_)) => Ok((
-            backend,
-            "ACP initialize handshake succeeded offline".to_string(),
-        )),
-        Ok(Err(err)) => {
-            let detail = if is_remote {
-                "ACP initialize handshake failed".to_string()
+        Ok(Ok(_)) => Ok("ACP initialize handshake succeeded offline".to_string()),
+        Ok(Err(err)) => Err(if is_remote {
+            "ACP initialize handshake failed".to_string()
+        } else {
+            let redacted_err = redactor.redact(&err.to_string());
+            let redacted_stderr = trim_detail(&redactor.redact(&raw_stderr));
+            if redacted_stderr.is_empty() {
+                format!("ACP initialize failed: {redacted_err}")
             } else {
-                let redacted_err = redactor.redact(&err.to_string());
-                let redacted_stderr = trim_detail(&redactor.redact(&raw_stderr));
-                if redacted_stderr.is_empty() {
-                    format!("ACP initialize failed: {redacted_err}")
-                } else {
-                    format!("ACP initialize failed: {redacted_err} (stderr: {redacted_stderr})")
-                }
-            };
-            Err((Some(backend), detail))
-        }
-        Err(_) => {
-            let detail = if is_remote {
+                format!("ACP initialize failed: {redacted_err} (stderr: {redacted_stderr})")
+            }
+        }),
+        Err(_) => Err(if is_remote {
+            format!("ACP initialize timed out after {DEFAULT_PROBE_TIMEOUT_SECS}s")
+        } else {
+            let redacted_stderr = trim_detail(&redactor.redact(&raw_stderr));
+            if redacted_stderr.is_empty() {
                 format!("ACP initialize timed out after {DEFAULT_PROBE_TIMEOUT_SECS}s")
             } else {
-                let redacted_stderr = trim_detail(&redactor.redact(&raw_stderr));
-                if redacted_stderr.is_empty() {
-                    format!("ACP initialize timed out after {DEFAULT_PROBE_TIMEOUT_SECS}s")
-                } else {
-                    format!(
-                        "ACP initialize timed out after {DEFAULT_PROBE_TIMEOUT_SECS}s (stderr: {redacted_stderr})"
-                    )
-                }
-            };
-            Err((Some(backend), detail))
-        }
+                format!(
+                    "ACP initialize timed out after {DEFAULT_PROBE_TIMEOUT_SECS}s (stderr: {redacted_stderr})"
+                )
+            }
+        }),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use yunta_provider_catalog::KnownCli;
 
     #[test]
     fn parse_semver_from_output_handles_cli_formats() {
@@ -1174,27 +1111,6 @@ mod tests {
         assert!(parse_claude_auth_status_json("not json").is_none());
     }
 
-    #[test]
-    fn acp_probe_args_gates_include_default_customizations_on_acp_add_dir() {
-        let agy = ProviderDeclaration::from(KnownCli::Antigravity);
-        let run_args = build_acp_probe_args(&agy, None, false);
-        assert!(run_args.contains(&"--include-default-customizations=false".to_string()));
-        let person_args = build_acp_probe_args(&agy, None, true);
-        assert!(!person_args.contains(&"--include-default-customizations=false".to_string()));
-
-        // Custom ACP without AcpAddDir must NEVER receive `--include-default-customizations=false`.
-        let parsed_layer = yunta_domain::config::parse_config(
-            "version: 1\nproviders:\n  custom-acp:\n    acp: [my-agent, --stdio]\n",
-            yunta_domain::config::ConfigScope::Person,
-        )
-        .unwrap();
-        let pid = yunta_domain::id::ProviderId::parse("custom-acp").unwrap();
-        let pcfg = parsed_layer.config.host.providers.get(&pid).unwrap();
-        let custom = ProviderDeclaration::resolve_checked("custom-acp", Some(pcfg)).unwrap();
-        let custom_args = build_acp_probe_args(&custom, Some(pcfg), false);
-        assert_eq!(custom_args, vec!["--stdio".to_string()]);
-    }
-
     #[cfg(unix)]
     #[tokio::test]
     async fn run_confined_oneshot_retains_partial_output_on_timeout_and_completes_cleanly() {
@@ -1231,7 +1147,7 @@ mod tests {
             &conf,
             Path::new("/bin/sh"),
             &["-c".to_string(), "echo ok-stdout".to_string()],
-            "probe-unit-ok",
+            &ProcessMark::new(td.path(), "probe-unit-ok"),
             Duration::from_secs(5),
         )
         .await
@@ -1250,7 +1166,7 @@ mod tests {
                 "echo partial-before-timeout; echo err-before-timeout >&2; while true; do :; done"
                     .to_string(),
             ],
-            "probe-unit-timeout",
+            &ProcessMark::new(td.path(), "probe-unit-timeout"),
             Duration::from_millis(400),
         )
         .await

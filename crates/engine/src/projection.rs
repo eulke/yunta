@@ -75,6 +75,7 @@ pub fn project_run_view(
                 model,
                 runner_name,
                 task,
+                launch,
                 ..
             } => {
                 if let Some(id) = task {
@@ -98,7 +99,7 @@ pub fn project_run_view(
                         model: model.clone(),
                         active: true,
                         parked: false,
-                        backend: "os-sandbox".to_string(),
+                        backend: launch.sandbox,
                     },
                 );
             }
@@ -732,6 +733,9 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
 ) -> Result<(DecisionView, DecisionSlotContext), ProtocolError> {
     let mut request_question = None;
     let mut infrastructure = BTreeMap::new();
+    let mut launch_refusals = BTreeMap::new();
+    let mut session_failures = BTreeMap::new();
+    let mut launch_issues = Vec::new();
     let mut caps = BTreeMap::new();
     let mut session_tasks = BTreeMap::new();
     let mut scope_requests = BTreeMap::new();
@@ -870,6 +874,16 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                     infrastructure.insert(node, detail);
                 } else {
                     infrastructure.remove(node);
+                }
+                if let yunta_domain::event::Failure::LaunchRefused { issues } = failure {
+                    launch_refusals.insert(node, issues);
+                } else {
+                    launch_refusals.remove(node);
+                }
+                if let yunta_domain::event::Failure::Session { cause } = failure {
+                    session_failures.insert(node, cause);
+                } else {
+                    session_failures.remove(node);
                 }
                 if let Some((sid, _, _)) = sessions_by_node_visit.get(&(node.clone(), *visit)) {
                     failed_sessions.insert(sid.clone());
@@ -1055,6 +1069,18 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                             if let Some(detail) = infrastructure.get(node) {
                                 request_question =
                                     Some(format!("Check unavailable on `{node}`. {detail}"));
+                            } else if let Some(issues) = launch_refusals.get(node) {
+                                request_question = Some(format!("`{node}` could not launch"));
+                                launch_issues = issues
+                                    .iter()
+                                    .map(yunta_protocol::views::LaunchIssueView::from)
+                                    .collect();
+                            } else if let Some(cause) = session_failures.get(node) {
+                                let message = cause.message();
+                                request_question = Some(match cause.fix() {
+                                    Some(fix) => format!("`{node}` failed: {message}; {fix}"),
+                                    None => format!("`{node}` failed: {message}"),
+                                });
                             } else if let [stop] = menu.as_slice() {
                                 if stop.id.as_str() == "stop" {
                                     request_question = Some(stop.label.clone());
@@ -2738,6 +2764,7 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
             previous_round,
             resolved_option,
             resolved_text,
+            launch_issues,
         },
         DecisionSlotContext {
             shown_slots,

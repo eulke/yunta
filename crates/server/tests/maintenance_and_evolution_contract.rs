@@ -198,6 +198,7 @@ fn build_drifted_maintenance_context(
         socket_path: socket_path.clone(),
         actor_id: "alice".into(),
         external_sandbox: true,
+        host_paths: yunta_testkit::host::host_paths(tmp.path().join("home")),
         forge: Arc::new(InMemoryForge::new()),
         forge_factory: None,
         clock: fixed_clock(),
@@ -692,6 +693,7 @@ async fn lost_signing_key_recovers_via_maintenance_while_tampered_same_key_fails
         socket_path,
         actor_id: "alice".into(),
         external_sandbox: true,
+        host_paths: yunta_testkit::host::host_paths(tmp.path().join("home")),
         forge: Arc::new(InMemoryForge::new()),
         forge_factory: None,
         clock: fixed_clock(),
@@ -816,6 +818,7 @@ async fn remote_http_maintenance_endpoints_role_negotiation_and_person_migration
             Arc::new(InMemoryForge::new()),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp2.path().join("home")),
         )
         .unwrap(),
     );
@@ -1010,6 +1013,7 @@ async fn engine_fold_run_state_recovers_from_stale_and_corrupt_run_snapshots() {
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
     let run = engine

@@ -20,6 +20,7 @@ use yunta_domain::event::{
 use yunta_domain::expr::{eval_expr, expr_calls_open, ExprValue};
 use yunta_domain::fold::{fold, RunState};
 use yunta_domain::id::{CommandName, NodePath, RunId, SessionId, StepId, StepKind};
+use yunta_domain::launch::LaunchIssue;
 use yunta_domain::scheduler::value_env_for_node;
 use yunta_domain::workflow::{NodeCriterion, PermissionsMode};
 use yunta_exec::command::{run_confined_command, ExecError};
@@ -27,6 +28,7 @@ use yunta_exec::judge::{
     judge_phase, CheckSpec, CheckStatus, JudgeOptions, JudgmentPhase, JudgmentReport,
 };
 use yunta_protocol::error::{ErrorCode, ProtocolError};
+use yunta_sandbox::process::ProcessMark;
 use yunta_store::traits::BlobStore;
 
 use crate::engine::Engine;
@@ -42,6 +44,7 @@ use crate::exec_loop::{
     short_run_id, EngineRuntimeHandle, MAX_STORED_OUTPUT_BYTES,
 };
 use crate::notes::unanswered_notes_for_session;
+use crate::refusal::LaunchFailure;
 use crate::tools::session_handler::{CommandEvalOutcome, CommandEvalTarget, SessionToolState};
 use crate::tools::validate::{
     detect_added_silencers, is_hard_protected_path, path_in_scope_list, path_matches_pattern_list,
@@ -73,7 +76,9 @@ pub(crate) enum ClosingVerdict {
 
 /// Runs a judgment phase over `specs`, isolating any check backed by a named `commands.<name>`
 /// that declares `network` or `secrets` into its own confinement and egress proxy while keeping
-/// the single-batch fast path when no check requires extra network or secret bindings.
+/// the single-batch fast path when no check requires extra network or secret bindings. A check
+/// whose launch is refused (a secret with no value, the trust store) stops the phase with
+/// [`LaunchFailure::Refused`], which the caller turns into the failure of its step.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn judge_specs_with_command_specs(
     engine: &Engine,
@@ -81,7 +86,7 @@ pub(crate) async fn judge_specs_with_command_specs(
     specs: &[CheckSpec],
     tree: &Path,
     sess_dir: &Path,
-    session_mark: &str,
+    process_mark: &ProcessMark,
     step_id: Option<&str>,
     config: &Config,
     env_bindings: Option<&(
@@ -90,21 +95,21 @@ pub(crate) async fn judge_specs_with_command_specs(
     )>,
     timeout: Duration,
     clone_ms: u64,
-) -> Result<JudgmentReport, ProtocolError> {
+) -> Result<JudgmentReport, LaunchFailure> {
     let active_policy = engine.active_policy();
     let base_secrets = engine.collect_redaction_secrets();
-    let res = judge_specs_core(
+    judge_specs_core(
         phase,
         specs,
         tree,
         engine.project_root(),
         engine.data_dir(),
+        engine.host_paths(),
         sess_dir,
-        session_mark,
+        process_mark,
         step_id,
         config,
         engine.is_external_sandbox(),
-        engine.is_remote_mode(),
         active_policy.as_ref(),
         base_secrets,
         env_bindings,
@@ -112,8 +117,15 @@ pub(crate) async fn judge_specs_with_command_specs(
         clone_ms,
     )
     .await
-    .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("judge"), e))?;
-    Ok(res)
+}
+
+/// The engine's own error while running a judgment: the run stops on it.
+fn judge_fault(err: impl std::fmt::Display) -> LaunchFailure {
+    LaunchFailure::Engine(ProtocolError::new(
+        ErrorCode::Internal,
+        Some("judge"),
+        err.to_string(),
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -123,12 +135,12 @@ async fn judge_specs_core(
     tree: &Path,
     project_root: &Path,
     data_dir: &Path,
+    host_paths: &yunta_sandbox::host_paths::HostPaths,
     sess_dir: &Path,
-    session_mark: &str,
+    process_mark: &ProcessMark,
     step_id: Option<&str>,
     config: &Config,
     external_sandbox: bool,
-    is_remote: bool,
     active_policy: Option<&yunta_domain::policy::OrgPolicy>,
     existing_redaction_secrets: Vec<String>,
     env_bindings: Option<&(
@@ -137,7 +149,7 @@ async fn judge_specs_core(
     )>,
     timeout: Duration,
     clone_ms: u64,
-) -> Result<JudgmentReport, String> {
+) -> Result<JudgmentReport, LaunchFailure> {
     let any_privileged = specs.iter().any(|s| {
         s.command_name
             .as_deref()
@@ -154,7 +166,7 @@ async fn judge_specs_core(
             project_root,
             data_dir,
             session_dir: sess_dir,
-            session_mark,
+            process_mark,
             step_id,
             writable_tree: true,
             config,
@@ -162,8 +174,9 @@ async fn judge_specs_core(
             proxy: None,
             external_sandbox,
             helper_binary: helper,
+            host_paths,
         })
-        .map_err(|e| e.to_string())?;
+        .map_err(judge_fault)?;
         if let Some((eps, vars)) = env_bindings {
             super::confinement::apply_env_endpoints(&mut conf, eps, vars);
         }
@@ -176,7 +189,7 @@ async fn judge_specs_core(
             specs,
             &conf,
             &JudgeOptions {
-                session_mark,
+                process_mark,
                 timeout,
                 inline_limit: effective_inline_limit(&config.run),
                 redactor: &redactor,
@@ -184,7 +197,7 @@ async fn judge_specs_core(
             },
         )
         .await
-        .map_err(|e| e.to_string());
+        .map_err(judge_fault);
     }
 
     let existing_redaction_secrets = &existing_redaction_secrets;
@@ -196,17 +209,16 @@ async fn judge_specs_core(
             .and_then(|n| CommandName::parse(n).ok())
             .and_then(|cn| config.run.commands.get(&cn));
         let spec_dir = sess_dir.join(format!("s{idx}"));
-        let spec_mark = format!("{session_mark}-{idx}");
+        let spec_mark = process_mark.within(idx);
         let runtime = prepare_command_spec_runtime(
             &spec_dir,
             tree,
             project_root,
             data_dir,
-            spec_mark.clone(),
+            host_paths,
             cmd_spec,
             config,
             external_sandbox,
-            is_remote,
             active_policy,
             existing_redaction_secrets.clone(),
         )
@@ -216,7 +228,7 @@ async fn judge_specs_core(
             project_root,
             data_dir,
             session_dir: &spec_dir,
-            session_mark: &spec_mark,
+            process_mark: &spec_mark,
             step_id,
             writable_tree: true,
             config,
@@ -224,13 +236,14 @@ async fn judge_specs_core(
             proxy: runtime.proxy.as_ref().map(|p| p.endpoint()),
             external_sandbox,
             helper_binary: helper.clone(),
+            host_paths,
         })
-        .map_err(|e| e.to_string())?;
+        .map_err(judge_fault)?;
         runtime
             .ca_bundle
             .stage(&spec_dir, &mut conf)
             .await
-            .map_err(|e| e.message(is_remote))?;
+            .map_err(|issue| LaunchFailure::Refused(issue.into()))?;
         if let Some((eps, vars)) = env_bindings {
             super::confinement::apply_env_endpoints(&mut conf, eps, vars);
         }
@@ -239,7 +252,7 @@ async fn judge_specs_core(
             spec,
             &conf,
             &JudgeOptions {
-                session_mark: &spec_mark,
+                process_mark: &spec_mark,
                 timeout,
                 inline_limit: effective_inline_limit(&config.run),
                 redactor: &runtime.redactor,
@@ -248,7 +261,7 @@ async fn judge_specs_core(
         )
         .await;
         drop(runtime.proxy);
-        result.map_err(|e| e.to_string())
+        result.map_err(judge_fault)
     })
     .await
 }
@@ -596,6 +609,7 @@ pub(crate) async fn evaluate_closing_judgment(
         )?;
 
         let mut inconclusive = None;
+        let mut refused = None;
         let mut proof_results = Vec::new();
         let mut proof_failures = Vec::new();
         let mut proof_feedback = Vec::new();
@@ -644,6 +658,21 @@ pub(crate) async fn evaluate_closing_judgment(
             let report =
                 match Box::pin(base.check(engine, &spec, &proof_files, Some(&proof_step))).await {
                     Ok(report) => report,
+                    Err(ProofError::Refused(issue)) => {
+                        proof_results.push(CriterionJudgment {
+                            name: spec.id,
+                            verdict: CriterionVerdict::NoResult {
+                                cause: format!("the proof could not launch: {}", issue.code()),
+                            },
+                            output: None,
+                            duration_ms: 0,
+                            reused: false,
+                            phase: CriterionPhase::Proof,
+                            red_on_base: false,
+                        });
+                        refused = Some(issue);
+                        break;
+                    }
                     Err(err) => {
                         let cause = err.to_string();
                         if matches!(
@@ -769,6 +798,11 @@ pub(crate) async fn evaluate_closing_judgment(
             },
         )?;
 
+        if let Some(issue) = refused {
+            return Ok(ClosingVerdict::Terminal(Failure::LaunchRefused {
+                issues: vec![issue],
+            }));
+        }
         if let Some(failure) = inconclusive {
             return Ok(ClosingVerdict::Terminal(failure));
         }
@@ -842,20 +876,32 @@ pub(crate) async fn evaluate_closing_judgment(
                 .join(short_run_id(&inv.run_id))
                 .join(format!("close-judge-{}-{nonce}", inv.visit));
             let env_bindings = engine.active_run_env_bindings(&inv.run_id);
-            let report = judge_specs_with_command_specs(
+            let report = match judge_specs_with_command_specs(
                 engine,
                 JudgmentPhase::Work,
                 &runnable_specs,
                 &inv.tree,
                 &sess_dir,
-                &format!("cj-{}-{}-{nonce}", inv.run_id, inv.visit),
+                &ProcessMark::new(
+                    engine.data_dir(),
+                    &format!("cj-{}-{}-{nonce}", inv.run_id, inv.visit),
+                ),
                 Some(step.as_str()),
                 &inv.launch_config,
                 Some(&env_bindings),
                 inv.state.config.limits.judgment_timeout(),
                 0,
             )
-            .await?;
+            .await
+            {
+                Ok(report) => report,
+                Err(LaunchFailure::Refused(issue)) => {
+                    return Ok(ClosingVerdict::Terminal(Failure::LaunchRefused {
+                        issues: vec![issue],
+                    }))
+                }
+                Err(LaunchFailure::Engine(err)) => return Err(err),
+            };
 
             for v in report.verdicts {
                 let out_digest = if v.full_output.is_empty() {
@@ -1202,23 +1248,23 @@ pub(crate) async fn eval_criterion_command(
     {
         existing_secrets.extend(hook());
     }
+    let process_mark = ProcessMark::new(&engine.data_dir, &format!("eval-{short_run}-{nonce}"));
     let spec_runtime = match prepare_command_spec_runtime(
         &sess_dir,
         &eval_tree,
         &engine.project_root,
         &engine.data_dir,
-        format!("eval-{short_run}-{nonce}"),
+        &engine.host_paths,
         cmd_spec,
         config,
         engine.external_sandbox,
-        engine.is_remote_mode(),
         active_policy.as_ref(),
         existing_secrets,
     )
     .await
     {
         Ok(rt) => rt,
-        Err(e) => {
+        Err(failure) => {
             if let Some(jt) = temp_judgment_tree.take() {
                 // best-effort: clean up temporary judgment tree after runtime setup error.
                 let _ = engine.workspace.remove_tree(&jt.path);
@@ -1228,7 +1274,10 @@ pub(crate) async fn eval_criterion_command(
                 // best-effort: clean up temporary non-git proof directory after runtime setup error.
                 let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
             }
-            return Err(format!("cannot prepare command runtime: {e}"));
+            return Err(format!(
+                "cannot prepare command runtime: {}",
+                failure.into_text(engine.is_remote_mode())
+            ));
         }
     };
     let built = build_command_confinement(&CommandConfinementInput {
@@ -1236,7 +1285,7 @@ pub(crate) async fn eval_criterion_command(
         project_root: &engine.project_root,
         data_dir: &engine.data_dir,
         session_dir: &sess_dir,
-        session_mark: &format!("eval-{short_run}-{nonce}"),
+        process_mark: &process_mark,
         step_id: Some("tool-eval"),
         writable_tree: true,
         config,
@@ -1244,6 +1293,7 @@ pub(crate) async fn eval_criterion_command(
         proxy: spec_runtime.proxy.as_ref().map(|p| p.endpoint()),
         external_sandbox: engine.external_sandbox,
         helper_binary: crate::exec_loop::confinement::resolve_helper_binary(),
+        host_paths: &engine.host_paths,
     })
     .map_err(|e| e.to_string());
     let built = match built {
@@ -1252,7 +1302,9 @@ pub(crate) async fn eval_criterion_command(
             .stage(&sess_dir, &mut c)
             .await
             .map(|()| c)
-            .map_err(|e| e.message(engine.is_remote_mode())),
+            .map_err(|issue| {
+                LaunchFailure::Refused(issue.into()).into_text(engine.is_remote_mode())
+            }),
         Err(e) => Err(e),
     };
     let conf = match built {
@@ -1274,7 +1326,7 @@ pub(crate) async fn eval_criterion_command(
     let res = run_confined_command(
         &conf,
         cmd,
-        &format!("eval-{short_run}-{nonce}"),
+        &process_mark,
         config.run.limits.judgment_timeout(),
         effective_inline_limit(&config.run),
         &spec_runtime.redactor,
@@ -1643,19 +1695,20 @@ pub(crate) async fn run_live_check(
             tree,
             &engine.project_root,
             &engine.data_dir,
+            &engine.host_paths,
             &sess_dir,
-            &format!("chk-{short_run}-{nonce}"),
+            &ProcessMark::new(&engine.data_dir, &format!("chk-{short_run}-{nonce}")),
             Some("check"),
             config,
             engine.external_sandbox,
-            engine.is_remote_mode(),
             active_policy.as_ref(),
             existing_secrets,
             Some(&env_bindings),
             config.run.limits.judgment_timeout(),
             0,
         )
-        .await?;
+        .await
+        .map_err(|failure| failure.into_text(engine.is_remote_mode()))?;
         passed = passed && report.passed;
         for v in report.verdicts {
             verdicts.push(json!({
@@ -1749,6 +1802,27 @@ enum ProofError {
     Checkout(#[from] yunta_workspace::git::WorkspaceError),
     #[error("{}", .0.fix)]
     Check(#[from] ProtocolError),
+    /// The proof's launch was refused before it started: its step fails with the issue, so no
+    /// caller shows this as text.
+    #[error("the proof could not launch: {}", .0.code())]
+    Refused(LaunchIssue),
+}
+
+impl From<LaunchFailure> for ProofError {
+    fn from(failure: LaunchFailure) -> Self {
+        match failure {
+            LaunchFailure::Refused(issue) => Self::Refused(issue),
+            LaunchFailure::Engine(err) => Self::Check(err),
+        }
+    }
+}
+
+/// Why a pending proof does not hold on the base.
+pub(crate) enum UnprovenProof {
+    /// The base verdict does not prove the change, or the check could not run there.
+    Unproven(String),
+    /// The check's launch was refused before it started.
+    Refused(LaunchIssue),
 }
 
 impl ProofBase<'_> {
@@ -1776,8 +1850,9 @@ impl ProofBase<'_> {
         let result = async {
             let lease = match (task_step, spec.environment.as_deref()) {
                 (None, Some(name)) => {
-                    let name = yunta_domain::id::EnvName::parse(name)
-                        .map_err(|e| ProtocolError::invalid("environment", e.to_string()))?;
+                    let name = yunta_domain::id::EnvName::parse(name).map_err(|e| {
+                        LaunchFailure::Engine(ProtocolError::invalid("environment", e.to_string()))
+                    })?;
                     Some(
                         crate::environments::provision_virgin_envs_for_delivery(
                             engine,
@@ -1807,7 +1882,7 @@ impl ProofBase<'_> {
                 std::slice::from_ref(spec),
                 &jt.path,
                 &sess_dir,
-                &format!("pf-{short}-{nonce}"),
+                &ProcessMark::new(engine.data_dir(), &format!("pf-{short}-{nonce}")),
                 task_step.map(StepId::as_str),
                 self.config,
                 bindings.as_ref(),
@@ -1832,18 +1907,24 @@ impl ProofBase<'_> {
         &self,
         engine: &Engine,
         pending: &[(CheckSpec, Vec<String>)],
-    ) -> Result<(), String> {
+    ) -> Result<(), UnprovenProof> {
         for (spec, files) in pending {
-            let report = self
-                .check(engine, spec, files, None)
-                .await
-                .map_err(|err| format!("Cannot check {} on the base: {err}", spec.id))?;
+            let report = match self.check(engine, spec, files, None).await {
+                Ok(report) => report,
+                Err(ProofError::Refused(issue)) => return Err(UnprovenProof::Refused(issue)),
+                Err(err) => {
+                    return Err(UnprovenProof::Unproven(format!(
+                        "Cannot check {} on the base: {err}",
+                        spec.id
+                    )))
+                }
+            };
             match report.verdicts.as_slice() {
                 [v] if v.status == CheckStatus::Red => {}
-                [v] if v.status == CheckStatus::Green => return Err(format!(
-                    "{} passes on the base with its proof files. The proof must distinguish the change.",spec.id)),
-                [v] => return Err(format!("{} has no base verdict: {}",spec.id, v.cause.as_deref().unwrap_or(&v.distilled_output))),
-                _ => return Err(format!("Missing base verdict for {}",spec.id)),
+                [v] if v.status == CheckStatus::Green => return Err(UnprovenProof::Unproven(format!(
+                    "{} passes on the base with its proof files. The proof must distinguish the change.",spec.id))),
+                [v] => return Err(UnprovenProof::Unproven(format!("{} has no base verdict: {}",spec.id, v.cause.as_deref().unwrap_or(&v.distilled_output)))),
+                _ => return Err(UnprovenProof::Unproven(format!("Missing base verdict for {}",spec.id))),
             }
         }
         Ok(())
@@ -2079,7 +2160,11 @@ mod tests {
         std::fs::create_dir_all(repo.join("tests/sub")).unwrap();
         std::fs::write(repo.join("tests/repro.rs"), "// base\n").unwrap();
         std::fs::write(repo.join("tests/sub/deep.rs"), "// base\n").unwrap();
-        let git = yunta_workspace::git::HermeticGit::new(tmp.path().join("scratch")).unwrap();
+        let git = yunta_workspace::git::HermeticGit::new(
+            tmp.path().join("scratch"),
+            &yunta_testkit::host::path_var(),
+        )
+        .unwrap();
         git.run(&repo, &["init", "-b", "main"]).unwrap();
         git.commit_all(&repo, "init").unwrap();
         let base_commit = git.run(&repo, &["rev-parse", "HEAD"]).unwrap();
@@ -2090,7 +2175,12 @@ mod tests {
         std::fs::write(repo.join("tests/repro.rs"), "// updated\n").unwrap();
         std::fs::write(repo.join("tests/sub/deep.rs"), "// escaped\n").unwrap();
 
-        let ws = yunta_workspace::manager::WorkspaceManager::new(repo.clone(), trees).unwrap();
+        let ws = yunta_workspace::manager::WorkspaceManager::new(
+            repo.clone(),
+            trees,
+            &yunta_testkit::host::path_var(),
+        )
+        .unwrap();
         let cfg = Config::default();
         let session_scope = vec!["tests/repro.rs".to_string(), "tests/sub".to_string()];
         let level0_test_paths = vec!["tests/*".to_string()];

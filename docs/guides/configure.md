@@ -68,7 +68,11 @@ network:
 - **Every process Yunta launches:** Yunta stages the corporate PEM (`corp-ca.pem`) and a combined OS-root plus corporate bundle (`ca-bundle.pem`) read-only (`0444`) inside each session directory and exports `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `GIT_SSL_CAINFO`, `CARGO_HTTP_CAINFO`, and `CODEX_CA_CERTIFICATE` across agent sessions, model discovery, `yunta doctor --box` and `--provider`, networked command judges, closing checks, and environment seed commands. Each launch reads the bundle its live trusted layers name, so a rotated bundle reaches the next launch.
 - **Every TLS client of the daemon:** knowledge search (`kind: rag`), webhook delivery, OIDC discovery and JWKS, the built-in model gateway's upstream, the GitHub forge, the S3 blob store, and the PostgreSQL control store trust the bundle the trusted layers name when `yunta daemon start` runs (machine, organization, and personal, or machine and organization under `--listen`). A changed bundle reaches them at the next daemon restart. When a trusted layer does not parse or the bundle does not load, the daemon still starts, so that `yunta check --config` can report the cause, and it trusts nothing in the bundle's place: the forge, webhook deliveries, and knowledge searches fail with the configuration's diagnostic until `yunta daemon restart` finds a bundle it can load, and a daemon that needs a client to start (OIDC, the S3 store, the PostgreSQL store, the built-in gateway) exits with code 1. `yunta migrate --postgres-url` trusts the same roots.
 
+The system's roots in the combined file come from the first system roots file the machine has (such as `/etc/ssl/cert.pem` or `/etc/ssl/certs/ca-certificates.crt`); the daemon looks it up once, when it loads the bundle. On a machine with none, the combined file holds the bundle alone, and a launched tool that replaces its own roots with it trusts only the bundle. Every daemon screen says so: `yunta daemon status`, `yunta doctor`, the TUI's daemon screen, the desktop app's Migrations section, and the web app's Daemon page. The same screens say when the daemon has no trust store for its own clients, with the fix, beside each warning the daemon reports.
+
 The bundle must be a regular PEM file of root certificates outside the repository, outside credential directories, and outside `permissions.read.deny`.
+
+When a session fails and neither the CLI nor the egress proxy says why, Yunta checks the certificate of each model host the session reached with a TLS handshake of its own, through `network.upstream_proxy` when the host is public and one is set, against the roots the session was given. A host whose issuer those roots lack fails the session with `untrusted_certificate`, naming the host and the fix: add that issuer to `network.ca_bundle` and retry.
 
 Client-side processes that run where no host configuration exists (CLI, MCP, and TUI against `--server`, the bridges, `yunta worker`, and `yunta login`) trust the system's roots plus the PEM file `YUNTA_CA_CERT` names.
 
@@ -112,7 +116,7 @@ yunta doctor --box --provider claude -- /usr/bin/nc -vz -w 2 127.0.0.1 18787
 ```sh
 yunta check --config
 yunta doctor
-yunta doctor --provider codex
+yunta provider probe codex
 yunta provider status
 yunta provider models
 yunta check yunta/fix
@@ -121,10 +125,10 @@ yunta check yunta/fix
 | What you see | What to do |
 | --- | --- |
 | Project not initialized | Run setup in the repository that owns the workflow. |
-| No provider available | Check the daemon's executable path and provider login. `doctor` can exit 1 even when the command-only tutorial works. |
+| A provider cannot launch | The preflight and `yunta provider status` name each issue a session would be refused with, by its code, message, and fix (such as `provider_binary_not_found` or `provider_login_missing`); follow its fix. `yunta check --config` names the ones an edit to a configuration layer fixes (such as `provider_secret_undeclared` or `read_deny_hides_provider_path`), so a configuration that is right passes on a machine with no CLI installed and no login. `doctor` can exit 1 even when the command-only tutorial works. |
 | Sandbox unavailable | Check the [platform requirements](../explanation/security-and-sessions.md) before launching an agent. |
 | Gateway unavailable or denied | Confirm the local gateway is listening, verify `yunta doctor --box --provider <id> -- <cmd>`, and check `yunta check --config` for policy or configuration errors. |
-| Provider confinement conflict | `yunta check --config` and preflight reject `permissions.read.deny` rules that shadow an active provider's binary, toolchain (including `~/.codex/packages`), or required auth path, as well as escaping symlinks in writable provider state directories. For full isolated `CODEX_HOME` on macOS when using ChatGPT login, set `cli_auth_credentials_store = "file"` in `~/.codex/config.toml` or use API keys or a gateway. |
+| `read_deny_hides_provider_path` | A `permissions.read.deny` entry hides what a session of that provider opens: its binary, its toolchain (including `~/.codex/packages`), or the login it uses. Narrow the entry. An entry may use `*` only in its last component; a layer with any other pattern does not parse. For full isolated `CODEX_HOME` on macOS when using ChatGPT login, set `cli_auth_credentials_store = "file"` in `~/.codex/config.toml` or use API keys or a gateway. |
 | Unknown runner or command | Match the workflow's role and `run` names to the project configuration. |
 | The wrong base or files | Inspect the configured base and Git status. Use `--base` for another ref or `--with-changes` to include local edits deliberately. |
 

@@ -15,6 +15,7 @@ import { Button, type SemanticTone, TonePill } from "../../components/ui";
 import { formatUptime } from "../../lib/format";
 import { hasMinimumRole } from "../../protocol/client";
 import type {
+  DaemonNoticeTone,
   DiagnoseBundle,
   MigrationApplyResult,
   MigrationDomain,
@@ -42,6 +43,12 @@ const RISK_META: Record<MigrationRisk, { label: string; tone: SemanticTone }> = 
   schema_repair: { label: "schema repair", tone: "warning" },
   policy_reset: { label: "policy reset", tone: "danger" },
   user_file_edit: { label: "config edit", tone: "neutral" },
+};
+
+const NOTICE_CLASSES: Record<DaemonNoticeTone, string> = {
+  problem: "border-tone-danger-border bg-tone-danger-bg/50 text-tone-danger-fg",
+  warning: "border-tone-warning-border bg-tone-warning-bg/50 text-tone-warning-fg",
+  note: "border-tone-info-border bg-tone-info-bg/50 text-tone-info-fg",
 };
 
 export function DaemonPage() {
@@ -212,6 +219,20 @@ export function DaemonPage() {
               <p className="break-words">{maintenanceReason}</p>
             </div>
           ) : null}
+
+          {(status.notices ?? []).map((notice) => (
+            <div
+              key={notice.text}
+              role={notice.tone === "problem" ? "alert" : "status"}
+              className={`flex items-start gap-2 rounded-sm border px-3 py-2 text-body ${NOTICE_CLASSES[notice.tone]}`}
+            >
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+              <div className="space-y-1 break-words">
+                <p>{notice.text}</p>
+                {notice.fix ? <p className="text-ink-muted">fix: {notice.fix}</p> : null}
+              </div>
+            </div>
+          ))}
 
           <dl className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 text-body">
             <MetricCell label="Live runs" value={String(status.live_runs)} />

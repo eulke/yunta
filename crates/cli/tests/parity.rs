@@ -117,9 +117,22 @@ nodes:
             std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         let forge = Arc::new(InMemoryForge::new());
-        let engine =
-            Arc::new(Engine::open(proj, person, data, forge.clone(), fixed_clock(), true).unwrap());
-        engine.set_provider_search_path(fake_bin.display().to_string());
+        let host = yunta_testkit::host::host_paths(root.join("home"));
+        let engine = Arc::new(
+            Engine::open(
+                proj,
+                person,
+                data,
+                forge.clone(),
+                fixed_clock(),
+                true,
+                yunta_sandbox::host_paths::HostPaths {
+                    path_var: format!("{}:{}", fake_bin.display(), host.path_var),
+                    ..host
+                },
+            )
+            .unwrap(),
+        );
         engine.set_provider_factory(
             yunta_testkit::agent_double::ProtocolTestProvider::auto_fulfill_factory(),
         );
@@ -1044,9 +1057,9 @@ nodes:
     }
 
     #[tokio::test]
-    async fn doctor_provider_probe_exits_zero_or_one_across_human_json_and_tsv() {
+    async fn provider_probe_exits_zero_or_one_across_human_json_and_tsv() {
         let tmp = TempDir::new().unwrap();
-        let (daemon, engine, _forge) = setup_daemon(tmp.path(), "doctor-probe").await;
+        let (daemon, engine, _forge) = setup_daemon(tmp.path(), "provider-probe").await;
         let tx = SocketRpcTransport::new(daemon.socket_path().to_path_buf(), Surface::Cli, false);
 
         let fake_acp = tmp.path().join("fake-cli-probe");
@@ -1070,46 +1083,66 @@ nodes:
         )
         .unwrap();
 
-        // Passing probe exits 0 across human, --json, and --tsv.
+        // A ready provider exits 0 across human, --json, and --tsv.
         let ok_json = run_cli_with_transport(
-            &argv(&["--json", "doctor", "--provider", "ok-acp", "--loads", "run"]),
+            &argv(&["--json", "provider", "probe", "ok-acp", "--loads", "run"]),
             &tx,
         )
         .await;
         assert_eq!(
             ok_json.exit_code, 0,
-            "passing --provider probe must exit 0; stdout={} stderr={}",
+            "a ready provider must exit 0; stdout={} stderr={}",
             ok_json.stdout, ok_json.stderr
         );
         let parsed: Value = serde_json::from_str(&ok_json.stdout).unwrap();
-        assert_eq!(parsed["ok"], Value::Bool(true));
-        assert_eq!(parsed["loads"], Value::String("run".into()));
+        assert_eq!(parsed["problems"], json!(0));
+        assert_eq!(parsed["verdict"], json!("Ready."));
+        assert_eq!(parsed["plan"]["loads"], json!("run"));
 
-        let ok_human =
-            run_cli_with_transport(&argv(&["doctor", "--provider", "ok-acp"]), &tx).await;
+        let ok_human = run_cli_with_transport(&argv(&["provider", "probe", "ok-acp"]), &tx).await;
         assert_eq!(ok_human.exit_code, 0);
-        assert!(ok_human.stdout.contains("Provider readiness"));
+        assert!(ok_human.stdout.contains("Proof"), "{}", ok_human.stdout);
+        assert!(ok_human.stdout.contains("Ready."), "{}", ok_human.stdout);
 
         let ok_tsv =
-            run_cli_with_transport(&argv(&["--tsv", "doctor", "--provider", "ok-acp"]), &tx).await;
+            run_cli_with_transport(&argv(&["--tsv", "provider", "probe", "ok-acp"]), &tx).await;
         assert_eq!(ok_tsv.exit_code, 0);
-        assert!(ok_tsv.stdout.contains("startup\tok\t"));
+        assert!(
+            ok_tsv.stdout.contains("proof\tstarts\tpassed\t"),
+            "{}",
+            ok_tsv.stdout
+        );
 
-        // Failing probe exits 1 across human, --json, and --tsv.
+        // A provider whose plan has a problem exits 1 across human, --json, and --tsv.
         let bad_json =
-            run_cli_with_transport(&argv(&["--json", "doctor", "--provider", "bad-acp"]), &tx)
-                .await;
+            run_cli_with_transport(&argv(&["--json", "provider", "probe", "bad-acp"]), &tx).await;
         assert_eq!(bad_json.exit_code, 1);
         let bad_parsed: Value = serde_json::from_str(&bad_json.stdout).unwrap();
-        assert_eq!(bad_parsed["ok"], Value::Bool(false));
+        assert_eq!(bad_parsed["verdict"], json!("Not ready: 1 problem."));
+
+        let bad_human = run_cli_with_transport(&argv(&["provider", "probe", "bad-acp"]), &tx).await;
+        assert_eq!(bad_human.exit_code, 1);
+        // Like every check that fails, the human answer goes to stderr.
+        assert!(
+            bad_human.stderr.contains("Not ready: 1 problem."),
+            "{}",
+            bad_human.stderr
+        );
 
         let bad_tsv =
-            run_cli_with_transport(&argv(&["--tsv", "doctor", "--provider", "bad-acp"]), &tx).await;
+            run_cli_with_transport(&argv(&["--tsv", "provider", "probe", "bad-acp"]), &tx).await;
         assert_eq!(bad_tsv.exit_code, 1);
-        assert!(bad_tsv.stdout.contains("binary\tfail\t"));
+        assert!(
+            bad_tsv.stdout.contains("plan\tcli\tproblem\t"),
+            "{}",
+            bad_tsv.stdout
+        );
 
-        // Conflicting clap combinations exit 2 cleanly.
-        let conflict_loads_box = run_cli_with_transport(
+        // `--provider` alone is a usage error; it only shapes `doctor --box`.
+        let doctor_provider =
+            run_cli_with_transport(&argv(&["doctor", "--provider", "ok-acp"]), &tx).await;
+        assert_eq!(doctor_provider.exit_code, 2);
+        let doctor_loads = run_cli_with_transport(
             &argv(&[
                 "doctor",
                 "--box",
@@ -1123,8 +1156,7 @@ nodes:
             &tx,
         )
         .await;
-        assert_eq!(conflict_loads_box.exit_code, 2);
-
+        assert_eq!(doctor_loads.exit_code, 2);
         let conflict_rebuild =
             run_cli_with_transport(&argv(&["doctor", "--rebuild", "--provider", "ok-acp"]), &tx)
                 .await;

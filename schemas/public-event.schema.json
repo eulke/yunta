@@ -76,7 +76,8 @@
         "cap",
         "checkout",
         "interrupted",
-        "infra"
+        "infra",
+        "launch_refused"
       ],
       "type": "string"
     },

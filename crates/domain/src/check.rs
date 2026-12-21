@@ -2850,6 +2850,12 @@ fn check_routes<const WITH_CALLEES: bool>(
             if matches!(node.kind, NodeKind::Agent(_) | NodeKind::Tasks(_)) {
                 possible.extend([FailureKind::Notes, FailureKind::Contested]);
             }
+            if matches!(
+                node.kind,
+                NodeKind::Agent(_) | NodeKind::Command(_) | NodeKind::Tasks(_)
+            ) {
+                possible.push(FailureKind::LaunchRefused);
+            }
             // Checks may fail to run without an environment. The failure decision
             // is the fallback when the workflow supplies no infrastructure route.
             if matches!(node.kind, NodeKind::Tasks(_))

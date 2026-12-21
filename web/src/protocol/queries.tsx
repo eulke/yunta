@@ -39,6 +39,7 @@ import type {
   PackParams,
   PolicySaveParams,
   ProjectInitParams,
+  ProviderProbeParams,
   RunActionParams,
   RunDeleteParams,
   RunGrantParams,
@@ -769,6 +770,13 @@ export function useProviderModels(enabled = true) {
     queryFn: () => yuntaClient.call("provider.models", {}),
     enabled,
     staleTime: 60_000,
+  });
+}
+
+/** Proves how one provider would launch on the daemon's machine; sends a turn only when asked. */
+export function useProviderProbeMutation() {
+  return useMutation({
+    mutationFn: (params: ProviderProbeParams) => yuntaClient.call("provider.probe", params),
   });
 }
 

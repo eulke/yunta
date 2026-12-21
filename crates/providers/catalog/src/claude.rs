@@ -1,6 +1,9 @@
 //! Claude Code configuration and confinement profile.
 
-use crate::{BaseUrlSetting, CliProfile, Discovery, ProviderKind, ReplaceableState, SkillDelivery};
+use crate::{
+    BaseUrlSetting, CliProfile, Discovery, ManagedFiles, ManagedFormat, ManagedKey,
+    ManagedSettings, ModelApi, PersonalSwitch, ProviderKind, ReplaceableState, SkillDelivery,
+};
 
 const ID: &str = "claude";
 
@@ -21,8 +24,45 @@ pub(super) const PROFILE: CliProfile = CliProfile {
     keychain: true,
     protected: &[".claude/settings.json"],
     personal: &[],
+    self_written: &[],
     skills: SkillDelivery::PluginDir,
     loopback_ipc: false,
     base_url: Some(BaseUrlSetting::Env("ANTHROPIC_BASE_URL")),
+    model_api: Some(ModelApi::AnthropicMessages),
+    api_base_url: None,
+    command_base_url_env: Some("ANTHROPIC_BASE_URL"),
     credential_env: &["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"],
+    switch: PersonalSwitch::Flags(&["--setting-sources", ""]),
+    login_file: None,
+    login_paths: &[
+        ".claude/.credentials.json",
+        ".claude/backups",
+        ".claude.json",
+        ".claude.json.backup*",
+        ".claude.json.tmp.*",
+    ],
+    login_service: Some("Claude"),
+    settings_home: Some("~/.claude"),
+    // Claude Code's managed settings documentation: the file in its system directory, then every
+    // `*.json` of `managed-settings.d/` in alphabetical order; `env` merges per variable and the
+    // `apiKeyHelper` shell script returns the API key.
+    managed: Some(ManagedSettings {
+        applied_by: "Claude Code",
+        macos: Some(ManagedFiles {
+            file: "/Library/Application Support/ClaudeCode/managed-settings.json",
+            drop_in_dir: Some("/Library/Application Support/ClaudeCode/managed-settings.d"),
+        }),
+        linux: Some(ManagedFiles {
+            file: "/etc/claude-code/managed-settings.json",
+            drop_in_dir: Some("/etc/claude-code/managed-settings.d"),
+        }),
+        format: ManagedFormat::Json,
+        base_url: &[ManagedKey::Path("env.ANTHROPIC_BASE_URL")],
+        credentials: &[
+            ManagedKey::Path("env.ANTHROPIC_AUTH_TOKEN"),
+            ManagedKey::Path("env.ANTHROPIC_API_KEY"),
+            ManagedKey::Path("env.CLAUDE_CODE_OAUTH_TOKEN"),
+        ],
+        credential_helper: Some(ManagedKey::Path("apiKeyHelper")),
+    }),
 };

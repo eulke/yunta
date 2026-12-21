@@ -551,6 +551,21 @@ fn build_the_change_lines(
         }
     } else {
         push_wrapped(&mut lines, &dec.question, width, theme.body());
+        for issue in &dec.launch_issues {
+            lines.push(Line::default());
+            push_wrapped(
+                &mut lines,
+                &format!("{} ({})", issue.message, issue.code),
+                width,
+                theme.tone(Tone::Warning),
+            );
+            push_wrapped(
+                &mut lines,
+                &format!("fix: {}", issue.fix),
+                width,
+                theme.body(),
+            );
+        }
     }
 
     let plan_notes: Vec<_> = dec

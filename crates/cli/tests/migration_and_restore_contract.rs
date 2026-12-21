@@ -571,6 +571,7 @@ async fn http_rpc_transport_pools_client_across_sequential_rpcs_and_caches_role(
             Arc::new(InMemoryForge::new()),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap(),
     );
@@ -713,6 +714,7 @@ async fn end_to_end_drifted_sqlite_offline_and_online_evolution_with_lossless_co
             Arc::new(InMemoryForge::new()),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp_a.path().join("home")),
         )
         .unwrap();
         let run = engine

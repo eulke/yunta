@@ -99,7 +99,16 @@ fn setup_fixture() -> (TempDir, Arc<Dispatcher>) {
 
     let forge = Arc::new(InMemoryForge::new());
     let engine = Arc::new(
-        Engine::open(project, person, data.clone(), forge, fixed_clock(), false).expect("engine"),
+        Engine::open(
+            project,
+            person,
+            data.clone(),
+            forge,
+            fixed_clock(),
+            false,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
+        )
+        .expect("engine"),
     );
     engine.set_provider_factory(
         yunta_testkit::agent_double::ProtocolTestProvider::auto_fulfill_factory(),

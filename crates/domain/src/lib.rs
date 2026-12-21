@@ -13,6 +13,7 @@
 //! - `initiative`: Multi-repository initiative DAG model, static checking, transitive skip propagation, and abort compensation.
 //! - `expr`: Closed typed expression lexer, parser, static type checker, evaluator, and three-valued `fits`.
 //! - `config`: Layered configuration parser and ceiling-preserving resolver.
+//! - `launch`: How a provider CLI launches on this machine (`CliHome`, `CredentialSource`, `SessionLaunch`) and why it cannot (`ProviderIssue`).
 //! - `edit`: Span-preserving structural YAML edit operations (`WorkflowEdit`) keeping comments and formatting intact.
 //! - `environment`: Ephemeral environment manifest validation, egress-blocked Compose YAML generation, and forwarder env vars.
 //! - `flakiness`: JUnit XML (`$YUNTA_REPORT`) parser and deterministic flakiness diagnosis with vacuous-subset rejection.
@@ -48,6 +49,7 @@ pub mod id;
 pub mod ingestion;
 pub mod initiative;
 pub mod knowledge;
+pub mod launch;
 pub mod learning;
 pub mod merge_queue;
 pub mod metrics;

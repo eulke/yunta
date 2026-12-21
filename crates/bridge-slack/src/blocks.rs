@@ -477,6 +477,7 @@ mod tests {
             previous_round: None,
             resolved_option: None,
             resolved_text: None,
+            launch_issues: Vec::new(),
         };
         let places = decision_review_places(&decision);
         assert_eq!(places.first().map(String::as_str), Some("overview"));
@@ -585,6 +586,7 @@ mod tests {
             previous_round: None,
             resolved_option: None,
             resolved_text: None,
+            launch_issues: Vec::new(),
         };
 
         let modal = build_confirmation_modal(

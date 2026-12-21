@@ -138,6 +138,7 @@ fn parse_check_config_json(raw: &str) -> Result<Config, String> {
                         env: BTreeMap::new(),
                         secrets: BTreeMap::new(),
                         gateway: None,
+                        loads: None,
                         source_scope: None,
                     },
                 );

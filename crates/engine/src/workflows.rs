@@ -16,6 +16,7 @@ use yunta_protocol::views::{
     WorkflowDiagnosticView, WorkflowGraphView, WorkflowPlace, WorkflowSourceView,
     WorkflowSummaryView,
 };
+use yunta_sandbox::host_paths::HostPaths;
 
 /// Maximum number of parsed workflow files retained in memory per [`WorkflowStore`].
 const MAX_WORKFLOW_CACHE_ENTRIES: usize = 256;
@@ -39,12 +40,12 @@ pub fn resolve_local_project_root(cwd: &Path) -> PathBuf {
     canonical
 }
 
-/// Returns `true` when `project_root` is `/` or collides with the user's home directory or
-/// personal configuration root (`person_root`), preventing `project.init` from silently writing
-/// project config into filesystem root or overwriting `~/.yunta/config.yaml` (even when
-/// `$HOME/.git` exists for a dotfiles repository).
+/// Returns `true` when `project_root` is `/` or collides with the user's home directory
+/// (`home`) or personal configuration root (`person_root`), preventing `project.init` from
+/// silently writing project config into filesystem root or overwriting `~/.yunta/config.yaml`
+/// (even when `$HOME/.git` exists for a dotfiles repository).
 #[must_use]
-pub fn is_unsafe_implicit_init_root(project_root: &Path, person_root: &Path) -> bool {
+pub fn is_unsafe_implicit_init_root(project_root: &Path, person_root: &Path, home: &Path) -> bool {
     let canonical_root =
         std::fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
     if canonical_root == Path::new("/") {
@@ -53,17 +54,7 @@ pub fn is_unsafe_implicit_init_root(project_root: &Path, person_root: &Path) -> 
     if crate::engine::project_yunta_collides_with_person(&canonical_root, person_root) {
         return true;
     }
-    let home_from_env = std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .map(|p| std::fs::canonicalize(&p).unwrap_or(p));
-    if home_from_env.as_deref() == Some(canonical_root.as_path()) {
-        return true;
-    }
-    let home_from_dirs = directories::BaseDirs::new()
-        .map(|d| d.home_dir().to_path_buf())
-        .map(|p| std::fs::canonicalize(&p).unwrap_or(p));
-    home_from_dirs.as_deref() == Some(canonical_root.as_path())
+    std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf()) == canonical_root
 }
 
 /// Verifies that every existing path component from `base` through `rel_components`
@@ -329,23 +320,16 @@ impl WorkflowStore {
     ///
     /// When `dry_run` is `true`, performs zero disk writes (skips directory creation and
     /// writing `.yunta/config.yaml`) and returns the full preview [`ProjectInitView`].
+    ///
+    /// `host_paths` is the account the daemon runs as: its home is never a project, its `PATH`
+    /// finds the installed providers, and the toolchains under its home become `read.allow`.
     pub fn init_project(
         &self,
         force: bool,
         dry_run: bool,
+        host_paths: &HostPaths,
     ) -> Result<ProjectInitView, ProtocolError> {
-        self.init_project_with_search_path(force, dry_run, None)
-    }
-
-    /// Variant of [`Self::init_project`] that searches `provider_search_path` instead of
-    /// the process ambient `PATH` when `Some`.
-    pub fn init_project_with_search_path(
-        &self,
-        force: bool,
-        dry_run: bool,
-        provider_search_path: Option<&str>,
-    ) -> Result<ProjectInitView, ProtocolError> {
-        if is_unsafe_implicit_init_root(&self.project_root, &self.person_root) {
+        if is_unsafe_implicit_init_root(&self.project_root, &self.person_root, &host_paths.home) {
             return Err(ProtocolError::refused(
                 "unsafe_project_root",
                 format!(
@@ -355,7 +339,7 @@ impl WorkflowStore {
             ));
         }
         let detected_providers =
-            probe_installed_providers(provider_search_path, &self.project_root);
+            probe_installed_providers(&host_paths.path_var, &self.project_root);
         let primary_provider = detected_providers.first().cloned().unwrap_or_else(|| {
             yunta_domain::config::KnownCli::DEFAULT
                 .profile()
@@ -366,7 +350,7 @@ impl WorkflowStore {
         let reviewer_alt_provider = secondary_provider.as_deref().unwrap_or(&primary_provider);
         let test_command = detect_project_test_command(&self.project_root);
         let test_paths = detect_project_test_paths(&self.project_root);
-        let read_allow = detect_toolchain_read_allow();
+        let read_allow = detect_toolchain_read_allow(&host_paths.home);
         let config_yaml = render_starter_config(
             &primary_provider,
             reviewer_alt_provider,
@@ -1496,14 +1480,10 @@ impl WorkflowStore {
     }
 }
 
-fn probe_installed_providers(provider_search_path: Option<&str>, cwd: &Path) -> Vec<String> {
+fn probe_installed_providers(path_var: &str, cwd: &Path) -> Vec<String> {
     let mut found = Vec::new();
     for decl in yunta_providers::declaration::builtin_declarations() {
-        let located = match provider_search_path {
-            Some(custom) => which::which_in(&decl.binary, Some(custom), cwd).is_ok(),
-            None => which::which(&decl.binary).is_ok(),
-        };
-        if located {
+        if which::which_in(&decl.binary, Some(path_var), cwd).is_ok() {
             found.push(decl.id);
         }
     }
@@ -1663,14 +1643,10 @@ fn render_starter_config(
     serde_saphyr::to_string(&doc).unwrap_or_default()
 }
 
-fn detect_toolchain_read_allow() -> Vec<String> {
-    let Some(dirs) = directories::BaseDirs::new() else {
-        return Vec::new();
-    };
-    let home_path = dirs.home_dir();
+fn detect_toolchain_read_allow(home: &Path) -> Vec<String> {
     yunta_domain::config::KNOWN_PROJECT_TOOLCHAIN_READ_DIRS
         .iter()
-        .filter(|rel| home_path.join(rel).is_dir())
+        .filter(|rel| home.join(rel).is_dir())
         .map(|rel| format!("~/{rel}"))
         .collect()
 }
@@ -1877,9 +1853,11 @@ mod tests {
         std::fs::create_dir_all(&empty_proj).unwrap();
         assert_eq!(detect_project_test_command(&empty_proj), "true");
 
+        let host_paths = yunta_testkit::host::host_paths(tmp.path().join("home"));
+        std::fs::create_dir_all(host_paths.home.join(".cargo")).unwrap();
         let store = WorkflowStore::new(rust_proj.clone(), tmp.path().join("person"));
         // Dry-run must leave `.yunta` completely absent and emit zero pinned model strings.
-        let preview = store.init_project(false, true).unwrap();
+        let preview = store.init_project(false, true, &host_paths).unwrap();
         assert!(preview.ok);
         assert!(preview.dry_run);
         assert!(!preview.wrote_config);
@@ -1889,12 +1867,17 @@ mod tests {
         assert!(!preview.config_yaml.contains("gpt-"));
         assert!(!preview.config_yaml.contains("gemini-"));
 
-        let summary = store.init_project(false, false).unwrap();
+        let summary = store.init_project(false, false, &host_paths).unwrap();
         assert!(summary.wrote_config);
         assert!(!summary.dry_run);
         assert_eq!(summary.test_command, "cargo test");
 
         let cfg_text = std::fs::read_to_string(rust_proj.join(".yunta/config.yaml")).unwrap();
+        assert!(
+            cfg_text.contains("~/.cargo"),
+            "a toolchain in the daemon's home becomes `read.allow`: {cfg_text}"
+        );
+        assert!(!cfg_text.contains("~/.rustup"), "{cfg_text}");
         assert!(!cfg_text.contains("model:"));
         assert!(cfg_text.contains("effort: low"));
         assert!(cfg_text.contains("effort: medium"));
@@ -1911,7 +1894,7 @@ mod tests {
             .all(|r| r.model.is_none()));
 
         let empty_store = WorkflowStore::new(empty_proj.clone(), tmp.path().join("person2"));
-        let empty_summary = empty_store.init_project(false, false).unwrap();
+        let empty_summary = empty_store.init_project(false, false, &host_paths).unwrap();
         assert_eq!(empty_summary.test_command, "true");
         let empty_cfg = std::fs::read_to_string(empty_proj.join(".yunta/config.yaml")).unwrap();
         yunta_domain::config::parse_config(&empty_cfg, yunta_domain::config::ConfigScope::Project)

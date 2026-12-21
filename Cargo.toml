@@ -178,7 +178,6 @@ serde_urlencoded = "0.7"
 serde_with = { version = "3", default-features = false, features = ["std", "macros"] }
 service-manager = { version = "0.11", default-features = false }
 sha2 = "0.11"
-shellexpand = "3"
 shlex = "2"
 slack-blocks = "0.25"
 slug = "0.1"

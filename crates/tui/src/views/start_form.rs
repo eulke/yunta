@@ -537,7 +537,7 @@ fn append_preflight_lines(
                                 theme.tone(Tone::Accent),
                             )));
                         }
-                        PreflightIssueKind::NoProvidersAvailable
+                        PreflightIssueKind::Provider { .. }
                         | PreflightIssueKind::GatewayUnavailable { .. } => {
                             for chunk in hard_wrap_tokens(&issue.message, inner_w) {
                                 lines.push(Line::from(Span::styled(

@@ -27,10 +27,11 @@ use yunta_protocol::methods::{
     KnowledgeSearchHit, KnowledgeSearchParams, KnowledgeSearchResult, KnowledgeSourcesResult,
     KnowledgeSyncParams, KnowledgeSyncResult, LearningDismissParams, LearningProposalsResult,
     MergeQueueEvictParams, MergeQueueItemIdParams, MergeQueueStatusView, Method,
-    MetricsFlakyResult, PackParams, PolicyStatusView, PreflightMode, ProjectInitParams, Role,
-    RunDeleteParams, RunGrantParams, RunListParams, RunPreflightParams, RunPruneParams,
-    RunPruneResult, RunRequest, RunResumeParams, SessionMessageParams, WorkflowCheckParams,
-    WorkflowGetParams, WorkflowGraphParams, WorkflowSaveParams, WorkflowSaveResult,
+    MetricsFlakyResult, PackParams, PolicyStatusView, PreflightMode, ProjectInitParams,
+    ProviderProbeParams, ProviderProbeResult, Role, RunDeleteParams, RunGrantParams, RunListParams,
+    RunPreflightParams, RunPruneParams, RunPruneResult, RunRequest, RunResumeParams,
+    SessionMessageParams, WorkflowCheckParams, WorkflowGetParams, WorkflowGraphParams,
+    WorkflowSaveParams, WorkflowSaveResult,
 };
 use yunta_protocol::rpc::RpcNotification;
 use yunta_protocol::views::{
@@ -132,6 +133,10 @@ pub enum Effect {
         expected_revisions: BTreeMap<String, String>,
     },
     GetProviderModels,
+    /// Proves how one provider would launch on the daemon's machine; no turn is sent.
+    ProbeProvider {
+        provider: String,
+    },
     StartRun {
         workflow: String,
         request: Option<String>,
@@ -277,6 +282,7 @@ impl Effect {
             Self::LoadMigrationPlan => Method::MigrationPlan,
             Self::ApplyMigrations { .. } => Method::MigrationApply,
             Self::GetProviderModels => Method::ProviderModels,
+            Self::ProbeProvider { .. } => Method::ProviderProbe,
             Self::StartRun { .. } => Method::RunStart,
             Self::StopRun { .. } => Method::RunStop,
             Self::ResumeRun { .. } => Method::RunResume,
@@ -396,6 +402,12 @@ impl Effect {
                 expected_revisions: expected_revisions.clone(),
             }),
             Self::GetProviderModels => json!({}),
+            Self::ProbeProvider { provider } => to_json(ProviderProbeParams {
+                provider: provider.clone(),
+                project: None,
+                loads: None,
+                turn: false,
+            }),
             Self::StartRun {
                 workflow,
                 request,
@@ -656,6 +668,21 @@ impl Effect {
                 News::ProviderModelsLoaded,
                 News::ProviderModelsFailed,
             ),
+            Self::ProbeProvider { provider } => {
+                let provider = provider.clone();
+                let failed = provider.clone();
+                decode_or_map::<ProviderProbeResult>(
+                    val,
+                    |result| News::ProviderProbed {
+                        provider,
+                        result: Box::new(result),
+                    },
+                    |error| News::ProviderProbeFailed {
+                        provider: failed,
+                        error,
+                    },
+                )
+            }
             Self::StartRun { .. } => {
                 decode_or_map::<RunView>(val, News::RunStarted, News::StartRunFailed)
             }
@@ -923,6 +950,14 @@ pub enum News {
     MigrationFailed(ProtocolError),
     ProviderModelsLoaded(Vec<ProviderModelCatalogView>),
     ProviderModelsFailed(ProtocolError),
+    ProviderProbed {
+        provider: String,
+        result: Box<ProviderProbeResult>,
+    },
+    ProviderProbeFailed {
+        provider: String,
+        error: ProtocolError,
+    },
     RunsLoaded(Vec<RunView>),
     WorkflowsLoaded(Vec<WorkflowSummaryView>),
     WorkflowLoaded(WorkflowSourceView),
@@ -1326,6 +1361,9 @@ mod tests {
                 expected_revisions: BTreeMap::new(),
             },
             Effect::GetProviderModels,
+            Effect::ProbeProvider {
+                provider: "codex".into(),
+            },
             Effect::StartRun {
                 workflow: "w".into(),
                 request: None,

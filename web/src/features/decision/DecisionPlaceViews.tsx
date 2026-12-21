@@ -85,6 +85,23 @@ export function OverviewPlace({
           </p>
         </section>
       )}
+      {(decision.launch_issues ?? []).length > 0 ? (
+        <section className="rounded-md border border-tone-warning-border bg-tone-warning-bg/50 p-4 space-y-3">
+          <h2 className="text-label font-medium text-tone-warning-fg">Launch refused</h2>
+          <ul className="space-y-2">
+            {(decision.launch_issues ?? []).map((issue) => (
+              <li key={`${issue.code}:${issue.message}`} className="space-y-1">
+                <p className="whitespace-pre-wrap break-words text-body text-ink-primary">
+                  {issue.message} <span className="font-mono text-ink-muted">({issue.code})</span>
+                </p>
+                <p className="whitespace-pre-wrap break-words text-caption text-ink-body">
+                  fix: {issue.fix}
+                </p>
+              </li>
+            ))}
+          </ul>
+        </section>
+      ) : null}
       {decision.previous_round ? (
         <section className="rounded-md border border-tone-info-border bg-tone-info-bg/50 p-4 space-y-2">
           <h2 className="text-label font-medium text-tone-info-fg">

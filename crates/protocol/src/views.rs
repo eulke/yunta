@@ -192,6 +192,38 @@ pub struct DecisionView {
     pub resolved_option: Option<OptionId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_text: Option<String>,
+    /// What stopped the launch of the node's last visit, each with its fix, written for the
+    /// reader of this view. Empty unless the visit failed before its CLI started.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub launch_issues: Vec<LaunchIssueView>,
+}
+
+/// One issue that stopped a launch, as a reader sees it. Not the recorded issue: a remote
+/// reader receives only the code, message and fix written for a remote reader.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LaunchIssueView {
+    pub code: String,
+    pub message: String,
+    pub fix: String,
+}
+
+impl LaunchIssueView {
+    /// The issue written for its reader: `remote` hides what only this machine may see.
+    #[must_use]
+    pub fn for_reader(issue: &yunta_domain::launch::LaunchIssue, remote: bool) -> Self {
+        Self {
+            code: issue.code().to_string(),
+            message: issue.message(remote),
+            fix: issue.fix(remote),
+        }
+    }
+}
+
+impl From<&yunta_domain::launch::LaunchIssue> for LaunchIssueView {
+    /// The issue as recorded: a remote reader's events are redacted before they are projected.
+    fn from(issue: &yunta_domain::launch::LaunchIssue) -> Self {
+        Self::for_reader(issue, false)
+    }
 }
 
 /// Recommendation banner on a decision.
@@ -387,7 +419,8 @@ pub struct SessionView {
     pub model: String,
     pub active: bool,
     pub parked: bool,
-    pub backend: String,
+    /// The box the session ran in, as its launch recorded it: never the reader's machine.
+    pub backend: yunta_domain::launch::SandboxBackend,
 }
 
 /// Token and cost usage summary including cost-weighted normalized total and KV hit rate.
@@ -707,6 +740,80 @@ pub struct DaemonStatusView {
     pub maintenance_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// The trust store the daemon's own HTTP clients use.
+    #[serde(default)]
+    pub trust: DaemonTrustView,
+    /// What a daemon screen says beside its rows, from [`daemon_notices`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<DaemonNotice>,
+}
+
+/// The state of the daemon's trust store, as `yunta doctor` reports it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DaemonTrustView {
+    /// Why the daemon started with no trust store for its own HTTP clients; `None` when it has
+    /// one. Its clients refuse to connect until the cause is repaired and the daemon restarts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing: Option<LaunchIssueView>,
+    /// `network.ca_bundle` is set and this machine has no system roots file, so the file a
+    /// launched tool that replaces its own roots reads holds the bundle alone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bundle_without_system_roots: bool,
+}
+
+/// What a daemon screen says beside its rows, in order: each of `warnings`, then the state of
+/// `trust`. The daemon words them once on [`DaemonStatusView::notices`], so the CLI, the TUI, the
+/// desktop and the web say the same sentence.
+#[must_use]
+pub fn daemon_notices(warnings: &[String], trust: &DaemonTrustView) -> Vec<DaemonNotice> {
+    let mut notices: Vec<DaemonNotice> = warnings
+        .iter()
+        .map(|warning| DaemonNotice {
+            tone: DaemonNoticeTone::Warning,
+            text: format!("Warning: {warning}"),
+            fix: None,
+        })
+        .collect();
+    if let Some(missing) = &trust.missing {
+        notices.push(DaemonNotice {
+            tone: DaemonNoticeTone::Problem,
+            text: format!(
+                "The daemon has no trust store for its own HTTP clients: {}",
+                missing.message
+            ),
+            fix: Some(missing.fix.clone()),
+        });
+    }
+    if trust.bundle_without_system_roots {
+        notices.push(DaemonNotice {
+                tone: DaemonNoticeTone::Note,
+                text: "`network.ca_bundle` is set and this machine has no system roots file: a launched tool that replaces its own roots trusts the bundle alone.".to_string(),
+                fix: None,
+            });
+    }
+    notices
+}
+
+/// One thing a daemon screen says beside its rows, worded by [`daemon_notices`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DaemonNotice {
+    pub tone: DaemonNoticeTone,
+    pub text: String,
+    /// What repairs it, when the notice is a problem.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix: Option<String>,
+}
+
+/// How much a [`DaemonNotice`] matters to its reader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DaemonNoticeTone {
+    /// The daemon's own HTTP clients refuse to connect until it is repaired.
+    Problem,
+    /// A condition the daemon reports about itself.
+    Warning,
+    /// A fact about how launches trust certificates.
+    Note,
 }
 
 /// Evolution domain owning one pending or applied migration item.
@@ -841,11 +948,9 @@ pub struct ProviderGatewayStatusView {
     pub origin: Option<String>,
     /// Network access class (`public` or `private`).
     pub access: yunta_domain::config::GatewayAccess,
-    /// Static configuration or policy readiness state.
+    /// The state the launch value's issues give the gateway; what is wrong is in
+    /// [`ProviderStatusView::issues`].
     pub state: GatewayStatusState,
-    /// Operator diagnostic when `state` is `invalid` or `policy_denied` (sanitized remotely).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub detail: Option<String>,
 }
 
 /// Status of one configured provider CLI returned by `provider.status`.
@@ -862,6 +967,11 @@ pub struct ProviderStatusView {
     /// Static gateway binding summary when this provider routes through a gateway.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gateway: Option<ProviderGatewayStatusView>,
+    /// What stops a session of this provider from launching on this machine under the run's
+    /// default `loads:`, each with its fix, from the launch value a session builds. Empty when a
+    /// session would launch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub issues: Vec<LaunchIssueView>,
 }
 
 /// How a provider's model catalog was obtained.
@@ -917,7 +1027,12 @@ pub enum PreflightIssueKind {
     MissingCommands {
         commands: Vec<String>,
     },
-    NoProvidersAvailable,
+    /// The launch value of a provider a session of this run would start refuses it: `issue` is
+    /// the issue's code, and the [`PreflightIssue`]'s message and fix are the issue's own.
+    Provider {
+        provider: String,
+        issue: String,
+    },
     WorkflowNotFound {
         workflow: String,
     },

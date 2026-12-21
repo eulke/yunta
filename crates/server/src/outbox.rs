@@ -829,7 +829,14 @@ mod tests {
         std::fs::create_dir_all(&data).expect("data dir");
         // An organization layer that does not parse: the daemon cannot know its roots.
         std::fs::write(data.join("org-config.yaml"), "version: 1\nnetwork: [\n").expect("layer");
-        let no_trust_store = DaemonCaBundle::load(&data, None, td.path(), false).await;
+        let no_trust_store = DaemonCaBundle::load(
+            &yunta_testkit::host::host_paths(td.path().join("home")),
+            &data,
+            None,
+            td.path(),
+            false,
+        )
+        .await;
         let refusal = no_trust_store.bundle().expect_err("no trust store").fix;
 
         let hub_with_delivery = |db: &str| {

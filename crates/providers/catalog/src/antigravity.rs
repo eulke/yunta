@@ -1,6 +1,6 @@
 //! Antigravity ACP configuration and confinement profile.
 
-use crate::{CliProfile, Discovery, ProviderKind, SkillDelivery};
+use crate::{CliProfile, Discovery, PersonalSwitch, ProviderKind, SkillDelivery};
 
 const ID: &str = "antigravity";
 
@@ -20,9 +20,19 @@ pub(super) const PROFILE: CliProfile = CliProfile {
     mac_readable: &["Library/Application Support/Antigravity"],
     keychain: true,
     protected: &[".gemini/antigravity-cli/settings.json"],
-    personal: &[".gemini/antigravity-cli/skills"],
+    personal: &[".gemini/antigravity-cli/skills/"],
+    self_written: &[],
     skills: SkillDelivery::AcpAddDir,
     loopback_ipc: true,
     base_url: None,
+    model_api: None,
+    api_base_url: None,
+    command_base_url_env: None,
     credential_env: &[],
+    switch: PersonalSwitch::Flags(&["--include-default-customizations=false"]),
+    login_file: None,
+    login_paths: &[],
+    login_service: None,
+    settings_home: None,
+    managed: None,
 };

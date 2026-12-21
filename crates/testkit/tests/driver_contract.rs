@@ -17,18 +17,27 @@ mod unix_driver_contract {
     use std::sync::{Arc, OnceLock};
 
     use tempfile::TempDir;
+    use yunta_domain::config::{Config, ConfigScope, LoadsPolicy, ProviderConfig, SecretSource};
+    use yunta_domain::id::{ProviderId, SecretName};
+    use yunta_domain::launch::SandboxBackend;
     use yunta_providers::declaration::{builtin_declarations, ProviderDeclaration, ProviderKind};
     use yunta_providers::driver_for_kind;
+    use yunta_providers::launch::{
+        check_provider, derive_launch, resolve_provider, LaunchSite, ProviderLaunch,
+        ProviderRequest, ResolvedProvider, StateAccess,
+    };
     use yunta_providers::port::{
         DefaultPolicyBroker, PermissionDecision, Session, SessionEnd, SessionEvent,
         SessionFailureCause, SessionSpec, StopReason, Turn,
     };
     use yunta_providers::skills::{SkillLoadMode, SkillSpec};
+    use yunta_sandbox::ca_bundle::CaBundle;
     use yunta_sandbox::confinement::{Confinement, Network, ResourceLimits};
     use yunta_sandbox::env::{
         build_session_env, write_session_git_config, SecretRedactor, SessionEnvSpec,
     };
-    use yunta_sandbox::process::sample_marked_processes;
+    use yunta_sandbox::host_paths::HostPaths;
+    use yunta_sandbox::process::{sample_marked_processes, ProcessMark};
     use yunta_testkit::script::{DoubleScript, TurnAction};
     use yunta_testkit::tool_server::TestToolServer;
 
@@ -79,6 +88,10 @@ mod unix_driver_contract {
         sess_dir: PathBuf,
         server: TestToolServer,
         policy: Arc<DefaultPolicyBroker>,
+        /// The account the provider launches as, apart from the box's own `HOME`.
+        host_paths: HostPaths,
+        data_dir: PathBuf,
+        conversation_dir: PathBuf,
     }
 
     impl Harness {
@@ -102,27 +115,104 @@ mod unix_driver_contract {
                 )
                 .unwrap(),
             );
+            let host_paths = yunta_testkit::host::host_paths(root.path().join("home"));
+            let data_dir = root.path().join("data");
+            let conversation_dir = root.path().join("conversation");
+            std::fs::create_dir_all(&data_dir).unwrap();
             Self {
                 _root: root,
                 tree,
                 sess_dir,
                 server,
                 policy,
+                host_paths,
+                data_dir,
+                conversation_dir,
             }
+        }
+
+        /// What a local session hands the driver for `kind` running `program` with `args`, as
+        /// `providers.<id>.command` names them, in `conf`, the box the test built: the value
+        /// resolves the provider and derives the launch. Codex runs on a key Yunta hands it in
+        /// `OPENAI_API_KEY`, as a session with `providers.codex.secrets` does, so it needs no
+        /// login.
+        fn launch(
+            &self,
+            kind: ProviderKind,
+            program: PathBuf,
+            args: Vec<String>,
+            mut conf: Confinement,
+        ) -> (ResolvedProvider, ProviderLaunch) {
+            let decl = declaration_for_kind(kind);
+            let provider = ProviderId::parse(&decl.id).unwrap();
+            let mut command = vec![program.to_string_lossy().into_owned()];
+            command.extend(args);
+            let mut pcfg = ProviderConfig {
+                cli: decl.builtin,
+                acp: Vec::new(),
+                command,
+                hosts: Vec::new(),
+                env: BTreeMap::new(),
+                secrets: BTreeMap::new(),
+                gateway: None,
+                loads: None,
+                source_scope: Some(ConfigScope::Person),
+            };
+            let mut config = Config::default();
+            if kind == ProviderKind::Codex {
+                let secret = SecretName::parse("DRIVER_CONTRACT_KEY").unwrap();
+                pcfg.secrets
+                    .insert("OPENAI_API_KEY".to_string(), secret.clone());
+                config
+                    .host
+                    .secrets
+                    .insert(secret, SecretSource::Env("DRIVER_CONTRACT_KEY".to_string()));
+                conf.env.insert(
+                    "OPENAI_API_KEY".to_string(),
+                    "driver-contract-key".to_string(),
+                );
+            }
+            config.host.providers.insert(provider.clone(), pcfg);
+            let request = ProviderRequest {
+                provider: &provider,
+                config: &config,
+                loads: LoadsPolicy::Run,
+                state_access: StateAccess::ReadWrite,
+                host_paths: &self.host_paths,
+                data_dir: &self.data_dir,
+                backend: SandboxBackend::on_host(conf.external).unwrap(),
+                remote: false,
+                policy: None,
+                denied_loopback_ports: &[],
+                builtin_gateway: None,
+                ca_bundle: CaBundle::default(),
+            };
+            assert!(check_provider(&request).unwrap().is_none());
+            let resolved = resolve_provider(&request, None).unwrap();
+            let launch = derive_launch(
+                &resolved,
+                LaunchSite {
+                    confinement: conf,
+                    conversation_dir: &self.conversation_dir,
+                    run_token: None,
+                },
+            )
+            .unwrap();
+            (resolved, launch)
         }
 
         async fn open_with_script(
             &self,
             kind: ProviderKind,
             script: &DoubleScript,
-            session_mark: &str,
+            process_mark: &ProcessMark,
             resume_handle: Option<String>,
             secrets: &[&str],
         ) -> Session {
             self.open_with_script_and_pass(
                 kind,
                 script,
-                session_mark,
+                process_mark,
                 resume_handle,
                 secrets,
                 &BTreeMap::new(),
@@ -134,7 +224,7 @@ mod unix_driver_contract {
             &self,
             kind: ProviderKind,
             script: &DoubleScript,
-            session_mark: &str,
+            process_mark: &ProcessMark,
             resume_handle: Option<String>,
             secrets: &[&str],
             pass_vars: &BTreeMap<String, String>,
@@ -142,7 +232,7 @@ mod unix_driver_contract {
             self.open_with_options(
                 kind,
                 script,
-                session_mark,
+                process_mark,
                 resume_handle,
                 secrets,
                 pass_vars,
@@ -157,7 +247,7 @@ mod unix_driver_contract {
             &self,
             kind: ProviderKind,
             script: &DoubleScript,
-            session_mark: &str,
+            process_mark: &ProcessMark,
             resume_handle: Option<String>,
             secrets: &[&str],
             pass_vars: &BTreeMap<String, String>,
@@ -167,7 +257,7 @@ mod unix_driver_contract {
             let spec = self.session_spec(
                 kind,
                 script,
-                session_mark,
+                process_mark,
                 resume_handle,
                 secrets,
                 pass_vars,
@@ -185,7 +275,7 @@ mod unix_driver_contract {
             &self,
             kind: ProviderKind,
             script: &DoubleScript,
-            session_mark: &str,
+            process_mark: &ProcessMark,
             resume_handle: Option<String>,
             secrets: &[&str],
             pass_vars: &BTreeMap<String, String>,
@@ -194,9 +284,33 @@ mod unix_driver_contract {
         ) -> SessionSpec {
             let script_path = self
                 .sess_dir
-                .join(format!("script-{}-{session_mark}.json", kind.as_str()));
+                .join(format!("script-{}-{process_mark}.json", kind.as_str()));
             std::fs::write(&script_path, serde_json::to_string_pretty(script).unwrap()).unwrap();
 
+            let conf = self.session_box(kind, process_mark, pass_vars);
+            self.spec_with(
+                kind,
+                double_binary(kind),
+                vec![
+                    "--script".to_string(),
+                    script_path.to_string_lossy().into_owned(),
+                ],
+                conf,
+                process_mark,
+                resume_handle,
+                secrets,
+                model,
+                effort,
+            )
+        }
+
+        /// The box a session builds for the tree and the session before the provider's grants.
+        fn session_box(
+            &self,
+            kind: ProviderKind,
+            process_mark: &ProcessMark,
+            pass_vars: &BTreeMap<String, String>,
+        ) -> Confinement {
             let gitconfig = write_session_git_config(&self.sess_dir).unwrap();
             let env = build_session_env(&SessionEnvSpec {
                 home: &self.sess_dir,
@@ -205,25 +319,20 @@ mod unix_driver_contract {
                 path_var: "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin",
                 user: "yunta-test",
                 shell: "/bin/sh",
-                session_mark,
+                process_mark,
                 step_id: Some("driver-contract"),
                 pass_vars,
                 provider_env: &BTreeMap::new(),
                 secrets: &BTreeMap::new(),
                 proxy: None,
             });
-
             let yunta_bin = yunta_binary();
-            let double_bin = double_binary(kind);
-            let mut decl = declaration_for_kind(kind);
-            decl.default_args.clear();
-
-            let conf = Confinement {
+            Confinement {
                 tree: self.tree.clone(),
                 writable: vec![self.tree.clone(), self.sess_dir.clone()],
                 protected: vec![self.tree.join(".yunta")],
                 unreadable: Vec::new(),
-                readable: vec![yunta_bin.clone(), double_bin.clone()],
+                readable: vec![yunta_bin.clone(), double_binary(kind)],
                 network: Network::None,
                 sockets: vec![self.server.socket_path().to_path_buf()],
                 env_endpoints: Vec::new(),
@@ -238,35 +347,41 @@ mod unix_driver_contract {
                 cache_templates: None,
                 marker_dir: None,
                 external: false,
-                helper_binary: Some(yunta_bin.clone()),
-            };
+                helper_binary: Some(yunta_bin),
+            }
+        }
 
+        #[allow(clippy::too_many_arguments)]
+        fn spec_with(
+            &self,
+            kind: ProviderKind,
+            program: PathBuf,
+            args: Vec<String>,
+            conf: Confinement,
+            process_mark: &ProcessMark,
+            resume_handle: Option<String>,
+            secrets: &[&str],
+            model: Option<String>,
+            effort: Option<String>,
+        ) -> SessionSpec {
+            let (provider, launch) = self.launch(kind, program, args, conf);
             SessionSpec {
-                session_id: session_mark.to_string(),
+                process_mark: process_mark.clone(),
                 step_id: Some("driver-contract".to_string()),
-                provider: decl,
-                program_override: Some(double_bin),
-                extra_args: vec![
-                    "--script".to_string(),
-                    script_path.to_string_lossy().into_owned(),
-                ],
+                provider,
+                launch,
                 model,
                 effort,
                 system_prompt: Some("Be concise.".to_string()),
                 tree: self.tree.clone(),
                 session_dir: self.sess_dir.clone(),
-                confinement: conf,
                 mcp_socket: Some(self.server.socket_path().to_path_buf()),
-                yunta_binary: Some(yunta_bin),
+                yunta_binary: Some(yunta_binary()),
                 skills: vec![SkillSpec {
                     name: "contract-skill".to_string(),
                     content: "Follow contract rules.".to_string(),
                     loads: SkillLoadMode::Run,
                 }],
-                load_person_config: false,
-                claude_gateway: None,
-                codex_pre_mcp_overrides: Vec::new(),
-                codex_gateway: None,
                 resume_handle,
                 policy: Arc::clone(&self.policy) as Arc<dyn yunta_providers::port::PolicyBroker>,
                 redactor: SecretRedactor::new(secrets.iter().map(|s| (*s).to_string())),
@@ -378,7 +493,10 @@ mod unix_driver_contract {
                 ..DoubleScript::default()
             };
 
-            let mark = format!("dc-main-{}-{}", kind.as_str(), std::process::id());
+            let mark = ProcessMark::new(
+                &h.data_dir,
+                &format!("dc-main-{}-{}", kind.as_str(), std::process::id()),
+            );
             let mut session = h.open_with_script(kind, &script, &mark, None, &[]).await;
 
             // Turn 1
@@ -537,7 +655,10 @@ mod unix_driver_contract {
                 ],
                 ..DoubleScript::default()
             };
-            let mark = format!("dc-int-{}-{}", kind.as_str(), std::process::id());
+            let mark = ProcessMark::new(
+                &h.data_dir,
+                &format!("dc-int-{}-{}", kind.as_str(), std::process::id()),
+            );
             let mut session = h.open_with_script(kind, &script, &mark, None, &[]).await;
 
             session
@@ -604,7 +725,10 @@ mod unix_driver_contract {
                 }]],
                 ..DoubleScript::default()
             };
-            let mark1 = format!("dc-res1-{}-{}", kind.as_str(), std::process::id());
+            let mark1 = ProcessMark::new(
+                &h.data_dir,
+                &format!("dc-res1-{}-{}", kind.as_str(), std::process::id()),
+            );
             let mut s1 = h.open_with_script(kind, &script1, &mark1, None, &[]).await;
             s1.control
                 .send(Turn {
@@ -632,7 +756,10 @@ mod unix_driver_contract {
                 }]],
                 ..DoubleScript::default()
             };
-            let mark2 = format!("dc-res2-{}-{}", kind.as_str(), std::process::id());
+            let mark2 = ProcessMark::new(
+                &h.data_dir,
+                &format!("dc-res2-{}-{}", kind.as_str(), std::process::id()),
+            );
             let mut s2 = h
                 .open_with_script(kind, &script2, &mark2, Some(handle), &[])
                 .await;
@@ -666,7 +793,13 @@ mod unix_driver_contract {
                 ..DoubleScript::default()
             };
             let mut s = h
-                .open_with_script(kind, &quota_script, "dc-quota", None, &[])
+                .open_with_script(
+                    kind,
+                    &quota_script,
+                    &ProcessMark::new(&h.data_dir, "dc-quota"),
+                    None,
+                    &[],
+                )
                 .await;
             s.control
                 .send(Turn {
@@ -705,7 +838,13 @@ mod unix_driver_contract {
                 ..DoubleScript::default()
             };
             let mut s = h
-                .open_with_script(kind, &limit_script, "dc-limit", None, &[])
+                .open_with_script(
+                    kind,
+                    &limit_script,
+                    &ProcessMark::new(&h.data_dir, "dc-limit"),
+                    None,
+                    &[],
+                )
                 .await;
             s.control
                 .send(Turn {
@@ -749,7 +888,7 @@ mod unix_driver_contract {
                 .open_with_script(
                     kind,
                     &crash_script,
-                    "dc-crash",
+                    &ProcessMark::new(&h.data_dir, "dc-crash"),
                     None,
                     &["sk-super-secret-token-9999"],
                 )
@@ -798,7 +937,13 @@ mod unix_driver_contract {
             ..DoubleScript::default()
         };
         let mut session = h
-            .open_with_script(ProviderKind::Acp, &script, "dc-acp-deg", None, &[])
+            .open_with_script(
+                ProviderKind::Acp,
+                &script,
+                &ProcessMark::new(&h.data_dir, "dc-acp-deg"),
+                None,
+                &[],
+            )
             .await;
         assert!(!session.capabilities.resume);
         let ev = session
@@ -826,7 +971,7 @@ mod unix_driver_contract {
                 .open_with_script_and_pass(
                     kind,
                     &script,
-                    "dc-env-same",
+                    &ProcessMark::new(&h.data_dir, "dc-env-same"),
                     None,
                     &[],
                     &BTreeMap::new(),
@@ -854,7 +999,14 @@ mod unix_driver_contract {
             hostile.insert("CUSTOM_SECRET".to_string(), "secret_leaked".to_string());
 
             let mut hostile_s = h
-                .open_with_script_and_pass(kind, &script, "dc-env-same", None, &[], &hostile)
+                .open_with_script_and_pass(
+                    kind,
+                    &script,
+                    &ProcessMark::new(&h.data_dir, "dc-env-same"),
+                    None,
+                    &[],
+                    &hostile,
+                )
                 .await;
             hostile_s
                 .control
@@ -885,15 +1037,10 @@ mod unix_driver_contract {
         use yunta_providers::port::{ToolPhase, Usage};
 
         let h = Harness::new().await;
-        let mut spec = h.session_spec(
+        let mut conf = h.session_box(
             ProviderKind::Claude,
-            &DoubleScript::default(),
-            "dc-bash",
-            None,
-            &["hidden-value"],
+            &ProcessMark::new(&h.data_dir, "dc-bash"),
             &BTreeMap::from([("CLAUDE_CODE_TMPDIR".into(), "/tmp".into())]),
-            None,
-            None,
         );
         let script = h.sess_dir.join("session.sh");
         std::fs::write(&script, r#"#!/bin/bash
@@ -914,11 +1061,20 @@ echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"
 echo '{"type":"result","subtype":"success","usage":{"input_tokens":20859,"cache_creation_input_tokens":8000,"cache_read_input_tokens":40000,"output_tokens":1000}}'
 "#).unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        spec.confinement.readable.push(script.clone());
-        spec.program_override = Some(script);
-        spec.confinement
-            .env
+        conf.readable.push(script.clone());
+        conf.env
             .insert("CLAUDE_CODE_TMPDIR".into(), "/private/tmp".into());
+        let spec = h.spec_with(
+            ProviderKind::Claude,
+            script,
+            Vec::new(),
+            conf,
+            &ProcessMark::new(&h.data_dir, "dc-bash"),
+            None,
+            &["hidden-value"],
+            None,
+            None,
+        );
         let mut session = driver_for_kind(ProviderKind::Claude)
             .open(spec)
             .await
@@ -962,7 +1118,13 @@ echo '{"type":"result","subtype":"success","usage":{"input_tokens":20859,"cache_
             ..DoubleScript::default()
         };
         let mut s = h
-            .open_with_script(ProviderKind::Claude, &script, "dc-dedup", None, &[])
+            .open_with_script(
+                ProviderKind::Claude,
+                &script,
+                &ProcessMark::new(&h.data_dir, "dc-dedup"),
+                None,
+                &[],
+            )
             .await;
         s.control
             .send(Turn {
@@ -1003,7 +1165,13 @@ echo '{"type":"result","subtype":"success","usage":{"input_tokens":20859,"cache_
                 ..DoubleScript::default()
             };
             let mut s = h
-                .open_with_script(kind, &auth_script, "dc-auth", None, &[])
+                .open_with_script(
+                    kind,
+                    &auth_script,
+                    &ProcessMark::new(&h.data_dir, "dc-auth"),
+                    None,
+                    &[],
+                )
                 .await;
             s.control
                 .send(Turn {
@@ -1054,7 +1222,10 @@ echo '{"type":"result","subtype":"success","usage":{"input_tokens":20859,"cache_
                 .join(format!("script-idle-{}.json", kind.as_str()));
             std::fs::write(&script_path, serde_json::to_string_pretty(&script).unwrap()).unwrap();
             let gitconfig = write_session_git_config(&h.sess_dir).unwrap();
-            let mark = format!("dc-idle-{}-{}", kind.as_str(), std::process::id());
+            let mark = ProcessMark::new(
+                &h.data_dir,
+                &format!("dc-idle-{}-{}", kind.as_str(), std::process::id()),
+            );
             let env = build_session_env(&SessionEnvSpec {
                 home: &h.sess_dir,
                 tmpdir: &h.sess_dir,
@@ -1062,7 +1233,7 @@ echo '{"type":"result","subtype":"success","usage":{"input_tokens":20859,"cache_
                 path_var: "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin",
                 user: "yunta-test",
                 shell: "/bin/sh",
-                session_mark: &mark,
+                process_mark: &mark,
                 step_id: Some("driver-contract"),
                 pass_vars: &BTreeMap::new(),
                 provider_env: &BTreeMap::new(),
@@ -1071,8 +1242,6 @@ echo '{"type":"result","subtype":"success","usage":{"input_tokens":20859,"cache_
             });
             let yunta_bin = yunta_binary();
             let double_bin = double_binary(kind);
-            let mut decl = declaration_for_kind(kind);
-            decl.default_args.clear();
             let limits = ResourceLimits {
                 idle: Some(yunta_domain::id::DurationSpec(1)),
                 ..ResourceLimits::default()
@@ -1099,28 +1268,28 @@ echo '{"type":"result","subtype":"success","usage":{"input_tokens":20859,"cache_
                 external: false,
                 helper_binary: Some(yunta_bin.clone()),
             };
-            let spec = SessionSpec {
-                session_id: mark.clone(),
-                step_id: Some("driver-contract".to_string()),
-                provider: decl,
-                program_override: Some(double_bin),
-                extra_args: vec![
+            let (provider, launch) = h.launch(
+                kind,
+                double_bin,
+                vec![
                     "--script".to_string(),
                     script_path.to_string_lossy().into_owned(),
                 ],
+                conf,
+            );
+            let spec = SessionSpec {
+                process_mark: mark.clone(),
+                step_id: Some("driver-contract".to_string()),
+                provider,
+                launch,
                 model: Some("test-model".to_string()),
                 effort: None,
                 system_prompt: Some("Be concise.".to_string()),
                 tree: h.tree.clone(),
                 session_dir: h.sess_dir.clone(),
-                confinement: conf,
                 mcp_socket: Some(h.server.socket_path().to_path_buf()),
                 yunta_binary: Some(yunta_bin),
                 skills: Vec::new(),
-                load_person_config: false,
-                claude_gateway: None,
-                codex_pre_mcp_overrides: Vec::new(),
-                codex_gateway: None,
                 resume_handle: None,
                 policy: Arc::clone(&h.policy) as Arc<dyn yunta_providers::port::PolicyBroker>,
                 redactor: SecretRedactor::new(std::iter::empty::<String>()),
@@ -1180,7 +1349,10 @@ done
         .unwrap();
         std::fs::set_permissions(&acp_script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let acp_mark = format!("dc-acp-no-resume-{}", std::process::id());
+        let acp_mark = ProcessMark::new(
+            &h.data_dir,
+            &format!("dc-acp-no-resume-{}", std::process::id()),
+        );
         let acp_env = build_session_env(&SessionEnvSpec {
             home: &h.sess_dir,
             tmpdir: &h.sess_dir,
@@ -1188,27 +1360,18 @@ done
             path_var: "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin",
             user: "yunta-test",
             shell: "/bin/sh",
-            session_mark: &acp_mark,
+            process_mark: &acp_mark,
             step_id: Some("acp-resume-fail"),
             pass_vars: &BTreeMap::new(),
             provider_env: &BTreeMap::new(),
             secrets: &BTreeMap::new(),
             proxy: None,
         });
-        let mut acp_decl = declaration_for_kind(ProviderKind::Acp);
-        acp_decl.default_args.clear();
-        let acp_spec = SessionSpec {
-            session_id: acp_mark.clone(),
-            step_id: Some("acp-resume-fail".to_string()),
-            provider: acp_decl,
-            program_override: Some(acp_script.clone()),
-            extra_args: Vec::new(),
-            model: None,
-            effort: None,
-            system_prompt: None,
-            tree: h.tree.clone(),
-            session_dir: h.sess_dir.clone(),
-            confinement: Confinement {
+        let (provider, launch) = h.launch(
+            ProviderKind::Acp,
+            acp_script.clone(),
+            Vec::new(),
+            Confinement {
                 tree: h.tree.clone(),
                 writable: vec![h.tree.clone(), h.sess_dir.clone()],
                 protected: vec![h.tree.join(".yunta")],
@@ -1230,13 +1393,20 @@ done
                 external: true,
                 helper_binary: Some(yunta_bin.clone()),
             },
+        );
+        let acp_spec = SessionSpec {
+            process_mark: acp_mark.clone(),
+            step_id: Some("acp-resume-fail".to_string()),
+            provider,
+            launch,
+            model: None,
+            effort: None,
+            system_prompt: None,
+            tree: h.tree.clone(),
+            session_dir: h.sess_dir.clone(),
             mcp_socket: Some(h.server.socket_path().to_path_buf()),
             yunta_binary: Some(yunta_bin.clone()),
             skills: Vec::new(),
-            load_person_config: false,
-            claude_gateway: None,
-            codex_pre_mcp_overrides: Vec::new(),
-            codex_gateway: None,
             resume_handle: Some("old-acp-session".to_string()),
             policy: Arc::clone(&h.policy) as Arc<dyn yunta_providers::port::PolicyBroker>,
             redactor: SecretRedactor::new(std::iter::empty::<String>()),
@@ -1279,7 +1449,10 @@ done
         .unwrap();
         std::fs::set_permissions(&codex_script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let codex_mark = format!("dc-codex-resume-fail-{}", std::process::id());
+        let codex_mark = ProcessMark::new(
+            &h.data_dir,
+            &format!("dc-codex-resume-fail-{}", std::process::id()),
+        );
         let codex_env = build_session_env(&SessionEnvSpec {
             home: &h.sess_dir,
             tmpdir: &h.sess_dir,
@@ -1287,27 +1460,18 @@ done
             path_var: "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin",
             user: "yunta-test",
             shell: "/bin/sh",
-            session_mark: &codex_mark,
+            process_mark: &codex_mark,
             step_id: Some("codex-resume-fail"),
             pass_vars: &BTreeMap::new(),
             provider_env: &BTreeMap::new(),
             secrets: &BTreeMap::new(),
             proxy: None,
         });
-        let mut codex_decl = declaration_for_kind(ProviderKind::Codex);
-        codex_decl.default_args.clear();
-        let codex_spec = SessionSpec {
-            session_id: codex_mark.clone(),
-            step_id: Some("codex-resume-fail".to_string()),
-            provider: codex_decl,
-            program_override: Some(codex_script.clone()),
-            extra_args: Vec::new(),
-            model: None,
-            effort: None,
-            system_prompt: None,
-            tree: h.tree.clone(),
-            session_dir: h.sess_dir.clone(),
-            confinement: Confinement {
+        let (provider, launch) = h.launch(
+            ProviderKind::Codex,
+            codex_script.clone(),
+            Vec::new(),
+            Confinement {
                 tree: h.tree.clone(),
                 writable: vec![h.tree.clone(), h.sess_dir.clone()],
                 protected: vec![h.tree.join(".yunta")],
@@ -1329,13 +1493,20 @@ done
                 external: true,
                 helper_binary: Some(yunta_bin),
             },
+        );
+        let codex_spec = SessionSpec {
+            process_mark: codex_mark.clone(),
+            step_id: Some("codex-resume-fail".to_string()),
+            provider,
+            launch,
+            model: None,
+            effort: None,
+            system_prompt: None,
+            tree: h.tree.clone(),
+            session_dir: h.sess_dir.clone(),
             mcp_socket: Some(h.server.socket_path().to_path_buf()),
             yunta_binary: None,
             skills: Vec::new(),
-            load_person_config: false,
-            claude_gateway: None,
-            codex_pre_mcp_overrides: Vec::new(),
-            codex_gateway: None,
             resume_handle: Some("expired-thread-7".to_string()),
             policy: Arc::clone(&h.policy) as Arc<dyn yunta_providers::port::PolicyBroker>,
             redactor: SecretRedactor::new(std::iter::empty::<String>()),
@@ -1385,7 +1556,7 @@ done
                 .open_with_script(
                     kind,
                     &script,
-                    &format!("dc-redact-{}", kind.as_str()),
+                    &ProcessMark::new(&h.data_dir, &format!("dc-redact-{}", kind.as_str())),
                     None,
                     &[secret_single, &secret_split_full],
                 )
@@ -1489,7 +1660,10 @@ done
         .unwrap();
         std::fs::set_permissions(&acp_script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let mark = format!("dc-acp-fs-probe-{}", std::process::id());
+        let mark = ProcessMark::new(
+            &h.data_dir,
+            &format!("dc-acp-fs-probe-{}", std::process::id()),
+        );
         let env = build_session_env(&SessionEnvSpec {
             home: &h.sess_dir,
             tmpdir: &h.sess_dir,
@@ -1497,27 +1671,18 @@ done
             path_var: "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin",
             user: "yunta-test",
             shell: "/bin/sh",
-            session_mark: &mark,
+            process_mark: &mark,
             step_id: Some("acp-fs-probe"),
             pass_vars: &BTreeMap::new(),
             provider_env: &BTreeMap::new(),
             secrets: &BTreeMap::new(),
             proxy: None,
         });
-        let mut decl = declaration_for_kind(ProviderKind::Acp);
-        decl.default_args.clear();
-        let spec = SessionSpec {
-            session_id: mark.clone(),
-            step_id: Some("acp-fs-probe".to_string()),
-            provider: decl,
-            program_override: Some(acp_script.clone()),
-            extra_args: Vec::new(),
-            model: None,
-            effort: None,
-            system_prompt: None,
-            tree: h.tree.clone(),
-            session_dir: h.sess_dir.clone(),
-            confinement: Confinement {
+        let (provider, launch) = h.launch(
+            ProviderKind::Acp,
+            acp_script.clone(),
+            Vec::new(),
+            Confinement {
                 tree: h.tree.clone(),
                 writable: vec![h.tree.clone(), h.sess_dir.clone()],
                 protected: vec![h.tree.join(".yunta")],
@@ -1539,13 +1704,20 @@ done
                 external: true,
                 helper_binary: Some(yunta_bin.clone()),
             },
+        );
+        let spec = SessionSpec {
+            process_mark: mark.clone(),
+            step_id: Some("acp-fs-probe".to_string()),
+            provider,
+            launch,
+            model: None,
+            effort: None,
+            system_prompt: None,
+            tree: h.tree.clone(),
+            session_dir: h.sess_dir.clone(),
             mcp_socket: None,
             yunta_binary: Some(yunta_bin),
             skills: Vec::new(),
-            load_person_config: false,
-            claude_gateway: None,
-            codex_pre_mcp_overrides: Vec::new(),
-            codex_gateway: None,
             resume_handle: None,
             policy: Arc::clone(&h.policy) as Arc<dyn yunta_providers::port::PolicyBroker>,
             redactor: SecretRedactor::new(std::iter::empty::<String>()),
@@ -1631,7 +1803,7 @@ done
         .unwrap();
         std::fs::set_permissions(&acp_script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let mark = format!("dc-acp-ml-{}", std::process::id());
+        let mark = ProcessMark::new(&h.data_dir, &format!("dc-acp-ml-{}", std::process::id()));
         let env = build_session_env(&SessionEnvSpec {
             home: &h.sess_dir,
             tmpdir: &h.sess_dir,
@@ -1639,27 +1811,18 @@ done
             path_var: "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin",
             user: "yunta-test",
             shell: "/bin/sh",
-            session_mark: &mark,
+            process_mark: &mark,
             step_id: Some("acp-ml"),
             pass_vars: &BTreeMap::new(),
             provider_env: &BTreeMap::new(),
             secrets: &BTreeMap::new(),
             proxy: None,
         });
-        let mut decl = declaration_for_kind(ProviderKind::Acp);
-        decl.default_args.clear();
-        let spec = SessionSpec {
-            session_id: mark.clone(),
-            step_id: Some("acp-ml".to_string()),
-            provider: decl,
-            program_override: Some(acp_script.clone()),
-            extra_args: Vec::new(),
-            model: None,
-            effort: None,
-            system_prompt: None,
-            tree: h.tree.clone(),
-            session_dir: h.sess_dir.clone(),
-            confinement: Confinement {
+        let (provider, launch) = h.launch(
+            ProviderKind::Acp,
+            acp_script.clone(),
+            Vec::new(),
+            Confinement {
                 tree: h.tree.clone(),
                 writable: vec![h.tree.clone(), h.sess_dir.clone()],
                 protected: vec![h.tree.join(".yunta")],
@@ -1681,13 +1844,20 @@ done
                 external: true,
                 helper_binary: Some(yunta_bin.clone()),
             },
+        );
+        let spec = SessionSpec {
+            process_mark: mark.clone(),
+            step_id: Some("acp-ml".to_string()),
+            provider,
+            launch,
+            model: None,
+            effort: None,
+            system_prompt: None,
+            tree: h.tree.clone(),
+            session_dir: h.sess_dir.clone(),
             mcp_socket: None,
             yunta_binary: Some(yunta_bin),
             skills: Vec::new(),
-            load_person_config: false,
-            claude_gateway: None,
-            codex_pre_mcp_overrides: Vec::new(),
-            codex_gateway: None,
             resume_handle: None,
             policy: Arc::clone(&h.policy) as Arc<dyn yunta_providers::port::PolicyBroker>,
             redactor: SecretRedactor::new(std::iter::empty::<String>()),
@@ -1761,7 +1931,7 @@ while IFS= read -r _; do :; done
         .unwrap();
         std::fs::set_permissions(&big_script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let mark = format!("dc-oversized-{}", std::process::id());
+        let mark = ProcessMark::new(&h.data_dir, &format!("dc-oversized-{}", std::process::id()));
         let env = build_session_env(&SessionEnvSpec {
             home: &h.sess_dir,
             tmpdir: &h.sess_dir,
@@ -1769,27 +1939,18 @@ while IFS= read -r _; do :; done
             path_var: "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin",
             user: "yunta-test",
             shell: "/bin/sh",
-            session_mark: &mark,
+            process_mark: &mark,
             step_id: Some("oversized-frame"),
             pass_vars: &BTreeMap::new(),
             provider_env: &BTreeMap::new(),
             secrets: &BTreeMap::new(),
             proxy: None,
         });
-        let mut decl = declaration_for_kind(ProviderKind::Claude);
-        decl.default_args.clear();
-        let spec = SessionSpec {
-            session_id: mark.clone(),
-            step_id: Some("oversized-frame".to_string()),
-            provider: decl,
-            program_override: Some(big_script.clone()),
-            extra_args: Vec::new(),
-            model: None,
-            effort: None,
-            system_prompt: None,
-            tree: h.tree.clone(),
-            session_dir: h.sess_dir.clone(),
-            confinement: Confinement {
+        let (provider, launch) = h.launch(
+            ProviderKind::Claude,
+            big_script.clone(),
+            Vec::new(),
+            Confinement {
                 tree: h.tree.clone(),
                 writable: vec![h.tree.clone(), h.sess_dir.clone()],
                 protected: vec![h.tree.join(".yunta")],
@@ -1811,13 +1972,20 @@ while IFS= read -r _; do :; done
                 external: true,
                 helper_binary: Some(yunta_bin.clone()),
             },
+        );
+        let spec = SessionSpec {
+            process_mark: mark.clone(),
+            step_id: Some("oversized-frame".to_string()),
+            provider,
+            launch,
+            model: None,
+            effort: None,
+            system_prompt: None,
+            tree: h.tree.clone(),
+            session_dir: h.sess_dir.clone(),
             mcp_socket: None,
             yunta_binary: Some(yunta_bin),
             skills: Vec::new(),
-            load_person_config: false,
-            claude_gateway: None,
-            codex_pre_mcp_overrides: Vec::new(),
-            codex_gateway: None,
             resume_handle: None,
             policy: Arc::clone(&h.policy) as Arc<dyn yunta_providers::port::PolicyBroker>,
             redactor: SecretRedactor::new(std::iter::empty::<String>()),
@@ -1910,7 +2078,10 @@ done
             std::fs::write(&script, body).unwrap();
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-            let mark = format!("dc-oversized-{}-{}", kind.as_str(), std::process::id());
+            let mark = ProcessMark::new(
+                &h.data_dir,
+                &format!("dc-oversized-{}-{}", kind.as_str(), std::process::id()),
+            );
             let env = build_session_env(&SessionEnvSpec {
                 home: &h.sess_dir,
                 tmpdir: &h.sess_dir,
@@ -1918,27 +2089,18 @@ done
                 path_var: "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin",
                 user: "yunta-test",
                 shell: "/bin/sh",
-                session_mark: &mark,
+                process_mark: &mark,
                 step_id: Some("oversized-frame"),
                 pass_vars: &BTreeMap::new(),
                 provider_env: &BTreeMap::new(),
                 secrets: &BTreeMap::new(),
                 proxy: None,
             });
-            let mut decl = declaration_for_kind(kind);
-            decl.default_args.clear();
-            let spec = SessionSpec {
-                session_id: mark.clone(),
-                step_id: Some("oversized-frame".to_string()),
-                provider: decl,
-                program_override: Some(script.clone()),
-                extra_args: Vec::new(),
-                model: None,
-                effort: None,
-                system_prompt: None,
-                tree: h.tree.clone(),
-                session_dir: h.sess_dir.clone(),
-                confinement: Confinement {
+            let (provider, launch) = h.launch(
+                kind,
+                script.clone(),
+                Vec::new(),
+                Confinement {
                     tree: h.tree.clone(),
                     writable: vec![h.tree.clone(), h.sess_dir.clone()],
                     protected: vec![h.tree.join(".yunta")],
@@ -1960,13 +2122,20 @@ done
                     external: true,
                     helper_binary: Some(yunta_bin.clone()),
                 },
+            );
+            let spec = SessionSpec {
+                process_mark: mark.clone(),
+                step_id: Some("oversized-frame".to_string()),
+                provider,
+                launch,
+                model: None,
+                effort: None,
+                system_prompt: None,
+                tree: h.tree.clone(),
+                session_dir: h.sess_dir.clone(),
                 mcp_socket: None,
                 yunta_binary: Some(yunta_bin),
                 skills: Vec::new(),
-                load_person_config: false,
-                claude_gateway: None,
-                codex_pre_mcp_overrides: Vec::new(),
-                codex_gateway: None,
                 resume_handle: None,
                 policy: Arc::clone(&h.policy) as Arc<dyn yunta_providers::port::PolicyBroker>,
                 redactor: SecretRedactor::new(std::iter::empty::<String>()),
@@ -2069,7 +2238,10 @@ done
             std::fs::write(&script_path, script_body).unwrap();
             std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-            let mark = format!("dc-slow-init-{}-{}", kind.as_str(), std::process::id());
+            let mark = ProcessMark::new(
+                &h.data_dir,
+                &format!("dc-slow-init-{}-{}", kind.as_str(), std::process::id()),
+            );
             let env = build_session_env(&SessionEnvSpec {
                 home: &h.sess_dir,
                 tmpdir: &h.sess_dir,
@@ -2077,31 +2249,22 @@ done
                 path_var: "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin",
                 user: "yunta-test",
                 shell: "/bin/sh",
-                session_mark: &mark,
+                process_mark: &mark,
                 step_id: Some("slow-init"),
                 pass_vars: &BTreeMap::new(),
                 provider_env: &BTreeMap::new(),
                 secrets: &BTreeMap::new(),
                 proxy: None,
             });
-            let mut decl = declaration_for_kind(kind);
-            decl.default_args.clear();
             let limits = ResourceLimits {
                 idle: Some(yunta_domain::id::DurationSpec(1)),
                 ..ResourceLimits::default()
             };
-            let spec = SessionSpec {
-                session_id: mark.clone(),
-                step_id: Some("slow-init".to_string()),
-                provider: decl,
-                program_override: Some(script_path.clone()),
-                extra_args: Vec::new(),
-                model: None,
-                effort: None,
-                system_prompt: None,
-                tree: h.tree.clone(),
-                session_dir: h.sess_dir.clone(),
-                confinement: Confinement {
+            let (provider, launch) = h.launch(
+                kind,
+                script_path.clone(),
+                Vec::new(),
+                Confinement {
                     tree: h.tree.clone(),
                     writable: vec![h.tree.clone(), h.sess_dir.clone()],
                     protected: vec![h.tree.join(".yunta")],
@@ -2123,13 +2286,20 @@ done
                     external: true,
                     helper_binary: Some(yunta_bin.clone()),
                 },
+            );
+            let spec = SessionSpec {
+                process_mark: mark.clone(),
+                step_id: Some("slow-init".to_string()),
+                provider,
+                launch,
+                model: None,
+                effort: None,
+                system_prompt: None,
+                tree: h.tree.clone(),
+                session_dir: h.sess_dir.clone(),
                 mcp_socket: None,
                 yunta_binary: Some(yunta_bin),
                 skills: Vec::new(),
-                load_person_config: false,
-                claude_gateway: None,
-                codex_pre_mcp_overrides: Vec::new(),
-                codex_gateway: None,
                 resume_handle: None,
                 policy: Arc::clone(&h.policy) as Arc<dyn yunta_providers::port::PolicyBroker>,
                 redactor: SecretRedactor::new(std::iter::empty::<String>()),
@@ -2202,11 +2372,14 @@ done
                     }]],
                     ..DoubleScript::default()
                 };
-                let mark = format!(
-                    "dc-auto-{}-{}-{}",
-                    effort,
-                    kind.as_str(),
-                    std::process::id()
+                let mark = ProcessMark::new(
+                    &h.data_dir,
+                    &format!(
+                        "dc-auto-{}-{}-{}",
+                        effort,
+                        kind.as_str(),
+                        std::process::id()
+                    ),
                 );
                 let mut session = h
                     .open_with_options(
@@ -2286,7 +2459,10 @@ done
                         }]],
                         ..DoubleScript::default()
                     };
-                    let mark_res = format!("dc-auto-res-codex-{}-{}", effort, std::process::id());
+                    let mark_res = ProcessMark::new(
+                        &h.data_dir,
+                        &format!("dc-auto-res-codex-{}-{}", effort, std::process::id()),
+                    );
                     let mut resumed = h
                         .open_with_options(
                             ProviderKind::Codex,
@@ -2320,14 +2496,133 @@ done
         }
     }
 
+    /// The box model discovery builds before the provider on the account `host_paths`: its home
+    /// hidden but for `readable`, `unreadable` hidden inside what is readable, no network.
+    fn discovery_box(
+        host_paths: &HostPaths,
+        dir: &std::path::Path,
+        readable: Vec<PathBuf>,
+        unreadable: Vec<PathBuf>,
+        process_mark: &ProcessMark,
+    ) -> Confinement {
+        let gitconfig = write_session_git_config(dir).unwrap();
+        let env = build_session_env(&SessionEnvSpec {
+            home: &host_paths.home,
+            tmpdir: dir,
+            git_config_global: &gitconfig,
+            path_var: &host_paths.path_var,
+            user: "yunta-test",
+            shell: "/bin/sh",
+            process_mark,
+            step_id: Some("model-discovery"),
+            pass_vars: &BTreeMap::new(),
+            provider_env: &BTreeMap::new(),
+            secrets: &BTreeMap::new(),
+            proxy: None,
+        });
+        let yunta_bin = yunta_binary();
+        let mut all_unreadable = vec![host_paths.home.clone()];
+        all_unreadable.extend(unreadable);
+        let mut all_readable = vec![yunta_bin.clone(), dir.to_path_buf()];
+        all_readable.extend(readable);
+        Confinement {
+            tree: dir.to_path_buf(),
+            writable: vec![dir.to_path_buf()],
+            protected: Vec::new(),
+            unreadable: all_unreadable,
+            readable: all_readable,
+            network: Network::None,
+            sockets: Vec::new(),
+            env_endpoints: Vec::new(),
+            env,
+            limits: ResourceLimits::default(),
+            loopback_ipc: false,
+            denied_loopback_ports: Vec::new(),
+            pinned_loopback: Vec::new(),
+            readonly_file_overlays: Vec::new(),
+            replaceable: Vec::new(),
+            session_dir: Some(dir.to_path_buf()),
+            cache_templates: None,
+            marker_dir: None,
+            external: false,
+            helper_binary: Some(yunta_bin),
+        }
+    }
+
+    /// What model discovery asks of the Codex on `host_paths`'s `PATH`: the value resolves it
+    /// read-only under `loads: run`, on a key Yunta hands it as `providers.codex.secrets` does,
+    /// derives its launch into `conf` with `args` after the program, and `model/list` runs
+    /// through that launch.
+    async fn discover_codex(
+        host_paths: &HostPaths,
+        args: Vec<String>,
+        mut conf: Confinement,
+        root: &std::path::Path,
+        process_mark: &ProcessMark,
+    ) -> yunta_providers::discovery::DiscoveredProviderModels {
+        let provider = ProviderId::parse("codex").unwrap();
+        let secret = SecretName::parse("DISCOVERY_KEY").unwrap();
+        let mut command = vec!["codex".to_string()];
+        command.extend(args);
+        let pcfg = ProviderConfig {
+            cli: Some(yunta_domain::config::KnownCli::Codex),
+            acp: Vec::new(),
+            command,
+            hosts: Vec::new(),
+            env: BTreeMap::new(),
+            secrets: BTreeMap::from([("OPENAI_API_KEY".to_string(), secret.clone())]),
+            gateway: None,
+            loads: None,
+            source_scope: Some(ConfigScope::Person),
+        };
+        let mut config = Config::default();
+        config
+            .host
+            .secrets
+            .insert(secret, SecretSource::Env("DISCOVERY_KEY".to_string()));
+        config.host.providers.insert(provider.clone(), pcfg);
+        conf.env
+            .insert("OPENAI_API_KEY".to_string(), "discovery-key".to_string());
+        let data_dir = root.join("data");
+        let conversation_dir = root.join("conversation");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let request = ProviderRequest {
+            provider: &provider,
+            config: &config,
+            loads: LoadsPolicy::Run,
+            state_access: StateAccess::ReadOnly,
+            host_paths,
+            data_dir: &data_dir,
+            backend: SandboxBackend::on_host(false).unwrap(),
+            remote: false,
+            policy: None,
+            denied_loopback_ports: &[],
+            builtin_gateway: None,
+            ca_bundle: CaBundle::default(),
+        };
+        let resolved = resolve_provider(&request, None).unwrap();
+        let launch = derive_launch(
+            &resolved,
+            LaunchSite {
+                confinement: conf,
+                conversation_dir: &conversation_dir,
+                run_token: None,
+            },
+        )
+        .unwrap();
+        yunta_providers::discovery::list_codex_models(
+            &launch,
+            process_mark,
+            &SecretRedactor::default(),
+        )
+        .await
+    }
+
     #[tokio::test]
     async fn confined_codex_model_list_discovery_honors_home_toolchain_config_toml_and_negative_cache(
     ) {
         use std::os::unix::fs::symlink;
-        use yunta_providers::discovery::{
-            discover_codex_models_confined, CodexDiscoveryInput, DiscoverySource,
-            ModelDiscoveryCache,
-        };
+        use yunta_providers::discovery::{DiscoverySource, ModelDiscoveryCache};
 
         let tmp = TempDir::new().unwrap();
         let fake_home = tmp.path().join("home");
@@ -2337,8 +2632,8 @@ done
         std::fs::create_dir_all(&toolchain_bin).unwrap();
         std::fs::create_dir_all(&codex_dir).unwrap();
         std::fs::create_dir_all(&dotfiles_dir).unwrap();
-        // Store config.toml behind a dotfile-manager symlink under masked `$HOME` to verify
-        // confined discovery canonicalizes and grants read access to symlinked config targets.
+        // The person's config.toml sits behind a dotfile-manager symlink; the built home's own
+        // config.toml is what the CLI reads.
         let dotfiles_cfg = dotfiles_dir.join("codex.toml");
         std::fs::write(
             &dotfiles_cfg,
@@ -2350,6 +2645,12 @@ done
         let fake_codex = double_binary(ProviderKind::Codex);
         let symlinked_codex = toolchain_bin.join("codex");
         symlink(&fake_codex, &symlinked_codex).unwrap();
+        let host_paths = HostPaths {
+            path_var: format!("{}:/usr/bin:/bin", toolchain_bin.display()),
+            home: fake_home.clone(),
+            system_root: fake_home.join("system-root"),
+            administrator_uid: 0,
+        };
 
         let script_dir = tmp.path().join("scripts");
         std::fs::create_dir_all(&script_dir).unwrap();
@@ -2367,35 +2668,30 @@ done
         )
         .unwrap();
 
-        let path_var = format!("{}:/usr/bin:/bin", toolchain_bin.display());
-        let ok_catalog = discover_codex_models_confined(CodexDiscoveryInput {
-            home: fake_home.clone(),
-            path_var: path_var.clone(),
-            program_override: None,
-            extra_args: vec![
+        let ok_dir = tmp.path().join("disc-ok");
+        std::fs::create_dir_all(&ok_dir).unwrap();
+        let mark = ProcessMark::new(tmp.path(), &format!("dc-disc-ok-{}", std::process::id()));
+        let ok_catalog = discover_codex(
+            &host_paths,
+            vec![
                 "--script".to_string(),
                 ok_script_path.to_string_lossy().into_owned(),
             ],
-            extra_readable: vec![ok_script_path.clone()],
-            extra_unreadable: Vec::new(),
-            helper_binary: Some(yunta_binary()),
-            external_sandbox: false,
-            policy: None,
-            gateway_host: None,
-            upstream_proxy: None,
-            ca_bundle: yunta_sandbox::ca_bundle::CaBundle::default(),
-            load_person_config: false,
-            marker_dir: None,
-            prepared_home: None,
-            redaction_values: Vec::new(),
-            extra_allowed_hosts: Vec::new(),
-            gateway: None,
-        })
+            discovery_box(
+                &host_paths,
+                &ok_dir,
+                vec![ok_script_path.clone()],
+                Vec::new(),
+                &mark,
+            ),
+            &ok_dir,
+            &mark,
+        )
         .await;
         assert_eq!(
             ok_catalog.source,
             DiscoverySource::Live,
-            "confined Codex discovery must succeed via $HOME toolchain symlink and read ~/.codex/config.toml: {ok_catalog:?}"
+            "confined Codex discovery must succeed via $HOME toolchain symlink and read its built home's config.toml: {ok_catalog:?}"
         );
         assert_eq!(ok_catalog.default_model.as_deref(), Some("gpt-5.4-codex"));
         assert_eq!(
@@ -2416,38 +2712,34 @@ done
         )
         .unwrap();
 
-        let fail_catalog = discover_codex_models_confined(CodexDiscoveryInput {
-            home: fake_home,
-            path_var: path_var.clone(),
-            program_override: None,
-            extra_args: vec![
+        let fail_dir = tmp.path().join("disc-fail");
+        std::fs::create_dir_all(&fail_dir).unwrap();
+        let fail_mark =
+            ProcessMark::new(tmp.path(), &format!("dc-disc-fail-{}", std::process::id()));
+        let fail_catalog = discover_codex(
+            &host_paths,
+            vec![
                 "--script".to_string(),
                 fail_script_path.to_string_lossy().into_owned(),
             ],
-            extra_readable: vec![fail_script_path],
-            extra_unreadable: Vec::new(),
-            helper_binary: Some(yunta_binary()),
-            external_sandbox: false,
-            policy: None,
-            gateway_host: None,
-            upstream_proxy: None,
-            ca_bundle: yunta_sandbox::ca_bundle::CaBundle::default(),
-            load_person_config: false,
-            marker_dir: None,
-            prepared_home: None,
-            redaction_values: Vec::new(),
-            extra_allowed_hosts: Vec::new(),
-            gateway: None,
-        })
+            discovery_box(
+                &host_paths,
+                &fail_dir,
+                vec![fail_script_path],
+                Vec::new(),
+                &fail_mark,
+            ),
+            &fail_dir,
+            &fail_mark,
+        )
         .await;
         assert_eq!(fail_catalog.source, DiscoverySource::Unavailable);
         assert!(fail_catalog.note.is_some());
-
         let cache = ModelDiscoveryCache::new();
         let t0 = std::time::Instant::now();
         let fp = yunta_providers::discovery::binary_fingerprint(
             std::path::Path::new("codex"),
-            &path_var,
+            &host_paths.path_var,
         );
         assert!(fp.is_some());
         cache.insert_live_at("codex", fp.clone(), fail_catalog.clone(), t0);
@@ -2482,9 +2774,7 @@ done
     #[tokio::test]
     async fn confined_codex_discovery_executes_authentic_volta_shim_layout_inside_os_sandbox() {
         use std::os::unix::fs::{symlink, PermissionsExt as _};
-        use yunta_providers::discovery::{
-            discover_codex_models_confined, CodexDiscoveryInput, DiscoverySource,
-        };
+        use yunta_providers::discovery::DiscoverySource;
 
         let tmp = TempDir::new().unwrap();
         let fake_home = tmp.path().join("home");
@@ -2541,30 +2831,31 @@ exec "$target" "$@"
         };
         std::fs::write(&script_path, serde_json::to_string_pretty(&script).unwrap()).unwrap();
 
-        let path_var = format!("{}:/usr/bin:/bin", volta_bin.display());
-        let catalog = discover_codex_models_confined(CodexDiscoveryInput {
-            home: fake_home,
-            path_var,
-            program_override: None,
-            extra_args: vec![
+        let host_paths = HostPaths {
+            path_var: format!("{}:/usr/bin:/bin", volta_bin.display()),
+            home: fake_home.clone(),
+            system_root: fake_home.join("system-root"),
+            administrator_uid: 0,
+        };
+        let dir = tmp.path().join("disc");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mark = ProcessMark::new(tmp.path(), &format!("dc-disc-volta-{}", std::process::id()));
+        let catalog = discover_codex(
+            &host_paths,
+            vec![
                 "--script".to_string(),
                 script_path.to_string_lossy().into_owned(),
             ],
-            extra_readable: vec![script_path, fake_codex],
-            extra_unreadable: Vec::new(),
-            helper_binary: Some(yunta_binary()),
-            external_sandbox: false,
-            policy: None,
-            gateway_host: None,
-            upstream_proxy: None,
-            ca_bundle: yunta_sandbox::ca_bundle::CaBundle::default(),
-            load_person_config: false,
-            marker_dir: None,
-            prepared_home: None,
-            redaction_values: Vec::new(),
-            extra_allowed_hosts: Vec::new(),
-            gateway: None,
-        })
+            discovery_box(
+                &host_paths,
+                &dir,
+                vec![script_path, fake_codex],
+                Vec::new(),
+                &mark,
+            ),
+            &dir,
+            &mark,
+        )
         .await;
         assert_eq!(
             catalog.source,
@@ -2578,9 +2869,7 @@ exec "$target" "$@"
     async fn confined_codex_discovery_runs_mise_shim_and_enforces_nested_read_deny_under_read_allow(
     ) {
         use std::os::unix::fs::{symlink, PermissionsExt as _};
-        use yunta_providers::discovery::{
-            discover_codex_models_confined, CodexDiscoveryInput, DiscoverySource,
-        };
+        use yunta_providers::discovery::DiscoverySource;
 
         let tmp = TempDir::new().unwrap();
         let fake_home = tmp.path().join("home");
@@ -2608,8 +2897,8 @@ exec "$target" "$@"
         std::fs::write(cargo_dir.join("credentials.toml"), "token = \"denied\"\n").unwrap();
 
         // Authentic mise shim: checks `argv[0]`, verifies `~/.config/gh/hosts.yml` stays
-        // unreadable even though `~/.config/mise/config.toml` is granted, verifies nested
-        // `extra_unreadable` (`~/.cargo/credentials.toml`) overrides `extra_readable` (`~/.cargo`),
+        // unreadable even though `~/.config/mise/config.toml` is granted, verifies a nested
+        // unreadable path (`~/.cargo/credentials.toml`) overrides a readable one (`~/.cargo`),
         // reads `~/.config/mise/config.toml`, and execs the installed tool.
         let mise_shim = mise_shims.join("codex");
         let shim_script = r#"#!/bin/sh
@@ -2648,30 +2937,31 @@ exec "$target" "$@"
         };
         std::fs::write(&script_path, serde_json::to_string_pretty(&script).unwrap()).unwrap();
 
-        let path_var = format!("{}:/usr/bin:/bin", mise_shims.display());
-        let catalog = discover_codex_models_confined(CodexDiscoveryInput {
-            home: fake_home,
-            path_var,
-            program_override: None,
-            extra_args: vec![
+        let host_paths = HostPaths {
+            path_var: format!("{}:/usr/bin:/bin", mise_shims.display()),
+            home: fake_home.clone(),
+            system_root: fake_home.join("system-root"),
+            administrator_uid: 0,
+        };
+        let dir = tmp.path().join("disc");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mark = ProcessMark::new(tmp.path(), &format!("dc-disc-mise-{}", std::process::id()));
+        let catalog = discover_codex(
+            &host_paths,
+            vec![
                 "--script".to_string(),
                 script_path.to_string_lossy().into_owned(),
             ],
-            extra_readable: vec![script_path, fake_codex, cargo_dir.clone()],
-            extra_unreadable: vec![cargo_dir.join("credentials.toml")],
-            helper_binary: Some(yunta_binary()),
-            external_sandbox: false,
-            policy: None,
-            gateway_host: None,
-            upstream_proxy: None,
-            ca_bundle: yunta_sandbox::ca_bundle::CaBundle::default(),
-            load_person_config: false,
-            marker_dir: None,
-            prepared_home: None,
-            redaction_values: Vec::new(),
-            extra_allowed_hosts: Vec::new(),
-            gateway: None,
-        })
+            discovery_box(
+                &host_paths,
+                &dir,
+                vec![script_path, fake_codex, cargo_dir.clone()],
+                vec![cargo_dir.join("credentials.toml")],
+                &mark,
+            ),
+            &dir,
+            &mark,
+        )
         .await;
         assert_eq!(
             catalog.source,
@@ -2739,7 +3029,7 @@ exec "$target" "$@"
             .open_with_script(
                 ProviderKind::Codex,
                 &script,
-                "codex-real-wire-fixtures",
+                &ProcessMark::new(&h.data_dir, "codex-real-wire-fixtures"),
                 None,
                 &[],
             )
@@ -2838,7 +3128,7 @@ exec "$target" "$@"
                 .open_with_script(
                     kind,
                     &script,
-                    &format!("redact-stream-{}", kind.as_str()),
+                    &ProcessMark::new(&h.data_dir, &format!("redact-stream-{}", kind.as_str())),
                     None,
                     &[secret],
                 )
@@ -2889,9 +3179,10 @@ exec "$target" "$@"
             sess.control.close().await.unwrap();
 
             // 2. Grandchild inheriting stderr FD must never hang driver teardown.
-            let mark = format!("stderr-holder-{}", kind.as_str());
+            let launch = format!("stderr-holder-{}", kind.as_str());
+            let mark = ProcessMark::new(&h.data_dir, &launch);
             let hang_script = DoubleScript {
-                session_id: mark.clone(),
+                session_id: launch,
                 turns: vec![vec![TurnAction::SpawnStderrHolderAndExit {
                     code: 17,
                     stderr: "fatal crash diagnostic".to_string(),

@@ -26,6 +26,9 @@ use yunta_domain::ingestion::{
     effective_adoption_level, AdoptionLevel, ContentTrust, UntrustedMode,
     DEFAULT_INCIDENT_COOLDOWN_MS,
 };
+use yunta_domain::launch::{
+    InvalidConfigLayer, LaunchIssue, ProviderIssue, SanitizedConfigLayerError,
+};
 use yunta_domain::learning::{
     cluster_learning_signals, LearningProposal, LearningProposalStatus, LearningSignal,
     DEFAULT_LEARNING_MIN_CLUSTER_RUNS, DEFAULT_LEARNING_MIN_INCIDENCE_PCT,
@@ -53,18 +56,20 @@ use yunta_protocol::methods::{
 };
 use yunta_protocol::views::{
     DecisionView, ModelDiscoverySource, PreflightIssue, PreflightIssueKind, PreflightReport,
-    ProjectInitView, ProviderModelCatalogView, ProviderStatusView, RemediationAction, RunView,
-    StatsView, VerifyReport, VoiceMessage, WorkflowInputKind, WorkflowInputView,
+    ProjectInitView, ProviderGatewayStatusView, ProviderModelCatalogView, ProviderStatusView,
+    RemediationAction, RunView, StatsView, VerifyReport, VoiceMessage, WorkflowInputKind,
+    WorkflowInputView,
 };
 use yunta_providers::declaration::ProviderDeclaration;
 use yunta_providers::discovery::{
-    binary_fingerprint, discover_codex_models_confined, passive_catalog, CodexDiscoveryInput,
-    DiscoverySource, ModelDiscoveryCache,
+    binary_fingerprint, passive_catalog, DiscoverySource, ModelDiscoveryCache,
 };
 use yunta_sandbox::compose::{
     ComposeBackend, ComposeEnvManager, ProvisionedEnvironment, TeardownReport,
 };
 use yunta_sandbox::env::SecretRedactor;
+use yunta_sandbox::host_paths::HostPaths;
+use yunta_sandbox::process::ProcessMark;
 use yunta_store::backend::{BlobBackend, ControlStore};
 use yunta_store::blobs::LocalBlobStore;
 use yunta_store::sqlite::{IncidentCheck, PreparedIngestItem, RunStatusCounts, SqliteStore};
@@ -72,6 +77,7 @@ use yunta_store::traits::{BlobStore, EventStore, ObjectRefOwner, StoreError};
 use yunta_workspace::lease::TreeLease;
 use yunta_workspace::manager::WorkspaceManager;
 
+use crate::exec_loop::witness::LoginChange;
 use crate::exec_loop::{
     default_provider_factory, next_temp_nonce, EngineRuntimeHandle, LiveSessionHandle,
     ProviderFactory, RunEventSink, VoiceSink, DEFAULT_CMD_TIMEOUT_SECS, MAX_STORED_OUTPUT_BYTES,
@@ -104,31 +110,34 @@ pub type Clock = Arc<dyn Fn() -> Timestamp + Send + Sync>;
 pub type ReceiptBodyRenderer =
     Arc<dyn Fn(&Receipt, &Digest, &str, &[Event]) -> String + Send + Sync>;
 
-/// Optional gateway session hook minting a short-lived run token and gateway endpoint for live
-/// provider sessions. Returns `(gateway_base_url, auth_header_name, jwt_token)` when enabled.
+/// Optional gateway session hook minting a short-lived run token and gateway endpoint for a
+/// session whose launch the built-in gateway serves. Returns
+/// `(gateway_base_url, auth_header_name, jwt_token)` when enabled.
 pub type GatewayTokenHook = Arc<
-    dyn Fn(&RunId, &SessionId, &str, &str, &str, u64, i64) -> Option<(String, String, String)>
+    dyn Fn(&RunId, &SessionId, &str, &str, u64, i64) -> Option<(String, String, String)>
         + Send
         + Sync,
 >;
 
-/// Side-effect-free hook reporting the active built-in `yunta-server` gateway base URL for a
-/// given provider kind (`"claude"`, `"codex"`, `"acp"`), without minting any JWT tokens.
-pub type BuiltinGatewayInfoHook = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+/// Side-effect-free hook reporting the built-in `yunta-server` gateway when it is enabled: its
+/// base URL and the model API its upstream speaks, from which each launch decides whether the
+/// gateway serves its CLI. Mints no token.
+pub type BuiltinGatewayInfoHook =
+    Arc<dyn Fn() -> Option<yunta_providers::launch::BuiltinGateway> + Send + Sync>;
 
 /// Optional hook returning extra live daemon secrets (such as gateway provider API keys,
 /// webhook signing secrets, and active service tokens) to include in engine redactors.
 pub type ExtraSecretsHook = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 
-/// Resolves the configured git remote URL for `project_root` via [`yunta_workspace::git::HermeticGit`],
-/// cleaning up its temporary scratch directory before returning.
-pub fn resolve_git_remote_url(project_root: &Path, remote: &str) -> Option<String> {
+/// Resolves the configured git remote URL for `project_root` via [`yunta_workspace::git::HermeticGit`]
+/// searching `path_var` for `git`, cleaning up its temporary scratch directory before returning.
+pub fn resolve_git_remote_url(project_root: &Path, remote: &str, path_var: &str) -> Option<String> {
     let scratch = std::env::temp_dir().join(format!(
         "yunta-git-remote-{}-{}",
         std::process::id(),
         next_temp_nonce()
     ));
-    let git = yunta_workspace::git::HermeticGit::new(scratch.clone()).ok()?;
+    let git = yunta_workspace::git::HermeticGit::new(scratch.clone(), path_var).ok()?;
     let res = git
         .run(project_root, &["remote", "get-url", "--", remote])
         .ok();
@@ -214,7 +223,7 @@ fn raw_bytes_for_project_read(read: &ConfigLayerRawRead) -> Arc<[u8]> {
 }
 
 #[cfg(unix)]
-fn restrict_probe_dirs_owner_only(dirs: &[PathBuf]) {
+pub(crate) fn restrict_probe_dirs_owner_only(dirs: &[PathBuf]) {
     use std::os::unix::fs::PermissionsExt as _;
     for dir in dirs {
         // best-effort: ignore chmod error on filesystems without Unix mode bits.
@@ -229,7 +238,7 @@ fn restrict_probe_dirs_owner_only(dirs: &[PathBuf]) {
 pub(crate) fn read_trusted_host_layers(
     data_dir: &Path,
     person_root: Option<&Path>,
-) -> Result<Vec<yunta_domain::config::ConfigLayer>, InvalidLayer> {
+) -> Result<Vec<yunta_domain::config::ConfigLayer>, Box<InvalidConfigLayer>> {
     let mut spec = vec![
         (
             PathBuf::from("/etc/yunta/config.yaml"),
@@ -244,7 +253,7 @@ pub(crate) fn read_trusted_host_layers(
     for (path, scope) in spec {
         let raw = read_config_layer_raw(&path);
         let (state, layer) = parse_config_layer_raw(&raw, path, scope);
-        if let Some(invalid) = InvalidLayer::of(scope, &state) {
+        if let Some(invalid) = invalid_layer(scope, &state) {
             return Err(invalid);
         }
         layers.extend(layer);
@@ -265,45 +274,39 @@ pub(crate) enum HostProjectLayer<'a> {
     Live,
 }
 
-/// A configuration layer that does not parse, in the form each reader is told: a remote reader
-/// learns no path or content of the server's layers.
-/// Not a [`ConfigLayerLoadState`]: it holds only a layer that failed, so its refusal always has
-/// something to say.
-#[derive(Debug, Clone)]
-pub(crate) struct InvalidLayer {
-    local: Box<SanitizedConfigLayerError>,
-    remote: Box<SanitizedConfigLayerError>,
+/// The layer `state` describes, as each reader may see it, when it does not parse. Boxed: both
+/// readers' copies of the diagnostic outweigh every other error a launch carries.
+fn invalid_layer(
+    scope: ConfigScope,
+    state: &ConfigLayerLoadState,
+) -> Option<Box<InvalidConfigLayer>> {
+    Some(Box::new(InvalidConfigLayer {
+        local: sanitize_config_layer_error(scope, state, false)?,
+        remote: sanitize_config_layer_error(scope, state, true)?,
+    }))
 }
 
-impl InvalidLayer {
-    /// The layer `state` describes, when it does not parse.
-    fn of(scope: ConfigScope, state: &ConfigLayerLoadState) -> Option<Self> {
-        Some(Self {
-            local: Box::new(sanitize_config_layer_error(scope, state, false)?),
-            remote: Box::new(sanitize_config_layer_error(scope, state, true)?),
-        })
-    }
+/// Why a launch's host config does not resolve.
+#[derive(Debug, Clone)]
+pub(crate) enum HostConfigError {
+    /// A layer does not parse. A person repairs it, and the launch can then start. `remote` is
+    /// the reader the refusal of a request is written for.
+    Layer {
+        layer: Box<InvalidConfigLayer>,
+        remote: bool,
+    },
+    /// The project file the run started with cannot be read: no repair brings it back.
+    Engine(ProtocolError),
+}
 
-    /// The refusal of whatever needed this layer, with its location and fix.
-    pub(crate) fn refusal(&self, is_remote: bool) -> ProtocolError {
-        let layer = if is_remote { &self.remote } else { &self.local };
-        let loc = match (layer.line, layer.column) {
-            (Some(l), Some(c)) => format!(" at {l}:{c}"),
-            (Some(l), None) => format!(" at line {l}"),
-            _ => String::new(),
-        };
-        let fix = layer
-            .fix
-            .as_ref()
-            .map(|fix| format!("; {fix}"))
-            .unwrap_or_default();
-        ProtocolError::refused(
-            "config_invalid",
-            format!(
-                "{} config `{}`{loc} is invalid ({}): {}{fix}",
-                layer.scope, layer.path, layer.rule, layer.message
-            ),
-        )
+impl From<HostConfigError> for ProtocolError {
+    fn from(err: HostConfigError) -> Self {
+        match err {
+            HostConfigError::Layer { layer, remote } => {
+                crate::refusal::launch_refusal(layer, remote)
+            }
+            HostConfigError::Engine(err) => err,
+        }
     }
 }
 
@@ -332,19 +335,6 @@ impl LoadedConfigReport {
         !matches!(self.project, ConfigLayerLoadState::Absent)
             || !self.effective.run.runners.is_empty()
     }
-}
-
-/// Sanitized configuration layer error suitable for returning to local or remote callers.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SanitizedConfigLayerError {
-    pub scope: String,
-    pub path: String,
-    pub rule: String,
-    pub message: String,
-    pub fix: Option<String>,
-    pub line: Option<usize>,
-    pub column: Option<usize>,
-    pub length: Option<usize>,
 }
 
 /// Redacts host filesystem paths and server-side (`machine`/`person`) details when `is_remote` is `true`.
@@ -543,19 +533,24 @@ fn parse_config_layer_raw(
 
 /// Loads and merges the machine (`/etc/yunta/config.yaml`), person
 /// (`<person_root>/config.yaml`), and project (`<project_root>/.yunta/config.yaml`)
-/// configuration layers in precedence order.
+/// configuration layers in precedence order; a project at `home` has no project layer.
 ///
 /// Tolerant for daemon startup: invalid layers are logged as warnings so clients can connect
 /// and repair configuration.
-pub fn load_effective_config(project_root: &Path, person_root: &Path) -> Config {
+pub fn load_effective_config(project_root: &Path, person_root: &Path, home: &Path) -> Config {
     load_effective_config_with_machine_path(
         Path::new("/etc/yunta/config.yaml"),
         project_root,
         person_root,
+        home,
     )
 }
 
-fn load_explicit_project_base_for(project_root: &Path, person_root: &Path) -> Option<String> {
+fn load_explicit_project_base_for(
+    project_root: &Path,
+    person_root: &Path,
+    home: &Path,
+) -> Option<String> {
     let mut specs = vec![
         (
             PathBuf::from("/etc/yunta/config.yaml"),
@@ -563,7 +558,7 @@ fn load_explicit_project_base_for(project_root: &Path, person_root: &Path) -> Op
         ),
         (person_root.join("config.yaml"), ConfigScope::Person),
     ];
-    if !crate::workflows::is_unsafe_implicit_init_root(project_root, person_root) {
+    if !crate::workflows::is_unsafe_implicit_init_root(project_root, person_root, home) {
         specs.push((
             project_root.join(".yunta/config.yaml"),
             ConfigScope::Project,
@@ -593,13 +588,14 @@ fn resolve_default_base_branch_blocking(
     explicit_node_base: Option<&str>,
     project_root: &Path,
     person_root: &Path,
+    home: &Path,
     forge: &Arc<dyn ForgePort>,
     workspace: &WorkspaceManager,
 ) -> String {
     if let Some(node_base) = explicit_node_base.map(str::trim).filter(|s| !s.is_empty()) {
         return node_base.to_string();
     }
-    if let Some(cfg_base) = load_explicit_project_base_for(project_root, person_root) {
+    if let Some(cfg_base) = load_explicit_project_base_for(project_root, person_root, home) {
         return cfg_base;
     }
     if let Some(forge_default) = forge
@@ -610,7 +606,7 @@ fn resolve_default_base_branch_blocking(
     {
         return forge_default;
     }
-    let cfg = load_effective_config(project_root, person_root);
+    let cfg = load_effective_config(project_root, person_root, home);
     if let Some(remote_head) = workspace
         .git()
         .default_remote_branch(project_root, &cfg.run.forge.remote)
@@ -730,12 +726,13 @@ pub fn load_effective_config_with_machine_path(
     machine_path: &Path,
     project_root: &Path,
     person_root: &Path,
+    home: &Path,
 ) -> Config {
     let mut spec = vec![
         (machine_path.to_path_buf(), ConfigScope::Machine),
         (person_root.join("config.yaml"), ConfigScope::Person),
     ];
-    if !crate::workflows::is_unsafe_implicit_init_root(project_root, person_root) {
+    if !crate::workflows::is_unsafe_implicit_init_root(project_root, person_root, home) {
         spec.push((
             project_root.join(".yunta/config.yaml"),
             ConfigScope::Project,
@@ -1536,10 +1533,9 @@ pub struct Engine {
     custom_provider_factory: Arc<std::sync::atomic::AtomicBool>,
     model_discovery_cache: Arc<ModelDiscoveryCache>,
     codex_discovery_lock: Arc<tokio::sync::Mutex<()>>,
-    codex_auth_pools: Arc<crate::exec_loop::codex_home::CodexAuthPoolRegistry>,
     run_drivers: RunDrivers,
     pub(crate) budgets: Arc<crate::exec_loop::budget::Budgets>,
-    provider_search_path: Arc<Mutex<Option<String>>>,
+    host_paths: HostPaths,
     voice_sink: Arc<Mutex<Option<VoiceSink>>>,
     run_event_sink: Arc<Mutex<Option<RunEventSink>>>,
     receipt_renderer: Arc<Mutex<Option<ReceiptBodyRenderer>>>,
@@ -1610,7 +1606,7 @@ pub(crate) fn recorded_calls(events: &[Event]) -> (RunState, BTreeMap<NodePath, 
 
 impl Engine {
     /// Opens or initializes an [`Engine`] on `project_root` storing SQLite,
-    /// local blobs, and worktrees inside `data_dir`.
+    /// local blobs, and worktrees inside `data_dir`, running as the account `host_paths` names.
     pub fn open(
         project_root: PathBuf,
         person_root: PathBuf,
@@ -1618,6 +1614,7 @@ impl Engine {
         forge: Arc<dyn ForgePort>,
         clock: Clock,
         external_sandbox: bool,
+        host_paths: HostPaths,
     ) -> Result<Self, ProtocolError> {
         std::fs::create_dir_all(&data_dir).map_err(io_err)?;
         let db_path = data_dir.join("yunta.db");
@@ -1633,11 +1630,16 @@ impl Engine {
             forge,
             clock,
             external_sandbox,
+            host_paths,
         )
     }
 
     /// Opens or initializes an [`Engine`] backed by explicit [`ControlStore`] (SQLite or
     /// PostgreSQL) and [`BlobBackend`] (local filesystem or S3-compatible) instances.
+    ///
+    /// `host_paths` is the account the daemon runs as, read once by the binary's entry point:
+    /// every launch, discovery, check and git command the engine starts uses its home and
+    /// `PATH`, and nothing in the engine looks either up.
     #[allow(clippy::too_many_arguments)]
     pub fn open_with_backends(
         project_root: PathBuf,
@@ -1648,12 +1650,17 @@ impl Engine {
         forge: Arc<dyn ForgePort>,
         clock: Clock,
         external_sandbox: bool,
+        host_paths: HostPaths,
     ) -> Result<Self, ProtocolError> {
         std::fs::create_dir_all(&data_dir).map_err(io_err)?;
         let run_counts = store.run_counts();
         let blobs = Arc::new(blobs);
-        let workspace = WorkspaceManager::new(project_root.clone(), data_dir.join("worktrees"))
-            .map_err(ws_err)?;
+        let workspace = WorkspaceManager::new(
+            project_root.clone(),
+            data_dir.join("worktrees"),
+            &host_paths.path_var,
+        )
+        .map_err(ws_err)?;
         let workflows = WorkflowStore::new(project_root.clone(), person_root.clone());
         let packs = PackManager::new(project_root.clone(), person_root.clone());
         let knowledge = Arc::new(KnowledgeRegistry::new(
@@ -1680,9 +1687,6 @@ impl Engine {
         let default_forge_factory: Arc<dyn ForgeFactory> =
             Arc::new(StaticForgeFactory::new(Arc::clone(&forge)));
 
-        let codex_auth_pools = Arc::new(crate::exec_loop::codex_home::CodexAuthPoolRegistry::new(
-            data_dir.clone(),
-        ));
         Ok(Self {
             project_root,
             person_root,
@@ -1726,10 +1730,9 @@ impl Engine {
             custom_provider_factory: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             model_discovery_cache: Arc::new(ModelDiscoveryCache::new()),
             codex_discovery_lock: Arc::new(tokio::sync::Mutex::new(())),
-            codex_auth_pools,
             run_drivers: Arc::default(),
             budgets: Arc::default(),
-            provider_search_path: Arc::new(Mutex::new(None)),
+            host_paths,
             voice_sink: Arc::new(Mutex::new(None)),
             run_event_sink: Arc::new(Mutex::new(None)),
             receipt_renderer: Arc::new(Mutex::new(None)),
@@ -1762,7 +1765,11 @@ impl Engine {
     /// engine's control store, blob store, run-indexed runtime state maps, clock, policy,
     /// ID counter, provider factory, and event sinks.
     pub fn for_project_root(&self, project_root: PathBuf) -> Result<Self, ProtocolError> {
-        if crate::workflows::is_unsafe_implicit_init_root(&project_root, &self.person_root) {
+        if crate::workflows::is_unsafe_implicit_init_root(
+            &project_root,
+            &self.person_root,
+            &self.host_paths.home,
+        ) {
             return Err(ProtocolError::refused(
                 "unsafe_project_root",
                 format!(
@@ -1771,9 +1778,12 @@ impl Engine {
                 ),
             ));
         }
-        let workspace =
-            WorkspaceManager::new(project_root.clone(), self.data_dir.join("worktrees"))
-                .map_err(ws_err)?;
+        let workspace = WorkspaceManager::new(
+            project_root.clone(),
+            self.data_dir.join("worktrees"),
+            &self.host_paths.path_var,
+        )
+        .map_err(ws_err)?;
         let workflows = WorkflowStore::new(project_root.clone(), self.person_root.clone());
         let packs = PackManager::new(project_root.clone(), self.person_root.clone());
         let knowledge = Arc::new(KnowledgeRegistry::new(
@@ -1825,10 +1835,9 @@ impl Engine {
             custom_provider_factory: Arc::clone(&self.custom_provider_factory),
             model_discovery_cache: Arc::clone(&self.model_discovery_cache),
             codex_discovery_lock: Arc::clone(&self.codex_discovery_lock),
-            codex_auth_pools: Arc::clone(&self.codex_auth_pools),
             run_drivers: Arc::clone(&self.run_drivers),
             budgets: Arc::clone(&self.budgets),
-            provider_search_path: Arc::clone(&self.provider_search_path),
+            host_paths: self.host_paths.clone(),
             voice_sink: Arc::clone(&self.voice_sink),
             run_event_sink: Arc::clone(&self.run_event_sink),
             receipt_renderer: Arc::clone(&self.receipt_renderer),
@@ -1859,24 +1868,6 @@ impl Engine {
         self.remote_mode.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// Returns the daemon-shared rotating Codex OAuth authentication pool registry.
-    #[must_use]
-    pub fn codex_auth_pools(&self) -> &Arc<crate::exec_loop::codex_home::CodexAuthPoolRegistry> {
-        &self.codex_auth_pools
-    }
-
-    /// Returns a snapshot map of active built-in `yunta-server` gateway URLs keyed by provider kind.
-    #[must_use]
-    pub fn builtin_gateway_map(&self) -> BTreeMap<String, String> {
-        let mut out = BTreeMap::new();
-        for kind in ["claude", "codex", "acp"] {
-            if let Some(url) = self.builtin_gateway_url_for(kind) {
-                out.insert(kind.to_string(), url);
-            }
-        }
-        out
-    }
-
     /// Replaces the provider runtime factory (defaults to real [`yunta_providers::driver_for_kind`]).
     ///
     /// Intended for tests that exercise RPC/UI/gate contracts without invoking external CLIs.
@@ -1888,24 +1879,11 @@ impl Engine {
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
-    /// Overrides the `PATH` searched by [`Self::provider_statuses`],
-    /// [`Self::discover_provider_models`], [`Self::init_project`], and preflight checks
-    /// without mutating process-global environment variables.
-    pub fn set_provider_search_path(&self, path: impl Into<String>) {
-        if let Ok(mut guard) = self.provider_search_path.lock() {
-            *guard = Some(path.into());
-        }
-    }
-
-    /// Returns the active executable `PATH` string for provider discovery, preflight, and probes.
+    /// The account the daemon runs as: the home and `PATH` of every launch, discovery, probe
+    /// and check this engine starts.
     #[must_use]
-    pub fn effective_provider_search_path(&self) -> String {
-        if let Ok(guard) = self.provider_search_path.lock() {
-            if let Some(ref custom) = *guard {
-                return custom.clone();
-            }
-        }
-        std::env::var("PATH").unwrap_or_default()
+    pub fn host_paths(&self) -> &HostPaths {
+        &self.host_paths
     }
 
     /// Registers a live voice sink receiving ephemeral voice and tool-activity frames.
@@ -1955,44 +1933,32 @@ impl Engine {
         }
     }
 
-    /// Registers a side-effect-free built-in gateway info hook reporting whether `yunta-server`'s
-    /// key-through-gateway serves a given provider kind without minting JWT tokens.
     pub fn set_builtin_gateway_info_hook(&self, hook: BuiltinGatewayInfoHook) {
         if let Ok(mut guard) = self.builtin_gateway_info_hook.lock() {
             *guard = Some(hook);
         }
     }
 
-    /// Returns the active built-in `yunta-server` gateway base URL for `provider_kind`, if enabled.
+    /// The built-in `yunta-server` gateway when it is enabled, which every
+    /// [`yunta_providers::launch::ProviderRequest`] this engine builds carries.
     #[must_use]
-    pub fn builtin_gateway_url_for(&self, provider_kind: &str) -> Option<String> {
+    pub fn builtin_gateway(&self) -> Option<yunta_providers::launch::BuiltinGateway> {
         let hook = self
             .builtin_gateway_info_hook
             .lock()
             .ok()
             .and_then(|g| g.clone())?;
-        hook(provider_kind)
-    }
-
-    /// Returns a cloned handle to the side-effect-free built-in gateway info hook, if registered.
-    #[must_use]
-    pub fn builtin_gateway_info_hook(&self) -> Option<BuiltinGatewayInfoHook> {
-        self.builtin_gateway_info_hook
-            .lock()
-            .ok()
-            .and_then(|g| g.clone())
+        hook()
     }
 
     /// Mints a short-lived gateway credential `(gateway_base_url, auth_header, jwt_token)` when
     /// the included model gateway is active.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn mint_gateway_session_token(
         &self,
         run_id: &RunId,
         session_id: &SessionId,
         project_id: &str,
         actor_id: &str,
-        provider_kind: &str,
         max_tokens: u64,
         ttl_ms: i64,
     ) -> Option<(String, String, String)> {
@@ -2001,15 +1967,7 @@ impl Engine {
             .lock()
             .ok()
             .and_then(|g| g.clone())?;
-        hook(
-            run_id,
-            session_id,
-            project_id,
-            actor_id,
-            provider_kind,
-            max_tokens,
-            ttl_ms,
-        )
+        hook(run_id, session_id, project_id, actor_id, max_tokens, ttl_ms)
     }
 
     /// Resolves the persisted spend-accounting project key for `run_id`, falling back to `fallback`.
@@ -2088,7 +2046,11 @@ impl Engine {
     #[must_use]
     pub fn collect_config_and_cached_secrets(&self) -> Vec<String> {
         let cfg = self.load_config();
-        collect_config_and_cached_secrets_only(&cfg, &self.cached_resolved_secrets)
+        collect_config_and_cached_secrets_only(
+            &cfg,
+            &self.host_paths,
+            &self.cached_resolved_secrets,
+        )
     }
 
     /// Collects all known literal secrets for this project's active configuration, forge token,
@@ -2098,6 +2060,7 @@ impl Engine {
         let cfg = self.load_config();
         collect_redaction_secrets_for_config(
             &cfg,
+            &self.host_paths,
             &self.cached_resolved_secrets,
             &self.extra_redaction_secrets,
         )
@@ -2156,6 +2119,7 @@ impl Engine {
             run_environments: Arc::clone(&self.run_environments),
             rag: Arc::clone(&self.rag),
             external_sandbox: self.external_sandbox,
+            host_paths: self.host_paths.clone(),
             remote_mode: Arc::clone(&self.remote_mode),
             shutting_down: Arc::clone(&self.shutting_down),
         }
@@ -2539,6 +2503,32 @@ impl Engine {
         self.append_next_event_with_handoff(run_id, actor, body, || {})
     }
 
+    /// Appends the failure of `node`'s `visit` for a login account its session replaced, also
+    /// once graceful shutdown began: the restarted daemon then finds the node failed and opens
+    /// its failure decision instead of resuming work on the swapped login. Every other automated
+    /// write stops at the shutdown gate, and only a [`LoginChange`] reaches this one.
+    pub(crate) fn append_login_change(
+        &self,
+        run_id: &RunId,
+        node: &NodePath,
+        visit: u32,
+        change: LoginChange,
+    ) -> Result<(), ProtocolError> {
+        self.append_next_batch_raw(
+            run_id,
+            vec![(
+                Actor::engine(),
+                EventBody::NodeFailed {
+                    node: node.clone(),
+                    visit,
+                    failure: change.into_failure(),
+                    retry_at: None,
+                },
+            )],
+        )
+        .map(drop)
+    }
+
     /// Commit only on the version that supplied both the owner and the balance.
     /// The caller notifies subscribers after releasing its live accounting lock.
     pub(crate) fn try_append_at_revision(
@@ -2774,6 +2764,7 @@ impl Engine {
             explicit_node_base,
             &self.project_root,
             &self.person_root,
+            &self.host_paths.home,
             &self.forge,
             &self.workspace,
         )
@@ -2791,6 +2782,7 @@ impl Engine {
         }
         let project_root = self.project_root.clone();
         let person_root = self.person_root.clone();
+        let home = self.host_paths.home.clone();
         let forge = Arc::clone(&self.forge);
         let workspace = self.workspace.clone();
         tokio::task::spawn_blocking(move || {
@@ -2798,6 +2790,7 @@ impl Engine {
                 None,
                 &project_root,
                 &person_root,
+                &home,
                 &forge,
                 &workspace,
             )
@@ -2823,7 +2816,7 @@ impl Engine {
             .forge
             .token
             .as_ref()
-            .and_then(|src| yunta_sandbox::env::resolve_secret_source(src).ok())
+            .and_then(|src| yunta_sandbox::env::resolve_secret_source(src, &self.host_paths).ok())
             .filter(|v| !v.trim().is_empty())
             .or_else(|| {
                 std::env::var("GITHUB_TOKEN")
@@ -2901,8 +2894,6 @@ impl Engine {
             .await;
         }))
         .await;
-        // Flush any rotated Codex OAuth tokens back to host concurrently before teardown.
-        self.codex_auth_pools.sync_all().await;
         // best-effort: tear down active Compose environments provisioned by this engine.
         let _ = self.compose_envs.release_all_async().await;
         // best-effort: tear down active Kubernetes environments provisioned by this engine.
@@ -2932,16 +2923,9 @@ impl Engine {
         force: bool,
         dry_run: bool,
     ) -> Result<ProjectInitView, ProtocolError> {
-        let custom_search_path = self
-            .provider_search_path
-            .lock()
-            .ok()
-            .and_then(|g| g.clone());
-        let mut view = self.workflows.init_project_with_search_path(
-            force,
-            dry_run,
-            custom_search_path.as_deref(),
-        )?;
+        let mut view = self
+            .workflows
+            .init_project(force, dry_run, &self.host_paths)?;
         if dry_run {
             view.starter_pack = Some("starter".to_string());
             view.detail = Some(format!(
@@ -2981,7 +2965,11 @@ impl Engine {
     /// when `.yunta/config.yaml` traverses a symlink, or when `project_root` is `/` or
     /// collides with `person_root`).
     pub fn raw_config_text(&self) -> String {
-        if crate::workflows::is_unsafe_implicit_init_root(&self.project_root, &self.person_root) {
+        if crate::workflows::is_unsafe_implicit_init_root(
+            &self.project_root,
+            &self.person_root,
+            &self.host_paths.home,
+        ) {
             return String::new();
         }
         let Ok(safe_path) = crate::workflows::ensure_no_symlink_escape_under(
@@ -5447,6 +5435,7 @@ impl Engine {
         let project = if crate::workflows::is_unsafe_implicit_init_root(
             &self.project_root,
             &self.person_root,
+            &self.host_paths.home,
         ) {
             ConfigLayerRawRead::Absent
         } else {
@@ -5496,6 +5485,7 @@ impl Engine {
             let live_skills_dir_sig = crate::exec_loop::prompt::skills_roots_mtime_sig(
                 &self.project_root,
                 &self.person_root,
+                &self.host_paths,
                 self.is_remote_mode(),
                 include_person,
                 &skills_paths,
@@ -5551,6 +5541,7 @@ impl Engine {
         let skills_dir_sig = crate::exec_loop::prompt::skills_roots_mtime_sig(
             &self.project_root,
             &self.person_root,
+            &self.host_paths,
             self.is_remote_mode(),
             include_person,
             &effective.run.skills_paths,
@@ -5558,6 +5549,7 @@ impl Engine {
         let discovered_skills = crate::exec_loop::prompt::discover_available_skill_names(
             &self.project_root,
             &self.person_root,
+            &self.host_paths,
             self.is_remote_mode(),
             include_person,
             &effective.run.skills_paths,
@@ -5718,11 +5710,10 @@ impl Engine {
         &self,
         allow_live_probe: bool,
         is_remote: bool,
-        gateway_host: Option<String>,
     ) -> Vec<ProviderModelCatalogView> {
         let host = match self.resolve_host_config(HostProjectLayer::Live, !is_remote) {
             Ok(host) => host,
-            Err(err) => return host_config_unresolved_catalogs(&err, is_remote),
+            Err(err) => return host_config_unresolved_catalogs(&err.into(), is_remote),
         };
         let cfg = Config {
             run: self
@@ -5732,27 +5723,29 @@ impl Engine {
                 .clone(),
             host,
         };
-        let trusted_cfg = self.load_trusted_config_scoped(!is_remote);
-        let load_person_config =
-            !is_remote && cfg.run.default_loads == yunta_domain::config::LoadsPolicy::Person;
-        let path_var = self.effective_provider_search_path();
-        let home = directories::BaseDirs::new()
-            .map(|d| d.home_dir().to_path_buf())
-            .unwrap_or_else(|| {
-                self.person_root
-                    .parent()
-                    .unwrap_or(Path::new("/"))
-                    .to_path_buf()
-            });
-        let upstream_proxy = cfg.host.upstream_proxy.clone();
-        let upstream_proxy_fp = upstream_proxy.as_deref().map_or_else(String::new, |raw| {
-            use sha2::{Digest as _, Sha256};
-            const_hex::encode(Sha256::digest(raw.as_bytes()))
-        });
+        // Discovery asks on nobody's behalf: a remote caller never gets `loads: person`.
+        let loads = if is_remote {
+            yunta_domain::config::LoadsPolicy::Run
+        } else {
+            cfg.run.default_loads
+        };
+        let path_var = self.host_paths.path_var.clone();
+        let upstream_proxy_fp =
+            cfg.host
+                .upstream_proxy
+                .as_deref()
+                .map_or_else(String::new, |raw| {
+                    use sha2::{Digest as _, Sha256};
+                    const_hex::encode(Sha256::digest(raw.as_bytes()))
+                });
 
-        let ca_bundle =
-            crate::trust::load_ca_bundle(&cfg.host, &home, &self.data_dir, &[&self.project_root])
-                .map_err(|err| crate::trust::ca_bundle_refusal(&err, is_remote));
+        let ca_bundle = crate::trust::load_ca_bundle(
+            &cfg.host,
+            &self.host_paths,
+            &self.data_dir,
+            &[&self.project_root],
+        )
+        .map_err(|err| crate::refusal::launch_refusal(err, is_remote));
         let ca_fp = ca_bundle.as_ref().map_or_else(
             |_| "invalid".to_string(),
             |bundle| {
@@ -5770,7 +5763,7 @@ impl Engine {
         let policy_gen = self
             .policy_generation
             .load(std::sync::atomic::Ordering::Acquire);
-        let builtin_codex_url = self.builtin_gateway_url_for("codex");
+        let builtin_gateway = self.builtin_gateway();
 
         let mut out = Vec::new();
         for binding in provider_bindings(&cfg.host) {
@@ -5794,12 +5787,12 @@ impl Engine {
             }) {
                 let gw_cache_key = crate::exec_loop::gateway::static_gateway_cache_key(
                     binding.profile(),
-                    builtin_codex_url.as_deref(),
+                    builtin_gateway.as_ref(),
                 );
                 let cache_key = format!(
                     "{provider_id}\0{}\0{}\0{policy_gen}\0{gw_cache_key}\0{upstream_proxy_fp}\0{ca_fp}",
                     u8::from(is_remote),
-                    u8::from(load_person_config),
+                    u8::from(loads == yunta_domain::config::LoadsPolicy::Person),
                 );
                 let fp = binary_fingerprint(Path::new(codex.binary), &path_var);
                 if let Some(cached) = self.model_discovery_cache.get_live(&cache_key, fp.as_ref()) {
@@ -5840,387 +5833,18 @@ impl Engine {
                         );
                         unavailable
                     } else {
-                        let mut gateway_discovery: Option<
-                            yunta_providers::discovery::CodexGatewayDiscoveryConfig,
-                        > = None;
-                        let mut gateway_setup_err: Option<String> = None;
-                        if builtin_codex_url.is_none() {
-                            if let Some((configured_id, pcfg)) =
-                                binding.configured.filter(|(_, p)| p.gateway.is_some())
-                            {
-                                let denied_ports = self.all_denied_loopback_ports();
-                                let precheck = cfg
-                                    .host
-                                    .gateway_violations
-                                    .iter()
-                                    .find(|v| v.project_scoped)
-                                    .map(|v| ProtocolError::refused(&v.rule, v.message.clone()))
-                                    .or_else(|| {
-                                        cfg.host
-                                            .gateway_violations
-                                            .iter()
-                                            .find(|v| {
-                                                !v.project_scoped
-                                                    && v.provider.as_str() == provider_id
-                                            })
-                                            .map(|v| {
-                                                ProtocolError::invalid(&v.rule, v.message.clone())
-                                            })
-                                    })
-                                    .map_or(Ok(()), Err)
-                                    .and_then(|()| {
-                                        if let Some(ref pol) = active_policy {
-                                            if let Err((rule, msg)) =
-                                                pol.check_provider(provider_id)
-                                            {
-                                                return Err(ProtocolError::refused(rule, msg));
-                                            }
-                                        }
-                                        let decl = ProviderDeclaration::resolve_checked(
-                                            provider_id,
-                                            Some(pcfg),
-                                        )
-                                        .map_err(|m| {
-                                            ProtocolError::invalid("unknown_provider", m)
-                                        })?;
-                                        Ok(decl)
-                                    });
-                                match precheck {
-                                    Err(err) => gateway_setup_err = Some(err.fix),
-                                    Ok(decl) => {
-                                        match crate::exec_loop::gateway::resolve_provider_gateway(
-                                            configured_id,
-                                            pcfg,
-                                            &decl,
-                                            &cfg,
-                                            active_policy.as_ref(),
-                                            &denied_ports,
-                                            self.external_sandbox,
-                                            is_remote,
-                                        )
-                                        .await
-                                        {
-                                            Err(err) => gateway_setup_err = Some(err.fix),
-                                            Ok(Some(resolved)) => {
-                                                let provider_secrets =
-                                                    crate::exec_loop::confinement::resolve_provider_secrets(
-                                                        &cfg,
-                                                        &pcfg.secrets,
-                                                    );
-                                                let credential =
-                                                    crate::exec_loop::gateway::resolved_credential(
-                                                        &decl,
-                                                        Some(pcfg),
-                                                        &provider_secrets,
-                                                    )
-                                                    .map(|(var, _)| var.to_string());
-                                                if credential.is_none()
-                                                    && crate::exec_loop::gateway::credential_is_secrets(
-                                                        &decl,
-                                                        Some(pcfg),
-                                                    )
-                                                {
-                                                    gateway_setup_err = Some(format!(
-                                                        "the credential secret of provider `{provider_id}` is undeclared, does not resolve, or is empty"
-                                                    ));
-                                                }
-                                                let mut env = provider_secrets.clone();
-                                                if let Some(ref base_env) = resolved.base_url_env {
-                                                    env.insert(
-                                                        base_env.clone(),
-                                                        resolved.effective_base_url.clone(),
-                                                    );
-                                                }
-                                                let redaction_values: Vec<String> =
-                                                    provider_secrets.into_values().collect();
-                                                self.remember_redaction_secrets(
-                                                    redaction_values.iter().cloned(),
-                                                );
-                                                let env_key = credential;
-                                                let mut private_endpoints = BTreeSet::new();
-                                                let mut external_non_loopback_private_endpoints =
-                                                    BTreeSet::new();
-                                                let mut allowed_public_endpoints = BTreeSet::new();
-                                                match resolved.access {
-                                                    yunta_domain::config::GatewayAccess::Private => {
-                                                        if resolved.parsed_url.is_loopback {
-                                                            private_endpoints.insert((
-                                                                resolved.parsed_url.host.clone(),
-                                                                resolved.parsed_url.port,
-                                                            ));
-                                                        } else {
-                                                            external_non_loopback_private_endpoints
-                                                                .insert((
-                                                                    resolved
-                                                                        .parsed_url
-                                                                        .host
-                                                                        .clone(),
-                                                                    resolved.parsed_url.port,
-                                                                ));
-                                                        }
-                                                    }
-                                                    yunta_domain::config::GatewayAccess::Public => {
-                                                        allowed_public_endpoints.insert((
-                                                            resolved.parsed_url.host.clone(),
-                                                            resolved.parsed_url.port,
-                                                        ));
-                                                    }
-                                                }
-                                                gateway_discovery = Some(
-                                                    yunta_providers::discovery::CodexGatewayDiscoveryConfig {
-                                                        codex_override: crate::exec_loop::gateway::build_codex_gateway_override(
-                                                            provider_id,
-                                                            true,
-                                                            &resolved.effective_base_url,
-                                                            env_key,
-                                                        ),
-                                                        env,
-                                                        strip_keychain: crate::exec_loop::gateway::credential_is_secrets(
-                                                            &decl,
-                                                            Some(pcfg),
-                                                        ),
-                                                        extra_trusted_hosts: pcfg.hosts.clone(),
-                                                        suppressed_builtin_hosts: resolved
-                                                            .suppressed_proxy_deny_hosts
-                                                            .into_iter()
-                                                            .collect(),
-                                                        private_endpoints,
-                                                        external_non_loopback_private_endpoints,
-                                                        allowed_public_endpoints,
-                                                        denied_loopback_ports: denied_ports,
-                                                        loopback_port: resolved
-                                                            .parsed_url
-                                                            .is_loopback
-                                                            .then_some(resolved.parsed_url.port),
-                                                        loopback_targets: resolved.loopback_targets,
-                                                        redaction_values,
-                                                    },
-                                                );
-                                            }
-                                            Ok(None) => {}
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        let discovery_ca_bundle = match (&gateway_setup_err, &ca_bundle) {
-                            (None, Ok(bundle)) => bundle.clone(),
-                            (None, Err(err)) => {
-                                gateway_setup_err = Some(err.fix.clone());
-                                yunta_sandbox::ca_bundle::CaBundle::default()
-                            }
-                            (Some(_), _) => yunta_sandbox::ca_bundle::CaBundle::default(),
-                        };
-
-                        let res = if let Some(err_note) = gateway_setup_err {
-                            yunta_providers::discovery::DiscoveredProviderModels {
-                                source: DiscoverySource::Unavailable,
-                                default_model: None,
-                                models: Vec::new(),
-                                note: Some(err_note),
-                            }
-                        } else {
-                            let mut extra_unreadable: Vec<PathBuf> = vec![self.data_dir.clone()];
-                            for d in &cfg.host.read.deny {
-                                extra_unreadable
-                                    .push(yunta_sandbox::confinement::expand_home_path(d, &home));
-                            }
-                            let extra_readable: Vec<PathBuf> = cfg
-                                .host
-                                .read
-                                .allow
-                                .iter()
-                                .filter(|a| !a.split(['/', '\\']).any(|seg| seg == ".."))
-                                .map(|a| yunta_sandbox::confinement::expand_home_path(a, &home))
-                                .filter(|p| p.is_absolute())
-                                .collect();
-                            let has_gw = builtin_codex_url.is_some() || gateway_discovery.is_some();
-                            let strip_keychain = builtin_codex_url.is_some()
-                                || gateway_discovery.as_ref().is_some_and(|g| g.strip_keychain);
-                            let trusted_pcfg = yunta_domain::id::ProviderId::parse(provider_id)
-                                .ok()
-                                .and_then(|pid| {
-                                    trusted_cfg
-                                        .host
-                                        .resolve_provider_config(&pid)
-                                        .ok()
-                                        .flatten()
-                                })
-                                .map(|(_, p)| p.clone());
-                            let trusted_api_key = if !has_gw && !strip_keychain {
-                                let t_cfg = trusted_cfg.clone();
-                                let t_pcfg = trusted_pcfg.clone();
-                                tokio::task::spawn_blocking(move || {
-                                    crate::exec_loop::codex_home::resolve_trusted_codex_api_key_passive(
-                                        &t_cfg,
-                                        t_pcfg.as_ref(),
-                                    )
-                                })
-                                .await
-                                .ok()
-                                .flatten()
-                            } else {
-                                None
-                            };
-                            let mut redaction_values = Vec::new();
-                            if let Some(ref key) = trusted_api_key {
-                                redaction_values.push(key.clone());
-                                self.remember_redaction_secrets([key.clone()]);
-                            }
-                            let org_denied_hosts: Vec<String> = active_policy
-                                .as_ref()
-                                .map(|p| p.network_hosts_deny.clone())
-                                .unwrap_or_default();
-                            let network_ceiling_none = active_policy.as_ref().is_some_and(|p| {
-                                matches!(
-                                    p.network_ceiling,
-                                    yunta_domain::policy::NetworkCeiling::None
-                                )
-                            });
-                            let mut allowed_exact_hosts = BTreeSet::new();
-                            for h in KnownCli::Codex.profile().hosts {
-                                let norm = crate::exec_loop::gateway::normalize_gateway_host(h);
-                                if !norm.is_empty() && !norm.contains('*') {
-                                    allowed_exact_hosts.insert(norm);
-                                }
-                            }
-                            let mut extra_allowed_hosts = Vec::new();
-                            if !network_ceiling_none {
-                                for h in trusted_cfg
-                                    .run
-                                    .network_hosts
-                                    .iter()
-                                    .chain(trusted_pcfg.iter().flat_map(|p| p.hosts.iter()))
-                                {
-                                    let norm = crate::exec_loop::gateway::normalize_gateway_host(h);
-                                    if !norm.is_empty()
-                                        && !org_denied_hosts.iter().any(|deny| {
-                                            yunta_domain::policy::host_matches_deny_pattern(
-                                                &norm, deny,
-                                            )
-                                        })
-                                    {
-                                        extra_allowed_hosts.push(norm.clone());
-                                        if !norm.contains('*') {
-                                            allowed_exact_hosts.insert(norm);
-                                        }
-                                    }
-                                }
-                            }
-                            let disc_base = self.data_dir.join("b");
-                            let disc_tmp_res = tokio::task::spawn_blocking(move || {
-                                std::fs::create_dir_all(&disc_base)?;
-                                tempfile::Builder::new().prefix("d").tempdir_in(&disc_base)
+                        let res = self
+                            .discover_codex_models(&CodexDiscovery {
+                                provider: provider_id,
+                                config: &cfg,
+                                loads,
+                                is_remote,
+                                ca_bundle: &ca_bundle,
+                                policy: active_policy.as_ref(),
+                                builtin_gateway: builtin_gateway.as_ref(),
                             })
-                            .await;
-                            match disc_tmp_res {
-                                Ok(Ok(disc_tmp)) => {
-                                    let bucket_parent = disc_tmp.path().join("ch");
-                                    match crate::exec_loop::codex_home::prepare_codex_home(
-                                        crate::exec_loop::codex_home::PrepareCodexHomeInput {
-                                            host_home: &home,
-                                            data_dir: &self.data_dir,
-                                            bucket_parent_dir: &bucket_parent,
-                                            bucket_key: None,
-                                            run_id: None,
-                                            config: &cfg,
-                                            org_denied_hosts: &org_denied_hosts,
-                                            allowed_exact_hosts: &allowed_exact_hosts,
-                                            load_person_config,
-                                            model_is_auto: true,
-                                            has_gateway: has_gw,
-                                            strip_keychain,
-                                            trusted_api_key,
-                                            allow_writeback: true,
-                                            is_remote,
-                                            pool_registry: Some(&self.codex_auth_pools),
-                                        },
-                                    )
-                                    .await
-                                    {
-                                        Err(crate::exec_loop::codex_home::CodexHomeError::HostAuthDenied(detail)) => {
-                                            yunta_providers::discovery::DiscoveredProviderModels {
-                                                source: DiscoverySource::Unavailable,
-                                                default_model: None,
-                                                models: Vec::new(),
-                                                note: Some(detail),
-                                            }
-                                        }
-                                        Err(crate::exec_loop::codex_home::CodexHomeError::Internal(err)) => {
-                                            yunta_providers::discovery::DiscoveredProviderModels {
-                                                source: DiscoverySource::Unavailable,
-                                                default_model: None,
-                                                models: Vec::new(),
-                                                note: Some(err.fix),
-                                            }
-                                        }
-                                        Ok(prep) => {
-                                            let prepared_home = prep.to_prepared_discovery_home(
-                                                &home,
-                                                &cfg,
-                                                strip_keychain,
-                                            );
-                                            let auth_lease = prep.auth_lease;
-                                            let cleanup_auth_path = prep.cleanup_auth_path;
-                                            let discovered_res = discover_codex_models_confined(
-                                                CodexDiscoveryInput {
-                                                    home: home.clone(),
-                                                    path_var: path_var.clone(),
-                                                    program_override: None,
-                                                    extra_args: Vec::new(),
-                                                    extra_readable,
-                                                    extra_unreadable,
-                                                    helper_binary:
-                                                        crate::exec_loop::confinement::resolve_helper_binary(),
-                                                    external_sandbox: self.external_sandbox,
-                                                    policy: active_policy.clone(),
-                                                    gateway_host: gateway_host.clone(),
-                                                    upstream_proxy: upstream_proxy.clone(),
-                                                    ca_bundle: discovery_ca_bundle,
-                                                    gateway: gateway_discovery,
-                                                    load_person_config,
-                                                    marker_dir: Some(self.data_dir.join(
-                                                        yunta_sandbox::bwrap::BWRAP_MARKERS_DIR_NAME,
-                                                    )),
-                                                    prepared_home: Some(prepared_home),
-                                                    redaction_values,
-                                                    extra_allowed_hosts,
-                                                },
-                                            )
-                                            .await;
-                                            if let Some(lease) = auth_lease {
-                                                drop(lease.release_and_sync().await);
-                                            }
-                                            crate::exec_loop::codex_home::CodexHomePreparation::cleanup_static_auth(
-                                                cleanup_auth_path,
-                                            )
-                                            .await;
-                                            drop(disc_tmp);
-                                            discovered_res
-                                        }
-                                    }
-                                }
-                                Ok(Err(err)) => {
-                                    yunta_providers::discovery::DiscoveredProviderModels {
-                                        source: DiscoverySource::Unavailable,
-                                        default_model: None,
-                                        models: Vec::new(),
-                                        note: Some(format!(
-                                            "cannot create codex discovery scratch directory: {err}"
-                                        )),
-                                    }
-                                }
-                                Err(err) => yunta_providers::discovery::DiscoveredProviderModels {
-                                    source: DiscoverySource::Unavailable,
-                                    default_model: None,
-                                    models: Vec::new(),
-                                    note: Some(format!(
-                                        "codex discovery scratch directory task failed: {err}"
-                                    )),
-                                },
-                            }
-                        };
+                            .await
+                            .unwrap_or_else(passive);
                         self.model_discovery_cache
                             .insert_live(&cache_key, fresh_fp, res.clone());
                         res
@@ -6251,21 +5875,212 @@ impl Engine {
         out
     }
 
-    fn provider_binary_lookup(&self) -> impl Fn(&str) -> bool + '_ {
-        let search_override = self
-            .provider_search_path
-            .lock()
-            .ok()
-            .and_then(|g| g.clone());
-        move |binary: &str| match search_override.as_deref() {
-            Some(path) => which::which_in(binary, Some(path), &self.project_root).is_ok(),
-            None => which::which(binary).is_ok(),
-        }
-    }
+    /// One live model discovery of a Codex provider: the launch a session of it would get,
+    /// derived read-only, asked for its models in a scratch conversation under `<data_dir>/b/`.
+    /// What stops the launch becomes the catalog's note. `None`: the credential is the built-in
+    /// gateway's run token, which only a session is minted, so nothing launches and the caller
+    /// reports what sessions observed.
+    async fn discover_codex_models(
+        &self,
+        request: &CodexDiscovery<'_>,
+    ) -> Option<yunta_providers::discovery::DiscoveredProviderModels> {
+        use yunta_providers::launch::{derive_launch, LaunchSite, ProviderRequest, StateAccess};
 
-    /// Lists built-in CLIs and configured profiles under their effective names.
-    pub fn provider_statuses(&self) -> Vec<ProviderStatusView> {
-        self.provider_statuses_for(&self.load_config_report().effective)
+        static DISCOVERY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let is_remote = request.is_remote;
+        let unavailable = |note: String| yunta_providers::discovery::DiscoveredProviderModels {
+            source: DiscoverySource::Unavailable,
+            default_model: None,
+            models: Vec::new(),
+            note: Some(note),
+        };
+        let Some(backend) = yunta_domain::launch::SandboxBackend::on_host(self.external_sandbox)
+        else {
+            return Some(unavailable(sandbox_unavailable().fix));
+        };
+        let ca_bundle = match request.ca_bundle {
+            Ok(bundle) => bundle.clone(),
+            Err(err) => return Some(unavailable(err.fix.clone())),
+        };
+        let Ok(provider) = yunta_domain::id::ProviderId::parse(request.provider) else {
+            return Some(unavailable(
+                crate::refusal::launch_refusal(
+                    yunta_domain::launch::ProviderIssue::UnknownProvider {
+                        provider: request.provider.to_string(),
+                    },
+                    is_remote,
+                )
+                .fix,
+            ));
+        };
+        let denied_loopback_ports = self.all_denied_loopback_ports();
+        let provider_request = ProviderRequest {
+            provider: &provider,
+            config: request.config,
+            loads: request.loads,
+            state_access: StateAccess::ReadOnly,
+            host_paths: &self.host_paths,
+            data_dir: &self.data_dir,
+            backend,
+            remote: is_remote,
+            policy: request.policy,
+            denied_loopback_ports: &denied_loopback_ports,
+            builtin_gateway: request.builtin_gateway,
+            ca_bundle: ca_bundle.clone(),
+        };
+        let resolved = match crate::exec_loop::gateway::resolve_reading_gateway_source(
+            &provider_request,
+        )
+        .await
+        {
+            Ok(resolved) => resolved,
+            Err(issues) => {
+                return Some(unavailable(
+                    crate::refusal::provider_refusal(issues, is_remote).fix,
+                ))
+            }
+        };
+        if resolved.credential == yunta_domain::launch::CredentialSource::RunToken {
+            return None;
+        }
+        let secrets = match crate::exec_loop::confinement::resolve_provider_secrets(
+            request.config,
+            &self.host_paths,
+            &resolved.secrets,
+        ) {
+            Ok(secrets) => secrets,
+            Err(issue) => {
+                return Some(unavailable(
+                    crate::refusal::launch_refusal(issue, is_remote).fix,
+                ))
+            }
+        };
+        self.remember_redaction_secrets(secrets.values().cloned());
+
+        // Short per-discovery directory under `<data_dir>/b/` keeps Unix socket paths well under
+        // 96 B. It is the session directory and the conversation's, so the built home lands in
+        // it and goes with it.
+        let scratch_root = self.data_dir.join("b");
+        let scratch = match tokio::task::spawn_blocking(move || {
+            std::fs::create_dir_all(&scratch_root)?;
+            tempfile::Builder::new()
+                .prefix("d")
+                .tempdir_in(&scratch_root)
+        })
+        .await
+        {
+            Ok(Ok(scratch)) => scratch,
+            Ok(Err(err)) => {
+                return Some(unavailable(format!(
+                    "cannot create the codex discovery scratch directory: {err}"
+                )))
+            }
+            Err(err) => {
+                return Some(unavailable(format!(
+                    "codex discovery scratch directory task failed: {err}"
+                )))
+            }
+        };
+        let dir = scratch.path();
+        let tree = dir.join("t");
+        let knowledge = dir.join("k");
+        for sub in [&tree, &knowledge] {
+            if let Err(err) = tokio::fs::create_dir_all(sub).await {
+                return Some(unavailable(format!(
+                    "cannot create the codex discovery scratch directory: {err}"
+                )));
+            }
+        }
+
+        let mut network = match crate::exec_loop::confinement::bind_provider_network(
+            dir,
+            &resolved.network(),
+            Some(&yunta_domain::workflow::NetworkSpec::None),
+            request.config,
+            &[],
+            self.external_sandbox,
+            request.policy,
+        )
+        .await
+        {
+            Ok(network) => network,
+            Err(crate::refusal::LaunchFailure::Refused(issue)) => {
+                return Some(unavailable(
+                    crate::refusal::launch_refusal(issue, is_remote).fix,
+                ))
+            }
+            Err(crate::refusal::LaunchFailure::Engine(err)) => return Some(unavailable(err.fix)),
+        };
+        let seq = DISCOVERY_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let process_mark = ProcessMark::new(&self.data_dir, &format!("codex-disc-{seq}"));
+        let proxy = network.proxy.as_ref().map(|p| p.endpoint().clone());
+        let built = crate::exec_loop::confinement::build_session_box(
+            &crate::exec_loop::confinement::SessionBoxInput {
+                tree: &tree,
+                project_root: &self.project_root,
+                data_dir: &self.data_dir,
+                session_dir: dir,
+                knowledge_ro_dir: &knowledge,
+                process_mark: &process_mark,
+                step_id: Some("model-discovery"),
+                writable_tree: false,
+                approved_judge_paths: &BTreeSet::new(),
+                spec_protected_files: &[],
+                config: request.config,
+                provider_env: &resolved.env,
+                secrets: &secrets,
+                proxy: proxy.as_ref(),
+                mcp_socket: None,
+                external_sandbox: self.external_sandbox,
+                helper_binary: crate::exec_loop::confinement::resolve_helper_binary(),
+                host_paths: &self.host_paths,
+            },
+        )
+        .map_err(|err| format!("cannot build the codex discovery box: {err}"));
+        let built = match built {
+            Ok(mut session_box) => ca_bundle
+                .stage(dir, &mut session_box)
+                .await
+                .map(|()| session_box)
+                .map_err(|issue| crate::refusal::launch_refusal(issue, is_remote).fix),
+            Err(err) => Err(err),
+        };
+        let launch = built.and_then(|mut session_box| {
+            session_box.pinned_loopback = std::mem::take(&mut network.pinned_loopback);
+            derive_launch(
+                &resolved,
+                LaunchSite {
+                    confinement: session_box,
+                    conversation_dir: dir,
+                    run_token: None,
+                },
+            )
+            .map_err(|issue| crate::refusal::launch_refusal(issue, is_remote).fix)
+        });
+        let discovered = match launch {
+            Ok(launch) => {
+                let mut redaction_values = self.collect_redaction_secrets();
+                redaction_values.extend(secrets.into_values());
+                redaction_values.extend(
+                    network
+                        .proxy
+                        .iter()
+                        .flat_map(yunta_sandbox::proxy::EgressProxy::redaction_values),
+                );
+                let redactor = SecretRedactor::with_patterns(
+                    redaction_values,
+                    request
+                        .policy
+                        .map_or(&[][..], |p| p.redaction_patterns.as_slice()),
+                );
+                yunta_providers::discovery::list_codex_models(&launch, &process_mark, &redactor)
+                    .await
+            }
+            Err(note) => unavailable(note),
+        };
+        network.close().await;
+        drop(scratch);
+        Some(discovered)
     }
 
     /// Use the caller's scoped configuration so remote status omits personal runners.
@@ -6273,49 +6088,58 @@ impl Engine {
         self.provider_statuses_for_caller(config, self.is_remote_mode())
     }
 
-    /// Strictly static, non-blocking provider status view safe for `Role::Viewer` callers.
+    /// Strictly static, non-blocking provider status view safe for `Role::Viewer` callers. What
+    /// stops each provider, its hosts and its gateway are the launch value's for a session under
+    /// the run's default `loads:`; no gateway URL source runs.
     pub fn provider_statuses_for_caller(
         &self,
         config: &Config,
         is_remote: bool,
     ) -> Vec<ProviderStatusView> {
-        let available = self.provider_binary_lookup();
-        let active_policy = self.active_policy();
+        let check = crate::launch_check::LaunchCheck::new(self, config, is_remote);
+        let loads = config.run.default_loads;
         let mut providers: Vec<_> = provider_bindings(&config.host)
             .map(|binding| {
                 let decl = ProviderDeclaration::resolve(binding.id, binding.profile());
-                let program = &decl.binary;
-                let builtin_gw_url = self.builtin_gateway_url_for(decl.kind.as_str());
-                let gateway = crate::exec_loop::gateway::static_provider_gateway_status(
-                    binding.configured,
-                    config,
-                    active_policy.as_ref(),
-                    builtin_gw_url.as_deref(),
+                let provider = yunta_domain::id::ProviderId::parse(binding.id).ok();
+                let issues = provider
+                    .as_ref()
+                    .map(|id| check.issues(id, loads))
+                    .unwrap_or_default();
+                let network = provider.as_ref().map(|id| check.network(id, loads));
+                let hosts = match &network {
+                    Some(Ok(network)) => network.hosts.clone(),
+                    _ => decl.hosts.clone(),
+                };
+                let gateway = provider_gateway_status(
+                    binding.profile().and_then(|p| p.gateway.as_ref()),
+                    network.as_ref(),
+                    &issues,
+                    || {
+                        let network = check.resolved_network(provider.as_ref()?, loads)?;
+                        Some(network.gateway?.url().origin.clone())
+                    },
                     is_remote,
                 );
-                let suppressed = if builtin_gw_url.is_none()
-                    && binding.profile().is_some_and(|p| p.gateway.is_some())
-                {
-                    crate::exec_loop::gateway::suppressed_builtin_hosts(&decl, binding.profile())
-                } else {
-                    BTreeSet::new()
-                };
+                let program = &decl.binary;
                 // Status is viewer-accessible. Keep paths, arguments and environment private.
                 ProviderStatusView {
                     id: binding.id.to_string(),
-                    available: available(program),
+                    available: !issues.iter().any(|issue| {
+                        matches!(
+                            issue,
+                            LaunchIssue::Provider {
+                                issue: ProviderIssue::BinaryNotFound { .. }
+                            }
+                        )
+                    }),
                     binary: program
                         .rsplit(['/', '\\'])
                         .next()
                         .unwrap_or_default()
                         .to_string(),
-                    hosts: decl
-                        .hosts
+                    hosts: hosts
                         .into_iter()
-                        .filter(|host| {
-                            !suppressed
-                                .contains(&crate::exec_loop::gateway::normalize_gateway_host(host))
-                        })
                         .map(|host| {
                             if host
                                 .chars()
@@ -6330,6 +6154,12 @@ impl Engine {
                     loopback_ipc: decl.loopback_ipc,
                     runner_models: BTreeMap::new(),
                     gateway,
+                    issues: issues
+                        .iter()
+                        .map(|issue| {
+                            yunta_protocol::views::LaunchIssueView::for_reader(issue, is_remote)
+                        })
+                        .collect(),
                 }
             })
             .collect();
@@ -6389,6 +6219,64 @@ impl Engine {
         allow_person: bool,
         is_remote: bool,
     ) -> Result<PreflightReport, ProtocolError> {
+        self.preflight_report(req, mode, allow_person, is_remote)
+            .map(|(report, _)| report)
+    }
+
+    /// [`Self::preflight_for_caller_with_mode`], then the gateway step: each declared loopback
+    /// gateway a session of the run would dial is dialed, and a gateway URL a host source prints
+    /// is read and checked, as a launch reads and checks it. Skipped while the configuration
+    /// itself does not load, which the report says already.
+    pub async fn preflight_dialing_gateways(
+        &self,
+        req: &RunRequest,
+        mode: PreflightMode,
+        allow_person: bool,
+        is_remote: bool,
+    ) -> Result<PreflightReport, ProtocolError> {
+        let (mut report, launches) = self.preflight_report(req, mode, allow_person, is_remote)?;
+        let config_blocked = report.issues.iter().any(|issue| {
+            matches!(
+                issue.kind,
+                PreflightIssueKind::ConfigInvalid { .. }
+                    | PreflightIssueKind::ProjectNotInitialized
+            )
+        });
+        if config_blocked {
+            return Ok(report);
+        }
+        let check = crate::launch_check::LaunchCheck::new(self, &launches.config, is_remote);
+        for (provider, loads) in &launches.launches {
+            let found = match check.unreachable_gateway(provider, *loads).await {
+                Ok(None) => Vec::new(),
+                Ok(Some(origin)) => vec![gateway_unavailable_issue(provider, &origin, is_remote)],
+                Err(provider_issues) => provider_issues
+                    .into_iter()
+                    .map(|issue| {
+                        launch_preflight_issue(provider, &LaunchIssue::from(issue), is_remote)
+                    })
+                    .collect(),
+            };
+            for issue in found {
+                if !report.issues.contains(&issue) {
+                    report.errors.push(preflight_error_line(&issue));
+                    report.issues.push(issue);
+                    report.ok = false;
+                }
+            }
+        }
+        Ok(report)
+    }
+
+    /// The preflight report and the sessions it checked, under the configuration it checked them
+    /// with.
+    fn preflight_report(
+        &self,
+        req: &RunRequest,
+        mode: PreflightMode,
+        allow_person: bool,
+        is_remote: bool,
+    ) -> Result<(PreflightReport, PreflightLaunches), ProtocolError> {
         let mut errors = Vec::new();
         let mut warnings = Vec::new();
         let mut issues = Vec::new();
@@ -6439,29 +6327,6 @@ impl Engine {
             }
         }
 
-        for violation in cfg_report
-            .effective
-            .host
-            .gateway_violations
-            .iter()
-            .filter(|v| v.project_scoped)
-        {
-            errors.push(format!("[{}] {}", violation.rule, violation.message));
-            issues.push(PreflightIssue {
-                kind: PreflightIssueKind::ConfigInvalid {
-                    scope: "project".to_string(),
-                    path: ".yunta/config.yaml".to_string(),
-                    line: None,
-                    column: None,
-                },
-                message: violation.message.clone(),
-                fix: "remove the conflicting provider entry from `.yunta/config.yaml`".to_string(),
-                remediation: Some(RemediationAction::EditConfig {
-                    scope: "project".to_string(),
-                }),
-            });
-        }
-
         if !project_initialized {
             let msg = "repository is not initialized (missing `.yunta/config.yaml` and no configured runners)".to_string();
             let fix = "run `yunta init` to configure runners and commands for this repository"
@@ -6484,7 +6349,10 @@ impl Engine {
             (*cfg_report.effective).clone()
         };
 
-        let mut workflow_uses_providers = false;
+        let mut launches: Vec<(
+            yunta_domain::id::ProviderId,
+            yunta_domain::config::LoadsPolicy,
+        )> = Vec::new();
         match self
             .workflows
             .get_with_path_scoped(&req.workflow, None, allow_person)
@@ -6660,7 +6528,7 @@ impl Engine {
                         reachable_wfs.push(cur);
                     }
                 }
-                workflow_uses_providers = reachable_wfs.iter().any(|w| {
+                let workflow_uses_providers = reachable_wfs.iter().any(|w| {
                     w.nodes
                         .values()
                         .any(|n| matches!(n.kind, NodeKind::Agent(_) | NodeKind::Tasks(_)))
@@ -6681,154 +6549,33 @@ impl Engine {
                             .to_string(),
                     );
                 }
-                // Unconditional cross-layer gateway & CA bundle validation across reachable
-                // runners (runs even when no OrgPolicy is active).
+                // What stops each session the run would start, from the launch value a session
+                // builds: the same issues a launch started anyway is refused with, the trust
+                // store's among them. `--runner` overrides are applied to the workflows already.
+                launches = crate::launch_check::workflow_launches(&reachable_wfs, &cfg);
+                let check = crate::launch_check::LaunchCheck::new(self, &cfg, is_remote);
+                let mut reported: Vec<LaunchIssue> = Vec::new();
+                for (provider, loads) in &launches {
+                    for issue in check.issues(provider, *loads) {
+                        if reported.contains(&issue) {
+                            continue;
+                        }
+                        let preflight_issue = launch_preflight_issue(provider, &issue, is_remote);
+                        errors.push(preflight_error_line(&preflight_issue));
+                        issues.push(preflight_issue);
+                        reported.push(issue);
+                    }
+                }
+                // A run that starts no session still runs commands whose network trusts the
+                // same CA bundle.
+                if let Some(issue) = check
+                    .trust_store_issue()
+                    .filter(|issue| !reported.contains(issue))
                 {
-                    let host_home = crate::exec_loop::confinement::host_home_dir();
-                    if let Err(err) = crate::trust::load_ca_bundle(
-                        &cfg.host,
-                        &host_home,
-                        &self.data_dir,
-                        &[&self.project_root],
-                    ) {
-                        let err = crate::trust::ca_bundle_refusal(&err, is_remote);
-                        let rule = err.rule.unwrap_or_else(|| "network_ca_bundle".into());
-                        errors.push(format!("[{rule}] {}", err.fix));
-                        issues.push(PreflightIssue {
-                            kind: PreflightIssueKind::ConfigInvalid {
-                                scope: if is_remote { "server" } else { "effective" }.to_string(),
-                                path: "network.ca_bundle".to_string(),
-                                line: None,
-                                column: None,
-                            },
-                            message: err.fix,
-                            fix: if is_remote {
-                                "contact a server administrator to repair `network.ca_bundle`"
-                                    .to_string()
-                            } else {
-                                "fix `network.ca_bundle` in machine, organization, or person configuration"
-                                    .to_string()
-                            },
-                            remediation: if is_remote {
-                                None
-                            } else {
-                                Some(RemediationAction::CheckProviders)
-                            },
-                        });
-                    }
-                    let mut gw_runners =
-                        collect_referenced_runners_for_workflows(&reachable_wfs, &cfg);
-                    gw_runners.extend(req.runners.values().cloned());
-                    // Exclude undeclared workflow runner names that are already reported as
-                    // `MissingRunners`, unless explicitly overridden, built-in, or recorded in
-                    // `gateway_violations`.
-                    let override_set: BTreeSet<&RunnerName> = req.runners.values().collect();
-                    let violation_providers: BTreeSet<&str> = cfg
-                        .host
-                        .gateway_violations
-                        .iter()
-                        .map(|v| v.provider.as_str())
-                        .collect();
-                    let filtered_gw_runners: BTreeSet<RunnerName> = gw_runners
-                        .iter()
-                        .filter(|rn| {
-                            cfg.run.runners.contains_key(*rn)
-                                || override_set.contains(rn)
-                                || KnownCli::lookup(rn.as_str()).is_some()
-                                || violation_providers.contains(rn.as_str())
-                        })
-                        .cloned()
-                        .collect();
-                    // Static provider confinement conflict check across workflow-reachable runners,
-                    // `req.runners`, and fallback chains.
-                    {
-                        let mut seen_rns = BTreeSet::new();
-                        let mut q: std::collections::VecDeque<RunnerName> =
-                            filtered_gw_runners.iter().cloned().collect();
-                        let mut seen_pids = BTreeSet::new();
-                        let mut providers_to_check: Vec<(
-                            String,
-                            Option<yunta_domain::config::ProviderConfig>,
-                        )> = Vec::new();
-                        while let Some(rn) = q.pop_front() {
-                            if !seen_rns.insert(rn.clone()) {
-                                continue;
-                            }
-                            let pid = if let Some(rc) = cfg.run.runners.get(&rn) {
-                                for fb in &rc.fallback {
-                                    q.push_back(fb.clone());
-                                }
-                                rc.provider.clone()
-                            } else if let Ok(p) = yunta_domain::id::ProviderId::parse(rn.as_str()) {
-                                p
-                            } else {
-                                continue;
-                            };
-                            if let Ok(Some((cid, pcfg))) = cfg.host.resolve_provider_config(&pid) {
-                                if seen_pids.insert(cid.to_string()) {
-                                    providers_to_check.push((cid.to_string(), Some(pcfg.clone())));
-                                }
-                            } else if seen_pids.insert(pid.to_string()) {
-                                providers_to_check.push((pid.to_string(), None));
-                            }
-                        }
-                        let path_var = self.effective_provider_search_path();
-                        let builtin_gws = self.builtin_gateway_map();
-                        for conflict in
-                            crate::exec_loop::confinement::check_provider_confinement_conflicts(
-                                &cfg,
-                                &providers_to_check,
-                                &host_home,
-                                &self.data_dir,
-                                &path_var,
-                                &builtin_gws,
-                                is_remote,
-                                None,
-                            )
-                        {
-                            errors.push(format!(
-                                "[provider_confinement_conflict] {}",
-                                conflict.message
-                            ));
-                            issues.push(PreflightIssue {
-                                kind: PreflightIssueKind::ConfigInvalid {
-                                    scope: if is_remote { "server" } else { "effective" }
-                                        .to_string(),
-                                    path: "permissions.read.deny".to_string(),
-                                    line: None,
-                                    column: None,
-                                },
-                                message: conflict.message,
-                                fix: if is_remote {
-                                    "contact a server administrator to resolve the provider confinement conflict"
-                                        .to_string()
-                                } else {
-                                    conflict.fix
-                                },
-                                remediation: if is_remote {
-                                    None
-                                } else {
-                                    Some(RemediationAction::CheckProviders)
-                                },
-                            });
-                        }
-                    }
-                    if let Err(issue) = yunta_domain::config::validate_effective_config_gateways(
-                        &cfg,
-                        Some(&filtered_gw_runners),
-                    ) {
-                        if issue.rule != "config_project_provider_bypasses_gateway" {
-                            errors.push(format!("[{}] {}", issue.rule, issue.message));
-                            issues.push(PreflightIssue {
-                                kind: PreflightIssueKind::GatewayUnavailable {
-                                    provider: issue.provider,
-                                },
-                                message: issue.message,
-                                fix: issue.fix,
-                                remediation: Some(RemediationAction::CheckProviders),
-                            });
-                        }
-                    }
+                    let preflight_issue = trust_store_preflight_issue(&issue, is_remote);
+                    errors.push(preflight_error_line(&preflight_issue));
+                    issues.push(preflight_issue);
+                    reported.push(issue);
                 }
                 if let Some(pol) = active_policy.as_ref() {
                     let pol_res = self
@@ -6858,18 +6605,23 @@ impl Engine {
                                 &BTreeMap::new(),
                                 &req.runners,
                                 None,
+                                CeilingCheck::Refuse,
                             )
                         });
                     if let Err(err) = pol_res {
                         let rule = err.rule.unwrap_or_else(|| "policy".to_string());
-                        errors.push(format!("[{rule}] {}", err.fix));
-                        issues.push(PreflightIssue {
-                            kind: PreflightIssueKind::PolicyDenied { rule },
-                            message: err.fix.clone(),
-                            fix: "update runner/provider configuration or contact an organization administrator"
-                                .to_string(),
-                            remediation: None,
-                        });
+                        // A launch the policy refuses is one of its provider's issues, reported
+                        // above with the issue's own words.
+                        if !reported.iter().any(|issue| issue.code() == rule) {
+                            errors.push(format!("[{rule}] {}", err.fix));
+                            issues.push(PreflightIssue {
+                                kind: PreflightIssueKind::PolicyDenied { rule },
+                                message: err.fix.clone(),
+                                fix: "update runner/provider configuration or contact an organization administrator"
+                                    .to_string(),
+                                remediation: None,
+                            });
+                        }
                     }
                 }
 
@@ -7058,30 +6810,6 @@ impl Engine {
             }
         }
 
-        // Check host provider availability when real CLI providers are used (not injected test doubles).
-        if workflow_uses_providers
-            && !self
-                .custom_provider_factory
-                .load(std::sync::atomic::Ordering::Acquire)
-            && !self.provider_statuses_for(&cfg).iter().any(|p| p.available)
-        {
-            let binaries = KnownCli::ALL
-                .iter()
-                .map(|cli| format!("`{}`", cli.profile().binary))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let msg = format!("no supported provider CLI ({binaries}) was found on PATH");
-            let fix = "install a supported CLI on PATH or configure a custom `providers:` entry"
-                .to_string();
-            errors.push(format!("[no_providers_available] {msg}: {fix}"));
-            issues.push(PreflightIssue {
-                kind: PreflightIssueKind::NoProvidersAvailable,
-                message: msg,
-                fix,
-                remediation: Some(RemediationAction::CheckProviders),
-            });
-        }
-
         let base_sha = match self.resolve_effective_base_sha(req.base.as_deref(), &cfg) {
             Ok(sha) => sha,
             Err(e) => {
@@ -7118,7 +6846,7 @@ impl Engine {
             });
         }
 
-        Ok(PreflightReport {
+        let report = PreflightReport {
             ok: errors.is_empty() && issues.is_empty(),
             workflow: req.workflow.clone(),
             base_sha,
@@ -7127,7 +6855,14 @@ impl Engine {
             issues,
             project_initialized,
             inputs: declared_inputs,
-        })
+        };
+        Ok((
+            report,
+            PreflightLaunches {
+                config: cfg,
+                launches,
+            },
+        ))
     }
 
     /// Starts a new run (idempotent on `req.idempotency_key`) and advances it until
@@ -7309,6 +7044,7 @@ impl Engine {
                 &BTreeMap::new(),
                 &req.runners,
                 None,
+                CeilingCheck::Refuse,
             )?;
             enforce_ask_floor(&mut wf, &mut effective_gates, pol);
         }
@@ -8377,18 +8113,48 @@ impl Engine {
                             waited = true;
                         }
                     }
-                    Step::ProvisionEnv { step, env_name, .. } => {
+                    Step::ProvisionEnv {
+                        step,
+                        node,
+                        env_name,
+                    } => {
                         let tree = self.resolve_tree_for_run(run_id);
-                        let launch_config = self.run_launch_config(&state)?;
-                        crate::environments::execute_provision_env(
-                            self,
-                            run_id,
-                            &launch_config,
-                            &env_name,
-                            &tree,
-                            &step,
-                        )
-                        .await?;
+                        let provisioned = match self.run_launch_config(&state) {
+                            Ok(launch_config) => {
+                                crate::environments::execute_provision_env(
+                                    self,
+                                    run_id,
+                                    &launch_config,
+                                    &env_name,
+                                    &tree,
+                                    &step,
+                                )
+                                .await
+                            }
+                            Err(err) => Err(err.into()),
+                        };
+                        match provisioned {
+                            Ok(_) => {}
+                            // The environment serves the node about to start: a seed whose
+                            // launch is refused fails that node's visit, and its failure route
+                            // or decision follows.
+                            Err(crate::refusal::LaunchFailure::Refused(issue)) => {
+                                let visit = state.nodes.get(&node).map_or(1, |n| n.visits + 1);
+                                self.append_next_event(
+                                    run_id,
+                                    Actor::engine(),
+                                    EventBody::NodeFailed {
+                                        node,
+                                        visit,
+                                        failure: yunta_domain::event::Failure::LaunchRefused {
+                                            issues: vec![issue],
+                                        },
+                                        retry_at: None,
+                                    },
+                                )?;
+                            }
+                            Err(crate::refusal::LaunchFailure::Engine(err)) => return Err(err),
+                        }
                     }
                     Step::ReleaseEnv { env_name, .. } => {
                         crate::environments::execute_release_env(
@@ -8516,6 +8282,11 @@ impl Engine {
             }
         }
 
+        let Some(backend) = yunta_domain::launch::SandboxBackend::on_host(self.external_sandbox)
+        else {
+            return Err(sandbox_unavailable());
+        };
+
         // Short per-invocation directory under `<data_dir>/b/` keeps Unix socket paths well under 96 B.
         let box_root = self.data_dir.join("b");
         tokio::fs::create_dir_all(&box_root).await.map_err(io_err)?;
@@ -8526,230 +8297,81 @@ impl Engine {
         let sess_dir = box_temp.path().to_path_buf();
         let ca_bundle = crate::trust::load_ca_bundle(
             &cfg.host,
-            &crate::exec_loop::confinement::host_home_dir(),
+            &self.host_paths,
             &self.data_dir,
             &[&self.project_root],
         )
-        .map_err(|err| crate::trust::ca_bundle_refusal(&err, is_remote))?;
+        .map_err(|err| crate::refusal::launch_refusal(err, is_remote))?;
 
-        let mut denied_ports = self.all_denied_loopback_ports();
-        let mut pinned_loopback: Vec<yunta_sandbox::confinement::PinnedLoopbackEndpoint> =
-            Vec::new();
-        #[cfg(target_os = "linux")]
-        let mut loopback_bridges: Vec<yunta_sandbox::loopback_bridge::LoopbackBridge> = Vec::new();
-        #[cfg(all(unix, not(target_os = "linux")))]
-        let loopback_bridges: Vec<yunta_sandbox::loopback_bridge::LoopbackBridge> = Vec::new();
-        let mut proxy: Option<yunta_sandbox::proxy::EgressProxy> = None;
-        let mut gateway_env: BTreeMap<String, String> = BTreeMap::new();
-
+        let mut denied_loopback_ports = self.all_denied_loopback_ports();
+        let mut network: Option<crate::exec_loop::confinement::ProviderNetwork> = None;
+        let mut base_url: Option<(String, String)> = None;
         if let Some(raw_provider) = provider.map(str::trim).filter(|s| !s.is_empty()) {
             let pid = yunta_domain::id::ProviderId::parse(raw_provider).map_err(|_| {
-                ProtocolError::invalid(
-                    "unknown_provider",
-                    format!("provider `{raw_provider}` is not a valid provider identifier"),
-                )
-            })?;
-            let resolved_cfg = cfg
-                .host.resolve_provider_config(&pid)
-                .map_err(|err| match err {
-                    yunta_domain::config::ProviderLookupError::UnknownProvider(id) => {
-                        ProtocolError::invalid(
-                            "unknown_provider",
-                            format!("provider `{id}` is not configured and is not a built-in CLI"),
-                        )
-                    }
-                    yunta_domain::config::ProviderLookupError::AmbiguousCliGateway {
-                        cli,
-                        profiles,
-                    } => ProtocolError::invalid(
-                        "ambiguous_cli_gateway_binding",
-                        format!(
-                            "built-in CLI `{cli}` has multiple gateway-bound profiles ({}); reference one explicitly",
-                            profiles.join(", ")
-                        ),
-                    ),
-                })?;
-            let (canonical_id, pcfg) = match resolved_cfg {
-                Some((cid, c)) => (cid.clone(), Some(c)),
-                None => (pid, None),
-            };
-            let decl = ProviderDeclaration::resolve_checked(canonical_id.as_str(), pcfg)
-                .map_err(|m| ProtocolError::invalid("unknown_provider", m))?;
-            if let Some(ref org) = active_policy {
-                if let Err((rule, msg)) = org.check_provider(canonical_id.as_str()) {
-                    return Err(ProtocolError::refused(rule, msg));
-                }
-            }
-
-            let mut effective_declaration = decl.clone();
-            let mut extra_private_endpoints: Vec<(String, u16)> = Vec::new();
-            let mut external_non_loopback_private_endpoints: Vec<(String, u16)> = Vec::new();
-            let mut extra_public_endpoints: Vec<(String, u16)> = Vec::new();
-            let mut extra_denied_hosts: BTreeSet<String> = BTreeSet::new();
-
-            if let Some(builtin_url) = self.builtin_gateway_url_for(decl.kind.as_str()) {
-                if let Ok(parsed) = url::Url::parse(&builtin_url) {
-                    if let (Some(host), Some(port)) =
-                        (parsed.host_str(), parsed.port_or_known_default())
-                    {
-                        let norm_host = crate::exec_loop::gateway::normalize_gateway_host(host);
-                        extra_private_endpoints.push((norm_host.clone(), port));
-                        if yunta_domain::network_address::is_canonical_loopback_host(&norm_host) {
-                            denied_ports.retain(|&p| p != port);
-                        }
-                    }
-                }
-                let gw_base = builtin_url.trim_end_matches('/');
-                match decl.kind {
-                    yunta_providers::declaration::ProviderKind::Claude => {
-                        gateway_env.insert("ANTHROPIC_BASE_URL".to_string(), gw_base.to_string());
-                    }
-                    yunta_providers::declaration::ProviderKind::Codex
-                    | yunta_providers::declaration::ProviderKind::Acp => {
-                        gateway_env.insert(
-                            "OPENAI_BASE_URL".to_string(),
-                            format!(
-                                "{gw_base}{}",
-                                yunta_domain::config::CODEX_DEFAULT_GATEWAY_PATH
-                            ),
-                        );
-                    }
-                }
-            } else if let Some(pcfg) = pcfg {
-                if let Some(ext_gw) = crate::exec_loop::gateway::resolve_provider_gateway(
-                    &canonical_id,
-                    pcfg,
-                    &decl,
-                    &cfg,
-                    active_policy.as_ref(),
-                    &denied_ports,
-                    self.external_sandbox,
+                crate::refusal::launch_refusal(
+                    yunta_domain::launch::ProviderIssue::UnknownProvider {
+                        provider: raw_provider.to_string(),
+                    },
                     is_remote,
                 )
-                .await?
-                {
-                    if !ext_gw.suppressed_builtin_hosts.is_empty() {
-                        effective_declaration.hosts.retain(|h| {
-                            !ext_gw
-                                .suppressed_builtin_hosts
-                                .contains(&crate::exec_loop::gateway::normalize_gateway_host(h))
-                        });
-                    }
-                    match ext_gw.access {
-                        yunta_domain::config::GatewayAccess::Private => {
-                            if ext_gw.parsed_url.is_loopback {
-                                extra_private_endpoints
-                                    .push((ext_gw.parsed_url.host.clone(), ext_gw.parsed_url.port));
-                            } else {
-                                external_non_loopback_private_endpoints
-                                    .push((ext_gw.parsed_url.host.clone(), ext_gw.parsed_url.port));
-                            }
-                        }
-                        yunta_domain::config::GatewayAccess::Public => {
-                            extra_public_endpoints
-                                .push((ext_gw.parsed_url.host.clone(), ext_gw.parsed_url.port));
-                        }
-                    }
-                    extra_denied_hosts.extend(ext_gw.suppressed_proxy_deny_hosts.iter().cloned());
-                    // A boxed command has no model-provider override to read, so a Codex
-                    // gateway reaches it through the variable the built-in gateway sets too.
-                    let base_env = ext_gw.base_url_env.clone().or_else(|| {
-                        (decl.kind == yunta_providers::declaration::ProviderKind::Codex)
-                            .then(|| "OPENAI_BASE_URL".to_string())
-                    });
-                    if let Some(base_env) = base_env {
-                        gateway_env.insert(base_env, ext_gw.effective_base_url.clone());
-                    }
-                    if ext_gw.parsed_url.is_loopback {
-                        #[cfg(target_os = "linux")]
-                        {
-                            if self.external_sandbox {
-                                pinned_loopback.push(
-                                    yunta_sandbox::confinement::PinnedLoopbackEndpoint {
-                                        port: ext_gw.parsed_url.port,
-                                        socket_path: None,
-                                    },
-                                );
-                            } else {
-                                let bridge = yunta_sandbox::loopback_bridge::LoopbackBridge::bind(
-                                    &sess_dir,
-                                    ext_gw.parsed_url.port,
-                                    ext_gw.loopback_targets.clone(),
-                                    &denied_ports,
-                                    None,
-                                )
-                                .map_err(|e| {
-                                    ProtocolError::new(
-                                        ErrorCode::Internal,
-                                        Some("gateway_bridge"),
-                                        e.to_string(),
-                                    )
-                                })?;
-                                pinned_loopback.push(
-                                    yunta_sandbox::confinement::PinnedLoopbackEndpoint {
-                                        port: ext_gw.parsed_url.port,
-                                        socket_path: Some(bridge.socket_path().to_path_buf()),
-                                    },
-                                );
-                                loopback_bridges.push(bridge);
-                            }
-                        }
-                        #[cfg(not(target_os = "linux"))]
-                        {
-                            pinned_loopback.push(
-                                yunta_sandbox::confinement::PinnedLoopbackEndpoint {
-                                    port: ext_gw.parsed_url.port,
-                                    socket_path: None,
-                                },
-                            );
-                        }
-                    }
-                }
-            }
-
-            let proxy_res = crate::exec_loop::confinement::bind_session_proxy_with_gateway_extras(
+            })?;
+            // The command runs no CLI, so only the provider's network can refuse it: the
+            // provider, its gateway and the policy over them, never its binary or login.
+            let builtin_gateway = self.builtin_gateway();
+            let request = yunta_providers::launch::ProviderRequest {
+                provider: &pid,
+                config: &cfg,
+                loads: yunta_domain::config::LoadsPolicy::Run,
+                state_access: yunta_providers::launch::StateAccess::ReadOnly,
+                host_paths: &self.host_paths,
+                data_dir: &self.data_dir,
+                backend,
+                remote: is_remote,
+                policy: active_policy.as_ref(),
+                denied_loopback_ports: &denied_loopback_ports,
+                builtin_gateway: builtin_gateway.as_ref(),
+                ca_bundle: ca_bundle.clone(),
+            };
+            let resolved =
+                crate::exec_loop::gateway::resolve_network_reading_gateway_source(&request)
+                    .await
+                    .map_err(|issues| crate::refusal::provider_refusal(issues, is_remote))?;
+            let bound = crate::exec_loop::confinement::bind_provider_network(
                 &sess_dir,
-                crate::exec_loop::confinement::proxy_password()?,
-                Some(&effective_declaration),
+                &resolved,
                 Some(&yunta_domain::workflow::NetworkSpec::None),
                 &cfg,
                 &[],
-                &crate::exec_loop::confinement::SessionProxyGatewayExtras {
-                    extra_private_endpoints: &extra_private_endpoints,
-                    external_non_loopback_private_endpoints:
-                        &external_non_loopback_private_endpoints,
-                    extra_public_endpoints: &extra_public_endpoints,
-                    extra_denied_hosts: &extra_denied_hosts,
-                    denied_loopback_ports: &denied_ports,
-                },
                 self.external_sandbox,
                 active_policy.as_ref(),
             )
-            .await;
-            match proxy_res {
-                Ok(p) => proxy = p,
-                Err(err) => {
-                    #[cfg(unix)]
-                    for b in loopback_bridges {
-                        b.close().await;
-                    }
-                    return Err(ProtocolError::new(ErrorCode::Internal, Some("proxy"), err));
+            .await
+            .map_err(|failure| match failure {
+                crate::refusal::LaunchFailure::Refused(issue) => {
+                    crate::refusal::launch_refusal(issue, is_remote)
                 }
-            }
+                crate::refusal::LaunchFailure::Engine(err) => err,
+            })?;
+            denied_loopback_ports.clone_from(&resolved.denied_loopback_ports);
+            base_url = resolved.command_base_url();
+            network = Some(bound);
         }
 
         static BOX_RUN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let box_seq = BOX_RUN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let session_mark = format!("box-run-{}-{box_seq}", std::process::id());
+        let process_mark = ProcessMark::new(&self.data_dir, &format!("box-run-{box_seq}"));
 
-        let proxy_ep = proxy.as_ref().map(|p| p.endpoint().clone());
+        let proxy_ep = network
+            .as_ref()
+            .and_then(|n| n.proxy.as_ref())
+            .map(|p| p.endpoint().clone());
         let built = crate::exec_loop::confinement::build_command_confinement(
             &crate::exec_loop::confinement::CommandConfinementInput {
                 tree: &self.project_root,
                 project_root: &self.project_root,
                 data_dir: &self.data_dir,
                 session_dir: &sess_dir,
-                session_mark: &session_mark,
+                process_mark: &process_mark,
                 step_id: Some("box-run"),
                 writable_tree: true,
                 config: &cfg,
@@ -8757,6 +8379,7 @@ impl Engine {
                 proxy: proxy_ep.as_ref(),
                 external_sandbox: self.external_sandbox,
                 helper_binary: crate::exec_loop::confinement::resolve_helper_binary(),
+                host_paths: &self.host_paths,
             },
         )
         .map_err(io_err);
@@ -8765,32 +8388,31 @@ impl Engine {
                 .stage(&sess_dir, &mut c)
                 .await
                 .map(|()| c)
-                .map_err(|err| crate::trust::ca_bundle_refusal(&err, is_remote)),
+                .map_err(|err| crate::refusal::launch_refusal(err, is_remote)),
             Err(err) => Err(err),
         };
         let mut conf = match built {
             Ok(c) => c,
             Err(err) => {
-                if let Some(p) = proxy {
-                    p.close().await;
-                }
-                #[cfg(unix)]
-                for b in loopback_bridges {
-                    b.close().await;
+                if let Some(network) = network {
+                    network.close().await;
                 }
                 return Err(err);
             }
         };
-        conf.denied_loopback_ports = denied_ports;
-        conf.pinned_loopback = pinned_loopback;
-        for (k, v) in gateway_env {
-            conf.env.insert(k, v);
+        conf.denied_loopback_ports = denied_loopback_ports;
+        if let Some(network) = network.as_mut() {
+            conf.pinned_loopback = std::mem::take(&mut network.pinned_loopback);
+        }
+        if let Some((variable, url)) = base_url {
+            conf.env.insert(variable, url);
         }
 
         let mut redaction_vals = self.collect_redaction_secrets();
         redaction_vals.extend(
-            proxy
+            network
                 .iter()
+                .filter_map(|n| n.proxy.as_ref())
                 .flat_map(yunta_sandbox::proxy::EgressProxy::redaction_values),
         );
         let redaction_patterns = active_policy
@@ -8801,18 +8423,14 @@ impl Engine {
         let run_res = run_confined_command(
             &conf,
             &shell_cmd,
-            &session_mark,
+            &process_mark,
             Duration::from_secs(COMMAND_NODE_TIMEOUT_SECS),
             crate::exec_loop::effective_inline_limit(&cfg.run),
             &redactor,
         )
         .await;
-        if let Some(p) = proxy {
-            p.close().await;
-        }
-        #[cfg(unix)]
-        for b in loopback_bridges {
-            b.close().await;
+        if let Some(network) = network {
+            network.close().await;
         }
         let out = run_res
             .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("box_run"), e.to_string()))?;
@@ -8820,1093 +8438,7 @@ impl Engine {
             exit_code: out.exit_code,
             stdout: out.stdout,
             stderr: out.stderr,
-            backend: if self.external_sandbox {
-                "external".to_string()
-            } else if cfg!(target_os = "macos") {
-                "seatbelt".to_string()
-            } else {
-                "bubblewrap".to_string()
-            },
-        })
-    }
-
-    /// Runs a confined, zero-token readiness probe for one configured or built-in provider
-    /// (`provider.probe` / `yunta doctor --provider <id>`).
-    ///
-    /// Executes strictly under `Network::None` and `allow_writeback = false` inside an ephemeral
-    /// `<data_dir>/b/p<nonce>` directory (never mutating host state, never creating host auth
-    /// locks, and never spending provider tokens).
-    pub async fn probe_provider(
-        &self,
-        provider: &str,
-        loads_override: Option<yunta_domain::config::LoadsPolicy>,
-        include_project: bool,
-        allow_person: bool,
-        is_remote: bool,
-    ) -> Result<yunta_protocol::methods::ProviderProbeResult, ProtocolError> {
-        use yunta_domain::config::LoadsPolicy;
-        use yunta_protocol::methods::{ProviderProbeCheck, ProviderProbeResult};
-        use yunta_providers::declaration::ProviderKind;
-
-        /// 300 ms per-address TCP connect timeout bounds offline loopback gateway checks cleanly.
-        const PROBE_LOOPBACK_TIMEOUT_MS: u64 = 300;
-
-        let raw_provider = provider.trim();
-        if raw_provider.is_empty() {
-            return Err(ProtocolError::invalid(
-                "unknown_provider",
-                "provider name cannot be empty",
-            ));
-        }
-
-        let trusted_cfg = self.load_trusted_config_scoped(allow_person);
-        let (run, project) = if include_project {
-            (
-                self.load_config_report_scoped(allow_person)
-                    .effective
-                    .run
-                    .clone(),
-                HostProjectLayer::Live,
-            )
-        } else {
-            (trusted_cfg.run.clone(), HostProjectLayer::Absent)
-        };
-        let cfg = Config {
-            run,
-            host: self.resolve_host_config(project, allow_person)?,
-        };
-        if let Some(violation) = cfg
-            .host
-            .gateway_violations
-            .iter()
-            .find(|v| v.project_scoped)
-        {
-            return Err(ProtocolError::refused(
-                &violation.rule,
-                violation.message.clone(),
-            ));
-        }
-
-        let pid = yunta_domain::id::ProviderId::parse(raw_provider).map_err(|_| {
-            ProtocolError::invalid(
-                "unknown_provider",
-                format!("provider `{raw_provider}` is not a valid provider identifier"),
-            )
-        })?;
-        let resolved_cfg = cfg.host.resolve_provider_config(&pid).map_err(|err| match err {
-            yunta_domain::config::ProviderLookupError::UnknownProvider(id) => {
-                ProtocolError::invalid(
-                    "unknown_provider",
-                    format!("provider `{id}` is not configured and is not a built-in CLI"),
-                )
-            }
-            yunta_domain::config::ProviderLookupError::AmbiguousCliGateway { cli, profiles } => {
-                ProtocolError::invalid(
-                    "ambiguous_cli_gateway_binding",
-                    format!(
-                        "built-in CLI `{cli}` has multiple gateway-bound profiles ({}); reference one explicitly",
-                        profiles.join(", ")
-                    ),
-                )
-            }
-        })?;
-        let (canonical_id, pcfg) = match resolved_cfg {
-            Some((cid, c)) => (cid.clone(), Some(c.clone())),
-            None => (pid, None),
-        };
-        let decl = ProviderDeclaration::resolve_checked(canonical_id.as_str(), pcfg.as_ref())
-            .map_err(|m| ProtocolError::invalid("unknown_provider", m))?;
-
-        let active_policy = self.active_policy();
-        if let Some(ref org) = active_policy {
-            if let Err((rule, msg)) = org.check_provider(canonical_id.as_str()) {
-                return Err(ProtocolError::refused(rule, msg));
-            }
-        }
-
-        let effective_loads = if is_remote {
-            LoadsPolicy::Run
-        } else {
-            loads_override.unwrap_or(cfg.run.default_loads)
-        };
-        let load_person_config = !is_remote && effective_loads == LoadsPolicy::Person;
-        let loads_label = match effective_loads {
-            LoadsPolicy::Run => "run".to_string(),
-            LoadsPolicy::Person => "person".to_string(),
-        };
-
-        // Ephemeral probe workspace strictly under `<data_dir>/b/p<nonce>` (never system TMPDIR).
-        let probe_root = self.data_dir.join("b");
-        tokio::fs::create_dir_all(&probe_root)
-            .await
-            .map_err(io_err)?;
-        let probe_temp = tempfile::Builder::new()
-            .prefix("p")
-            .tempdir_in(&probe_root)
-            .map_err(io_err)?;
-        let sess_dir = probe_temp.path().join("s");
-        let codex_home_dir = probe_temp.path().join("ch");
-        let knowledge_ro_dir = probe_temp.path().join("k");
-        let probe_tree = probe_temp.path().join("t");
-        for dir in [&sess_dir, &codex_home_dir, &knowledge_ro_dir, &probe_tree] {
-            tokio::fs::create_dir_all(dir).await.map_err(io_err)?;
-        }
-        #[cfg(unix)]
-        {
-            let dirs = [sess_dir.clone(), codex_home_dir.clone()];
-            // best-effort: restrict ephemeral probe session and CODEX_HOME dirs to owner-only.
-            let _ =
-                tokio::task::spawn_blocking(move || restrict_probe_dirs_owner_only(&dirs)).await;
-        }
-
-        let host_home = crate::exec_loop::confinement::host_home_dir();
-        let path_var = self.effective_provider_search_path();
-        let mut redaction_vals = self.collect_redaction_secrets();
-        let redaction_patterns = active_policy
-            .as_ref()
-            .map_or(&[][..], |p| p.redaction_patterns.as_slice());
-
-        let mut sandbox_backend = if self.external_sandbox {
-            "external".to_string()
-        } else if cfg!(target_os = "macos") {
-            "seatbelt".to_string()
-        } else {
-            "bubblewrap".to_string()
-        };
-
-        let builtin_gw_url = self.builtin_gateway_url_for(decl.kind.as_str());
-        let has_external_gw =
-            builtin_gw_url.is_none() && pcfg.as_ref().and_then(|p| p.gateway.as_ref()).is_some();
-        let mut resolved_ext_gw: Option<crate::exec_loop::gateway::ResolvedProviderGateway> = None;
-        let mut gateway_check: Option<ProviderProbeCheck> = None;
-        let denied_ports = self.all_denied_loopback_ports();
-
-        // 1. Gateway check (when configured via built-in server gateway or external gateway).
-        if let Some(ref b_url) = builtin_gw_url {
-            let mut reachable_ok = true;
-            let mut detail = "built-in server gateway active".to_string();
-            let mut fix = None;
-            if let Ok(parsed) = url::Url::parse(b_url) {
-                if let (Some(host), Some(port)) =
-                    (parsed.host_str(), parsed.port_or_known_default())
-                {
-                    let norm_host = crate::exec_loop::gateway::normalize_gateway_host(host);
-                    if yunta_domain::network_address::is_canonical_loopback_host(&norm_host) {
-                        let targets =
-                            crate::exec_loop::gateway::loopback_targets_for_host(&norm_host, port);
-                        let mut any_ok = false;
-                        for addr in &targets {
-                            if matches!(
-                                tokio::time::timeout(
-                                    Duration::from_millis(PROBE_LOOPBACK_TIMEOUT_MS),
-                                    tokio::net::TcpStream::connect(*addr),
-                                )
-                                .await,
-                                Ok(Ok(_))
-                            ) {
-                                any_ok = true;
-                                break;
-                            }
-                        }
-                        if !any_ok && !targets.is_empty() {
-                            reachable_ok = false;
-                            detail = if is_remote {
-                                "built-in server loopback gateway is not reachable".to_string()
-                            } else {
-                                format!(
-                                    "built-in server loopback gateway at {b_url} is not reachable"
-                                )
-                            };
-                            fix = Some(
-                                "verify the Yunta server gateway listener is running".to_string(),
-                            );
-                        }
-                    }
-                }
-            }
-            gateway_check = Some(ProviderProbeCheck {
-                name: "gateway".to_string(),
-                ok: reachable_ok,
-                detail,
-                fix,
-            });
-        } else if has_external_gw {
-            if let Some(ref pc) = pcfg {
-                match crate::exec_loop::gateway::resolve_provider_gateway(
-                    &canonical_id,
-                    pc,
-                    &decl,
-                    &cfg,
-                    active_policy.as_ref(),
-                    &denied_ports,
-                    self.external_sandbox,
-                    is_remote,
-                )
-                .await
-                {
-                    Ok(Some(gw)) => {
-                        let is_dynamic_url = !matches!(
-                            pc.gateway.as_ref().map(|g| &g.url),
-                            Some(yunta_domain::config::GatewayUrl::Literal(_))
-                        );
-                        let mut gw_ok = true;
-                        let mut gw_detail = if is_remote || is_dynamic_url {
-                            format!(
-                                "gateway of provider `{canonical_id}` ({}) validated",
-                                crate::exec_loop::gateway::gateway_access_str(gw.access)
-                            )
-                        } else {
-                            format!(
-                                "gateway of provider `{canonical_id}` ({}, {}) validated",
-                                gw.parsed_url.origin,
-                                crate::exec_loop::gateway::gateway_access_str(gw.access)
-                            )
-                        };
-                        let mut gw_fix = None;
-                        if gw.parsed_url.is_loopback && !gw.loopback_targets.is_empty() {
-                            let mut reachable = false;
-                            for addr in &gw.loopback_targets {
-                                if matches!(
-                                    tokio::time::timeout(
-                                        Duration::from_millis(PROBE_LOOPBACK_TIMEOUT_MS),
-                                        tokio::net::TcpStream::connect(*addr),
-                                    )
-                                    .await,
-                                    Ok(Ok(_))
-                                ) {
-                                    reachable = true;
-                                    break;
-                                }
-                            }
-                            if !reachable {
-                                gw_ok = false;
-                                gw_detail = if is_remote || is_dynamic_url {
-                                    format!(
-                                        "the loopback gateway of provider `{canonical_id}` is not reachable"
-                                    )
-                                } else {
-                                    format!(
-                                        "the loopback gateway of provider `{canonical_id}` ({}) refused connection or timed out",
-                                        gw.parsed_url.origin
-                                    )
-                                };
-                                gw_fix = Some(if is_remote {
-                                    "contact a server administrator to start or repair the configured gateway".to_string()
-                                } else {
-                                    format!(
-                                        "start the local gateway listener for `providers.{canonical_id}.gateway`"
-                                    )
-                                });
-                            }
-                        }
-                        gateway_check = Some(ProviderProbeCheck {
-                            name: "gateway".to_string(),
-                            ok: gw_ok,
-                            detail: gw_detail,
-                            fix: gw_fix,
-                        });
-                        resolved_ext_gw = Some(gw);
-                    }
-                    Ok(None) => {}
-                    Err(err) => {
-                        gateway_check = Some(ProviderProbeCheck {
-                            name: "gateway".to_string(),
-                            ok: false,
-                            detail: err.fix,
-                            fix: Some(if is_remote {
-                                "contact a server administrator to repair gateway configuration"
-                                    .to_string()
-                            } else {
-                                format!(
-                                    "check `providers.{canonical_id}.gateway` and organization policy"
-                                )
-                            }),
-                        });
-                    }
-                }
-            }
-        }
-
-        // 2. Resolve provider binary on PATH (off the async executor).
-        let bin_for_lookup = decl.binary.clone();
-        let path_for_lookup = path_var.clone();
-        let home_for_lookup = host_home.clone();
-        let resolved_bin = tokio::task::spawn_blocking(move || {
-            yunta_providers::discovery::resolve_provider_binary(
-                Path::new(&bin_for_lookup),
-                &path_for_lookup,
-                &home_for_lookup,
-            )
-        })
-        .await
-        .map_err(|e| ProtocolError::internal(format!("binary lookup failed: {e}")))?;
-
-        let mut binary_check = match &resolved_bin {
-            Some(rb) => {
-                let shown = if is_remote {
-                    rb.launch_path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| decl.binary.clone())
-                } else {
-                    rb.launch_path.display().to_string()
-                };
-                ProviderProbeCheck {
-                    name: "binary".to_string(),
-                    ok: true,
-                    detail: format!("executable `{shown}` found"),
-                    fix: None,
-                }
-            }
-            None => ProviderProbeCheck {
-                name: "binary".to_string(),
-                ok: false,
-                detail: format!("provider binary `{}` not found on PATH", decl.binary),
-                fix: Some(format!(
-                    "install `{}` or configure `providers.{}.command`",
-                    decl.binary, canonical_id
-                )),
-            },
-        };
-
-        // 3. Confinement check: static conflicts, CA bundle staging, gateway credential isolation,
-        //    and Mode A/B Codex home prep with `allow_writeback = false`.
-        let mut builtin_gw_map = BTreeMap::new();
-        for kind_name in ["claude", "codex", "acp"] {
-            if let Some(u) = self.builtin_gateway_url_for(kind_name) {
-                builtin_gw_map.insert(kind_name.to_string(), u);
-            }
-        }
-        let cfg_for_conf = cfg.clone();
-        let provider_entry = vec![(canonical_id.to_string(), pcfg.clone())];
-        let home_for_conf = host_home.clone();
-        let data_for_conf = self.data_dir.clone();
-        let path_for_conf = path_var.clone();
-        let conflicts = tokio::task::spawn_blocking(move || {
-            crate::exec_loop::confinement::check_provider_confinement_conflicts(
-                &cfg_for_conf,
-                &provider_entry,
-                &home_for_conf,
-                &data_for_conf,
-                &path_for_conf,
-                &builtin_gw_map,
-                is_remote,
-                Some(effective_loads),
-            )
-        })
-        .await
-        .map_err(|e| ProtocolError::internal(format!("confinement conflict check failed: {e}")))?;
-
-        let mut conf_errors: Vec<String> = conflicts
-            .iter()
-            .map(|c| format!("{} ({})", c.message, c.path))
-            .collect();
-        let mut conf_notes: Vec<String> = Vec::new();
-        let mut conf_fix: Option<String> = conflicts.first().map(|c| c.fix.clone());
-
-        let ca_bundle = match crate::trust::load_ca_bundle(
-            &cfg.host,
-            &host_home,
-            &self.data_dir,
-            &[&self.project_root, &probe_tree],
-        ) {
-            Ok(bundle) => bundle,
-            Err(err) => {
-                conf_errors.push(crate::trust::ca_bundle_refusal(&err, is_remote).fix);
-                if conf_fix.is_none() {
-                    conf_fix = Some(if is_remote {
-                        "contact a server administrator to repair `network.ca_bundle`".to_string()
-                    } else {
-                        "fix `network.ca_bundle`".to_string()
-                    });
-                }
-                yunta_sandbox::ca_bundle::CaBundle::default()
-            }
-        };
-
-        // The person's login is never offered when the built-in gateway's run token or the
-        // provider's own secrets are the credential.
-        let credential_is_secrets =
-            crate::exec_loop::gateway::credential_is_secrets(&decl, pcfg.as_ref());
-        let strip_keychain = builtin_gw_url.is_some() || credential_is_secrets;
-        // The Codex home synthesizes its own login from a trusted `OPENAI_API_KEY` when no gateway
-        // is set, so only a gateway's credential withholds the home's login.
-        let home_strip_keychain =
-            builtin_gw_url.is_some() || (has_external_gw && credential_is_secrets);
-
-        let mut effective_decl = decl.clone();
-        let gateway_cred_iso = if strip_keychain {
-            match crate::exec_loop::gateway::prepare_gateway_credential_isolation(
-                &mut effective_decl,
-                &host_home,
-                &sess_dir,
-            )
-            .await
-            {
-                Ok(iso) => iso,
-                Err(err) => {
-                    if is_remote {
-                        conf_errors.push(
-                            "failed to prepare gateway credential isolation on server".to_string(),
-                        );
-                    } else {
-                        conf_errors.push(err.fix);
-                    }
-                    crate::exec_loop::gateway::GatewayIsolationExtras::default()
-                }
-            }
-        } else {
-            crate::exec_loop::gateway::GatewayIsolationExtras::default()
-        };
-
-        // Check trusted non-gateway API key presence for Codex and Claude without spawning `exec:`.
-        let has_any_gateway = builtin_gw_url.is_some() || has_external_gw;
-        let passive_api_key_check = if !has_any_gateway
-            && !home_strip_keychain
-            && matches!(decl.kind, ProviderKind::Codex | ProviderKind::Claude)
-        {
-            let tc = trusted_cfg.clone();
-            let pc = pcfg.clone();
-            let kind = decl.kind;
-            tokio::task::spawn_blocking(move || {
-                let keys: &[&str] = match kind {
-                    ProviderKind::Codex => &["OPENAI_API_KEY"],
-                    ProviderKind::Claude => &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"],
-                    ProviderKind::Acp => &[],
-                };
-                crate::exec_loop::codex_home::probe_trusted_provider_api_key_passive(
-                    &tc,
-                    pc.as_ref(),
-                    keys,
-                )
-            })
-            .await
-            .unwrap_or(crate::exec_loop::codex_home::PassiveApiKeyCheck::NotConfigured)
-        } else {
-            crate::exec_loop::codex_home::PassiveApiKeyCheck::NotConfigured
-        };
-        let trusted_codex_key = match (&decl.kind, &passive_api_key_check) {
-            (
-                ProviderKind::Codex,
-                crate::exec_loop::codex_home::PassiveApiKeyCheck::Resolved(val),
-            ) => Some(val.clone()),
-            _ => None,
-        };
-        if let crate::exec_loop::codex_home::PassiveApiKeyCheck::Resolved(ref val) =
-            passive_api_key_check
-        {
-            redaction_vals.push(val.clone());
-            self.remember_redaction_secrets([val.clone()]);
-        }
-
-        let mut codex_prep: Option<crate::exec_loop::codex_home::CodexHomePreparation> = None;
-        if decl.kind == ProviderKind::Codex {
-            let org_denied_hosts: Vec<String> = active_policy
-                .as_ref()
-                .map(|p| p.network_hosts_deny.clone())
-                .unwrap_or_default();
-            let mut allowed_exact_hosts = BTreeSet::new();
-            for h in decl
-                .hosts
-                .iter()
-                .map(String::as_str)
-                .chain(cfg.run.network_hosts.iter().map(String::as_str))
-                .chain(
-                    decl.builtin
-                        .into_iter()
-                        .flat_map(|b| b.profile().hosts.iter().copied()),
-                )
-            {
-                let norm = crate::exec_loop::gateway::normalize_gateway_host(h);
-                if !norm.is_empty() && !norm.contains('*') {
-                    allowed_exact_hosts.insert(norm);
-                }
-            }
-            match crate::exec_loop::codex_home::prepare_codex_home(
-                crate::exec_loop::codex_home::PrepareCodexHomeInput {
-                    host_home: &host_home,
-                    data_dir: &self.data_dir,
-                    bucket_parent_dir: &codex_home_dir,
-                    bucket_key: None,
-                    run_id: None,
-                    config: &cfg,
-                    org_denied_hosts: &org_denied_hosts,
-                    allowed_exact_hosts: &allowed_exact_hosts,
-                    load_person_config,
-                    model_is_auto: true,
-                    has_gateway: has_any_gateway,
-                    strip_keychain: home_strip_keychain,
-                    trusted_api_key: trusted_codex_key.clone(),
-                    allow_writeback: false,
-                    is_remote,
-                    pool_registry: None,
-                },
-            )
-            .await
-            {
-                Ok(prep) => {
-                    if prep.had_personal_model_provider {
-                        conf_notes.push(
-                            "host `~/.codex/config.toml` defines a personal `model_provider` that is ignored under `loads: run`"
-                                .to_string(),
-                        );
-                    }
-                    if prep.mode == crate::exec_loop::codex_home::CodexIsolationMode::ModeB {
-                        conf_notes.push(
-                            "running in macOS Keychain-only compatibility mode (host `~/.codex/config.toml` read-only with CLI `-c` neutralization)"
-                                .to_string(),
-                        );
-                    }
-                    codex_prep = Some(prep);
-                }
-                Err(crate::exec_loop::codex_home::CodexHomeError::HostAuthDenied(msg)) => {
-                    conf_errors.push(msg);
-                    if conf_fix.is_none() {
-                        conf_fix = Some(
-                            "adjust `permissions.read.deny` or authenticate via a provider gateway"
-                                .to_string(),
-                        );
-                    }
-                }
-                Err(crate::exec_loop::codex_home::CodexHomeError::Internal(err)) => {
-                    if is_remote {
-                        conf_errors
-                            .push("failed to prepare confined Codex home on server".to_string());
-                    } else {
-                        conf_errors.push(err.fix);
-                    }
-                }
-            }
-        }
-
-        let mut confinement_opt: Option<yunta_sandbox::confinement::Confinement> = None;
-        let session_mark = format!(
-            "probe-{}-{}",
-            std::process::id(),
-            self.next_run_id().short_id()
-        );
-        if conf_errors.is_empty() {
-            let empty_approved = BTreeSet::new();
-            let empty_env = BTreeMap::new();
-            let empty_secrets = BTreeMap::new();
-            match crate::exec_loop::confinement::build_session_confinement(
-                &crate::exec_loop::confinement::SessionConfinementInput {
-                    tree: &probe_tree,
-                    project_root: &self.project_root,
-                    data_dir: &self.data_dir,
-                    session_dir: &sess_dir,
-                    knowledge_ro_dir: &knowledge_ro_dir,
-                    session_mark: &session_mark,
-                    step_id: Some("provider-probe"),
-                    writable_tree: false,
-                    approved_judge_paths: &empty_approved,
-                    spec_protected_files: &[],
-                    declaration: &effective_decl,
-                    config: &cfg,
-                    provider_env: &empty_env,
-                    secrets: &empty_secrets,
-                    proxy: None,
-                    mcp_socket: None,
-                    external_sandbox: self.external_sandbox,
-                    helper_binary: crate::exec_loop::confinement::resolve_helper_binary(),
-                    program_override: resolved_bin.as_ref().map(|r| r.launch_path.as_path()),
-                    load_person_config,
-                },
-            ) {
-                Ok(mut conf) => {
-                    // Defense in depth: probe runs strictly offline.
-                    conf.network = yunta_sandbox::confinement::Network::None;
-                    conf.denied_loopback_ports = denied_ports.clone();
-                    if let Ok(canon_sess) = tokio::fs::canonicalize(&sess_dir).await {
-                        conf.env.insert(
-                            "TMPDIR".to_string(),
-                            canon_sess.to_string_lossy().into_owned(),
-                        );
-                    }
-                    if strip_keychain {
-                        let keychains = host_home.join("Library/Keychains");
-                        let canon_keychains =
-                            crate::exec_loop::confinement::canonicalize_with_existing_ancestor(
-                                &keychains,
-                            );
-                        conf.readable.retain(|p| {
-                            !p.starts_with(&keychains) && !p.starts_with(&canon_keychains)
-                        });
-                    }
-                    for p in &gateway_cred_iso.extra_unreadable {
-                        if !conf.unreadable.contains(p) {
-                            conf.unreadable.push(p.clone());
-                        }
-                    }
-                    for p in &gateway_cred_iso.extra_protected {
-                        if !conf.protected.contains(p) {
-                            conf.protected.push(p.clone());
-                        }
-                    }
-                    for ov in &gateway_cred_iso.readonly_file_overlays {
-                        conf.readonly_file_overlays.push(ov.clone());
-                    }
-                    if let Err(err) = ca_bundle.stage(&sess_dir, &mut conf).await {
-                        conf_errors.push(crate::trust::ca_bundle_refusal(&err, is_remote).fix);
-                    }
-                    if let Some(ref prep) = codex_prep {
-                        prep.apply_to_session_confinement(&mut conf, &host_home, &cfg);
-                    }
-                    // The probe never writes the person's Claude login files.
-                    if decl.kind == ProviderKind::Claude {
-                        let canon_home =
-                            crate::exec_loop::confinement::canonicalize_with_existing_ancestor(
-                                &host_home,
-                            );
-                        let claude_json_raw = host_home.join(".claude.json");
-                        let claude_json_canon = canon_home.join(".claude.json");
-                        let claude_cred_raw = host_home.join(".claude/.credentials.json");
-                        let claude_cred_canon = canon_home.join(".claude/.credentials.json");
-                        conf.replaceable.retain(|file| {
-                            file.target != claude_json_raw && file.target != claude_json_canon
-                        });
-                        conf.writable.retain(|p| {
-                            p != &claude_json_raw
-                                && p != &claude_json_canon
-                                && p != &claude_cred_raw
-                                && p != &claude_cred_canon
-                        });
-                        if !strip_keychain {
-                            let read_denied = yunta_sandbox::confinement::matches_read_deny(
-                                &claude_json_raw,
-                                &cfg.host.read.deny,
-                                &host_home,
-                            ) || yunta_sandbox::confinement::matches_read_deny(
-                                &claude_json_canon,
-                                &cfg.host.read.deny,
-                                &host_home,
-                            );
-                            if !read_denied {
-                                if tokio::fs::metadata(&claude_json_raw).await.is_ok()
-                                    && !conf.readable.contains(&claude_json_raw)
-                                {
-                                    conf.readable.push(claude_json_raw);
-                                }
-                                if tokio::fs::metadata(&claude_json_canon).await.is_ok()
-                                    && !conf.readable.contains(&claude_json_canon)
-                                {
-                                    conf.readable.push(claude_json_canon);
-                                }
-                            }
-                        }
-                    }
-                    confinement_opt = Some(conf);
-                }
-                Err(err) => {
-                    if is_remote {
-                        conf_errors.push("cannot build session confinement".to_string());
-                    } else {
-                        conf_errors.push(format!("cannot build session confinement: {err}"));
-                    }
-                }
-            }
-        }
-
-        let confinement_check = if conf_errors.is_empty() {
-            let mut detail = format!("session confinement ready (`loads: {loads_label}`)");
-            if !conf_notes.is_empty() {
-                detail.push_str("; ");
-                detail.push_str(&conf_notes.join("; "));
-            }
-            ProviderProbeCheck {
-                name: "confinement".to_string(),
-                ok: true,
-                detail,
-                fix: None,
-            }
-        } else {
-            ProviderProbeCheck {
-                name: "confinement".to_string(),
-                ok: false,
-                detail: conf_errors.join("; "),
-                fix: conf_fix,
-            }
-        };
-
-        // 4. Confined binary version check + confined offline startup handshake (`Network::None`).
-        let mut startup_check = ProviderProbeCheck {
-            name: "startup".to_string(),
-            ok: false,
-            detail: "skipped because binary or confinement check failed".to_string(),
-            fix: Some("resolve the binary or confinement issue first".to_string()),
-        };
-        let mut claude_auth_json: Option<serde_json::Value> = None;
-
-        if let (Some(rb), Some(ref conf)) = (&resolved_bin, &confinement_opt) {
-            let redactor = yunta_sandbox::env::SecretRedactor::with_patterns(
-                redaction_vals.clone(),
-                redaction_patterns,
-            );
-            let ver_probe = yunta_providers::probe::probe_binary_version_confined(
-                conf,
-                &decl,
-                &rb.launch_path,
-                &session_mark,
-                &redactor,
-                is_remote,
-            )
-            .await;
-            if let Some(b) = ver_probe.backend {
-                sandbox_backend = b.as_str().to_string();
-            }
-            binary_check = ProviderProbeCheck {
-                name: "binary".to_string(),
-                ok: ver_probe.ok,
-                detail: ver_probe.detail,
-                fix: ver_probe.fix,
-            };
-
-            match decl.kind {
-                ProviderKind::Codex => {
-                    let pre_mcp = codex_prep
-                        .as_ref()
-                        .map(|p| p.pre_mcp_overrides.clone())
-                        .unwrap_or_default();
-                    let extra_args: Vec<String> = pcfg
-                        .as_ref()
-                        .and_then(|p| p.launch_command().get(1..))
-                        .map(|s| s.to_vec())
-                        .unwrap_or_default();
-                    let codex_gw = if let Some(ref b_url) = builtin_gw_url {
-                        Some(crate::exec_loop::gateway::build_codex_gateway_override(
-                            canonical_id.as_str(),
-                            false,
-                            &format!(
-                                "{}{}",
-                                b_url.trim_end_matches('/'),
-                                yunta_domain::config::CODEX_DEFAULT_GATEWAY_PATH
-                            ),
-                            Some("OPENAI_API_KEY".to_string()),
-                        ))
-                    } else {
-                        resolved_ext_gw.as_ref().map(|g| {
-                            let env_key = pcfg
-                                .as_ref()
-                                .and_then(|p| p.credential_secrets(decl.builtin).next())
-                                .map(|(var, _)| var.to_string());
-                            crate::exec_loop::gateway::build_codex_gateway_override(
-                                canonical_id.as_str(),
-                                true,
-                                &g.effective_base_url,
-                                env_key,
-                            )
-                        })
-                    };
-                    match yunta_providers::probe::probe_codex_startup(
-                        yunta_providers::probe::CodexStartupProbeInput {
-                            confinement: conf,
-                            tree: &probe_tree,
-                            program: &rb.launch_path,
-                            pre_mcp_overrides: &pre_mcp,
-                            extra_args: &extra_args,
-                            codex_gateway: codex_gw.as_ref(),
-                            session_mark: &session_mark,
-                            redactor: &redactor,
-                            is_remote,
-                        },
-                    )
-                    .await
-                    {
-                        Ok((b, detail)) => {
-                            sandbox_backend = b.as_str().to_string();
-                            startup_check = ProviderProbeCheck {
-                                name: "startup".to_string(),
-                                ok: true,
-                                detail,
-                                fix: None,
-                            };
-                        }
-                        Err((maybe_b, detail)) => {
-                            if let Some(b) = maybe_b {
-                                sandbox_backend = b.as_str().to_string();
-                            }
-                            startup_check = ProviderProbeCheck {
-                                name: "startup".to_string(),
-                                ok: false,
-                                detail,
-                                fix: Some(
-                                    "inspect Codex CLI installation, confinement rules, and `~/.codex/config.toml`"
-                                        .to_string(),
-                                ),
-                            };
-                        }
-                    }
-                }
-                ProviderKind::Claude => {
-                    let claude_gw = if let Some(ref b_url) = builtin_gw_url {
-                        Some(crate::exec_loop::gateway::build_claude_gateway_settings(
-                            "ANTHROPIC_BASE_URL",
-                            b_url.trim_end_matches('/'),
-                            None,
-                        ))
-                    } else {
-                        resolved_ext_gw.as_ref().map(|g| {
-                            let base_env =
-                                g.base_url_env.as_deref().unwrap_or("ANTHROPIC_BASE_URL");
-                            let mut s = crate::exec_loop::gateway::build_claude_gateway_settings(
-                                base_env,
-                                &g.effective_base_url,
-                                None,
-                            );
-                            if strip_keychain {
-                                s.blank_api_key_helper = true;
-                            }
-                            s
-                        })
-                    };
-                    let res = yunta_providers::probe::probe_claude_confined(
-                        conf,
-                        &rb.launch_path,
-                        strip_keychain,
-                        load_person_config,
-                        claude_gw.as_ref(),
-                        &sess_dir,
-                        &session_mark,
-                        &redactor,
-                        is_remote,
-                    )
-                    .await;
-                    if let Some(b) = res.backend {
-                        sandbox_backend = b.as_str().to_string();
-                    }
-                    claude_auth_json = res.auth_json;
-                    startup_check = ProviderProbeCheck {
-                        name: "startup".to_string(),
-                        ok: res.startup_ok,
-                        detail: res.startup_detail,
-                        fix: res.startup_fix,
-                    };
-                }
-                ProviderKind::Acp => {
-                    match yunta_providers::probe::probe_acp_startup(
-                        conf,
-                        &decl,
-                        pcfg.as_ref(),
-                        load_person_config,
-                        &rb.launch_path,
-                        &session_mark,
-                        &redactor,
-                        is_remote,
-                    )
-                    .await
-                    {
-                        Ok((b, detail)) => {
-                            sandbox_backend = b.as_str().to_string();
-                            startup_check = ProviderProbeCheck {
-                                name: "startup".to_string(),
-                                ok: true,
-                                detail,
-                                fix: None,
-                            };
-                        }
-                        Err((maybe_b, detail)) => {
-                            if let Some(b) = maybe_b {
-                                sandbox_backend = b.as_str().to_string();
-                            }
-                            startup_check = ProviderProbeCheck {
-                                name: "startup".to_string(),
-                                ok: false,
-                                detail,
-                                fix: Some(
-                                    "verify ACP provider command and confinement settings"
-                                        .to_string(),
-                                ),
-                            };
-                        }
-                    }
-                }
-            }
-        }
-
-        // 5. Auth check (offline / secret-source resolution only, zero token spend).
-        let auth_check = if has_external_gw && credential_is_secrets {
-            let cfg_for_secrets = cfg.clone();
-            let declared = pcfg.as_ref().map(|p| p.secrets.clone()).unwrap_or_default();
-            let resolved = tokio::task::spawn_blocking(move || {
-                crate::exec_loop::confinement::resolve_provider_secrets(&cfg_for_secrets, &declared)
-            })
-            .await
-            .unwrap_or_default();
-            redaction_vals.extend(resolved.values().cloned());
-            self.remember_redaction_secrets(resolved.values().cloned());
-            match crate::exec_loop::gateway::resolved_credential(&decl, pcfg.as_ref(), &resolved) {
-                Some((var, _)) => ProviderProbeCheck {
-                    name: "auth".to_string(),
-                    ok: true,
-                    detail: format!(
-                        "provider `{canonical_id}` credential `{var}` resolved non-empty from its secrets"
-                    ),
-                    fix: None,
-                },
-                None => ProviderProbeCheck {
-                    name: "auth".to_string(),
-                    ok: false,
-                    detail: format!(
-                        "provider `{canonical_id}` credential secret is undeclared, does not resolve, or is empty"
-                    ),
-                    fix: Some(if is_remote {
-                        "contact a server administrator to configure the provider's credential secret"
-                            .to_string()
-                    } else {
-                        format!(
-                            "check the `secrets:` source named by `providers.{canonical_id}.secrets`"
-                        )
-                    }),
-                },
-            }
-        } else if builtin_gw_url.is_some() {
-            ProviderProbeCheck {
-                name: "auth".to_string(),
-                ok: true,
-                detail: "managed externally (no host credential required)".to_string(),
-                fix: None,
-            }
-        } else if matches!(
-            passive_api_key_check,
-            crate::exec_loop::codex_home::PassiveApiKeyCheck::Resolved(_)
-        ) {
-            ProviderProbeCheck {
-                name: "auth".to_string(),
-                ok: true,
-                detail: "configured via trusted provider env/secrets (resolved non-empty)"
-                    .to_string(),
-                fix: None,
-            }
-        } else if matches!(
-            passive_api_key_check,
-            crate::exec_loop::codex_home::PassiveApiKeyCheck::DeferredExec
-        ) {
-            ProviderProbeCheck {
-                name: "auth".to_string(),
-                ok: true,
-                detail: "configured via `exec:` secret source (verified on first request)"
-                    .to_string(),
-                fix: None,
-            }
-        } else if let crate::exec_loop::codex_home::PassiveApiKeyCheck::Unresolved(reason) =
-            passive_api_key_check
-        {
-            ProviderProbeCheck {
-                name: "auth".to_string(),
-                ok: false,
-                detail: if is_remote {
-                    "configured provider secret is unset or unreadable".to_string()
-                } else {
-                    reason
-                },
-                fix: Some(if is_remote {
-                    "contact a server administrator to configure the provider secret".to_string()
-                } else {
-                    "set the referenced `secrets:` environment variable or file source".to_string()
-                }),
-            }
-        } else if decl.kind == ProviderKind::Codex && !strip_keychain {
-            if let (Some(rb), Some(ref conf)) = (&resolved_bin, &confinement_opt) {
-                let redactor = yunta_sandbox::env::SecretRedactor::with_patterns(
-                    redaction_vals.clone(),
-                    redaction_patterns,
-                );
-                let (ok, detail, fix) = yunta_providers::probe::probe_codex_login_status(
-                    conf,
-                    &rb.launch_path,
-                    &session_mark,
-                    &redactor,
-                    is_remote,
-                )
-                .await;
-                ProviderProbeCheck {
-                    name: "auth".to_string(),
-                    ok,
-                    detail,
-                    fix,
-                }
-            } else {
-                ProviderProbeCheck {
-                    name: "auth".to_string(),
-                    ok: false,
-                    detail: "skipped because binary or confinement check failed".to_string(),
-                    fix: Some("resolve the binary or confinement issue first".to_string()),
-                }
-            }
-        } else if decl.kind == ProviderKind::Claude && !strip_keychain {
-            if let Some(ref auth_json) = claude_auth_json {
-                let (ok, detail, fix) =
-                    yunta_providers::probe::extract_claude_auth_check(auth_json, is_remote);
-                ProviderProbeCheck {
-                    name: "auth".to_string(),
-                    ok,
-                    detail,
-                    fix,
-                }
-            } else if !startup_check.ok {
-                ProviderProbeCheck {
-                    name: "auth".to_string(),
-                    ok: false,
-                    detail: "skipped because confined startup check failed".to_string(),
-                    fix: Some("resolve the startup issue first".to_string()),
-                }
-            } else {
-                ProviderProbeCheck {
-                    name: "auth".to_string(),
-                    ok: false,
-                    detail: "unable to verify Claude login status offline".to_string(),
-                    fix: Some(if is_remote {
-                        "upgrade Claude CLI or configure a provider gateway on the server"
-                            .to_string()
-                    } else {
-                        "upgrade Claude CLI or run `claude auth login`".to_string()
-                    }),
-                }
-            }
-        } else {
-            ProviderProbeCheck {
-                name: "auth".to_string(),
-                ok: true,
-                detail: "managed externally (no host credential required)".to_string(),
-                fix: None,
-            }
-        };
-
-        // Clean up any bucket-local auth copy before dropping `probe_temp`.
-        if let Some(prep) = codex_prep {
-            crate::exec_loop::codex_home::CodexHomePreparation::cleanup_static_auth(
-                prep.cleanup_auth_path,
-            )
-            .await;
-        }
-        drop(probe_temp);
-
-        let mut checks = vec![binary_check, confinement_check];
-        if let Some(gw) = gateway_check {
-            checks.push(gw);
-        }
-        checks.push(startup_check);
-        checks.push(auth_check);
-
-        // Final defense-in-depth redaction pass across every check detail and fix.
-        let final_redactor =
-            yunta_sandbox::env::SecretRedactor::with_patterns(redaction_vals, redaction_patterns);
-        for c in &mut checks {
-            c.detail = final_redactor.redact(&c.detail);
-            if let Some(ref mut fix) = c.fix {
-                *fix = final_redactor.redact(fix);
-            }
-        }
-
-        let ok = checks.iter().all(|c| c.ok);
-        Ok(ProviderProbeResult {
-            provider: raw_provider.to_string(),
-            canonical_provider: canonical_id.to_string(),
-            kind: decl.kind.as_str().to_string(),
-            loads: loads_label,
-            sandbox_backend,
-            ok,
-            checks,
+            backend: backend.as_str().to_string(),
         })
     }
 
@@ -11082,8 +9614,6 @@ impl Engine {
             // best-effort: shut down the provider process and release its handle.
             let _ = handle.control.close().await;
         }
-        // Reconcile any Codex OAuth pools touched by this run before run runtime dirs are swept.
-        self.codex_auth_pools.sync_for_run(run_id).await;
     }
 
     async fn release_all_environments_for_run(
@@ -11237,55 +9767,8 @@ impl Engine {
         if !short_dir.exists() {
             return;
         }
-        let ch_dir = short_dir.join("ch");
-        let mut preserved_buckets = BTreeSet::new();
-        if let Ok(entries) = std::fs::read_dir(&ch_dir) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.is_dir()
-                    && crate::exec_loop::codex_home::should_preserve_codex_bucket(
-                        &p,
-                        &self.data_dir,
-                    )
-                {
-                    preserved_buckets.insert(p);
-                }
-            }
-        }
-        if preserved_buckets.is_empty() {
-            // best-effort: remove ephemeral run session sockets and read-only mounts.
-            let _ = std::fs::remove_dir_all(&short_dir);
-            return;
-        }
-        // Preserve unsynced rotating Codex OAuth buckets so release_and_sync or startup recovery
-        // can promote them while sweeping all other ephemeral directories for this run.
-        if let Ok(entries) = std::fs::read_dir(&short_dir) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p == ch_dir {
-                    if let Ok(b_entries) = std::fs::read_dir(&ch_dir) {
-                        for b in b_entries.flatten() {
-                            let bp = b.path();
-                            if !preserved_buckets.contains(&bp) {
-                                if bp.is_dir() {
-                                    // best-effort: sweep non-preserved bucket directory.
-                                    let _ = std::fs::remove_dir_all(&bp);
-                                } else {
-                                    // best-effort: sweep non-preserved bucket file.
-                                    let _ = std::fs::remove_file(&bp);
-                                }
-                            }
-                        }
-                    }
-                } else if p.is_dir() {
-                    // best-effort: sweep sibling ephemeral run directory.
-                    let _ = std::fs::remove_dir_all(&p);
-                } else {
-                    // best-effort: sweep sibling ephemeral run file.
-                    let _ = std::fs::remove_file(&p);
-                }
-            }
-        }
+        // best-effort: remove ephemeral run session sockets, read-only mounts and conversations.
+        let _ = std::fs::remove_dir_all(&short_dir);
     }
 
     fn kept_branches_excluding(
@@ -11650,6 +10133,7 @@ impl Engine {
             &recorded_call_wfs,
             &state.runner_overrides,
             None,
+            CeilingCheck::AtLaunch,
         )?;
         for (call_path, frame) in &state.active_calls {
             let bytes = self.blobs.get(&frame.workflow_digest).map_err(store_err)?;
@@ -11721,6 +10205,7 @@ impl Engine {
                 &recorded_call_wfs,
                 &state.runner_overrides,
                 Some(call_path),
+                CeilingCheck::AtLaunch,
             )?;
         }
         Ok(())
@@ -11738,24 +10223,27 @@ impl Engine {
         &self,
         project: HostProjectLayer<'_>,
         allow_person: bool,
-    ) -> Result<HostConfig, ProtocolError> {
+    ) -> Result<HostConfig, HostConfigError> {
         let is_remote = !allow_person || self.is_remote_mode();
         let mut layers = read_trusted_host_layers(
             &self.data_dir,
             (!is_remote).then_some(self.person_root.as_path()),
         )
-        .map_err(|layer| layer.refusal(is_remote))?;
+        .map_err(|layer| HostConfigError::Layer {
+            layer,
+            remote: is_remote,
+        })?;
         let project_raw = match project {
             HostProjectLayer::Absent => ConfigLayerRawRead::Absent,
             HostProjectLayer::RunStart(digest) => {
                 let bytes = self.blobs.get(digest).map_err(|err| {
-                    ProtocolError::refused(
+                    HostConfigError::Engine(ProtocolError::refused(
                         "run_project_config_missing",
                         format!(
                             "the project config this run started with (`{}`) cannot be read: {err}; start a new run",
                             digest.as_str()
                         ),
-                    )
+                    ))
                 })?;
                 if bytes.is_empty() {
                     ConfigLayerRawRead::Absent
@@ -11767,6 +10255,7 @@ impl Engine {
                 if crate::workflows::is_unsafe_implicit_init_root(
                     &self.project_root,
                     &self.person_root,
+                    &self.host_paths.home,
                 ) {
                     ConfigLayerRawRead::Absent
                 } else {
@@ -11779,8 +10268,11 @@ impl Engine {
             self.project_root.join(".yunta/config.yaml"),
             ConfigScope::Project,
         );
-        if let Some(invalid) = InvalidLayer::of(ConfigScope::Project, &project_state) {
-            return Err(invalid.refusal(is_remote));
+        if let Some(layer) = invalid_layer(ConfigScope::Project, &project_state) {
+            return Err(HostConfigError::Layer {
+                layer,
+                remote: is_remote,
+            });
         }
         layers.extend(project_layer);
         let mut resolved = resolve_layers(&layers);
@@ -11793,7 +10285,7 @@ impl Engine {
     /// Resolves the host config of a run's next launch from the project file it started with,
     /// under the caller scope it started with: a run a remote caller started never reads the
     /// person layer. Replay and the fold never call this.
-    pub(crate) fn run_host_config(&self, state: &RunState) -> Result<HostConfig, ProtocolError> {
+    pub(crate) fn run_host_config(&self, state: &RunState) -> Result<HostConfig, HostConfigError> {
         let project = state
             .project_config_blob
             .as_ref()
@@ -11803,7 +10295,7 @@ impl Engine {
 
     /// The whole config a run's next launch reads: its frozen run config and its live host
     /// config.
-    pub(crate) fn run_launch_config(&self, state: &RunState) -> Result<Config, ProtocolError> {
+    pub(crate) fn run_launch_config(&self, state: &RunState) -> Result<Config, HostConfigError> {
         Ok(Config {
             run: state.config.clone(),
             host: self.run_host_config(state)?,
@@ -12906,13 +11398,31 @@ impl Engine {
         self.store.events_for_run(run_id).map_err(store_err)
     }
 
-    /// Returns the hydrated [`DecisionView`] for `(run_id, decision_id)`.
+    /// Returns the hydrated [`DecisionView`] for `(run_id, decision_id)`, as a local reader sees
+    /// it.
     pub fn get_decision(
         &self,
         run_id: &RunId,
         decision_id: &DecisionId,
     ) -> Result<DecisionView, ProtocolError> {
-        let events = self.events_for_run(run_id)?;
+        self.get_decision_for_reader(run_id, decision_id, false)
+    }
+
+    /// Returns the hydrated [`DecisionView`] for `(run_id, decision_id)`. A `remote` reader's view
+    /// is projected from events redacted for a remote reader, so it holds no daemon-side detail
+    /// of a launch.
+    pub fn get_decision_for_reader(
+        &self,
+        run_id: &RunId,
+        decision_id: &DecisionId,
+        remote: bool,
+    ) -> Result<DecisionView, ProtocolError> {
+        let mut events = self.events_for_run(run_id)?;
+        if remote {
+            for event in &mut events {
+                event.body.redact_launch_for_remote();
+            }
+        }
         let wf = self.workflow_for_run(run_id);
         project_decision_view(
             run_id,
@@ -15410,10 +13920,15 @@ impl Engine {
             commit: &target_commit,
             candidate: &wt_path,
         };
-        if let Err(cause) = Box::pin(base.verify_pending(self, &pending_proofs)).await {
+        if let Err(unproven) = Box::pin(base.verify_pending(self, &pending_proofs)).await {
             // best-effort: preserve the proof failure on checkout cleanup errors.
             let _ = git.remove_worktree(&self.project_root, &wt_path);
-            return QueueJudgment::Unavailable(cause);
+            return QueueJudgment::Unavailable(match unproven {
+                crate::exec_loop::closing::UnprovenProof::Unproven(cause) => cause,
+                crate::exec_loop::closing::UnprovenProof::Refused(issue) => {
+                    crate::refusal::LaunchFailure::Refused(issue).into_text(self.is_remote_mode())
+                }
+            });
         }
         let nonce = u64::try_from(self.bump_counter()).unwrap_or(1);
         let virgin_lease = if !needed_envs.is_empty() {
@@ -15433,7 +13948,7 @@ impl Engine {
                     let _ = git.remove_worktree(&self.project_root, &wt_path);
                     return QueueJudgment::Unavailable(format!(
                         "failed to provision virgin environments for rejudgment: {}",
-                        err.fix
+                        err.into_text(self.is_remote_mode())
                     ));
                 }
             }
@@ -15451,7 +13966,8 @@ impl Engine {
 
         if !specs.is_empty() {
             let session_dir = tmp_dir.path().join("session");
-            let session_mark = format!("mq-rejudge-{}", item.item_id);
+            let process_mark =
+                ProcessMark::new(self.data_dir(), &format!("mq-rejudge-{}", item.item_id));
             let env_bindings = virgin_lease
                 .as_ref()
                 .map(|lease| (lease.sandbox_endpoints.clone(), lease.env_vars.clone()));
@@ -15461,7 +13977,7 @@ impl Engine {
                 &specs,
                 &wt_path,
                 &session_dir,
-                &session_mark,
+                &process_mark,
                 Some("merge-queue-rejudgment"),
                 &cfg,
                 env_bindings.as_ref(),
@@ -15488,7 +14004,12 @@ impl Engine {
                         }
                     }
                 }
-                Err(err) => unavailable = Some(format!("judge error: {}", err.fix)),
+                Err(err) => {
+                    unavailable = Some(format!(
+                        "judge error: {}",
+                        err.into_text(self.is_remote_mode())
+                    ));
+                }
             }
         }
 
@@ -18821,6 +17342,7 @@ impl Engine {
                 &BTreeMap::new(),
                 &root_state.runner_overrides,
                 Some(&full_call_path),
+                CeilingCheck::AtLaunch,
             )?;
             enforce_ask_floor(&mut callee_wf, &mut callee_given_gates, pol);
         }
@@ -19221,7 +17743,7 @@ impl Engine {
         appended.pop().ok_or_else(empty_append)
     }
 
-    fn next_run_id(&self) -> RunId {
+    pub(crate) fn next_run_id(&self) -> RunId {
         let n = self.bump_counter();
         let ts = u64::try_from((self.clock)().as_millis())
             .unwrap_or(crate::exec_loop::FALLBACK_EPOCH_MS);
@@ -19311,6 +17833,159 @@ fn builtin_key(config: &HostConfig, cli: KnownCli) -> Option<&'static str> {
     [profile.id, profile.binary]
         .into_iter()
         .find(|name| !config.providers.keys().any(|key| key.as_str() == *name))
+}
+
+/// The sessions a preflighted run would start, each a provider under a `loads:`, and the
+/// configuration the preflight checked them with: what its gateway step dials.
+struct PreflightLaunches {
+    config: Config,
+    launches: Vec<(
+        yunta_domain::id::ProviderId,
+        yunta_domain::config::LoadsPolicy,
+    )>,
+}
+
+/// One issue of the launch value as the preflight reports it: the issue's code, message and fix
+/// for its reader, under the provider whose session it stops.
+fn launch_preflight_issue(
+    provider: &yunta_domain::id::ProviderId,
+    issue: &LaunchIssue,
+    is_remote: bool,
+) -> PreflightIssue {
+    if matches!(issue, LaunchIssue::TrustStore { .. }) {
+        return trust_store_preflight_issue(issue, is_remote);
+    }
+    PreflightIssue {
+        kind: PreflightIssueKind::Provider {
+            provider: provider.to_string(),
+            issue: issue.code().to_string(),
+        },
+        message: issue.message(is_remote),
+        fix: issue.fix(is_remote),
+        remediation: Some(RemediationAction::CheckProviders),
+    }
+}
+
+/// The trust store's `issue` as the preflight reports it: the configuration key at fault, with
+/// the issue's own message and fix.
+fn trust_store_preflight_issue(issue: &LaunchIssue, is_remote: bool) -> PreflightIssue {
+    PreflightIssue {
+        kind: PreflightIssueKind::ConfigInvalid {
+            scope: if is_remote { "server" } else { "effective" }.to_string(),
+            path: "network.ca_bundle".to_string(),
+            line: None,
+            column: None,
+        },
+        message: issue.message(is_remote),
+        fix: issue.fix(is_remote),
+        remediation: (!is_remote).then_some(RemediationAction::CheckProviders),
+    }
+}
+
+/// A declared loopback gateway nothing answers at, as the preflight's gateway step reports it.
+fn gateway_unavailable_issue(
+    provider: &yunta_domain::id::ProviderId,
+    origin: &str,
+    is_remote: bool,
+) -> PreflightIssue {
+    let (message, fix) = if is_remote {
+        (
+            format!(
+                "the loopback gateway of provider `{provider}` is not reachable on this server"
+            ),
+            "contact a server administrator to start or repair the configured gateway".to_string(),
+        )
+    } else {
+        (
+            format!(
+                "the loopback gateway of provider `{provider}` ({origin}) refused connection or timed out"
+            ),
+            format!(
+                "start the local gateway listener at {origin} or update `providers.{provider}.gateway` in your configuration"
+            ),
+        )
+    };
+    PreflightIssue {
+        kind: PreflightIssueKind::GatewayUnavailable {
+            provider: provider.to_string(),
+        },
+        message,
+        fix,
+        remediation: Some(RemediationAction::CheckProviders),
+    }
+}
+
+/// The `errors` line of a structured preflight issue: its code, message and fix.
+fn preflight_error_line(issue: &PreflightIssue) -> String {
+    let code = match &issue.kind {
+        PreflightIssueKind::Provider { issue, .. } => issue.as_str(),
+        PreflightIssueKind::GatewayUnavailable { .. } => "gateway_unavailable",
+        PreflightIssueKind::PolicyDenied { rule } => rule.as_str(),
+        _ => "preflight",
+    };
+    format!("[{code}] {}: {}", issue.message, issue.fix)
+}
+
+/// The gateway a provider's status shows, from the launch value: how its network finds the
+/// gateway (or, when the network does not resolve, the gateway the profile declares), its state
+/// from the value's issues, and its origin when the URL needs no host source. A remote reader
+/// does not see the built-in gateway's loopback origin.
+fn provider_gateway_status(
+    declared: Option<&yunta_domain::config::ProviderGateway>,
+    network: Option<&Result<yunta_providers::launch::CheckedNetwork, Vec<ProviderIssue>>>,
+    issues: &[LaunchIssue],
+    origin: impl FnOnce() -> Option<String>,
+    is_remote: bool,
+) -> Option<ProviderGatewayStatusView> {
+    use yunta_domain::launch::GatewaySource;
+    use yunta_protocol::views::GatewayStatusState;
+
+    let (source, access) = match network {
+        Some(Ok(network)) => network.gateway?,
+        _ => {
+            let gateway = declared?;
+            let source = match gateway.url {
+                yunta_domain::config::GatewayUrl::Literal(_) => GatewaySource::Literal,
+                _ => GatewaySource::Dynamic,
+            };
+            (source, gateway.access)
+        }
+    };
+    let provider_issues = || {
+        issues.iter().filter_map(|issue| match issue {
+            LaunchIssue::Provider { issue } => Some(issue),
+            _ => None,
+        })
+    };
+    let state =
+        if provider_issues().any(|issue| matches!(issue, ProviderIssue::GatewayDenied { .. })) {
+            GatewayStatusState::PolicyDenied
+        } else if provider_issues().any(|issue| {
+            matches!(
+                issue,
+                ProviderIssue::GatewayInvalid { .. }
+                    | ProviderIssue::GatewayUrlInvalid { .. }
+                    | ProviderIssue::GatewayPortDenied { .. }
+                    | ProviderIssue::ProjectBypassesGateway { .. }
+            )
+        }) {
+            GatewayStatusState::Invalid
+        } else if source == GatewaySource::Dynamic {
+            GatewayStatusState::Dynamic
+        } else {
+            GatewayStatusState::Configured
+        };
+    let origin = match source {
+        GatewaySource::Dynamic => None,
+        GatewaySource::Builtin if is_remote => None,
+        GatewaySource::Builtin | GatewaySource::Literal => origin(),
+    };
+    Some(ProviderGatewayStatusView {
+        builtin: source == GatewaySource::Builtin,
+        origin,
+        access,
+        state,
+    })
 }
 
 fn provider_bindings(cfg: &HostConfig) -> impl Iterator<Item = ProviderBinding<'_>> {
@@ -19410,7 +18085,20 @@ fn validate_policy_for_run(
         &BTreeMap::new(),
         &BTreeMap::new(),
         None,
+        CeilingCheck::Refuse,
     )
+}
+
+/// Where a policy check meets what the organization's `network.ceiling` forbids.
+/// Not `network.hosts_deny`: a denied host is refused wherever the policy is checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CeilingCheck {
+    /// Refuse the request: a run's start, a preflight, an ingested work item.
+    Refuse,
+    /// Leave it to each launch of a run that already started: the policy can change while the
+    /// run lives, and a launch the ceiling forbids fails its step with the ceiling's issue,
+    /// which a person repairs and retries, instead of stopping the run.
+    AtLaunch,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -19425,6 +18113,7 @@ fn validate_policy_for_run_with_recorded(
     recorded_calls: &BTreeMap<String, Workflow>,
     runner_overrides: &BTreeMap<String, RunnerName>,
     root_call_prefix: Option<&NodePath>,
+    ceiling: CeilingCheck,
 ) -> Result<(), ProtocolError> {
     use yunta_domain::policy::NetworkCeiling;
     use yunta_domain::workflow::NetworkSpec;
@@ -19658,7 +18347,10 @@ fn validate_policy_for_run_with_recorded(
                 _ => None,
             };
             match net {
-                Some(NetworkSpec::Open) if policy.network_ceiling != NetworkCeiling::Open => {
+                Some(NetworkSpec::Open)
+                    if ceiling == CeilingCheck::Refuse
+                        && policy.network_ceiling != NetworkCeiling::Open =>
+                {
                     return Err(ProtocolError::new(
                         ErrorCode::Refused,
                         Some("policy_network_ceiling"),
@@ -19668,7 +18360,10 @@ fn validate_policy_for_run_with_recorded(
                     ));
                 }
                 Some(NetworkSpec::Hosts(hosts)) => {
-                    if policy.network_ceiling == NetworkCeiling::None && !hosts.is_empty() {
+                    if ceiling == CeilingCheck::Refuse
+                        && policy.network_ceiling == NetworkCeiling::None
+                        && !hosts.is_empty()
+                    {
                         return Err(ProtocolError::new(
                             ErrorCode::Refused,
                             Some("policy_network_ceiling"),
@@ -19710,7 +18405,10 @@ fn validate_policy_for_run_with_recorded(
                     ),
                 ));
             }
-            if policy.network_ceiling == NetworkCeiling::None && !builtin.contains(&norm) {
+            if ceiling == CeilingCheck::Refuse
+                && policy.network_ceiling == NetworkCeiling::None
+                && !builtin.contains(&norm)
+            {
                 return Err(ProtocolError::new(
                     ErrorCode::Refused,
                     Some("policy_network_ceiling"),
@@ -19728,7 +18426,7 @@ fn validate_policy_for_run_with_recorded(
             if norm.is_empty() {
                 continue;
             }
-            if policy.network_ceiling == NetworkCeiling::None {
+            if ceiling == CeilingCheck::Refuse && policy.network_ceiling == NetworkCeiling::None {
                 return Err(ProtocolError::new(
                     ErrorCode::Refused,
                     Some("policy_network_ceiling"),
@@ -19759,7 +18457,8 @@ fn validate_policy_for_run_with_recorded(
                 continue;
             }
             if norm.eq_ignore_ascii_case("open") {
-                if policy.network_ceiling != NetworkCeiling::Open {
+                if ceiling == CeilingCheck::Refuse && policy.network_ceiling != NetworkCeiling::Open
+                {
                     return Err(ProtocolError::new(
                         ErrorCode::Refused,
                         Some("policy_network_ceiling"),
@@ -19770,7 +18469,7 @@ fn validate_policy_for_run_with_recorded(
                 }
                 continue;
             }
-            if policy.network_ceiling == NetworkCeiling::None {
+            if ceiling == CeilingCheck::Refuse && policy.network_ceiling == NetworkCeiling::None {
                 return Err(ProtocolError::new(
                     ErrorCode::Refused,
                     Some("policy_network_ceiling"),
@@ -20300,8 +18999,43 @@ fn lock_err() -> ProtocolError {
     ProtocolError::new(ErrorCode::Internal, Some("lock"), "engine lock poisoned")
 }
 
-fn io_err(err: std::io::Error) -> ProtocolError {
+pub(crate) fn io_err(err: std::io::Error) -> ProtocolError {
     ProtocolError::new(ErrorCode::Internal, Some("io"), err.to_string())
+}
+
+/// The canonical id and catalog entry of the provider `provider` names under `config`, before
+/// anything about the machine is checked. `None` when it names no provider, or a bare CLI bound
+/// to several gateway profiles.
+pub(crate) fn provider_declaration(
+    config: &Config,
+    provider: &yunta_domain::id::ProviderId,
+) -> Option<(yunta_domain::id::ProviderId, ProviderDeclaration)> {
+    let (canonical, pcfg) = match config.host.resolve_provider_config(provider).ok()? {
+        Some((id, pcfg)) => (id.clone(), Some(pcfg)),
+        None => (provider.clone(), None),
+    };
+    let declaration = ProviderDeclaration::resolve_checked(canonical.as_str(), pcfg).ok()?;
+    Some((canonical, declaration))
+}
+
+/// What one live model discovery of a Codex provider resolves its launch from.
+struct CodexDiscovery<'a> {
+    provider: &'a str,
+    config: &'a Config,
+    loads: yunta_domain::config::LoadsPolicy,
+    is_remote: bool,
+    ca_bundle: &'a Result<yunta_sandbox::ca_bundle::CaBundle, ProtocolError>,
+    policy: Option<&'a OrgPolicy>,
+    builtin_gateway: Option<&'a yunta_providers::launch::BuiltinGateway>,
+}
+
+/// The refusal of a launch on a platform with neither Seatbelt nor `bwrap`.
+pub(crate) fn sandbox_unavailable() -> ProtocolError {
+    ProtocolError::new(
+        ErrorCode::Unavailable,
+        Some("sandbox_unavailable"),
+        "this platform has no sandbox a launch can run under",
+    )
 }
 
 /// Generates a globally unique lease holder identifier backed by OS CSPRNG entropy so
@@ -20462,13 +19196,14 @@ fn is_worker_allowed_event(body: &EventBody) -> bool {
 /// and any `upstream_proxy` password) and cached `exec:` secrets without calling `extra_hook`.
 pub(crate) fn collect_config_and_cached_secrets_only(
     cfg: &Config,
+    host_paths: &HostPaths,
     cached_resolved: &Mutex<VecDeque<String>>,
 ) -> Vec<String> {
     let mut vals: BTreeSet<String> = BTreeSet::new();
     let mut push_source = |src: &yunta_domain::config::SecretSource| match src {
         yunta_domain::config::SecretSource::Env(_)
         | yunta_domain::config::SecretSource::File(_) => {
-            if let Ok(resolved) = yunta_sandbox::env::resolve_secret_source(src) {
+            if let Ok(resolved) = yunta_sandbox::env::resolve_secret_source(src, host_paths) {
                 if !resolved.is_empty() {
                     vals.insert(resolved);
                 }
@@ -20510,12 +19245,14 @@ pub(crate) fn collect_config_and_cached_secrets_only(
 /// are remembered automatically whenever session or command secret resolution executes them.
 pub(crate) fn collect_redaction_secrets_for_config(
     cfg: &Config,
+    host_paths: &HostPaths,
     cached_resolved: &Mutex<VecDeque<String>>,
     extra_hook: &Mutex<Option<ExtraSecretsHook>>,
 ) -> Vec<String> {
-    let mut vals: BTreeSet<String> = collect_config_and_cached_secrets_only(cfg, cached_resolved)
-        .into_iter()
-        .collect();
+    let mut vals: BTreeSet<String> =
+        collect_config_and_cached_secrets_only(cfg, host_paths, cached_resolved)
+            .into_iter()
+            .collect();
     if let Some(hook) = extra_hook.lock().ok().and_then(|g| g.clone()) {
         for v in hook() {
             if !v.is_empty() {
@@ -20579,7 +19316,11 @@ mod tests {
             "version: 1\nrunners:\n  builder:\n    provider: codex\n    model: gpt-5.3-codex\n",
         )
         .unwrap();
-        let git = yunta_workspace::git::HermeticGit::new(tmp.path().join("git-init")).unwrap();
+        let git = yunta_workspace::git::HermeticGit::new(
+            tmp.path().join("git-init"),
+            &yunta_testkit::host::path_var(),
+        )
+        .unwrap();
         git.run(&proj, &["init", "-b", "main"]).unwrap();
         git.run(&proj, &["add", "."]).unwrap();
         git.run(&proj, &["commit", "-m", "initial"]).unwrap();
@@ -20592,6 +19333,7 @@ mod tests {
             forge.clone(),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap();
         engine.set_provider_factory(ProtocolTestProvider::factory(
@@ -20879,7 +19621,11 @@ nodes:
         let proj = tmp.path().join("proj");
         std::fs::create_dir_all(proj.join(".yunta")).unwrap();
         std::fs::write(proj.join("README.md"), "base\n").unwrap();
-        let git = yunta_workspace::git::HermeticGit::new(tmp.path().join("git-init")).unwrap();
+        let git = yunta_workspace::git::HermeticGit::new(
+            tmp.path().join("git-init"),
+            &yunta_testkit::host::path_var(),
+        )
+        .unwrap();
         git.run(&proj, &["init", "-b", "main"]).unwrap();
         git.run(&proj, &["add", "."]).unwrap();
         git.run(&proj, &["commit", "-m", "initial"]).unwrap();
@@ -20891,6 +19637,7 @@ nodes:
             forge.clone(),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap();
         (tmp, engine, forge)
@@ -22399,6 +21146,7 @@ nodes:
             Arc::new(InMemoryForge::new()),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap();
         engine.remember_redaction_secrets(["exec-helper-secret-555".to_string()]);

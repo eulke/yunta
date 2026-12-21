@@ -177,7 +177,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
             model: "opus".to_string(),
             active: false,
             parked: true,
-            backend: "seatbelt".to_string(),
+            backend: yunta_domain::launch::SandboxBackend::Seatbelt,
         }],
         usage: UsageView {
             tokens: TokenTotals {
@@ -258,7 +258,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
             model: "sonnet".to_string(),
             active: true,
             parked: false,
-            backend: "seatbelt".to_string(),
+            backend: yunta_domain::launch::SandboxBackend::Seatbelt,
         }],
         usage: UsageView {
             tokens: TokenTotals {
@@ -543,6 +543,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
         }),
         resolved_option: None,
         resolved_text: None,
+        launch_issues: Vec::new(),
     };
 
     let mut decisions = BTreeMap::new();
@@ -840,6 +841,7 @@ nodes:
             loopback_ipc: false,
             runner_models: Default::default(),
             gateway: None,
+            issues: Vec::new(),
         },
         ProviderStatusView {
             id: "codex".to_string(),
@@ -849,6 +851,7 @@ nodes:
             loopback_ipc: true,
             runner_models: Default::default(),
             gateway: None,
+            issues: Vec::new(),
         },
     ];
 

@@ -115,20 +115,19 @@ pub struct HermeticGit {
 }
 
 impl HermeticGit {
-    /// Initializes hermetic git scratch files inside `scratch_dir`.
-    pub fn new(scratch_dir: PathBuf) -> Result<Self, WorkspaceError> {
+    /// Initializes hermetic git scratch files inside `scratch_dir`; `path_var` is the daemon
+    /// account's `PATH`, which finds `git` and is the only variable it inherits.
+    pub fn new(scratch_dir: PathBuf, path_var: &str) -> Result<Self, WorkspaceError> {
         let empty_hooks_dir = scratch_dir.join("empty-hooks");
         std::fs::create_dir_all(&empty_hooks_dir)?;
         let gitconfig_path = yunta_sandbox::env::write_session_git_config(&scratch_dir)?;
         let askpass_path = write_askpass_helper(&scratch_dir)?;
-        let path_env = std::env::var("PATH")
-            .unwrap_or_else(|_| "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin".to_string());
         Ok(Self {
             scratch_dir,
             gitconfig_path,
             empty_hooks_dir,
             askpass_path,
-            path_env,
+            path_env: path_var.to_string(),
         })
     }
 
@@ -1604,7 +1603,8 @@ mod tests {
     #[test]
     fn incremental_bundle_succeeds_and_is_strictly_smaller_than_full_bundle() {
         let tmp = tempfile::tempdir().unwrap();
-        let git = HermeticGit::new(tmp.path().join("scratch")).unwrap();
+        let git =
+            HermeticGit::new(tmp.path().join("scratch"), &yunta_testkit::host::path_var()).unwrap();
         let repo = tmp.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         git.run(&repo, &["init", "-b", "main"]).unwrap();
@@ -1717,7 +1717,8 @@ mod tests {
 
         // Verify initial push + amended re-push via `--force-with-lease` against a local bare remote.
         let tmp = tempfile::tempdir().unwrap();
-        let git = HermeticGit::new(tmp.path().join("scratch")).unwrap();
+        let git =
+            HermeticGit::new(tmp.path().join("scratch"), &yunta_testkit::host::path_var()).unwrap();
         let bare = tmp.path().join("bare.git");
         std::fs::create_dir_all(&bare).unwrap();
         git.run(&bare, &["init", "--bare", "-b", "main"]).unwrap();
@@ -1782,7 +1783,7 @@ mod tests {
 
         let tmp = tempfile::TempDir::new().unwrap();
         let scratch = tmp.path().join("scratch");
-        let git = HermeticGit::new(scratch.clone()).unwrap();
+        let git = HermeticGit::new(scratch.clone(), &yunta_testkit::host::path_var()).unwrap();
 
         // Tiny loopback HTTP server returning 401 Basic challenge, recording Authorization headers,
         // and echoing the secret token in an error response to verify stderr scrubbing.

@@ -1016,6 +1016,7 @@ async fn audit_regressions_questions_menu_readonly_guard_live_staleness_and_inpu
         open: true,
         resolved_option: None,
         resolved_text: None,
+        launch_issues: Vec::new(),
         question: "Answer deployment questions".to_string(),
         menu: vec![DecisionMenuEntry {
             option: OptionId::parse("answer").unwrap(),
@@ -2580,6 +2581,8 @@ async fn gpui_maintenance_mode_refresh_stays_connected_skips_run_list_and_layer2
                             "schema drift: table runs missing column open_findings".to_string()
                         }),
                         warnings: Vec::new(),
+                        trust: Default::default(),
+                        notices: Vec::new(),
                     })
                     .unwrap()),
                     Method::MigrationPlan => {
@@ -3117,6 +3120,8 @@ async fn gpui_maintenance_5s_poll_auto_recovers_and_stops_on_auth_failure(cx: &m
                                 maintenance_reason: (m == 0)
                                     .then(|| "projection rebuild required".to_string()),
                                 warnings: Vec::new(),
+                                trust: Default::default(),
+                                notices: Vec::new(),
                             })
                             .unwrap())
                         }
@@ -3392,6 +3397,8 @@ async fn gpui_connected_role_gating_admin_vs_runner_vs_non_writer_roles_and_org_
                         failed_deliveries: 0,
                         maintenance_reason: None,
                         warnings: Vec::new(),
+                        trust: Default::default(),
+                        notices: Vec::new(),
                     })
                     .unwrap()),
                     Method::MigrationPlan => Ok(serde_json::to_value(MigrationPlanView {
@@ -3743,6 +3750,8 @@ async fn gpui_project_not_initialized_preflight_init_transition_and_overview_non
                         failed_deliveries: 0,
                         maintenance_reason: None,
                         warnings: Vec::new(),
+                        trust: Default::default(),
+                        notices: Vec::new(),
                     })
                     .unwrap()),
                     Method::RunPreflight => {
@@ -4164,6 +4173,8 @@ async fn gpui_start_run_live_typing_preflight_invalidation_double_click_guard_an
                         failed_deliveries: 0,
                         maintenance_reason: None,
                         warnings: Vec::new(),
+                        trust: Default::default(),
+                        notices: Vec::new(),
                     })
                     .unwrap()),
                     Method::MigrationPlan => Ok(serde_json::to_value(MigrationPlanView {
@@ -4567,6 +4578,8 @@ async fn gpui_providers_view_decodes_and_renders_truthful_model_catalogs(cx: &mu
                         failed_deliveries: 0,
                         maintenance_reason: None,
                         warnings: Vec::new(),
+                        trust: Default::default(),
+                        notices: Vec::new(),
                     })
                     .unwrap()),
                     Method::MigrationPlan => Ok(serde_json::to_value(MigrationPlanView {
@@ -4588,6 +4601,7 @@ async fn gpui_providers_view_decodes_and_renders_truthful_model_catalogs(cx: &mu
                             loopback_ipc: false,
                             runner_models: Default::default(),
                             gateway: None,
+                            issues: Vec::new(),
                         },
                         ProviderStatusView {
                             id: "codex".to_string(),
@@ -4597,6 +4611,7 @@ async fn gpui_providers_view_decodes_and_renders_truthful_model_catalogs(cx: &mu
                             loopback_ipc: true,
                             runner_models: Default::default(),
                             gateway: None,
+                            issues: Vec::new(),
                         },
                     ])
                     .unwrap()),
@@ -4993,6 +5008,8 @@ async fn gpui_live_push_preserves_dirty_settings_draft_and_avoids_preflight_spam
                         failed_deliveries: 0,
                         maintenance_reason: None,
                         warnings: Vec::new(),
+                        trust: Default::default(),
+                        notices: Vec::new(),
                     })
                     .unwrap()),
                     Method::MigrationPlan => Ok(serde_json::to_value(MigrationPlanView {
@@ -5343,6 +5360,8 @@ async fn gpui_maintenance_recovery_clears_synthetic_start_run_and_hydrates_backg
                         failed_deliveries: 0,
                         maintenance_reason: is_maint.then(|| "schema upgrade pending".to_string()),
                         warnings: Vec::new(),
+                        trust: Default::default(),
+                        notices: Vec::new(),
                     })
                     .unwrap()),
                     Method::MigrationPlan => Ok(serde_json::to_value(MigrationPlanView {
@@ -6152,6 +6171,7 @@ fn gpui_steer_rollback_run_delete_resync_and_decision_mark_opened_hold(cx: &mut 
                                 open: true,
                                 resolved_option: None,
                                 resolved_text: None,
+                                launch_issues: Vec::new(),
                                 question: "Review plan".to_string(),
                                 menu: Vec::new(),
                                 recommendation: None,
@@ -6228,6 +6248,8 @@ fn gpui_steer_rollback_run_delete_resync_and_decision_mark_opened_hold(cx: &mut 
                         failed_deliveries: 0,
                         maintenance_reason: None,
                         warnings: Vec::new(),
+                        trust: Default::default(),
+                        notices: Vec::new(),
                     })),
                     Method::RunList => {
                         self.resync_run_list_calls.fetch_add(1, Ordering::SeqCst);
@@ -7232,6 +7254,8 @@ fn start_run_readiness_and_typed_inputs_contract(cx: &mut TestAppContext) {
                         failed_deliveries: 0,
                         maintenance_reason: None,
                         warnings: Vec::new(),
+                        trust: Default::default(),
+                        notices: Vec::new(),
                     })
                     .unwrap()),
                     Method::MigrationPlan => Ok(serde_json::to_value(MigrationPlanView {
@@ -7878,6 +7902,8 @@ fn providers_view_renders_gateway_metadata_and_gateway_unavailable_preflight(
                         failed_deliveries: 0,
                         maintenance_reason: None,
                         warnings: Vec::new(),
+                        trust: Default::default(),
+                        notices: Vec::new(),
                     })
                     .unwrap()),
                     Method::MigrationPlan => Ok(serde_json::to_value(MigrationPlanView {
@@ -7903,8 +7929,8 @@ fn providers_view_renders_gateway_metadata_and_gateway_unavailable_preflight(
                                 origin: Some("http://127.0.0.1:18787".to_string()),
                                 access: GatewayAccess::Private,
                                 state: GatewayStatusState::Configured,
-                                detail: None,
                             }),
+                            issues: Vec::new(),
                         },
                         ProviderStatusView {
                             id: "codex-denied".to_string(),
@@ -7918,8 +7944,12 @@ fn providers_view_renders_gateway_metadata_and_gateway_unavailable_preflight(
                                 origin: None,
                                 access: GatewayAccess::Private,
                                 state: GatewayStatusState::PolicyDenied,
-                                detail: Some("forbidden by policy".to_string()),
                             }),
+                            issues: vec![yunta_protocol::views::LaunchIssueView {
+                                code: "policy_host_denied".to_string(),
+                                message: "forbidden by policy".to_string(),
+                                fix: "ask an administrator".to_string(),
+                            }],
                         },
                     ])
                     .unwrap()),
@@ -8047,4 +8077,468 @@ fn providers_view_renders_gateway_metadata_and_gateway_unavailable_preflight(
             |i| matches!(&i.kind, PreflightIssueKind::GatewayUnavailable { provider } if provider == "claude-corp")
         )));
     });
+}
+
+#[gpui::test]
+fn providers_view_shows_issues_runs_the_probe_and_paints_its_typed_answer(cx: &mut TestAppContext) {
+    use std::sync::Mutex;
+    use surco_tokens::Tone;
+    use yunta_desktop::views::factory_views::provider_probe_rows;
+    use yunta_desktop::workspace::{FactorySection, ProviderProbe};
+    use yunta_domain::config::LoadsPolicy;
+    use yunta_domain::launch::LaunchPart;
+    use yunta_protocol::error::ErrorCode;
+    use yunta_protocol::methods::{
+        ProbeCli, ProbePlan, ProbePlanLine, ProbeStep, ProbeStepKind, ProbeStepState,
+        ProviderProbeResult, Role,
+    };
+    use yunta_protocol::views::{
+        DaemonStatusView, LaunchIssueView, MigrationPlanView, ProviderStatusView,
+    };
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let probe_params: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let route_issue = LaunchIssueView {
+        code: "machine_base_url_undeclared".into(),
+        message: "http://127.0.0.1:18787 is not declared".into(),
+        fix: "providers.claude.gateway: { url: http://127.0.0.1:18787, access: private }".into(),
+    };
+    let answer = ProviderProbeResult {
+        provider: "claude".into(),
+        cli: ProbeCli {
+            name: "claude".into(),
+            version: Some("2.1.352".into()),
+            path: Some("/usr/local/bin/claude".into()),
+        },
+        machine: None,
+        plan: ProbePlan {
+            loads: LoadsPolicy::Run,
+            lines: vec![
+                ProbePlanLine {
+                    part: LaunchPart::Home,
+                    text: "built for the conversation".into(),
+                    detail: None,
+                    problem: None,
+                },
+                ProbePlanLine {
+                    part: LaunchPart::Route,
+                    text: route_issue.message.clone(),
+                    detail: None,
+                    problem: Some(route_issue.clone()),
+                },
+            ],
+        },
+        proof: vec![ProbeStep {
+            step: ProbeStepKind::Starts,
+            state: ProbeStepState::Passed,
+            text: "starts inside the sandbox".into(),
+            seen: Vec::new(),
+            fix: None,
+        }],
+        problems: 1,
+        verdict: "Not ready: 1 problem.".into(),
+    };
+
+    struct ProbeTransport {
+        notify: Arc<tokio::sync::Notify>,
+        probe_params: Arc<Mutex<Vec<Value>>>,
+        issue: LaunchIssueView,
+        answer: ProviderProbeResult,
+    }
+
+    impl DesktopTransport for ProbeTransport {
+        fn connected_role(&self) -> Option<Role> {
+            Some(Role::Admin)
+        }
+
+        fn invoke<'a>(
+            &'a self,
+            method: Method,
+            params: Value,
+        ) -> futures_util::future::BoxFuture<'a, Result<Value, ProtocolError>> {
+            let notify = Arc::clone(&self.notify);
+            Box::pin(async move {
+                notify.notify_waiters();
+                match method {
+                    Method::DaemonStatus => Ok(serde_json::to_value(DaemonStatusView {
+                        version: "0.1.0".into(),
+                        uptime_secs: 10,
+                        sandbox_backend: "seatbelt".into(),
+                        live_runs: 0,
+                        waiting_runs: 0,
+                        socket_path: "/tmp/probe.sock".into(),
+                        build_id: None,
+                        exe_path: None,
+                        exe_fingerprint: None,
+                        instance_id: None,
+                        active_clients: 1,
+                        failed_deliveries: 0,
+                        maintenance_reason: None,
+                        warnings: Vec::new(),
+                        trust: Default::default(),
+                        notices: Vec::new(),
+                    })
+                    .unwrap()),
+                    Method::MigrationPlan => Ok(serde_json::to_value(MigrationPlanView {
+                        ready: true,
+                        maintenance_mode: false,
+                        schema_version: 7,
+                        supported_schema_version: 7,
+                        projection_version: 1,
+                        supported_projection_version: 1,
+                        items: Vec::new(),
+                    })
+                    .unwrap()),
+                    Method::ProviderStatus => Ok(serde_json::to_value(vec![
+                        ProviderStatusView {
+                            id: "claude".into(),
+                            binary: "claude".into(),
+                            available: true,
+                            hosts: vec!["api.anthropic.com".into()],
+                            loopback_ipc: false,
+                            runner_models: Default::default(),
+                            gateway: None,
+                            issues: vec![self.issue.clone()],
+                        },
+                        ProviderStatusView {
+                            id: "codex".into(),
+                            binary: "codex".into(),
+                            available: true,
+                            hosts: vec!["api.openai.com".into()],
+                            loopback_ipc: false,
+                            runner_models: Default::default(),
+                            gateway: None,
+                            issues: Vec::new(),
+                        },
+                    ])
+                    .unwrap()),
+                    Method::ProviderModels => Ok(json!([])),
+                    Method::ProviderProbe => {
+                        self.probe_params.lock().unwrap().push(params.clone());
+                        if params["provider"] == "claude" {
+                            Ok(serde_json::to_value(&self.answer).unwrap())
+                        } else {
+                            Err(ProtocolError::new(
+                                ErrorCode::Forbidden,
+                                Some("role"),
+                                "ask an admin to probe",
+                            ))
+                        }
+                    }
+                    Method::WorkflowList
+                    | Method::RunList
+                    | Method::ProjectList
+                    | Method::DecisionList => Ok(json!({ "items": [], "next_cursor": null })),
+                    _ => Ok(json!({ "ok": true })),
+                }
+            })
+        }
+    }
+
+    let transport = Arc::new(ProbeTransport {
+        notify: Arc::clone(&notify),
+        probe_params: Arc::clone(&probe_params),
+        issue: route_issue.clone(),
+        answer: answer.clone(),
+    });
+    let live_opt = DaemonOption {
+        id: "local:/tmp/probe.sock".to_string(),
+        label: "local".to_string(),
+        is_remote: false,
+        is_preview: false,
+    };
+    let (store, connection) = cx.update(|cx| {
+        let store = cx.new(|_| {
+            DesktopStore::new(
+                live_opt.clone(),
+                vec![live_opt],
+                PersistedWorkspaceGeometry::default(),
+                None,
+            )
+        });
+        let conn =
+            cx.new(|cx| DaemonConnection::new(transport, rt.handle().clone(), store.clone(), cx));
+        (store, conn)
+    });
+    let main_handle =
+        cx.add_window(|window, cx| MainWindow::new(store.clone(), connection.clone(), window, cx));
+    let mut main_cx = VisualTestContext::from_window(main_handle.into(), cx);
+    let wait_until =
+        |main_cx: &mut VisualTestContext, cond: &dyn Fn(&DesktopStore) -> bool, label: &str| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                main_cx.run_until_parked();
+                if store.read_with(main_cx, |s, _| cond(s)) {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "timed out waiting for {label}");
+                let n = Arc::clone(&notify);
+                let _ = rt.block_on(async move {
+                    tokio::time::timeout(Duration::from_millis(25), n.notified()).await
+                });
+            }
+        };
+
+    wait_until(
+        &mut main_cx,
+        &|s| s.connected_role == Some(Role::Admin),
+        "initial connection",
+    );
+    store.update(&mut main_cx, |s, cx| {
+        s.open_factory_tab(FactorySection::Providers);
+        cx.notify();
+    });
+    connection.update(&mut main_cx, |c, cx| c.load_providers(cx));
+    wait_until(
+        &mut main_cx,
+        &|s| s.providers.len() == 2,
+        "providers loaded",
+    );
+    store.read_with(&main_cx, |s, _| {
+        assert_eq!(s.providers[0].issues, vec![route_issue.clone()]);
+        assert!(
+            s.provider_probes.is_empty(),
+            "no probe runs before it is asked"
+        );
+    });
+
+    connection.update(&mut main_cx, |c, cx| {
+        c.probe_provider("claude".into(), cx);
+        c.probe_provider("codex".into(), cx);
+    });
+    store.read_with(&main_cx, |s, _| {
+        assert_eq!(
+            s.provider_probes.get("claude"),
+            Some(&ProviderProbe::Running)
+        );
+    });
+    wait_until(
+        &mut main_cx,
+        &|s| {
+            s.provider_probes
+                .values()
+                .all(|p| !matches!(p, ProviderProbe::Running))
+        },
+        "probe answers",
+    );
+    store.read_with(&main_cx, |s, _| {
+        assert_eq!(
+            s.provider_probes.get("claude"),
+            Some(&ProviderProbe::Answered(Box::new(answer.clone())))
+        );
+        assert_eq!(
+            s.provider_probes.get("codex"),
+            Some(&ProviderProbe::Failed("ask an admin to probe".into()))
+        );
+    });
+    let sent = probe_params.lock().unwrap().clone();
+    assert_eq!(
+        sent,
+        vec![
+            json!({ "provider": "claude" }),
+            json!({ "provider": "codex" })
+        ],
+        "the probe sends no turn and no loads override"
+    );
+    assert_eq!(
+        provider_probe_rows(&answer),
+        vec![
+            ("claude  2.1.352  /usr/local/bin/claude".to_string(), Tone::Strong),
+            ("Plan (loads: run)".to_string(), Tone::Strong),
+            ("  home        built for the conversation".to_string(), Tone::Default),
+            (
+                "  route       \u{2715} http://127.0.0.1:18787 is not declared".to_string(),
+                Tone::Danger
+            ),
+            (
+                "              fix: providers.claude.gateway: { url: http://127.0.0.1:18787, access: private }"
+                    .to_string(),
+                Tone::Muted
+            ),
+            ("Proof".to_string(), Tone::Strong),
+            ("  \u{2713} starts inside the sandbox".to_string(), Tone::Success),
+            ("Not ready: 1 problem.".to_string(), Tone::Danger),
+        ]
+    );
+    // A full layout and paint with the answer, the failure and the issue on the cards.
+    main_cx.run_until_parked();
+}
+
+/// The daemon's section says each warning and the state of the daemon's trust store: the
+/// missing store with its fix, and the note for a bundle on a machine with no system roots.
+///
+/// Reached by: `crates/protocol/src/views.rs`, `crates/engine/src/trust.rs`
+#[gpui::test]
+fn daemon_section_says_each_warning_and_the_trust_store_state(cx: &mut TestAppContext) {
+    use surco_tokens::Tone;
+    use yunta_desktop::views::factory_views::daemon_notice_rows;
+    use yunta_desktop::workspace::FactorySection;
+    use yunta_protocol::methods::Role;
+    use yunta_protocol::views::{
+        daemon_notices, DaemonStatusView, DaemonTrustView, LaunchIssueView, MigrationPlanView,
+    };
+
+    let warnings = vec!["the event log is 2 GiB".to_string()];
+    let trust = DaemonTrustView {
+        missing: Some(LaunchIssueView {
+            code: "ca_bundle_unreadable".into(),
+            message: "`network.ca_bundle` names a file that cannot be read".into(),
+            fix: "point `network.ca_bundle` at a readable PEM file".into(),
+        }),
+        bundle_without_system_roots: false,
+    };
+    let status = DaemonStatusView {
+        version: "0.1.0".into(),
+        uptime_secs: 10,
+        sandbox_backend: "seatbelt".into(),
+        live_runs: 0,
+        waiting_runs: 0,
+        socket_path: "/tmp/trust.sock".into(),
+        build_id: None,
+        exe_path: None,
+        exe_fingerprint: None,
+        instance_id: None,
+        active_clients: 1,
+        failed_deliveries: 0,
+        maintenance_reason: None,
+        notices: daemon_notices(&warnings, &trust),
+        warnings,
+        trust,
+    };
+
+    struct StatusTransport {
+        notify: Arc<tokio::sync::Notify>,
+        status: DaemonStatusView,
+    }
+
+    impl DesktopTransport for StatusTransport {
+        fn connected_role(&self) -> Option<Role> {
+            Some(Role::Admin)
+        }
+
+        fn invoke<'a>(
+            &'a self,
+            method: Method,
+            _params: Value,
+        ) -> futures_util::future::BoxFuture<'a, Result<Value, ProtocolError>> {
+            let notify = Arc::clone(&self.notify);
+            Box::pin(async move {
+                notify.notify_waiters();
+                match method {
+                    Method::DaemonStatus => Ok(serde_json::to_value(&self.status).unwrap()),
+                    Method::MigrationPlan => Ok(serde_json::to_value(MigrationPlanView {
+                        ready: true,
+                        maintenance_mode: false,
+                        schema_version: 7,
+                        supported_schema_version: 7,
+                        projection_version: 1,
+                        supported_projection_version: 1,
+                        items: Vec::new(),
+                    })
+                    .unwrap()),
+                    Method::WorkflowList
+                    | Method::RunList
+                    | Method::ProjectList
+                    | Method::DecisionList => Ok(json!({ "items": [], "next_cursor": null })),
+                    _ => Ok(json!({ "ok": true })),
+                }
+            })
+        }
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let transport = Arc::new(StatusTransport {
+        notify: Arc::clone(&notify),
+        status: status.clone(),
+    });
+    let live_opt = DaemonOption {
+        id: "local:/tmp/trust.sock".to_string(),
+        label: "local".to_string(),
+        is_remote: false,
+        is_preview: false,
+    };
+    let (store, connection) = cx.update(|cx| {
+        let store = cx.new(|_| {
+            DesktopStore::new(
+                live_opt.clone(),
+                vec![live_opt],
+                PersistedWorkspaceGeometry::default(),
+                None,
+            )
+        });
+        let conn =
+            cx.new(|cx| DaemonConnection::new(transport, rt.handle().clone(), store.clone(), cx));
+        (store, conn)
+    });
+    let main_handle =
+        cx.add_window(|window, cx| MainWindow::new(store.clone(), connection.clone(), window, cx));
+    let mut main_cx = VisualTestContext::from_window(main_handle.into(), cx);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        main_cx.run_until_parked();
+        if store.read_with(&main_cx, |s, _| s.daemon_status.is_some()) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for the daemon status"
+        );
+        let n = Arc::clone(&notify);
+        let _ = rt.block_on(async move {
+            tokio::time::timeout(Duration::from_millis(25), n.notified()).await
+        });
+    }
+    store.read_with(&main_cx, |s, _| {
+        assert_eq!(
+            s.daemon_status.as_ref().map(|d| &d.trust),
+            Some(&status.trust)
+        );
+    });
+    store.update(&mut main_cx, |s, cx| {
+        s.open_factory_tab(FactorySection::Migrations);
+        cx.notify();
+    });
+    assert_eq!(
+        daemon_notice_rows(&status),
+        vec![
+            ("Warning: the event log is 2 GiB".to_string(), Tone::Warning),
+            (
+                "The daemon has no trust store for its own HTTP clients: `network.ca_bundle` names a file that cannot be read"
+                    .to_string(),
+                Tone::Danger
+            ),
+            (
+                "  fix: point `network.ca_bundle` at a readable PEM file".to_string(),
+                Tone::Muted
+            ),
+        ]
+    );
+    let bundle_alone_trust = DaemonTrustView {
+        missing: None,
+        bundle_without_system_roots: true,
+    };
+    let bundle_alone = DaemonStatusView {
+        warnings: Vec::new(),
+        notices: daemon_notices(&[], &bundle_alone_trust),
+        trust: bundle_alone_trust,
+        ..status.clone()
+    };
+    assert_eq!(
+        daemon_notice_rows(&bundle_alone),
+        vec![(
+            "`network.ca_bundle` is set and this machine has no system roots file: a launched tool that replaces its own roots trusts the bundle alone."
+                .to_string(),
+            Tone::Info
+        )]
+    );
+    // A full layout and paint of the section with the daemon's notices.
+    main_cx.run_until_parked();
 }

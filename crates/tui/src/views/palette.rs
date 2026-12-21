@@ -294,7 +294,8 @@ fn contextual_keymap_entries(screen: ScreenId) -> Vec<(&'static str, &'static st
         ScreenId::Providers => {
             rows.extend([
                 ("j / k", "Select provider"),
-                ("J / K / PgUp/Dn", "Scroll discovered model catalog"),
+                ("J / K / PgUp/Dn", "Scroll the provider's detail"),
+                ("p", "Probe how the provider would launch; sends no turn"),
                 ("r", "Refresh provider status and model catalogs"),
                 ("q / Esc", "Back to Runs"),
             ]);

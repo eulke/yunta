@@ -1745,7 +1745,7 @@ fn persisted_events_config_and_receipts_ignore_unknown_json_fields() {
             provider: ProviderId::parse("claude").unwrap(),
             model: "sonnet".to_string(),
             sandbox: "seatbelt".to_string(),
-            gateway: None,
+            launch: yunta_domain::launch::SessionLaunch::example(),
         }],
         tokens: TokenTotals {
             uncached_input: 100,

@@ -4752,6 +4752,15 @@ fn apply_event_to_projections(tx: &Connection, event: &Event) -> Result<(), Stor
             )?
             .execute(params![run_id, wt, cr, seq, at_ms])?;
         }
+        // A run is confined while every session it opens runs in the OS sandbox.
+        EventBody::SessionOpened { launch, .. }
+            if launch.sandbox == yunta_domain::launch::SandboxBackend::External =>
+        {
+            tx.prepare_cached(
+                "UPDATE runs SET confined = 0, last_seq = ?2, updated_at_ms = ?3 WHERE run_id = ?1",
+            )?
+            .execute(params![run_id, seq, at_ms])?;
+        }
         other => {
             tx.prepare_cached(
                 "UPDATE runs SET last_seq = ?2, updated_at_ms = ?3 WHERE run_id = ?1",

@@ -190,6 +190,7 @@ fn open_dispatcher_with_forge(
             forge.clone(),
             clock,
             true,
+            yunta_testkit::host::host_paths(data.with_file_name("home")),
         )
         .expect("open engine"),
     );
@@ -2088,6 +2089,7 @@ runners:
             Arc::new(InMemoryForge::new()),
             Arc::new(|| Timestamp::from_millis(now_ms())),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap(),
     );

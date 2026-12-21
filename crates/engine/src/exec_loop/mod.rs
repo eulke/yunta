@@ -1,20 +1,16 @@
 //! Real execution loop modules driving `Engine::drive_run`.
 //!
 //! Shares live run spend and admission estimates (`budget`) across sessions.
-//! Splits confinement/proxy setup (`confinement`), provider gateway resolution and
-//! isolation (`gateway`), workspace/command/delivery judgment (`judge`), prompt
-//! compilation & handover (`prompt`), closing judgment (`closing`), parallel task
-//! execution (`tasks`), and core agent sessions (`session`) into cohesive units.
 
 pub(crate) mod budget;
 pub mod closing;
-pub mod codex_home;
 pub mod confinement;
 pub mod gateway;
 pub mod judge;
 pub mod prompt;
 pub mod session;
 pub mod tasks;
+pub(crate) mod witness;
 
 use std::collections::BTreeMap;
 use std::collections::{BTreeSet, VecDeque};
@@ -1283,6 +1279,8 @@ pub struct EngineRuntimeHandle {
     >,
     pub rag: Arc<crate::rag::RagBroker>,
     pub external_sandbox: bool,
+    /// The account the daemon runs as.
+    pub host_paths: yunta_sandbox::host_paths::HostPaths,
     pub remote_mode: Arc<std::sync::atomic::AtomicBool>,
     pub shutting_down: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -1327,9 +1325,14 @@ impl EngineRuntimeHandle {
             .ok()
             .and_then(|g| g.as_ref().map(|p| p.redaction_patterns.clone()))
             .unwrap_or_default();
-        let cfg = crate::engine::load_effective_config(&self.project_root, &self.person_root);
+        let cfg = crate::engine::load_effective_config(
+            &self.project_root,
+            &self.person_root,
+            &self.host_paths.home,
+        );
         let secrets = crate::engine::collect_redaction_secrets_for_config(
             &cfg,
+            &self.host_paths,
             &self.cached_resolved_secrets,
             &self.extra_redaction_secrets,
         );

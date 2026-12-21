@@ -99,8 +99,11 @@ fn init_empty_git_repo(tmp: &TempDir, name: &str) -> PathBuf {
     let repo = tmp.path().join(name);
     std::fs::create_dir_all(&repo).unwrap();
     std::fs::write(repo.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
-    let git =
-        yunta_workspace::git::HermeticGit::new(tmp.path().join(format!("git-{name}"))).unwrap();
+    let git = yunta_workspace::git::HermeticGit::new(
+        tmp.path().join(format!("git-{name}")),
+        &yunta_testkit::host::path_var(),
+    )
+    .unwrap();
     git.run(&repo, &["init", "-b", "main"]).unwrap();
     git.run(&repo, &["add", "."]).unwrap();
     git.run(&repo, &["commit", "-m", "initial"]).unwrap();
@@ -142,7 +145,16 @@ async fn uninitialized_repo_preflight_start_config_check_and_dry_run_init_contra
     assert!(!repo.join(".yunta").exists());
 
     let forge = Arc::new(InMemoryForge::new());
-    let engine = Engine::open(repo.clone(), person, data, forge, fixed_clock(), true).unwrap();
+    let engine = Engine::open(
+        repo.clone(),
+        person,
+        data,
+        forge,
+        fixed_clock(),
+        true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
+    )
+    .unwrap();
     engine.set_provider_factory(ProtocolTestProvider::auto_fulfill_factory());
     let disp = Dispatcher::new(
         Arc::new(engine),
@@ -294,7 +306,7 @@ async fn corrupt_config_keeps_daemon_bootable_blocks_runs_and_redacts_remote_pat
     std::fs::write(person.join("config.yaml"), "version: 999\n").unwrap();
 
     // Daemon boot config loading stays tolerant so clients can connect and repair config.
-    let boot_cfg = load_effective_config(&repo, &person);
+    let boot_cfg = load_effective_config(&repo, &person, &tmp.path().join("home"));
     assert!(boot_cfg.run.runners.is_empty());
 
     let forge = Arc::new(InMemoryForge::new());
@@ -305,6 +317,7 @@ async fn corrupt_config_keeps_daemon_bootable_blocks_runs_and_redacts_remote_pat
         forge,
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
     engine.set_provider_factory(ProtocolTestProvider::auto_fulfill_factory());
@@ -516,6 +529,7 @@ nodes:
             forge.clone(),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap(),
     );
@@ -587,10 +601,16 @@ nodes:
     )
     .unwrap();
     assert!(!pf_fb.ok);
-    assert!(pf_fb
-        .issues
-        .iter()
-        .any(|i| matches!(&i.kind, PreflightIssueKind::PolicyDenied { .. })));
+    // The fallback's provider is refused by the launch value under the policy rule's own code.
+    assert!(
+        pf_fb.issues.iter().any(|i| matches!(
+            &i.kind,
+            PreflightIssueKind::Provider { provider, issue }
+                if provider == "codex" && issue == "policy_provider_denied"
+        )),
+        "{:?}",
+        pf_fb.issues
+    );
     let start_fb_err = call_rpc(
         &disp,
         &local_admin(),
@@ -658,7 +678,11 @@ nodes:
     .await
     .unwrap();
     // 5. `merge_queue` repair child run fails closed under `Engine.active_policy`.
-    let git = yunta_workspace::git::HermeticGit::new(tmp.path().join("git-head")).unwrap();
+    let git = yunta_workspace::git::HermeticGit::new(
+        tmp.path().join("git-head"),
+        &yunta_testkit::host::path_var(),
+    )
+    .unwrap();
     // Exercise policy on a real red check. An unavailable checkout must pause.
     let policy_config = repo.join(".yunta/config.yaml");
     let initial = std::fs::read_to_string(&policy_config).unwrap();
@@ -980,7 +1004,7 @@ impl ProviderRuntime for ModelAndResumeRecordingDriver {
                     resume: true,
                     ..CapabilitySet::default()
                 },
-                backend: yunta_sandbox::confinement::SandboxBackend::External,
+                backend: yunta_domain::launch::SandboxBackend::External,
             })
         })
     }
@@ -1025,6 +1049,7 @@ async fn async_model_resolved_updates_run_view_and_receipt_and_parked_resume_mat
             Arc::clone(&forge),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap();
         let seen_specs = Arc::new(Mutex::new(Vec::new()));
@@ -1070,7 +1095,16 @@ async fn async_model_resolved_updates_run_view_and_receipt_and_parked_resume_mat
 
         // Simulate a real daemon restart: drop the first Engine and reopen fresh from SQLite.
         drop(engine);
-        let restarted = Engine::open(repo, person, data, forge, fixed_clock(), true).unwrap();
+        let restarted = Engine::open(
+            repo,
+            person,
+            data,
+            forge,
+            fixed_clock(),
+            true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
+        )
+        .unwrap();
         restarted.set_provider_factory(make_factory());
 
         // Answer question after restart -> session must resume natively with original handle
@@ -1176,6 +1210,7 @@ commands:
         forge,
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
     let shadow = yunta_domain::config::parse_config(
@@ -1310,6 +1345,10 @@ runners:
     let local = call_rpc(&disp, &local_admin(), "provider.status", json!({}))
         .await
         .unwrap();
+    // The binary a provider names is a path only this machine may see: a remote reader gets
+    // neither it nor its arguments, while the local reader's launch issue names the path the
+    // person wrote, as the launch's refusal does.
+    assert!(!status.to_string().contains("/private/path"));
     for report in [local, status] {
         let custom = report
             .as_array()
@@ -1323,7 +1362,6 @@ runners:
         );
         assert_eq!(custom["binary"], "agent");
         assert!(!report.to_string().contains("private-argument"));
-        assert!(!report.to_string().contains("/private/path"));
     }
     let preflight = call_rpc(
         &disp,
@@ -1496,6 +1534,7 @@ async fn unreadable_config_ingestion_fail_closed_cross_layer_effort_and_missing_
             forge,
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap(),
     );
@@ -1712,8 +1751,21 @@ done
     std::fs::set_permissions(&spy_codex, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let forge = Arc::new(InMemoryForge::new());
-    let engine = Arc::new(Engine::open(repo, person, data, forge, fixed_clock(), true).unwrap());
-    engine.set_provider_search_path(format!("{}:/usr/bin:/bin", spy_bin.display()));
+    let engine = Arc::new(
+        Engine::open(
+            repo,
+            person,
+            data,
+            forge,
+            fixed_clock(),
+            true,
+            yunta_sandbox::host_paths::HostPaths {
+                path_var: format!("{}:/usr/bin:/bin", spy_bin.display()),
+                ..yunta_testkit::host::host_paths(tmp.path().join("home"))
+            },
+        )
+        .unwrap(),
+    );
     let disp = Arc::new(
         Dispatcher::new(engine, tmp.path().join("yunta.sock"), "local-admin".into()).unwrap(),
     );
@@ -1852,10 +1904,13 @@ async fn remote_viewer_four_method_matrix_leaks_zero_host_paths_person_items_or_
             forge,
             fixed_clock(),
             true,
+            yunta_sandbox::host_paths::HostPaths {
+                path_var: format!("{}:/usr/bin:/bin", spy_bin.display()),
+                ..yunta_testkit::host::host_paths(tmp.path().join("home"))
+            },
         )
         .unwrap(),
     );
-    engine.set_provider_search_path(format!("{}:/usr/bin:/bin", spy_bin.display()));
     let disp = Dispatcher::new(engine, base.join("yunta.sock"), "local-admin".into()).unwrap();
 
     // Test both:
@@ -2030,6 +2085,7 @@ nodes:
             Arc::new(InMemoryForge::new()),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap(),
     );

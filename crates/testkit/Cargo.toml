@@ -29,6 +29,10 @@ yunta-sandbox.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+yunta-engine.workspace = true
+yunta-forge.workspace = true
+yunta-protocol.workspace = true
+yunta-workspace.workspace = true
 
 [lints]
 workspace = true

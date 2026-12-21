@@ -6,9 +6,13 @@ Keep the run ID. Check `yunta status <run-id> --json` before you change anything
 | --- | --- |
 | Cannot connect locally | Check `yunta daemon status` and read the startup error. |
 | A schema blocks work | Preview migrations and back up the store before applying changes. |
-| A session fails on a symlinked protected path | Replace symlinked protected files or provider dotfiles (such as `~/.codex/config.toml` or `CLAUDE.md`) with a regular copy, or move the link outside the writable root. |
-| `yunta check --config` or preflight reports `provider_confinement_conflict` | Remove or narrow the `permissions.read.deny` rule shadowing the provider's binary, toolchain directory, or required login path, or replace any escaping symlink inside the provider's writable state directory. |
-| `yunta doctor` warns that host `~/.codex/auth.json` is read-only or stale | Yunta preserved the rotated Codex OAuth token in its daemon pool while host `~/.codex/auth.json` was read-only or symlinked. Restore write permissions on `~/.codex/auth.json` (or switch to an API key or gateway) so subsequent sessions reconcile back to the host file. |
+| The preflight, `yunta provider status`, or a failure decision reports `protected_symlink_escape` | A file the provider must not change (such as `~/.claude/settings.json`) is a symbolic link inside a directory the CLI writes, which the sandbox cannot keep read-only. Replace the link with a regular copy of the file it points to. |
+| A session fails on a symlinked protected path in the repository | Replace symlinked protected files (such as `CLAUDE.md`) with a regular copy, or move the link outside the writable root. |
+| The preflight, `yunta check --config`, or a failure decision reports `read_deny_hides_provider_path` | Remove or narrow the `permissions.read.deny` entry hiding the provider's binary, toolchain directory, or the login it uses. |
+| The preflight, `yunta provider status`, or a failure decision reports `login_file_outside_cli_home`, `login_file_hard_linked`, or `login_file_not_writable` | `~/.codex/auth.json` must be Codex's own writable file with one name, directly in `~/.codex`. Replace a link to a file elsewhere with the file itself (or link `~/.codex` as a whole), remove the file's other hard links, or make it writable by the account Yunta runs as. Or give the provider a secret in `OPENAI_API_KEY`, which links no login. |
+| The preflight, `yunta provider status`, or a failure decision reports `login_lock_not_regular` | Remove the lock the issue names (`~/.codex/auth.lock` or `~/.codex/auth.json.lock`); Codex creates it again as a regular file. |
+| The preflight, `yunta provider status`, or a failure decision reports `codex_config_unreadable` | Make `~/.codex/config.toml` a readable UTF-8 TOML file within the size Yunta reads, or remove it, which means Codex's default login store. |
+| The preflight, a provider probe, or a failure decision reports `machine_base_url_unusable` | This machine's managed settings impose a base URL Yunta cannot open. Ask the administrator to set it to an `http://` or `https://` URL with no user name, password, or query, then declare a gateway that opens it. |
 | The provider runs out of quota | Restore access or select an allowed runner, then resume. |
 | A gate waits on a reviewer | Open `yunta decide <run-id>`. Resuming does not answer a gate. |
 | Old runs occupy disk space | Preview cleanup and check what must remain available for audit. |
@@ -134,14 +138,16 @@ To export a redacted, checksummed diagnostic archive for bug reports or incident
 yunta diagnose --output /path/to/diagnose.tar.gz
 ```
 
-## Probing the session sandbox directly
+## Probing a provider's launch
 
-Verify one provider's binary, confinement, CA bundle, gateway, confined CLI startup, and offline authentication without spending tokens or mutating host state:
+See how one provider would launch on this machine and prove each step without spending tokens or changing host state:
 
 ```sh
-yunta doctor --provider codex
-yunta doctor --provider claude --loads run
+yunta provider probe codex
+yunta provider probe claude --loads person
 ```
+
+The answer names the CLI and its version, what this machine's managed settings impose on it, the plan part by part (home, credential, route, trust), and the proof: the CLI starts inside the sandbox, the login is found or the organization's credential helper works in the box a session gets, with the session's network, the CLI's handshake answers, and each host it reaches answers through the session's exit with a trusted certificate. Each problem and each failed step carries its fix. The command exits 0 when the provider is ready and 1 when it is not. `--turn` also sends one turn, which spends tokens. `yunta doctor` gives one line per provider and points here.
 
 Run an arbitrary command inside the exact confinement profile a project session receives:
 

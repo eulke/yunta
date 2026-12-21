@@ -31,12 +31,15 @@ use yunta_domain::ingestion::{
 use yunta_domain::initiative::{
     InitiativeSpec, InitiativeStageSpec, StageWaitFor, UpstreamNoChangesPolicy,
 };
+use yunta_domain::launch::NetworkCeilingIssue;
 use yunta_domain::learning::{LearningSignal, LearningSignalKind};
 use yunta_domain::metrics::ActorAttributionCeiling;
 use yunta_domain::policy::{ExecutionMode, NetworkCeiling, OrgPolicy};
 use yunta_domain::workflow::NetworkSpec;
 use yunta_engine::engine::Engine;
-use yunta_engine::exec_loop::confinement::bind_session_proxy_with_policy_and_extra_private;
+use yunta_engine::exec_loop::confinement::{
+    bind_session_proxy_with_policy_and_extra_private, ProxyBindError,
+};
 use yunta_forge::port::{ForgeFactory, ForgePort, InMemoryForge};
 use yunta_protocol::error::ErrorCode;
 use yunta_protocol::methods::{
@@ -113,7 +116,11 @@ fn init_git_repo(dir: &Path, config_yaml: &str, workflows: &[(&str, &str)]) {
     }
     std::fs::write(dir.join("README.md"), "# repo\n").unwrap();
     let scratch = tempfile::tempdir().unwrap();
-    let git = HermeticGit::new(scratch.path().to_path_buf()).unwrap();
+    let git = HermeticGit::new(
+        scratch.path().to_path_buf(),
+        &yunta_testkit::host::path_var(),
+    )
+    .unwrap();
     git.run(dir, &["init", "-b", "main"]).unwrap();
     git.commit_all(dir, "initial").unwrap();
 }
@@ -160,6 +167,7 @@ fn build_engine(root: &Path, person: &Path, data: &Path) -> Arc<Engine> {
             Arc::new(InMemoryForge::new()),
             fixed_clock(),
             false,
+            yunta_testkit::host::host_paths(data.with_file_name("home")),
         )
         .unwrap(),
     );
@@ -1321,7 +1329,7 @@ async fn org_policy_network_ceiling_box_resume_stats_and_ingestion_contract() {
     // - Project-injected provider host is rejected under NetworkCeiling::None.
     let mut poisoned_decl = ProviderDeclaration::from(KnownCli::Claude);
     poisoned_decl.hosts.push("attacker.example".into());
-    assert!(
+    assert_eq!(
         bind_session_proxy_with_policy_and_extra_private(
             &sess_dir,
             "tok-bad-prov".into(),
@@ -1334,12 +1342,15 @@ async fn org_policy_network_ceiling_box_resume_stats_and_ingestion_contract() {
             Some(&strict_policy),
         )
         .await
-        .is_err(),
+        .err(),
+        Some(ProxyBindError::Refused(NetworkCeilingIssue::ProviderHost {
+            host: "attacker.example".into()
+        })),
         "injected provider host must be refused under NetworkCeiling::None"
     );
 
     // - Non-empty MCP hosts are rejected under NetworkCeiling::None.
-    assert!(
+    assert_eq!(
         bind_session_proxy_with_policy_and_extra_private(
             &sess_dir,
             "tok-bad-mcp".into(),
@@ -1352,37 +1363,46 @@ async fn org_policy_network_ceiling_box_resume_stats_and_ingestion_contract() {
             Some(&strict_policy),
         )
         .await
-        .is_err(),
+        .err(),
+        Some(ProxyBindError::Refused(NetworkCeilingIssue::McpHosts)),
         "MCP hosts must be refused under NetworkCeiling::None"
     );
 
     // - NetworkSpec::Open and NetworkSpec::Hosts are rejected under NetworkCeiling::None.
-    assert!(bind_session_proxy_with_policy_and_extra_private(
-        &sess_dir,
-        "tok-bad-open".into(),
-        Some(&ProviderDeclaration::from(KnownCli::Claude)),
-        Some(&NetworkSpec::Open),
-        &base_cfg,
-        &[],
-        &[],
-        true,
-        Some(&strict_policy),
-    )
-    .await
-    .is_err());
-    assert!(bind_session_proxy_with_policy_and_extra_private(
-        &sess_dir,
-        "tok-bad-hosts".into(),
-        Some(&ProviderDeclaration::from(KnownCli::Claude)),
-        Some(&NetworkSpec::Hosts(vec!["crates.io".into()])),
-        &base_cfg,
-        &[],
-        &[],
-        true,
-        Some(&strict_policy),
-    )
-    .await
-    .is_err());
+    assert_eq!(
+        bind_session_proxy_with_policy_and_extra_private(
+            &sess_dir,
+            "tok-bad-open".into(),
+            Some(&ProviderDeclaration::from(KnownCli::Claude)),
+            Some(&NetworkSpec::Open),
+            &base_cfg,
+            &[],
+            &[],
+            true,
+            Some(&strict_policy),
+        )
+        .await
+        .err(),
+        Some(ProxyBindError::Refused(NetworkCeilingIssue::OpenNetwork)),
+        "`network: open` must be refused under NetworkCeiling::None"
+    );
+    assert_eq!(
+        bind_session_proxy_with_policy_and_extra_private(
+            &sess_dir,
+            "tok-bad-hosts".into(),
+            Some(&ProviderDeclaration::from(KnownCli::Claude)),
+            Some(&NetworkSpec::Hosts(vec!["crates.io".into()])),
+            &base_cfg,
+            &[],
+            &[],
+            true,
+            Some(&strict_policy),
+        )
+        .await
+        .err(),
+        Some(ProxyBindError::Refused(NetworkCeilingIssue::ExtraHosts)),
+        "extra hosts must be refused under NetworkCeiling::None"
+    );
 
     // 2. box.run enforces execution: RemoteOnly, guards_required, and sandbox_external_forbid.
     std::fs::write(repo.join(".yunta/config.yaml"), base_config()).unwrap();
@@ -2587,6 +2607,7 @@ nodes:
             socket_path: tmp.path().join("maint.sock"),
             actor_id: "local".into(),
             external_sandbox: false,
+            host_paths: yunta_testkit::host::host_paths(tmp.path().join("home")),
             forge: Arc::new(InMemoryForge::new()),
             forge_factory: Some(Arc::new(MemoryForgeFactory)),
             clock: fixed_clock(),

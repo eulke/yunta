@@ -90,6 +90,10 @@ pub(crate) fn measure(root: &Path) -> Result<BTreeMap<String, usize>, String> {
         boundaries::http_client_outside_owner(root)?,
     );
     counts.insert(
+        "home_lookup_outside_owner".to_string(),
+        boundaries::home_lookup_outside_owner(root)?,
+    );
+    counts.insert(
         "ui_names_run_state".to_string(),
         boundaries::ui_names_run_state(root)?,
     );

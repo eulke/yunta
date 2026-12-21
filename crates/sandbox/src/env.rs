@@ -6,13 +6,15 @@
 //! secrets. The launcher binds operator cache directories at process creation.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use regex::{Regex, RegexSet};
 use yunta_domain::config::SecretSource;
 
 use crate::confinement::ProxyEndpoint;
+use crate::host_paths::HostPaths;
+use crate::process::ProcessMark;
 
 /// Fixed safe base environment variables copied or synthesized for every session.
 const BASE_VARS: &[&str] = &["HOME", "USER", "LOGNAME", "SHELL", "LANG", "TERM"];
@@ -102,7 +104,7 @@ pub(crate) fn allows_cache_binding(name: &str) -> bool {
 }
 
 /// Inputs used to construct a clean from-scratch session environment.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SessionEnvSpec<'a> {
     pub home: &'a Path,
     pub tmpdir: &'a Path,
@@ -110,7 +112,7 @@ pub struct SessionEnvSpec<'a> {
     pub path_var: &'a str,
     pub user: &'a str,
     pub shell: &'a str,
-    pub session_mark: &'a str,
+    pub process_mark: &'a ProcessMark,
     pub step_id: Option<&'a str>,
     pub pass_vars: &'a BTreeMap<String, String>,
     pub provider_env: &'a BTreeMap<String, String>,
@@ -223,7 +225,7 @@ pub fn build_session_env(spec: &SessionEnvSpec<'_>) -> BTreeMap<String, String> 
     }
 
     // Process-group sweep marks and step identity.
-    env.insert("YUNTA_SESSION".to_string(), spec.session_mark.to_string());
+    env.insert("YUNTA_SESSION".to_string(), spec.process_mark.to_string());
     if let Some(step) = spec.step_id {
         env.insert("YUNTA_STEP".to_string(), step.to_string());
     } else {
@@ -555,10 +557,14 @@ fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
     idx
 }
 
-/// Resolves a declared [`SecretSource`] (`env`, `file`, or `exec`) outside the box.
+/// Resolves a declared [`SecretSource`] (`env`, `file`, or `exec`) outside the box; a `file`
+/// path's leading `~` is the home of `host_paths`.
 ///
 /// Trims trailing newlines from file and command outputs so tokens carry no accidental line breaks.
-pub fn resolve_secret_source(source: &SecretSource) -> Result<String, String> {
+pub fn resolve_secret_source(
+    source: &SecretSource,
+    host_paths: &HostPaths,
+) -> Result<String, String> {
     match source {
         SecretSource::Env(var) => std::env::var(var)
             .ok()
@@ -566,7 +572,7 @@ pub fn resolve_secret_source(source: &SecretSource) -> Result<String, String> {
             .filter(|v| !v.is_empty())
             .ok_or_else(|| format!("environment variable `{var}` is unset or empty")),
         SecretSource::File(raw_path) => {
-            let expanded = expand_tilde(raw_path);
+            let expanded = host_paths.expand_tilde(raw_path);
             let content = std::fs::read_to_string(&expanded)
                 .map_err(|e| format!("cannot read secret file `{}`: {e}", expanded.display()))?;
             let val = content.trim().to_string();
@@ -611,7 +617,7 @@ const EXEC_SOURCE_STDERR_CHUNK_BYTES: usize = 1024;
 /// Resolves a host-side [`SecretSource`] (`env`, `file`, or `exec`) asynchronously with strict
 /// timeout and byte limits, without leaking `stdout` in error messages.
 ///
-/// - `File` expands `~/` via `expand_tilde`, opens with `O_NONBLOCK` on Unix (following
+/// - `File` expands `~/` against the home of `host_paths`, opens with `O_NONBLOCK` on Unix (following
 ///   Kubernetes Secret and dotfile symlinks while rejecting FIFOs without blocking), verifies
 ///   a regular file, and enforces `max_bytes`.
 /// - `Exec` spawns `tokio::process::Command` with `kill_on_drop(true)`, reads `stdout` bounded
@@ -619,6 +625,7 @@ const EXEC_SOURCE_STDERR_CHUNK_BYTES: usize = 1024;
 ///   retaining at most `MAX_EXEC_SOURCE_STDERR_BYTES`.
 pub async fn resolve_source_bounded_async(
     source: &SecretSource,
+    host_paths: &HostPaths,
     timeout: std::time::Duration,
     max_bytes: usize,
 ) -> Result<String, String> {
@@ -638,7 +645,7 @@ pub async fn resolve_source_bounded_async(
             Ok(trimmed)
         }
         SecretSource::File(path) => {
-            let expanded = expand_tilde(path);
+            let expanded = host_paths.expand_tilde(path);
             let display_path = expanded.display().to_string();
             let fut = tokio::task::spawn_blocking(move || {
                 read_bounded_regular_file(&expanded, max_bytes)
@@ -812,13 +819,6 @@ fn read_bounded_regular_file(path: &Path, max_bytes: usize) -> Result<String, St
     Ok(val)
 }
 
-fn expand_tilde(raw: &str) -> PathBuf {
-    let expanded = shellexpand::tilde_with_context(raw, || {
-        directories::BaseDirs::new().and_then(|dirs| dirs.home_dir().to_str().map(str::to_owned))
-    });
-    PathBuf::from(expanded.as_ref())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -842,7 +842,7 @@ mod tests {
             path_var: "/usr/bin:/bin",
             user: "alice",
             shell: "/bin/sh",
-            session_mark: "sess-1",
+            process_mark: &ProcessMark::new(Path::new("/tmp/data"), "sess-1"),
             step_id: Some("plan@1:turn:1"),
             pass_vars: &pass,
             provider_env: &BTreeMap::new(),
@@ -969,6 +969,7 @@ mod tests {
             port: 4321,
             token: "tok-box".to_string(),
         };
+        let mark = ProcessMark::new(Path::new("/tmp/data"), "real-session");
         let env = build_session_env(&SessionEnvSpec {
             home: &PathBuf::from("/tmp/session-home"),
             tmpdir: &PathBuf::from("/tmp/session-tmp"),
@@ -976,7 +977,7 @@ mod tests {
             path_var: "/usr/bin:/bin",
             user: "yunta",
             shell: "/bin/sh",
-            session_mark: "real-session",
+            process_mark: &mark,
             step_id: Some("step-1"),
             pass_vars: &BTreeMap::new(),
             provider_env: &provider_env,
@@ -1003,7 +1004,7 @@ mod tests {
         );
         assert_eq!(
             env.get("YUNTA_SESSION").map(String::as_str),
-            Some("real-session")
+            Some(mark.as_str())
         );
         assert!(!env.contains_key("NO_PROXY"));
         assert!(!env.contains_key("no_proxy"));
@@ -1065,10 +1066,17 @@ mod tests {
         use std::time::Duration;
 
         let tmp = tempfile::tempdir().unwrap();
+        let host_paths = HostPaths {
+            home: tmp.path().to_path_buf(),
+            path_var: String::new(),
+            system_root: tmp.path().join("system-root"),
+            administrator_uid: 0,
+        };
         let real = tmp.path().join("secret.txt");
         std::fs::write(&real, "  https://gw.corp.internal:8443 \n").unwrap();
         let resolved = resolve_source_bounded_async(
-            &SecretSource::File(real.to_string_lossy().into_owned()),
+            &SecretSource::File("~/secret.txt".to_string()),
+            &host_paths,
             Duration::from_secs(2),
             128,
         )
@@ -1083,6 +1091,7 @@ mod tests {
             std::os::unix::fs::symlink(&real, &link).unwrap();
             let sym_val = resolve_source_bounded_async(
                 &SecretSource::File(link.to_string_lossy().into_owned()),
+                &host_paths,
                 Duration::from_secs(2),
                 128,
             )
@@ -1096,6 +1105,7 @@ mod tests {
         std::fs::write(&big, "x".repeat(256)).unwrap();
         assert!(resolve_source_bounded_async(
             &SecretSource::File(big.to_string_lossy().into_owned()),
+            &host_paths,
             Duration::from_secs(2),
             64,
         )
@@ -1112,6 +1122,7 @@ mod tests {
                     "-c".into(),
                     "import sys; sys.stderr.write('e'*70000); sys.stderr.flush(); sys.stdout.write('ok-val\\n')".into(),
                 ]),
+                &host_paths,
                 Duration::from_secs(5),
                 128,
             )
@@ -1127,6 +1138,7 @@ mod tests {
                     "import sys; sys.stdout.write('SECRET_MARKER_' + 'a'*500); sys.stdout.flush()"
                         .into(),
                 ]),
+                &host_paths,
                 Duration::from_secs(5),
                 64,
             )
@@ -1142,6 +1154,7 @@ mod tests {
                     "-c".into(),
                     "import sys; sys.stdout.write('TOP_SECRET_VAL'); sys.stderr.write('boom'); sys.exit(3)".into(),
                 ]),
+                &host_paths,
                 Duration::from_secs(5),
                 128,
             )
@@ -1155,6 +1168,7 @@ mod tests {
             nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
             let fifo_err = resolve_source_bounded_async(
                 &SecretSource::File(fifo.to_string_lossy().into_owned()),
+                &host_paths,
                 Duration::from_secs(2),
                 128,
             )
@@ -1205,7 +1219,7 @@ mod tests {
             path_var: "/usr/bin:/bin",
             user: "tester",
             shell: "/bin/sh",
-            session_mark: "sess-1",
+            process_mark: &ProcessMark::new(Path::new("/tmp/data"), "sess-1"),
             step_id: None,
             pass_vars: &pass_vars,
             provider_env: &provider_env,

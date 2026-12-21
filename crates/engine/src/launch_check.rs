@@ -1,0 +1,327 @@
+//! What stops a provider launch, said before one starts. The preflight, `config.check` and
+//! `provider.status` ask the launch value the request a session builds ([`LaunchCheck`]: the CLI
+//! writing its state, the active policy, the loopback ports a new run refuses, the built-in
+//! gateway, the CA bundle every launch trusts, this machine's sandbox) and report each issue it
+//! returns with the issue's own code, message and fix. None of them judges a provider, or loads
+//! the trust store, its own way, so a check and the launch that follows say the same thing, and
+//! a rule added to the value reaches all three. Of those issues `config.check` reports the ones a
+//! person fixes by editing a configuration layer ([`LaunchCheck::configuration_issues`]): a
+//! configuration that is right passes on a machine with no CLI installed and no login, and what
+//! that machine lacks is the preflight's and `provider.status`'s to say.
+//!
+//! A gateway URL that a host variable, file or command prints is read only by a launch and by
+//! the preflight's gateway step ([`LaunchCheck::unreachable_gateway`]), and only after every check
+//! of its launch passes; `config.check` and `provider.status` never run a host source.
+
+use std::collections::BTreeSet;
+use std::collections::VecDeque;
+use std::time::Duration;
+
+use yunta_domain::config::{Config, KnownCli, LoadsPolicy, ProviderLookupError};
+use yunta_domain::id::{ProviderId, RunnerName};
+use yunta_domain::launch::{LaunchIssue, ProviderIssue, SandboxBackend, TrustStoreIssue};
+use yunta_domain::policy::OrgPolicy;
+use yunta_domain::workflow::{NodeKind, Workflow};
+use yunta_providers::launch::{
+    check_provider, check_provider_network, resolve_provider, resolve_provider_network,
+    BuiltinGateway, CheckedNetwork, ProviderRequest, ResolvedNetwork, ResolvedProviderGateway,
+    StateAccess,
+};
+use yunta_sandbox::ca_bundle::CaBundle;
+
+use crate::engine::Engine;
+use crate::exec_loop::gateway::{read_gateway_source, PREFLIGHT_LOOPBACK_PROBE_TIMEOUT_MS};
+
+/// The launch value's view of one machine and one configuration, as a session of a new run
+/// would ask it.
+/// Not a launch: nothing is written or started, and only [`Self::unreachable_gateway`] reads a
+/// host source.
+pub struct LaunchCheck<'a> {
+    engine: &'a Engine,
+    config: &'a Config,
+    policy: Option<OrgPolicy>,
+    ca_bundle: CaBundle,
+    /// Why the CA bundle `config` names does not load; every launch is refused with it.
+    trust_store: Option<TrustStoreIssue>,
+    denied_loopback_ports: Vec<u16>,
+    builtin_gateway: Option<BuiltinGateway>,
+    remote: bool,
+}
+
+impl<'a> LaunchCheck<'a> {
+    /// The checks `engine` would run for a session under `config`, for a `remote` reader or a
+    /// local one. A CA bundle that does not load is one of every launch's issues; the rest of a
+    /// launch is checked as if it held no extra roots.
+    #[must_use]
+    pub fn new(engine: &'a Engine, config: &'a Config, remote: bool) -> Self {
+        let (ca_bundle, trust_store) = match crate::trust::load_ca_bundle(
+            &config.host,
+            engine.host_paths(),
+            engine.data_dir(),
+            &[engine.project_root()],
+        ) {
+            Ok(bundle) => (bundle, None),
+            Err(issue) => (CaBundle::default(), Some(issue)),
+        };
+        Self {
+            engine,
+            config,
+            policy: engine.active_policy(),
+            ca_bundle,
+            trust_store,
+            denied_loopback_ports: engine.all_denied_loopback_ports(),
+            builtin_gateway: engine.builtin_gateway(),
+            remote,
+        }
+    }
+
+    /// The request a session of `provider` under `loads` builds; `None` on a platform with no
+    /// sandbox, where every launch is refused before its provider is looked at.
+    fn request<'s>(
+        &'s self,
+        provider: &'s ProviderId,
+        loads: LoadsPolicy,
+    ) -> Option<ProviderRequest<'s>> {
+        let backend = SandboxBackend::on_host(self.engine.is_external_sandbox())?;
+        Some(ProviderRequest {
+            provider,
+            config: self.config,
+            loads,
+            state_access: StateAccess::ReadWrite,
+            host_paths: self.engine.host_paths(),
+            data_dir: self.engine.data_dir(),
+            backend,
+            remote: self.remote,
+            policy: self.policy.as_ref(),
+            denied_loopback_ports: &self.denied_loopback_ports,
+            builtin_gateway: self.builtin_gateway.as_ref(),
+            ca_bundle: self.ca_bundle.clone(),
+        })
+    }
+
+    /// Every issue that stops a session launching `provider` under `loads`: the trust store's
+    /// when the CA bundle does not load, then [`check_provider`]'s, then, when the gateway URL
+    /// needs no host source, the checks [`resolve_provider`] runs on the URL.
+    #[must_use]
+    pub fn issues(&self, provider: &ProviderId, loads: LoadsPolicy) -> Vec<LaunchIssue> {
+        let Some(request) = self.request(provider, loads) else {
+            return Vec::new();
+        };
+        let provider_issues = match check_provider(&request) {
+            Err(issues) => issues,
+            Ok(Some(_)) => Vec::new(),
+            Ok(None) => resolve_provider(&request, None).err().unwrap_or_default(),
+        };
+        self.trust_store
+            .iter()
+            .cloned()
+            .map(LaunchIssue::from)
+            .chain(provider_issues.into_iter().map(LaunchIssue::from))
+            .collect()
+    }
+
+    /// The issues of [`Self::issues`] a configuration check reports: those a person fixes by
+    /// editing a configuration layer. What the machine lacks (the CLI's binary, a login) stays
+    /// with the preflight and `provider.status`, so a configuration that is right passes on a
+    /// machine that is not set up yet.
+    #[must_use]
+    pub fn configuration_issues(
+        &self,
+        provider: &ProviderId,
+        loads: LoadsPolicy,
+    ) -> Vec<LaunchIssue> {
+        self.issues(provider, loads)
+            .into_iter()
+            .filter(LaunchIssue::fixed_in_configuration)
+            .collect()
+    }
+
+    /// The trust store's issue alone, for a check that launches no provider but runs commands
+    /// whose network trusts the same CA bundle.
+    #[must_use]
+    pub fn trust_store_issue(&self) -> Option<LaunchIssue> {
+        self.trust_store.clone().map(LaunchIssue::from)
+    }
+
+    /// The network of a session of `provider` under `loads` alone ([`check_provider_network`]):
+    /// the hosts it opens and how it finds its gateway.
+    ///
+    /// # Errors
+    ///
+    /// Every issue of the provider's network; none on a platform with no sandbox.
+    pub fn network(
+        &self,
+        provider: &ProviderId,
+        loads: LoadsPolicy,
+    ) -> Result<CheckedNetwork, Vec<ProviderIssue>> {
+        let Some(request) = self.request(provider, loads) else {
+            return Err(Vec::new());
+        };
+        check_provider_network(&request)
+    }
+
+    /// The network of a session of `provider` under `loads` resolved, when its gateway URL needs
+    /// no host source.
+    #[must_use]
+    pub fn resolved_network(
+        &self,
+        provider: &ProviderId,
+        loads: LoadsPolicy,
+    ) -> Option<ResolvedNetwork> {
+        let request = self.request(provider, loads)?;
+        resolve_provider_network(&request, None).ok()
+    }
+
+    /// The origin of the declared loopback gateway a session of `provider` under `loads` would
+    /// dial, when nothing answers there within `PREFLIGHT_LOOPBACK_PROBE_TIMEOUT_MS`. The host
+    /// source that prints the gateway URL is read as a launch reads it, and only when every check
+    /// of the launch passes; a launch with issues is not dialed, since those issues are reported
+    /// already.
+    ///
+    /// # Errors
+    ///
+    /// The issues the gateway URL read from its host source raises.
+    pub async fn unreachable_gateway(
+        &self,
+        provider: &ProviderId,
+        loads: LoadsPolicy,
+    ) -> Result<Option<String>, Vec<ProviderIssue>> {
+        let Some(request) = self.request(provider, loads) else {
+            return Ok(None);
+        };
+        if self.trust_store.is_some() {
+            return Ok(None);
+        }
+        let Ok(source) = check_provider(&request) else {
+            return Ok(None);
+        };
+        let gateway_url = read_gateway_source(source.as_ref(), request.host_paths).await;
+        let network = resolve_provider_network(&request, gateway_url)?;
+        let Some(gateway @ ResolvedProviderGateway::Declared { url, .. }) = &network.gateway else {
+            return Ok(None);
+        };
+        let endpoint = gateway.endpoint();
+        if endpoint.loopback_targets.is_empty() {
+            return Ok(None);
+        }
+        let timeout = Duration::from_millis(PREFLIGHT_LOOPBACK_PROBE_TIMEOUT_MS);
+        for target in &endpoint.loopback_targets {
+            let dial = tokio::time::timeout(timeout, tokio::net::TcpStream::connect(*target));
+            if matches!(dial.await, Ok(Ok(_))) {
+                return Ok(None);
+            }
+        }
+        Ok(Some(url.origin.clone()))
+    }
+}
+
+/// The provider and `loads:` of every session the `reachable` workflows would start, each pair
+/// once: each agent and tasks node's runners and their fallbacks, resolved to providers as a
+/// session resolves them, under the node's `loads:`, else its workflow's, else the run's default.
+/// A runner name that is neither a configured runner nor a provider is left to the check that
+/// reports undeclared runners.
+#[must_use]
+pub fn workflow_launches(
+    reachable: &[Workflow],
+    config: &Config,
+) -> Vec<(ProviderId, LoadsPolicy)> {
+    let mut out = Vec::new();
+    for workflow in reachable {
+        for node in workflow.nodes.values() {
+            let (runners, loads): (Vec<Option<&RunnerName>>, _) = match &node.kind {
+                NodeKind::Agent(agent) => {
+                    let mut runners: Vec<Option<&RunnerName>> =
+                        agent.runners.iter().map(Some).collect();
+                    if runners.is_empty() {
+                        runners.push(agent.runner.as_ref().or(workflow.defaults.runner.as_ref()));
+                    }
+                    (runners, agent.loads)
+                }
+                NodeKind::Tasks(tasks) => (
+                    vec![tasks.runner.as_ref().or(workflow.defaults.runner.as_ref())],
+                    tasks.loads,
+                ),
+                NodeKind::Call(_)
+                | NodeKind::Command(_)
+                | NodeKind::Gate(_)
+                | NodeKind::PullRequest(_) => continue,
+            };
+            let loads = loads
+                .or(workflow.defaults.loads)
+                .unwrap_or(config.run.default_loads);
+            for runner in runners {
+                for provider in runner_providers(config, runner) {
+                    if !out.contains(&(provider.clone(), loads)) {
+                        out.push((provider, loads));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The providers a session of `runner` would try, in order: the runner's and its fallbacks',
+/// with no runner the first configured runner or, with none, the default CLI, as a session seeds
+/// it. A name that is not a configured runner counts when the host resolves it as a provider, or
+/// fails to only because several profiles bind it, which the launch value reports.
+#[must_use]
+fn runner_providers(config: &Config, runner: Option<&RunnerName>) -> Vec<ProviderId> {
+    let seed = runner
+        .cloned()
+        .or_else(|| config.run.runners.keys().next().cloned())
+        .or_else(|| RunnerName::parse(KnownCli::DEFAULT.profile().id).ok());
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut queue: VecDeque<RunnerName> = seed.into_iter().collect();
+    while let Some(name) = queue.pop_front() {
+        if !seen.insert(name.clone()) {
+            continue;
+        }
+        let provider = if let Some(rc) = config.run.runners.get(&name) {
+            queue.extend(rc.fallback.iter().cloned());
+            rc.provider.clone()
+        } else {
+            let Ok(provider) = ProviderId::parse(name.as_str()) else {
+                continue;
+            };
+            if matches!(
+                config.host.resolve_provider_config(&provider),
+                Err(ProviderLookupError::UnknownProvider(_))
+            ) {
+                continue;
+            }
+            provider
+        };
+        if !out.contains(&provider) {
+            out.push(provider);
+        }
+    }
+    out
+}
+
+/// The provider of every runner `config` declares, with their fallbacks, and every profile
+/// `providers:` declares; with no runner, the default CLI a session would seed. What
+/// `config.check` asks the launch value about.
+#[must_use]
+pub fn configured_providers(config: &Config) -> Vec<ProviderId> {
+    let mut out = Vec::new();
+    let names: Vec<Option<&RunnerName>> = if config.run.runners.is_empty() {
+        vec![None]
+    } else {
+        config.run.runners.keys().map(Some).collect()
+    };
+    for name in names {
+        for provider in runner_providers(config, name) {
+            if !out.contains(&provider) {
+                out.push(provider);
+            }
+        }
+    }
+    for provider in config.host.providers.keys() {
+        if !out.contains(provider) {
+            out.push(provider.clone());
+        }
+    }
+    out
+}

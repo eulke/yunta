@@ -18,8 +18,8 @@ use yunta_domain::document::{
     TasksDocument,
 };
 use yunta_protocol::views::{
-    DecisionMenuEntry, DecisionView, FindingView, NoteState, NoteView, PartDiffState,
-    RoundComparisonView,
+    DecisionMenuEntry, DecisionView, FindingView, LaunchIssueView, NoteState, NoteView,
+    PartDiffState, RoundComparisonView,
 };
 
 use crate::blocks::{
@@ -952,6 +952,10 @@ pub fn render_decision(view: &DecisionView) -> Document {
     ))
     .with(prose(&view.question));
 
+    if !view.launch_issues.is_empty() {
+        doc = doc.with(build_launch_issues_block(&view.launch_issues));
+    }
+
     for proposed in view
         .base_criteria
         .iter()
@@ -987,6 +991,20 @@ pub fn render_decision(view: &DecisionView) -> Document {
     }
 
     doc.with(build_decision_foot_block(view))
+}
+
+/// What stopped a launch, each issue with its fix, as the server wrote them for this reader.
+fn build_launch_issues_block(issues: &[LaunchIssueView]) -> Block {
+    let children = issues
+        .iter()
+        .map(|issue| {
+            kv_block(vec![
+                kv("issue", format!("{} ({})", issue.message, issue.code)),
+                kv("fix", &issue.fix),
+            ])
+        })
+        .collect();
+    section_toned(Tone::Warning, "launch refused", children)
 }
 
 fn build_prior_round_block(prior: &RoundComparisonView) -> Block {

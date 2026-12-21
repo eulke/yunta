@@ -1,12 +1,13 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { yuntaClient } from "../../protocol/client";
+import { YuntaRpcError, yuntaClient } from "../../protocol/client";
 import type {
   DaemonStatusView,
   InitializeResult,
   ProviderModelCatalogView,
+  ProviderProbeResult,
   ProviderStatusView,
 } from "../../protocol/generated";
 import { ProvidersPage } from "./ProvidersPage";
@@ -157,7 +158,7 @@ describe("ProvidersPage", () => {
     });
   });
 
-  it("renders provider gateway origin, access class, status pills, and diagnostic details", async () => {
+  it("renders provider gateway origin, access class, status pills, and launch issues", async () => {
     const gwProviders: ProviderStatusView[] = [
       {
         id: "claude-corp",
@@ -182,8 +183,14 @@ describe("ProvidersPage", () => {
           builtin: true,
           access: "private",
           state: "policy_denied",
-          detail: "personal private gateways are disabled by organization policy",
         },
+        issues: [
+          {
+            code: "policy_personal_private_gateway_denied",
+            message: "personal private gateways are disabled by organization policy",
+            fix: "declare the provider at organization scope",
+          },
+        ],
       },
     ];
     vi.spyOn(yuntaClient, "initialize").mockResolvedValue(INIT_OK);
@@ -214,7 +221,118 @@ describe("ProvidersPage", () => {
     expect(screen.getByText("unavailable")).toBeTruthy();
     expect(screen.queryByText("dynamic (resolved at launch)")).toBeNull();
     expect(
-      screen.getByText("personal private gateways are disabled by organization policy"),
+      screen.getByText(/personal private gateways are disabled by organization policy/),
     ).toBeTruthy();
+    expect(screen.getByText("(policy_personal_private_gateway_denied)")).toBeTruthy();
+    expect(screen.getByText("fix: declare the provider at organization scope")).toBeTruthy();
+  });
+
+  it("shows a provider's issues, runs the probe and paints its typed answer", async () => {
+    const routeIssue = {
+      code: "machine_base_url_undeclared",
+      message: "http://127.0.0.1:18787 is not declared",
+      fix: "providers.claude.gateway: { url: http://127.0.0.1:18787, access: private }",
+    };
+    const probeProviders: ProviderStatusView[] = [
+      {
+        id: "claude",
+        available: true,
+        binary: "claude",
+        loopback_ipc: false,
+        hosts: ["api.anthropic.com"],
+        issues: [routeIssue],
+      },
+      { id: "codex", available: true, binary: "codex", loopback_ipc: false, hosts: [] },
+    ];
+    const answer: ProviderProbeResult = {
+      provider: "claude",
+      cli: { name: "claude", version: "2.1.352", path: "/usr/local/bin/claude" },
+      machine: {
+        files: ["/Library/Application Support/ClaudeCode/managed-settings.json"],
+        settings: [
+          { key: "env.ANTHROPIC_BASE_URL", value: "http://127.0.0.1:18787" },
+          { key: "apiKeyHelper" },
+        ],
+        note: "Claude Code applies these above anything Yunta passes.",
+      },
+      plan: {
+        loads: "run",
+        lines: [
+          {
+            part: "home",
+            text: "your ~/.claude, personal content off",
+            detail: '--setting-sources ""',
+          },
+          { part: "route", text: routeIssue.message, problem: routeIssue },
+        ],
+      },
+      proof: [
+        { step: { kind: "starts" }, state: "passed", text: "starts inside the sandbox" },
+        {
+          step: { kind: "helper" },
+          state: "failed",
+          text: "the organization's helper fails inside the sandbox and works outside it",
+          seen: ["inside   exit 2", "outside  exit 0"],
+          fix: 'permissions.read.allow: ["~/corp"]',
+        },
+        { step: { kind: "turn" }, state: "not_run", text: "no turn sent: a step above failed" },
+      ],
+      problems: 2,
+      verdict: "Not ready: 2 problems.",
+    };
+    const probeCalls: unknown[] = [];
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(INIT_OK);
+    vi.spyOn(yuntaClient, "call").mockImplementation(async (method, params) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "provider.status") return probeProviders as never;
+      if (method === "provider.models") return [] as never;
+      if (method === "provider.probe") {
+        probeCalls.push(params);
+        if ((params as { provider: string }).provider === "claude") return answer as never;
+        throw new YuntaRpcError({ code: "forbidden", fix: "ask an admin to probe" });
+      }
+      return {} as never;
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <ProvidersPage />
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole("heading", { name: "claude" })).toBeTruthy();
+    });
+    expect(screen.getByText(/is not declared/)).toBeTruthy();
+    expect(screen.getByText(`fix: ${routeIssue.fix}`)).toBeTruthy();
+    expect(probeCalls).toEqual([]);
+
+    const [claudeProbe, codexProbe] = screen.getAllByRole("button", { name: "Probe" });
+    fireEvent.click(claudeProbe as HTMLElement);
+    fireEvent.click(codexProbe as HTMLElement);
+
+    await waitFor(() => {
+      expect(screen.getByText("Not ready: 2 problems.")).toBeTruthy();
+    });
+    expect(probeCalls).toEqual([{ provider: "claude" }, { provider: "codex" }]);
+    for (const text of [
+      "claude  2.1.352  /usr/local/bin/claude",
+      "This machine",
+      "env.ANTHROPIC_BASE_URL http://127.0.0.1:18787",
+      "apiKeyHelper set, not shown",
+      "Plan (loads: run)",
+      "\u2713 starts inside the sandbox",
+      "\u2715 the organization's helper fails inside the sandbox and works outside it",
+      "inside   exit 2",
+      'fix: permissions.read.allow: ["~/corp"]',
+      "\u00b7 no turn sent: a step above failed",
+    ]) {
+      expect(screen.getByText(text, { normalizer: (s) => s })).toBeTruthy();
+    }
+    expect(screen.getByText(`\u2715 ${routeIssue.message}`, { normalizer: (s) => s })).toBeTruthy();
+    expect(await screen.findByText("Probe failed: ask an admin to probe")).toBeTruthy();
   });
 });

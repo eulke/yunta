@@ -2570,6 +2570,9 @@ pub(crate) fn pg_err(err: tokio_postgres::Error) -> StoreError {
 }
 
 fn is_steady_state_projection(body: &EventBody) -> bool {
+    if let EventBody::SessionOpened { launch, .. } = body {
+        return launch.sandbox != yunta_domain::launch::SandboxBackend::External;
+    }
     !matches!(
         body,
         EventBody::RunCreated { .. }
@@ -3003,6 +3006,21 @@ async fn apply_event_projections_in_tx(
             )
             .await
             .map_err(pg_err)?;
+        }
+        // A run is confined while every session it opens runs in the OS sandbox.
+        EventBody::SessionOpened { launch, .. }
+            if launch.sandbox == yunta_domain::launch::SandboxBackend::External =>
+        {
+            let stmt = tx
+                .prepare_cached(
+                    "UPDATE runs SET confined = FALSE, status = $2, outcome = $3, last_seq = $4, updated_at_ms = $5
+                     WHERE run_id = $1",
+                )
+                .await
+                .map_err(pg_err)?;
+            tx.execute(&stmt, &[&run_s, &status_s, &outcome_s, &seq_i, &at_ms])
+                .await
+                .map_err(pg_err)?;
         }
         EventBody::EngineFault { .. } => {
             let stmt = tx

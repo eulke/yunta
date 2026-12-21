@@ -183,6 +183,7 @@ async fn initialize_project_root_is_local_unix_only_and_backwards_compatible() {
             Arc::new(InMemoryForge::new()),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap(),
     );
@@ -284,6 +285,7 @@ async fn initialize_project_root_is_local_unix_only_and_backwards_compatible() {
         socket_path: sock.clone(),
         actor_id: "alice".into(),
         external_sandbox: true,
+        host_paths: yunta_testkit::host::host_paths(tmp.path().join("home")),
         forge: Arc::new(InMemoryForge::new()),
         forge_factory: None,
         clock: fixed_clock(),
@@ -419,6 +421,7 @@ async fn per_project_forge_factory_trusted_token_scope_and_per_project_resume() 
             factory.build_for_project(&repo_a),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap(),
     );
@@ -562,6 +565,7 @@ async fn per_project_forge_factory_trusted_token_scope_and_per_project_resume() 
             factory.build_for_project(&repo_a),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap(),
     );
@@ -613,6 +617,7 @@ async fn fail_closed_project_and_run_routing_preserves_deleted_repo_history_and_
             Arc::new(InMemoryForge::new()),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap(),
     );
@@ -933,6 +938,7 @@ async fn multi_repo_isolation_guards_idempotency_branches_draft_prs_unregistered
             factory.build_for_project(&repo_a),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap(),
     );
@@ -1341,6 +1347,7 @@ async fn multi_repo_isolation_guards_idempotency_branches_draft_prs_unregistered
             Arc::new(InMemoryForge::new()),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap(),
     );
@@ -1425,6 +1432,7 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
                 factory.build_for_project(&repo_a),
                 fixed_clock(),
                 true,
+                yunta_testkit::host::host_paths(tmp.path().join("home")),
             )
             .unwrap(),
         );
@@ -1551,6 +1559,7 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
                 factory.build_for_project(&repo_b),
                 fixed_clock(),
                 true,
+                yunta_testkit::host::host_paths(tmp.path().join("home")),
             )
             .unwrap(),
         );
@@ -1862,6 +1871,7 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
             Arc::new(InMemoryForge::new()),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap(),
     );
@@ -2024,6 +2034,7 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
     assert!(
@@ -2047,6 +2058,7 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
             Arc::new(InMemoryForge::new()),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap(),
     );
@@ -2234,6 +2246,7 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
             initial_forge,
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap(),
     );
@@ -2425,6 +2438,7 @@ server:
             evict_factory.build_for_project(&repo_a),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap(),
     );
@@ -3356,6 +3370,7 @@ server:
             Arc::new(InMemoryForge::new()),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap(),
     );

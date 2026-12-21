@@ -117,6 +117,7 @@ fn setup_repo() -> (TempDir, Arc<InMemoryForge>, Arc<Dispatcher>) {
             forge.clone(),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap(),
     );

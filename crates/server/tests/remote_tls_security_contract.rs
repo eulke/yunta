@@ -74,8 +74,18 @@ fn setup_dispatcher() -> (TempDir, Arc<Dispatcher>) {
     std::fs::create_dir_all(&person).unwrap();
 
     let forge = Arc::new(InMemoryForge::new());
-    let engine =
-        Arc::new(Engine::open(project, person, data.clone(), forge, fixed_clock(), true).unwrap());
+    let engine = Arc::new(
+        Engine::open(
+            project,
+            person,
+            data.clone(),
+            forge,
+            fixed_clock(),
+            true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
+        )
+        .unwrap(),
+    );
     let disp = Arc::new(Dispatcher::new(engine, data.join("daemon.sock"), "admin".into()).unwrap());
     (tmp, disp)
 }
@@ -466,6 +476,7 @@ async fn security_hardening_csprng_tokens_persistent_signing_key_and_bridge_rela
             Arc::new(InMemoryForge::new()),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp1.path().join("home")),
         )
         .unwrap(),
     );
@@ -1215,6 +1226,7 @@ async fn ws_topic_rbac_cookie_bearer_precedence_tls12_rejection_and_corrupted_ke
             Arc::new(InMemoryForge::new()),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap(),
     );
@@ -2339,10 +2351,13 @@ async fn the_daemon_bundle_is_the_roots_of_its_layers_or_the_refusal_that_explai
     std::fs::create_dir_all(&data).unwrap();
     std::fs::create_dir_all(&repo).unwrap();
     let org_layer = data.join("org-config.yaml");
-    let load = |remote| yunta_engine::trust::DaemonCaBundle::load(&data, None, &repo, remote);
+    let host_paths = yunta_testkit::host::host_paths(tmp.path().join("home"));
+    let load =
+        |remote| yunta_engine::trust::DaemonCaBundle::load(&host_paths, &data, None, &repo, remote);
 
     let no_bundle = load(false).await;
     assert!(!no_bundle.bundle().unwrap().has_extra_roots());
+    assert_eq!(no_bundle.view(false), Default::default());
 
     let root = tmp.path().join("corp-root.pem");
     std::fs::write(&root, generate_test_pki().ca_pem).unwrap();
@@ -2351,7 +2366,20 @@ async fn the_daemon_bundle_is_the_roots_of_its_layers_or_the_refusal_that_explai
         format!("version: 1\nnetwork:\n  ca_bundle: {root:?}\n"),
     )
     .unwrap();
-    assert_eq!(load(false).await.bundle().unwrap().extra_roots().len(), 1);
+    let with_root = load(false).await;
+    assert_eq!(with_root.bundle().unwrap().extra_roots().len(), 1);
+    // The test machine's system root holds no roots file: a launch's staged file holds the
+    // bundle alone, and `daemon.status` says so.
+    let trust = with_root.view(false);
+    assert!(
+        trust.missing.is_none() && trust.bundle_without_system_roots,
+        "{trust:?}"
+    );
+    // A roots file under the machine's system root is the one staging reads: no note.
+    let system_roots = host_paths.system_root.join("etc/ssl/cert.pem");
+    std::fs::create_dir_all(system_roots.parent().unwrap()).unwrap();
+    std::fs::write(&system_roots, generate_test_pki().ca_pem).unwrap();
+    assert_eq!(load(false).await.view(false), Default::default());
 
     // A layer that does not parse may hold the bundle: the daemon trusts nothing in its place.
     std::fs::write(&org_layer, "version: 1\nnetwork: [\n").unwrap();
@@ -2372,6 +2400,23 @@ async fn the_daemon_bundle_is_the_roots_of_its_layers_or_the_refusal_that_explai
     assert!(served_remotely
         .start_error()
         .is_some_and(|cause| cause.fix.contains("org-config.yaml")));
+    // `daemon.status` names the cause, with the path for a local reader only.
+    let missing = load(false).await.view(false).missing.unwrap();
+    assert_eq!(missing.code, "config_invalid");
+    assert!(missing.message.contains("org-config.yaml"), "{missing:?}");
+    assert!(
+        missing.fix.ends_with(", then run `yunta daemon restart`"),
+        "{missing:?}"
+    );
+    let missing_remote = load(false).await.view(true).missing.unwrap();
+    assert!(
+        !missing_remote.message.contains("org-config.yaml"),
+        "{missing_remote:?}"
+    );
+    assert!(
+        !missing_remote.fix.contains("org-config.yaml"),
+        "{missing_remote:?}"
+    );
 
     let not_a_bundle = tmp.path().join("not-a-bundle.pem");
     std::fs::write(&not_a_bundle, "not a certificate\n").unwrap();
@@ -2384,6 +2429,14 @@ async fn the_daemon_bundle_is_the_roots_of_its_layers_or_the_refusal_that_explai
     assert_eq!(
         bad_bundle.rule.as_deref(),
         Some("network_ca_bundle_invalid")
+    );
+    assert_eq!(
+        load(false)
+            .await
+            .view(false)
+            .missing
+            .map(|missing| missing.code),
+        Some("network_ca_bundle_invalid".to_string())
     );
     assert!(
         bad_bundle.fix.contains("yunta daemon restart"),

@@ -77,7 +77,16 @@ async fn setup_jira_server() -> (TempDir, Arc<Dispatcher>, RemoteServer, String,
 
     let forge = Arc::new(InMemoryForge::new());
     let engine = Arc::new(
-        Engine::open(project, person, data.clone(), forge, fixed_clock(), true).expect("engine"),
+        Engine::open(
+            project,
+            person,
+            data.clone(),
+            forge,
+            fixed_clock(),
+            true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
+        )
+        .expect("engine"),
     );
     engine.set_provider_factory(
         yunta_testkit::agent_double::ProtocolTestProvider::auto_fulfill_factory(),
@@ -1025,6 +1034,7 @@ fn jira_truncation_closes_open_code_fence_so_adf_preserves_clickable_gatelink() 
         previous_round: None,
         resolved_option: None,
         resolved_text: None,
+        launch_issues: Vec::new(),
     };
     let gate_url = "https://yunta.example/runs/run-01/decisions/dec-01?t=secret123&place=overview";
     let md = format_jira_decision_markdown(&dec, Some(gate_url));

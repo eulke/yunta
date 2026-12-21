@@ -730,6 +730,10 @@ function PreflightNotice({
                     </span>
                   ) : issue.kind.code === "gateway_unavailable" ? (
                     <span className="font-mono text-ink-muted">{issue.kind.provider}</span>
+                  ) : issue.kind.code === "provider" ? (
+                    <span className="font-mono text-ink-muted">
+                      {issue.kind.provider} ({issue.kind.issue})
+                    </span>
                   ) : null}
                 </div>
                 <p className="text-body text-ink-primary break-words">{issue.message}</p>
@@ -924,7 +928,7 @@ function IssueRemediationButton({
 
   if (
     remediation?.kind === "check_providers" ||
-    issue.kind.code === "no_providers_available" ||
+    issue.kind.code === "provider" ||
     issue.kind.code === "gateway_unavailable"
   ) {
     return (

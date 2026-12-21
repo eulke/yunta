@@ -10,8 +10,8 @@ use yunta_domain::id::{NodePath, RunId};
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::Method;
 use yunta_protocol::views::{
-    DaemonStatusView, NodeRouteView, ProviderStatusView, RouteView, RunView, UsageView,
-    WorkflowCheckView, WorkflowPlace, WorkflowSummaryView,
+    daemon_notices, DaemonStatusView, DaemonTrustView, NodeRouteView, ProviderStatusView,
+    RouteView, RunView, UsageView, WorkflowCheckView, WorkflowPlace, WorkflowSummaryView,
 };
 
 use super::*;
@@ -215,6 +215,8 @@ fn typed_renderer_matches_real_views_and_rejects_mismatched_payloads() {
         failed_deliveries: 0,
         maintenance_reason: None,
         warnings: Vec::new(),
+        trust: Default::default(),
+        notices: Vec::new(),
     })
     .unwrap();
     assert!(
@@ -460,6 +462,8 @@ async fn doctor_checks_daemon_providers_and_config_together() {
         failed_deliveries: 0,
         maintenance_reason: None,
         warnings: Vec::new(),
+        trust: Default::default(),
+        notices: Vec::new(),
     })
     .unwrap();
     let plan = serde_json::to_value(yunta_protocol::views::MigrationPlanView {
@@ -480,6 +484,7 @@ async fn doctor_checks_daemon_providers_and_config_together() {
         loopback_ipc: false,
         runner_models: Default::default(),
         gateway: None,
+        issues: Vec::new(),
     }])
     .unwrap();
     let config = serde_json::to_value(WorkflowCheckView {
@@ -539,6 +544,8 @@ async fn doctor_fails_closed_when_zero_providers_or_sandbox_unavailable_and_box_
         failed_deliveries: 0,
         maintenance_reason: None,
         warnings: Vec::new(),
+        trust: Default::default(),
+        notices: Vec::new(),
     })
     .unwrap();
     let zero_providers = serde_json::to_value(vec![ProviderStatusView {
@@ -549,6 +556,7 @@ async fn doctor_fails_closed_when_zero_providers_or_sandbox_unavailable_and_box_
         loopback_ipc: false,
         runner_models: Default::default(),
         gateway: None,
+        issues: Vec::new(),
     }])
     .unwrap();
     let tx_zero = RecordingTransport::with_responses(vec![
@@ -582,6 +590,8 @@ async fn doctor_fails_closed_when_zero_providers_or_sandbox_unavailable_and_box_
         failed_deliveries: 0,
         maintenance_reason: None,
         warnings: Vec::new(),
+        trust: Default::default(),
+        notices: Vec::new(),
     })
     .unwrap();
     let one_provider = serde_json::to_value(vec![ProviderStatusView {
@@ -592,6 +602,7 @@ async fn doctor_fails_closed_when_zero_providers_or_sandbox_unavailable_and_box_
         loopback_ipc: false,
         runner_models: Default::default(),
         gateway: None,
+        issues: Vec::new(),
     }])
     .unwrap();
     let tx_nobox = RecordingTransport::with_responses(vec![
@@ -687,6 +698,8 @@ async fn doctor_in_maintenance_mode_renders_plan_skips_providers_and_exits_one()
         failed_deliveries: 0,
         maintenance_reason: Some("schema drift on run_starters.project_id".into()),
         warnings: Vec::new(),
+        trust: Default::default(),
+        notices: Vec::new(),
     })
     .unwrap();
     let plan = serde_json::to_value(yunta_protocol::views::MigrationPlanView {
@@ -729,6 +742,7 @@ async fn doctor_surfaces_unmasked_shell_proxy_advisory_across_human_json_and_tsv
             .then(|| "http://corp-user:s3cr3t-pass@proxy.corp.example:8080".to_string())
     }
 
+    let warnings = vec!["`env.pass` contains `SSL_CERT_FILE`, which confined sessions strip; configure `network.ca_bundle` instead.".to_string()];
     let daemon_base = DaemonStatusView {
         version: "0.1.0".into(),
         uptime_secs: 42,
@@ -743,7 +757,9 @@ async fn doctor_surfaces_unmasked_shell_proxy_advisory_across_human_json_and_tsv
         active_clients: 1,
         failed_deliveries: 0,
         maintenance_reason: None,
-        warnings: vec!["`env.pass` contains `SSL_CERT_FILE`, which confined sessions strip; configure `network.ca_bundle` instead.".into()],
+        notices: daemon_notices(&warnings, &DaemonTrustView::default()),
+        warnings,
+        trust: Default::default(),
     };
     let plan = serde_json::to_value(yunta_protocol::views::MigrationPlanView {
         ready: true,
@@ -763,6 +779,7 @@ async fn doctor_surfaces_unmasked_shell_proxy_advisory_across_human_json_and_tsv
         loopback_ipc: false,
         runner_models: Default::default(),
         gateway: None,
+        issues: Vec::new(),
     }])
     .unwrap();
     let config_check = serde_json::to_value(WorkflowCheckView {
@@ -1970,6 +1987,7 @@ async fn provider_list_and_status_tsv_format_bare_array_uniformly() {
             loopback_ipc: false,
             runner_models,
             gateway: None,
+            issues: Vec::new(),
         },
         yunta_protocol::views::ProviderStatusView {
             id: "claude".into(),
@@ -1979,6 +1997,7 @@ async fn provider_list_and_status_tsv_format_bare_array_uniformly() {
             loopback_ipc: false,
             runner_models: std::collections::BTreeMap::new(),
             gateway: None,
+            issues: Vec::new(),
         },
     ])
     .unwrap();
@@ -2043,7 +2062,7 @@ async fn preflight_exit_code_distinguishes_caller_input_or_override_errors_from_
     };
 
     let caller_exit_2_cases = vec![
-        // Missing required input alongside NoProvidersAvailable still exits 2.
+        // Missing required input alongside a provider's launch issue still exits 2.
         make_report(
             vec![
                 PreflightIssue {
@@ -2056,9 +2075,12 @@ async fn preflight_exit_code_distinguishes_caller_input_or_override_errors_from_
                     remediation: None,
                 },
                 PreflightIssue {
-                    kind: PreflightIssueKind::NoProvidersAvailable,
-                    message: "no provider CLIs available".into(),
-                    fix: "install a provider".into(),
+                    kind: PreflightIssueKind::Provider {
+                        provider: "claude".into(),
+                        issue: "provider_binary_not_found".into(),
+                    },
+                    message: "provider `claude` needs `claude` on PATH".into(),
+                    fix: "install `claude` on PATH".into(),
                     remediation: None,
                 },
             ],
@@ -2260,6 +2282,8 @@ async fn doctor_box_provider_and_gateway_status_readiness() {
         failed_deliveries: 0,
         maintenance_reason: None,
         warnings: Vec::new(),
+        trust: Default::default(),
+        notices: Vec::new(),
     })
     .unwrap();
     let plan = serde_json::to_value(yunta_protocol::views::MigrationPlanView {
@@ -2285,8 +2309,8 @@ async fn doctor_box_provider_and_gateway_status_readiness() {
                 origin: Some("http://127.0.0.1:18787".into()),
                 access: GatewayAccess::Private,
                 state: GatewayStatusState::PolicyDenied,
-                detail: Some("forbidden by policy".into()),
             }),
+            issues: Vec::new(),
         },
         ProviderStatusView {
             id: "codex-broken".into(),
@@ -2300,8 +2324,8 @@ async fn doctor_box_provider_and_gateway_status_readiness() {
                 origin: None,
                 access: GatewayAccess::Public,
                 state: GatewayStatusState::Invalid,
-                detail: Some("gateway secret not declared".into()),
             }),
+            issues: Vec::new(),
         },
     ])
     .unwrap();
@@ -2340,6 +2364,10 @@ async fn doctor_box_provider_and_gateway_status_readiness() {
 
 #[tokio::test]
 async fn doctor_renders_daemon_warnings_non_blocking_across_human_json_and_tsv() {
+    let warnings = vec![
+        "`env.pass` lists TLS CA trust-store variable (SSL_CERT_FILE); configure `network.ca_bundle` instead.".to_string(),
+        "Daemon environment sets `HTTPS_PROXY=http://proxy.corp:8080`, but `network.upstream_proxy` is unset.".to_string(),
+    ];
     let daemon = serde_json::to_value(DaemonStatusView {
         version: "0.1.0".into(),
         uptime_secs: 10,
@@ -2354,10 +2382,9 @@ async fn doctor_renders_daemon_warnings_non_blocking_across_human_json_and_tsv()
         active_clients: 1,
         failed_deliveries: 0,
         maintenance_reason: None,
-        warnings: vec![
-            "`env.pass` lists TLS CA trust-store variable (SSL_CERT_FILE); configure `network.ca_bundle` instead.".into(),
-            "Daemon environment sets `HTTPS_PROXY=http://proxy.corp:8080`, but `network.upstream_proxy` is unset.".into(),
-        ],
+        notices: daemon_notices(&warnings, &DaemonTrustView::default()),
+        warnings,
+        trust: Default::default(),
     })
     .unwrap();
     let plan = serde_json::to_value(yunta_protocol::views::MigrationPlanView {
@@ -2378,6 +2405,7 @@ async fn doctor_renders_daemon_warnings_non_blocking_across_human_json_and_tsv()
         loopback_ipc: false,
         runner_models: Default::default(),
         gateway: None,
+        issues: Vec::new(),
     }])
     .unwrap();
     let config = serde_json::to_value(WorkflowCheckView {
@@ -2410,5 +2438,708 @@ async fn doctor_renders_daemon_warnings_non_blocking_across_human_json_and_tsv()
             args,
             out.stdout
         );
+    }
+}
+
+/// The probe answers the six cases a person meets, each as the engine types it.
+mod provider_probe_goldens {
+    use yunta_domain::config::LoadsPolicy;
+    use yunta_domain::launch::LaunchPart;
+    use yunta_protocol::methods::{
+        ProbeCli, ProbeMachine, ProbePlan, ProbePlanLine, ProbeSetting, ProbeStep, ProbeStepKind,
+        ProbeStepState, ProviderProbeResult,
+    };
+    use yunta_protocol::views::LaunchIssueView;
+
+    fn line(part: LaunchPart, text: &str, detail: Option<&str>) -> ProbePlanLine {
+        ProbePlanLine {
+            part,
+            text: text.to_string(),
+            detail: detail.map(str::to_string),
+            problem: None,
+        }
+    }
+
+    fn stopped(part: LaunchPart, issue: LaunchIssueView) -> ProbePlanLine {
+        ProbePlanLine {
+            part,
+            text: issue.message.clone(),
+            detail: None,
+            problem: Some(issue),
+        }
+    }
+
+    fn step(kind: ProbeStepKind, state: ProbeStepState, text: &str) -> ProbeStep {
+        ProbeStep {
+            step: kind,
+            state,
+            text: text.to_string(),
+            seen: Vec::new(),
+            fix: None,
+        }
+    }
+
+    fn host(name: &str) -> ProbeStep {
+        step(
+            ProbeStepKind::Host {
+                host: name.to_string(),
+            },
+            ProbeStepState::Passed,
+            &format!("{name} answers through the proxy, certificate trusted"),
+        )
+    }
+
+    fn no_turn() -> ProbeStep {
+        step(
+            ProbeStepKind::Turn,
+            ProbeStepState::NotRun,
+            "no turn sent. `--turn` sends one and spends tokens.",
+        )
+    }
+
+    fn answer(
+        cli: (&str, Option<&str>, Option<&str>),
+        machine: Option<ProbeMachine>,
+        loads: LoadsPolicy,
+        lines: Vec<ProbePlanLine>,
+        proof: Vec<ProbeStep>,
+    ) -> ProviderProbeResult {
+        let problems = lines.iter().filter(|l| l.problem.is_some()).count()
+            + proof
+                .iter()
+                .filter(|s| s.state == ProbeStepState::Failed)
+                .count();
+        ProviderProbeResult {
+            provider: cli.0.to_string(),
+            cli: ProbeCli {
+                name: cli.0.to_string(),
+                version: cli.1.map(str::to_string),
+                path: cli.2.map(str::to_string),
+            },
+            machine,
+            plan: ProbePlan { loads, lines },
+            proof,
+            problems,
+            verdict: yunta_protocol::methods::readiness_verdict(problems),
+        }
+    }
+
+    fn codex_login(loads: LoadsPolicy, home: &str) -> ProviderProbeResult {
+        answer(
+            ("codex", Some("0.179.0"), Some("~/.local/bin/codex")),
+            None,
+            loads,
+            vec![
+                line(LaunchPart::Home, home, None),
+                line(
+                    LaunchPart::Credential,
+                    "your ChatGPT login, in place",
+                    Some("~/.codex/auth.json"),
+                ),
+                line(
+                    LaunchPart::Route,
+                    "public",
+                    Some("chatgpt.com, api.openai.com"),
+                ),
+                line(LaunchPart::Trust, "system roots", None),
+            ],
+            vec![
+                step(
+                    ProbeStepKind::Starts,
+                    ProbeStepState::Passed,
+                    "starts inside the sandbox",
+                ),
+                step(ProbeStepKind::Login, ProbeStepState::Passed, "login found"),
+                step(
+                    ProbeStepKind::Handshake,
+                    ProbeStepState::Passed,
+                    "handshake: initialize, thread/start",
+                ),
+                host("chatgpt.com"),
+                host("api.openai.com"),
+                no_turn(),
+            ],
+        )
+    }
+
+    fn claude_machine(settings: Vec<ProbeSetting>) -> Option<ProbeMachine> {
+        Some(ProbeMachine {
+            files: vec!["/Library/Application Support/ClaudeCode/managed-settings.json".into()],
+            settings,
+            unreadable: Vec::new(),
+            note: "Claude Code applies these above anything Yunta passes.".into(),
+        })
+    }
+
+    fn helper_setting() -> ProbeSetting {
+        ProbeSetting {
+            key: "apiKeyHelper".into(),
+            value: Some("/opt/corp/bin/claude-token".into()),
+        }
+    }
+
+    fn claude_home() -> ProbePlanLine {
+        line(
+            LaunchPart::Home,
+            "your ~/.claude, personal content off",
+            Some("--setting-sources \"\""),
+        )
+    }
+
+    fn helper_credential() -> ProbePlanLine {
+        line(
+            LaunchPart::Credential,
+            "the organization's helper, run by Claude Code inside the sandbox",
+            None,
+        )
+    }
+
+    /// `(id, --loads, answer, exit code, golden)` for each case.
+    fn cases() -> Vec<(
+        &'static str,
+        Option<&'static str>,
+        ProviderProbeResult,
+        u8,
+        &'static str,
+    )> {
+        let undeclared = LaunchIssueView {
+            code: "machine_base_url_undeclared".into(),
+            message: "http://127.0.0.1:18787 is not declared: this machine's managed settings send provider `claude` there (`env.ANTHROPIC_BASE_URL`)".into(),
+            fix: "providers.claude.gateway: { url: http://127.0.0.1:18787, access: private }".into(),
+        };
+        let missing = LaunchIssueView {
+            code: "provider_binary_not_found".into(),
+            message: "`codex`, the binary of provider `codex`, is not on `PATH`".into(),
+            fix: "install the CLI, or set `providers.codex.command` to where it is installed"
+                .into(),
+        };
+        let mut helper_fails = step(
+            ProbeStepKind::Helper,
+            ProbeStepState::Failed,
+            "the organization's helper fails inside the sandbox and works outside it",
+        );
+        helper_fails.seen = vec![
+            "inside   exit 2  cat: ~/Library/Application Support/CorpAuth/session.json: Operation not permitted".into(),
+            "outside  exit 0".into(),
+        ];
+        helper_fails.fix =
+            Some(r#"permissions.read.allow: ["~/Library/Application Support/CorpAuth"]"#.into());
+        vec![
+            (
+                "codex",
+                None,
+                codex_login(LoadsPolicy::Run, "built for the conversation"),
+                0,
+                GOLDEN_LOGIN,
+            ),
+            (
+                "corp",
+                None,
+                answer(
+                    ("codex", Some("0.179.0"), Some("~/.local/bin/codex")),
+                    None,
+                    LoadsPolicy::Run,
+                    vec![
+                        line(LaunchPart::Home, "built for the conversation", None),
+                        line(
+                            LaunchPart::Credential,
+                            "the declared secrets",
+                            Some("OPENAI_API_KEY"),
+                        ),
+                        line(
+                            LaunchPart::Route,
+                            "gateway https://gw.corp.example (declared, public)",
+                            None,
+                        ),
+                        line(LaunchPart::Trust, "system roots", None),
+                    ],
+                    vec![
+                        step(
+                            ProbeStepKind::Starts,
+                            ProbeStepState::Passed,
+                            "starts inside the sandbox",
+                        ),
+                        step(
+                            ProbeStepKind::Login,
+                            ProbeStepState::Passed,
+                            "the declared secrets resolve (OPENAI_API_KEY)",
+                        ),
+                        step(
+                            ProbeStepKind::Handshake,
+                            ProbeStepState::Passed,
+                            "handshake: initialize, thread/start",
+                        ),
+                        host("gw.corp.example"),
+                        no_turn(),
+                    ],
+                ),
+                0,
+                GOLDEN_SECRET,
+            ),
+            (
+                "claude",
+                None,
+                answer(
+                    ("claude", Some("2.1.352"), Some("/usr/local/bin/claude")),
+                    claude_machine(vec![
+                        ProbeSetting {
+                            key: "env.ANTHROPIC_BASE_URL".into(),
+                            value: Some("http://127.0.0.1:18787".into()),
+                        },
+                        helper_setting(),
+                    ]),
+                    LoadsPolicy::Run,
+                    vec![
+                        claude_home(),
+                        helper_credential(),
+                        stopped(LaunchPart::Route, undeclared),
+                        line(LaunchPart::Trust, "system roots", None),
+                    ],
+                    Vec::new(),
+                ),
+                1,
+                GOLDEN_MANAGED_BASE_URL,
+            ),
+            (
+                "claude",
+                None,
+                answer(
+                    ("claude", Some("2.1.352"), Some("/usr/local/bin/claude")),
+                    claude_machine(vec![helper_setting()]),
+                    LoadsPolicy::Run,
+                    vec![
+                        claude_home(),
+                        helper_credential(),
+                        line(LaunchPart::Route, "public", Some("api.anthropic.com")),
+                        line(LaunchPart::Trust, "system roots", None),
+                    ],
+                    vec![
+                        step(
+                            ProbeStepKind::Starts,
+                            ProbeStepState::Passed,
+                            "starts inside the sandbox",
+                        ),
+                        helper_fails,
+                        step(
+                            ProbeStepKind::Handshake,
+                            ProbeStepState::NotRun,
+                            "no handshake: Claude Code opens its protocol with the first turn",
+                        ),
+                        host("api.anthropic.com"),
+                        no_turn(),
+                    ],
+                ),
+                1,
+                GOLDEN_HELPER,
+            ),
+            (
+                "codex",
+                None,
+                answer(
+                    ("codex", None, None),
+                    None,
+                    LoadsPolicy::Run,
+                    vec![
+                        stopped(LaunchPart::Cli, missing),
+                        line(LaunchPart::Home, "built for the conversation", None),
+                        line(LaunchPart::Credential, "your ChatGPT login, in place", None),
+                        line(
+                            LaunchPart::Route,
+                            "public",
+                            Some("chatgpt.com, api.openai.com"),
+                        ),
+                        line(LaunchPart::Trust, "system roots", None),
+                    ],
+                    Vec::new(),
+                ),
+                1,
+                GOLDEN_STOPPED,
+            ),
+            (
+                "codex",
+                Some("person"),
+                codex_login(
+                    LoadsPolicy::Person,
+                    "your ~/.codex, with everything you configured",
+                ),
+                0,
+                GOLDEN_PERSON,
+            ),
+        ]
+    }
+
+    const GOLDEN_LOGIN: &str = r#"codex 0.179.0  ~/.local/bin/codex
+────────────────────────────────────────────────────────────────────────────────
+
+Plan (loads: run)
+
+home        built for the conversation
+credential  your ChatGPT login, in place  ~/.codex/auth.json
+route       public  chatgpt.com, api.openai.com
+trust       system roots
+
+Proof
+
+┃ ✓ starts inside the sandbox
+
+┃ ✓ login found
+
+┃ ✓ handshake: initialize, thread/start
+
+┃ ✓ chatgpt.com answers through the proxy, certificate trusted
+
+┃ ✓ api.openai.com answers through the proxy, certificate trusted
+
+┃ − no turn sent. `--turn` sends one and spends tokens.
+
+Ready.
+"#;
+    const GOLDEN_SECRET: &str = r#"codex 0.179.0  ~/.local/bin/codex
+────────────────────────────────────────────────────────────────────────────────
+
+Plan (loads: run)
+
+home        built for the conversation
+credential  the declared secrets  OPENAI_API_KEY
+route       gateway https://gw.corp.example (declared, public)
+trust       system roots
+
+Proof
+
+┃ ✓ starts inside the sandbox
+
+┃ ✓ the declared secrets resolve (OPENAI_API_KEY)
+
+┃ ✓ handshake: initialize, thread/start
+
+┃ ✓ gw.corp.example answers through the proxy, certificate trusted
+
+┃ − no turn sent. `--turn` sends one and spends tokens.
+
+Ready.
+"#;
+    const GOLDEN_MANAGED_BASE_URL: &str = r#"claude 2.1.352  /usr/local/bin/claude
+────────────────────────────────────────────────────────────────────────────────
+
+This machine
+
+managed settings        /Library/Application
+                        Support/ClaudeCode/managed-settings.json
+env.ANTHROPIC_BASE_URL  http://127.0.0.1:18787
+apiKeyHelper            /opt/corp/bin/claude-token
+
+Claude Code applies these above anything Yunta passes.
+
+Plan (loads: run)
+
+home        your ~/.claude, personal content off  --setting-sources ""
+credential  the organization's helper, run by Claude Code inside the sandbox
+route       http://127.0.0.1:18787 is not declared: this machine's managed
+            settings send provider `claude` there (`env.ANTHROPIC_BASE_URL`)
+            fix: providers.claude.gateway: { url: http://127.0.0.1:18787,
+            access: private }
+trust       system roots
+
+Not ready: 1 problem.
+"#;
+    const GOLDEN_HELPER: &str = r#"claude 2.1.352  /usr/local/bin/claude
+────────────────────────────────────────────────────────────────────────────────
+
+This machine
+
+managed settings  /Library/Application Support/ClaudeCode/managed-settings.json
+apiKeyHelper      /opt/corp/bin/claude-token
+
+Claude Code applies these above anything Yunta passes.
+
+Plan (loads: run)
+
+home        your ~/.claude, personal content off  --setting-sources ""
+credential  the organization's helper, run by Claude Code inside the sandbox
+route       public  api.anthropic.com
+trust       system roots
+
+Proof
+
+┃ ✓ starts inside the sandbox
+
+┃ ✕ the organization's helper fails inside the sandbox and works outside it
+┃ inside   exit 2  cat: ~/Library/Application Support/CorpAuth/session.json:
+┃ Operation not permitted
+┃ outside  exit 0
+┃ fix: permissions.read.allow: ["~/Library/Application Support/CorpAuth"]
+
+┃ − no handshake: Claude Code opens its protocol with the first turn
+
+┃ ✓ api.anthropic.com answers through the proxy, certificate trusted
+
+┃ − no turn sent. `--turn` sends one and spends tokens.
+
+Not ready: 1 problem.
+"#;
+    const GOLDEN_STOPPED: &str = r#"codex
+────────────────────────────────────────────────────────────────────────────────
+
+Plan (loads: run)
+
+cli         `codex`, the binary of provider `codex`, is not on `PATH`
+            fix: install the CLI, or set `providers.codex.command` to where it
+            is installed
+home        built for the conversation
+credential  your ChatGPT login, in place
+route       public  chatgpt.com, api.openai.com
+trust       system roots
+
+Not ready: 1 problem.
+"#;
+    const GOLDEN_PERSON: &str = r#"codex 0.179.0  ~/.local/bin/codex
+────────────────────────────────────────────────────────────────────────────────
+
+Plan (loads: person)
+
+home        your ~/.codex, with everything you configured
+credential  your ChatGPT login, in place  ~/.codex/auth.json
+route       public  chatgpt.com, api.openai.com
+trust       system roots
+
+Proof
+
+┃ ✓ starts inside the sandbox
+
+┃ ✓ login found
+
+┃ ✓ handshake: initialize, thread/start
+
+┃ ✓ chatgpt.com answers through the proxy, certificate trusted
+
+┃ ✓ api.openai.com answers through the proxy, certificate trusted
+
+┃ − no turn sent. `--turn` sends one and spends tokens.
+
+Ready.
+"#;
+
+    /// Each case prints its golden text, on stdout when ready and on stderr when not, exits by
+    /// its verdict, and asks the daemon for the probe with the `--loads` given and no turn.
+    #[tokio::test]
+    async fn provider_probe_prints_the_launch_the_plan_and_the_proof() {
+        let mut actual = String::new();
+        let mut failures = Vec::new();
+        for (index, (id, loads, result, exit, golden)) in cases().into_iter().enumerate() {
+            let tx = super::RecordingTransport::with_responses(vec![Ok(serde_json::to_value(
+                &result,
+            )
+            .unwrap())]);
+            let mut args = vec!["provider", "probe", id];
+            if let Some(loads) = loads {
+                args.extend(["--loads", loads]);
+            }
+            let out = super::run_cli_with_context(
+                &super::argv(&args),
+                &tx,
+                super::StreamContext::non_tty(),
+            )
+            .await;
+            let printed = if exit == 0 { &out.stdout } else { &out.stderr };
+            actual.push_str(&format!("--- case {index}\n{printed}"));
+            if out.exit_code != exit || printed != golden {
+                failures.push(index);
+            }
+            let calls = tx.recorded();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].0, super::Method::ProviderProbe);
+            assert_eq!(
+                calls[0].1,
+                super::json!({ "provider": id, "loads": loads, "turn": false })
+            );
+        }
+        assert!(failures.is_empty(), "cases {failures:?} differ:\n{actual}");
+    }
+}
+
+/// `yunta doctor` gives one line per provider, its verdict and first problem, points at the
+/// probe, and says why the daemon has no trust store when it has none.
+mod doctor_goldens {
+    use yunta_protocol::views::{daemon_notices, DaemonTrustView, LaunchIssueView};
+
+    use super::{
+        argv, run_cli_with_context, DaemonStatusView, ProviderStatusView, RecordingTransport,
+        StreamContext, WorkflowCheckView,
+    };
+
+    fn daemon(trust: DaemonTrustView) -> serde_json::Value {
+        serde_json::to_value(DaemonStatusView {
+            version: "0.1.0".into(),
+            uptime_secs: 42,
+            sandbox_backend: "seatbelt".into(),
+            live_runs: 0,
+            waiting_runs: 0,
+            socket_path: "/tmp/yunta.sock".into(),
+            build_id: None,
+            exe_path: None,
+            exe_fingerprint: None,
+            instance_id: None,
+            active_clients: 1,
+            failed_deliveries: 0,
+            maintenance_reason: None,
+            notices: daemon_notices(&[], &trust),
+            warnings: Vec::new(),
+            trust,
+        })
+        .unwrap()
+    }
+
+    fn provider(id: &str, issues: Vec<LaunchIssueView>) -> ProviderStatusView {
+        ProviderStatusView {
+            id: id.into(),
+            binary: id.into(),
+            available: issues.is_empty(),
+            hosts: Vec::new(),
+            loopback_ipc: false,
+            runner_models: Default::default(),
+            gateway: None,
+            issues,
+        }
+    }
+
+    async fn doctor(trust: DaemonTrustView) -> super::CliOutput {
+        let plan = serde_json::to_value(yunta_protocol::views::MigrationPlanView {
+            ready: true,
+            maintenance_mode: false,
+            schema_version: 8,
+            supported_schema_version: 8,
+            projection_version: 3,
+            supported_projection_version: 3,
+            items: Vec::new(),
+        })
+        .unwrap();
+        let providers = serde_json::to_value(vec![
+            provider("codex", Vec::new()),
+            provider(
+                "claude",
+                vec![LaunchIssueView {
+                    code: "provider_binary_not_found".into(),
+                    message: "`claude`, the binary of provider `claude`, is not on `PATH`".into(),
+                    fix: "install the CLI, or set `providers.claude.command` to where it is installed".into(),
+                }],
+            ),
+        ])
+        .unwrap();
+        let config = serde_json::to_value(WorkflowCheckView {
+            ok: true,
+            diagnostics: Vec::new(),
+        })
+        .unwrap();
+        let tx = RecordingTransport::with_responses(vec![
+            Ok(daemon(trust)),
+            Ok(plan),
+            Ok(providers),
+            Ok(config),
+        ]);
+        run_cli_with_context(&argv(&["doctor"]), &tx, StreamContext::non_tty()).await
+    }
+
+    const GOLDEN_TWO_PROVIDERS: &str = r#"Doctor check
+────────────────────────────────────────────────────────────────────────────────
+
+[✓ ready]
+
+Daemon
+
+version         0.1.0
+uptime          42s
+sandbox         seatbelt
+live runs       0
+waiting runs    0
+active clients  1
+socket          /tmp/yunta.sock
+
+Migrations
+
+Schema v8 and projection v3 are up to date with no pending migrations.
+
+Providers (1/2 available)
+
+codex   Ready.
+claude  Not ready: 1 problem. `claude`, the binary of provider `claude`, is not
+        on `PATH`
+
+`yunta provider probe <id>` shows how a provider would launch on this machine
+and proves each step.
+
+Configuration
+
+Configuration check passed with zero diagnostics.
+"#;
+    const GOLDEN_NO_TRUST_STORE: &str = r#"Doctor check
+────────────────────────────────────────────────────────────────────────────────
+
+[✕ attention]
+
+Daemon
+
+version         0.1.0
+uptime          42s
+sandbox         seatbelt
+live runs       0
+waiting runs    0
+active clients  1
+socket          /tmp/yunta.sock
+
+┃ ▲ The daemon has no trust store for its own HTTP clients: `network.ca_bundle`
+┃ `/etc/corp/ca.pem` cannot be read as a regular file: No such file or directory
+┃ (os error 2)
+┃ fix: point `network.ca_bundle` at a readable file of PEM root certificates,
+┃ then run `yunta daemon restart`
+
+Migrations
+
+Schema v8 and projection v3 are up to date with no pending migrations.
+
+Providers (1/2 available)
+
+codex   Ready.
+claude  Not ready: 1 problem. `claude`, the binary of provider `claude`, is not
+        on `PATH`
+
+`yunta provider probe <id>` shows how a provider would launch on this machine
+and proves each step.
+
+Configuration
+
+Configuration check passed with zero diagnostics.
+"#;
+
+    #[tokio::test]
+    async fn doctor_summarizes_each_provider_and_the_daemon_trust_store() {
+        let two = doctor(DaemonTrustView::default()).await;
+        let no_store = doctor(DaemonTrustView {
+            missing: Some(LaunchIssueView {
+                code: "network_ca_bundle_invalid".into(),
+                message: "`network.ca_bundle` `/etc/corp/ca.pem` cannot be read as a regular file: No such file or directory (os error 2)".into(),
+                fix: "point `network.ca_bundle` at a readable file of PEM root certificates, then run `yunta daemon restart`".into(),
+            }),
+            bundle_without_system_roots: false,
+        })
+        .await;
+        let printed = |out: &super::CliOutput| {
+            if out.exit_code == 0 {
+                out.stdout.clone()
+            } else {
+                out.stderr.clone()
+            }
+        };
+        assert!(
+            printed(&two) == GOLDEN_TWO_PROVIDERS && printed(&no_store) == GOLDEN_NO_TRUST_STORE,
+            "--- case 0 exit {}\n{}--- case 1 exit {}\n{}",
+            two.exit_code,
+            printed(&two),
+            no_store.exit_code,
+            printed(&no_store)
+        );
+        // A provider that is not ready leaves the others usable; a daemon with no trust store
+        // refuses every client it builds.
+        assert_eq!(two.exit_code, 0);
+        assert_eq!(no_store.exit_code, 1);
     }
 }

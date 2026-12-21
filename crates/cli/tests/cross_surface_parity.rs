@@ -132,8 +132,18 @@ nodes:
         }
 
         let forge = Arc::new(InMemoryForge::new());
-        let engine =
-            Arc::new(Engine::open(proj, person, data, forge.clone(), fixed_clock(), true).unwrap());
+        let engine = Arc::new(
+            Engine::open(
+                proj,
+                person,
+                data,
+                forge.clone(),
+                fixed_clock(),
+                true,
+                yunta_testkit::host::host_paths(root.join("home")),
+            )
+            .unwrap(),
+        );
         engine.set_provider_factory(
             yunta_testkit::agent_double::ProtocolTestProvider::auto_fulfill_factory(),
         );
@@ -862,10 +872,13 @@ nodes:
                 forge,
                 fixed_clock(),
                 true,
+                yunta_sandbox::host_paths::HostPaths {
+                    path_var: format!("{}:/usr/bin:/bin", fake_bin_dir.display()),
+                    ..yunta_testkit::host::host_paths(root.join("home"))
+                },
             )
             .unwrap(),
         );
-        engine.set_provider_search_path(fake_bin_dir.to_string_lossy().to_string());
         engine.set_provider_factory(
             yunta_testkit::agent_double::ProtocolTestProvider::auto_fulfill_with_resolved_model_factory(
                 RESOLVED_AUTO_MODEL,
@@ -1008,7 +1021,7 @@ nodes:
             assert_eq!(
                 init_view.detected_providers,
                 vec!["claude".to_string()],
-                "init_project must probe engine.provider_search_path rather than ambient PATH"
+                "init_project must probe the PATH the engine was opened with rather than the test process's"
             );
 
             let started =

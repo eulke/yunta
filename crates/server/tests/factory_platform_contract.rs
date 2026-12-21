@@ -111,6 +111,7 @@ async fn setup_platform_server() -> (
             forge.clone(),
             fixed_clock(),
             false,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .expect("engine"),
     );

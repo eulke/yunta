@@ -2106,6 +2106,8 @@ nodes:
                 "schema drift detected: missing runs.open_findings column".into(),
             ),
             warnings: Vec::new(),
+            trust: Default::default(),
+            notices: Vec::new(),
         };
         let plan = MigrationPlanView {
             ready: false,
@@ -2412,6 +2414,7 @@ nodes:
                 loopback_ipc: false,
                 runner_models: Default::default(),
                 gateway: None,
+                issues: Vec::new(),
             },
             ProviderStatusView {
                 id: "acp".into(),
@@ -2421,6 +2424,7 @@ nodes:
                 loopback_ipc: true,
                 runner_models: Default::default(),
                 gateway: None,
+                issues: Vec::new(),
             },
             ProviderStatusView {
                 id: "claude".into(),
@@ -2430,6 +2434,7 @@ nodes:
                 loopback_ipc: false,
                 runner_models: Default::default(),
                 gateway: None,
+                issues: Vec::new(),
             },
             ProviderStatusView {
                 id: "custom".into(),
@@ -2439,6 +2444,7 @@ nodes:
                 loopback_ipc: false,
                 runner_models: Default::default(),
                 gateway: None,
+                issues: Vec::new(),
             },
         ]));
         let _ = app.apply_news(News::ProviderModelsLoaded(vec![
@@ -2501,6 +2507,232 @@ nodes:
                 );
             }
         }
+    }
+
+    #[test]
+    fn providers_view_shows_issues_runs_the_probe_and_paints_its_typed_answer() {
+        use yunta_domain::config::LoadsPolicy;
+        use yunta_domain::launch::LaunchPart;
+        use yunta_protocol::methods::{
+            ProbeCli, ProbeMachine, ProbePlan, ProbePlanLine, ProbeSetting, ProbeStep,
+            ProbeStepKind, ProbeStepState, ProviderProbeResult,
+        };
+        use yunta_protocol::views::{LaunchIssueView, ProviderStatusView};
+
+        let uni = TuiTheme::plain_unicode();
+        let asc = TuiTheme::plain_ascii();
+        let mut app = seeded_app();
+        app.handle_key(KeyEvent::plain(KeyCode::Char('7')), false);
+        assert_eq!(app.screen, ScreenId::Providers);
+        let route_issue = LaunchIssueView {
+            code: "machine_base_url_undeclared".into(),
+            message: "http://127.0.0.1:18787 is not declared".into(),
+            fix: "providers.claude.gateway: { url: http://127.0.0.1:18787, access: private }"
+                .into(),
+        };
+        let _ = app.apply_news(News::ProvidersLoaded(vec![ProviderStatusView {
+            id: "claude".into(),
+            binary: "claude".into(),
+            available: true,
+            hosts: vec!["api.anthropic.com".into()],
+            loopback_ipc: false,
+            runner_models: Default::default(),
+            gateway: None,
+            issues: vec![route_issue.clone()],
+        }]));
+        let listed = assert_exact_grid_geometry(&mut app, 120, 40, &uni);
+        assert!(
+            listed.contains("is not declared") && listed.contains("p probes how this provider"),
+            "the provider's issue and the probe key show before any probe:\n{listed}"
+        );
+
+        let outcome = app.handle_key(KeyEvent::plain(KeyCode::Char('p')), false);
+        assert!(
+            matches!(outcome.effects.as_slice(), [Effect::ProbeProvider { provider }] if provider == "claude"),
+            "p probes the selected provider: {:?}",
+            outcome.effects
+        );
+        let running = assert_exact_grid_geometry(&mut app, 120, 40, &uni);
+        assert!(running.contains("Probing"), "{running}");
+        let again = app.handle_key(KeyEvent::plain(KeyCode::Char('p')), false);
+        assert!(
+            again.effects.is_empty(),
+            "a running probe is not asked twice"
+        );
+
+        let _ = app.apply_news(News::ProviderProbed {
+            provider: "claude".into(),
+            result: Box::new(ProviderProbeResult {
+                provider: "claude".into(),
+                cli: ProbeCli {
+                    name: "claude".into(),
+                    version: Some("2.1.352".into()),
+                    path: Some("/usr/local/bin/claude".into()),
+                },
+                machine: Some(ProbeMachine {
+                    files: vec!["/Library/Application Support/ClaudeCode/managed-settings.json".into()],
+                    settings: vec![
+                        ProbeSetting {
+                            key: "env.ANTHROPIC_BASE_URL".into(),
+                            value: Some("http://127.0.0.1:18787".into()),
+                        },
+                        ProbeSetting {
+                            key: "apiKeyHelper".into(),
+                            value: None,
+                        },
+                    ],
+                    unreadable: Vec::new(),
+                    note: "Claude Code applies these above anything Yunta passes.".into(),
+                }),
+                plan: ProbePlan {
+                    loads: LoadsPolicy::Run,
+                    lines: vec![
+                        ProbePlanLine {
+                            part: LaunchPart::Home,
+                            text: "your ~/.claude, personal content off".into(),
+                            detail: Some("--setting-sources \"\"".into()),
+                            problem: None,
+                        },
+                        ProbePlanLine {
+                            part: LaunchPart::Route,
+                            text: route_issue.message.clone(),
+                            detail: None,
+                            problem: Some(route_issue.clone()),
+                        },
+                    ],
+                },
+                proof: vec![
+                    ProbeStep {
+                        step: ProbeStepKind::Starts,
+                        state: ProbeStepState::Passed,
+                        text: "starts inside the sandbox".into(),
+                        seen: Vec::new(),
+                        fix: None,
+                    },
+                    ProbeStep {
+                        step: ProbeStepKind::Helper,
+                        state: ProbeStepState::Failed,
+                        text: "the organization's helper fails inside the sandbox and works outside it".into(),
+                        seen: vec!["inside   exit 2".into(), "outside  exit 0".into()],
+                        fix: Some("permissions.read.allow: [\"~/corp\"]".into()),
+                    },
+                    ProbeStep {
+                        step: ProbeStepKind::Turn,
+                        state: ProbeStepState::NotRun,
+                        text: "no turn sent: a step above failed".into(),
+                        seen: Vec::new(),
+                        fix: None,
+                    },
+                ],
+                problems: 2,
+                verdict: "Not ready: 2 problems.".into(),
+            }),
+        });
+        let painted = assert_exact_grid_geometry(&mut app, 120, 40, &uni);
+        for needle in [
+            "claude  2.1.352  /usr/local/bin/claude",
+            "This machine",
+            "managed settings",
+            "env.ANTHROPIC_BASE_URL  http://127.0.0.1:18787",
+            "apiKeyHelper  set, not shown",
+            "Plan (loads: run)",
+            "home        your ~/.claude, personal content off",
+            "route       \u{2715} http://127.0.0.1:18787 is not declared",
+            "Proof",
+            "\u{2713} starts inside the sandbox",
+            "\u{2715} the organization's helper fails",
+            "inside   exit 2",
+            "fix: permissions.read.allow",
+            "\u{b7} no turn sent",
+            "Not ready: 2 problems.",
+        ] {
+            assert!(
+                painted.contains(needle),
+                "probe answer misses {needle:?}:\n{painted}"
+            );
+        }
+        let painted_ascii = assert_exact_grid_geometry(&mut app, 120, 40, &asc);
+        assert!(painted_ascii.is_ascii(), "{painted_ascii}");
+
+        let _ = app.apply_news(News::ProviderProbeFailed {
+            provider: "claude".into(),
+            error: ProtocolError::new(ErrorCode::Forbidden, None, "ask an admin to probe"),
+        });
+        let failed = assert_exact_grid_geometry(&mut app, 120, 40, &uni);
+        assert!(
+            failed.contains("Probe failed: ask an admin to probe"),
+            "{failed}"
+        );
+    }
+
+    /// The daemon screen says each warning and the state of the daemon's trust store: the
+    /// missing store with its fix, and the note for a bundle on a machine with no system roots.
+    ///
+    /// Reached by: `crates/protocol/src/views.rs`, `crates/engine/src/trust.rs`
+    #[test]
+    fn daemon_view_says_each_warning_and_the_trust_store_state() {
+        use yunta_protocol::views::{
+            daemon_notices, DaemonStatusView, DaemonTrustView, LaunchIssueView,
+        };
+
+        let uni = TuiTheme::plain_unicode();
+        let asc = TuiTheme::plain_ascii();
+        let warnings = vec!["the event log is 2 GiB".to_string()];
+        let status = |trust: DaemonTrustView| DaemonStatusView {
+            version: "0.0.8".into(),
+            uptime_secs: 12,
+            sandbox_backend: "seatbelt".into(),
+            live_runs: 0,
+            waiting_runs: 0,
+            socket_path: "/tmp/yunta.sock".into(),
+            build_id: None,
+            exe_path: None,
+            exe_fingerprint: None,
+            instance_id: None,
+            active_clients: 1,
+            failed_deliveries: 0,
+            maintenance_reason: None,
+            notices: daemon_notices(&warnings, &trust),
+            warnings: warnings.clone(),
+            trust,
+        };
+        let mut app = seeded_app();
+        app.screen = ScreenId::Daemon;
+        let _ = app.apply_news(News::DaemonStatus(status(DaemonTrustView {
+            missing: Some(LaunchIssueView {
+                code: "ca_bundle_unreadable".into(),
+                message: "`network.ca_bundle` names a file that cannot be read".into(),
+                fix: "point `network.ca_bundle` at a readable PEM file".into(),
+            }),
+            bundle_without_system_roots: false,
+        })));
+        let missing = assert_exact_grid_geometry(&mut app, 120, 40, &uni);
+        for needle in [
+            "Warning: the event log is 2 GiB",
+            "The daemon has no trust store for its own HTTP clients: `network.ca_bundle` names a",
+            "fix: point `network.ca_bundle` at a readable PEM file",
+        ] {
+            assert!(
+                missing.contains(needle),
+                "daemon screen misses {needle:?}:\n{missing}"
+            );
+        }
+        assert!(!missing.contains("no system roots file"), "{missing}");
+
+        let _ = app.apply_news(News::DaemonStatus(status(DaemonTrustView {
+            missing: None,
+            bundle_without_system_roots: true,
+        })));
+        let bundle_alone = assert_exact_grid_geometry(&mut app, 120, 40, &uni);
+        assert!(
+            bundle_alone.contains(
+                "`network.ca_bundle` is set and this machine has no system roots file: a launched tool"
+            ),
+            "{bundle_alone}"
+        );
+        assert!(!bundle_alone.contains("no trust store"), "{bundle_alone}");
+        let ascii = assert_exact_grid_geometry(&mut app, 80, 24, &asc);
+        assert!(ascii.is_ascii(), "{ascii}");
     }
 
     #[test]
@@ -2630,6 +2862,8 @@ nodes:
             failed_deliveries: 0,
             maintenance_reason: Some("schema drift".into()),
             warnings: Vec::new(),
+            trust: Default::default(),
+            notices: Vec::new(),
         };
         let ready_plan = MigrationPlanView {
             ready: true,
@@ -3155,7 +3389,7 @@ nodes:
         );
 
         // GatewayUnavailable preflight issue offers `[P] Check Providers` CTA, and Providers
-        // screen displays gateway origin, access class, state, and diagnostic detail.
+        // screen displays gateway origin, access class, state, and the provider's launch issue.
         let mut gw_app = seeded_app();
         let _ = gw_app.apply_news(News::ProvidersLoaded(vec![
             yunta_protocol::views::ProviderStatusView {
@@ -3170,8 +3404,12 @@ nodes:
                     origin: Some("http://127.0.0.1:18787".into()),
                     access: yunta_domain::config::GatewayAccess::Private,
                     state: yunta_protocol::views::GatewayStatusState::PolicyDenied,
-                    detail: Some("forbidden by policy".into()),
                 }),
+                issues: vec![yunta_protocol::views::LaunchIssueView {
+                    code: "policy_host_denied".into(),
+                    message: "forbidden by policy".into(),
+                    fix: "ask an administrator".into(),
+                }],
             },
         ]));
         gw_app.handle_key(KeyEvent::plain(KeyCode::Char('7')), false);
@@ -3182,8 +3420,9 @@ nodes:
             "TUI Providers screen must render gateway summary:\n{prov_txt}"
         );
         assert!(
-            prov_txt.contains("forbidden by policy"),
-            "TUI Providers screen must render gateway detail:\n{prov_txt}"
+            prov_txt.contains("forbidden by policy (policy_host_denied)")
+                && prov_txt.contains("fix: ask an administrator"),
+            "TUI Providers screen must render the provider's launch issue:\n{prov_txt}"
         );
 
         gw_app.handle_key(KeyEvent::plain(KeyCode::Esc), false);

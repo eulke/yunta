@@ -63,6 +63,32 @@ it("shows the exact request even when a plan is attached", () => {
   expect(screen.getByText(/Allow cli-reference/).textContent).toBe(question);
 });
 
+it("paints each issue that stopped a launch with the fix the server wrote", () => {
+  render(
+    <OverviewPlace
+      decision={{
+        ...SAMPLE_DECISION,
+        kind: "failure",
+        plan: undefined,
+        question: "`work` could not launch",
+        launch_issues: [
+          {
+            code: "secret_unavailable",
+            message: "secret `APP_TOKEN` is not declared on the server",
+            fix: "contact a server administrator to declare `secrets.APP_TOKEN`",
+          },
+        ],
+      }}
+      onJumpPlace={() => {}}
+    />,
+  );
+  expect(screen.getByText("Launch refused")).toBeTruthy();
+  expect(screen.getByText(/secret `APP_TOKEN` is not declared on the server/)).toBeTruthy();
+  expect(
+    screen.getByText("fix: contact a server administrator to declare `secrets.APP_TOKEN`"),
+  ).toBeTruthy();
+});
+
 it("estimates unstarted work using only task sessions on the same node", () => {
   const bodies = [
     { kind: "task_started", node: "implement", task: "manual", attempt: 1, base_commit: "base" },
@@ -74,6 +100,15 @@ it("estimates unstarted work using only task sessions on the same node", () => {
       visit: 1,
       model: "auto",
       provider: "claude",
+      launch: {
+        loads: "run",
+        cli_home: "built",
+        credential: "login_file",
+        read_mode: "private-home",
+        upstream_proxy: false,
+        ca_bundle: false,
+        sandbox: "seatbelt",
+      },
     },
     ...["a", "other"].map((session) => ({
       kind: "turn_finished" as const,

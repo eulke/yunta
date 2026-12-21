@@ -18,16 +18,20 @@
 //! TLS failure that follows would blame the certificate instead of the configuration.
 //!
 //! A cause is kept as data and rendered for its reader: a remote caller learns no host path and
-//! no OS error, the daemon's own log learns both.
+//! no OS error, the daemon's own log learns both. `daemon.status` carries it
+//! ([`DaemonCaBundle::view`]), so `yunta doctor` says why the daemon's clients are refused.
 
 use std::path::Path;
 use std::sync::Arc;
 
 use yunta_domain::config::HostConfig;
+use yunta_domain::launch::{InvalidConfigLayer, LaunchIssue, TrustStoreIssue};
 use yunta_protocol::error::ProtocolError;
-use yunta_sandbox::ca_bundle::{CaBundle, CaBundleError, CaBundleSite};
+use yunta_protocol::views::{DaemonTrustView, LaunchIssueView};
+use yunta_sandbox::ca_bundle::{CaBundle, CaBundleSite};
+use yunta_sandbox::host_paths::HostPaths;
 
-use crate::engine::InvalidLayer;
+use crate::refusal::launch_refusal;
 
 /// Starts an HTTP client of the daemon: it trusts the system's roots plus `ca_bundle`. Fails when
 /// the client library refuses one of the bundle's roots, so no client trusts fewer roots than the
@@ -39,22 +43,6 @@ pub fn http_client_builder(ca_bundle: &CaBundle) -> reqwest::Result<reqwest::Cli
         .map(|der| reqwest::Certificate::from_der(der))
         .collect::<reqwest::Result<Vec<_>>>()?;
     Ok(reqwest::Client::builder().tls_certs_merge(roots))
-}
-
-/// The refusal a caller reports for a bundle that cannot load or stage. A `remote` reader learns
-/// no host path and no OS error.
-#[must_use]
-pub fn ca_bundle_refusal(err: &CaBundleError, remote: bool) -> ProtocolError {
-    let message = err.message(remote);
-    match err {
-        CaBundleError::Invalid(_) | CaBundleError::Unreadable { .. } => {
-            ProtocolError::invalid("network_ca_bundle_invalid", message)
-        }
-        CaBundleError::Forbidden(_) => {
-            ProtocolError::refused("network_ca_bundle_forbidden", message)
-        }
-        CaBundleError::Staging(_) => ProtocolError::internal(message),
-    }
 }
 
 /// The bundle the daemon's own clients trust for its whole life, or the cause that explains why
@@ -72,9 +60,9 @@ pub struct DaemonCaBundle {
 #[derive(Debug)]
 enum NoTrustStore {
     /// A trusted layer does not parse, so the bundle it may name is unknown.
-    InvalidLayer(InvalidLayer),
+    InvalidLayer(Box<InvalidConfigLayer>),
     /// The bundle the layers name does not load.
-    Bundle(CaBundleError),
+    Bundle(TrustStoreIssue),
     /// The task that reads the layers and the bundle did not finish.
     Task(tokio::task::JoinError),
 }
@@ -82,8 +70,8 @@ enum NoTrustStore {
 impl NoTrustStore {
     fn refusal(&self, remote: bool) -> ProtocolError {
         match self {
-            Self::InvalidLayer(layer) => layer.refusal(remote),
-            Self::Bundle(err) => ca_bundle_refusal(err, remote),
+            Self::InvalidLayer(layer) => launch_refusal(layer.clone(), remote),
+            Self::Bundle(issue) => launch_refusal(issue.clone(), remote),
             Self::Task(err) => {
                 ProtocolError::internal(format!("trusted layers load task failed: {err}"))
             }
@@ -110,14 +98,17 @@ impl From<CaBundle> for DaemonCaBundle {
 impl DaemonCaBundle {
     /// Loads the `network.ca_bundle` of the trusted layers the daemon starts with (machine,
     /// organization, and person when `person_root` is given, the same layers a launch reads),
-    /// refused inside `repository`, its default project. `remote` says the daemon serves remote
-    /// callers, who are told the refusal without the server's paths.
+    /// refused inside `repository`, its default project, with `~/` meaning the home of
+    /// `host_paths`. `remote` says the daemon serves remote callers, who are told the refusal
+    /// without the server's paths.
     pub async fn load(
+        host_paths: &HostPaths,
         data_dir: &Path,
         person_root: Option<&Path>,
         repository: &Path,
         remote: bool,
     ) -> Self {
+        let host_paths = host_paths.clone();
         let data_dir = data_dir.to_path_buf();
         let person_root = person_root.map(Path::to_path_buf);
         let repository = repository.to_path_buf();
@@ -125,13 +116,8 @@ impl DaemonCaBundle {
             let layers = crate::engine::read_trusted_host_layers(&data_dir, person_root.as_deref())
                 .map_err(NoTrustStore::InvalidLayer)?;
             let host = yunta_domain::config::resolve_layers(&layers).host;
-            load_ca_bundle(
-                &host,
-                &crate::exec_loop::confinement::host_home_dir(),
-                &data_dir,
-                &[&repository],
-            )
-            .map_err(NoTrustStore::Bundle)
+            load_ca_bundle(&host, &host_paths, &data_dir, &[&repository])
+                .map_err(NoTrustStore::Bundle)
         })
         .await
         .unwrap_or_else(|err| Err(NoTrustStore::Task(err)));
@@ -159,6 +145,45 @@ impl DaemonCaBundle {
     pub fn start_error(&self) -> Option<ProtocolError> {
         self.roots.as_ref().err().map(|none| none.refusal(false))
     }
+
+    /// The state of the trust store for a `remote` or local reader of the daemon's status:
+    /// why it is missing, and whether a launch's staged roots hold the bundle alone because the
+    /// machine the bundle was loaded for has no system roots file.
+    #[must_use]
+    pub fn view(&self, remote: bool) -> DaemonTrustView {
+        let restart = |view: LaunchIssueView| LaunchIssueView {
+            fix: format!("{}, then run `yunta daemon restart`", view.fix),
+            ..view
+        };
+        match &self.roots {
+            Ok(bundle) => DaemonTrustView {
+                missing: None,
+                bundle_without_system_roots: bundle.bundle_without_system_roots(),
+            },
+            Err(none) => DaemonTrustView {
+                missing: Some(match none.as_ref() {
+                    NoTrustStore::InvalidLayer(layer) => restart(LaunchIssueView::for_reader(
+                        &LaunchIssue::from(layer.clone()),
+                        remote,
+                    )),
+                    NoTrustStore::Bundle(issue) => restart(LaunchIssueView::for_reader(
+                        &LaunchIssue::from(issue.clone()),
+                        remote,
+                    )),
+                    NoTrustStore::Task(err) => LaunchIssueView {
+                        code: "trust_store_unavailable".to_string(),
+                        message: if remote {
+                            "the daemon could not read its trusted layers".to_string()
+                        } else {
+                            format!("the task that reads the trusted layers did not finish: {err}")
+                        },
+                        fix: "run `yunta daemon restart`".to_string(),
+                    },
+                }),
+                bundle_without_system_roots: false,
+            },
+        }
+    }
 }
 
 /// The bundle `host` names for a launch in `repository`, or the system's roots alone when it
@@ -166,14 +191,14 @@ impl DaemonCaBundle {
 /// file of at most 2 MiB.
 pub fn load_ca_bundle(
     host: &HostConfig,
-    home: &Path,
+    host_paths: &HostPaths,
     data_dir: &Path,
     repository: &[&Path],
-) -> Result<CaBundle, CaBundleError> {
+) -> Result<CaBundle, TrustStoreIssue> {
     CaBundle::load(
         host.network_ca_bundle.as_deref(),
         &CaBundleSite {
-            home,
+            host_paths,
             data_dir,
             repository,
             read_deny: &host.read.deny,

@@ -38,7 +38,7 @@ use yunta_workspace::git::HermeticGit;
 fn init_sample_git_repo(dir: &Path) {
     std::fs::create_dir_all(dir).unwrap();
     let scratch = dir.join(".git-scratch");
-    let git = HermeticGit::new(scratch).unwrap();
+    let git = HermeticGit::new(scratch, &yunta_testkit::host::path_var()).unwrap();
     git.run(dir, &["init", "-b", "main"]).unwrap();
     std::fs::create_dir_all(dir.join(".yunta/workflows")).unwrap();
     std::fs::write(dir.join("tracked.txt"), "initial-content\n").unwrap();
@@ -96,6 +96,7 @@ async fn continuous_worker_daemon_local_blobs_wfq_checkpoint_and_fencing_e2e() {
             forge,
             live_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .expect("open engine"),
     );
@@ -196,6 +197,7 @@ async fn continuous_worker_daemon_local_blobs_wfq_checkpoint_and_fencing_e2e() {
         poll_interval: Duration::from_millis(50),
         work_dir: Some(tmp.path().join("w1-work")),
         external_sandbox: true,
+        host_paths: yunta_testkit::host::host_paths(tmp.path().join("worker-home")),
         once: true,
     };
     let w1_summary = WorkerDaemon::run(w1_cfg, CancellationToken::new())
@@ -500,6 +502,7 @@ async fn continuous_worker_daemon_local_blobs_wfq_checkpoint_and_fencing_e2e() {
         poll_interval: Duration::from_millis(50),
         work_dir: Some(tmp.path().join("w2-work")),
         external_sandbox: true,
+        host_paths: yunta_testkit::host::host_paths(tmp.path().join("worker-home")),
         once: true,
     };
     let w2_summary = WorkerDaemon::run(w2_cfg, CancellationToken::new())
@@ -612,6 +615,7 @@ async fn postgres_minio_multi_pod_failover_notify_backup_and_worker_recovery_e2e
             Arc::new(InMemoryForge::new()),
             live_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .expect("pod1 engine"),
     );
@@ -651,6 +655,7 @@ async fn postgres_minio_multi_pod_failover_notify_backup_and_worker_recovery_e2e
             Arc::new(InMemoryForge::new()),
             live_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .expect("pod2 engine"),
     );
@@ -840,6 +845,7 @@ async fn postgres_minio_multi_pod_failover_notify_backup_and_worker_recovery_e2e
         poll_interval: Duration::from_millis(50),
         work_dir: Some(tmp.path().join("s3-w1")),
         external_sandbox: true,
+        host_paths: yunta_testkit::host::host_paths(tmp.path().join("worker-home")),
         once: true,
     };
     let w1_summary = WorkerDaemon::run(w1_cfg, CancellationToken::new())
@@ -922,6 +928,7 @@ async fn postgres_minio_multi_pod_failover_notify_backup_and_worker_recovery_e2e
         poll_interval: Duration::from_millis(50),
         work_dir: Some(tmp.path().join("s3-w2")),
         external_sandbox: true,
+        host_paths: yunta_testkit::host::host_paths(tmp.path().join("worker-home")),
         once: true,
     };
     let w2_summary = WorkerDaemon::run(w2_cfg, CancellationToken::new())

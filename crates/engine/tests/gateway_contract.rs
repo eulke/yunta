@@ -27,7 +27,8 @@ fn fixed_clock() -> Clock {
 }
 
 fn init_git_repo(dir: &Path, scratch: &Path) {
-    let git = HermeticGit::new(scratch.to_path_buf()).expect("hermetic git");
+    let git = HermeticGit::new(scratch.to_path_buf(), &yunta_testkit::host::path_var())
+        .expect("hermetic git");
     git.run(dir, &["init", "-b", "main"]).expect("git init");
     git.run(dir, &["add", "."]).expect("git add");
     git.run(dir, &["commit", "-m", "initial"])
@@ -35,7 +36,7 @@ fn init_git_repo(dir: &Path, scratch: &Path) {
 }
 
 struct TestRepo {
-    _tmp: TempDir,
+    tmp: TempDir,
     repo: PathBuf,
     person: PathBuf,
     data: PathBuf,
@@ -61,7 +62,7 @@ fn setup_repo(person_yaml: &str, project_yaml: &str, workflow_yaml: &str) -> Tes
     }
     init_git_repo(&repo, &scratch);
     TestRepo {
-        _tmp: tmp,
+        tmp,
         repo,
         person,
         data,
@@ -105,6 +106,7 @@ runners:
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(fixture.tmp.path().join("home")),
     )
     .unwrap();
 
@@ -170,10 +172,10 @@ runners:
     assert!(
         preflight.issues.iter().any(|i| matches!(
             &i.kind,
-            PreflightIssueKind::PolicyDenied { rule }
-                if rule == "policy_personal_private_gateway_denied"
+            PreflightIssueKind::Provider { issue, .. }
+                if issue == "policy_personal_private_gateway_denied"
         )),
-        "expected policy_personal_private_gateway_denied in preflight: {:?}",
+        "expected the launch value's policy_personal_private_gateway_denied in preflight: {:?}",
         preflight.issues
     );
 }
@@ -209,6 +211,7 @@ runners:
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(fixture.tmp.path().join("home")),
     )
     .unwrap();
 
@@ -283,6 +286,7 @@ nodes:
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(fixture.tmp.path().join("home")),
     )
     .unwrap();
 
@@ -430,6 +434,7 @@ providers:
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         false,
+        yunta_testkit::host::host_paths(ca_tmp.path().join("home")),
     )
     .unwrap();
     engine.register_denied_loopback_port(daemon_port);
@@ -561,6 +566,7 @@ async fn resume_run_validates_gateways_even_without_runner_override_or_org_polic
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
     assert!(engine.active_policy().is_none());
@@ -679,31 +685,37 @@ providers:
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
 
-    // A gateway-bound provider whose credential names an undeclared secret reports `Invalid`
-    // in `provider.status` (consistent with `config.check`).
+    // A gateway-bound provider whose credential names an undeclared secret shows the launch
+    // value's issue in `provider.status`, the same `config.check` reports; the gateway itself is
+    // sound.
     let cfg = engine.load_config();
     let statuses = engine.provider_statuses_for_caller(&cfg, false);
     let bad = statuses
         .iter()
         .find(|p| p.id == "claude-badcase")
         .expect("claude-badcase status");
+    assert!(
+        bad.issues
+            .iter()
+            .any(|issue| issue.code == "provider_secret_undeclared"),
+        "an undeclared credential secret is the launch's issue in provider.status: {bad:?}"
+    );
     assert_eq!(
         bad.gateway.as_ref().map(|g| g.state),
-        Some(GatewayStatusState::Invalid),
-        "an undeclared credential secret must report Invalid in provider.status: {:?}",
-        bad.gateway
+        Some(GatewayStatusState::Configured),
+        "{bad:?}"
     );
 
     // The built-in `yunta-server` gateway reports itself as built-in and redacts `origin` remotely.
-    engine.set_builtin_gateway_info_hook(Arc::new(|kind| {
-        if kind == "claude" {
-            Some("http://127.0.0.1:43210".to_string())
-        } else {
-            None
-        }
+    engine.set_builtin_gateway_info_hook(Arc::new(|| {
+        Some(yunta_providers::launch::BuiltinGateway {
+            url: "http://127.0.0.1:43210".to_string(),
+            api: yunta_providers::launch::ModelApi::AnthropicMessages,
+        })
     }));
     let local_status = engine.provider_statuses_for_caller(&cfg, false);
     let local_gw = local_status
@@ -730,7 +742,7 @@ providers:
     // Clear built-in hook and enforce `OrgPolicy` with BOTH `providers_allow` and `models_allow`:
     // `box.run --provider claude-corp` must succeed (NOT fail with `policy_model_pin_required`),
     // while an excluded provider must fail with `policy_provider_denied`.
-    engine.set_builtin_gateway_info_hook(Arc::new(|_| None));
+    engine.set_builtin_gateway_info_hook(Arc::new(|| None));
     engine.set_active_policy(Some(OrgPolicy {
         providers_allow: vec!["claude-corp".to_string()],
         models_allow: vec!["claude-sonnet-4-6".to_string()],
@@ -749,6 +761,59 @@ providers:
     assert_eq!(denied.rule.as_deref(), Some("policy_provider_denied"));
 }
 
+/// `box.run --provider` runs no CLI, so only the provider's network can refuse it: a provider
+/// whose binary is missing and that holds no login runs its command behind a usable gateway,
+/// and the same provider is refused once the policy denies its gateway, with the launch value's
+/// code.
+/// Reached by: `crates/engine/src/engine.rs`, `crates/engine/src/exec_loop/gateway.rs`, `crates/providers/src/launch/resolve.rs`
+#[tokio::test]
+async fn box_run_with_provider_is_refused_only_by_the_provider_network() {
+    let tmp = TempDir::new().unwrap();
+    let missing = tmp.path().join("opt/claude");
+    let fixture = setup_repo(
+        &format!(
+            "version: 1\nproviders:\n  claude-corp:\n    cli: claude\n    command: [\"{}\"]\n    gateway: \"https://gw.example.com\"\n",
+            missing.display()
+        ),
+        "version: 1\n",
+        DEMO_WORKFLOW,
+    );
+    let engine = Engine::open(
+        fixture.repo.clone(),
+        fixture.person.clone(),
+        fixture.data.clone(),
+        Arc::new(InMemoryForge::new()),
+        fixed_clock(),
+        true,
+        yunta_testkit::host::host_paths(fixture.tmp.path().join("home")),
+    )
+    .unwrap();
+    let statuses = engine.provider_statuses_for_caller(&engine.load_config(), false);
+    let corp = statuses.iter().find(|p| p.id == "claude-corp").unwrap();
+    assert!(
+        corp.issues
+            .iter()
+            .any(|issue| issue.code == "provider_binary_not_found"),
+        "a session of this provider could not launch: {corp:?}"
+    );
+
+    let ran = engine
+        .box_run_with_provider(&["true".to_string()], Some("claude-corp"), true, false)
+        .await
+        .expect("a missing binary does not stop a command that runs no CLI");
+    assert_eq!(ran.exit_code, Some(0));
+
+    engine.set_active_policy(Some(OrgPolicy {
+        network_hosts_deny: vec!["gw.example.com".to_string()],
+        ..OrgPolicy::default()
+    }));
+    let refused = engine
+        .box_run_with_provider(&["true".to_string()], Some("claude-corp"), true, false)
+        .await
+        .expect_err("a gateway the policy denies refuses the command");
+    assert_eq!(refused.rule.as_deref(), Some("policy_host_denied"));
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn concurrent_box_run_invocations_do_not_sweep_each_other() {
@@ -763,6 +828,7 @@ async fn concurrent_box_run_invocations_do_not_sweep_each_other() {
             Arc::new(InMemoryForge::new()),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(fixture.tmp.path().join("home")),
         )
         .unwrap(),
     );

@@ -112,6 +112,18 @@ pub enum ProviderAction {
     Models,
     /// Show provider binary availability and hosts.
     Status,
+    /// Show how a provider would launch on this machine and prove each step, spending no
+    /// tokens unless `--turn` is given.
+    Probe {
+        /// Provider id or built-in CLI name.
+        provider: String,
+        /// Override the run's default `loads:` (`run` or `person`).
+        #[arg(long, value_name = "MODE", value_parser = ["run", "person"])]
+        loads: Option<String>,
+        /// Send one turn, which spends tokens.
+        #[arg(long)]
+        turn: bool,
+    },
 }
 
 /// Subcommands under `yunta config`.

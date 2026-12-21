@@ -2026,6 +2026,33 @@ fn render_summary_place(
                 .child(SharedString::from(dec.question.clone())),
         );
 
+    for issue in &dec.launch_issues {
+        col = col.child(
+            div()
+                .p(theme.space(surco_tokens::Space::Md))
+                .rounded(theme.radius(surco_tokens::RadiusStep::Sm))
+                .bg(theme.tone_warning_bg())
+                .flex()
+                .flex_col()
+                .gap(theme.space(surco_tokens::Space::Xs))
+                .child(
+                    div()
+                        .text_size(theme.scaled(12.5))
+                        .text_color(theme.tone_warning_fg())
+                        .child(SharedString::from(format!(
+                            "{} ({})",
+                            issue.message, issue.code
+                        ))),
+                )
+                .child(
+                    div()
+                        .text_size(theme.scaled(12.0))
+                        .text_color(theme.ink_body())
+                        .child(SharedString::from(format!("fix: {}", issue.fix))),
+                ),
+        );
+    }
+
     if let OperationalState::Round3(msg) = op_state {
         col = col.child(
             div()

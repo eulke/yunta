@@ -13,7 +13,7 @@ use gpui::{
     canvas, div, point, prelude::*, px, App, Bounds, Context, Entity, FocusHandle, Focusable, Hsla,
     PathBuilder, Pixels, Render, SharedString, Window,
 };
-use surco_tokens::{RadiusStep, Space, TypeRole};
+use surco_tokens::{RadiusStep, Space, Tone, TypeRole};
 use yunta_domain::event::RunStatus;
 use yunta_domain::id::RunId;
 use yunta_domain::initiative::{InitiativeStageStatus, InitiativeState};
@@ -23,11 +23,12 @@ use yunta_domain::merge_queue::{MergeQueueItemState, MergeQueueMode};
 use yunta_domain::metrics::{
     EconomicsMetrics, FlowMetrics, HarnessHealthMetrics, QualityReworkMetrics,
 };
-use yunta_protocol::methods::Method;
+use yunta_protocol::methods::{Method, ProbeRowTone, ProbeStepState, ProviderProbeResult};
 use yunta_protocol::views::{
-    ExpectedRevision, InputCheckError, MigrationSeverity, ModelDiscoverySource,
-    PendingMigrationView, PreflightIssue, PreflightIssueKind, ProjectInitView,
-    ProviderModelCatalogView, RemediationAction, WorkflowInputKind, WorkflowInputView,
+    DaemonNoticeTone, DaemonStatusView, ExpectedRevision, InputCheckError, MigrationSeverity,
+    ModelDiscoverySource, PendingMigrationView, PreflightIssue, PreflightIssueKind,
+    ProjectInitView, ProviderModelCatalogView, RemediationAction, WorkflowInputKind,
+    WorkflowInputView,
 };
 
 use crate::connection::DaemonConnection;
@@ -37,8 +38,8 @@ use crate::views::confirmation::ConfirmationSheet;
 use crate::views::text_input::{TextInput, TextInputEvent};
 use crate::workspace::{
     format_migration_domain, format_migration_risk, format_run_status, run_status_glyph,
-    ConfigScope, DesktopStore, FactorySection, OperationalState, WindowOrigin, WorkSubtab,
-    CONFIRMATION_ARM_LOCK_MS,
+    ConfigScope, DesktopStore, FactorySection, OperationalState, ProviderProbe, WindowOrigin,
+    WorkSubtab, CONFIRMATION_ARM_LOCK_MS,
 };
 
 /// Top header strip height inside factory control-plane views (`36px`).
@@ -1484,7 +1485,9 @@ impl FactoryWorkspaceView {
             PreflightIssueKind::MissingCommands { commands } => {
                 format!("Missing commands: {}", commands.join(", "))
             }
-            PreflightIssueKind::NoProvidersAvailable => "No provider CLIs available".to_string(),
+            PreflightIssueKind::Provider { provider, .. } => {
+                format!("Provider `{provider}` cannot launch")
+            }
             PreflightIssueKind::WorkflowNotFound { workflow } => {
                 format!("Workflow not found: {workflow}")
             }
@@ -1534,8 +1537,7 @@ impl FactoryWorkspaceView {
         let effective_remediation = issue.remediation.clone().or(match &issue.kind {
             PreflightIssueKind::ProjectNotInitialized => Some(RemediationAction::InitProject),
             PreflightIssueKind::MaintenanceRequired => Some(RemediationAction::RunMigrate),
-            PreflightIssueKind::NoProvidersAvailable
-            | PreflightIssueKind::GatewayUnavailable { .. } => {
+            PreflightIssueKind::Provider { .. } | PreflightIssueKind::GatewayUnavailable { .. } => {
                 Some(RemediationAction::CheckProviders)
             }
             _ => None,
@@ -3852,7 +3854,7 @@ impl FactoryWorkspaceView {
     }
 
     fn render_migrations(&self, theme: &DesktopTheme, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let (plan_opt, plan_err, maintenance_reason, is_admin, applying) = {
+        let (plan_opt, plan_err, maintenance_reason, is_admin, applying, daemon_notices) = {
             let s = self.store.read(cx);
             (
                 s.migration_plan.clone(),
@@ -3860,6 +3862,10 @@ impl FactoryWorkspaceView {
                 s.maintenance_reason.clone(),
                 s.is_admin(),
                 s.migration_applying,
+                s.daemon_status
+                    .as_ref()
+                    .map(daemon_notice_rows)
+                    .unwrap_or_default(),
             )
         };
 
@@ -4055,6 +4061,26 @@ impl FactoryWorkspaceView {
         }
 
         col = col.child(summary_card);
+        if !daemon_notices.is_empty() {
+            col = col.child(
+                div()
+                    .id("factory-daemon-notices")
+                    .p(theme.space(Space::Md))
+                    .rounded(theme.radius(RadiusStep::Sm))
+                    .bg(theme.surface_raised())
+                    .border_1()
+                    .border_color(theme.border_subtle())
+                    .flex()
+                    .flex_col()
+                    .gap(theme.space(Space::Xxs))
+                    .child(section_label("DAEMON", theme))
+                    .children(
+                        daemon_notices
+                            .into_iter()
+                            .map(|(text, tone)| toned_row(text, tone, theme)),
+                    ),
+            );
+        }
 
         let Some(plan) = plan_opt else {
             if let Some(err_msg) = plan_err {
@@ -4237,9 +4263,13 @@ impl FactoryWorkspaceView {
     }
 
     fn render_providers(&self, theme: &DesktopTheme, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let (providers, catalogs) = {
+        let (providers, catalogs, probes) = {
             let s = self.store.read(cx);
-            (s.providers.clone(), s.provider_models.clone())
+            (
+                s.providers.clone(),
+                s.provider_models.clone(),
+                s.provider_probes.clone(),
+            )
         };
         let mut col = div()
             .id("factory-providers-scroll")
@@ -4375,7 +4405,7 @@ impl FactoryWorkspaceView {
                     GatewayStatusState::Configured => "managed",
                     _ => "unavailable",
                 });
-                let mut gw_box = div()
+                let gw_box = div()
                     .pt(theme.space(surco_tokens::Space::Xs))
                     .border_t_1()
                     .border_color(theme.border_subtle())
@@ -4414,16 +4444,29 @@ impl FactoryWorkspaceView {
                                     .child(gw_state_label),
                             ),
                     );
-                if let Some(ref detail) = gw.detail {
-                    gw_box = gw_box.child(
+                card = card.child(gw_box);
+            }
+            // What stops a session of the provider, in the launch value's own words.
+            for issue in &prov.issues {
+                card = card
+                    .child(
                         div()
                             .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                             .text_color(theme.tone_danger_fg())
-                            .child(SharedString::from(detail.clone())),
+                            .child(SharedString::from(format!(
+                                "{} ({})",
+                                issue.message, issue.code
+                            ))),
+                    )
+                    .child(
+                        div()
+                            .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
+                            .text_color(theme.ink_muted())
+                            .child(SharedString::from(format!("fix: {}", issue.fix))),
                     );
-                }
-                card = card.child(gw_box);
             }
+            card =
+                card.child(self.render_provider_probe(&prov.id, probes.get(&prov.id), theme, cx));
             if let Some(cat) = catalog_opt {
                 card = card.child(render_provider_catalog_block(&cat, theme));
             }
@@ -4461,6 +4504,124 @@ impl FactoryWorkspaceView {
         }
         col.into_any_element()
     }
+}
+
+impl FactoryWorkspaceView {
+    /// The probe button of one provider's card and the last answer it got, painted as typed.
+    fn render_provider_probe(
+        &self,
+        provider: &str,
+        probe: Option<&ProviderProbe>,
+        theme: &DesktopTheme,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let running = matches!(probe, Some(ProviderProbe::Running));
+        let id = provider.to_string();
+        let button = small_btn(
+            &format!("provider-probe-{provider}"),
+            if running { "Probing" } else { "Probe" },
+            !running,
+            theme,
+            cx.listener(move |this, _, _, cx| {
+                let id = id.clone();
+                this.connection.update(cx, |c, cx| c.probe_provider(id, cx));
+            }),
+        );
+        let rows = match probe {
+            None => vec![(
+                "Probe shows how this provider would launch on the daemon's machine and proves \
+                 each step; no turn is sent."
+                    .to_string(),
+                Tone::Muted,
+            )],
+            Some(ProviderProbe::Running) => vec![(
+                "The CLI starts inside the sandbox; no turn is sent.".to_string(),
+                Tone::Muted,
+            )],
+            Some(ProviderProbe::Failed(fix)) => {
+                vec![(format!("Probe failed: {fix}"), Tone::Danger)]
+            }
+            Some(ProviderProbe::Answered(result)) => provider_probe_rows(result),
+        };
+        div()
+            .pt(theme.space(Space::Xs))
+            .border_t_1()
+            .border_color(theme.border_subtle())
+            .flex()
+            .flex_col()
+            .gap(theme.space(Space::Xxs))
+            .child(div().flex().flex_row().child(button))
+            .children(
+                rows.into_iter()
+                    .map(|(text, tone)| toned_row(text, tone, theme)),
+            )
+    }
+}
+
+/// One monospaced caption row in the color of `tone`.
+fn toned_row(text: String, tone: Tone, theme: &DesktopTheme) -> gpui::Div {
+    div()
+        .font_family(mono_font_family())
+        .text_size(theme.type_px(TypeRole::Caption))
+        .text_color(match tone {
+            Tone::Success => theme.tone_success_fg(),
+            Tone::Danger => theme.tone_danger_fg(),
+            Tone::Warning => theme.tone_warning_fg(),
+            Tone::Info => theme.tone_info_fg(),
+            Tone::Muted => theme.ink_muted(),
+            Tone::Strong => theme.ink_primary(),
+            _ => theme.ink_body(),
+        })
+        .when(tone == Tone::Strong, |row| {
+            row.font_weight(gpui::FontWeight::SEMIBOLD)
+        })
+        .child(SharedString::from(text))
+}
+
+/// What the daemon says beside its status, each row with the tone it is painted in: each
+/// warning, the missing trust store with its fix, and the note for a bundle on a machine with no
+/// system roots file.
+#[must_use]
+pub fn daemon_notice_rows(status: &DaemonStatusView) -> Vec<(String, Tone)> {
+    let mut rows = Vec::new();
+    for notice in &status.notices {
+        let tone = match notice.tone {
+            DaemonNoticeTone::Problem => Tone::Danger,
+            DaemonNoticeTone::Warning => Tone::Warning,
+            DaemonNoticeTone::Note => Tone::Info,
+        };
+        rows.push((notice.text.clone(), tone));
+        if let Some(fix) = &notice.fix {
+            rows.push((format!("  fix: {fix}"), Tone::Muted));
+        }
+    }
+    rows
+}
+
+/// The rows of one probe answer, each with the tone it is painted in: the CLI, what the machine
+/// imposes, the plan part by part, the proof step by step and the verdict.
+#[must_use]
+pub fn provider_probe_rows(result: &ProviderProbeResult) -> Vec<(String, Tone)> {
+    result
+        .rows()
+        .into_iter()
+        .map(|row| {
+            let tone = match row.tone {
+                ProbeRowTone::Heading => Tone::Strong,
+                ProbeRowTone::Body => Tone::Default,
+                ProbeRowTone::Warning => Tone::Warning,
+                ProbeRowTone::Problem => Tone::Danger,
+                ProbeRowTone::Muted => Tone::Muted,
+                ProbeRowTone::Ready => Tone::Success,
+            };
+            let text = row.text(|state| match state {
+                ProbeStepState::Passed => "\u{2713}",
+                ProbeStepState::Failed => "\u{2715}",
+                ProbeStepState::NotRun => "\u{b7}",
+            });
+            (text, tone)
+        })
+        .collect()
 }
 
 impl Render for FactoryWorkspaceView {

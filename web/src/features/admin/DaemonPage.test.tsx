@@ -224,4 +224,56 @@ describe("DaemonPage migrations", () => {
     expect(screen.getByText("yunta migrate --apply --include-advisory")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Apply advisory migrations" })).toBeNull();
   });
+
+  it("says each warning and the state of the daemon's trust store", async () => {
+    const missingStatus: DaemonStatusView = {
+      ...READY_STATUS,
+      warnings: ["the event log is 2 GiB"],
+      trust: {
+        missing: {
+          code: "ca_bundle_unreadable",
+          message: "`network.ca_bundle` names a file that cannot be read",
+          fix: "point `network.ca_bundle` at a readable PEM file",
+        },
+      },
+      notices: [
+        { tone: "warning", text: "Warning: the event log is 2 GiB" },
+        {
+          tone: "problem",
+          text: "The daemon has no trust store for its own HTTP clients: `network.ca_bundle` names a file that cannot be read",
+          fix: "point `network.ca_bundle` at a readable PEM file",
+        },
+      ],
+    };
+    const adminInit: InitializeResult = {
+      protocol_version: 1,
+      server_version: "0.1.0",
+      capabilities: ["web"],
+      role: "admin",
+      actor_id: "alice",
+    };
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(adminInit);
+    vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
+      if (method === "daemon.status") return missingStatus as never;
+      if (method === "migration.plan") return CLEAN_PLAN as never;
+      return {} as never;
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <DaemonPage />
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Warning: the event log is 2 GiB")).toBeTruthy();
+    });
+    expect(screen.getByRole("alert").textContent).toBe(
+      "The daemon has no trust store for its own HTTP clients: `network.ca_bundle` names a file that cannot be readfix: point `network.ca_bundle` at a readable PEM file",
+    );
+    expect(screen.queryByText(/no system roots file/)).toBeNull();
+  });
 });

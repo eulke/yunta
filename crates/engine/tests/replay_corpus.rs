@@ -384,7 +384,7 @@ nodes:
                 runner_name: Some(role.clone()),
                 provider: ProviderId::example(),
                 resume_handle: None,
-                gateway: None,
+                launch: yunta_domain::launch::SessionLaunch::example(),
             },
         );
         push(&mut events, charge(session.clone(), amount));

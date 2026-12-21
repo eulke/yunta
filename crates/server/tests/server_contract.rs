@@ -104,6 +104,7 @@ fn setup_server_fixture() -> (TempDir, Arc<InMemoryForge>, Arc<Dispatcher>) {
             forge.clone(),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .expect("engine open"),
     );
@@ -170,7 +171,7 @@ fn seed_waiting_turn(dispatcher: &Dispatcher, kind: yunta_domain::event::Decisio
             resume_handle: None,
             requested_model: None,
             runner_name: None,
-            gateway: None,
+            launch: yunta_domain::launch::SessionLaunch::example(),
         },
         EventBody::TurnStarted {
             session: session.clone(),

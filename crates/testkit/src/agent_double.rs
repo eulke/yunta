@@ -17,12 +17,12 @@ use yunta_domain::document::{
     SpecDocument, TaskChange, TaskCriterion, TaskItem, TasksDocument,
 };
 use yunta_domain::id::{GateId, OptionId, TaskId};
+use yunta_domain::launch::SandboxBackend;
 use yunta_providers::declaration::{CapabilitySet, ProviderKind};
 use yunta_providers::port::{
     BoxFuture, ProviderError, ProviderRuntime, Session, SessionControl, SessionEnd, SessionEvent,
     SessionFailureCause, SessionSpec, StopReason, Turn, Usage,
 };
-use yunta_sandbox::confinement::SandboxBackend;
 
 /// Capacity of the session event channel for test double sessions.
 const EVENT_CHANNEL_CAPACITY: usize = 64;
@@ -71,6 +71,18 @@ pub enum ProtocolTestMode {
     TurnEndedUsageOnly { input: u64, output: u64 },
     /// Block on turn 1 until [`SessionControl::send`] delivers a steer message or [`SessionControl::interrupt`] fires.
     WaitForSteerOrInterrupt,
+    /// On the first turn of the first session, write `contents` over the login file the
+    /// session's built home links, as a CLI does when it logs in as another account or rewrites
+    /// its tokens, then fulfill like [`Self::AutoFulfill`].
+    ReplaceLoginFirst { contents: String },
+    /// On the first turn of the first session, write `contents` over the login file like
+    /// [`Self::ReplaceLoginFirst`], then block like [`Self::WaitForSteerOrInterrupt`] until an
+    /// interrupt fires, as a CLI the daemon stops in the middle of a turn.
+    ReplaceLoginThenWait { contents: String },
+    /// Replace the login like [`Self::ReplaceLoginFirst`] and fulfill; closing the first session
+    /// raises `hold.closing` and finishes only once the test raises `hold.release`, as a CLI slow
+    /// to exit while the daemon begins to stop.
+    ReplaceLoginThenHoldClose { contents: String, hold: CloseHold },
     /// On the first turn of the first session, invoke the `ask` tool with a three-question
     /// [`QuestionsDocument`] (`Bool`, `Choice`, `Text`) to park on a real `DecisionKind::Questions`
     /// decision, then fulfill normally on subsequent turns.
@@ -91,6 +103,16 @@ impl TestProviderTrace {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
     }
+}
+
+/// Two signals around the close of a session of [`ProtocolTestMode::ReplaceLoginThenHoldClose`]:
+/// the double raises `closing` once the engine starts closing the session, and finishes closing
+/// only after the test raises `release`. Each signal keeps its permit, so neither side must be
+/// waiting first.
+#[derive(Debug, Clone, Default)]
+pub struct CloseHold {
+    pub closing: Arc<Notify>,
+    pub release: Arc<Notify>,
 }
 
 /// Protocol-speaking test double implementing [`ProviderRuntime`] over the real `RunToolServer` socket.
@@ -143,6 +165,8 @@ struct DoubleControl {
     interrupt_notify: Arc<Notify>,
     trace: Arc<TestProviderTrace>,
     handle: String,
+    /// Held by the first close only, so a second close of the same session never waits.
+    close_hold: Mutex<Option<CloseHold>>,
 }
 
 impl SessionControl for DoubleControl {
@@ -163,7 +187,18 @@ impl SessionControl for DoubleControl {
     }
 
     fn close(&self) -> BoxFuture<'_, Result<(), ProviderError>> {
-        Box::pin(async { Ok(()) })
+        let hold = self
+            .close_hold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        Box::pin(async move {
+            if let Some(hold) = hold {
+                hold.closing.notify_one();
+                hold.release.notified().await;
+            }
+            Ok(())
+        })
     }
 
     fn resume_handle(&self) -> Option<String> {
@@ -182,7 +217,7 @@ impl ProviderRuntime for ProtocolTestProvider {
         Box::pin(async move {
             let ordinal = trace.open_count.fetch_add(1, Ordering::SeqCst);
             if let Ok(mut guard) = trace.opened_providers.lock() {
-                guard.push(spec.provider.id.clone());
+                guard.push(spec.provider.declaration.id.clone());
             }
 
             let (events_tx, events_rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
@@ -194,7 +229,16 @@ impl ProviderRuntime for ProtocolTestProvider {
                 interrupted: Arc::clone(&interrupted),
                 interrupt_notify: Arc::clone(&interrupt_notify),
                 trace: Arc::clone(&trace),
-                handle: format!("test-handle-{}", spec.session_id),
+                // The open ordinal, not the process mark: the mark carries the
+                // data directory's digest, which differs between surfaces whose
+                // event logs must match byte for byte.
+                handle: format!("test-handle-{ordinal}"),
+                close_hold: Mutex::new(match &mode {
+                    ProtocolTestMode::ReplaceLoginThenHoldClose { hold, .. } if ordinal == 0 => {
+                        Some(hold.clone())
+                    }
+                    _ => None,
+                }),
             });
 
             tokio::spawn(async move {
@@ -317,6 +361,44 @@ impl ProviderRuntime for ProtocolTestProvider {
                                 .await;
                             continue;
                         }
+                        ProtocolTestMode::ReplaceLoginFirst { contents }
+                        | ProtocolTestMode::ReplaceLoginThenHoldClose { contents, .. }
+                            if ordinal == 0 && turn_num == 1 =>
+                        {
+                            replace_login(&spec, contents).await;
+                        }
+                        ProtocolTestMode::ReplaceLoginThenWait { contents }
+                            if ordinal == 0 && turn_num == 1 =>
+                        {
+                            replace_login(&spec, contents).await;
+                            // best-effort: notify receiver if test session is still open.
+                            let _ = events_tx
+                                .send(SessionEvent::Voice {
+                                    delta: "waiting for interrupt\n".to_string(),
+                                })
+                                .await;
+                            loop {
+                                // Registered before the flag is read, so an interrupt between
+                                // the two still wakes this wait.
+                                let notified = interrupt_notify.notified();
+                                tokio::pin!(notified);
+                                notified.as_mut().enable();
+                                if interrupted.swap(false, Ordering::SeqCst) {
+                                    break;
+                                }
+                                notified.await;
+                            }
+                            // best-effort: notify receiver if test session is still open.
+                            let _ = events_tx
+                                .send(SessionEvent::TurnEnded {
+                                    turn_id: turn.id.clone(),
+                                    stop_reason: StopReason::Interrupted,
+                                    usage: None,
+                                    response_text: "interrupted".to_string(),
+                                })
+                                .await;
+                            continue;
+                        }
                         ProtocolTestMode::AskQuestions if ordinal == 0 && turn_num == 1 => {
                             // best-effort: notify receiver if test session is still open.
                             let _ = events_tx
@@ -401,6 +483,20 @@ impl ProviderRuntime for ProtocolTestProvider {
                 capabilities: CapabilitySet::default(),
             })
         })
+    }
+}
+
+/// Writes `contents` over the login file the session's built home links, as a CLI does when it
+/// logs in as another account or rewrites its tokens.
+async fn replace_login(spec: &SessionSpec, contents: &str) {
+    if let Some(login) = spec
+        .provider
+        .built_home
+        .as_ref()
+        .and_then(|home| home.login.as_ref())
+    {
+        // best-effort: a test asserting the replacement sees it fail.
+        let _ = tokio::fs::write(&login.file.target, contents).await;
     }
 }
 

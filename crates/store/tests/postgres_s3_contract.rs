@@ -1536,6 +1536,88 @@ fn postgres_competing_turns_survive_restart() {
     });
 }
 
+/// A run counts as confined while every session it opens records a launch inside an OS sandbox,
+/// whichever backend it recorded and whatever machine reads it; one session launched outside it
+/// takes the run out of `confined_runs`, also after a rebuild.
+/// Reached by: `crates/store/src/sqlite.rs`, `crates/store/src/postgres/mod.rs`
+fn confined_runs_follow_the_launch_record(store: &yunta_store::backend::ControlStore) {
+    use yunta_domain::id::{ProviderId, SessionId};
+    use yunta_domain::launch::{SandboxBackend, SessionLaunch};
+
+    let opened = |run: &RunId, seq: u64, n: u128, sandbox: SandboxBackend| Event {
+        run: run.clone(),
+        seq: Seq::new(seq).unwrap(),
+        at: Timestamp::from_millis(1_700_000_000_000 + i64::try_from(seq).unwrap()),
+        actor: Actor::engine(),
+        body: EventBody::SessionOpened {
+            session: SessionId::from_parts(1_700_000_000_000, n),
+            task: None,
+            node: NodePath::parse("implement").unwrap(),
+            visit: 1,
+            provider: ProviderId::parse("claude").unwrap(),
+            model: "sonnet".into(),
+            resume_handle: None,
+            requested_model: None,
+            review_role: None,
+            runner_name: None,
+            launch: SessionLaunch {
+                sandbox,
+                ..SessionLaunch::example()
+            },
+        },
+    };
+    let confined = RunId::from_parts(1_700_000_200_000, 1);
+    let mixed = RunId::from_parts(1_700_000_200_000, 2);
+    let elsewhere = RunId::from_parts(1_700_000_200_000, 3);
+    for event in [
+        run_created_event(&confined),
+        opened(&confined, 2, 1, SandboxBackend::Seatbelt),
+        opened(&confined, 3, 2, SandboxBackend::Seatbelt),
+        run_created_event(&mixed),
+        opened(&mixed, 2, 3, SandboxBackend::Seatbelt),
+        opened(&mixed, 3, 4, SandboxBackend::External),
+        opened(&mixed, 4, 5, SandboxBackend::Seatbelt),
+        run_created_event(&elsewhere),
+        opened(&elsewhere, 2, 6, SandboxBackend::Bubblewrap),
+    ] {
+        store.append(&event).unwrap();
+    }
+    let confined_runs = || {
+        store
+            .compute_metrics_summary_for_project_since(None, None)
+            .unwrap()
+            .harness_health
+            .unwrap()
+            .confined_runs
+    };
+    assert_eq!(confined_runs(), 2);
+    store.rebuild_projections().unwrap();
+    assert_eq!(confined_runs(), 2);
+}
+
+#[test]
+fn sqlite_confined_runs_follow_the_launch_record() {
+    let tmp = tempfile::tempdir().unwrap();
+    confined_runs_follow_the_launch_record(
+        &yunta_store::backend::ControlStore::open_sqlite(tmp.path().join("confined.db")).unwrap(),
+    );
+}
+
+#[test]
+fn postgres_confined_runs_follow_the_launch_record() {
+    let Some(dsn) = require_or_skip_env("YUNTA_TEST_POSTGRES_URL") else {
+        return;
+    };
+    confined_runs_follow_the_launch_record(
+        &yunta_store::backend::ControlStore::connect_postgres(PostgresConfig {
+            dsn,
+            schema: unique_test_schema("confined"),
+            ..PostgresConfig::default()
+        })
+        .unwrap(),
+    );
+}
+
 fn gateway_reservations(open: impl Fn() -> yunta_store::backend::ControlStore) {
     let run = "gateway-balance";
     let first = open();

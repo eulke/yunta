@@ -2,18 +2,20 @@
 //! decisions, providers, configuration, and combined doctor reports.
 
 use serde_json::Value;
-use surco_core::{Document, IconKind, TableRow};
+use surco_core::{Block, Document, IconKind, KeyValueRow, RichText, TableRow};
 use surco_tokens::Tone;
 use yunta_domain::config::Config;
 use yunta_domain::event::Event;
-use yunta_protocol::methods::{RunDeleteResult, RunPruneResult, WorkflowSaveResult};
+use yunta_protocol::methods::{
+    readiness_verdict, RunDeleteResult, RunPruneResult, WorkflowSaveResult,
+};
 use yunta_protocol::views::{
     ConfigSourceView, DaemonStatusView, DecisionSummaryView, MigrationPlanView,
     ModelDiscoverySource, NodeRouteView, ProjectInitView, ProviderModelCatalogView,
     ProviderStatusView, RunView, WorkflowCheckView,
 };
 
-use super::labels::{ask_policy_label, loads_policy_label, read_mode_label, workflow_place_label};
+use super::labels::{ask_policy_label, read_mode_label, workflow_place_label};
 use super::render_generic_value;
 use crate::blocks::{
     cell_plain, cell_strong, cell_toned, code_block, col_left, col_right, headline_doc, kv,
@@ -21,7 +23,7 @@ use crate::blocks::{
     table_block, titled_doc,
 };
 use crate::views::{
-    daemon_status_rows, decision_kind_label, node_status_tone, provider_status_blocks,
+    daemon_notice_blocks, daemon_status_rows, decision_kind_label, node_status_tone,
 };
 
 /// Renders registered projects (`yunta project list`).
@@ -523,7 +525,7 @@ pub fn render_config_value(val: &Value) -> Document {
     let mut doc = titled_doc("Configuration").with(kv_block(vec![
         kv("base", &cfg.run.project_base),
         kv("ask", ask_policy_label(cfg.run.default_ask)),
-        kv("loads", loads_policy_label(cfg.run.default_loads)),
+        kv("loads", cfg.run.default_loads.as_str()),
         kv("read mode", read_mode_label(cfg.host.read.mode)),
         kv(
             "run token cap",
@@ -607,8 +609,11 @@ pub fn render_doctor_report(
 ) -> Document {
     let available = providers.iter().filter(|p| p.available).count();
     let sandbox_available = daemon.sandbox_backend != "unavailable";
-    let ready =
-        config.ok && sandbox_available && available > 0 && daemon.maintenance_reason.is_none();
+    let ready = config.ok
+        && sandbox_available
+        && available > 0
+        && daemon.maintenance_reason.is_none()
+        && daemon.trust.missing.is_none();
     let (tone, icon, state) = if ready {
         (Tone::Success, Some(IconKind::Check), "ready")
     } else {
@@ -622,9 +627,7 @@ pub fn render_doctor_report(
             Some("install bubblewrap (`bwrap`) on Linux or verify Seatbelt/AppContainer support"),
         ));
     }
-    for warning in &daemon.warnings {
-        daemon_blocks.push(note(format!("Warning: {warning}")));
-    }
+    daemon_blocks.extend(daemon_notice_blocks(daemon));
     let mut doc =
         headline_doc(tone, icon, "Doctor check", state).with(section("Daemon", daemon_blocks));
 
@@ -654,7 +657,7 @@ pub fn render_doctor_report(
     let mut provider_blocks = if providers.is_empty() {
         vec![prose("No providers configured.")]
     } else {
-        provider_status_blocks(providers)
+        provider_verdict_blocks(providers)
     };
     if available == 0 {
         provider_blocks.push(problem_callout(
@@ -674,6 +677,28 @@ pub fn render_doctor_report(
             .collect()
     };
     doc.with(section("Configuration", cfg_blocks))
+}
+
+/// One line per provider: its verdict and its first problem, from the issues the launch value
+/// names, then where the whole proof is.
+fn provider_verdict_blocks(providers: &[ProviderStatusView]) -> Vec<Block> {
+    let rows = providers
+        .iter()
+        .map(|provider| {
+            let verdict = readiness_verdict(provider.issues.len());
+            match provider.issues.first() {
+                None => kv(&provider.id, verdict),
+                Some(first) => KeyValueRow::new(
+                    &provider.id,
+                    RichText::toned(Tone::Danger, format!("{verdict} {}", first.message)),
+                ),
+            }
+        })
+        .collect();
+    vec![
+        kv_block(rows),
+        note("`yunta provider probe <id>` shows how a provider would launch on this machine and proves each step."),
+    ]
 }
 
 /// Renders the `yunta doctor` report when the local daemon is operating in Maintenance Mode,

@@ -22,14 +22,15 @@ mod unix_contract {
     use tempfile::TempDir;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::{TcpListener, TcpStream, UnixListener};
+    use yunta_domain::launch::SandboxBackend;
     use yunta_sandbox::ca_bundle::{CaBundle, CaBundleSite};
     use yunta_sandbox::confinement::{
         wrap_command, CacheTemplates, Confinement, Network, ProxyEndpoint, ReplaceableFile,
-        ResourceLimits, SandboxBackend, SandboxError,
+        ResourceLimits, SandboxError,
     };
     use yunta_sandbox::env::{build_session_env, write_session_git_config, SessionEnvSpec};
     use yunta_sandbox::probe::probe_sandbox;
-    use yunta_sandbox::process::{sample_marked_processes, ConfinedChild};
+    use yunta_sandbox::process::{sample_marked_processes, ConfinedChild, ProcessMark};
     use yunta_sandbox::proxy::{EgressProxy, ProxyConfig};
 
     fn base_confinement(
@@ -40,7 +41,7 @@ mod unix_contract {
         readable: Vec<PathBuf>,
         network: Network,
         sockets: Vec<PathBuf>,
-        session_mark: &str,
+        launch: &str,
         session_dir: &Path,
     ) -> Confinement {
         let gitconfig = write_session_git_config(session_dir).unwrap();
@@ -51,7 +52,7 @@ mod unix_contract {
             path_var: "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin",
             user: "yunta-test",
             shell: "/bin/sh",
-            session_mark,
+            process_mark: &ProcessMark::new(tree, launch),
             step_id: Some("sandbox-contract"),
             pass_vars: &BTreeMap::new(),
             provider_env: &BTreeMap::new(),
@@ -85,10 +86,11 @@ mod unix_contract {
         }
     }
 
-    async fn run_sh(conf: &Confinement, script: &str, mark: &str) -> (bool, String, String) {
+    async fn run_sh(conf: &Confinement, script: &str, launch: &str) -> (bool, String, String) {
         let wrapped = wrap_command(conf, Path::new("/bin/sh"), &["-c".into(), script.into()])
             .expect("wrap_command must succeed");
-        let mut child = ConfinedChild::spawn(wrapped, mark.to_string()).expect("spawn");
+        let mut child =
+            ConfinedChild::spawn(wrapped, ProcessMark::new(&conf.tree, launch)).expect("spawn");
         let mut stdout = child.child.stdout.take().unwrap();
         let mut stderr = child.child.stderr.take().unwrap();
         let out_task = tokio::spawn(async move {
@@ -223,7 +225,7 @@ mod unix_contract {
         let mut next = wrap();
         assert_eq!(next.env["TOOL_HOME"], path);
         next.args = args;
-        let mut child = ConfinedChild::spawn(next, "old-grant".into()).unwrap();
+        let mut child = ConfinedChild::spawn(next, ProcessMark::new(&tree, "old-grant")).unwrap();
         assert!(child.child.wait().await.unwrap().success());
         assert_eq!(
             std::fs::read_to_string(Path::new(&path).join("seed")).unwrap(),
@@ -432,7 +434,12 @@ mod unix_contract {
         let bundle = CaBundle::load(
             Some(&host_bundle.to_string_lossy()),
             &CaBundleSite {
-                home: &fake_home,
+                host_paths: &yunta_sandbox::host_paths::HostPaths {
+                    home: fake_home.clone(),
+                    path_var: String::new(),
+                    system_root: fake_home.join("system-root"),
+                    administrator_uid: 0,
+                },
                 data_dir: &data,
                 repository: &[&tree],
                 read_deny: &[],
@@ -785,7 +792,8 @@ mod unix_contract {
         std::fs::create_dir_all(&tree).unwrap();
         std::fs::create_dir_all(&sess).unwrap();
 
-        let mark = format!("contract-sweep-{}", std::process::id());
+        let launch = format!("contract-sweep-{}", std::process::id());
+        let mark = ProcessMark::new(&tree, &launch);
         let conf = base_confinement(
             &tree,
             vec![tree.clone(), sess.clone()],
@@ -794,20 +802,22 @@ mod unix_contract {
             Vec::new(),
             Network::None,
             Vec::new(),
-            &mark,
+            &launch,
             &sess,
         );
 
         // Spawn a confined Python parent that forks a background Python sleeper carrying
         // `YUNTA_SESSION` (avoiding macOS SIP `/bin/sh` & `/bin/sleep`, whose `environ` is
-        // hidden by `KERN_PROCARGS2`), prints "ready", and waits.
+        // hidden by `KERN_PROCARGS2`) and waits. The sleeper prints "ready" itself: the
+        // environment of a process that is replacing its image cannot be read for a moment,
+        // so a line from the parent lets the sample run before the sleeper can be counted.
         let wrapped = wrap_command(
             &conf,
             Path::new("/usr/bin/env"),
             &[
                 "python3".into(),
                 "-c".into(),
-                "import subprocess, sys, time; p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(300)'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); print('ready', flush=True); p.wait()".into(),
+                r#"import subprocess, sys; p = subprocess.Popen([sys.executable, '-c', "import time; print('ready', flush=True); time.sleep(300)"], stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL); p.wait()"#.into(),
             ],
         )
         .expect("wrap");
@@ -843,7 +853,11 @@ mod unix_contract {
         use std::process::Stdio;
         use yunta_sandbox::process::sweep_marked_processes;
 
-        let mark = format!("contract-setsid-{}", std::process::id());
+        let daemon = TempDir::new().unwrap();
+        let mark = ProcessMark::new(
+            daemon.path(),
+            &format!("contract-setsid-{}", std::process::id()),
+        );
         let env_marker = format!("YUNTA_SESSION={mark}");
 
         // 1. Spawn a setsid-detached process carrying `YUNTA_SESSION=<mark>` in its environment,
@@ -853,7 +867,7 @@ mod unix_contract {
                 "-c",
                 "import os, sys, time; os.setsid(); print('survivor-ready', flush=True); time.sleep(300)",
             ])
-            .env("YUNTA_SESSION", &mark)
+            .env("YUNTA_SESSION", mark.as_str())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -910,6 +924,63 @@ mod unix_contract {
         assert_eq!(sample_marked_processes(&mark).process_count, 0);
     }
 
+    /// Two daemons on one machine give a launch of the same name two marks, so the end of one's
+    /// launch sweeps only its own processes and its watchdog counts only its own.
+    ///
+    /// Reached by: `crates/engine/src/exec_loop/session.rs`, `crates/worker/src/executor.rs`, `xtask/src/canary.rs`
+    #[tokio::test]
+    async fn a_launch_name_two_daemons_share_sweeps_and_samples_only_its_own_processes() {
+        use std::process::Stdio;
+        use yunta_sandbox::process::sweep_marked_processes;
+
+        let first_daemon = TempDir::new().unwrap();
+        let second_daemon = TempDir::new().unwrap();
+        let launch = format!("contract-two-daemons-{}", std::process::id());
+        let first = ProcessMark::new(first_daemon.path(), &launch);
+        let second = ProcessMark::new(second_daemon.path(), &launch);
+
+        // Each sleeper holds its stdout open until killed, so its end shows without a wall clock.
+        let mut sleepers = Vec::new();
+        for mark in [&first, &second] {
+            let mut sleeper = tokio::process::Command::new("python3")
+                .args([
+                    "-c",
+                    "import time; print('ready', flush=True); time.sleep(300)",
+                ])
+                .env("YUNTA_SESSION", mark.as_str())
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .expect("spawn marked sleeper");
+            let mut reader = BufReader::new(sleeper.stdout.take().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            assert_eq!(line.trim(), "ready");
+            sleepers.push(sleeper);
+        }
+        let [mut first_sleeper, mut second_sleeper] = <[_; 2]>::try_from(sleepers).unwrap();
+
+        assert_eq!(sample_marked_processes(&first).process_count, 1);
+        assert_eq!(sample_marked_processes(&second).process_count, 1);
+
+        assert_eq!(sweep_marked_processes(&first), 1);
+        let status = tokio::time::timeout(std::time::Duration::from_secs(5), first_sleeper.wait())
+            .await
+            .expect("the first daemon's sleeper ends promptly after its sweep")
+            .expect("wait first sleeper");
+        assert!(!status.success());
+        assert!(
+            second_sleeper.try_wait().unwrap().is_none(),
+            "the first daemon's sweep killed the second daemon's process"
+        );
+        assert_eq!(sample_marked_processes(&second).process_count, 1);
+
+        assert_eq!(sweep_marked_processes(&second), 1);
+        let _ = second_sleeper.wait().await;
+    }
+
     #[tokio::test]
     async fn fresh_env_drops_hostile_parent_secrets_and_noproxy() {
         let root = TempDir::new().unwrap();
@@ -934,7 +1005,7 @@ mod unix_contract {
             path_var: "/usr/bin:/bin",
             user: "yunta-test",
             shell: "/bin/sh",
-            session_mark: "contract-env",
+            process_mark: &ProcessMark::new(&tree, "contract-env"),
             step_id: Some("env-check"),
             pass_vars: &pass,
             provider_env: &BTreeMap::new(),
@@ -967,7 +1038,10 @@ mod unix_contract {
 
         let (ok, out, err) = run_sh(&conf, "env", "contract-env").await;
         assert!(ok, "env command must succeed: {err}");
-        assert!(out.contains("YUNTA_SESSION=contract-env"));
+        assert!(out.contains(&format!(
+            "YUNTA_SESSION={}",
+            ProcessMark::new(&tree, "contract-env")
+        )));
         assert!(out.contains("CARGO_TERM_COLOR=never"));
         assert!(out.contains("GIT_CONFIG_NOSYSTEM=1"));
         assert!(!out.contains("GITHUB_TOKEN"));
@@ -1206,7 +1280,7 @@ mod unix_contract {
         conf: Confinement,
     }
 
-    fn login_dir(mark: &str) -> LoginDir {
+    fn login_dir(launch: &str) -> LoginDir {
         let root = TempDir::new().unwrap();
         let home = root.path().join("home");
         let codex = home.join(".codex");
@@ -1227,7 +1301,7 @@ mod unix_contract {
             vec![tree.clone(), sess.clone()],
             Network::None,
             Vec::new(),
-            mark,
+            launch,
             &sess,
         );
         conf.replaceable = vec![ReplaceableFile {
@@ -1330,6 +1404,121 @@ mod unix_contract {
             "the login file must stay a regular file"
         );
         assert_eq!(std::fs::read_to_string(&login.target).unwrap(), "NEW_LOGIN");
+    }
+
+    /// A writable root is granted by its canonical path, so a symbolic link a confined process
+    /// left there would send the next launch's grant to whatever the link names, the home
+    /// included. The sandbox refuses a link at a root that is absent, a present file and a present
+    /// directory, created there or renamed onto it, and each root's canonical path is the same
+    /// after the session; creating the root and writing beneath it stay allowed.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_writable_root_never_becomes_a_link_the_next_launch_would_follow() {
+        use yunta_sandbox::confinement::canonicalize_best_effort;
+
+        let root = TempDir::new().unwrap();
+        let home = root.path().join("home");
+        let tree = root.path().join("work");
+        let sess = root.path().join("sess");
+        let state = root.path().join("state");
+        for dir in [&home, &tree, &sess, &state] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let absent = state.join("absent");
+        let file_root = state.join("file.lock");
+        let dir_root = state.join("dir");
+        std::fs::write(&file_root, "").unwrap();
+        std::fs::create_dir(&dir_root).unwrap();
+        let roots = [absent.clone(), file_root.clone(), dir_root.clone()];
+        let before: Vec<PathBuf> = roots.iter().map(|r| canonicalize_best_effort(r)).collect();
+        let mut writable = vec![tree.clone(), sess.clone()];
+        writable.extend(roots.iter().cloned());
+        let mut conf = base_confinement(
+            &tree,
+            writable,
+            Vec::new(),
+            vec![home.clone()],
+            vec![tree.clone(), sess.clone()],
+            Network::None,
+            Vec::new(),
+            "contract-root-link",
+            &sess,
+        );
+        for (name, path) in [
+            ("TARGET", &home),
+            ("WORK", &tree),
+            ("ABSENT", &absent),
+            ("FILE_ROOT", &file_root),
+            ("DIR_ROOT", &dir_root),
+            ("CONTROL", &state.join("control")),
+        ] {
+            conf.env.insert(name.into(), path.to_str().unwrap().into());
+        }
+
+        for (what, script) in [
+            (
+                "create a link at an absent root",
+                r#"ln -s "$TARGET" "$ABSENT""#,
+            ),
+            (
+                "rename a link onto an absent root",
+                r#"ln -s "$TARGET" "$WORK/to-absent" && mv -f "$WORK/to-absent" "$ABSENT""#,
+            ),
+            (
+                "rename a link onto a present file root",
+                r#"ln -s "$TARGET" "$WORK/to-file" && mv -f "$WORK/to-file" "$FILE_ROOT""#,
+            ),
+            (
+                "replace a present file root with a link",
+                r#"rm -f "$FILE_ROOT" && ln -s "$TARGET" "$FILE_ROOT""#,
+            ),
+            (
+                "replace a present directory root with a link",
+                r#"rmdir "$DIR_ROOT" && ln -s "$TARGET" "$DIR_ROOT""#,
+            ),
+        ] {
+            let (ok, _, _) = run_sh(&conf, script, "contract-root-link").await;
+            assert!(!ok, "the sandbox must refuse to {what}");
+        }
+        for (root, canonical) in roots.iter().zip(&before) {
+            assert!(
+                !std::fs::symlink_metadata(root).is_ok_and(|meta| meta.file_type().is_symlink()),
+                "{root:?} must not be a link after the session"
+            );
+            assert_eq!(&canonicalize_best_effort(root), canonical, "{root:?}");
+        }
+
+        let (ok, _, err) = run_sh(
+            &conf,
+            r#"set -e
+            mkdir "$ABSENT" && printf beneath > "$ABSENT/file"
+            mkdir "$DIR_ROOT" && printf beneath > "$DIR_ROOT/file"
+            printf lock > "$FILE_ROOT""#,
+            "contract-root-link",
+        )
+        .await;
+        assert!(
+            ok,
+            "creating a root and writing beneath it must work: {err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(absent.join("file")).unwrap(),
+            "beneath"
+        );
+        assert_eq!(std::fs::read_to_string(&file_root).unwrap(), "lock");
+
+        // Negative control: the same link outside Yunta's sandbox lands, so the refusals above
+        // are the sandbox's.
+        let mut external = conf.clone();
+        external.external = true;
+        let (ok, _, err) = run_sh(
+            &external,
+            r#"ln -s "$TARGET" "$CONTROL""#,
+            "contract-root-link",
+        )
+        .await;
+        assert!(ok, "the control link must land without the sandbox: {err}");
+        assert!(state.join("control").is_symlink());
     }
 
     #[cfg(target_os = "linux")]

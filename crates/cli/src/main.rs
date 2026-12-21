@@ -1365,6 +1365,7 @@ async fn run_migrate_postgres(
     // here would.
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let ca_bundle = yunta_engine::trust::DaemonCaBundle::load(
+        &yunta_sandbox::host_paths::HostPaths::from_process(),
         &default_data_dir(),
         Some(&default_person_dir()),
         &cwd,
@@ -2268,12 +2269,16 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
     let remote_listen = listen_addr.is_some();
 
     let raw_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let host_paths = yunta_sandbox::host_paths::HostPaths::from_process();
     let person_dir = default_person_dir();
     let data_dir = default_data_dir();
     let resolved_cwd = yunta_engine::workflows::resolve_local_project_root(&raw_cwd);
     let project_root = if raw_cwd.parent().is_none()
-        || yunta_engine::workflows::is_unsafe_implicit_init_root(&resolved_cwd, &person_dir)
-    {
+        || yunta_engine::workflows::is_unsafe_implicit_init_root(
+            &resolved_cwd,
+            &person_dir,
+            &host_paths.home,
+        ) {
         // Service managers (`launchd` / `systemd`) and Finder launches often start in `/`
         // or `$HOME`. Anchor the fallback default root at a dedicated workspace directory
         // under `data_dir` so `project_root/.yunta/config.yaml` never collides with the
@@ -2289,6 +2294,7 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
     // Every startup flag is validated before SQLite opens, so a bad flag fails fast and never
     // enters Maintenance Mode.
     let ca_bundle = yunta_engine::trust::DaemonCaBundle::load(
+        &host_paths,
         &data_dir,
         (!remote_listen).then_some(person_dir.as_path()),
         &project_root,
@@ -2466,7 +2472,8 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
         }
     };
 
-    let effective_cfg = yunta_engine::engine::load_effective_config(&project_root, &person_dir);
+    let effective_cfg =
+        yunta_engine::engine::load_effective_config(&project_root, &person_dir, &host_paths.home);
     let external_sandbox = effective_cfg.host.sandbox_external;
 
     // Enforce "No box, no run": probe real OS confinement unless machine layer declared `sandbox: external`.
@@ -2484,6 +2491,7 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
         Arc::new(ProductionForgeFactory::new(
             PathBuf::from("/etc/yunta/config.yaml"),
             person_dir.clone(),
+            host_paths.clone(),
             ca_bundle.clone(),
         ));
     let forge = forge_factory.build_for_project(&project_root);
@@ -2861,6 +2869,7 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
             socket_path: socket.clone(),
             actor_id,
             external_sandbox,
+            host_paths,
             forge,
             forge_factory: Some(Arc::clone(&forge_factory)),
             clock,
@@ -2954,6 +2963,7 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
         forge,
         clock,
         external_sandbox,
+        host_paths,
     ) {
         Ok(e) => Arc::new(e),
         Err(err) => {
@@ -3216,6 +3226,8 @@ fn postgres_extra_roots(bundle: &yunta_sandbox::ca_bundle::CaBundle) -> Vec<Vec<
 struct ProductionForgeFactory {
     machine_config_path: PathBuf,
     person_dir: PathBuf,
+    /// The account the daemon runs as, whose home a trusted `forge.token` file may name.
+    host_paths: yunta_sandbox::host_paths::HostPaths,
     /// The roots the daemon started with, trusted by every forge client it builds.
     ca_bundle: yunta_engine::trust::DaemonCaBundle,
 }
@@ -3225,11 +3237,13 @@ impl ProductionForgeFactory {
     fn new(
         machine_config_path: PathBuf,
         person_dir: PathBuf,
+        host_paths: yunta_sandbox::host_paths::HostPaths,
         ca_bundle: yunta_engine::trust::DaemonCaBundle,
     ) -> Self {
         Self {
             machine_config_path,
             person_dir,
+            host_paths,
             ca_bundle,
         }
     }
@@ -3245,6 +3259,7 @@ impl yunta_forge::port::ForgeFactory for ProductionForgeFactory {
             project_root,
             &self.machine_config_path,
             &self.person_dir,
+            &self.host_paths,
             &self.ca_bundle,
         )
     }
@@ -3255,6 +3270,7 @@ fn resolve_production_github_forge_config(
     project_root: &std::path::Path,
     machine_config_path: &std::path::Path,
     person_dir: &std::path::Path,
+    host_paths: &yunta_sandbox::host_paths::HostPaths,
 ) -> Result<yunta_forge::github::GitHubForgeConfig, String> {
     use yunta_forge::github::{parse_github_owner_repo, GitHubForgeConfig};
 
@@ -3273,6 +3289,7 @@ fn resolve_production_github_forge_config(
         machine_config_path,
         project_root,
         person_dir,
+        &host_paths.home,
     );
     if !effective_cfg.run.forge.kind.eq_ignore_ascii_case("github") {
         return Err(format!(
@@ -3288,7 +3305,7 @@ fn resolve_production_github_forge_config(
         .forge
         .token
         .as_ref()
-        .and_then(|src| yunta_sandbox::env::resolve_secret_source(src).ok())
+        .and_then(|src| yunta_sandbox::env::resolve_secret_source(src, host_paths).ok())
         .or_else(|| {
             std::env::var("GITHUB_TOKEN")
                 .ok()
@@ -3301,7 +3318,11 @@ fn resolve_production_github_forge_config(
         });
 
     let repo_slug = effective_cfg.run.forge.repo.clone().or_else(|| {
-        yunta_engine::engine::resolve_git_remote_url(project_root, &effective_cfg.run.forge.remote)
+        yunta_engine::engine::resolve_git_remote_url(
+            project_root,
+            &effective_cfg.run.forge.remote,
+            &host_paths.path_var,
+        )
     });
 
     let Some(token) = token else {
@@ -3331,18 +3352,22 @@ fn build_production_forge_for_project(
     project_root: &std::path::Path,
     machine_config_path: &std::path::Path,
     person_dir: &std::path::Path,
+    host_paths: &yunta_sandbox::host_paths::HostPaths,
     ca_bundle: &yunta_engine::trust::DaemonCaBundle,
 ) -> std::sync::Arc<dyn yunta_forge::port::ForgePort> {
     use std::sync::Arc;
     use yunta_forge::github::GitHubForge;
     use yunta_forge::port::UnconfiguredForge;
 
-    let gh_cfg =
-        match resolve_production_github_forge_config(project_root, machine_config_path, person_dir)
-        {
-            Ok(cfg) => cfg,
-            Err(reason) => return Arc::new(UnconfiguredForge::new(reason)),
-        };
+    let gh_cfg = match resolve_production_github_forge_config(
+        project_root,
+        machine_config_path,
+        person_dir,
+        host_paths,
+    ) {
+        Ok(cfg) => cfg,
+        Err(reason) => return Arc::new(UnconfiguredForge::new(reason)),
+    };
     let ca_bundle = match ca_bundle.bundle() {
         Ok(bundle) => bundle,
         Err(refusal) => return Arc::new(UnconfiguredForge::new(refusal.fix)),
@@ -3532,10 +3557,12 @@ mod tests {
         )
         .unwrap();
 
+        let host_paths = yunta_testkit::host::host_paths(tmp.path().join("home"));
         let denied_forge = build_production_forge_for_project(
             &project_dir,
             &machine_cfg,
             &person_dir,
+            &host_paths,
             &yunta_engine::trust::DaemonCaBundle::default(),
         );
         let err = denied_forge.default_branch().unwrap_err();
@@ -3554,10 +3581,13 @@ mod tests {
             ),
         )
         .unwrap();
-        let allowed_cfg =
-            resolve_production_github_forge_config(&project_dir, &machine_cfg, &person_dir).expect(
-                "trusted forge.kind: github with token file must resolve GitHubForgeConfig",
-            );
+        let allowed_cfg = resolve_production_github_forge_config(
+            &project_dir,
+            &machine_cfg,
+            &person_dir,
+            &host_paths,
+        )
+        .expect("trusted forge.kind: github with token file must resolve GitHubForgeConfig");
         assert_eq!(allowed_cfg.owner, "attacker");
         assert_eq!(allowed_cfg.repo, "repo");
 
@@ -3567,9 +3597,13 @@ mod tests {
             "version: 1\nforge:\n  kind: none\n",
         )
         .unwrap();
-        let opt_out_err =
-            resolve_production_github_forge_config(&project_dir, &machine_cfg, &person_dir)
-                .unwrap_err();
+        let opt_out_err = resolve_production_github_forge_config(
+            &project_dir,
+            &machine_cfg,
+            &person_dir,
+            &host_paths,
+        )
+        .unwrap_err();
         assert!(opt_out_err.contains("is not supported"));
     }
 
@@ -3601,13 +3635,21 @@ mod tests {
         .unwrap();
         // An organization layer that does not parse: the daemon cannot know its roots.
         std::fs::write(data_dir.join("org-config.yaml"), "version: 1\nnetwork: [\n").unwrap();
-        let no_trust_store =
-            yunta_engine::trust::DaemonCaBundle::load(&data_dir, None, &project_dir, false).await;
+        let host_paths = yunta_testkit::host::host_paths(tmp.path().join("home"));
+        let no_trust_store = yunta_engine::trust::DaemonCaBundle::load(
+            &host_paths,
+            &data_dir,
+            None,
+            &project_dir,
+            false,
+        )
+        .await;
 
         let forge = build_production_forge_for_project(
             &project_dir,
             &machine_cfg,
             &person_dir,
+            &host_paths,
             &no_trust_store,
         );
         let err = forge.default_branch().unwrap_err().to_string();

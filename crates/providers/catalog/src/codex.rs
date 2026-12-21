@@ -1,6 +1,9 @@
 //! Codex CLI configuration and confinement profile.
 
-use crate::{BaseUrlSetting, CliProfile, Discovery, ProviderKind, SkillDelivery};
+use crate::{
+    BaseUrlSetting, CliProfile, Discovery, LoginFile, ManagedFiles, ManagedFormat, ManagedKey,
+    ManagedSettings, ModelApi, PersonalSwitch, ProviderKind, SkillDelivery,
+};
 
 const ID: &str = "codex";
 
@@ -19,23 +22,62 @@ pub(super) const PROFILE: CliProfile = CliProfile {
     readable: &[".codex"],
     mac_readable: &[],
     keychain: true,
-    protected: &[".codex/config.toml", ".codex/packages"],
+    protected: &[".codex/config.toml", ".codex/packages/"],
     personal: &[
-        ".agents/skills",
+        ".agents/skills/",
         ".codex/.env",
-        ".codex/ipc",
-        ".codex/skills",
+        ".codex/ipc/",
+        ".codex/skills/",
         ".codex/hooks.json",
-        ".codex/hooks",
-        ".codex/agents",
+        ".codex/hooks/",
+        ".codex/agents/",
         ".codex/AGENTS.md",
         ".codex/AGENTS.override.md",
-        ".codex/rules",
-        ".codex/plugins",
-        ".codex/memories",
+        ".codex/rules/",
+        ".codex/plugins/",
+        ".codex/memories/",
     ],
+    // Codex installs its system skills under `skills` and keeps its IPC sockets under `ipc`.
+    self_written: &[".codex/ipc/", ".codex/skills/"],
     skills: SkillDelivery::AppServerRoots,
     loopback_ipc: false,
     base_url: Some(BaseUrlSetting::ModelProviderOverride),
+    model_api: Some(ModelApi::OpenAiResponses),
+    api_base_url: Some("https://api.openai.com/v1"),
+    command_base_url_env: Some("OPENAI_BASE_URL"),
     credential_env: &["OPENAI_API_KEY"],
+    switch: PersonalSwitch::HomeEnv("CODEX_HOME"),
+    login_file: Some(LoginFile {
+        target: ".codex/auth.json",
+        temporary: ".auth-*",
+        sibling_locks: &["auth.json.lock"],
+        home_locks: &[".codex/auth.lock"],
+        // `auth.json` keeps the login's tokens under `tokens`, whose `account_id` names the
+        // ChatGPT account the login belongs to.
+        account: &["tokens", "account_id"],
+    }),
+    login_paths: &[".codex/auth.json"],
+    login_service: Some("ChatGPT"),
+    settings_home: Some("~/.codex"),
+    // Codex's managed configuration documentation: `/etc/codex/managed_config.toml` on Unix,
+    // above the person's `config.toml` and the command line's `--config` overrides. Its config
+    // reference names the base URL keys. The bearer-token command
+    // (`model_providers.<id>.auth.command`) runs as a program, not a shell script, so no helper is
+    // named.
+    managed: Some(ManagedSettings {
+        applied_by: "Codex",
+        macos: Some(ManagedFiles { file: "/etc/codex/managed_config.toml", drop_in_dir: None }),
+        linux: Some(ManagedFiles { file: "/etc/codex/managed_config.toml", drop_in_dir: None }),
+        format: ManagedFormat::Toml,
+        base_url: &[
+            ManagedKey::Selected {
+                selector: "model_provider",
+                table: "model_providers",
+                field: "base_url",
+            },
+            ManagedKey::Path("openai_base_url"),
+        ],
+        credentials: &[],
+        credential_helper: None,
+    }),
 };

@@ -478,6 +478,14 @@ fn render_receipt_tab(
                         truncate_to_width(&row, inner_w, theme.ellipsis()),
                         theme.body(),
                     )));
+                    lines.push(Line::from(Span::styled(
+                        truncate_to_width(
+                            &format!("    launch: {}", s.launch.summary()),
+                            inner_w,
+                            theme.ellipsis(),
+                        ),
+                        theme.muted(),
+                    )));
                 }
             }
         }

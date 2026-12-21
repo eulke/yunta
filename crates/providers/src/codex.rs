@@ -21,6 +21,7 @@ use yunta_sandbox::env::SecretRedactor;
 use yunta_sandbox::process::{ActivityTracker, ConfinedChild, ProcessGroupKiller};
 
 use crate::declaration::{CapabilitySet, DegradedCapability, ProviderKind, SkillDelivery};
+use crate::launch::{write_launch_files, PrivateFiles};
 use crate::port::{
     classify_exit_failure, classify_provider_error, BoxFuture, PermissionDecision, PolicyBroker,
     ProviderError, ProviderRuntime, Session, SessionControl, SessionEnd, SessionEvent,
@@ -65,6 +66,8 @@ struct CodexControl {
     turn_state: Arc<Mutex<CodexTurnState>>,
     activity: ActivityTracker,
     closed: Arc<Mutex<bool>>,
+    /// Removed when the session ends, with the control.
+    _private_files: PrivateFiles,
 }
 
 impl SessionControl for CodexControl {
@@ -264,12 +267,13 @@ fn format_codex_toml_override(key: &str, value: toml::Value) -> String {
 async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
     tokio::fs::create_dir_all(&spec.session_dir).await?;
 
-    let materialized = materialize_skills(&spec.session_dir, spec.provider.skills, &spec.skills)?;
+    let materialized = materialize_skills(
+        &spec.session_dir,
+        spec.provider.declaration.skills,
+        &spec.skills,
+    )?;
 
-    // Note: `codex app-server --stdio` has no standalone CLI flag to disable user-profile config
-    // loading (`spec.load_person_config == false`); instead, the session confinement marks
-    // `~/.codex/{config.toml,skills,hooks.json,packages}` unreadable inside the OS box.
-    let mut args = vec![
+    let mut flags = vec![
         "app-server".to_string(),
         "--stdio".to_string(),
         "-c".to_string(),
@@ -279,21 +283,14 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
         ),
     ];
 
-    // Emit Mode B / confinement pre-MCP overrides BEFORE `mcp_servers.yunta.*`, `extra_args`,
-    // and `codex_gateway` so Yunta's own bridge and gateway overrides always take precedence.
-    for kv in &spec.codex_pre_mcp_overrides {
-        args.push("-c".to_string());
-        args.push(kv.clone());
-    }
-
     if let (Some(sock), Some(yunta_bin)) = (&spec.mcp_socket, &spec.yunta_binary) {
-        args.push("-c".to_string());
-        args.push(format_codex_toml_override(
+        flags.push("-c".to_string());
+        flags.push(format_codex_toml_override(
             "mcp_servers.yunta.command",
             toml::Value::String(yunta_bin.to_string_lossy().into_owned()),
         ));
-        args.push("-c".to_string());
-        args.push(format_codex_toml_override(
+        flags.push("-c".to_string());
+        flags.push(format_codex_toml_override(
             "mcp_servers.yunta.args",
             toml::Value::Array(vec![
                 toml::Value::String("session-bridge".to_string()),
@@ -303,19 +300,13 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
         ));
     }
 
-    args.extend(spec.extra_args.iter().cloned());
-    if let Some(ref gw) = spec.codex_gateway {
-        append_codex_gateway_args(&mut args, gw);
-    }
-
-    let program = crate::discovery::resolve_session_program(
-        spec.program_override.as_deref(),
-        &spec.provider.binary,
-        &spec.confinement,
-    );
-    let wrapped = wrap_command(&spec.confinement, &program, &args)?;
+    // The launch's own overrides (the model provider) come after the protocol's, so a later
+    // `-c` never replaces them.
+    let args = spec.launch.args(flags);
+    let private_files = write_launch_files(&spec.launch.files).await?;
+    let wrapped = wrap_command(&spec.launch.confinement, &spec.launch.program, &args)?;
     let backend = wrapped.backend;
-    let mut confined = ConfinedChild::spawn(wrapped, spec.session_id.clone())?;
+    let mut confined = ConfinedChild::spawn(wrapped, spec.process_mark.clone())?;
 
     let stdin = confined
         .child
@@ -722,7 +713,7 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
             let resp = rpc
                 .call("thread/resume", Value::Object(map), timeout)
                 .await?;
-            if let Some(ref gw) = spec.codex_gateway {
+            if let Some(model_provider) = spec.provider.codex_model_provider() {
                 let resumed_provider = resp
                     .get("modelProvider")
                     .or_else(|| resp.get("thread").and_then(|t| t.get("modelProvider")))
@@ -730,10 +721,10 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
                 if let Some(mp) = resumed_provider {
-                    if mp != gw.provider_key {
+                    if mp != model_provider.provider_key {
                         return Err(ProviderError::Protocol(format!(
                             "codex thread/resume returned modelProvider `{mp}`, expected active gateway `{}`",
-                            gw.provider_key
+                            model_provider.provider_key
                         )));
                     }
                 }
@@ -798,8 +789,8 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
     if let Ok(mut slot) = wd_slot.lock() {
         if let Some(entry) = slot.as_mut() {
             *entry = Some(spawn_session_watchdog(
-                spec.session_id.clone(),
-                spec.confinement.limits.clone(),
+                spec.process_mark.clone(),
+                spec.launch.confinement.limits.clone(),
                 activity.clone(),
                 writer,
                 None,
@@ -819,6 +810,7 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
         turn_state: turn_state_arc,
         activity,
         closed: closed_arc,
+        _private_files: private_files,
     });
 
     Ok(Session {
@@ -1923,14 +1915,16 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn codex_gateway_thread_resume_accepts_matching_provider_and_rejects_mismatch() {
-        use crate::declaration::ProviderDeclaration;
-        use crate::port::{
-            CodexGatewayOverride, DefaultPolicyBroker, ProviderRuntime, SessionSpec,
-        };
+        use crate::launch::testing::TestMachine;
+        use crate::port::{DefaultPolicyBroker, ProviderRuntime, SessionSpec};
         use std::collections::BTreeMap;
         use std::os::unix::fs::PermissionsExt as _;
         use tempfile::TempDir;
-        use yunta_domain::config::KnownCli;
+        use yunta_domain::config::{
+            Config, ConfigScope, GatewayAccess, GatewayUrl, KnownCli, LoadsPolicy, ProviderConfig,
+            ProviderGateway, SecretSource,
+        };
+        use yunta_domain::id::{ProviderId, SecretName};
         use yunta_sandbox::confinement::{Confinement, Network, ResourceLimits};
 
         let tmp = TempDir::new().unwrap();
@@ -1967,23 +1961,42 @@ for line in sys.stdin:
         std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let gw_key = deterministic_codex_gateway_key("codex-corp");
+        let machine = TestMachine::new();
+        let secret = SecretName::parse("CORP_KEY").unwrap();
+        let mut config = Config::default();
+        config
+            .host
+            .secrets
+            .insert(secret.clone(), SecretSource::Env("CORP_KEY".to_string()));
+        config.host.providers.insert(
+            ProviderId::parse("codex-corp").unwrap(),
+            ProviderConfig {
+                cli: Some(KnownCli::Codex),
+                acp: Vec::new(),
+                command: vec![fake_codex.to_string_lossy().into_owned()],
+                hosts: Vec::new(),
+                env: BTreeMap::new(),
+                secrets: BTreeMap::from([("OPENAI_API_KEY".to_string(), secret)]),
+                gateway: Some(ProviderGateway {
+                    url: GatewayUrl::Literal("http://127.0.0.1:18787".to_string()),
+                    access: GatewayAccess::Private,
+                    base_url_env: None,
+                }),
+                loads: None,
+                source_scope: Some(ConfigScope::Organization),
+            },
+        );
         let make_spec = |sess_name: &str, resume: Option<String>, mock_mp: &str, nested: bool| {
             let sess_dir = tmp.path().join(sess_name);
             let mut env = BTreeMap::new();
             env.insert("MOCK_MODEL_PROVIDER".into(), mock_mp.to_string());
             env.insert("MOCK_NESTED".into(), if nested { "1" } else { "0" }.into());
-            SessionSpec {
-                session_id: sess_name.into(),
-                step_id: None,
-                provider: ProviderDeclaration::from(KnownCli::Codex),
-                program_override: Some(fake_codex.clone()),
-                extra_args: Vec::new(),
-                model: None,
-                effort: None,
-                system_prompt: None,
-                tree: tree.clone(),
-                session_dir: sess_dir.clone(),
-                confinement: Confinement {
+            env.insert("OPENAI_API_KEY".into(), "corp-key".into());
+            let (provider, launch) = machine.launch(
+                &config,
+                "codex-corp",
+                LoadsPolicy::Run,
+                Confinement {
                     tree: tree.clone(),
                     writable: vec![tree.clone(), sess_dir.clone()],
                     protected: Vec::new(),
@@ -2001,21 +2014,25 @@ for line in sys.stdin:
                     replaceable: Vec::new(),
                     external: true,
                     helper_binary: None,
-                    session_dir: Some(sess_dir),
+                    session_dir: Some(sess_dir.clone()),
                     cache_templates: None,
                     marker_dir: None,
                 },
+                &tmp.path().join("conversation"),
+            );
+            SessionSpec {
+                process_mark: yunta_sandbox::process::ProcessMark::new(tmp.path(), sess_name),
+                step_id: None,
+                provider,
+                launch,
+                model: None,
+                effort: None,
+                system_prompt: None,
+                tree: tree.clone(),
+                session_dir: sess_dir,
                 mcp_socket: None,
                 yunta_binary: None,
                 skills: Vec::new(),
-                load_person_config: false,
-                claude_gateway: None,
-                codex_pre_mcp_overrides: Vec::new(),
-                codex_gateway: Some(CodexGatewayOverride {
-                    provider_key: gw_key.clone(),
-                    base_url: "http://127.0.0.1:18787/api".into(),
-                    env_key: Some("OPENAI_API_KEY".into()),
-                }),
                 resume_handle: resume,
                 policy: Arc::new(
                     DefaultPolicyBroker::new(tree.clone(), &[], Vec::new(), false).unwrap(),

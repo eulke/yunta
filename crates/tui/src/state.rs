@@ -12,7 +12,9 @@ use yunta_domain::event::{Event, RunStatus};
 use yunta_domain::id::{DecisionId, RunId, RunnerName};
 use yunta_domain::initiative::InitiativeView;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
-use yunta_protocol::methods::{MergeQueueStatusView, Method, Role, RunPruneResult};
+use yunta_protocol::methods::{
+    MergeQueueStatusView, Method, ProviderProbeResult, Role, RunPruneResult,
+};
 use yunta_protocol::views::{
     DaemonStatusView, InputCheckError, MigrationDomain, MigrationSeverity, PackSummary,
     PendingMigrationView, PreflightIssueKind, PreflightReport, ProjectInitView,
@@ -361,6 +363,16 @@ pub struct ScopeConfigState {
     pub last_saved_source: Option<String>,
 }
 
+/// Where the probe of one provider stands on the Providers screen.
+///
+/// Not the provider's status: the status lists what stops a launch; the probe also proves each step.
+#[derive(Debug, Clone)]
+pub enum ProviderProbe {
+    Running,
+    Answered(Box<ProviderProbeResult>),
+    Failed(String),
+}
+
 /// Output produced by handling one input event or daemon [`News`] message.
 #[derive(Debug, Clone, Default)]
 pub struct UpdateOutcome {
@@ -455,6 +467,8 @@ pub struct TuiApp {
     pub provider_models_error: Option<String>,
     pub selected_provider: usize,
     pub providers_detail_scroll: usize,
+    /// The last probe asked for each provider, painted in the provider's detail pane.
+    pub provider_probes: BTreeMap<String, ProviderProbe>,
     pub migrations: MigrationsState,
     pub packs: Vec<PackSummary>,
     pub project_packs: Vec<PackSummary>,
@@ -578,6 +592,7 @@ impl TuiApp {
             provider_models_error: None,
             selected_provider: 0,
             providers_detail_scroll: 0,
+            provider_probes: BTreeMap::new(),
             migrations: MigrationsState::default(),
             packs: Vec::new(),
             project_packs: Vec::new(),
@@ -725,7 +740,7 @@ impl TuiApp {
                                 PreflightIssueKind::MaintenanceRequired => {
                                     push_unique(RemediationAction::RunMigrate);
                                 }
-                                PreflightIssueKind::NoProvidersAvailable
+                                PreflightIssueKind::Provider { .. }
                                 | PreflightIssueKind::GatewayUnavailable { .. } => {
                                     push_unique(RemediationAction::CheckProviders);
                                 }
@@ -3366,6 +3381,14 @@ impl TuiApp {
                     self.provider_models_error = Some(err.fix.clone());
                     self.last_error = Some(err);
                 }
+            }
+            News::ProviderProbed { provider, result } => {
+                self.provider_probes
+                    .insert(provider, ProviderProbe::Answered(result));
+            }
+            News::ProviderProbeFailed { provider, error } => {
+                self.provider_probes
+                    .insert(provider, ProviderProbe::Failed(error.fix));
             }
             News::RunsLoaded(runs) => {
                 self.connection.connected = true;
@@ -6117,6 +6140,24 @@ impl TuiApp {
                 self.providers_detail_scroll =
                     self.providers_detail_scroll.saturating_sub(half_page);
                 UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Char('p') => {
+                let Some(provider) = self.provider_ids().get(self.selected_provider).cloned()
+                else {
+                    return UpdateOutcome::handled(Vec::new());
+                };
+                if self.is_in_maintenance()
+                    || matches!(
+                        self.provider_probes.get(&provider),
+                        Some(ProviderProbe::Running)
+                    )
+                {
+                    return UpdateOutcome::handled(Vec::new());
+                }
+                self.provider_probes
+                    .insert(provider.clone(), ProviderProbe::Running);
+                self.providers_detail_scroll = 0;
+                UpdateOutcome::handled(vec![Effect::ProbeProvider { provider }])
             }
             KeyCode::Char('r') => {
                 if self.is_in_maintenance() {

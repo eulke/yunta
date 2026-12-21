@@ -1,7 +1,6 @@
 //! Provider runtime port, session control handle, event stream, policy broker,
 //! and error classification shared by all protocol drivers.
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -11,11 +10,13 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::mpsc;
 use yunta_domain::document::TokenTotals;
-use yunta_sandbox::confinement::{Confinement, SandboxBackend, SandboxError};
+use yunta_domain::launch::SandboxBackend;
+use yunta_sandbox::confinement::SandboxError;
 use yunta_sandbox::env::SecretRedactor;
-use yunta_sandbox::process::WatchdogViolation;
+use yunta_sandbox::process::{ProcessMark, WatchdogViolation};
 
-use crate::declaration::{CapabilitySet, DegradedCapability, ProviderDeclaration, ProviderKind};
+use crate::declaration::{CapabilitySet, DegradedCapability, ProviderKind};
+use crate::launch::{ProviderLaunch, ResolvedProvider};
 use crate::skills::{
     compile_protected_globs, compile_writable_globs, verify_write_target_full, SkillSpec,
 };
@@ -410,22 +411,8 @@ impl PolicyBroker for DefaultPolicyBroker {
     }
 }
 
-/// Driver-level Claude Code gateway isolation settings applied by `open_claude`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClaudeGatewaySettings {
-    /// Environment overrides written into the session `--settings` JSON file when enabled.
-    pub env: BTreeMap<String, String>,
-    /// When `true` (a gateway credential from the provider's secrets, or the built-in gateway), emit top-level `"apiKeyHelper": ""`
-    /// and set `CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST=1`.
-    pub blank_api_key_helper: bool,
-    /// When `true`, `env` carries an authentication secret so `--settings` is omitted under `loads: run`.
-    pub contains_secret: bool,
-    /// Exact environment variable receiving the gateway credential (preserved when stripping competing vars).
-    pub injected_auth_env: Option<String>,
-}
-
-/// Driver-level Codex CLI `-c model_provider=...` gateway override applied by `open_codex`
-/// and confined Codex model discovery.
+/// A Codex CLI `-c model_provider=...` override: the table key, the base URL and the variable
+/// the credential travels in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CodexGatewayOverride {
     /// Deterministic TOML bare key (`yunta_gw_<12hex>` or `yunta_gw_builtin`).
@@ -436,33 +423,27 @@ pub struct CodexGatewayOverride {
 
 /// Complete specification passed to [`ProviderRuntime::open`].
 pub struct SessionSpec {
-    pub session_id: String,
+    /// What every process of the session carries, so its end sweeps them all.
+    pub process_mark: ProcessMark,
     pub step_id: Option<String>,
-    pub provider: ProviderDeclaration,
-    /// Optional binary override (used by `DriverContract` to run compiled Rust doubles inside the real OS box).
-    pub program_override: Option<PathBuf>,
-    /// Extra arguments appended after protocol flags (used by tests or provider options).
-    pub extra_args: Vec<String>,
+    /// The provider as this machine launches it. A driver reads from it only what its protocol
+    /// needs at runtime: how the CLI takes skills, whether the agent is a known CLI, and the
+    /// model provider a resumed Codex thread must report.
+    pub provider: ResolvedProvider,
+    /// How the process starts: the program, the arguments around the driver's own flags, the
+    /// confinement, and the files written first. [`crate::launch::derive_launch`] derives it
+    /// from `provider`; the driver applies it and decides nothing of it.
+    pub launch: ProviderLaunch,
     pub model: Option<String>,
     pub effort: Option<String>,
     pub system_prompt: Option<String>,
     pub tree: PathBuf,
     pub session_dir: PathBuf,
-    pub confinement: Confinement,
     /// Unix domain socket exposed to the session via `yunta session-bridge --socket <path>`.
     pub mcp_socket: Option<PathBuf>,
     /// Path to the `yunta` executable invoked by provider MCP config for `session-bridge`.
     pub yunta_binary: Option<PathBuf>,
     pub skills: Vec<SkillSpec>,
-    /// When `true` (`loads: person`), allow the provider CLI to load personal settings alongside run skills.
-    pub load_person_config: bool,
-    /// Optional Claude Code gateway isolation overrides applied when routing through a gateway.
-    pub claude_gateway: Option<ClaudeGatewaySettings>,
-    /// Optional Codex CLI `-c key=value` overrides inserted BEFORE `mcp_servers.yunta.*`,
-    /// `extra_args`, and `codex_gateway` (used by Mode B neutralization).
-    pub codex_pre_mcp_overrides: Vec<String>,
-    /// Optional Codex CLI `-c model_provider=...` gateway overrides applied when routing through a gateway.
-    pub codex_gateway: Option<CodexGatewayOverride>,
     pub resume_handle: Option<String>,
     pub policy: Arc<dyn PolicyBroker>,
     pub redactor: SecretRedactor,

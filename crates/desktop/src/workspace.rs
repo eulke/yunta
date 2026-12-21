@@ -24,7 +24,9 @@ use yunta_domain::knowledge::KnowledgeSourceSpec;
 use yunta_domain::learning::LearningProposal;
 use yunta_domain::metrics::MetricsSummaryView;
 use yunta_protocol::error::ProtocolError;
-use yunta_protocol::methods::{KnowledgeSearchHit, MergeQueueStatusView, Method, Role};
+use yunta_protocol::methods::{
+    KnowledgeSearchHit, MergeQueueStatusView, Method, ProviderProbeResult, Role,
+};
 use yunta_protocol::views::{
     ConfigSourceView, DaemonStatusView, DecisionSummaryView, DecisionView, InputCheckError,
     MigrationDomain, MigrationPlanView, MigrationRisk, MigrationSeverity, NoteDestination,
@@ -1248,8 +1250,20 @@ pub struct DesktopStore {
     pub global_packs: Vec<PackSummary>,
     pub providers: Vec<ProviderStatusView>,
     pub provider_models: Vec<ProviderModelCatalogView>,
+    /// The last probe asked for each provider, painted on its card in the Providers view.
+    pub provider_probes: BTreeMap<String, ProviderProbe>,
     pub work_subtab: WorkSubtab,
     pub work_status_filter: Option<RunStatus>,
+}
+
+/// Where the probe of one provider stands in the Providers view.
+///
+/// Not the provider's status: the status lists what stops a launch; the probe also proves each step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProviderProbe {
+    Running,
+    Answered(Box<ProviderProbeResult>),
+    Failed(String),
 }
 
 impl DesktopStore {
@@ -1370,6 +1384,7 @@ impl DesktopStore {
             global_packs: Vec::new(),
             providers: Vec::new(),
             provider_models: Vec::new(),
+            provider_probes: BTreeMap::new(),
             work_subtab: WorkSubtab::Runs,
             work_status_filter: None,
         };
@@ -2952,6 +2967,7 @@ impl DesktopStore {
         self.global_packs.clear();
         self.providers.clear();
         self.provider_models.clear();
+        self.provider_probes.clear();
         self.work_status_filter = None;
         self.needs_project_picker = false;
         self.focused_pane = FocusedPane::Center;

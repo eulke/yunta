@@ -39,9 +39,89 @@
       ],
       "type": "object"
     },
+    "CliHome": {
+      "description": "Where the CLI finds its configuration, and how the person's own content stays out.",
+      "oneOf": [
+        {
+          "const": "person",
+          "description": "`loads: person`: the CLI's own home with everything the person configured.",
+          "type": "string"
+        },
+        {
+          "const": "in_place",
+          "description": "The CLI's own home, its personal content switched off by the CLI's own flags. A custom\nagent the catalog does not know has no such flags and runs in its home as it is.",
+          "type": "string"
+        },
+        {
+          "const": "built",
+          "description": "A home built for one conversation; the CLI is pointed at it through an environment variable.",
+          "type": "string"
+        }
+      ]
+    },
+    "CredentialSource": {
+      "description": "Who holds the credential a session authenticates with.",
+      "oneOf": [
+        {
+          "const": "cli_login",
+          "description": "The CLI's own login, used where it already is.",
+          "type": "string"
+        },
+        {
+          "const": "login_file",
+          "description": "The CLI's own login file, linked into the built home, never copied.",
+          "type": "string"
+        },
+        {
+          "const": "secrets",
+          "description": "Secrets a trusted layer declares for this provider, resolved outside the sandbox.",
+          "type": "string"
+        },
+        {
+          "const": "run_token",
+          "description": "A run token for Yunta's built-in gateway: the provider key never enters the sandbox.",
+          "type": "string"
+        }
+      ]
+    },
     "Digest": {
       "description": "Content-addressed SHA-256 object digest (`sha256:<64 hex>`).",
       "type": "string"
+    },
+    "GatewayAccess": {
+      "description": "Network access class permitted for a configured provider gateway.",
+      "oneOf": [
+        {
+          "const": "public",
+          "description": "Public internet host; refuses RFC1918, loopback, link-local, and `.local` endpoints.",
+          "type": "string"
+        },
+        {
+          "const": "private",
+          "description": "Private RFC1918, ULA, internal DNS, or canonical loopback (`localhost`, `127.0.0.1`, `::1`).",
+          "type": "string"
+        }
+      ]
+    },
+    "GatewaySource": {
+      "description": "How a launch's gateway URL was obtained, which decides what a remote caller may see of it.",
+      "oneOf": [
+        {
+          "const": "literal",
+          "description": "`providers.<id>.gateway.url` written as a URL.",
+          "type": "string"
+        },
+        {
+          "const": "dynamic",
+          "description": "Read from a host variable, file or command at launch.",
+          "type": "string"
+        },
+        {
+          "const": "builtin",
+          "description": "Yunta's built-in gateway.",
+          "type": "string"
+        }
+      ]
     },
     "KnowledgePin": {
       "description": "Pinned provenance record for one knowledge source consulted during a run.",
@@ -71,6 +151,35 @@
         "kind"
       ],
       "type": "object"
+    },
+    "LaunchGateway": {
+      "description": "Where a launch's model traffic went instead of the CLI's public hosts. Carries what a reader\nneeds to redact it for a remote caller without a config lookup.",
+      "properties": {
+        "access": {
+          "$ref": "#/$defs/GatewayAccess"
+        },
+        "origin": {
+          "description": "`<scheme>://<host>:<port>` of the gateway.",
+          "type": "string"
+        },
+        "source": {
+          "$ref": "#/$defs/GatewaySource"
+        }
+      },
+      "required": [
+        "origin",
+        "source",
+        "access"
+      ],
+      "type": "object"
+    },
+    "LoadsPolicy": {
+      "description": "Session configuration loading policy (`run` keeps personal CLI config out).",
+      "enum": [
+        "run",
+        "person"
+      ],
+      "type": "string"
     },
     "NodePath": {
       "description": "Hierarchical path of one or more [`NodeId`] segments joined by `/` (`build/plan`).",
@@ -105,15 +214,21 @@
       "description": "Identifier of a configured provider.",
       "type": "string"
     },
+    "ReadMode": {
+      "description": "Home read confinement mode ordered from loosest (`Open`) to strictest (`Allowlist`).",
+      "enum": [
+        "open",
+        "private-home",
+        "allowlist"
+      ],
+      "type": "string"
+    },
     "ReceiptSession": {
       "description": "Provider and confinement summary recorded per session in a [`Receipt`].",
       "properties": {
-        "gateway": {
-          "description": "Active provider gateway label (`\"<id> (<origin>, <access>)\"`) when routed through a gateway.",
-          "type": [
-            "string",
-            "null"
-          ]
+        "launch": {
+          "$ref": "#/$defs/SessionLaunch",
+          "description": "How the session's CLI was launched, as its `session_opened` recorded it."
         },
         "model": {
           "type": "string"
@@ -122,13 +237,15 @@
           "$ref": "#/$defs/ProviderId"
         },
         "sandbox": {
+          "description": "The box the session ran in: the sandbox backend, and the read mode it launched with.",
           "type": "string"
         }
       },
       "required": [
         "provider",
         "model",
-        "sandbox"
+        "sandbox",
+        "launch"
       ],
       "type": "object"
     },
@@ -136,11 +253,87 @@
       "description": "Unique ULID identifier of a workflow run.",
       "type": "string"
     },
+    "SandboxBackend": {
+      "description": "The sandbox that confines a launched process.",
+      "oneOf": [
+        {
+          "const": "seatbelt",
+          "description": "macOS Seatbelt.",
+          "type": "string"
+        },
+        {
+          "const": "bubblewrap",
+          "description": "Linux `bwrap`.",
+          "type": "string"
+        },
+        {
+          "const": "external",
+          "description": "An outer VM or container the machine layer declares (`sandbox.external`); Yunta runs the\nprocess unwrapped.",
+          "type": "string"
+        }
+      ]
+    },
     "Seq": {
       "description": "Per-run gap-free event sequence number starting at 1.",
       "format": "uint64",
       "minimum": 0,
       "type": "integer"
+    },
+    "SessionLaunch": {
+      "description": "What `session_opened` records of how the CLI was launched: the host config in force, which a\nrun never freezes. Holds no secret and no machine path.",
+      "properties": {
+        "ca_bundle": {
+          "type": "boolean"
+        },
+        "cli_home": {
+          "$ref": "#/$defs/CliHome"
+        },
+        "credential": {
+          "$ref": "#/$defs/CredentialSource"
+        },
+        "gateway": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LaunchGateway"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Absent: the CLI's public hosts."
+        },
+        "loads": {
+          "$ref": "#/$defs/LoadsPolicy"
+        },
+        "managed_keys": {
+          "description": "The keys this machine's managed settings set that change the launch, as the CLI spells\nthem (`env.ANTHROPIC_BASE_URL`, `apiKeyHelper`): keys only, never a value. The CLI applies\nthem above what Yunta passes, and Yunta does not decide the CLI's precedence, so a reader\nis told which keys are set and nothing more. Empty on a machine with none.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "read_mode": {
+          "$ref": "#/$defs/ReadMode",
+          "description": "`permissions.read.mode` the session launched with; a receipt labels its box from this."
+        },
+        "sandbox": {
+          "$ref": "#/$defs/SandboxBackend",
+          "description": "The sandbox that confined the session. A receipt labels its box from this, and the\n`runs.confined` projection counts a run confined while no session ran `external`."
+        },
+        "upstream_proxy": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "loads",
+        "cli_home",
+        "credential",
+        "read_mode",
+        "upstream_proxy",
+        "ca_bundle",
+        "sandbox"
+      ],
+      "type": "object"
     },
     "TaskId": {
       "description": "Identifier of a task inside a tasks document or choice inside a plan.",

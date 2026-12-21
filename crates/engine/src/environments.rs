@@ -1,6 +1,9 @@
 //! Per-run ephemeral environment orchestration for `Step::ProvisionEnv`, `Step::ReleaseEnv`,
 //! virgin delivery judgment environments, confined `seed_command` execution, and
 //! [`EnvEndpoint`] / `YUNTA_ENV_*` propagation into confined sessions and commands.
+//!
+//! A seed command whose launch is refused (a secret with no value, the trust store) returns
+//! `LaunchFailure::Refused`: the caller fails the step the environment serves, never the run.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -14,11 +17,13 @@ use yunta_exec::command::run_confined_command;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_sandbox::compose::ProvisionedEnvironment;
 use yunta_sandbox::confinement::EnvEndpoint;
+use yunta_sandbox::process::ProcessMark;
 
 use crate::engine::Engine;
 use crate::exec_loop::confinement::{
     apply_env_endpoints, build_command_confinement, resolve_helper_binary, CommandConfinementInput,
 };
+use crate::refusal::LaunchFailure;
 
 /// Default timeout in seconds for executing a confined environment `seed_command`.
 const SEED_COMMAND_TIMEOUT_SECS: u64 = 120;
@@ -35,14 +40,14 @@ pub struct VirginEnvLease {
 /// Provisions `env_name` for `run_id` (`Step::ProvisionEnv`), enforcing policy registry allowlists
 /// and `limits.parallel_environments`, running any declared `seed_command` inside OS confinement
 /// over `tree`, and appending `EventBody::EnvironmentProvisioned` to the run log.
-pub async fn execute_provision_env(
+pub(crate) async fn execute_provision_env(
     engine: &Engine,
     run_id: &RunId,
     config: &Config,
     env_name: &EnvName,
     tree: &Path,
     step: &StepId,
-) -> Result<ProvisionedEnvironment, ProtocolError> {
+) -> Result<ProvisionedEnvironment, LaunchFailure> {
     let spec = config
         .run
         .workspace
@@ -166,14 +171,14 @@ pub async fn release_all_run_environments(engine: &Engine, run_id: &RunId, reaso
 /// Provisions fresh virgin environment stacks isolated from any agent session's disposable
 /// instance for `DeliveryJudge`, executing any declared `seed_command` inside the confined
 /// judgment tree.
-pub async fn provision_virgin_envs_for_delivery(
+pub(crate) async fn provision_virgin_envs_for_delivery(
     engine: &Engine,
     run_id: &RunId,
     config: &Config,
     env_names: &[EnvName],
     judge_tree: &Path,
     nonce: u64,
-) -> Result<VirginEnvLease, ProtocolError> {
+) -> Result<VirginEnvLease, LaunchFailure> {
     let policy = engine.active_policy();
     let allowed: Vec<String> = policy
         .as_ref()
@@ -191,12 +196,12 @@ pub async fn provision_virgin_envs_for_delivery(
     for env_name in env_names {
         let Some(spec) = config.run.workspace.environments.get(env_name) else {
             release_virgin_envs(engine, &stack_ids).await;
-            return Err(ProtocolError::invalid(
+            return Err(LaunchFailure::Engine(ProtocolError::invalid(
                 "missing_environment",
                 format!(
                     "delivery environment `{env_name}` is not declared in `workspace.environments`"
                 ),
-            ));
+            )));
         };
         let virgin_run_key = format!("{}-delivery-{nonce}", run_id.as_str());
         let prov = match engine
@@ -207,11 +212,11 @@ pub async fn provision_virgin_envs_for_delivery(
             Ok(p) => p,
             Err(err) => {
                 release_virgin_envs(engine, &stack_ids).await;
-                return Err(ProtocolError::new(
+                return Err(LaunchFailure::Engine(ProtocolError::new(
                     ErrorCode::Refused,
                     Some("environment_policy"),
                     err.to_string(),
-                ));
+                )));
             }
         };
         stack_ids.push(prov.stack_id.clone());
@@ -246,13 +251,13 @@ pub async fn provision_virgin_envs_for_delivery(
 
 /// Resets every virgin stack in `lease` according to its `reset_strategy`, re-runs any declared
 /// confined `seed_command` over `judge_tree`, and refreshes the lease's forwarder endpoints.
-pub async fn reset_virgin_envs_and_reseed(
+pub(crate) async fn reset_virgin_envs_and_reseed(
     engine: &Engine,
     run_id: &RunId,
     config: &Config,
     judge_tree: &Path,
     lease: &mut VirginEnvLease,
-) -> Result<(), ProtocolError> {
+) -> Result<(), LaunchFailure> {
     let mut refreshed_sandbox = Vec::new();
     let mut refreshed_vars = BTreeMap::new();
     for (stack_id, env_name) in &lease.stack_envs {
@@ -303,7 +308,7 @@ async fn run_confined_seed_command(
     step_label: &str,
     seed_command_name: &str,
     provisioned: &ProvisionedEnvironment,
-) -> Result<(), ProtocolError> {
+) -> Result<(), LaunchFailure> {
     let cmd_name = CommandName::parse(seed_command_name).map_err(|e| {
         ProtocolError::invalid(
             "invalid_seed_command",
@@ -322,29 +327,31 @@ async fn run_confined_seed_command(
         .join("r")
         .join(run_id.short_id())
         .join(format!("seed-{}", provisioned.env_name));
+    let process_mark = ProcessMark::new(
+        engine.data_dir(),
+        &format!("seed-{run_id}-{}", provisioned.env_name),
+    );
     let active_policy = engine.active_policy();
     let spec_runtime = crate::exec_loop::confinement::prepare_command_spec_runtime(
         &sess_dir,
         tree,
         engine.project_root(),
         engine.data_dir(),
-        format!("seed-{run_id}-{}", provisioned.env_name),
+        engine.host_paths(),
         Some(cmd_spec),
         config,
         engine.is_external_sandbox(),
-        engine.is_remote_mode(),
         active_policy.as_ref(),
         engine.collect_redaction_secrets(),
     )
-    .await
-    .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("sandbox"), e))?;
+    .await?;
     engine.remember_redaction_secrets(spec_runtime.secrets.values().cloned());
     let mut conf = build_command_confinement(&CommandConfinementInput {
         tree,
         project_root: engine.project_root(),
         data_dir: engine.data_dir(),
         session_dir: &sess_dir,
-        session_mark: &format!("seed-{run_id}-{}", provisioned.env_name),
+        process_mark: &process_mark,
         step_id: Some(step_label),
         writable_tree: false,
         config,
@@ -352,13 +359,14 @@ async fn run_confined_seed_command(
         proxy: spec_runtime.proxy.as_ref().map(|p| p.endpoint()),
         external_sandbox: engine.is_external_sandbox(),
         helper_binary: resolve_helper_binary(),
+        host_paths: engine.host_paths(),
     })
     .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("sandbox"), e.to_string()))?;
     spec_runtime
         .ca_bundle
         .stage(&sess_dir, &mut conf)
         .await
-        .map_err(|err| crate::trust::ca_bundle_refusal(&err, engine.is_remote_mode()))?;
+        .map_err(|issue| LaunchFailure::Refused(issue.into()))?;
 
     let env_vars = env_vars_for_endpoints(&provisioned.endpoints);
     apply_env_endpoints(&mut conf, &provisioned.sandbox_endpoints, &env_vars);
@@ -366,7 +374,7 @@ async fn run_confined_seed_command(
     let res = run_confined_command(
         &conf,
         &cmd_spec.cmd,
-        &format!("seed-{run_id}-{}", provisioned.env_name),
+        &process_mark,
         Duration::from_secs(SEED_COMMAND_TIMEOUT_SECS),
         crate::exec_loop::effective_inline_limit(&config.run),
         &spec_runtime.redactor,
@@ -385,14 +393,14 @@ async fn run_confined_seed_command(
         let exit_label = res
             .exit_code
             .map_or_else(|| "signal".to_string(), |c| c.to_string());
-        return Err(ProtocolError::new(
+        return Err(LaunchFailure::Engine(ProtocolError::new(
             ErrorCode::Internal,
             Some("seed_command"),
             format!(
                 "seed_command `{seed_command_name}` exited with {exit_label}: {}",
                 res.distilled.trim()
             ),
-        ));
+        )));
     }
     Ok(())
 }

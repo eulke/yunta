@@ -51,7 +51,11 @@ fn init_git_repo(dir: &Path, config_yaml: &str, workflows: &[(&str, &str)]) {
         .unwrap();
     }
     let scratch = TempDir::new().unwrap();
-    let git = HermeticGit::new(scratch.path().to_path_buf()).unwrap();
+    let git = HermeticGit::new(
+        scratch.path().to_path_buf(),
+        &yunta_testkit::host::path_var(),
+    )
+    .unwrap();
     git.run(dir, &["init", "-b", "main"]).unwrap();
     git.commit_all(dir, "init").unwrap();
 }
@@ -103,6 +107,7 @@ fn build_dispatcher(repo: &Path, data: &Path, person: &Path) -> Arc<Dispatcher> 
             Arc::new(InMemoryForge::new()),
             fixed_clock_at(FIXED_NOW_MS),
             true,
+            yunta_testkit::host::host_paths(data.with_file_name("home")),
         )
         .unwrap(),
     );
@@ -1175,6 +1180,7 @@ nodes:
             Arc::new(InMemoryForge::new()),
             fixed_clock_at(FIXED_NOW_MS),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap(),
     );
@@ -3864,12 +3870,12 @@ mod scripted_note_provider {
     use serde_json::{json, Value};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::sync::mpsc;
+    use yunta_domain::launch::SandboxBackend;
     use yunta_providers::declaration::{CapabilitySet, ProviderKind};
     use yunta_providers::port::{
         BoxFuture, ProviderError, ProviderRuntime, Session, SessionControl, SessionEnd,
         SessionEvent, SessionSpec, StopReason, Turn, Usage,
     };
-    use yunta_sandbox::confinement::SandboxBackend;
 
     pub type TurnSubmitFn = Arc<dyn Fn(&Path, &str) -> Vec<(String, Value)> + Send + Sync>;
 

@@ -82,7 +82,7 @@ const HOP_BY_HOP_HEADERS: &[&str] = &[
 type ProxyBody = http_body_util::combinators::BoxBody<Bytes, hyper::Error>;
 
 /// Configuration for one per-session [`EgressProxy`].
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct ProxyConfig {
     pub token: String,
     pub allowed_hosts: BTreeSet<String>,
@@ -1099,6 +1099,210 @@ async fn validate_upstream_target_ssrf(
 /// Maximum response header bytes read from an upstream HTTP proxy `CONNECT` handshake (`16 KiB`).
 const MAX_UPSTREAM_CONNECT_HDR_BYTES: usize = 16 * 1024;
 
+/// The organization's upstream HTTP proxy, parsed from `network.upstream_proxy`: where Yunta's
+/// traffic to a public host leaves the machine, and the credential it presents there.
+/// Not the session's egress proxy, which chains to this one.
+#[derive(Clone, PartialEq, Eq)]
+pub struct UpstreamProxy {
+    host: String,
+    port: u16,
+    /// The `Proxy-Authorization` value built from the URL's user and password.
+    authorization: Option<String>,
+}
+
+impl std::fmt::Debug for UpstreamProxy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpstreamProxy")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field(
+                "authorization",
+                &self.authorization.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
+/// Why the upstream proxy opened no tunnel to a host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpstreamFailure {
+    /// `network.upstream_proxy` is not a URL.
+    InvalidUrl,
+    /// The URL's scheme is not `http`.
+    NotHttp,
+    /// The URL names no host.
+    MissingHost,
+    /// The proxy's host did not resolve.
+    Dns,
+    /// No address of the proxy accepted a connection.
+    Connect,
+    /// The `CONNECT` request could not be written.
+    Write,
+    /// The proxy did not answer the `CONNECT` request in time.
+    TimedOut,
+    /// The proxy closed the connection before answering.
+    Closed,
+    /// The proxy's answer exceeded `MAX_UPSTREAM_CONNECT_HDR_BYTES`.
+    HeaderTooLarge,
+    /// The proxy asked for a credential it was not given or refused the one it was.
+    AuthenticationRequired,
+    /// The proxy answered the `CONNECT` request with a status other than success.
+    Refused,
+}
+
+impl UpstreamFailure {
+    /// The denial the session's proxy records: a fault of the upstream proxy's configuration or
+    /// credential, or a host it could not reach.
+    fn denial_reason(self) -> ProxyDenialReason {
+        match self {
+            Self::TimedOut | Self::Closed | Self::Refused => {
+                ProxyDenialReason::UpstreamConnectFailed
+            }
+            Self::InvalidUrl
+            | Self::NotHttp
+            | Self::MissingHost
+            | Self::Dns
+            | Self::Connect
+            | Self::Write
+            | Self::HeaderTooLarge
+            | Self::AuthenticationRequired => ProxyDenialReason::UpstreamProxyError,
+        }
+    }
+
+    /// The body of the `502` the session's proxy answers the CLI with, which is also what the
+    /// probe shows of a tunnel the upstream proxy did not open.
+    pub const fn response_body(self) -> &'static str {
+        match self {
+            Self::InvalidUrl => "invalid upstream_proxy URL\n",
+            Self::NotHttp => "upstream_proxy must use http:// scheme\n",
+            Self::MissingHost => "upstream_proxy missing host\n",
+            Self::Dns => "upstream proxy DNS failed\n",
+            Self::Connect => "upstream proxy connect failed\n",
+            Self::Write => "upstream CONNECT write failed\n",
+            Self::TimedOut => "upstream CONNECT response timed out\n",
+            Self::Closed => "upstream CONNECT closed before response\n",
+            Self::HeaderTooLarge => "upstream CONNECT response header too large\n",
+            Self::AuthenticationRequired | Self::Refused => "upstream CONNECT rejected\n",
+        }
+    }
+}
+
+impl UpstreamProxy {
+    /// The upstream proxy `raw` names: an `http://` URL with a host, and an optional user and
+    /// password sent as `Basic` proxy authorization.
+    pub fn parse(raw: &str) -> Result<Self, UpstreamFailure> {
+        let parsed = Url::parse(raw.trim()).map_err(|_| UpstreamFailure::InvalidUrl)?;
+        if parsed.scheme() != "http" {
+            return Err(UpstreamFailure::NotHttp);
+        }
+        let host = parsed.host_str().ok_or(UpstreamFailure::MissingHost)?;
+        let authorization =
+            (!parsed.username().is_empty() || parsed.password().is_some()).then(|| {
+                let creds = format!("{}:{}", parsed.username(), parsed.password().unwrap_or(""));
+                format!(
+                    "Basic {}",
+                    base64::engine::general_purpose::STANDARD.encode(creds)
+                )
+            });
+        Ok(Self {
+            host: host
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .to_string(),
+            port: parsed.port_or_known_default().unwrap_or(DEFAULT_HTTP_PORT),
+            authorization,
+        })
+    }
+
+    /// A connection to the proxy itself, through the first of its addresses that accepts one
+    /// within `timeout`.
+    async fn connect(&self, timeout: Duration) -> Result<TcpStream, UpstreamFailure> {
+        let addrs: Vec<SocketAddr> = tokio::net::lookup_host((self.host.as_str(), self.port))
+            .await
+            .map_err(|_| UpstreamFailure::Dns)?
+            .collect();
+        connect_first_reachable(&addrs, timeout)
+            .await
+            .map_err(|_| UpstreamFailure::Connect)
+    }
+
+    /// A tunnel through the proxy to `host:port`: the proxy accepted a `CONNECT` and every byte
+    /// written after it reaches the host. Each step waits at most `timeout`.
+    pub async fn tunnel(
+        &self,
+        host: &str,
+        port: u16,
+        timeout: Duration,
+    ) -> Result<TcpStream, UpstreamFailure> {
+        let mut upstream = self.connect(timeout).await?;
+        let authority = if host.contains(':') {
+            format!("[{host}]:{port}")
+        } else {
+            format!("{host}:{port}")
+        };
+        let mut connect_req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
+        if let Some(auth) = &self.authorization {
+            connect_req.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
+        }
+        connect_req.push_str("\r\n");
+        if tokio::time::timeout(timeout, upstream.write_all(connect_req.as_bytes()))
+            .await
+            .map_or(true, |r| r.is_err())
+        {
+            return Err(UpstreamFailure::Write);
+        }
+        let mut hdr_buf = Vec::new();
+        let mut byte = [0u8; 1];
+        let hdr_deadline = Instant::now() + timeout;
+        loop {
+            let remaining = hdr_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(UpstreamFailure::TimedOut);
+            }
+            match tokio::time::timeout(remaining, upstream.read(&mut byte)).await {
+                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return Err(UpstreamFailure::Closed),
+                Ok(Ok(_)) => {
+                    hdr_buf.push(byte[0]);
+                    if hdr_buf.ends_with(b"\r\n\r\n") {
+                        break;
+                    }
+                    if hdr_buf.len() >= MAX_UPSTREAM_CONNECT_HDR_BYTES {
+                        return Err(UpstreamFailure::HeaderTooLarge);
+                    }
+                }
+            }
+        }
+        let first_line = String::from_utf8_lossy(&hdr_buf)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_string();
+        match first_line.split_whitespace().nth(1).unwrap_or("") {
+            status if status.starts_with('2') => Ok(upstream),
+            "407" => Err(UpstreamFailure::AuthenticationRequired),
+            _ => Err(UpstreamFailure::Refused),
+        }
+    }
+}
+
+/// Records `failure` against `target_host:target_port` and answers the CLI with a `502`.
+fn upstream_failure_response(
+    stats: &Arc<Mutex<ProxyStats>>,
+    target_host: &str,
+    target_port: u16,
+    failure: UpstreamFailure,
+    shutdown_rx: &watch::Receiver<bool>,
+) -> Response<ProxyBody> {
+    record_proxy_failure(
+        stats,
+        Some(target_host),
+        Some(target_port),
+        failure.denial_reason(),
+        shutdown_rx,
+    );
+    text_response(StatusCode::BAD_GATEWAY, failure.response_body())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn forward_via_upstream_proxy(
     req: Request<Incoming>,
@@ -1113,178 +1317,38 @@ async fn forward_via_upstream_proxy(
     conn_permit: Arc<Mutex<Option<OwnedSemaphorePermit>>>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Response<ProxyBody> {
-    use base64::Engine as _;
-
     let connect_timeout = cfg.effective_connect_timeout();
     let idle_timeout = cfg.effective_idle_timeout();
 
-    let Ok(parsed) = url::Url::parse(upstream_raw.trim()) else {
-        record_proxy_failure(
-            &stats,
-            Some(target_host),
-            Some(target_port),
-            ProxyDenialReason::UpstreamProxyError,
-            &shutdown_rx,
-        );
-        return text_response(StatusCode::BAD_GATEWAY, "invalid upstream_proxy URL\n");
-    };
-    if parsed.scheme() != "http" {
-        record_proxy_failure(
-            &stats,
-            Some(target_host),
-            Some(target_port),
-            ProxyDenialReason::UpstreamProxyError,
-            &shutdown_rx,
-        );
-        return text_response(
-            StatusCode::BAD_GATEWAY,
-            "upstream_proxy must use http:// scheme\n",
-        );
-    }
-    let Some(up_host) = parsed.host_str() else {
-        record_proxy_failure(
-            &stats,
-            Some(target_host),
-            Some(target_port),
-            ProxyDenialReason::UpstreamProxyError,
-            &shutdown_rx,
-        );
-        return text_response(StatusCode::BAD_GATEWAY, "upstream_proxy missing host\n");
-    };
-    let up_port = parsed.port_or_known_default().unwrap_or(DEFAULT_HTTP_PORT);
-    let upstream_auth = if !parsed.username().is_empty() || parsed.password().is_some() {
-        let creds = format!("{}:{}", parsed.username(), parsed.password().unwrap_or(""));
-        Some(format!(
-            "Basic {}",
-            base64::engine::general_purpose::STANDARD.encode(creds)
-        ))
-    } else {
-        None
-    };
-
-    let connect_host = up_host.trim_start_matches('[').trim_end_matches(']');
-    let Ok(addrs) = tokio::net::lookup_host((connect_host, up_port)).await else {
-        record_proxy_failure(
-            &stats,
-            Some(target_host),
-            Some(target_port),
-            ProxyDenialReason::UpstreamProxyError,
-            &shutdown_rx,
-        );
-        return text_response(StatusCode::BAD_GATEWAY, "upstream proxy DNS failed\n");
-    };
-    let candidate_addrs: Vec<SocketAddr> = addrs.collect();
-    let Ok(mut upstream) = connect_first_reachable(&candidate_addrs, connect_timeout).await else {
-        record_proxy_failure(
-            &stats,
-            Some(target_host),
-            Some(target_port),
-            ProxyDenialReason::UpstreamProxyError,
-            &shutdown_rx,
-        );
-        return text_response(StatusCode::BAD_GATEWAY, "upstream proxy connect failed\n");
-    };
-
-    let authority = if target_host.contains(':') {
-        format!("[{target_host}]:{target_port}")
-    } else {
-        format!("{target_host}:{target_port}")
+    let upstream_proxy = match UpstreamProxy::parse(upstream_raw) {
+        Ok(proxy) => proxy,
+        Err(failure) => {
+            return upstream_failure_response(
+                &stats,
+                target_host,
+                target_port,
+                failure,
+                &shutdown_rx,
+            )
+        }
     };
 
     if is_connect {
-        let mut connect_req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
-        if let Some(ref auth) = upstream_auth {
-            connect_req.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
-        }
-        connect_req.push_str("\r\n");
-        if tokio::time::timeout(connect_timeout, upstream.write_all(connect_req.as_bytes()))
+        let upstream = match upstream_proxy
+            .tunnel(target_host, target_port, connect_timeout)
             .await
-            .map_or(true, |r| r.is_err())
         {
-            record_proxy_failure(
-                &stats,
-                Some(target_host),
-                Some(target_port),
-                ProxyDenialReason::UpstreamProxyError,
-                &shutdown_rx,
-            );
-            return text_response(StatusCode::BAD_GATEWAY, "upstream CONNECT write failed\n");
-        }
-        let mut hdr_buf = Vec::new();
-        let mut byte = [0u8; 1];
-        let hdr_deadline = Instant::now() + connect_timeout;
-        loop {
-            let remaining = hdr_deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                record_proxy_failure(
+            Ok(upstream) => upstream,
+            Err(failure) => {
+                return upstream_failure_response(
                     &stats,
-                    Some(target_host),
-                    Some(target_port),
-                    ProxyDenialReason::UpstreamConnectFailed,
+                    target_host,
+                    target_port,
+                    failure,
                     &shutdown_rx,
-                );
-                return text_response(
-                    StatusCode::BAD_GATEWAY,
-                    "upstream CONNECT response timed out\n",
-                );
+                )
             }
-            match tokio::time::timeout(remaining, upstream.read(&mut byte)).await {
-                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => {
-                    record_proxy_failure(
-                        &stats,
-                        Some(target_host),
-                        Some(target_port),
-                        ProxyDenialReason::UpstreamConnectFailed,
-                        &shutdown_rx,
-                    );
-                    return text_response(
-                        StatusCode::BAD_GATEWAY,
-                        "upstream CONNECT closed before response\n",
-                    );
-                }
-                Ok(Ok(_)) => {
-                    hdr_buf.push(byte[0]);
-                    if hdr_buf.ends_with(b"\r\n\r\n") {
-                        break;
-                    }
-                    if hdr_buf.len() >= MAX_UPSTREAM_CONNECT_HDR_BYTES {
-                        record_proxy_failure(
-                            &stats,
-                            Some(target_host),
-                            Some(target_port),
-                            ProxyDenialReason::UpstreamProxyError,
-                            &shutdown_rx,
-                        );
-                        return text_response(
-                            StatusCode::BAD_GATEWAY,
-                            "upstream CONNECT response header too large\n",
-                        );
-                    }
-                }
-            }
-        }
-        let first_line = String::from_utf8_lossy(&hdr_buf)
-            .lines()
-            .next()
-            .unwrap_or("")
-            .to_string();
-        let status_code = first_line.split_whitespace().nth(1).unwrap_or("");
-        let status_ok = status_code.starts_with('2');
-        if !status_ok {
-            let reason = if status_code == "407" {
-                ProxyDenialReason::UpstreamProxyError
-            } else {
-                ProxyDenialReason::UpstreamConnectFailed
-            };
-            record_proxy_failure(
-                &stats,
-                Some(target_host),
-                Some(target_port),
-                reason,
-                &shutdown_rx,
-            );
-            return text_response(StatusCode::BAD_GATEWAY, "upstream CONNECT rejected\n");
-        }
+        };
 
         let taken_permit = conn_permit.lock().ok().and_then(|mut g| g.take());
         let tunnel_permit = match taken_permit {
@@ -1335,6 +1399,18 @@ async fn forward_via_upstream_proxy(
     }
 
     // Plain HTTP request chained through upstream HTTP proxy using absolute-form URI.
+    let upstream = match upstream_proxy.connect(connect_timeout).await {
+        Ok(upstream) => upstream,
+        Err(failure) => {
+            return upstream_failure_response(
+                &stats,
+                target_host,
+                target_port,
+                failure,
+                &shutdown_rx,
+            )
+        }
+    };
     let io = TokioIo::new(upstream);
     let Ok(Ok((mut sender, conn))) = tokio::time::timeout(
         connect_timeout,
@@ -1388,8 +1464,8 @@ async fn forward_via_upstream_proxy(
     if let Ok(host_hdr) = http::HeaderValue::from_str(&host_authority) {
         parts.headers.insert(header::HOST, host_hdr);
     }
-    if let Some(auth) = upstream_auth {
-        if let Ok(auth_hdr) = http::HeaderValue::from_str(&auth) {
+    if let Some(auth) = &upstream_proxy.authorization {
+        if let Ok(auth_hdr) = http::HeaderValue::from_str(auth) {
             parts.headers.insert(header::PROXY_AUTHORIZATION, auth_hdr);
         }
     }
@@ -1741,7 +1817,7 @@ async fn resolve_targets(
 
 /// Attempts each resolved address in order (enabling IPv6 -> IPv4 fallback when an earlier
 /// address family is unreachable) within the overall `connect_timeout` budget.
-async fn connect_first_reachable(
+pub(crate) async fn connect_first_reachable(
     addrs: &[SocketAddr],
     connect_timeout: Duration,
 ) -> Result<TcpStream, std::io::Error> {

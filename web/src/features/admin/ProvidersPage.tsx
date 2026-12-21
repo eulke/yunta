@@ -5,14 +5,22 @@ import {
   LoadingSkeleton,
   MaintenanceNotice,
 } from "../../components/StateNotice";
-import { type SemanticTone, TonePill } from "../../components/ui";
+import { Button, type SemanticTone, TonePill } from "../../components/ui";
 import type {
   GatewayStatusState,
+  LaunchIssueView,
   ModelDiscoverySource,
+  ProbeStepState,
   ProviderGatewayStatusView,
   ProviderModelCatalogView,
+  ProviderProbeResult,
 } from "../../protocol/generated";
-import { useMaintenanceState, useProviderModels, useProviders } from "../../protocol/queries";
+import {
+  useMaintenanceState,
+  useProviderModels,
+  useProviderProbeMutation,
+  useProviders,
+} from "../../protocol/queries";
 
 const GATEWAY_STATE_META: Record<GatewayStatusState, { label: string; tone: SemanticTone }> = {
   configured: { label: "Configured", tone: "success" },
@@ -44,9 +52,141 @@ function ProviderGatewayBlock({ gateway }: { gateway: ProviderGatewayStatusView 
                 : "unavailable")}
         </span>
       </p>
-      {gateway.detail ? (
-        <p className="text-caption text-tone-danger-fg break-words">{gateway.detail}</p>
+    </div>
+  );
+}
+
+/** What stops a session of the provider, in the launch value's own words. */
+function ProviderIssuesBlock({ issues }: { issues: LaunchIssueView[] }) {
+  return (
+    <ul className="space-y-1.5 border-t border-border-subtle pt-2.5 min-w-0">
+      {issues.map((issue) => (
+        <li key={`${issue.code}:${issue.message}`} className="space-y-0.5">
+          <p className="text-caption text-tone-danger-fg break-words">
+            {issue.message} <span className="font-mono">({issue.code})</span>
+          </p>
+          <p className="text-caption text-ink-muted break-words">fix: {issue.fix}</p>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+const STEP_META: Record<ProbeStepState, { glyph: string; className: string }> = {
+  passed: { glyph: "\u2713", className: "text-tone-success-fg" },
+  failed: { glyph: "\u2715", className: "text-tone-danger-fg" },
+  not_run: { glyph: "\u00b7", className: "text-ink-muted" },
+};
+
+/** One probe answer as the daemon typed it: the CLI, the machine, the plan, the proof, the verdict. */
+function ProbeResultView({ result }: { result: ProviderProbeResult }) {
+  const cli = [result.cli.name, result.cli.version, result.cli.path].filter(Boolean).join("  ");
+  return (
+    <div className="space-y-2 font-mono text-caption min-w-0">
+      <p className="text-ink-primary font-medium break-all">{cli}</p>
+      {result.machine ? (
+        <div className="space-y-0.5">
+          <p className="text-ink-primary font-medium">This machine</p>
+          {result.machine.files.map((file) => (
+            <p key={file} className="text-ink-body break-all">
+              managed settings {file}
+            </p>
+          ))}
+          {result.machine.settings.map((setting) => (
+            <p key={setting.key} className="text-ink-body break-all">
+              {setting.key} {setting.value ?? "set, not shown"}
+            </p>
+          ))}
+          {(result.machine.unreadable ?? []).map((reason) => (
+            <p key={reason} className="text-tone-warning-fg break-words">
+              unreadable {reason}
+            </p>
+          ))}
+          <p className="text-ink-muted break-words">{result.machine.note}</p>
+        </div>
       ) : null}
+      <div className="space-y-0.5">
+        <p className="text-ink-primary font-medium">Plan (loads: {result.plan.loads})</p>
+        <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5">
+          {result.plan.lines.map((line) => (
+            <div key={line.part} className="contents">
+              <dt className="text-ink-muted">{line.part}</dt>
+              {line.problem ? (
+                <dd className="min-w-0 break-words">
+                  <span className="text-tone-danger-fg">
+                    {STEP_META.failed.glyph} {line.problem.message}
+                  </span>
+                  <span className="block text-ink-muted">fix: {line.problem.fix}</span>
+                </dd>
+              ) : (
+                <dd className="min-w-0 text-ink-body break-words">
+                  {line.text}
+                  {line.detail ? <span className="text-ink-muted"> {line.detail}</span> : null}
+                </dd>
+              )}
+            </div>
+          ))}
+        </dl>
+      </div>
+      {result.proof.length > 0 ? (
+        <div className="space-y-0.5">
+          <p className="text-ink-primary font-medium">Proof</p>
+          <ul className="space-y-0.5">
+            {result.proof.map((step) => (
+              <li
+                key={step.step.kind === "host" ? `host:${step.step.host}` : step.step.kind}
+                className="break-words"
+              >
+                <span className={STEP_META[step.state].className}>
+                  {STEP_META[step.state].glyph} {step.text}
+                </span>
+                {(step.seen ?? []).map((seen) => (
+                  <span key={seen} className="block pl-4 text-ink-muted break-all">
+                    {seen}
+                  </span>
+                ))}
+                {step.fix ? (
+                  <span className="block pl-4 text-ink-muted break-words">fix: {step.fix}</span>
+                ) : null}
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+      <p
+        className={`font-medium ${result.problems === 0 ? "text-tone-success-fg" : "text-tone-danger-fg"}`}
+      >
+        {result.verdict}
+      </p>
+    </div>
+  );
+}
+
+/** The probe button of one provider's card and the last answer it got; no turn is sent. */
+function ProviderProbeBlock({ providerId }: { providerId: string }) {
+  const probe = useProviderProbeMutation();
+  const failure = probe.error?.message;
+  return (
+    <div className="space-y-2 border-t border-border-subtle pt-2.5 min-w-0">
+      <div className="flex flex-wrap items-center gap-2">
+        <Button
+          size="sm"
+          disabled={probe.isPending}
+          onClick={() => probe.mutate({ provider: providerId })}
+        >
+          {probe.isPending ? "Probing" : "Probe"}
+        </Button>
+        {!probe.data && !failure ? (
+          <span className="text-caption text-ink-muted">
+            Shows how this provider would launch on the daemon's machine and proves each step; no
+            turn is sent.
+          </span>
+        ) : null}
+      </div>
+      {failure ? (
+        <p className="text-caption text-tone-danger-fg break-words">Probe failed: {failure}</p>
+      ) : null}
+      {probe.data ? <ProbeResultView result={probe.data} /> : null}
     </div>
   );
 }
@@ -183,6 +323,10 @@ export function ProvidersPage() {
                     </dl>
 
                     {provider.gateway ? <ProviderGatewayBlock gateway={provider.gateway} /> : null}
+                    {provider.issues && provider.issues.length > 0 ? (
+                      <ProviderIssuesBlock issues={provider.issues} />
+                    ) : null}
+                    <ProviderProbeBlock providerId={provider.id} />
 
                     {catalog ? <ProviderModelCatalogBlock catalog={catalog} /> : null}
                   </section>

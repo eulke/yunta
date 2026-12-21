@@ -25,6 +25,7 @@ use yunta_domain::event::{Actor, Event, EventBody, RunStatus, Surface};
 use yunta_domain::id::{
     Digest, NodePath, OptionId, ProjectId, RunId, Seq, StepId, StepKind, Timestamp, WorkflowName,
 };
+use yunta_domain::launch::SandboxBackend;
 use yunta_domain::merge_queue::MergeQueueConfig;
 use yunta_domain::policy::OrgPolicy;
 use yunta_engine::engine::{Clock, Engine};
@@ -46,7 +47,6 @@ use yunta_providers::port::{
     StopReason as ProviderStopReason, Turn,
 };
 use yunta_sandbox::compose::ComposeBackend;
-use yunta_sandbox::confinement::SandboxBackend;
 use yunta_server::auth::AuthContext;
 use yunta_server::dispatch::Dispatcher;
 use yunta_server::policy::PolicyManager;
@@ -57,7 +57,11 @@ fn fixed_clock() -> Clock {
 }
 
 fn init_git_repo(dir: &Path, with_commit: bool) {
-    let git = yunta_workspace::git::HermeticGit::new(dir.join(".tmp-git-scratch")).unwrap();
+    let git = yunta_workspace::git::HermeticGit::new(
+        dir.join(".tmp-git-scratch"),
+        &yunta_testkit::host::path_var(),
+    )
+    .unwrap();
     git.run(dir, &["init", "-b", "main"]).unwrap();
     if with_commit {
         std::fs::write(dir.join("README.md"), "hello\n").unwrap();
@@ -203,6 +207,7 @@ async fn solo_capabilities_lazy_signing_key_dynamic_pr_base_shutdown_reaper_and_
             Arc::clone(&forge) as Arc<dyn ForgePort>,
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap(),
     );
@@ -518,6 +523,7 @@ async fn solo_capabilities_lazy_signing_key_dynamic_pr_base_shutdown_reaper_and_
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
     let denied_auth = locked_engine.remote_git_auth();
@@ -557,6 +563,7 @@ async fn solo_capabilities_lazy_signing_key_dynamic_pr_base_shutdown_reaper_and_
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
     let base_sha = "0000000000000000000000000000000000000000";
@@ -648,6 +655,7 @@ async fn solo_capabilities_lazy_signing_key_dynamic_pr_base_shutdown_reaper_and_
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
     assert_eq!(
@@ -700,6 +708,7 @@ async fn solo_capabilities_lazy_signing_key_dynamic_pr_base_shutdown_reaper_and_
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
     assert_eq!(
@@ -735,6 +744,7 @@ async fn solo_capabilities_lazy_signing_key_dynamic_pr_base_shutdown_reaper_and_
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
     assert_eq!(
@@ -770,6 +780,7 @@ async fn solo_capabilities_lazy_signing_key_dynamic_pr_base_shutdown_reaper_and_
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
     let preflight: PreflightReport = unborn_engine
@@ -970,7 +981,11 @@ async fn pr_push_recovers_lease_before_pr_opened_and_refuses_foreign_tip() {
     std::fs::create_dir_all(project.join(".yunta/workflows")).unwrap();
     std::fs::create_dir_all(&person).unwrap();
 
-    let git = yunta_workspace::git::HermeticGit::new(tmp.path().join("git-scratch")).unwrap();
+    let git = yunta_workspace::git::HermeticGit::new(
+        tmp.path().join("git-scratch"),
+        &yunta_testkit::host::path_var(),
+    )
+    .unwrap();
     git.run(&bare_remote, &["init", "--bare"]).unwrap();
     git.run(&project, &["init", "-b", "main"]).unwrap();
     std::fs::write(project.join("README.md"), "base\n").unwrap();
@@ -1018,6 +1033,7 @@ async fn pr_push_recovers_lease_before_pr_opened_and_refuses_foreign_tip() {
             Arc::clone(&forge) as Arc<dyn ForgePort>,
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap(),
     );
@@ -1180,6 +1196,7 @@ async fn pr_push_recovers_lease_before_pr_opened_and_refuses_foreign_tip() {
             Arc::clone(&forge) as Arc<dyn ForgePort>,
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap(),
     );

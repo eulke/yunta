@@ -229,6 +229,7 @@ fn verifies_total() {
         previous_round: None,
         resolved_option: None,
         resolved_text: None,
+        launch_issues: Vec::new(),
     }
 }
 
@@ -386,6 +387,8 @@ pub fn all_stories() -> Vec<Story> {
                 failed_deliveries: 0,
                 maintenance_reason: None,
                 warnings: Vec::new(),
+                trust: Default::default(),
+                notices: Vec::new(),
             }),
         },
         Story {
