@@ -1262,7 +1262,7 @@ async fn github_bridge_http_server_verifies_hmac_relays_delegated_commands_and_p
 
 #[tokio::test]
 async fn github_bridge_full_lifecycle_matches_cli_canonical_event_log_byte_for_byte() {
-    use yunta_protocol::methods::{DecisionResolveParams, RunActionParams};
+    use yunta_protocol::methods::{DecisionResolveParams, DecisionResolveResult, RunActionParams};
     use yunta_testkit::parity::{assert_canonical_event_logs_match, CanonicalizeOptions};
 
     let (_tmp_a, forge_a, disp_a) = setup_repo();
@@ -1336,7 +1336,7 @@ async fn github_bridge_full_lifecycle_matches_cli_canonical_event_log_byte_for_b
         )
         .await
         .unwrap();
-    let _: RunView = cli_a
+    let _: DecisionResolveResult = cli_a
         .call(
             "decision.resolve",
             &DecisionResolveParams {

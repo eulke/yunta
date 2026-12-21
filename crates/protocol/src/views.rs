@@ -196,6 +196,64 @@ pub struct DecisionView {
     /// reader of this view. Empty unless the visit failed before its CLI started.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub launch_issues: Vec<LaunchIssueView>,
+    /// What the configuration says now that differs from what the run froze, for a decision
+    /// that lists `rebind`. Absent when nothing differs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_drift: Option<ConfigDriftView>,
+}
+
+/// What a person's configuration says now that differs from what the run froze at its start,
+/// worded by the engine so every screen paints the same lines. Read each time the decision is
+/// shown. Nothing here changes the run until `rebind`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ConfigDriftView {
+    /// The first line: the file that defines the changed runners now, as the project names it,
+    /// or the configuration (`Your .yunta/config.yaml changed since this run started:`). Never a
+    /// path of this machine.
+    pub heading: String,
+    /// The runner definitions `rebind` would apply.
+    #[serde(default)]
+    pub runners: Vec<RunnerChangeView>,
+    /// The sentence that names what else the configuration changed, which a live run keeps
+    /// until a new run takes it. Absent when nothing else changed. Not a runner change: `rebind`
+    /// applies those.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept: Option<String>,
+}
+
+/// One runner `rebind` would apply, or applied: the definition the run has, or had, and the one
+/// it gets, each named the way screens name a runner (`claude / opus`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RunnerChangeView {
+    pub runner: yunta_domain::id::RunnerName,
+    /// Absent when the run has no definition of the runner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    pub to: String,
+}
+
+/// What a `grant` option proposes, so a screen can prefill the amount and a caller can read it
+/// without parsing words. Resolving `grant` with no amount applies it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GrantProposalView {
+    pub cap: yunta_domain::event::CapKind,
+    /// The proposal in the notation the configuration takes for the cap's limit (`20000`,
+    /// `7m 30s`, `512MiB`): the text a screen prefills and sends back, which grants exactly
+    /// what was offered.
+    pub amount: String,
+    /// The node whose cap rises. Absent for a grant to the whole run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<NodePath>,
+}
+
+impl From<&yunta_domain::grant::GrantProposal> for GrantProposalView {
+    fn from(proposal: &yunta_domain::grant::GrantProposal) -> Self {
+        Self {
+            cap: proposal.cap,
+            amount: proposal.cap.notation().write(proposal.amount),
+            node: proposal.node.clone(),
+        }
+    }
 }
 
 /// One issue that stopped a launch, as a reader sees it. Not the recorded issue: a remote
@@ -282,6 +340,14 @@ pub struct DecisionMenuEntry {
     #[serde(default)]
     pub note_routing: Vec<NoteDestination>,
     pub recommended: bool,
+    /// The engine's words for an option whose words say more than its name: the amount and
+    /// scope a grant proposes, that a retry keeps the runner the run has. Absent for an option
+    /// every screen names by its id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// What a `grant` option proposes. Absent on every other option.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant: Option<GrantProposalView>,
 }
 
 /// Where one person note goes if a given menu option is picked.

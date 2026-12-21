@@ -628,6 +628,7 @@ fn check_run_admission(store: &yunta_store::backend::ControlStore) {
                         EventBody::GrantRecorded {
                             cap: yunta_domain::event::CapKind::Tokens,
                             amount: 1,
+                            node: None,
                         },
                     ),
                     (

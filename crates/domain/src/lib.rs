@@ -30,7 +30,10 @@
 //! - `workflow`: Workflow AST and parser for all six node kinds.
 //! - `event`: Append-only event log envelope, closed event/public-event enums, typed failures, and JSON Schema registry.
 //! - `check`: Static workflow checker (`CheckRule`), pack contents validator, and walk simulator.
+//! - `drift`: What a person's configuration says now that differs from what a run froze, as `rebind` applies it (`runner_change`), as a decision names the rest (`frozen_keys`), and the sentences a decision shows about it (`heading`, `kept`).
+//! - `grant`: What a grant raises (`GrantScope`) and whether a run holds a limit for it to raise (`CapKind::limited`), how a person writes and reads an amount of a cap (`Notation`), what a cap decision proposes to grant (`GrantProposal`), and the words a cap stop, a grant offered outside a decision and a recorded grant read with.
 //! - `fold`: Pure event-log reducer (`RunState`, `fold`) with explicit handling of every event variant.
+//! - `resolution`: What the answer to a decision applied to its run, read back from the run's log (`applied`).
 //! - `scheduler`: Pure deterministic `next` scheduler and in-memory `run_pure_driver`.
 
 pub mod check;
@@ -38,6 +41,7 @@ pub mod check;
 pub mod cluster;
 pub mod config;
 pub mod document;
+pub mod drift;
 pub mod edit;
 pub mod environment;
 pub mod event;
@@ -45,6 +49,7 @@ pub mod expr;
 #[cfg(feature = "full")]
 pub mod flakiness;
 pub mod fold;
+pub mod grant;
 pub mod id;
 pub mod ingestion;
 pub mod initiative;
@@ -57,6 +62,7 @@ pub mod naming;
 pub mod network_address;
 pub mod policy;
 pub mod rag;
+pub mod resolution;
 pub mod scheduler;
 #[cfg(feature = "full")]
 pub mod shell;

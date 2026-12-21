@@ -43,6 +43,21 @@ export type SubscriptionTopic =
 
 export const SUBSCRIPTION_EVENT_METHOD = "subscription.event" as const;
 
+export const CAP_KINDS = [
+  "tokens",
+  "session_tokens",
+  "wall_time",
+  "visits",
+  "memory",
+  "processes",
+  "disk",
+] as const satisfies readonly CapKind[];
+
+/** Caps that are the run's alone: a grant of one names no node. */
+export const RUN_ONLY_CAP_KINDS = [
+  "tokens",
+] as const satisfies readonly CapKind[];
+
 export type AcceptedDeviation = {
   accepted_by: string;
   base_only?: boolean | undefined;
@@ -194,7 +209,7 @@ export type CallInputDocument = {
   source_session?: SessionId | null | undefined;
 };
 
-export type CapKind = "tokens" | "wall_time" | "visits" | "depth" | "memory" | "processes" | "disk" | "session_tokens";
+export type CapKind = "tokens" | "session_tokens" | "wall_time" | "visits" | "memory" | "processes" | "disk";
 
 export type Capability = "remote" | "web" | "schedules" | "webhooks" | "policy" | "gateway" | "cluster" | "merge_queue" | "environments" | "initiatives" | "metrics" | "learning" | "knowledge";
 
@@ -279,6 +294,12 @@ export type ConfigCheckParams = {
   project?: string | null | undefined;
   scope?: string | null | undefined;
   source?: string | null | undefined;
+};
+
+export type ConfigDriftView = {
+  heading: string;
+  kept?: string | null | undefined;
+  runners?: Array<RunnerChangeView> | undefined;
 };
 
 export type ConfigGatewayViolation = {
@@ -400,6 +421,8 @@ export type DecisionMarkOpenedParams = {
 };
 
 export type DecisionMenuEntry = {
+  grant?: GrantProposalView | null | undefined;
+  label?: string | null | undefined;
   max_rounds?: number | null | undefined;
   next_nodes?: Array<NodePath> | undefined;
   next_round?: number | null | undefined;
@@ -448,6 +471,12 @@ export type DecisionResolveParams = {
   text?: string | null | undefined;
 };
 
+export type DecisionResolveResult = {
+  granted?: string | null | undefined;
+  rebound?: Array<RunnerChangeView> | undefined;
+  run: RunView;
+};
+
 export type DecisionSummaryView = {
   expires_at?: Timestamp | null | undefined;
   id: DecisionId;
@@ -460,6 +489,7 @@ export type DecisionSummaryView = {
 
 export type DecisionView = {
   base_criteria?: Array<BaseCriterionView> | undefined;
+  config_drift?: ConfigDriftView | null | undefined;
   diff_files?: Record<string, Array<[number, string]>> | undefined;
   document_deliverers?: Record<string, DocumentDelivererView> | undefined;
   findings?: Array<FindingView> | undefined;
@@ -632,6 +662,11 @@ export type EventBody = {
   amount: number;
   cap: CapKind;
   kind: "grant_recorded";
+  node?: NodePath | null | undefined;
+} | {
+  config: RunnerConfig;
+  kind: "runner_rebound";
+  runner: RunnerName;
 } | {
   base_commit: string;
   kind: "node_started";
@@ -1167,6 +1202,12 @@ export type GatewayUrl = {
 
 export type GcParams = {
   dry_run?: boolean | undefined;
+};
+
+export type GrantProposalView = {
+  amount: string;
+  cap: CapKind;
+  node?: NodePath | null | undefined;
 };
 
 export type GraphEdgeView = {
@@ -2528,10 +2569,16 @@ export type RunEventsParams = {
 };
 
 export type RunGrantParams = {
-  amount: number;
-  cap: string;
+  amount: string;
+  cap: CapKind;
   delegated_actor?: DelegatedActor | null | undefined;
+  node?: NodePath | null | undefined;
   run_id: RunId;
+};
+
+export type RunGrantResult = {
+  granted: string;
+  run: RunView;
 };
 
 export type RunId = string;
@@ -2628,6 +2675,12 @@ export type RunView = {
   work_item_fingerprint?: string | null | undefined;
   worker_recovery?: WorkerRecoveryView | null | undefined;
   workflow: string;
+};
+
+export type RunnerChangeView = {
+  from?: string | null | undefined;
+  runner: RunnerName;
+  to: string;
 };
 
 export type RunnerConfig = {
@@ -2837,10 +2890,6 @@ export type StopReason = {
 } | {
   come_back_at: Timestamp;
   kind: "provider_limit";
-} | {
-  kind: "quota_exhausted";
-} | {
-  kind: "authentication";
 } | {
   fault_id: string;
   kind: "engine_fault";
@@ -3664,7 +3713,7 @@ export interface MethodMap {
   };
   "run.grant": {
     params: RunGrantParams;
-    result: RunView;
+    result: RunGrantResult;
     minRole: "approver";
     errors: ProtocolErrorCode;
   };
@@ -3724,7 +3773,7 @@ export interface MethodMap {
   };
   "decision.resolve": {
     params: DecisionResolveParams;
-    result: RunView;
+    result: DecisionResolveResult;
     minRole: "approver";
     errors: ProtocolErrorCode;
   };

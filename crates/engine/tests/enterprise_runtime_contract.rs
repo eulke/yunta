@@ -2504,7 +2504,7 @@ async fn a_refused_launch_opens_the_failure_decision_and_retries(
         .find(|d| d.open && d.kind == DecisionKind::Failure)
         .unwrap_or_else(|| panic!("{code}: the failure decision opens: {view:#?}"));
     let shown = engine.get_decision(&run.id, &decision.id).unwrap();
-    assert_eq!(shown.question, "`work` could not launch");
+    assert_eq!(shown.question, "work could not launch");
     assert_eq!(shown.launch_issues.len(), 1, "{shown:#?}");
     let issue = &shown.launch_issues[0];
     assert_eq!(issue.code, code);
@@ -3044,7 +3044,7 @@ async fn a_refused_launch_fails_its_step_and_retries(
     );
     let (decision, shown) = open_launch_refusal(engine, &run.id);
     let question = engine.get_decision(&run.id, &decision).unwrap().question;
-    assert_eq!(question, format!("`{node}` could not launch"));
+    assert_eq!(question, format!("{node} could not launch"));
     assert_eq!(shown.len(), 1, "{node}: {shown:#?}");
     assert_eq!(shown[0].message, issues[0].message(false));
     assert_eq!(shown[0].fix, issues[0].fix(false));
@@ -3694,7 +3694,7 @@ async fn a_session_failing_against_an_untrusted_issuer_names_the_host_and_the_fi
                     detail: cli_error.clone()
                 }
             );
-            assert_eq!(question, format!("`work` failed: {cli_error}"));
+            assert_eq!(question, format!("work failed: {cli_error}"));
             assert!(!question.contains("certificate"), "{question}");
         } else {
             assert_eq!(
@@ -3706,11 +3706,7 @@ async fn a_session_failing_against_an_untrusted_issuer_names_the_host_and_the_fi
             );
             assert_eq!(
                 question,
-                format!(
-                    "`work` failed: {}; {}",
-                    cause.message(),
-                    cause.fix().unwrap()
-                )
+                format!("work failed: {}; {}", cause.message(), cause.fix().unwrap())
             );
             assert!(question.contains("`localhost`"), "{question}");
             assert!(question.contains("network.ca_bundle"), "{question}");
@@ -3775,11 +3771,7 @@ async fn a_session_that_replaces_the_login_account_fails_its_visit() {
         );
         assert_eq!(
             question,
-            format!(
-                "`work` failed: {}; {}",
-                cause.message(),
-                cause.fix().unwrap()
-            )
+            format!("work failed: {}; {}", cause.message(), cause.fix().unwrap())
         );
     }
 }
@@ -4432,11 +4424,7 @@ async fn a_kept_open_task_session_that_replaces_the_login_in_its_first_turn_fail
         );
         assert_eq!(
             question,
-            format!(
-                "`work` failed: {}; {}",
-                cause.message(),
-                cause.fix().unwrap()
-            )
+            format!("work failed: {}; {}", cause.message(), cause.fix().unwrap())
         );
     }
 }
@@ -4529,7 +4517,7 @@ async fn a_repair_turn_failing_against_an_untrusted_issuer_names_the_host_and_th
                 },
                 "{events:#?}"
             );
-            assert_eq!(question, format!("`work` failed: {cli_error}"));
+            assert_eq!(question, format!("work failed: {cli_error}"));
         } else {
             assert_eq!(
                 cause,
@@ -4541,11 +4529,7 @@ async fn a_repair_turn_failing_against_an_untrusted_issuer_names_the_host_and_th
             );
             assert_eq!(
                 question,
-                format!(
-                    "`work` failed: {}; {}",
-                    cause.message(),
-                    cause.fix().unwrap()
-                )
+                format!("work failed: {}; {}", cause.message(), cause.fix().unwrap())
             );
         }
     }

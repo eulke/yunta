@@ -29,8 +29,10 @@ const PRIVATE_BACKUP_DIR_MODE: u32 = 0o700;
 /// Current SQLite schema version supported by this build.
 pub const SCHEMA_VERSION: u32 = 10;
 
-/// Current derived-projection format version stored in `meta.projection_version`.
-pub const PROJECTION_VERSION: u32 = 1;
+/// Current derived-projection format version stored in `meta.projection_version`. Two, because
+/// a stored run snapshot keys its grants by cap and node, and a snapshot that keyed them by cap
+/// alone must be rebuilt from the log.
+pub const PROJECTION_VERSION: u32 = 2;
 
 /// Maximum event rows automatically rebuilt on local SQLite startup before deferring to maintenance mode.
 pub const AUTO_REBUILD_EVENT_THRESHOLD: u64 = 50_000;
@@ -1581,7 +1583,8 @@ pub fn inspect_sqlite_readonly(db_path: &Path) -> Result<SqliteInspectionReport,
 /// Maintenance steps requested against a local SQLite database file.
 #[derive(Debug, Clone, Default)]
 pub struct SqliteMaintenanceRequest {
-    /// Run forward schema migrations and additive physical schema drift repair.
+    /// Run forward schema migrations and additive physical schema drift repair; projections never
+    /// stamped are rebuilt with them.
     pub repair_or_upgrade_schema: bool,
     /// Rebuild all derived projection tables and stamp [`PROJECTION_VERSION`].
     pub rebuild_projections: bool,
@@ -1594,7 +1597,8 @@ pub struct SqliteMaintenanceRequest {
 pub struct SqliteMaintenanceOutcome {
     /// Path of the `0600` `VACUUM INTO` backup written before mutating the database.
     pub backup_path: Option<PathBuf>,
-    /// Number of replayed events when `rebuild_projections` ran.
+    /// Number of replayed events when projections were rebuilt: on `rebuild_projections`, or
+    /// when a schema repair met projections never stamped.
     pub rebuilt_events: Option<usize>,
     /// Whether `policy_state` was cleared.
     pub cleared_policy_state: bool,
@@ -1647,14 +1651,21 @@ pub fn apply_sqlite_maintenance_steps(
             backup_path = Some(backup);
         }
 
+        let mut rebuild = req.rebuild_projections;
         if req.repair_or_upgrade_schema {
             repair_sqlite_schema_drift(&mut conn, None)?;
-            if !req.rebuild_projections && read_projection_version(&conn)? == 0 {
-                let _needs_rebuild = check_and_advance_sqlite_projection_version(&mut conn)?;
+            // A database whose projections were never stamped takes the current ones with its
+            // schema, whatever its size: maintenance an operator applies is where a rebuild
+            // belongs.
+            if !rebuild && read_projection_version(&conn)? == 0 {
+                rebuild = check_and_advance_sqlite_projection_version_for(
+                    &mut conn,
+                    PROJECTION_VERSION,
+                    u64::MAX,
+                )?;
             }
         }
-
-        let rebuilt_events = if req.rebuild_projections {
+        let rebuilt_events = if rebuild {
             let counts = crate::sqlite::rebuild_projections_on_conn(&mut conn)?;
             Some(counts.events_replayed)
         } else {

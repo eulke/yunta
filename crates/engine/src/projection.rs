@@ -10,14 +10,15 @@ use yunta_domain::event::{
     CriterionPhase, CriterionVerdict, DecisionKind, Event, EventBody, NoteKey, RunOutcome,
 };
 use yunta_domain::fold::{fold, RunState};
+use yunta_domain::grant::GrantProposal;
 use yunta_domain::id::{DecisionId, Digest, GateId, NodePath, OptionId, RunId, SessionId, TaskId};
 use yunta_domain::workflow::{NodeKind, Workflow};
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::views::{
     BaseCriterionView, DecisionMenuEntry, DecisionSummaryView, DecisionView, DeliveryView,
-    DocumentDelivererView, FindingView, NodeRouteView, NoteAnswerView, NoteView, PartDiffState,
-    PullRequestView, RecommendationView, RoundComparisonView, RouteView, RunView, SessionView,
-    StatsView, TaskView, TreeView, UsageView, VerifyReport,
+    DocumentDelivererView, FindingView, GrantProposalView, NodeRouteView, NoteAnswerView, NoteView,
+    PartDiffState, PullRequestView, RecommendationView, RoundComparisonView, RouteView, RunView,
+    SessionView, StatsView, TaskView, TreeView, UsageView, VerifyReport,
 };
 use yunta_store::traits::BlobStore;
 
@@ -1050,27 +1051,29 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                                 let gap = needed
                                     .map(|n| {
                                         format!(
-                                            " The next review needs {n}. Shortfall is {}.",
-                                            used.saturating_add(n).saturating_sub(*allowed)
+                                            " The next review needs {}. Shortfall is {}.",
+                                            yunta_domain::grant::grouped(n),
+                                            yunta_domain::grant::grouped(
+                                                used.saturating_add(n).saturating_sub(*allowed)
+                                            )
                                         )
                                     })
                                     .unwrap_or_default();
-                                request_question = Some(
-                                    if *cap == yunta_domain::event::CapKind::SessionTokens {
-                                        format!("The session at {node} used {used} of {allowed} tokens. Retry checks the remaining run balance before starting a new session. A run grant cannot raise this session limit.")
-                                    } else {
-                                        let resource = yunta_domain::fold::cap_key(*cap);
-                                        format!("The {resource} limit at {node} is {allowed}. Usage or commitments total {used}.{gap} Grant adds the amount entered to the run only. Session, node and organization limits still apply.")
-                                    },
-                                );
+                                let stopped =
+                                    yunta_domain::grant::cap_stop(node, *cap, *used, *allowed);
+                                request_question = Some(if gap.is_empty() {
+                                    stopped
+                                } else {
+                                    format!("{stopped}.{gap}")
+                                });
                             }
                         }
                         DecisionKind::Failure => {
                             if let Some(detail) = infrastructure.get(node) {
                                 request_question =
-                                    Some(format!("Check unavailable on `{node}`. {detail}"));
+                                    Some(format!("Check unavailable on {node}. {detail}"));
                             } else if let Some(issues) = launch_refusals.get(node) {
-                                request_question = Some(format!("`{node}` could not launch"));
+                                request_question = Some(format!("{node} could not launch"));
                                 launch_issues = issues
                                     .iter()
                                     .map(yunta_protocol::views::LaunchIssueView::from)
@@ -1078,8 +1081,8 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                             } else if let Some(cause) = session_failures.get(node) {
                                 let message = cause.message();
                                 request_question = Some(match cause.fix() {
-                                    Some(fix) => format!("`{node}` failed: {message}; {fix}"),
-                                    None => format!("`{node}` failed: {message}"),
+                                    Some(fix) => format!("{node} failed: {message}; {fix}"),
+                                    None => format!("{node} failed: {message}"),
                                 });
                             } else if let [stop] = menu.as_slice() {
                                 if stop.id.as_str() == "stop" {
@@ -2457,6 +2460,17 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
             BTreeMap::new()
         };
 
+        // The grant a cap decision proposes is read from the failure that opened it, the same
+        // way `decision.resolve` reads it when no amount is given.
+        let grant = (opt.id.as_str() == "grant")
+            .then(|| caps.get(&node))
+            .flatten()
+            .map(|(cap, used, allowed)| GrantProposal::for_cap(*cap, *used, *allowed, &node));
+        let label = match opt.id.as_str() {
+            "grant" => grant.as_ref().map(GrantProposal::label),
+            "rebind" => Some(yunta_domain::drift::REBIND_LABEL.to_string()),
+            _ => None,
+        };
         menu_entries.push(DecisionMenuEntry {
             option: opt.id.clone(),
             offered: opt.offered,
@@ -2472,6 +2486,8 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
             settles_findings,
             note_routing: routing,
             recommended: gate_rec.is_some_and(|r| r.option == opt.id),
+            label,
+            grant: grant.as_ref().map(GrantProposalView::from),
         });
     }
 
@@ -2724,12 +2740,12 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
             qdoc.questions
                 .first()
                 .map(|q| q.text.clone())
-                .unwrap_or_else(|| format!("Questions on `{node}`"))
+                .unwrap_or_else(|| format!("Questions on {node}"))
         } else {
-            format!("{} questions on `{node}`", qdoc.questions.len())
+            format!("{} questions on {node}", qdoc.questions.len())
         }
     } else {
-        format!("Decision on `{node}`")
+        format!("Decision on {node}")
     };
 
     if let Some(round) = &previous_round {
@@ -2765,6 +2781,7 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
             resolved_option,
             resolved_text,
             launch_issues,
+            config_drift: None,
         },
         DecisionSlotContext {
             shown_slots,

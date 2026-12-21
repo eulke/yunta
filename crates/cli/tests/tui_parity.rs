@@ -201,7 +201,9 @@ nodes:
             cli_decide.stderr
         );
         let cli_after_go: Value = serde_json::from_str(&cli_decide.stdout).unwrap();
-        let cli_pr_num = cli_after_go["pull_request"]["number"].as_u64().unwrap();
+        let cli_pr_num = cli_after_go["run"]["pull_request"]["number"]
+            .as_u64()
+            .unwrap();
         cli_forge
             .set_state(cli_pr_num, PullRequestState::Approved)
             .unwrap();

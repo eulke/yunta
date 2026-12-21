@@ -2156,23 +2156,41 @@
       "result_schema": {
         "$defs": {
           "CapKind": {
-            "description": "Resource cap discriminant.",
+            "description": "A limit that stops a node when the node reaches it. Each variant's amount, in a failure and\nin a grant, is in the unit named here; a person writes and reads it in the cap's\n`grant::Notation` instead.",
             "oneOf": [
               {
-                "enum": [
-                  "tokens",
-                  "wall_time",
-                  "visits",
-                  "depth",
-                  "memory",
-                  "processes",
-                  "disk"
-                ],
+                "const": "tokens",
+                "description": "The run's weighted token budget.",
                 "type": "string"
               },
               {
                 "const": "session_tokens",
-                "description": "A per-session allowance, including a tighter ceiling supplied by the node.",
+                "description": "A per-session allowance of weighted tokens, including a tighter ceiling supplied by the\nnode.",
+                "type": "string"
+              },
+              {
+                "const": "wall_time",
+                "description": "Milliseconds a node's turns or its session's process may run.",
+                "type": "string"
+              },
+              {
+                "const": "visits",
+                "description": "Node visits the run makes.",
+                "type": "string"
+              },
+              {
+                "const": "memory",
+                "description": "Bytes of memory a session's process may hold.",
+                "type": "string"
+              },
+              {
+                "const": "processes",
+                "description": "Processes a session's process tree may hold.",
+                "type": "string"
+              },
+              {
+                "const": "disk",
+                "description": "Bytes the working tree may hold when a session closes.",
                 "type": "string"
               }
             ]
@@ -3107,30 +3125,6 @@
                 "required": [
                   "kind",
                   "come_back_at"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "quota_exhausted",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "authentication",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
                 ],
                 "type": "object"
               },
@@ -3506,23 +3500,41 @@
       "result_schema": {
         "$defs": {
           "CapKind": {
-            "description": "Resource cap discriminant.",
+            "description": "A limit that stops a node when the node reaches it. Each variant's amount, in a failure and\nin a grant, is in the unit named here; a person writes and reads it in the cap's\n`grant::Notation` instead.",
             "oneOf": [
               {
-                "enum": [
-                  "tokens",
-                  "wall_time",
-                  "visits",
-                  "depth",
-                  "memory",
-                  "processes",
-                  "disk"
-                ],
+                "const": "tokens",
+                "description": "The run's weighted token budget.",
                 "type": "string"
               },
               {
                 "const": "session_tokens",
-                "description": "A per-session allowance, including a tighter ceiling supplied by the node.",
+                "description": "A per-session allowance of weighted tokens, including a tighter ceiling supplied by the\nnode.",
+                "type": "string"
+              },
+              {
+                "const": "wall_time",
+                "description": "Milliseconds a node's turns or its session's process may run.",
+                "type": "string"
+              },
+              {
+                "const": "visits",
+                "description": "Node visits the run makes.",
+                "type": "string"
+              },
+              {
+                "const": "memory",
+                "description": "Bytes of memory a session's process may hold.",
+                "type": "string"
+              },
+              {
+                "const": "processes",
+                "description": "Processes a session's process tree may hold.",
+                "type": "string"
+              },
+              {
+                "const": "disk",
+                "description": "Bytes the working tree may hold when a session closes.",
                 "type": "string"
               }
             ]
@@ -4457,30 +4469,6 @@
                 "required": [
                   "kind",
                   "come_back_at"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "quota_exhausted",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "authentication",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
                 ],
                 "type": "object"
               },
@@ -4870,23 +4858,41 @@
       "result_schema": {
         "$defs": {
           "CapKind": {
-            "description": "Resource cap discriminant.",
+            "description": "A limit that stops a node when the node reaches it. Each variant's amount, in a failure and\nin a grant, is in the unit named here; a person writes and reads it in the cap's\n`grant::Notation` instead.",
             "oneOf": [
               {
-                "enum": [
-                  "tokens",
-                  "wall_time",
-                  "visits",
-                  "depth",
-                  "memory",
-                  "processes",
-                  "disk"
-                ],
+                "const": "tokens",
+                "description": "The run's weighted token budget.",
                 "type": "string"
               },
               {
                 "const": "session_tokens",
-                "description": "A per-session allowance, including a tighter ceiling supplied by the node.",
+                "description": "A per-session allowance of weighted tokens, including a tighter ceiling supplied by the\nnode.",
+                "type": "string"
+              },
+              {
+                "const": "wall_time",
+                "description": "Milliseconds a node's turns or its session's process may run.",
+                "type": "string"
+              },
+              {
+                "const": "visits",
+                "description": "Node visits the run makes.",
+                "type": "string"
+              },
+              {
+                "const": "memory",
+                "description": "Bytes of memory a session's process may hold.",
+                "type": "string"
+              },
+              {
+                "const": "processes",
+                "description": "Processes a session's process tree may hold.",
+                "type": "string"
+              },
+              {
+                "const": "disk",
+                "description": "Bytes the working tree may hold when a session closes.",
                 "type": "string"
               }
             ]
@@ -5985,30 +5991,6 @@
               },
               {
                 "properties": {
-                  "kind": {
-                    "const": "quota_exhausted",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "authentication",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
                   "fault_id": {
                     "type": "string"
                   },
@@ -6271,23 +6253,41 @@
       "result_schema": {
         "$defs": {
           "CapKind": {
-            "description": "Resource cap discriminant.",
+            "description": "A limit that stops a node when the node reaches it. Each variant's amount, in a failure and\nin a grant, is in the unit named here; a person writes and reads it in the cap's\n`grant::Notation` instead.",
             "oneOf": [
               {
-                "enum": [
-                  "tokens",
-                  "wall_time",
-                  "visits",
-                  "depth",
-                  "memory",
-                  "processes",
-                  "disk"
-                ],
+                "const": "tokens",
+                "description": "The run's weighted token budget.",
                 "type": "string"
               },
               {
                 "const": "session_tokens",
-                "description": "A per-session allowance, including a tighter ceiling supplied by the node.",
+                "description": "A per-session allowance of weighted tokens, including a tighter ceiling supplied by the\nnode.",
+                "type": "string"
+              },
+              {
+                "const": "wall_time",
+                "description": "Milliseconds a node's turns or its session's process may run.",
+                "type": "string"
+              },
+              {
+                "const": "visits",
+                "description": "Node visits the run makes.",
+                "type": "string"
+              },
+              {
+                "const": "memory",
+                "description": "Bytes of memory a session's process may hold.",
+                "type": "string"
+              },
+              {
+                "const": "processes",
+                "description": "Processes a session's process tree may hold.",
+                "type": "string"
+              },
+              {
+                "const": "disk",
+                "description": "Bytes the working tree may hold when a session closes.",
                 "type": "string"
               }
             ]
@@ -7222,30 +7222,6 @@
                 "required": [
                   "kind",
                   "come_back_at"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "quota_exhausted",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "authentication",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
                 ],
                 "type": "object"
               },
@@ -7675,23 +7651,41 @@
       "result_schema": {
         "$defs": {
           "CapKind": {
-            "description": "Resource cap discriminant.",
+            "description": "A limit that stops a node when the node reaches it. Each variant's amount, in a failure and\nin a grant, is in the unit named here; a person writes and reads it in the cap's\n`grant::Notation` instead.",
             "oneOf": [
               {
-                "enum": [
-                  "tokens",
-                  "wall_time",
-                  "visits",
-                  "depth",
-                  "memory",
-                  "processes",
-                  "disk"
-                ],
+                "const": "tokens",
+                "description": "The run's weighted token budget.",
                 "type": "string"
               },
               {
                 "const": "session_tokens",
-                "description": "A per-session allowance, including a tighter ceiling supplied by the node.",
+                "description": "A per-session allowance of weighted tokens, including a tighter ceiling supplied by the\nnode.",
+                "type": "string"
+              },
+              {
+                "const": "wall_time",
+                "description": "Milliseconds a node's turns or its session's process may run.",
+                "type": "string"
+              },
+              {
+                "const": "visits",
+                "description": "Node visits the run makes.",
+                "type": "string"
+              },
+              {
+                "const": "memory",
+                "description": "Bytes of memory a session's process may hold.",
+                "type": "string"
+              },
+              {
+                "const": "processes",
+                "description": "Processes a session's process tree may hold.",
+                "type": "string"
+              },
+              {
+                "const": "disk",
+                "description": "Bytes the working tree may hold when a session closes.",
                 "type": "string"
               }
             ]
@@ -8626,30 +8620,6 @@
                 "required": [
                   "kind",
                   "come_back_at"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "quota_exhausted",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "authentication",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
                 ],
                 "type": "object"
               },
@@ -9055,23 +9025,41 @@
       "result_schema": {
         "$defs": {
           "CapKind": {
-            "description": "Resource cap discriminant.",
+            "description": "A limit that stops a node when the node reaches it. Each variant's amount, in a failure and\nin a grant, is in the unit named here; a person writes and reads it in the cap's\n`grant::Notation` instead.",
             "oneOf": [
               {
-                "enum": [
-                  "tokens",
-                  "wall_time",
-                  "visits",
-                  "depth",
-                  "memory",
-                  "processes",
-                  "disk"
-                ],
+                "const": "tokens",
+                "description": "The run's weighted token budget.",
                 "type": "string"
               },
               {
                 "const": "session_tokens",
-                "description": "A per-session allowance, including a tighter ceiling supplied by the node.",
+                "description": "A per-session allowance of weighted tokens, including a tighter ceiling supplied by the\nnode.",
+                "type": "string"
+              },
+              {
+                "const": "wall_time",
+                "description": "Milliseconds a node's turns or its session's process may run.",
+                "type": "string"
+              },
+              {
+                "const": "visits",
+                "description": "Node visits the run makes.",
+                "type": "string"
+              },
+              {
+                "const": "memory",
+                "description": "Bytes of memory a session's process may hold.",
+                "type": "string"
+              },
+              {
+                "const": "processes",
+                "description": "Processes a session's process tree may hold.",
+                "type": "string"
+              },
+              {
+                "const": "disk",
+                "description": "Bytes the working tree may hold when a session closes.",
                 "type": "string"
               }
             ]
@@ -10006,30 +9994,6 @@
                 "required": [
                   "kind",
                   "come_back_at"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "quota_exhausted",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "authentication",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
                 ],
                 "type": "object"
               },
@@ -10563,6 +10527,46 @@
       ],
       "params_schema": {
         "$defs": {
+          "CapKind": {
+            "description": "A limit that stops a node when the node reaches it. Each variant's amount, in a failure and\nin a grant, is in the unit named here; a person writes and reads it in the cap's\n`grant::Notation` instead.",
+            "oneOf": [
+              {
+                "const": "tokens",
+                "description": "The run's weighted token budget.",
+                "type": "string"
+              },
+              {
+                "const": "session_tokens",
+                "description": "A per-session allowance of weighted tokens, including a tighter ceiling supplied by the\nnode.",
+                "type": "string"
+              },
+              {
+                "const": "wall_time",
+                "description": "Milliseconds a node's turns or its session's process may run.",
+                "type": "string"
+              },
+              {
+                "const": "visits",
+                "description": "Node visits the run makes.",
+                "type": "string"
+              },
+              {
+                "const": "memory",
+                "description": "Bytes of memory a session's process may hold.",
+                "type": "string"
+              },
+              {
+                "const": "processes",
+                "description": "Processes a session's process tree may hold.",
+                "type": "string"
+              },
+              {
+                "const": "disk",
+                "description": "Bytes the working tree may hold when a session closes.",
+                "type": "string"
+              }
+            ]
+          },
           "DelegatedActor": {
             "description": "Bridge-relayed external actor verified server-side via `identity_mappings`\nand `delegated_approvals` when `policy.trusted_identity_mapping` is enabled.",
             "properties": {
@@ -10583,6 +10587,10 @@
             ],
             "type": "object"
           },
+          "NodePath": {
+            "description": "Hierarchical path of one or more [`NodeId`] segments joined by `/` (`build/plan`).",
+            "type": "string"
+          },
           "RunId": {
             "description": "Unique ULID identifier of a workflow run.",
             "type": "string"
@@ -10592,12 +10600,11 @@
         "description": "Parameters for `run.grant`.",
         "properties": {
           "amount": {
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
+            "description": "The amount as a person wrote it, in the notation the configuration takes for the cap's\nlimit: `20000`, `10m`, `512MiB`. The engine reads it with the cap.",
+            "type": "string"
           },
           "cap": {
-            "type": "string"
+            "$ref": "#/$defs/CapKind"
           },
           "delegated_actor": {
             "anyOf": [
@@ -10608,6 +10615,17 @@
                 "type": "null"
               }
             ]
+          },
+          "node": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/NodePath"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The node whose cap rises. Absent for a grant to the whole run."
           },
           "run_id": {
             "$ref": "#/$defs/RunId"
@@ -10624,23 +10642,41 @@
       "result_schema": {
         "$defs": {
           "CapKind": {
-            "description": "Resource cap discriminant.",
+            "description": "A limit that stops a node when the node reaches it. Each variant's amount, in a failure and\nin a grant, is in the unit named here; a person writes and reads it in the cap's\n`grant::Notation` instead.",
             "oneOf": [
               {
-                "enum": [
-                  "tokens",
-                  "wall_time",
-                  "visits",
-                  "depth",
-                  "memory",
-                  "processes",
-                  "disk"
-                ],
+                "const": "tokens",
+                "description": "The run's weighted token budget.",
                 "type": "string"
               },
               {
                 "const": "session_tokens",
-                "description": "A per-session allowance, including a tighter ceiling supplied by the node.",
+                "description": "A per-session allowance of weighted tokens, including a tighter ceiling supplied by the\nnode.",
+                "type": "string"
+              },
+              {
+                "const": "wall_time",
+                "description": "Milliseconds a node's turns or its session's process may run.",
+                "type": "string"
+              },
+              {
+                "const": "visits",
+                "description": "Node visits the run makes.",
+                "type": "string"
+              },
+              {
+                "const": "memory",
+                "description": "Bytes of memory a session's process may hold.",
+                "type": "string"
+              },
+              {
+                "const": "processes",
+                "description": "Processes a session's process tree may hold.",
+                "type": "string"
+              },
+              {
+                "const": "disk",
+                "description": "Bytes the working tree may hold when a session closes.",
                 "type": "string"
               }
             ]
@@ -11344,6 +11380,165 @@
             ],
             "type": "string"
           },
+          "RunView": {
+            "description": "Complete folded snapshot of one run returned by `run.get` and `run:<id>` attach.",
+            "properties": {
+              "base_sha": {
+                "type": "string"
+              },
+              "branch": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "decisions": {
+                "items": {
+                  "$ref": "#/$defs/DecisionSummaryView"
+                },
+                "type": "array"
+              },
+              "delivery": {
+                "items": {
+                  "$ref": "#/$defs/DeliveryView"
+                },
+                "type": "array"
+              },
+              "findings": {
+                "items": {
+                  "$ref": "#/$defs/FindingView"
+                },
+                "type": "array"
+              },
+              "head_commit": {
+                "type": "string"
+              },
+              "id": {
+                "$ref": "#/$defs/RunId"
+              },
+              "outcome": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunOutcome"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "project": {
+                "description": "Canonical project key that owns this run (when registered or recorded).",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "pull_request": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/PullRequestView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "receipt": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Digest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "request": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "revision": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "route": {
+                "$ref": "#/$defs/RouteView"
+              },
+              "sessions": {
+                "items": {
+                  "$ref": "#/$defs/SessionView"
+                },
+                "type": "array"
+              },
+              "status": {
+                "$ref": "#/$defs/RunStatus"
+              },
+              "stop_reason": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/StopReason"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "tasks": {
+                "items": {
+                  "$ref": "#/$defs/TaskView"
+                },
+                "type": "array"
+              },
+              "trees": {
+                "items": {
+                  "$ref": "#/$defs/TreeView"
+                },
+                "type": "array"
+              },
+              "usage": {
+                "$ref": "#/$defs/UsageView"
+              },
+              "work_item_fingerprint": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "worker_recovery": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WorkerRecoveryView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "workflow": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "revision",
+              "workflow",
+              "status",
+              "base_sha",
+              "head_commit",
+              "route",
+              "tasks",
+              "decisions",
+              "findings",
+              "sessions",
+              "usage",
+              "trees",
+              "delivery"
+            ],
+            "type": "object"
+          },
           "SandboxBackend": {
             "description": "The sandbox that confines a launched process.",
             "oneOf": [
@@ -11575,30 +11770,6 @@
                 "required": [
                   "kind",
                   "come_back_at"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "quota_exhausted",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "authentication",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
                 ],
                 "type": "object"
               },
@@ -11775,163 +11946,21 @@
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "description": "Complete folded snapshot of one run returned by `run.get` and `run:<id>` attach.",
+        "description": "Result of `run.grant`: the run the grant raised, and what it raised in a person's words.",
         "properties": {
-          "base_sha": {
+          "granted": {
+            "description": "The amount read back with its unit and its scope:\n`granted node sort 7m 30s more of wall time`.",
             "type": "string"
           },
-          "branch": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "decisions": {
-            "items": {
-              "$ref": "#/$defs/DecisionSummaryView"
-            },
-            "type": "array"
-          },
-          "delivery": {
-            "items": {
-              "$ref": "#/$defs/DeliveryView"
-            },
-            "type": "array"
-          },
-          "findings": {
-            "items": {
-              "$ref": "#/$defs/FindingView"
-            },
-            "type": "array"
-          },
-          "head_commit": {
-            "type": "string"
-          },
-          "id": {
-            "$ref": "#/$defs/RunId"
-          },
-          "outcome": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/RunOutcome"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "project": {
-            "description": "Canonical project key that owns this run (when registered or recorded).",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "pull_request": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/PullRequestView"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "receipt": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/Digest"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "request": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "revision": {
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "route": {
-            "$ref": "#/$defs/RouteView"
-          },
-          "sessions": {
-            "items": {
-              "$ref": "#/$defs/SessionView"
-            },
-            "type": "array"
-          },
-          "status": {
-            "$ref": "#/$defs/RunStatus"
-          },
-          "stop_reason": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/StopReason"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "tasks": {
-            "items": {
-              "$ref": "#/$defs/TaskView"
-            },
-            "type": "array"
-          },
-          "trees": {
-            "items": {
-              "$ref": "#/$defs/TreeView"
-            },
-            "type": "array"
-          },
-          "usage": {
-            "$ref": "#/$defs/UsageView"
-          },
-          "work_item_fingerprint": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "worker_recovery": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/WorkerRecoveryView"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "workflow": {
-            "type": "string"
+          "run": {
+            "$ref": "#/$defs/RunView"
           }
         },
         "required": [
-          "id",
-          "revision",
-          "workflow",
-          "status",
-          "base_sha",
-          "head_commit",
-          "route",
-          "tasks",
-          "decisions",
-          "findings",
-          "sessions",
-          "usage",
-          "trees",
-          "delivery"
+          "run",
+          "granted"
         ],
-        "title": "RunView",
+        "title": "RunGrantResult",
         "type": "object"
       }
     },
@@ -11974,23 +12003,41 @@
       "result_schema": {
         "$defs": {
           "CapKind": {
-            "description": "Resource cap discriminant.",
+            "description": "A limit that stops a node when the node reaches it. Each variant's amount, in a failure and\nin a grant, is in the unit named here; a person writes and reads it in the cap's\n`grant::Notation` instead.",
             "oneOf": [
               {
-                "enum": [
-                  "tokens",
-                  "wall_time",
-                  "visits",
-                  "depth",
-                  "memory",
-                  "processes",
-                  "disk"
-                ],
+                "const": "tokens",
+                "description": "The run's weighted token budget.",
                 "type": "string"
               },
               {
                 "const": "session_tokens",
-                "description": "A per-session allowance, including a tighter ceiling supplied by the node.",
+                "description": "A per-session allowance of weighted tokens, including a tighter ceiling supplied by the\nnode.",
+                "type": "string"
+              },
+              {
+                "const": "wall_time",
+                "description": "Milliseconds a node's turns or its session's process may run.",
+                "type": "string"
+              },
+              {
+                "const": "visits",
+                "description": "Node visits the run makes.",
+                "type": "string"
+              },
+              {
+                "const": "memory",
+                "description": "Bytes of memory a session's process may hold.",
+                "type": "string"
+              },
+              {
+                "const": "processes",
+                "description": "Processes a session's process tree may hold.",
+                "type": "string"
+              },
+              {
+                "const": "disk",
+                "description": "Bytes the working tree may hold when a session closes.",
                 "type": "string"
               }
             ]
@@ -12925,30 +12972,6 @@
                 "required": [
                   "kind",
                   "come_back_at"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "quota_exhausted",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "authentication",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
                 ],
                 "type": "object"
               },
@@ -13429,23 +13452,41 @@
             "type": "object"
           },
           "CapKind": {
-            "description": "Resource cap discriminant.",
+            "description": "A limit that stops a node when the node reaches it. Each variant's amount, in a failure and\nin a grant, is in the unit named here; a person writes and reads it in the cap's\n`grant::Notation` instead.",
             "oneOf": [
               {
-                "enum": [
-                  "tokens",
-                  "wall_time",
-                  "visits",
-                  "depth",
-                  "memory",
-                  "processes",
-                  "disk"
-                ],
+                "const": "tokens",
+                "description": "The run's weighted token budget.",
                 "type": "string"
               },
               {
                 "const": "session_tokens",
-                "description": "A per-session allowance, including a tighter ceiling supplied by the node.",
+                "description": "A per-session allowance of weighted tokens, including a tighter ceiling supplied by the\nnode.",
+                "type": "string"
+              },
+              {
+                "const": "wall_time",
+                "description": "Milliseconds a node's turns or its session's process may run.",
+                "type": "string"
+              },
+              {
+                "const": "visits",
+                "description": "Node visits the run makes.",
+                "type": "string"
+              },
+              {
+                "const": "memory",
+                "description": "Bytes of memory a session's process may hold.",
+                "type": "string"
+              },
+              {
+                "const": "processes",
+                "description": "Processes a session's process tree may hold.",
+                "type": "string"
+              },
+              {
+                "const": "disk",
+                "description": "Bytes the working tree may hold when a session closes.",
                 "type": "string"
               }
             ]
@@ -14145,12 +14186,44 @@
                   "kind": {
                     "const": "grant_recorded",
                     "type": "string"
+                  },
+                  "node": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/NodePath"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "The node whose cap rises. Absent for a grant to the whole run."
                   }
                 },
                 "required": [
                   "kind",
                   "cap",
                   "amount"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "A person applied, from a failure decision, the definition their configuration now gives\na runner. Later sessions of that runner launch with `config`. Not a refresh of the run's\nconfiguration: nothing else of the run changes.",
+                "properties": {
+                  "config": {
+                    "$ref": "#/$defs/RunnerConfig"
+                  },
+                  "kind": {
+                    "const": "runner_rebound",
+                    "type": "string"
+                  },
+                  "runner": {
+                    "$ref": "#/$defs/RunnerName"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "runner",
+                  "config"
                 ],
                 "type": "object"
               },
@@ -19305,30 +19378,6 @@
               },
               {
                 "properties": {
-                  "kind": {
-                    "const": "quota_exhausted",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "authentication",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
                   "fault_id": {
                     "type": "string"
                   },
@@ -21158,9 +21207,77 @@
             ],
             "type": "object"
           },
+          "CapKind": {
+            "description": "A limit that stops a node when the node reaches it. Each variant's amount, in a failure and\nin a grant, is in the unit named here; a person writes and reads it in the cap's\n`grant::Notation` instead.",
+            "oneOf": [
+              {
+                "const": "tokens",
+                "description": "The run's weighted token budget.",
+                "type": "string"
+              },
+              {
+                "const": "session_tokens",
+                "description": "A per-session allowance of weighted tokens, including a tighter ceiling supplied by the\nnode.",
+                "type": "string"
+              },
+              {
+                "const": "wall_time",
+                "description": "Milliseconds a node's turns or its session's process may run.",
+                "type": "string"
+              },
+              {
+                "const": "visits",
+                "description": "Node visits the run makes.",
+                "type": "string"
+              },
+              {
+                "const": "memory",
+                "description": "Bytes of memory a session's process may hold.",
+                "type": "string"
+              },
+              {
+                "const": "processes",
+                "description": "Processes a session's process tree may hold.",
+                "type": "string"
+              },
+              {
+                "const": "disk",
+                "description": "Bytes the working tree may hold when a session closes.",
+                "type": "string"
+              }
+            ]
+          },
           "CommandName": {
             "description": "Identifier of a configured project command.",
             "type": "string"
+          },
+          "ConfigDriftView": {
+            "description": "What a person's configuration says now that differs from what the run froze at its start,\nworded by the engine so every screen paints the same lines. Read each time the decision is\nshown. Nothing here changes the run until `rebind`.",
+            "properties": {
+              "heading": {
+                "description": "The first line: the file that defines the changed runners now, as the project names it,\nor the configuration (`Your .yunta/config.yaml changed since this run started:`). Never a\npath of this machine.",
+                "type": "string"
+              },
+              "kept": {
+                "description": "The sentence that names what else the configuration changed, which a live run keeps\nuntil a new run takes it. Absent when nothing else changed. Not a runner change: `rebind`\napplies those.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "runners": {
+                "default": [],
+                "description": "The runner definitions `rebind` would apply.",
+                "items": {
+                  "$ref": "#/$defs/RunnerChangeView"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "heading"
+            ],
+            "type": "object"
           },
           "DecisionId": {
             "description": "Unique ULID identifier of a decision waiting on a person or rule.",
@@ -21183,6 +21300,24 @@
           "DecisionMenuEntry": {
             "description": "One option in a decision menu carrying everything taking it would do, as data.",
             "properties": {
+              "grant": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/GrantProposalView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "What a `grant` option proposes. Absent on every other option."
+              },
+              "label": {
+                "description": "The engine's words for an option whose words say more than its name: the amount and\nscope a grant proposes, that a retry keeps the runner the run has. Absent for an option\nevery screen names by its id.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "max_rounds": {
                 "format": "uint32",
                 "minimum": 0,
@@ -21360,6 +21495,34 @@
               "severity",
               "summary",
               "settled"
+            ],
+            "type": "object"
+          },
+          "GrantProposalView": {
+            "description": "What a `grant` option proposes, so a screen can prefill the amount and a caller can read it\nwithout parsing words. Resolving `grant` with no amount applies it.",
+            "properties": {
+              "amount": {
+                "description": "The proposal in the notation the configuration takes for the cap's limit (`20000`,\n`7m 30s`, `512MiB`): the text a screen prefills and sends back, which grants exactly\nwhat was offered.",
+                "type": "string"
+              },
+              "cap": {
+                "$ref": "#/$defs/CapKind"
+              },
+              "node": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/NodePath"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The node whose cap rises. Absent for a grant to the whole run."
+              }
+            },
+            "required": [
+              "cap",
+              "amount"
             ],
             "type": "object"
           },
@@ -22009,6 +22172,33 @@
             "description": "Unique ULID identifier of a workflow run.",
             "type": "string"
           },
+          "RunnerChangeView": {
+            "description": "One runner `rebind` would apply, or applied: the definition the run has, or had, and the one\nit gets, each named the way screens name a runner (`claude / opus`).",
+            "properties": {
+              "from": {
+                "description": "Absent when the run has no definition of the runner.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "runner": {
+                "$ref": "#/$defs/RunnerName"
+              },
+              "to": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "runner",
+              "to"
+            ],
+            "type": "object"
+          },
+          "RunnerName": {
+            "description": "Identifier of a configured runner.",
+            "type": "string"
+          },
           "SessionId": {
             "description": "Unique ULID identifier of an agent session.",
             "type": "string"
@@ -22287,6 +22477,17 @@
               "$ref": "#/$defs/BaseCriterionView"
             },
             "type": "array"
+          },
+          "config_drift": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ConfigDriftView"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What the configuration says now that differs from what the run froze, for a decision\nthat lists `rebind`. Absent when nothing differs."
           },
           "diff_files": {
             "additionalProperties": {
@@ -22864,9 +23065,77 @@
             ],
             "type": "object"
           },
+          "CapKind": {
+            "description": "A limit that stops a node when the node reaches it. Each variant's amount, in a failure and\nin a grant, is in the unit named here; a person writes and reads it in the cap's\n`grant::Notation` instead.",
+            "oneOf": [
+              {
+                "const": "tokens",
+                "description": "The run's weighted token budget.",
+                "type": "string"
+              },
+              {
+                "const": "session_tokens",
+                "description": "A per-session allowance of weighted tokens, including a tighter ceiling supplied by the\nnode.",
+                "type": "string"
+              },
+              {
+                "const": "wall_time",
+                "description": "Milliseconds a node's turns or its session's process may run.",
+                "type": "string"
+              },
+              {
+                "const": "visits",
+                "description": "Node visits the run makes.",
+                "type": "string"
+              },
+              {
+                "const": "memory",
+                "description": "Bytes of memory a session's process may hold.",
+                "type": "string"
+              },
+              {
+                "const": "processes",
+                "description": "Processes a session's process tree may hold.",
+                "type": "string"
+              },
+              {
+                "const": "disk",
+                "description": "Bytes the working tree may hold when a session closes.",
+                "type": "string"
+              }
+            ]
+          },
           "CommandName": {
             "description": "Identifier of a configured project command.",
             "type": "string"
+          },
+          "ConfigDriftView": {
+            "description": "What a person's configuration says now that differs from what the run froze at its start,\nworded by the engine so every screen paints the same lines. Read each time the decision is\nshown. Nothing here changes the run until `rebind`.",
+            "properties": {
+              "heading": {
+                "description": "The first line: the file that defines the changed runners now, as the project names it,\nor the configuration (`Your .yunta/config.yaml changed since this run started:`). Never a\npath of this machine.",
+                "type": "string"
+              },
+              "kept": {
+                "description": "The sentence that names what else the configuration changed, which a live run keeps\nuntil a new run takes it. Absent when nothing else changed. Not a runner change: `rebind`\napplies those.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "runners": {
+                "default": [],
+                "description": "The runner definitions `rebind` would apply.",
+                "items": {
+                  "$ref": "#/$defs/RunnerChangeView"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "heading"
+            ],
+            "type": "object"
           },
           "DecisionId": {
             "description": "Unique ULID identifier of a decision waiting on a person or rule.",
@@ -22889,6 +23158,24 @@
           "DecisionMenuEntry": {
             "description": "One option in a decision menu carrying everything taking it would do, as data.",
             "properties": {
+              "grant": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/GrantProposalView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "What a `grant` option proposes. Absent on every other option."
+              },
+              "label": {
+                "description": "The engine's words for an option whose words say more than its name: the amount and\nscope a grant proposes, that a retry keeps the runner the run has. Absent for an option\nevery screen names by its id.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "max_rounds": {
                 "format": "uint32",
                 "minimum": 0,
@@ -23066,6 +23353,34 @@
               "severity",
               "summary",
               "settled"
+            ],
+            "type": "object"
+          },
+          "GrantProposalView": {
+            "description": "What a `grant` option proposes, so a screen can prefill the amount and a caller can read it\nwithout parsing words. Resolving `grant` with no amount applies it.",
+            "properties": {
+              "amount": {
+                "description": "The proposal in the notation the configuration takes for the cap's limit (`20000`,\n`7m 30s`, `512MiB`): the text a screen prefills and sends back, which grants exactly\nwhat was offered.",
+                "type": "string"
+              },
+              "cap": {
+                "$ref": "#/$defs/CapKind"
+              },
+              "node": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/NodePath"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The node whose cap rises. Absent for a grant to the whole run."
+              }
+            },
+            "required": [
+              "cap",
+              "amount"
             ],
             "type": "object"
           },
@@ -23715,6 +24030,33 @@
             "description": "Unique ULID identifier of a workflow run.",
             "type": "string"
           },
+          "RunnerChangeView": {
+            "description": "One runner `rebind` would apply, or applied: the definition the run has, or had, and the one\nit gets, each named the way screens name a runner (`claude / opus`).",
+            "properties": {
+              "from": {
+                "description": "Absent when the run has no definition of the runner.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "runner": {
+                "$ref": "#/$defs/RunnerName"
+              },
+              "to": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "runner",
+              "to"
+            ],
+            "type": "object"
+          },
+          "RunnerName": {
+            "description": "Identifier of a configured runner.",
+            "type": "string"
+          },
           "SessionId": {
             "description": "Unique ULID identifier of an agent session.",
             "type": "string"
@@ -23994,6 +24336,17 @@
             },
             "type": "array"
           },
+          "config_drift": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ConfigDriftView"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What the configuration says now that differs from what the run froze, for a decision\nthat lists `rebind`. Absent when nothing differs."
+          },
           "diff_files": {
             "additionalProperties": {
               "items": {
@@ -24256,23 +24609,41 @@
       "result_schema": {
         "$defs": {
           "CapKind": {
-            "description": "Resource cap discriminant.",
+            "description": "A limit that stops a node when the node reaches it. Each variant's amount, in a failure and\nin a grant, is in the unit named here; a person writes and reads it in the cap's\n`grant::Notation` instead.",
             "oneOf": [
               {
-                "enum": [
-                  "tokens",
-                  "wall_time",
-                  "visits",
-                  "depth",
-                  "memory",
-                  "processes",
-                  "disk"
-                ],
+                "const": "tokens",
+                "description": "The run's weighted token budget.",
                 "type": "string"
               },
               {
                 "const": "session_tokens",
-                "description": "A per-session allowance, including a tighter ceiling supplied by the node.",
+                "description": "A per-session allowance of weighted tokens, including a tighter ceiling supplied by the\nnode.",
+                "type": "string"
+              },
+              {
+                "const": "wall_time",
+                "description": "Milliseconds a node's turns or its session's process may run.",
+                "type": "string"
+              },
+              {
+                "const": "visits",
+                "description": "Node visits the run makes.",
+                "type": "string"
+              },
+              {
+                "const": "memory",
+                "description": "Bytes of memory a session's process may hold.",
+                "type": "string"
+              },
+              {
+                "const": "processes",
+                "description": "Processes a session's process tree may hold.",
+                "type": "string"
+              },
+              {
+                "const": "disk",
+                "description": "Bytes the working tree may hold when a session closes.",
                 "type": "string"
               }
             ]
@@ -24976,6 +25347,192 @@
             ],
             "type": "string"
           },
+          "RunView": {
+            "description": "Complete folded snapshot of one run returned by `run.get` and `run:<id>` attach.",
+            "properties": {
+              "base_sha": {
+                "type": "string"
+              },
+              "branch": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "decisions": {
+                "items": {
+                  "$ref": "#/$defs/DecisionSummaryView"
+                },
+                "type": "array"
+              },
+              "delivery": {
+                "items": {
+                  "$ref": "#/$defs/DeliveryView"
+                },
+                "type": "array"
+              },
+              "findings": {
+                "items": {
+                  "$ref": "#/$defs/FindingView"
+                },
+                "type": "array"
+              },
+              "head_commit": {
+                "type": "string"
+              },
+              "id": {
+                "$ref": "#/$defs/RunId"
+              },
+              "outcome": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunOutcome"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "project": {
+                "description": "Canonical project key that owns this run (when registered or recorded).",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "pull_request": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/PullRequestView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "receipt": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Digest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "request": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "revision": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "route": {
+                "$ref": "#/$defs/RouteView"
+              },
+              "sessions": {
+                "items": {
+                  "$ref": "#/$defs/SessionView"
+                },
+                "type": "array"
+              },
+              "status": {
+                "$ref": "#/$defs/RunStatus"
+              },
+              "stop_reason": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/StopReason"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "tasks": {
+                "items": {
+                  "$ref": "#/$defs/TaskView"
+                },
+                "type": "array"
+              },
+              "trees": {
+                "items": {
+                  "$ref": "#/$defs/TreeView"
+                },
+                "type": "array"
+              },
+              "usage": {
+                "$ref": "#/$defs/UsageView"
+              },
+              "work_item_fingerprint": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "worker_recovery": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WorkerRecoveryView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "workflow": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "revision",
+              "workflow",
+              "status",
+              "base_sha",
+              "head_commit",
+              "route",
+              "tasks",
+              "decisions",
+              "findings",
+              "sessions",
+              "usage",
+              "trees",
+              "delivery"
+            ],
+            "type": "object"
+          },
+          "RunnerChangeView": {
+            "description": "One runner `rebind` would apply, or applied: the definition the run has, or had, and the one\nit gets, each named the way screens name a runner (`claude / opus`).",
+            "properties": {
+              "from": {
+                "description": "Absent when the run has no definition of the runner.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "runner": {
+                "$ref": "#/$defs/RunnerName"
+              },
+              "to": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "runner",
+              "to"
+            ],
+            "type": "object"
+          },
+          "RunnerName": {
+            "description": "Identifier of a configured runner.",
+            "type": "string"
+          },
           "SandboxBackend": {
             "description": "The sandbox that confines a launched process.",
             "oneOf": [
@@ -25212,30 +25769,6 @@
               },
               {
                 "properties": {
-                  "kind": {
-                    "const": "quota_exhausted",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "authentication",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
                   "fault_id": {
                     "type": "string"
                   },
@@ -25407,163 +25940,30 @@
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "description": "Complete folded snapshot of one run returned by `run.get` and `run:<id>` attach.",
+        "description": "Result of `decision.resolve`: the run once the answer is recorded, and what the answer applied\nto it as the engine recorded it. Not what the decision showed: `rebind` applies the\nconfiguration as it stands when the answer is recorded, and `grant` the amount as the engine\nread it. An answer sent again reads the same.",
         "properties": {
-          "base_sha": {
-            "type": "string"
-          },
-          "branch": {
+          "granted": {
+            "description": "What `grant` raised, in the sentence `run.grant` answers with:\n`granted node sort 7m 30s more of wall time`.",
             "type": [
               "string",
               "null"
             ]
           },
-          "decisions": {
+          "rebound": {
+            "description": "The runner definitions `rebind` applied, each beside the one the run had.",
             "items": {
-              "$ref": "#/$defs/DecisionSummaryView"
+              "$ref": "#/$defs/RunnerChangeView"
             },
             "type": "array"
           },
-          "delivery": {
-            "items": {
-              "$ref": "#/$defs/DeliveryView"
-            },
-            "type": "array"
-          },
-          "findings": {
-            "items": {
-              "$ref": "#/$defs/FindingView"
-            },
-            "type": "array"
-          },
-          "head_commit": {
-            "type": "string"
-          },
-          "id": {
-            "$ref": "#/$defs/RunId"
-          },
-          "outcome": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/RunOutcome"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "project": {
-            "description": "Canonical project key that owns this run (when registered or recorded).",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "pull_request": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/PullRequestView"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "receipt": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/Digest"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "request": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "revision": {
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "route": {
-            "$ref": "#/$defs/RouteView"
-          },
-          "sessions": {
-            "items": {
-              "$ref": "#/$defs/SessionView"
-            },
-            "type": "array"
-          },
-          "status": {
-            "$ref": "#/$defs/RunStatus"
-          },
-          "stop_reason": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/StopReason"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "tasks": {
-            "items": {
-              "$ref": "#/$defs/TaskView"
-            },
-            "type": "array"
-          },
-          "trees": {
-            "items": {
-              "$ref": "#/$defs/TreeView"
-            },
-            "type": "array"
-          },
-          "usage": {
-            "$ref": "#/$defs/UsageView"
-          },
-          "work_item_fingerprint": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "worker_recovery": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/WorkerRecoveryView"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "workflow": {
-            "type": "string"
+          "run": {
+            "$ref": "#/$defs/RunView"
           }
         },
         "required": [
-          "id",
-          "revision",
-          "workflow",
-          "status",
-          "base_sha",
-          "head_commit",
-          "route",
-          "tasks",
-          "decisions",
-          "findings",
-          "sessions",
-          "usage",
-          "trees",
-          "delivery"
+          "run"
         ],
-        "title": "RunView",
+        "title": "DecisionResolveResult",
         "type": "object"
       }
     },
@@ -38353,23 +38753,41 @@
             "type": "object"
           },
           "CapKind": {
-            "description": "Resource cap discriminant.",
+            "description": "A limit that stops a node when the node reaches it. Each variant's amount, in a failure and\nin a grant, is in the unit named here; a person writes and reads it in the cap's\n`grant::Notation` instead.",
             "oneOf": [
               {
-                "enum": [
-                  "tokens",
-                  "wall_time",
-                  "visits",
-                  "depth",
-                  "memory",
-                  "processes",
-                  "disk"
-                ],
+                "const": "tokens",
+                "description": "The run's weighted token budget.",
                 "type": "string"
               },
               {
                 "const": "session_tokens",
-                "description": "A per-session allowance, including a tighter ceiling supplied by the node.",
+                "description": "A per-session allowance of weighted tokens, including a tighter ceiling supplied by the\nnode.",
+                "type": "string"
+              },
+              {
+                "const": "wall_time",
+                "description": "Milliseconds a node's turns or its session's process may run.",
+                "type": "string"
+              },
+              {
+                "const": "visits",
+                "description": "Node visits the run makes.",
+                "type": "string"
+              },
+              {
+                "const": "memory",
+                "description": "Bytes of memory a session's process may hold.",
+                "type": "string"
+              },
+              {
+                "const": "processes",
+                "description": "Processes a session's process tree may hold.",
+                "type": "string"
+              },
+              {
+                "const": "disk",
+                "description": "Bytes the working tree may hold when a session closes.",
                 "type": "string"
               }
             ]
@@ -39041,12 +39459,44 @@
                   "kind": {
                     "const": "grant_recorded",
                     "type": "string"
+                  },
+                  "node": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/NodePath"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "The node whose cap rises. Absent for a grant to the whole run."
                   }
                 },
                 "required": [
                   "kind",
                   "cap",
                   "amount"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "A person applied, from a failure decision, the definition their configuration now gives\na runner. Later sessions of that runner launch with `config`. Not a refresh of the run's\nconfiguration: nothing else of the run changes.",
+                "properties": {
+                  "config": {
+                    "$ref": "#/$defs/RunnerConfig"
+                  },
+                  "kind": {
+                    "const": "runner_rebound",
+                    "type": "string"
+                  },
+                  "runner": {
+                    "$ref": "#/$defs/RunnerName"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "runner",
+                  "config"
                 ],
                 "type": "object"
               },
@@ -44201,30 +44651,6 @@
               },
               {
                 "properties": {
-                  "kind": {
-                    "const": "quota_exhausted",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "authentication",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
                   "fault_id": {
                     "type": "string"
                   },
@@ -45179,23 +45605,41 @@
       "params_schema": {
         "$defs": {
           "CapKind": {
-            "description": "Resource cap discriminant.",
+            "description": "A limit that stops a node when the node reaches it. Each variant's amount, in a failure and\nin a grant, is in the unit named here; a person writes and reads it in the cap's\n`grant::Notation` instead.",
             "oneOf": [
               {
-                "enum": [
-                  "tokens",
-                  "wall_time",
-                  "visits",
-                  "depth",
-                  "memory",
-                  "processes",
-                  "disk"
-                ],
+                "const": "tokens",
+                "description": "The run's weighted token budget.",
                 "type": "string"
               },
               {
                 "const": "session_tokens",
-                "description": "A per-session allowance, including a tighter ceiling supplied by the node.",
+                "description": "A per-session allowance of weighted tokens, including a tighter ceiling supplied by the\nnode.",
+                "type": "string"
+              },
+              {
+                "const": "wall_time",
+                "description": "Milliseconds a node's turns or its session's process may run.",
+                "type": "string"
+              },
+              {
+                "const": "visits",
+                "description": "Node visits the run makes.",
+                "type": "string"
+              },
+              {
+                "const": "memory",
+                "description": "Bytes of memory a session's process may hold.",
+                "type": "string"
+              },
+              {
+                "const": "processes",
+                "description": "Processes a session's process tree may hold.",
+                "type": "string"
+              },
+              {
+                "const": "disk",
+                "description": "Bytes the working tree may hold when a session closes.",
                 "type": "string"
               }
             ]
@@ -46488,30 +46932,6 @@
                 "required": [
                   "kind",
                   "come_back_at"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "quota_exhausted",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "authentication",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
                 ],
                 "type": "object"
               },

@@ -1021,6 +1021,8 @@ fn jira_truncation_closes_open_code_fence_so_adf_preserves_clickable_gatelink() 
             settles_findings: BTreeMap::new(),
             note_routing: Vec::new(),
             recommended: false,
+            label: None,
+            grant: None,
         }],
         recommendation: None,
         plan: None,
@@ -1035,6 +1037,7 @@ fn jira_truncation_closes_open_code_fence_so_adf_preserves_clickable_gatelink() 
         resolved_option: None,
         resolved_text: None,
         launch_issues: Vec::new(),
+        config_drift: None,
     };
     let gate_url = "https://yunta.example/runs/run-01/decisions/dec-01?t=secret123&place=overview";
     let md = format_jira_decision_markdown(&dec, Some(gate_url));
@@ -1281,7 +1284,9 @@ async fn jira_bridge_delegated_note_and_decide_match_cli_canonical_event_log_and
 ) {
     use yunta_domain::document::Part;
     use yunta_domain::id::OptionId;
-    use yunta_protocol::methods::{DecisionNoteParams, DecisionResolveParams, RunRequest};
+    use yunta_protocol::methods::{
+        DecisionNoteParams, DecisionResolveParams, DecisionResolveResult, RunRequest,
+    };
     use yunta_protocol::views::{DecisionView, ExpectedRevision, RunView, WorkflowPlace};
     use yunta_testkit::parity::{assert_canonical_event_logs_match, CanonicalizeOptions};
 
@@ -1387,7 +1392,7 @@ nodes:
         )
         .await
         .unwrap();
-    let _: RunView = cli_a
+    let _: DecisionResolveResult = cli_a
         .call(
             "decision.resolve",
             &DecisionResolveParams {

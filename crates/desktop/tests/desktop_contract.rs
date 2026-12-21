@@ -1017,6 +1017,7 @@ async fn audit_regressions_questions_menu_readonly_guard_live_staleness_and_inpu
         resolved_option: None,
         resolved_text: None,
         launch_issues: Vec::new(),
+        config_drift: None,
         question: "Answer deployment questions".to_string(),
         menu: vec![DecisionMenuEntry {
             option: OptionId::parse("answer").unwrap(),
@@ -1030,6 +1031,8 @@ async fn audit_regressions_questions_menu_readonly_guard_live_staleness_and_inpu
             recommended: true,
             offered: true,
             not_offered_reason: None,
+            label: None,
+            grant: None,
         }],
         recommendation: None,
         plan: None,
@@ -1806,21 +1809,23 @@ async fn gpui_daemon_connection_routes_all_mutations_exclusively_via_protocol_me
                         "notes": []
                     }),
                     Method::DecisionResolve => json!({
-                        "id": r_id,
-                        "revision": 4,
-                        "workflow": "parity",
-                        "status": "finished",
-                        "request": "Ship parity",
-                        "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                        "head_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                        "route": { "nodes": [] },
-                        "tasks": [],
-                        "decisions": [],
-                        "findings": [],
-                        "sessions": [],
-                        "usage": { "input": 0, "output": 0, "cached": 0, "cost_usd": 0.0 },
-                        "trees": [],
-                        "delivery": []
+                        "run": {
+                            "id": r_id,
+                            "revision": 4,
+                            "workflow": "parity",
+                            "status": "finished",
+                            "request": "Ship parity",
+                            "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                            "head_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                            "route": { "nodes": [] },
+                            "tasks": [],
+                            "decisions": [],
+                            "findings": [],
+                            "sessions": [],
+                            "usage": { "input": 0, "output": 0, "cached": 0, "cost_usd": 0.0 },
+                            "trees": [],
+                            "delivery": []
+                        }
                     }),
                     _ => json!({ "items": [], "next_cursor": null }),
                 };
@@ -6172,6 +6177,7 @@ fn gpui_steer_rollback_run_delete_resync_and_decision_mark_opened_hold(cx: &mut 
                                 resolved_option: None,
                                 resolved_text: None,
                                 launch_issues: Vec::new(),
+                                config_drift: None,
                                 question: "Review plan".to_string(),
                                 menu: Vec::new(),
                                 recommendation: None,
@@ -8541,4 +8547,1093 @@ fn daemon_section_says_each_warning_and_the_trust_store_state(cx: &mut TestAppCo
     );
     // A full layout and paint of the section with the daemon's notices.
     main_cx.run_until_parked();
+}
+
+/// The live-change decisions every screen paints, with the lines a person must read.
+fn live_change_fixture() -> Value {
+    serde_json::from_str(include_str!(
+        "../../testkit/data/live_change_decisions.json"
+    ))
+    .expect("the live-change fixture parses")
+}
+
+fn live_change_view(case: &str) -> yunta_protocol::views::DecisionView {
+    serde_json::from_value(live_change_fixture()[case]["view"].clone())
+        .expect("the fixture view is a decision view")
+}
+
+fn live_change_lines(case: &str, key: &str) -> Vec<String> {
+    serde_json::from_value(live_change_fixture()[case][key].clone())
+        .expect("the fixture lines are text")
+}
+
+/// A daemon holding one run that waits on a decision: it answers the refresh with that run,
+/// `decision.get` with the decision as it stands now, and each `decision.resolve` with the next
+/// queued answer, and records every call.
+struct LiveChangeDaemon {
+    run: yunta_protocol::views::RunView,
+    decision: std::sync::Mutex<yunta_protocol::views::DecisionView>,
+    answers: std::sync::Mutex<std::collections::VecDeque<Result<Value, ProtocolError>>>,
+    calls: std::sync::Mutex<Vec<(Method, Value)>>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl LiveChangeDaemon {
+    fn sent(&self, method: Method) -> Vec<Value> {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, _)| *m == method)
+            .map(|(_, params)| params.clone())
+            .collect()
+    }
+
+    fn answer_next(&self, answer: Result<Value, ProtocolError>) {
+        self.answers.lock().unwrap().push_back(answer);
+    }
+
+    /// The answer of a resolution that applied `rebound` and `granted`.
+    fn resolved(
+        &self,
+        rebound: Vec<yunta_protocol::views::RunnerChangeView>,
+        granted: Option<String>,
+    ) -> Result<Value, ProtocolError> {
+        Ok(json!(yunta_protocol::methods::DecisionResolveResult {
+            run: self.run.clone(),
+            rebound,
+            granted,
+        }))
+    }
+}
+
+impl DesktopTransport for LiveChangeDaemon {
+    fn invoke<'a>(
+        &'a self,
+        method: Method,
+        params: Value,
+    ) -> futures_util::future::BoxFuture<'a, Result<Value, ProtocolError>> {
+        Box::pin(async move {
+            self.calls.lock().unwrap().push((method, params.clone()));
+            let answer = match method {
+                Method::RunList => Ok(json!({ "items": [self.run.clone()], "next_cursor": null })),
+                Method::WorkflowList | Method::ProjectList | Method::DecisionList => {
+                    Ok(json!({ "items": [], "next_cursor": null }))
+                }
+                Method::DecisionGet => Ok(json!(self.decision.lock().unwrap().clone())),
+                Method::DecisionResolve => {
+                    let answer = self.answers.lock().unwrap().pop_front().unwrap_or_else(|| {
+                        Err(ProtocolError::new(
+                            yunta_protocol::error::ErrorCode::Internal,
+                            None,
+                            "the test queued no answer for this resolution",
+                        ))
+                    });
+                    if answer.is_ok() {
+                        let mut decision = self.decision.lock().unwrap();
+                        decision.open = false;
+                        decision.resolved_option =
+                            serde_json::from_value(params["option"].clone()).ok();
+                    }
+                    answer
+                }
+                _ => Ok(json!({ "ok": true })),
+            };
+            self.notify.notify_waiters();
+            answer
+        })
+    }
+}
+
+/// The main window connected to a [`LiveChangeDaemon`], open on the decision its run waits on.
+struct LiveChangeDesk {
+    rt: tokio::runtime::Runtime,
+    daemon: Arc<LiveChangeDaemon>,
+    store: gpui::Entity<DesktopStore>,
+    connection: gpui::Entity<DaemonConnection>,
+    main: gpui::WindowHandle<MainWindow>,
+    cx: VisualTestContext,
+    run_id: yunta_domain::id::RunId,
+    decision_id: yunta_domain::id::DecisionId,
+}
+
+impl LiveChangeDesk {
+    fn open(cx: &mut TestAppContext, view: yunta_protocol::views::DecisionView) -> Self {
+        use yunta_desktop::workspace::ConnectionState;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut run = make_test_run(
+            view.run.clone(),
+            yunta_domain::event::RunStatus::Waiting,
+            "live-change",
+        );
+        run.decisions = vec![yunta_protocol::views::DecisionSummaryView {
+            id: view.id.clone(),
+            kind: view.kind,
+            node: view.node.clone(),
+            open: true,
+            note_count: 0,
+            resolved_option: None,
+            expires_at: None,
+        }];
+        let daemon = Arc::new(LiveChangeDaemon {
+            run,
+            decision: std::sync::Mutex::new(view.clone()),
+            answers: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            calls: std::sync::Mutex::new(Vec::new()),
+            notify: Arc::new(tokio::sync::Notify::new()),
+        });
+        let live = DaemonOption {
+            id: "local:/tmp/live-change.sock".to_string(),
+            label: "local".to_string(),
+            is_remote: false,
+            is_preview: false,
+        };
+        let (store, connection) = cx.update(|cx| {
+            let store = cx.new(|_| {
+                DesktopStore::new(
+                    live.clone(),
+                    vec![live],
+                    PersistedWorkspaceGeometry::default(),
+                    None,
+                )
+            });
+            let transport: Arc<dyn DesktopTransport> = daemon.clone();
+            let connection = cx
+                .new(|cx| DaemonConnection::new(transport, rt.handle().clone(), store.clone(), cx));
+            (store, connection)
+        });
+        let main = cx.add_window(|window, cx| {
+            MainWindow::new(store.clone(), connection.clone(), window, cx)
+        });
+        let cx = VisualTestContext::from_window(main.into(), cx);
+        let mut desk = Self {
+            rt,
+            daemon,
+            store,
+            connection,
+            main,
+            cx,
+            run_id: view.run.clone(),
+            decision_id: view.id.clone(),
+        };
+        desk.wait_until("the run is listed", |s| {
+            s.connection_state == ConnectionState::Connected
+                && s.runs.iter().any(|r| r.id == view.run)
+        });
+        let (run_id, decision_id) = (view.run.clone(), view.id.clone());
+        desk.store.update(&mut desk.cx, |s, cx| {
+            s.open_decision_tab(&run_id, &decision_id);
+            cx.notify();
+        });
+        desk.read_again();
+        desk.wait_until("the decision is loaded", |s| {
+            s.loaded_decisions.get(&view.id) == Some(&view)
+        });
+        desk
+    }
+
+    fn wait_until(&mut self, label: &str, cond: impl Fn(&DesktopStore) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            self.cx.run_until_parked();
+            if self.store.read_with(&self.cx, |s, _| cond(s)) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting until {label}");
+            let notify = Arc::clone(&self.daemon.notify);
+            let _ = self.rt.block_on(async move {
+                tokio::time::timeout(Duration::from_millis(25), notify.notified()).await
+            });
+        }
+    }
+
+    /// Runs what the window queued, then what the daemon's runtime queued, so a read the window
+    /// started is recorded before a test counts the reads.
+    fn settle(&mut self) {
+        self.cx.run_until_parked();
+        self.rt.block_on(async {
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+        });
+        self.cx.run_until_parked();
+    }
+
+    /// Reads the decision from the daemon, as the window does when it opens a decision.
+    fn read_again(&mut self) {
+        let (run_id, decision_id) = (self.run_id.clone(), self.decision_id.clone());
+        self.connection.update(&mut self.cx, |c, cx| {
+            c.load_decision(run_id, decision_id, cx)
+        });
+    }
+
+    fn decision(&self) -> yunta_protocol::views::DecisionView {
+        self.store.read_with(&self.cx, |s, _| {
+            s.loaded_decisions[&self.decision_id].clone()
+        })
+    }
+
+    fn armed(&self) -> Option<yunta_desktop::workspace::ArmedConfirmation> {
+        self.store
+            .read_with(&self.cx, |s, _| s.armed_confirmation.clone())
+    }
+
+    fn notice(&self) -> Option<String> {
+        self.store.read_with(&self.cx, |s, _| {
+            s.status_notice.as_ref().map(|n| n.message.clone())
+        })
+    }
+
+    /// Every line the decision's place says, as its paint draws them.
+    fn place(&self) -> Vec<yunta_desktop::views::diff_and_plan::PlaceLine> {
+        self.store.read_with(&self.cx, |s, _| {
+            yunta_desktop::views::diff_and_plan::decision_place_lines(
+                &s.loaded_decisions[&self.decision_id],
+                s.decision_words(&self.decision_id),
+            )
+        })
+    }
+
+    /// What the decision's place says about it above its buttons, line by line: what an answer
+    /// applied, or why something the person asked for did not happen.
+    fn message(&self) -> Vec<(yunta_desktop::views::diff_and_plan::PlaceLineKind, String)> {
+        use yunta_desktop::views::diff_and_plan::PlaceLineKind;
+        self.place()
+            .into_iter()
+            .filter(|line| matches!(line.kind, PlaceLineKind::Said | PlaceLineKind::Refused))
+            .map(|line| (line.kind, line.text))
+            .collect()
+    }
+
+    /// What the window says anywhere it can say something about the decision: its place's
+    /// message and the main window's status bar.
+    fn said_anywhere(&self) -> Vec<String> {
+        self.message()
+            .into_iter()
+            .map(|(_, text)| text)
+            .chain(self.notice())
+            .collect()
+    }
+
+    /// Opens the confirmation of `option` as a press on its button does, past its safety lock.
+    fn arm(&mut self, option: &str) {
+        self.arm_in(WindowOrigin::Main, option);
+    }
+
+    /// Opens the confirmation of `option` in `window`, past its safety lock.
+    fn arm_in(&mut self, window: WindowOrigin, option: &str) {
+        let (run_id, decision_id) = (self.run_id.clone(), self.decision_id.clone());
+        let past_lock = Instant::now() - Duration::from_millis(CONFIRMATION_ARM_LOCK_MS + 50);
+        self.store.update(&mut self.cx, |s, cx| {
+            s.disarm_confirmation();
+            s.arm_confirmation(
+                run_id,
+                decision_id,
+                OptionId::parse(option).unwrap(),
+                window,
+                past_lock,
+            );
+            if s.armed_confirmation
+                .as_ref()
+                .is_some_and(|a| !a.unopened_places.is_empty())
+            {
+                s.toggle_unopened_acknowledged();
+            }
+            cx.notify();
+        });
+        self.cx.run_until_parked();
+        assert!(self.armed().is_some(), "{option} arms");
+    }
+
+    fn field(&self) -> gpui::Entity<yunta_desktop::views::text_input::TextInput> {
+        self.main
+            .read_with(&self.cx, |win, cx| {
+                win.confirmation.read(cx).adjustment_input().clone()
+            })
+            .unwrap()
+    }
+
+    fn field_text(&self) -> String {
+        self.field()
+            .read_with(&self.cx, |input, _| input.text().to_string())
+    }
+
+    /// Replaces what the field holds as a person does: select all, then type.
+    fn type_into_field(&mut self, text: &str) {
+        let field = self.field();
+        self.cx
+            .update_window(self.main.into(), |_, window, cx| {
+                let focus = gpui::Focusable::focus_handle(field.read(cx), cx);
+                window.focus(&focus, cx);
+            })
+            .unwrap();
+        field.update(&mut self.cx, |input, cx| {
+            input.select_all(cx);
+            input.backspace(cx);
+        });
+        if !text.is_empty() {
+            self.cx.simulate_input(text);
+        }
+        self.cx.run_until_parked();
+    }
+
+    /// Confirms the armed sheet and returns the `decision.resolve` it sent, after its answer.
+    fn confirm(&mut self, answer: Result<Value, ProtocolError>) -> Value {
+        let sent_before = self.daemon.sent(Method::DecisionResolve).len();
+        self.daemon.answer_next(answer);
+        let sheet = self
+            .main
+            .read_with(&self.cx, |win, _| win.confirmation.clone())
+            .unwrap();
+        sheet.update(&mut self.cx, |sh, cx| {
+            sh.try_submit(true, false, cx)
+                .expect("the confirmation passes every gate");
+        });
+        self.wait_until("the answer is back", |s| {
+            s.armed_confirmation.as_ref().is_none_or(|a| !a.submitting)
+        });
+        let sent = self.daemon.sent(Method::DecisionResolve);
+        assert_eq!(
+            sent.len(),
+            sent_before + 1,
+            "one decision.resolve per confirm"
+        );
+        sent.last().cloned().unwrap()
+    }
+
+    /// Sends the armed confirmation, from whichever window armed it, as its sheet does once
+    /// every gate passes, and lets the daemon answer `answer`. With `close_first`, the person
+    /// closes the confirmation before the answer arrives.
+    fn send_armed(&mut self, answer: Result<Value, ProtocolError>, close_first: bool) {
+        let sent_before = self.daemon.sent(Method::DecisionResolve).len();
+        self.daemon.answer_next(answer);
+        let arm = self.armed().expect("a confirmation is armed");
+        self.store.update(&mut self.cx, |s, _| {
+            assert!(s.begin_submit_confirmation());
+        });
+        let connection = self.connection.clone();
+        connection.update(&mut self.cx, |conn, cx| {
+            conn.resolve_decision(
+                arm.run_id,
+                arm.decision_id,
+                arm.option,
+                None,
+                Default::default(),
+                arm.expected_run_revision,
+                cx,
+            );
+        });
+        if close_first {
+            self.store
+                .update(&mut self.cx, |s, _| s.disarm_confirmation());
+        }
+        let daemon = Arc::clone(&self.daemon);
+        self.wait_until("the daemon took the answer", |_| {
+            daemon.sent(Method::DecisionResolve).len() > sent_before
+        });
+        self.settle();
+    }
+
+    /// Presses an option's button on the decision's place.
+    fn press(&mut self, option: &str) {
+        let option = OptionId::parse(option).unwrap();
+        self.main
+            .update(&mut self.cx, |win, window, cx| {
+                win.plan_review
+                    .update(cx, |view, cx| view.press_option(option, window, cx));
+            })
+            .unwrap();
+    }
+
+    fn bounds(&mut self, selector: &'static str) -> gpui::Bounds<gpui::Pixels> {
+        self.cx.run_until_parked();
+        self.cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} is not painted"))
+    }
+}
+
+/// Both fixture views say every line the fixture names on the decision's place, in the order a
+/// person reads them: the question, the drift's heading, its runner rows and what a live run
+/// keeps, then the buttons in the menu's order, or the option a closed decision recorded. The
+/// paint draws the place's lines and no other text of theirs. The drift block stands between
+/// the question and the options, and words the screen has never seen read as the view gives
+/// them.
+///
+/// Reached by: `crates/protocol/src/views.rs`, `crates/render/src/plan.rs`,
+/// `crates/testkit/data/live_change_decisions.json`
+#[gpui::test]
+fn decision_place_paints_the_live_change_fixture_in_the_views_words(cx: &mut TestAppContext) {
+    use yunta_desktop::views::diff_and_plan::{decision_place_lines, PlaceLineKind as Kind};
+
+    let painted = |view: &yunta_protocol::views::DecisionView| -> Vec<String> {
+        decision_place_lines(view, None)
+            .into_iter()
+            .map(|line| line.text)
+            .collect()
+    };
+    for case in ["failure", "cap"] {
+        let words = painted(&live_change_view(case));
+        let mut from = 0;
+        for line in live_change_lines(case, "lines") {
+            let at = words[from..]
+                .iter()
+                .position(|w| w.contains(&line))
+                .unwrap_or_else(|| {
+                    panic!("{case}: {line:?} is not on the decision's place after line {from}: {words:#?}")
+                });
+            from += at + 1;
+        }
+    }
+    let failure = live_change_view("failure");
+    let fixture = live_change_lines("failure", "lines");
+    let option = |id: &str| Kind::Option(OptionId::parse(id).unwrap());
+    let lines: Vec<(Kind, String)> = decision_place_lines(&failure, None)
+        .into_iter()
+        .map(|line| (line.kind, line.text))
+        .collect();
+    assert_eq!(
+        lines,
+        vec![
+            (Kind::Question, fixture[0].clone()),
+            (Kind::DriftHeading, fixture[1].clone()),
+            (Kind::DriftRunner, format!("  {}", fixture[2])),
+            (Kind::DriftKept, fixture[3].clone()),
+            (option("retry"), format!("{}...", fixture[4])),
+            (option("rebind"), format!("{}...", fixture[5])),
+            (option("stop"), "stop...".to_string()),
+        ]
+    );
+    let mut closed = failure.clone();
+    closed.open = false;
+    closed.resolved_option = Some(OptionId::parse("rebind").unwrap());
+    assert_eq!(
+        decision_place_lines(&closed, None)
+            .last()
+            .map(|line| (&line.kind, line.text.as_str())),
+        Some((
+            &Kind::Resolved,
+            "✓ Resolved: apply the new runner from here"
+        )),
+        "a closed decision names the option it recorded by its label, where its buttons stood"
+    );
+
+    let mut unseen = failure.clone();
+    let drift = unseen.config_drift.as_mut().unwrap();
+    drift.heading = "Zq heading no screen holds:".into();
+    drift.kept = Some("Zq sentence no screen holds.".into());
+    drift.runners[0].from = None;
+    unseen.menu[1].label = Some("zq label no screen holds".into());
+    unseen.menu[0].offered = false;
+    unseen.menu[0].not_offered_reason = Some("zq reason no screen holds".into());
+    let words = painted(&unseen);
+    for expected in [
+        "Zq heading no screen holds:",
+        "Zq sentence no screen holds.",
+        "  runners.builder  (not in this run) -> antigravity / gemini-4-neon",
+        "zq label no screen holds...",
+        "retry as it was (zq reason no screen holds)",
+    ] {
+        assert!(
+            words.iter().any(|w| w == expected),
+            "{expected:?} is not on the decision's place: {words:#?}"
+        );
+    }
+
+    let mut desk = LiveChangeDesk::open(cx, failure);
+    let question = desk.bounds("decision-question");
+    let drift = desk.bounds("decision-config-drift");
+    let retry = desk.bounds("decision-option-retry");
+    let rebind = desk.bounds("decision-option-rebind");
+    assert!(
+        question.bottom() <= drift.top(),
+        "the drift stands under the question"
+    );
+    assert!(
+        drift.bottom() <= retry.top(),
+        "the options stand under the drift"
+    );
+    assert!(
+        retry.right() <= rebind.left(),
+        "the options read in the menu's order"
+    );
+}
+
+/// A grant's field starts with the engine's proposal and is sent as the person left it,
+/// trimmed, with no text when empty. A refused amount shows the engine's words at the field and
+/// keeps what was typed; the decision stays open. After the grant, the window says what the
+/// engine granted.
+///
+/// Reached by: `crates/protocol/src/methods.rs`, `crates/testkit/data/live_change_decisions.json`
+#[gpui::test]
+fn a_grant_sends_its_field_as_left_and_a_refused_amount_stays_at_the_field(
+    cx: &mut TestAppContext,
+) {
+    use yunta_desktop::views::diff_and_plan::PlaceLineKind::Said;
+    use yunta_protocol::error::ErrorCode;
+
+    let cap = live_change_view("cap");
+    let mut desk = LiveChangeDesk::open(cx, cap);
+    let refused = |words: &str| -> Result<Value, ProtocolError> {
+        Err(ProtocolError::new(
+            ErrorCode::Invalid,
+            Some("grant_amount"),
+            words,
+        ))
+    };
+
+    for (typed, sent) in [
+        (None, Some("7m 30s")),
+        (Some(" 10m "), Some("10m")),
+        (Some("lots"), Some("lots")),
+        (Some(""), None),
+    ] {
+        desk.arm("grant");
+        let armed = desk.armed().unwrap();
+        assert_eq!(armed.label.as_deref(), Some("grant this node 7m 30s more"));
+        assert_eq!(armed.consequence, "grant this node 7m 30s more");
+        assert_eq!(
+            desk.field_text(),
+            "7m 30s",
+            "the field starts with the proposal"
+        );
+        if let Some(typed) = typed {
+            desk.type_into_field(typed);
+        }
+        let params = desk.confirm(refused("zq not this time"));
+        assert_eq!(
+            params.get("text").and_then(Value::as_str),
+            sent,
+            "typed {typed:?}"
+        );
+        assert_eq!(params["option"], json!("grant"));
+    }
+
+    desk.arm("grant");
+    desk.type_into_field("lots");
+    let words = "zq cannot read `lots` as a wall time, or none to grant the proposed 7m 30s";
+    desk.confirm(refused(words));
+    let back = desk.armed().expect("the refused confirmation stays open");
+    assert_eq!(back.refusal.as_deref(), Some(words));
+    assert_eq!(desk.field_text(), "lots", "the field keeps what was typed");
+    assert!(desk.decision().open);
+    assert!(
+        !desk.said_anywhere().iter().any(|said| said.contains(words)),
+        "the refusal shows at the field alone: {:?}",
+        desk.said_anywhere()
+    );
+    desk.bounds("confirm-refusal");
+
+    desk.type_into_field("10m");
+    let granted = live_change_lines("cap", "after_grant");
+    let answer = desk.daemon.resolved(Vec::new(), granted.first().cloned());
+    let params = desk.confirm(answer);
+    assert_eq!(params.get("text").and_then(Value::as_str), Some("10m"));
+    assert!(desk.armed().is_none());
+    assert!(!desk.decision().open);
+    assert_eq!(desk.message(), [(Said, granted[0].clone())]);
+    desk.bounds("decision-message");
+}
+
+/// A refused `rebind` shows the engine's words in its confirmation and the decision stays
+/// open. After an answer, the decision's place says what the engine applied, which the answer
+/// carries: each `applied` row of a `rebind`, even where the configuration changed again after
+/// the decision was read, then what a grant raised, one row each so a chain reads whole; else
+/// that it signed the answer.
+///
+/// Reached by: `crates/protocol/src/methods.rs`, `crates/render/src/plan.rs`,
+/// `crates/testkit/data/live_change_decisions.json`
+#[gpui::test]
+fn a_refused_rebind_stays_open_and_an_answer_says_what_the_engine_applied(cx: &mut TestAppContext) {
+    use yunta_desktop::views::diff_and_plan::PlaceLineKind::Said;
+    use yunta_protocol::error::ErrorCode;
+    use yunta_protocol::views::RunnerChangeView;
+
+    let failure = live_change_view("failure");
+    let shown = failure.config_drift.clone().unwrap().runners;
+    let mut desk = LiveChangeDesk::open(cx, failure.clone());
+
+    desk.arm("rebind");
+    assert_eq!(
+        desk.armed().unwrap().consequence,
+        "apply the new runner from here"
+    );
+    let words = "zq the organization forbids provider antigravity; ask an administrator";
+    let params = desk.confirm(Err(ProtocolError::new(
+        ErrorCode::Refused,
+        Some("runner_forbidden"),
+        words,
+    )));
+    assert_eq!(params["option"], json!("rebind"));
+    assert_eq!(params.get("text").and_then(Value::as_str), None);
+    let back = desk.armed().expect("the refused rebind stays open");
+    assert_eq!(back.option.as_str(), "rebind");
+    assert_eq!(back.refusal.as_deref(), Some(words));
+    assert!(desk.decision().open);
+    desk.bounds("confirm-refusal");
+
+    let answer = desk.daemon.resolved(shown, None);
+    desk.confirm(answer);
+    assert!(!desk.decision().open);
+    let after_rebind: Vec<_> = live_change_lines("failure", "after_rebind")
+        .into_iter()
+        .map(|line| (Said, line))
+        .collect();
+    assert_eq!(desk.message(), after_rebind);
+    let one_row = f32::from(desk.bounds("decision-message").size.height);
+
+    *desk.daemon.decision.lock().unwrap() = failure.clone();
+    desk.read_again();
+    desk.wait_until("the decision is open again", |s| {
+        s.loaded_decisions[&failure.id].open
+    });
+    desk.arm("rebind");
+    let chain = vec![
+        RunnerChangeView {
+            runner: yunta_domain::id::RunnerName::parse("builder").unwrap(),
+            from: Some("claude / opus".into()),
+            to: "zq / a runner the decision never showed".into(),
+        },
+        RunnerChangeView {
+            runner: yunta_domain::id::RunnerName::parse("reviewer").unwrap(),
+            from: Some("codex / gpt-5.3-codex".into()),
+            to: "zq / the second runner of the chain".into(),
+        },
+    ];
+    let granted = "zq granted the run 5 more node visits";
+    let answer = desk.daemon.resolved(chain, Some(granted.into()));
+    desk.confirm(answer);
+    assert_eq!(
+        desk.message(),
+        [
+            (
+                Said,
+                "applied runners.builder  claude / opus -> zq / a runner the decision never showed"
+                    .to_string()
+            ),
+            (
+                Said,
+                "applied runners.reviewer  codex / gpt-5.3-codex -> zq / the second runner of the chain"
+                    .to_string()
+            ),
+            (Said, granted.to_string()),
+        ]
+    );
+    let three_rows = f32::from(desk.bounds("decision-message").size.height);
+    assert!(
+        three_rows > 2.0 * one_row,
+        "three rows stand one under another, none cut: {three_rows} against {one_row} for one"
+    );
+
+    *desk.daemon.decision.lock().unwrap() = failure.clone();
+    desk.read_again();
+    desk.wait_until("the decision is open again", |s| {
+        s.loaded_decisions[&failure.id].open
+    });
+    desk.arm("retry");
+    let answer = desk.daemon.resolved(Vec::new(), None);
+    desk.confirm(answer);
+    let short = failure.run.short_id().to_string();
+    assert_eq!(
+        desk.message(),
+        [(Said, format!("Signed `retry as it was` on r/{short}"))]
+    );
+}
+
+/// The engine refused an answer: the window reads the decision again. When the fresh view still
+/// offers the option, its confirmation stays open with the engine's words at its field and what
+/// the person typed. When it withholds it, the confirmation closes and the words show on the
+/// decision's place beside the withheld button.
+///
+/// Reached by: `crates/protocol/src/methods.rs`, `crates/testkit/data/live_change_decisions.json`
+#[gpui::test]
+fn a_refused_resolution_reads_the_decision_again_and_keeps_only_an_offer_that_holds(
+    cx: &mut TestAppContext,
+) {
+    use yunta_desktop::views::diff_and_plan::PlaceLineKind::Refused;
+    use yunta_protocol::error::ErrorCode;
+
+    let cap = live_change_view("cap");
+    let mut desk = LiveChangeDesk::open(cx, cap.clone());
+    let reads = |desk: &LiveChangeDesk| desk.daemon.sent(Method::DecisionGet).len();
+    let refused = |words: &str| -> Result<Value, ProtocolError> {
+        Err(ProtocolError::new(ErrorCode::Refused, None, words))
+    };
+
+    desk.arm("grant");
+    desk.type_into_field("lots");
+    let before = reads(&desk);
+    desk.confirm(refused("zq cannot read `lots` as a wall time"));
+    desk.settle();
+    assert_eq!(
+        reads(&desk),
+        before + 1,
+        "a refusal reads the decision again"
+    );
+    let back = desk.armed().expect("an offer that still holds stays armed");
+    assert_eq!(
+        back.refusal.as_deref(),
+        Some("zq cannot read `lots` as a wall time")
+    );
+    assert_eq!(desk.field_text(), "lots", "the field keeps what was typed");
+    assert!(desk.message().is_empty());
+
+    // The cap was raised from another screen meanwhile: the fresh view withholds `grant`.
+    let reason = "zq the run already has room under its cap";
+    let mut withheld = cap.clone();
+    withheld.menu[0].offered = false;
+    withheld.menu[0].not_offered_reason = Some(reason.into());
+    *desk.daemon.decision.lock().unwrap() = withheld;
+    desk.type_into_field("10m");
+    desk.confirm(refused("zq nothing to grant"));
+    desk.wait_until("the fresh decision withholds grant", |s| {
+        !s.loaded_decisions[&cap.id].menu[0].offered
+    });
+    assert!(
+        desk.armed().is_none(),
+        "a withheld option's confirmation closes"
+    );
+    assert_eq!(
+        desk.message(),
+        [(Refused, "zq nothing to grant".to_string())]
+    );
+    assert!(desk
+        .place()
+        .iter()
+        .any(|line| line.text == format!("grant this node 7m 30s more ({reason})")));
+    desk.bounds("decision-message");
+}
+
+/// No event tells a screen that a person edited a file: the window reads the decision it shows
+/// again when it regains focus, and paints the change. Pressing a withheld option says why and
+/// reads the decision once; the fresh decision opens the confirmation when it offers the option.
+///
+/// Reached by: `crates/protocol/src/views.rs`, `crates/testkit/data/live_change_decisions.json`
+#[gpui::test]
+fn the_window_reads_the_decision_again_on_activation_and_on_a_withheld_press(
+    cx: &mut TestAppContext,
+) {
+    use yunta_desktop::views::diff_and_plan::PlaceLineKind::Refused;
+    use yunta_desktop::workspace::ConnectionState;
+
+    let offered = live_change_view("failure");
+    let reason = "zq runners.builder still names claude / opus; edit it to apply another";
+    let mut withheld = offered.clone();
+    withheld.config_drift = None;
+    withheld.menu[1].offered = false;
+    withheld.menu[1].not_offered_reason = Some(reason.into());
+    let mut desk = LiveChangeDesk::open(cx, withheld.clone());
+    let reads = |desk: &LiveChangeDesk| desk.daemon.sent(Method::DecisionGet).len();
+
+    // The person edits the configuration in another window and comes back.
+    *desk.daemon.decision.lock().unwrap() = offered.clone();
+    desk.cx.deactivate_window();
+    let before = reads(&desk);
+    desk.cx
+        .update_window(desk.main.into(), |_, window, _| window.activate_window())
+        .unwrap();
+    desk.wait_until("the change is read", |s| {
+        s.loaded_decisions[&offered.id].config_drift.is_some()
+    });
+    assert_eq!(reads(&desk), before + 1, "one read per activation");
+    let lines = live_change_lines("failure", "lines");
+    let rows: Vec<String> = desk.place().into_iter().map(|line| line.text).collect();
+    for line in &lines[1..4] {
+        assert!(
+            rows.iter().any(|row| row.contains(line.as_str())),
+            "{line:?}: {rows:#?}"
+        );
+    }
+    desk.bounds("decision-config-drift");
+
+    // Offline, a window that regains focus reads nothing.
+    desk.store.update(&mut desk.cx, |s, _| {
+        s.connection_state = ConnectionState::Disconnected("daemon stopped".into());
+    });
+    desk.cx.deactivate_window();
+    let before = reads(&desk);
+    desk.cx
+        .update_window(desk.main.into(), |_, window, _| window.activate_window())
+        .unwrap();
+    desk.settle();
+    assert_eq!(reads(&desk), before, "offline, nothing is read");
+    desk.store.update(&mut desk.cx, |s, _| {
+        s.connection_state = ConnectionState::Connected;
+    });
+
+    // Back to withheld; a press on it reads once and arms when the fresh view offers it.
+    *desk.daemon.decision.lock().unwrap() = withheld.clone();
+    desk.read_again();
+    desk.wait_until("the decision withholds rebind again", |s| {
+        !s.loaded_decisions[&offered.id].menu[1].offered
+    });
+    *desk.daemon.decision.lock().unwrap() = offered.clone();
+    let before = reads(&desk);
+    desk.press("rebind");
+    assert_eq!(
+        desk.message(),
+        [(Refused, reason.to_string())],
+        "the press says why"
+    );
+    desk.wait_until("the fresh decision arms rebind", |s| {
+        s.armed_confirmation
+            .as_ref()
+            .is_some_and(|a| a.option.as_str() == "rebind")
+    });
+    assert_eq!(reads(&desk), before + 1, "one read per press");
+    assert_eq!(
+        desk.armed().unwrap().label.as_deref(),
+        Some("apply the new runner from here")
+    );
+    assert!(
+        desk.message().is_empty(),
+        "the reason goes once the option opens"
+    );
+
+    // Still withheld when read again: the reason shows again and nothing arms.
+    desk.store
+        .update(&mut desk.cx, |s, _| s.disarm_confirmation());
+    *desk.daemon.decision.lock().unwrap() = withheld.clone();
+    desk.read_again();
+    desk.wait_until("the decision withholds rebind again", |s| {
+        !s.loaded_decisions[&offered.id].menu[1].offered
+    });
+    let before = reads(&desk);
+    desk.press("rebind");
+    desk.store
+        .update(&mut desk.cx, |s, _| s.decision_message = None);
+    desk.wait_until("the read is back", |s| s.asked_withheld.is_none());
+    assert_eq!(reads(&desk), before + 1, "one read per press");
+    assert!(desk.armed().is_none());
+    assert_eq!(desk.message(), [(Refused, reason.to_string())]);
+
+    // A press, then another option opened before the read is back: the read opens nothing
+    // over the confirmation the person chose since.
+    *desk.daemon.decision.lock().unwrap() = offered.clone();
+    desk.press("rebind");
+    desk.arm("retry");
+    desk.wait_until("the read is back", |s| s.asked_withheld.is_none());
+    assert!(
+        desk.armed()
+            .is_none_or(|armed| armed.option.as_str() != "rebind"),
+        "the earlier press opens nothing: {:?}",
+        desk.armed().map(|armed| armed.option)
+    );
+    desk.store
+        .update(&mut desk.cx, |s, _| s.disarm_confirmation());
+    *desk.daemon.decision.lock().unwrap() = withheld.clone();
+    desk.read_again();
+    desk.wait_until("the decision withholds rebind again", |s| {
+        !s.loaded_decisions[&offered.id].menu[1].offered
+    });
+
+    // Torn off into its own window, the decision is read again when that window regains focus;
+    // the main window no longer shows it and reads nothing.
+    let (store, connection) = (desk.store.clone(), desk.connection.clone());
+    desk.cx.update(|_, cx| {
+        execute_canonical_tear_off(None, WindowOrigin::Main, &store, &connection, cx);
+    });
+    desk.cx.run_until_parked();
+    let torn_off = desk.store.read_with(&desk.cx, |s, _| {
+        s.torn_off_tabs
+            .values()
+            .find_map(|torn| torn.window_handle)
+            .expect("the decision tears off into its own window")
+    });
+    *desk.daemon.decision.lock().unwrap() = offered.clone();
+    desk.cx.deactivate_window();
+    let before = reads(&desk);
+    desk.cx
+        .update_window(desk.main.into(), |_, window, _| window.activate_window())
+        .unwrap();
+    desk.settle();
+    assert_eq!(
+        reads(&desk),
+        before,
+        "the main window no longer shows the decision"
+    );
+    desk.cx
+        .update_window(torn_off, |_, window, _| window.activate_window())
+        .unwrap();
+    desk.wait_until("the torn-off window reads the change", |s| {
+        s.loaded_decisions[&offered.id].menu[1].offered
+    });
+    assert_eq!(reads(&desk), before + 1, "one read per activation");
+}
+
+/// A torn-off decision says its messages in its own window: a press on a withheld option says
+/// why there, an answer confirmed there says what the engine applied there, and a refusal that
+/// arrives after its confirmation closed shows there too. The main window's status bar, out of
+/// sight behind it, says none of them.
+///
+/// Reached by: `crates/render/src/plan.rs`, `crates/testkit/data/live_change_decisions.json`
+#[gpui::test]
+fn a_torn_off_decision_says_its_messages_in_its_own_window(cx: &mut TestAppContext) {
+    use yunta_desktop::views::diff_and_plan::PlaceLineKind::{Refused, Said};
+    use yunta_protocol::error::ErrorCode;
+
+    let offered = live_change_view("failure");
+    let reason = "zq runners.builder still names claude / opus; edit it to apply another";
+    let mut withheld = offered.clone();
+    withheld.config_drift = None;
+    withheld.menu[1].offered = false;
+    withheld.menu[1].not_offered_reason = Some(reason.into());
+    let mut desk = LiveChangeDesk::open(cx, withheld.clone());
+    let (store, connection) = (desk.store.clone(), desk.connection.clone());
+    desk.cx.update(|_, cx| {
+        execute_canonical_tear_off(None, WindowOrigin::Main, &store, &connection, cx);
+    });
+    desk.cx.run_until_parked();
+    let (tear_off_id, torn_off) = desk.store.read_with(&desk.cx, |s, _| {
+        s.torn_off_tabs
+            .iter()
+            .find_map(|(id, torn)| torn.window_handle.map(|handle| (*id, handle)))
+            .expect("the decision tears off into its own window")
+    });
+    let torn = WindowOrigin::TearOff(tear_off_id);
+    let mut torn_cx = VisualTestContext::from_window(torn_off, cx);
+    let mut says_in_torn_window = |label: &str| {
+        torn_cx.run_until_parked();
+        assert!(
+            torn_cx.debug_bounds("decision-message").is_some(),
+            "the torn-off window says {label}"
+        );
+    };
+    let off_the_status_bar = |desk: &LiveChangeDesk, words: &str| {
+        assert!(
+            !desk.notice().is_some_and(|notice| notice.contains(words)),
+            "the main window's status bar says {words:?}"
+        );
+    };
+
+    // A press on the withheld button of the torn-off window.
+    let mut press_cx = VisualTestContext::from_window(torn_off, cx);
+    press_cx.run_until_parked();
+    let rebind = press_cx
+        .debug_bounds("decision-option-rebind")
+        .expect("the torn-off window paints the decision's buttons");
+    press_cx.simulate_click(rebind.center(), gpui::Modifiers::none());
+    desk.wait_until("the read is back", |s| s.asked_withheld.is_none());
+    assert_eq!(desk.message(), [(Refused, reason.to_string())]);
+    says_in_torn_window("why the option is withheld");
+    off_the_status_bar(&desk, reason);
+
+    // An answer confirmed in the torn-off window.
+    *desk.daemon.decision.lock().unwrap() = offered.clone();
+    desk.read_again();
+    desk.wait_until("the decision offers rebind", |s| {
+        s.loaded_decisions[&offered.id].menu[1].offered
+    });
+    desk.arm_in(torn, "rebind");
+    let shown = offered.config_drift.clone().unwrap().runners;
+    let answer = desk.daemon.resolved(shown, None);
+    desk.send_armed(answer, false);
+    let applied = live_change_lines("failure", "after_rebind");
+    let said: Vec<_> = applied.iter().map(|line| (Said, line.clone())).collect();
+    assert_eq!(desk.message(), said);
+    says_in_torn_window("what the engine applied");
+    off_the_status_bar(&desk, &applied[0]);
+
+    // A refusal that arrives after the person closed the confirmation in the torn-off window.
+    *desk.daemon.decision.lock().unwrap() = offered.clone();
+    desk.read_again();
+    desk.wait_until("the decision is open again", |s| {
+        s.loaded_decisions[&offered.id].open
+    });
+    desk.arm_in(torn, "rebind");
+    let words = "zq the organization forbids provider antigravity";
+    let refusal = ProtocolError::new(ErrorCode::Refused, Some("runner_forbidden"), words);
+    desk.send_armed(Err(refusal), true);
+    assert_eq!(desk.message(), [(Refused, words.to_string())]);
+    says_in_torn_window("the late refusal");
+    off_the_status_bar(&desk, words);
+}
+
+/// A read asked while another read of the same decision is in flight is owed, never dropped:
+/// the read in flight may carry what the daemon held before the ask, so the window reads once
+/// more when it lands.
+#[gpui::test]
+fn a_read_asked_while_another_is_in_flight_runs_once_it_lands(cx: &mut TestAppContext) {
+    let mut desk = LiveChangeDesk::open(cx, live_change_view("failure"));
+    let reads = |desk: &LiveChangeDesk| desk.daemon.sent(Method::DecisionGet).len();
+    desk.settle();
+    let before = reads(&desk);
+
+    desk.read_again();
+    desk.read_again();
+    // Two round trips: the read in flight lands, then the one it owes runs.
+    desk.settle();
+    desk.settle();
+    assert_eq!(
+        reads(&desk),
+        before + 2,
+        "the read in flight, then the one asked while it was"
+    );
+
+    desk.read_again();
+    desk.settle();
+    assert_eq!(reads(&desk), before + 3, "a read asked alone runs once");
+}
+
+/// Every line about an option names it as the view does: a withheld option with no reason,
+/// and the line a preview daemon says when it signs an answer, read as the option's label.
+///
+/// Reached by: `crates/render/src/plan.rs`, `crates/testkit/data/live_change_decisions.json`
+#[gpui::test]
+fn an_option_reads_as_its_label_in_every_line_about_it(cx: &mut TestAppContext) {
+    let offered = live_change_view("failure");
+    let mut unexplained = offered.clone();
+    unexplained.menu[1].offered = false;
+    unexplained.menu[1].not_offered_reason = None;
+    let mut desk = LiveChangeDesk::open(cx, unexplained);
+    let (run_id, decision_id) = (desk.run_id.clone(), desk.decision_id.clone());
+    let rebind = OptionId::parse("rebind").unwrap();
+    desk.store.update(&mut desk.cx, |s, cx| {
+        s.arm_confirmation(
+            run_id,
+            decision_id,
+            rebind,
+            WindowOrigin::Main,
+            Instant::now(),
+        );
+        cx.notify();
+    });
+    desk.cx.run_until_parked();
+    let said = desk.said_anywhere();
+    assert!(
+        said.contains(
+            &"Option `apply the new runner from here` is not currently offered.".to_string()
+        ),
+        "{said:?}"
+    );
+
+    *desk.daemon.decision.lock().unwrap() = offered.clone();
+    desk.read_again();
+    desk.wait_until("the decision offers rebind", |s| {
+        s.loaded_decisions[&offered.id].menu[1].offered
+    });
+    desk.store
+        .update(&mut desk.cx, |s, _| s.active_daemon.is_preview = true);
+    desk.arm("rebind");
+    let sheet = desk
+        .main
+        .read_with(&desk.cx, |win, _| win.confirmation.clone())
+        .unwrap();
+    sheet.update(&mut desk.cx, |sh, cx| {
+        sh.try_submit(true, false, cx)
+            .expect("the confirmation passes every gate");
+    });
+    desk.cx.run_until_parked();
+    let short = offered.run.short_id().to_string();
+    let said = desk.said_anywhere();
+    assert!(
+        said.contains(&format!(
+            "Signed `apply the new runner from here` on r/{short}"
+        )),
+        "{said:?}"
+    );
 }

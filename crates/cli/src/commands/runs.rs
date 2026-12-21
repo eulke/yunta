@@ -16,7 +16,7 @@ use yunta_protocol::methods::Method;
 use yunta_protocol::views::{DecisionSummaryView, DecisionView, Page, PreflightReport, RunView};
 
 use super::{parse_note_address, preflight_exit_code, CliOutput, CommandCtx};
-use crate::cli::{AskArg, CapArg, DecideArgs, EventsAction, EventsArgs, RunArgs};
+use crate::cli::{AskArg, DecideArgs, EventsAction, EventsArgs, RunArgs};
 
 /// Fallback polling cadence when the active transport does not support push subscriptions.
 const FOLLOW_POLL_INTERVAL_MS: u64 = 150;
@@ -474,8 +474,8 @@ pub(super) async fn handle_say(
 pub(super) async fn handle_resume(
     ctx: &CommandCtx<'_>,
     run: String,
-    grant: Option<u64>,
-    cap: CapArg,
+    grant: Option<String>,
+    cap: yunta_domain::event::CapKind,
     runner: Option<String>,
 ) -> CliOutput {
     // Validate `--runner` up front so an invalid runner name never commits a
@@ -493,7 +493,7 @@ pub(super) async fn handle_resume(
         if let Err(err) = ctx
             .invoke(
                 Method::RunGrant,
-                json!({ "run_id": run, "cap": cap.as_str(), "amount": amount }),
+                json!({ "run_id": run, "cap": cap, "amount": amount }),
             )
             .await
         {
@@ -1288,6 +1288,7 @@ mod tests {
             resolved_option: None,
             resolved_text: None,
             launch_issues: Vec::new(),
+            config_drift: None,
         }
     }
 

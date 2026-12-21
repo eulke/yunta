@@ -218,8 +218,12 @@ pub enum SessionFailureCause {
     },
     /// Child produced no output until watchdog idle timeout.
     Silent,
-    /// Child exceeded a watchdog resource limit (`wall_time`, `memory`, or `processes`).
-    CapExceeded { cap: String, used: u64, limit: u64 },
+    /// The session went over one of its limits; `used` and `limit` are in that cap's unit.
+    CapExceeded {
+        cap: yunta_domain::event::CapKind,
+        used: u64,
+        limit: u64,
+    },
 }
 
 /// Terminal outcome of a closed session.
@@ -553,7 +557,7 @@ pub fn watchdog_violation_to_cause(violation: WatchdogViolation) -> SessionFailu
             elapsed_ms,
             limit_ms,
         } => SessionFailureCause::CapExceeded {
-            cap: "wall_time".to_string(),
+            cap: yunta_domain::event::CapKind::WallTime,
             used: elapsed_ms,
             limit: limit_ms,
         },
@@ -561,12 +565,12 @@ pub fn watchdog_violation_to_cause(violation: WatchdogViolation) -> SessionFailu
             rss_bytes,
             limit_bytes,
         } => SessionFailureCause::CapExceeded {
-            cap: "memory".to_string(),
+            cap: yunta_domain::event::CapKind::Memory,
             used: rss_bytes,
             limit: limit_bytes,
         },
         WatchdogViolation::ProcessesExceeded { count, limit } => SessionFailureCause::CapExceeded {
-            cap: "processes".to_string(),
+            cap: yunta_domain::event::CapKind::Processes,
             used: u64::from(count),
             limit: u64::from(limit),
         },

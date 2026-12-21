@@ -7,7 +7,8 @@ use surco_tokens::Tone;
 use yunta_domain::config::Config;
 use yunta_domain::event::Event;
 use yunta_protocol::methods::{
-    readiness_verdict, RunDeleteResult, RunPruneResult, WorkflowSaveResult,
+    readiness_verdict, DecisionResolveResult, RunDeleteResult, RunGrantResult, RunPruneResult,
+    WorkflowSaveResult,
 };
 use yunta_protocol::views::{
     ConfigSourceView, DaemonStatusView, DecisionSummaryView, MigrationPlanView,
@@ -22,8 +23,10 @@ use crate::blocks::{
     kv_block, kv_code, note, problem_callout, prose, ribbon_doc, section, section_toned,
     table_block, titled_doc,
 };
+use crate::plan::applied_lines;
 use crate::views::{
     daemon_notice_blocks, daemon_status_rows, decision_kind_label, node_status_tone,
+    render_run_status,
 };
 
 /// Renders registered projects (`yunta project list`).
@@ -59,6 +62,35 @@ pub fn render_workflow_save(res: &WorkflowSaveResult) -> Document {
         kv("layer", workflow_place_label(&res.place)),
         kv_code("revision", &res.revision),
     ]))
+}
+
+/// Renders `run.grant` result (`yunta grant`): what the grant raised, in the words the engine
+/// wrote for it.
+#[must_use]
+pub fn render_run_grant(res: &RunGrantResult) -> Document {
+    headline_doc(
+        Tone::Success,
+        Some(IconKind::Check),
+        "Cap granted",
+        res.run.id.short_id(),
+    )
+    .with(prose(&res.granted))
+}
+
+/// Renders `decision.resolve` result (`yunta decide`): the run, with what the answer applied
+/// right under its header and before its details, each runner `rebind` applied
+/// (`applied runners.builder  claude / opus -> codex / gpt-5.3-codex`) and what `grant` raised.
+#[must_use]
+pub fn render_decision_resolve(res: &DecisionResolveResult) -> Document {
+    let mut doc = render_run_status(&res.run);
+    let applied = applied_lines(res).into_iter().map(prose);
+    let header = doc
+        .blocks
+        .iter()
+        .take_while(|block| matches!(block, Block::BadgeRow { .. }))
+        .count();
+    doc.blocks.splice(header..header, applied);
+    doc
 }
 
 /// Renders `run.delete` result (`yunta delete`).

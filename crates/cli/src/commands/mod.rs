@@ -707,12 +707,20 @@ pub async fn execute_parsed(
             cap,
             runner,
         } => runs::handle_resume(&ctx, run, grant, cap, runner).await,
-        Command::Grant { run, amount, cap } => {
-            ctx.exec(
-                Method::RunGrant,
-                json!({ "run_id": run, "cap": cap.as_str(), "amount": amount }),
-            )
-            .await
+        Command::Grant {
+            run,
+            amount,
+            cap,
+            node,
+        } => {
+            let mut params = serde_json::Map::new();
+            params.insert("run_id".into(), json!(run));
+            params.insert("cap".into(), json!(cap));
+            params.insert("amount".into(), json!(amount));
+            if let Some(node) = node {
+                params.insert("node".into(), json!(node));
+            }
+            ctx.exec(Method::RunGrant, Value::Object(params)).await
         }
         Command::Close { run } => ctx.exec(Method::RunClose, json!({ "run_id": run })).await,
         Command::Delete { run, force } => {
@@ -1108,7 +1116,21 @@ fn format_tsv_output(method: Method, val: &Value) -> Option<String> {
         | Method::RunClose
         | Method::RunSync
         | Method::DecisionResolve => {
-            let run = serde_json::from_value::<yunta_protocol::views::RunView>(val.clone()).ok()?;
+            let run = match method {
+                Method::RunGrant => {
+                    serde_json::from_value::<yunta_protocol::methods::RunGrantResult>(val.clone())
+                        .ok()?
+                        .run
+                }
+                Method::DecisionResolve => {
+                    serde_json::from_value::<yunta_protocol::methods::DecisionResolveResult>(
+                        val.clone(),
+                    )
+                    .ok()?
+                    .run
+                }
+                _ => serde_json::from_value::<yunta_protocol::views::RunView>(val.clone()).ok()?,
+            };
             let status = yunta_render::views::run_status_label(run.status).to_string();
             let req = run.request.as_deref().unwrap_or("");
             Some(tsv_line(&[

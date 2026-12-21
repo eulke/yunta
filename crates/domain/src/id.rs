@@ -43,6 +43,15 @@ pub enum IdError {
         /// Human-readable reason the input was rejected.
         reason: &'static str,
     },
+    /// The value follows its grammar but is larger than its type holds. Not `Invalid`: the
+    /// text is well formed, so a caller can say the amount is too large instead of malformed.
+    #[error("invalid {kind} `{value}`: larger than the most it holds")]
+    TooLarge {
+        /// Type name of the value.
+        kind: &'static str,
+        /// Rejected input string.
+        value: String,
+    },
 }
 
 fn validate_kebab_id(kind: &'static str, raw: &str, allow_reserved: bool) -> Result<(), IdError> {
@@ -1271,11 +1280,11 @@ impl Timestamp {
 pub struct DurationSpec(pub u64);
 
 /// Seconds per minute for whole-second duration conversion.
-const SECS_PER_MINUTE: u64 = 60;
+pub(crate) const SECS_PER_MINUTE: u64 = 60;
 /// Seconds per hour for whole-second duration conversion.
-const SECS_PER_HOUR: u64 = 3_600;
+pub(crate) const SECS_PER_HOUR: u64 = 3_600;
 /// Seconds per fixed 24-hour day for whole-second duration conversion.
-const SECS_PER_DAY: u64 = 86_400;
+pub(crate) const SECS_PER_DAY: u64 = 86_400;
 
 impl DurationSpec {
     /// Parses a non-negative whole-second duration string such as `30s`, `10m`,
@@ -1311,10 +1320,9 @@ impl DurationSpec {
                     reason: "must be a non-negative duration with unit suffix (`s`, `m`, `h`, `d`)",
                 });
             }
-            let amount: u64 = s[num_start..i].parse().map_err(|_| IdError::Invalid {
+            let amount: u64 = s[num_start..i].parse().map_err(|_| IdError::TooLarge {
                 kind: "DurationSpec",
                 value: raw.to_string(),
-                reason: "duration exceeds maximum supported seconds",
             })?;
             while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
                 i += 1;
@@ -1353,17 +1361,15 @@ impl DurationSpec {
                     });
                 }
             };
-            let part_secs = amount.checked_mul(mult).ok_or_else(|| IdError::Invalid {
+            let part_secs = amount.checked_mul(mult).ok_or_else(|| IdError::TooLarge {
                 kind: "DurationSpec",
                 value: raw.to_string(),
-                reason: "duration exceeds maximum supported seconds",
             })?;
             total = total
                 .checked_add(part_secs)
-                .ok_or_else(|| IdError::Invalid {
+                .ok_or_else(|| IdError::TooLarge {
                     kind: "DurationSpec",
                     value: raw.to_string(),
-                    reason: "duration exceeds maximum supported seconds",
                 })?;
             saw_part = true;
         }
@@ -1418,10 +1424,9 @@ impl ByteSize {
                 .unwrap_or(s)
                 .trim();
             if num_part.parse::<u64>().ok() != Some(u64::MAX) {
-                return Err(IdError::Invalid {
+                return Err(IdError::TooLarge {
                     kind: "ByteSize",
                     value: raw.to_string(),
-                    reason: "byte size overflows u64",
                 });
             }
         }

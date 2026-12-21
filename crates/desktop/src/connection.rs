@@ -29,14 +29,14 @@ use yunta_domain::metrics::MetricsSummaryView;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
     AckResult, ConfigGetParams, ConfigSaveParams, DecisionGetParams, DecisionMarkOpenedParams,
-    DecisionNoteParams, DecisionResolveParams, InitiativeIdParams, InitiativeListResult,
-    KnowledgeSearchParams, KnowledgeSearchResult, KnowledgeSourcesResult, KnowledgeSyncParams,
-    LearningDismissParams, LearningProposalsResult, MergeQueueEvictParams, MergeQueueItemIdParams,
-    MergeQueueStatusParams, MergeQueueStatusView, Method, PackParams, PolicyStatusView,
-    PreflightMode, ProjectInitParams, ProjectParams, ProviderProbeParams, ProviderProbeResult,
-    Role, RunActionParams, RunDeleteParams, RunDeleteResult, RunIdParams, RunListParams,
-    RunPreflightParams, RunRequest, RunResumeParams, SessionMessageParams, WorkflowCheckParams,
-    WorkflowGetParams, WorkflowSaveParams, WorkflowSaveResult,
+    DecisionNoteParams, DecisionResolveParams, DecisionResolveResult, InitiativeIdParams,
+    InitiativeListResult, KnowledgeSearchParams, KnowledgeSearchResult, KnowledgeSourcesResult,
+    KnowledgeSyncParams, LearningDismissParams, LearningProposalsResult, MergeQueueEvictParams,
+    MergeQueueItemIdParams, MergeQueueStatusParams, MergeQueueStatusView, Method, PackParams,
+    PolicyStatusView, PreflightMode, ProjectInitParams, ProjectParams, ProviderProbeParams,
+    ProviderProbeResult, Role, RunActionParams, RunDeleteParams, RunDeleteResult, RunIdParams,
+    RunListParams, RunPreflightParams, RunRequest, RunResumeParams, SessionMessageParams,
+    WorkflowCheckParams, WorkflowGetParams, WorkflowSaveParams, WorkflowSaveResult,
 };
 use yunta_protocol::rpc::RpcNotification;
 use yunta_protocol::views::{
@@ -46,11 +46,12 @@ use yunta_protocol::views::{
     ProviderModelCatalogView, ProviderStatusView, RemediationAction, RunView, RunViewSurface,
     SubscriptionEvent, WorkflowCheckView, WorkflowPlace, WorkflowSourceView, WorkflowSummaryView,
 };
+use yunta_render::plan::{applied_lines, option_label};
 
 use crate::workspace::{
     read_only_role_notice, ConfigScope, ConfigScopeEditorState, ConnectionState, DaemonOption,
-    DesktopStore, FactorySection, OperationalState, ProviderProbe, StatusNotice, TabKind,
-    WorkflowEditorState,
+    DecisionWords, DesktopStore, FactorySection, OperationalState, ProviderProbe, StatusNotice,
+    TabKind, WindowOrigin, WorkflowEditorState,
 };
 #[cfg(unix)]
 use crate::workspace::{FocusedPane, TerminalLaunchRequest};
@@ -2096,8 +2097,9 @@ impl DaemonConnection {
         });
     }
 
-    /// Loads the full [`DecisionView`] for `(run_id, decision_id)` from the daemon,
-    /// re-fetching if a newer run snapshot invalidates the decision while the RPC is in flight.
+    /// Loads the full [`DecisionView`] for `(run_id, decision_id)` from the daemon, reading once
+    /// more when it lands if a newer run snapshot invalidated the decision, or the decision was
+    /// asked for again, while the RPC was in flight.
     pub fn load_decision(&self, run_id: RunId, decision_id: DecisionId, cx: &mut Context<Self>) {
         let req_inval_seq = {
             let s = self.store.read(cx);
@@ -2106,10 +2108,14 @@ impl DaemonConnection {
             }
             s.decision_invalidation_seq(&decision_id)
         };
-        if let Ok(mut in_flight) = self.loading_decisions.lock() {
-            if !in_flight.insert(decision_id.clone()) {
-                return;
-            }
+        let asked_in_flight = self
+            .loading_decisions
+            .lock()
+            .is_ok_and(|mut in_flight| !in_flight.insert(decision_id.clone()));
+        if asked_in_flight {
+            self.store
+                .update(cx, |s, _| s.owe_decision_read(&decision_id));
+            return;
         }
         let transport = Arc::clone(&self.transport);
         let runtime = self.runtime.clone();
@@ -2164,12 +2170,13 @@ impl DaemonConnection {
                             }
                         }
                         Ok(Err(err)) => {
+                            s.forget_withheld_ask(&dec_key);
                             s.status_notice = Some(StatusNotice {
                                 message: err.to_string(),
                                 is_error: true,
                             });
                         }
-                        Err(_) => {}
+                        Err(_) => s.forget_withheld_ask(&dec_key),
                     }
                     cx.notify();
                 });
@@ -2182,6 +2189,16 @@ impl DaemonConnection {
             });
         })
         .detach();
+    }
+
+    /// Reads again every open decision `origin` shows. A window calls it when it regains focus:
+    /// what a decision offers can change while it waits (a person edits the configuration
+    /// `rebind` applies in another window) and no event says so.
+    pub fn read_shown_decisions_again(&self, origin: WindowOrigin, cx: &mut Context<Self>) {
+        let shown = self.store.read(cx).open_decisions_shown_in(origin);
+        for (run_id, decision_id) in shown {
+            self.load_decision(run_id, decision_id, cx);
+        }
     }
 
     fn reject_if_switching(&self, action: &str, cx: &mut Context<Self>) -> bool {
@@ -2577,7 +2594,11 @@ impl DaemonConnection {
             self.store.update(cx, |s, cx| {
                 s.disarm_confirmation();
                 s.open_decisions.remove(&run_id);
+                let mut words = option.to_string();
                 if let Some(dec) = s.loaded_decisions.get_mut(&decision_id) {
+                    if let Some(entry) = dec.menu.iter().find(|entry| entry.option == option) {
+                        words = option_label(entry).to_string();
+                    }
                     dec.open = false;
                     dec.resolved_option = Some(option.clone());
                 }
@@ -2590,10 +2611,13 @@ impl DaemonConnection {
                         }
                     }
                 }
-                s.status_notice = Some(StatusNotice {
-                    message: format!("Signed `{option}` on r/{}", run_id.short_id()),
-                    is_error: false,
-                });
+                s.say_about_decision(
+                    decision_id,
+                    DecisionWords::Said(vec![format!(
+                        "Signed `{words}` on r/{}",
+                        run_id.short_id()
+                    )]),
+                );
                 cx.notify();
             });
             return;
@@ -2606,9 +2630,9 @@ impl DaemonConnection {
         let store = self.store.clone();
         let opt_clone = option.clone();
         let dec_id_clone = decision_id.clone();
-        let opt_label = option.to_string();
+        let read_target = (run_id.clone(), decision_id.clone());
         let short = run_id.short_id().to_string();
-        cx.spawn(async move |_entity, cx| {
+        cx.spawn(async move |entity, cx| {
             let res = runtime
                 .spawn(async move {
                     transport
@@ -2636,35 +2660,58 @@ impl DaemonConnection {
                 return;
             }
             cx.update(|cx: &mut App| {
-                store.update(cx, |s, cx| {
-                    match res {
+                let refused = store.update(cx, |s, cx| {
+                    let refused = match res {
                         Ok(Ok(val)) => {
                             s.disarm_confirmation();
+                            let mut words = opt_clone.to_string();
                             if let Some(dec) = s.loaded_decisions.get_mut(&dec_id_clone) {
+                                if let Some(entry) =
+                                    dec.menu.iter().find(|entry| entry.option == opt_clone)
+                                {
+                                    words = option_label(entry).to_string();
+                                }
                                 dec.open = false;
                                 dec.resolved_option = Some(opt_clone);
                             }
-                            if let Ok(updated) = serde_json::from_value::<RunView>(val) {
-                                s.apply_existing_run_update(updated);
+                            let resolved =
+                                serde_json::from_value::<DecisionResolveResult>(val).ok();
+                            let mut applied =
+                                resolved.as_ref().map(applied_lines).unwrap_or_default();
+                            if let Some(resolved) = resolved {
+                                s.apply_existing_run_update(resolved.run);
                             }
-                            s.status_notice = Some(StatusNotice {
-                                message: format!("Signed `{opt_label}` on r/{short}"),
-                                is_error: false,
-                            });
+                            if applied.is_empty() {
+                                applied.push(format!("Signed `{words}` on r/{short}"));
+                            }
+                            s.say_about_decision(dec_id_clone, DecisionWords::Said(applied));
+                            false
                         }
                         Ok(Err(err)) => {
-                            s.cancel_submit_confirmation();
-                            s.status_notice = Some(StatusNotice {
-                                message: err.to_string(),
-                                is_error: true,
-                            });
+                            // The engine's refusal shows in the confirmation it refused, else on
+                            // the decision's place.
+                            if !s.refuse_submitted_confirmation(&dec_id_clone, err.fix.clone()) {
+                                s.say_about_decision(dec_id_clone, DecisionWords::Refused(err.fix));
+                            }
+                            true
                         }
                         Err(_) => {
                             s.cancel_submit_confirmation();
+                            false
                         }
-                    }
+                    };
                     cx.notify();
+                    refused
                 });
+                // What the engine refused may no longer be on offer: the confirmation stays open
+                // only while the fresh decision is the one it was opened against.
+                if refused {
+                    let (run_id, decision_id) = read_target;
+                    // best-effort: the connection is gone when its window closed meanwhile.
+                    let _ = entity.update(cx, |conn, cx| {
+                        conn.load_decision(run_id, decision_id, cx);
+                    });
+                }
             });
         })
         .detach();

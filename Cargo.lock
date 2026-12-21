@@ -7002,6 +7002,7 @@ dependencies = [
  "yunta-forge",
  "yunta-mcp",
  "yunta-protocol",
+ "yunta-providers",
  "yunta-render",
  "yunta-sandbox",
  "yunta-server",

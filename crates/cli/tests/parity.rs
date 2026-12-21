@@ -285,7 +285,9 @@ nodes:
             cli_decide.stderr
         );
         let cli_after_go: Value = serde_json::from_str(&cli_decide.stdout).unwrap();
-        let cli_pr_num = cli_after_go["pull_request"]["number"].as_u64().unwrap();
+        let cli_pr_num = cli_after_go["run"]["pull_request"]["number"]
+            .as_u64()
+            .unwrap();
         cli_forge
             .set_state(cli_pr_num, PullRequestState::Approved)
             .unwrap();
@@ -365,7 +367,9 @@ nodes:
                 }),
             )
             .await;
-        let mcp_pr_num = mcp_after_go["pull_request"]["number"].as_u64().unwrap();
+        let mcp_pr_num = mcp_after_go["run"]["pull_request"]["number"]
+            .as_u64()
+            .unwrap();
         mcp_forge
             .set_state(mcp_pr_num, PullRequestState::Approved)
             .unwrap();
@@ -807,8 +811,11 @@ nodes:
         let events1 = engine.events_for_run(&run_id).unwrap();
         let grants1: Vec<(CapKind, u64)> = events1
             .iter()
-            .filter_map(|ev| match ev.body {
-                EventBody::GrantRecorded { cap, amount } => Some((cap, amount)),
+            .filter_map(|ev| match &ev.body {
+                EventBody::GrantRecorded { cap, amount, node } => {
+                    assert_eq!(node, &None);
+                    Some((*cap, *amount))
+                }
                 _ => None,
             })
             .collect();
@@ -841,8 +848,8 @@ nodes:
         let events2 = engine.events_for_run(&run_id).unwrap();
         let grants2: Vec<(CapKind, u64)> = events2
             .iter()
-            .filter_map(|ev| match ev.body {
-                EventBody::GrantRecorded { cap, amount } => Some((cap, amount)),
+            .filter_map(|ev| match &ev.body {
+                EventBody::GrantRecorded { cap, amount, .. } => Some((*cap, *amount)),
                 _ => None,
             })
             .collect();
@@ -860,6 +867,52 @@ nodes:
             )
         });
         assert!(resumed_with_reviewer, "expected runner_override=reviewer");
+
+        // `yunta grant --node` raises one node's cap; the run's token budget takes no node, and
+        // the refusal names the cap that a node does take.
+        let node_grant = run_cli_with_transport(
+            &argv(&[
+                "grant",
+                &run_id_str,
+                "20000",
+                "--cap",
+                "session_tokens",
+                "--node",
+                "plan",
+            ]),
+            &tx,
+        )
+        .await;
+        assert_eq!(
+            node_grant.exit_code, 0,
+            "node grant failed: {}",
+            node_grant.stderr
+        );
+        let last = engine.events_for_run(&run_id).unwrap();
+        assert!(last.iter().any(|ev| matches!(
+            &ev.body,
+            EventBody::GrantRecorded { cap: CapKind::SessionTokens, amount: 20_000, node: Some(node) }
+                if node.as_str() == "plan"
+        )));
+        let refused = run_cli_with_transport(
+            &argv(&[
+                "grant",
+                &run_id_str,
+                "5",
+                "--cap",
+                "tokens",
+                "--node",
+                "plan",
+            ]),
+            &tx,
+        )
+        .await;
+        assert_ne!(refused.exit_code, 0);
+        assert!(
+            refused.stderr.contains("session_tokens"),
+            "the refusal names the cap a node takes: {}",
+            refused.stderr
+        );
 
         daemon.stop().await;
     }

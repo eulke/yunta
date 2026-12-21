@@ -2821,9 +2821,9 @@ impl Dispatcher {
                     eng.validate_grant_run(&p)?;
                     self.commit_delegated_approval_replay(replay.as_ref())?;
                 }
-                let run = eng.grant_run(&p, effective_actor)?;
-                self.publish_run_change(&run);
-                to_val(run)
+                let granted = eng.grant_run(&p, effective_actor)?;
+                self.publish_run_change(&granted.run);
+                to_val(granted)
             }
             "run.sync" => {
                 let p: RunIdParams = parse_params(params)?;
@@ -3119,7 +3119,9 @@ impl Dispatcher {
                     effective_actor.clone(),
                     &auth.groups,
                     replay.map(|r| r.replay_key),
+                    auth.remote,
                 )?;
+                let (rebound, granted) = eng.decision_applied(&p.run_id, &p.decision_id)?;
                 let mut run = eng.get_run(&p.run_id)?;
                 if continue_run {
                     let remote = auth.remote;
@@ -3153,7 +3155,11 @@ impl Dispatcher {
                 }
                 self.outbox.notify_deliveries();
                 self.publish_decisions_change(&run);
-                to_val(run)
+                to_val(yunta_protocol::methods::DecisionResolveResult {
+                    run,
+                    rebound,
+                    granted,
+                })
             }
             "session.steer" => {
                 let p: SessionMessageParams = parse_params(params)?;

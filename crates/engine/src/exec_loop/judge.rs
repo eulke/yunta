@@ -3568,7 +3568,7 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
     }
 }
 
-/// Helper to emit `RunStopped` cleanly on terminal session stops (`QuotaExhausted`, `Authentication`, `ProviderLimit`),
+/// Emits `RunStopped` on terminal session stops (`ProviderLimit`, a cap),
 /// releasing any in-memory tree lease lock while leaving the worktree intact on disk for `resume`.
 pub fn emit_run_stopped(
     engine: &Engine,

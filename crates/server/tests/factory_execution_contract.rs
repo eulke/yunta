@@ -1909,7 +1909,7 @@ async fn security_and_runtime_hardening_invariants_hold_end_to_end() {
         .await
         .unwrap();
     assert_eq!(
-        resolved["status"].as_str(),
+        resolved["run"]["status"].as_str(),
         Some("finished"),
         "decision.resolve must route to repo-b's Engine and finish the stage run"
     );

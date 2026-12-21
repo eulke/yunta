@@ -1710,8 +1710,6 @@ pub const fn stop_reason_label(reason: &StopReason) -> &'static str {
         StopReason::Person => "person",
         StopReason::Cap { .. } => "cap",
         StopReason::ProviderLimit { .. } => "provider limit",
-        StopReason::QuotaExhausted => "quota exhausted",
-        StopReason::Authentication => "authentication",
         StopReason::EngineFault { .. } => "engine fault",
     }
 }

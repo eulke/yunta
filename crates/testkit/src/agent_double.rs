@@ -56,8 +56,15 @@ pub enum ProtocolTestMode {
     /// Fail the first `fail_count` opened sessions with [`SessionFailureCause::QuotaExhausted`],
     /// then fulfill subsequent sessions cleanly (for testing cross-provider fallback handover).
     QuotaExhaustedFirst { fail_count: usize },
-    /// Fail every session with [`SessionFailureCause::QuotaExhausted`] (for testing exhausted fallback stop).
+    /// Fail every session with [`SessionFailureCause::QuotaExhausted`], as an account whose quota
+    /// is spent on every runner of the chain.
     AlwaysQuotaExhausted,
+    /// Fail every session opened for `provider` with `cause`, as that provider's account
+    /// refusing it, and fulfill every other provider's sessions like [`Self::AutoFulfill`].
+    RefusedBy {
+        provider: String,
+        cause: SessionFailureCause,
+    },
     /// Emit only `TurnEnded { stop_reason: StopReason::Error { message } }` (without a
     /// follow-up `Ended` event) for the first `fail_count` opened sessions, then fulfill
     /// subsequent sessions cleanly.
@@ -263,6 +270,15 @@ impl ProviderRuntime for ProtocolTestProvider {
                                     model: model.clone(),
                                 })
                                 .await;
+                        }
+                        ProtocolTestMode::RefusedBy { provider, cause }
+                            if *provider == spec.provider.declaration.id =>
+                        {
+                            // best-effort: notify receiver if test session is still open.
+                            let _ = events_tx
+                                .send(SessionEvent::Ended(SessionEnd::Failed(cause.clone())))
+                                .await;
+                            return;
                         }
                         ProtocolTestMode::AlwaysQuotaExhausted => {
                             // best-effort: notify receiver if test session is still open.

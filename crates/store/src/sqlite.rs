@@ -4893,6 +4893,7 @@ pub(crate) fn event_digests(body: &EventBody) -> Vec<&Digest> {
         | EventBody::RunResumed { .. }
         | EventBody::RunClosed
         | EventBody::GrantRecorded { .. }
+        | EventBody::RunnerRebound { .. }
         | EventBody::NodeFinished { .. }
         | EventBody::NodeRouted { .. }
         | EventBody::SessionOpened { .. }
@@ -5636,6 +5637,88 @@ mod tests {
                 & 0o777;
             assert_eq!(mode, 0o600, "SqliteStore::backup must enforce mode 0600");
         }
+    }
+
+    /// A store written when a run's snapshot keyed grants by cap name (projection version 1)
+    /// rebuilds its snapshots when it opens, so a run loads from its snapshot again instead of
+    /// replaying its whole log on every read.
+    #[test]
+    fn a_store_whose_snapshots_keyed_grants_by_cap_rebuilds_them_when_it_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("grants.db");
+        let run = RunId::from_parts(1_760_000_000_001, 9);
+        {
+            let store = SqliteStore::open(&db_path).unwrap();
+            let at = Timestamp::from_millis(1_760_000_000_000);
+            for (seq, body) in [
+                EventBody::RunCreated {
+                    project: ProjectId::example(),
+                    workflow: WorkflowName::parse("fragua").unwrap(),
+                    workflow_digest: Digest::of_bytes(b"wf"),
+                    config: Box::default(),
+                    base_sha: "abc".to_string(),
+                    inputs: BTreeMap::new(),
+                    given_gates: BTreeMap::new(),
+                    work_item_fingerprint: None,
+                    effective_level: None,
+                    spend_project: None,
+                    ask_always: false,
+                    runner_overrides: BTreeMap::new(),
+                    merge_repair_item_id: None,
+                    workflow_pack: None,
+                    workflow_pack_digest: None,
+                    project_config_blob: None,
+                    remote_caller: false,
+                },
+                EventBody::GrantRecorded {
+                    cap: yunta_domain::event::CapKind::SessionTokens,
+                    amount: 5,
+                    node: None,
+                },
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                store
+                    .append(&Event {
+                        run: run.clone(),
+                        seq: Seq::new(u64::try_from(seq).unwrap() + 1).unwrap(),
+                        at,
+                        actor: Actor::engine(),
+                        body,
+                    })
+                    .unwrap();
+            }
+            let state = store
+                .events_for_run(&run)
+                .unwrap()
+                .iter()
+                .fold(RunState::default(), fold);
+            let mut old = serde_json::to_value(&state).unwrap();
+            old["grants"] = serde_json::json!({ "session_tokens": 5 });
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute(
+                "INSERT INTO run_snapshots (run_id, seq, state_json, snapshot_version)
+                 VALUES (?1, 2, ?2, 1)
+                 ON CONFLICT(run_id) DO UPDATE SET
+                   seq = excluded.seq,
+                   state_json = excluded.state_json,
+                   snapshot_version = excluded.snapshot_version",
+                params![run.as_str(), old.to_string()],
+            )
+            .unwrap();
+            write_projection_version(&conn, 1).unwrap();
+        }
+
+        let reopened = SqliteStore::open(&db_path).unwrap();
+        let loaded = reopened
+            .load_run_snapshot(&run)
+            .unwrap()
+            .expect("the snapshot is rebuilt when the store opens");
+        assert_eq!(
+            loaded.granted(yunta_domain::event::CapKind::SessionTokens, None),
+            5
+        );
     }
 
     #[test]

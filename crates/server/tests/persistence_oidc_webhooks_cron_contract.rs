@@ -45,11 +45,11 @@ use yunta_engine::engine::{verify_sqlite_database_file, Engine};
 use yunta_forge::port::InMemoryForge;
 use yunta_protocol::error::ErrorCode;
 use yunta_protocol::methods::{
-    AckResult, AuditExportPage, AuditExportParams, DecisionResolveParams, EventsAckParams,
-    EventsSincePage, EventsSinceParams, PackParams, PolicySaveParams, PolicyStatusView,
-    ProjectParams, Role, RunRequest, ScheduleCatchup, ScheduleEntry, ScheduleFireParams,
-    ScheduleFireResult, ScheduleOverlap, ScheduleSetParams, TokenCreateParams, TokenPurpose,
-    TokenView, WebhookEntry, WebhookSetParams,
+    AckResult, AuditExportPage, AuditExportParams, DecisionResolveParams, DecisionResolveResult,
+    EventsAckParams, EventsSincePage, EventsSinceParams, PackParams, PolicySaveParams,
+    PolicyStatusView, ProjectParams, Role, RunRequest, ScheduleCatchup, ScheduleEntry,
+    ScheduleFireParams, ScheduleFireResult, ScheduleOverlap, ScheduleSetParams, TokenCreateParams,
+    TokenPurpose, TokenView, WebhookEntry, WebhookSetParams,
 };
 use yunta_protocol::rpc::{RpcId, RpcRequest};
 use yunta_protocol::views::{DaemonStatusView, Page, RunView};
@@ -499,7 +499,7 @@ async fn sqlite_persistence_survives_daemon_restart_including_no_self_approval_a
     assert_eq!(self_err.code, ErrorCode::Forbidden);
     assert_eq!(self_err.rule.as_deref(), Some("no_self_approval"));
 
-    let resolved: RunView = rpc_ok(
+    let resolved: RunView = rpc_ok::<DecisionResolveResult>(
         &restarted,
         &bob_approver,
         "decision.resolve",
@@ -513,7 +513,8 @@ async fn sqlite_persistence_survives_daemon_restart_including_no_self_approval_a
             expected_revision: None,
         }),
     )
-    .await;
+    .await
+    .run;
     assert_eq!(resolved.status, RunStatus::Finished);
 
     // Spend persisted across restart AND rolls over cleanly across UTC midnight and month boundary!
@@ -1622,7 +1623,7 @@ async fn cron_scheduler_yaml_catchup_and_overlap_queue_end_to_end() {
     // Resolve run1's gate -> run1 finishes -> next tick drains the queued slot and starts run2!
     let run1 = disp.engine().get_run(&run1_id).unwrap();
     let dec1 = run1.decisions.iter().find(|d| d.open).unwrap().id.clone();
-    let _: RunView = rpc_ok(
+    let _: DecisionResolveResult = rpc_ok(
         &disp,
         &admin,
         "decision.resolve",
@@ -2527,8 +2528,9 @@ limits:
         "run.grant",
         json!(RunGrantParams {
             run_id: acme_run.id.clone(),
-            cap: "tokens".into(),
-            amount: 10_000,
+            cap: yunta_domain::event::CapKind::Tokens,
+            amount: "10000".into(),
+            node: None,
             delegated_actor: None,
         }),
     )
@@ -2771,7 +2773,7 @@ async fn delegated_actor_rejects_non_bridge_roles_and_namespaces_replay_after_ma
     assert_eq!(gh_replay.code, ErrorCode::Conflict);
     assert_eq!(gh_replay.rule.as_deref(), Some("delegated_approval_replay"));
 
-    let _: RunView = rpc_ok(
+    let _: DecisionResolveResult = rpc_ok(
         &disp,
         &bridge_relay,
         "decision.resolve",

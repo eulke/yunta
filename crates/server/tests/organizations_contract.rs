@@ -26,9 +26,9 @@ use yunta_engine::engine::{Clock, Engine};
 use yunta_forge::port::{InMemoryForge, PullRequestState};
 use yunta_protocol::error::ErrorCode;
 use yunta_protocol::methods::{
-    AuditExportPage, AuditExportParams, DecisionResolveParams, DiagnoseBundle, DiagnoseParams,
-    EmptyParams, PolicySaveParams, PolicyStatusView, Role, RunIdParams, RunRequest,
-    TokenCreateParams, TokenPurpose,
+    AuditExportPage, AuditExportParams, DecisionResolveParams, DecisionResolveResult,
+    DiagnoseBundle, DiagnoseParams, EmptyParams, PolicySaveParams, PolicyStatusView, Role,
+    RunIdParams, RunRequest, TokenCreateParams, TokenPurpose,
 };
 use yunta_protocol::rpc::{RpcId, RpcRequest};
 use yunta_protocol::views::RunView;
@@ -287,7 +287,7 @@ async fn policy_model_refusal_remote_only_no_self_approval_verified_check_and_au
 
     // Bob (different actor) approves -> PR opens -> PR approved -> run.sync finishes and publishes `yunta/verified`!
     let after_bob: RunView = bob
-        .call(
+        .call::<_, DecisionResolveResult>(
             "decision.resolve",
             &DecisionResolveParams {
                 run_id: run.id.clone(),
@@ -300,7 +300,8 @@ async fn policy_model_refusal_remote_only_no_self_approval_verified_check_and_au
             },
         )
         .await
-        .unwrap();
+        .unwrap()
+        .run;
     let pr = after_bob.pull_request.expect("PR opened");
     forge
         .set_state(pr.number, PullRequestState::Approved)
@@ -318,7 +319,7 @@ async fn policy_model_refusal_remote_only_no_self_approval_verified_check_and_au
     assert_eq!(disp.policy().step_network_calls(), 0);
 
     let replayed: RunView = bob
-        .call(
+        .call::<_, DecisionResolveResult>(
             "decision.resolve",
             &DecisionResolveParams {
                 run_id: run.id.clone(),
@@ -331,7 +332,8 @@ async fn policy_model_refusal_remote_only_no_self_approval_verified_check_and_au
             },
         )
         .await
-        .unwrap();
+        .unwrap()
+        .run;
     assert_eq!(replayed.revision, finished.revision);
     let checks = forge.checks_for(pr.number);
     assert_eq!(checks.len(), 1, "expected yunta/verified check on PR");

@@ -1,6 +1,8 @@
 //! Real `Step::RunAgent` execution loop and core confined session driver:
 //! per-session proxy & 17-tool Unix server, live provider streaming, token cap
-//! enforcement, cross-provider `quota_exhausted` handover, and closing judgment.
+//! enforcement, handover down the runner chain when an account refuses the session (its quota
+//! exhausted or its credential refused), and closing judgment. When every runner of the chain
+//! was refused, the visit fails with the last refusal and its failure decision asks the person.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
@@ -14,7 +16,7 @@ use yunta_domain::check::CheckedWorkflow;
 use yunta_domain::config::{AskPolicy, Config, LoadsPolicy};
 use yunta_domain::document::{DocumentKind, SpecDocument, TaskItem, TasksDocument};
 use yunta_domain::event::{
-    Actor, Event, EventBody, Failure, SessionFailureCause as DomainSessionFailureCause,
+    Actor, CapKind, Event, EventBody, Failure, SessionFailureCause as DomainSessionFailureCause,
     StopReason as RunStopReason,
 };
 use yunta_domain::fold::RunState;
@@ -386,10 +388,11 @@ pub async fn execute_run_agent(
             return Ok(false);
         }
     };
-    let node_timeout = wf_node
-        .common
-        .timeout
-        .map(|d| Duration::from_secs(d.0.max(1)));
+    let node_timeout = super::budget::node_deadline(
+        state,
+        &super::budget::frame_node(&node),
+        wf_node.common.timeout,
+    );
     let node_ask = if agent_node.ask == Some(yunta_domain::config::AskPolicy::Always)
         || checked.workflow.defaults.ask == Some(yunta_domain::config::AskPolicy::Always)
         || state.config.default_ask == yunta_domain::config::AskPolicy::Always
@@ -627,8 +630,8 @@ pub async fn execute_run_agent(
             })?,
         );
         let mut reports = BTreeMap::new();
-        // A completed visit consumes its reports. A quota stop or an interrupted
-        // attempt keeps independently judged reports on the exact same inputs.
+        // A completed visit consumes its reports. A failed or interrupted attempt keeps
+        // independently judged reports on the exact same inputs.
         for event in events.iter().rev() {
             match &event.body {
                 EventBody::NodeFinished { node: owner, .. } if *owner == node => break,
@@ -664,7 +667,7 @@ pub async fn execute_run_agent(
             let room = super::budget::ceiling(engine, &snapshot, false)
                 .map(|n| n.saturating_sub(snapshot.committed_and_reserved(&BTreeMap::new())));
             let allocation =
-                super::budget::session_ceiling(&snapshot, agent_node.max_weighted_tokens);
+                super::budget::session_ceiling(&snapshot, &node, agent_node.max_weighted_tokens);
             let slots = super::budget::review_width(room, pending.len(), allocation);
             if slots == 0 {
                 engine.append_next_event(
@@ -1078,11 +1081,13 @@ pub(crate) struct OpenTaskSession {
 }
 
 /// A driver returns either a workflow outcome or a request for another runner.
-/// Only quota and authentication refusals allow a handover.
+/// Only an exhausted quota or a refused credential allows a handover.
 enum SessionExit {
     Visit(VisitOutcome),
+    /// The provider account refused the session; `cause` is the failure the visit records when
+    /// no runner of the chain is left.
     Handover {
-        stop: RunStopReason,
+        cause: DomainSessionFailureCause,
         detail: String,
     },
     /// The session failed and neither the CLI's protocol nor Yunta named why: the process died,
@@ -1122,19 +1127,18 @@ impl OpenTaskSession {
         Ok(
             breached.map(|(used, limit)| SessionFailureCause::CapExceeded {
                 cap: if global.is_some() {
-                    "tokens"
+                    CapKind::Tokens
                 } else {
-                    "session_tokens"
-                }
-                .into(),
+                    CapKind::SessionTokens
+                },
                 used,
                 limit,
             }),
         )
     }
 
-    /// A warm repair belongs to this session. Only the runner chain can
-    /// hand work to another provider, so a refusal here stops the run.
+    /// A warm repair belongs to this session. Only the runner chain can hand work to another
+    /// provider, so a refusal here fails the visit with the account's cause.
     pub(super) async fn repair_integration(
         &mut self,
         engine: &Engine,
@@ -1142,7 +1146,9 @@ impl OpenTaskSession {
     ) -> Result<VisitOutcome, ProtocolError> {
         let (outcome, unexplained) = match self.drive_turns(engine, prompt, 1).await? {
             SessionExit::Visit(outcome) => (outcome, false),
-            SessionExit::Handover { stop, .. } => (VisitOutcome::Stopped(stop), false),
+            SessionExit::Handover { cause, .. } => {
+                (VisitOutcome::Failed(Failure::Session { cause }), false)
+            }
             SessionExit::Unexplained(cause) => {
                 (VisitOutcome::Failed(Failure::Session { cause }), true)
             }
@@ -1343,7 +1349,7 @@ impl OpenTaskSession {
                             let breach = *active.limit.borrow_and_update();
                             if let Some((used, limit)) = breach {
                                 terminal_fail = Some(SessionFailureCause::CapExceeded {
-                                    cap: "tokens".into(), used, limit,
+                                    cap: CapKind::Tokens, used, limit,
                                 });
                                 // best-effort: a sibling crosses the shared ceiling while this provider streams.
                                 let _ = self.session.control.interrupt().await;
@@ -1358,9 +1364,12 @@ impl OpenTaskSession {
                         } => {
                             // best-effort: interrupt the provider at the node deadline.
                             let _ = self.session.control.interrupt().await;
-                            let limit = self.inv.node_timeout.map_or(0, |d| d.as_secs());
+                            let limit = self
+                                .inv
+                                .node_timeout
+                                .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
                             terminal_fail.get_or_insert(SessionFailureCause::CapExceeded {
-                                cap: "wall_time".into(), used: limit, limit,
+                                cap: CapKind::WallTime, used: limit, limit,
                             });
                             break;
                         }
@@ -1639,13 +1648,13 @@ impl OpenTaskSession {
                 match cause {
                     SessionFailureCause::QuotaExhausted { message } => {
                         return Ok(SessionExit::Handover {
-                            stop: RunStopReason::QuotaExhausted,
+                            cause: DomainSessionFailureCause::QuotaExhausted,
                             detail: format!("quota_exhausted: {message}"),
                         });
                     }
                     SessionFailureCause::RefusedAuthentication { message } => {
                         return Ok(SessionExit::Handover {
-                            stop: RunStopReason::Authentication,
+                            cause: DomainSessionFailureCause::RefusedAuthentication,
                             detail: format!("authentication: {message}"),
                         });
                     }
@@ -1660,18 +1669,8 @@ impl OpenTaskSession {
                         )));
                     }
                     SessionFailureCause::CapExceeded { cap, used, limit } => {
-                        let kind = match cap.as_str() {
-                            "session_tokens" => yunta_domain::event::CapKind::SessionTokens,
-                            "wall_time" => yunta_domain::event::CapKind::WallTime,
-                            "memory" => yunta_domain::event::CapKind::Memory,
-                            "processes" => yunta_domain::event::CapKind::Processes,
-                            "disk" => yunta_domain::event::CapKind::Disk,
-                            "visits" => yunta_domain::event::CapKind::Visits,
-                            "depth" => yunta_domain::event::CapKind::Depth,
-                            _ => yunta_domain::event::CapKind::Tokens,
-                        };
                         return Ok(SessionExit::Visit(VisitOutcome::Failed(Failure::Cap {
-                            cap: kind,
+                            cap,
                             used,
                             allowed: limit,
                         })));
@@ -2647,7 +2646,12 @@ async fn run_assigned_session(
     // Streaming observations or an interrupt request cannot guarantee a hard ceiling.
     if inv.state.config.limits.strict_token_budget
         && (inv.state.effective_token_cap() > 0
-            || super::budget::session_ceiling(&inv.state, inv.max_weighted_tokens).is_some()
+            || super::budget::session_ceiling(
+                &inv.state,
+                &super::budget::frame_node(&inv.node),
+                inv.max_weighted_tokens,
+            )
+            .is_some()
             || super::budget::ceiling(engine, &inv.state, false).is_some())
     {
         return Ok(VisitOutcome::Failed(Failure::Infra {
@@ -2659,13 +2663,14 @@ async fn run_assigned_session(
         engine,
         &inv.run_id,
         inv.node_kind == SessionNodeKind::Tasks,
+        &inv.node,
         inv.max_weighted_tokens,
         review.is_some(),
     )? {
         return Ok(VisitOutcome::Failed(failure));
     }
     let mut handover: Option<HandoverDigest> = None;
-    let mut last_stop_reason = RunStopReason::QuotaExhausted;
+    let mut last_refusal: Option<DomainSessionFailureCause> = None;
 
     let knowledge = if let Some(assignment) = &review {
         Arc::clone(&assignment.knowledge)
@@ -3645,6 +3650,11 @@ async fn run_assigned_session(
                 Err(err) => Err(err),
             };
             let launch = built.and_then(|mut session_box| {
+                super::budget::raise_session_limits(
+                    &mut session_box.limits,
+                    &inv.state,
+                    &super::budget::frame_node(&inv.node),
+                );
                 let (run_env_eps, run_env_vars) = engine.active_run_env_bindings(&inv.run_id);
                 super::confinement::apply_env_endpoints(
                     &mut session_box,
@@ -3945,9 +3955,12 @@ async fn run_assigned_session(
                 )
             };
 
-            let session_token_cap =
-                super::budget::session_ceiling(&inv.state, inv.max_weighted_tokens)
-                    .unwrap_or_default();
+            let session_token_cap = super::budget::session_ceiling(
+                &inv.state,
+                &super::budget::frame_node(&inv.node),
+                inv.max_weighted_tokens,
+            )
+            .unwrap_or_default();
             // Keep one owner across provider handoff, integration and cleanup.
             // Moving this state by value expands every suspended close path.
             let mut open = Box::new(OpenTaskSession {
@@ -4033,8 +4046,8 @@ async fn run_assigned_session(
                 SessionExit::Unexplained(cause) => {
                     (VisitOutcome::Failed(Failure::Session { cause }), true)
                 }
-                SessionExit::Handover { stop, detail } => {
-                    last_stop_reason = stop;
+                SessionExit::Handover { cause, detail } => {
+                    last_refusal = Some(cause);
                     handover = Some(build_handover_digest(
                         engine,
                         &open.inv,
@@ -4172,8 +4185,15 @@ async fn run_assigned_session(
         }
     }
 
-    // All runners in the fallback chain exhausted with quota/auth errors: keep worktree intact.
-    Ok(VisitOutcome::Stopped(last_stop_reason))
+    // The account of every runner in the chain refused the session: the visit fails with the
+    // last refusal over an intact worktree, and its decision asks the person.
+    Ok(VisitOutcome::Failed(match last_refusal {
+        Some(cause) => Failure::Session { cause },
+        None => Failure::Infra {
+            detail: "the node has no runner to launch".into(),
+            retries: 0,
+        },
+    }))
 }
 
 #[cfg(test)]

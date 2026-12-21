@@ -38,7 +38,27 @@ Press `n` on any place in Plan Review to open the single-line note editor:
 
 Answer any required questions. For a yes or no, press `y` or `n`. Use the number keys for choices and `a` to edit free text. A default assumption can satisfy a question. If an answer is missing, Yunta moves the cursor to that question.
 
-Choose an option with `1` through `9`. Read the confirmation footer, including note routing, proof changes and any unresolved findings. Scroll with `j` and `k` if necessary. Press `Enter` to confirm or `Esc` to cancel. A stale review or a lost connection requires another look before you can confirm.
+Choose an option with `1` through `9`. Read the confirmation footer, including note routing, proof changes and any unresolved findings. Scroll with `j` and `k` if necessary, or with `Up` and `Down` while the confirmation's field holds text; the footer names the keys that scroll. Press `Enter` to confirm or `Esc` to cancel. A stale review or a lost connection requires another look before you can confirm.
+
+## Failure and cap decisions
+
+A failure or cap decision reads in the engine's words, the same as `yunta decide <run-id>` prints them. The options show their labels alone, because a number key chooses here:
+
+```text
+builder failed: the provider account's quota is exhausted
+
+Your .yunta/config.yaml changed since this run started:
+  runners.builder  claude / opus -> codex / gpt-5.3-codex
+
+1. retry as it was | 2. apply the new runner from here | 3. stop
+```
+
+- The review reads the decision again when the terminal window regains focus. Edit your configuration in another window, come back, and the change shows without a restart. Pressing an option the decision withholds, such as `rebind` before anything changed, says why and reads the decision again; if the fresh decision offers it and you have not opened another confirmation meanwhile, the confirmation opens. If that read fails, the press is forgotten.
+- After `rebind`, the run screen says what the engine applied, which is what your configuration gave when you answered, one line per runner: `applied runners.builder  claude / opus -> codex / gpt-5.3-codex`. After `grant`, it says what the engine granted: `granted node sort 7m 30s more of wall time`. These lines show under that run's header alone, and go when you leave the run's screens.
+- A cap decision's `grant` opens with the proposed amount in its field, such as `grant this node 7m 30s more: 7m 30s`. Press `Enter` to grant it, or press `Ctrl+U`, type another amount in the same notation as `yunta grant` takes, and press `Enter`. An empty field grants the proposal.
+- When the engine refuses your answer, such as an amount it cannot read or a runner the organization forbids, its words show in the confirmation, your text stays in the field and the decision stays open. The review reads the decision again: if the decision changed, such as the option no longer being on offer, the confirmation closes and the engine's words stay on the review's message line. A refusal that arrives after you left the review shows on the screen you are on.
+
+On the runs list (`Space g`) and the run detail (`g`), Yunta raises the run's token budget without a decision. The keymap names the amount (`grant the run 500,000 more weighted tokens`), and the screen shows the engine's answer, such as `granted the run 500,000 more weighted tokens`.
 
 ## Environment variables
 

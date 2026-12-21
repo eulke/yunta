@@ -1254,7 +1254,12 @@ fn ended_before_the_turn(end: &SessionEnd) -> String {
         }
         SessionEnd::Failed(SessionFailureCause::Silent) => "the CLI went silent".to_string(),
         SessionEnd::Failed(SessionFailureCause::CapExceeded { cap, used, limit }) => {
-            format!("the session went past `{cap}` ({used} of {limit})")
+            let notation = cap.notation();
+            format!(
+                "the session went past `{cap}` ({} of {})",
+                notation.reading(notation.round_up(*used)),
+                notation.reading(*limit)
+            )
         }
     };
     format!("the session ended before the turn did: {why}")

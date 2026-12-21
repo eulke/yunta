@@ -10,7 +10,8 @@ use serde_json::Value;
 
 use yunta_domain::check::{check_recorded_workflow, check_workflow, CheckProfile, CheckedWorkflow};
 use yunta_domain::config::{
-    parse_config, resolve_layers, Config, ConfigLayer, ConfigScope, HostConfig, KnownCli, RunConfig,
+    parse_config, resolve_layers, Config, ConfigLayer, ConfigScope, HostConfig, KnownCli,
+    RunConfig, RunnerConfig,
 };
 use yunta_domain::document::Receipt;
 use yunta_domain::event::{
@@ -18,6 +19,7 @@ use yunta_domain::event::{
     RunStatus, StopReason,
 };
 use yunta_domain::fold::{fold, ActiveCallFrame, RunState};
+use yunta_domain::grant::GrantProposal;
 use yunta_domain::id::{
     DecisionId, Digest, GateId, LeaseId, NodeId, NodePath, OptionId, OutputName, ProjectId, RunId,
     RunRef, RunRefMatch, RunnerName, Seq, SessionId, Timestamp, WorkflowName,
@@ -51,14 +53,14 @@ use yunta_protocol::methods::{
     KnowledgeSyncResult, LearningDismissParams, LearningProposalsResult, LearningSignalsParams,
     LearningSignalsResult, LearningTriggerParams, LearningTriggerResult, MetricsExportResult,
     MetricsFlakyResult, PreflightMode, RunDeleteParams, RunDeleteResult, RunGrantParams,
-    RunPruneParams, RunPruneResult, RunRequest, RunResumeParams, SessionMessageParams,
-    WorkspacePreviewParams,
+    RunGrantResult, RunPruneParams, RunPruneResult, RunRequest, RunResumeParams,
+    SessionMessageParams, WorkspacePreviewParams,
 };
 use yunta_protocol::views::{
-    DecisionView, ModelDiscoverySource, PreflightIssue, PreflightIssueKind, PreflightReport,
-    ProjectInitView, ProviderGatewayStatusView, ProviderModelCatalogView, ProviderStatusView,
-    RemediationAction, RunView, StatsView, VerifyReport, VoiceMessage, WorkflowInputKind,
-    WorkflowInputView,
+    DecisionView, GrantProposalView, ModelDiscoverySource, PreflightIssue, PreflightIssueKind,
+    PreflightReport, ProjectInitView, ProviderGatewayStatusView, ProviderModelCatalogView,
+    ProviderStatusView, RemediationAction, RunView, RunnerChangeView, StatsView, VerifyReport,
+    VoiceMessage, WorkflowInputKind, WorkflowInputView,
 };
 use yunta_providers::declaration::ProviderDeclaration;
 use yunta_providers::discovery::{
@@ -204,6 +206,38 @@ pub struct LoadedConfigReport {
     /// Exact raw bytes read from `.yunta/config.yaml` (empty when absent or skipped on an unsafe
     /// implicit root), captured once without TOCTOU for `RunCreated.project_config_blob`.
     pub project_raw_bytes: Arc<[u8]>,
+}
+
+/// The configuration a start freezes, with the organization policy that clamped it.
+struct StartConfig {
+    report: LoadedConfigReport,
+    config: Config,
+    policy: Option<OrgPolicy>,
+    policy_generation: u64,
+}
+
+/// What the configuration says now that differs from what a run froze, for one failure
+/// decision. Computed each time it is read and never stored: the person usually edits the file
+/// after the node fails.
+pub(crate) struct LiveDrift {
+    /// The runner definitions `rebind` applies, each with the name the run knows it by.
+    pub(crate) change: BTreeMap<RunnerName, RunnerConfig>,
+    /// Why `rebind` applies nothing now: no change, or a change the checks refuse.
+    pub(crate) refusal: Option<ProtocolError>,
+    /// Keys of the frozen configuration, and `workflow`, that a start now freezes differently.
+    pub(crate) frozen: Vec<String>,
+    /// The layer whose file defines the changed runners now, when one layer does.
+    pub(crate) defined_in: Option<ConfigScope>,
+}
+
+/// What the organization's ceiling leaves for a grant of one cap to one run. Read when a cap
+/// decision is shown and again when it resolves, never stored: a grant or a new policy changes
+/// it.
+struct OrgGrantRoom {
+    /// The organization's ceiling, in the cap's base unit.
+    ceiling: u64,
+    /// The most a grant may add before the run's cap passes `ceiling`.
+    room: u64,
 }
 
 /// Pre-validated configuration bundle carried from RPC dispatch into work-item ingestion
@@ -6983,15 +7017,12 @@ impl Engine {
             }
         }
 
-        let cfg_report = self.validate_config_for_start(allow_person, !allow_person)?;
-        let (active_pol, policy_gen) = self.active_policy_snapshot();
-        let cfg = if let Some(pol) = active_pol.as_ref() {
-            let mut clamped = (*cfg_report.effective).clone();
-            apply_policy_to_config(&mut clamped, pol);
-            clamped
-        } else {
-            (*cfg_report.effective).clone()
-        };
+        let StartConfig {
+            report: cfg_report,
+            config: cfg,
+            policy: active_pol,
+            policy_generation: policy_gen,
+        } = self.config_a_start_freezes(allow_person, !allow_person)?;
 
         let (src_view, mut wf, wf_path) =
             self.workflows
@@ -7507,7 +7538,18 @@ impl Engine {
 
         let initial_visits_cap = self
             .fold_run_state(run_id)
-            .map(|s| s.effective_visits_cap())
+            .map(|s| {
+                // A grant of visits at any node adds a visit the driver must reach.
+                let granted = s
+                    .grants
+                    .iter()
+                    .filter(|(scope, _)| scope.cap == CapKind::Visits)
+                    .fold(0u64, |sum, (_, amount)| sum.saturating_add(*amount));
+                s.config
+                    .limits
+                    .visits
+                    .saturating_add(u32::try_from(granted).unwrap_or(u32::MAX))
+            })
             .unwrap_or(256);
         let max_driver_iters = usize::try_from(initial_visits_cap)
             .unwrap_or(256)
@@ -8969,20 +9011,22 @@ impl Engine {
     ) -> Result<RunView, ProtocolError> {
         let mut request = DecisionSubmission::scoped(params.clone());
         request.answer.expected_revision = expected_revision;
-        if self.commit_decision(&request, actor.clone(), actor_groups, None)? {
+        if self.commit_decision(&request, actor.clone(), actor_groups, None, false)? {
             self.drive_run(&params.run_id, actor).await?;
         }
         self.get_run(&params.run_id)
     }
 
     /// Records the answer and its effects together. Only the winning writer may
-    /// continue execution. Stops and equivalent replays need no continuation.
+    /// continue execution. Stops and equivalent replays need no continuation. A refusal names
+    /// no path of the daemon's machine to a `remote` caller.
     pub fn commit_decision(
         &self,
         request: &DecisionSubmission,
         actor: Actor,
         actor_groups: &[String],
         relay_key: Option<String>,
+        remote: bool,
     ) -> Result<bool, ProtocolError> {
         let params = &request.answer;
         let expected_revision = params.expected_revision;
@@ -9094,38 +9138,48 @@ impl Engine {
             _ => None,
         };
 
-        let cap_grant_spec =
-            if open_dec.kind == DecisionKind::Cap && params.option.as_str() == "grant" {
-                let (cap, _) = events
-                    .iter()
-                    .rev()
-                    .find_map(|ev| match &ev.body {
-                        EventBody::NodeFailed {
-                            node,
-                            failure: yunta_domain::event::Failure::Cap { cap, allowed, .. },
-                            ..
-                        } if node == &open_dec.node => Some((*cap, *allowed)),
-                        _ => None,
-                    })
-                    .unwrap_or((CapKind::Tokens, 1));
-                let amount = params
-                    .text
-                    .as_deref()
-                    .and_then(|raw| raw.trim().parse::<u64>().ok())
-                    .filter(|&v| v > 0)
-                    .ok_or_else(|| {
-                        ProtocolError::invalid(
-                            "grant_amount",
-                            "Enter a positive amount to add to the run budget",
-                        )
-                    })?;
-                if cap == CapKind::Tokens {
-                    self.enforce_org_token_cap_for_grant(&params.run_id, amount)?;
-                }
-                Some((cap, amount))
-            } else {
-                None
+        let cap_grant_spec = if open_dec.kind == DecisionKind::Cap
+            && params.option.as_str() == "grant"
+        {
+            let offered = self.offered_grant(&params.run_id, &state, &events, &open_dec.node)?;
+            let notation = offered.cap.notation();
+            let amount = match params.text.as_deref().map(str::trim) {
+                None | Some("") => offered.amount,
+                Some(raw) => notation.parse(raw).map_err(|refusal| {
+                    ProtocolError::invalid(
+                        "grant_amount",
+                        format!(
+                            "{refusal}, or none to grant the proposed {}",
+                            notation.reading(offered.amount)
+                        ),
+                    )
+                })?,
             };
+            self.check_grant_in(
+                &params.run_id,
+                &state,
+                &events,
+                offered.cap,
+                amount,
+                offered.node.as_ref(),
+            )?;
+            Some((offered.cap, amount, offered.node))
+        } else {
+            None
+        };
+        // `rebind` applies what the configuration says now, computed again here: the person may
+        // have edited the file since the decision was shown.
+        let rebound = if open_dec.kind == DecisionKind::Failure
+            && params.option.as_str() == "rebind"
+        {
+            let drift = self.live_drift(&params.run_id, &state, &events, &open_dec.node, remote);
+            if let Some(refusal) = drift.refusal {
+                return Err(refusal);
+            }
+            drift.change
+        } else {
+            BTreeMap::new()
+        };
 
         let interruption = state.worker_interruptions.get(&params.decision_id);
         let will_stop_run = matches!(open_dec.kind, DecisionKind::Failure | DecisionKind::Cap)
@@ -9333,9 +9387,17 @@ impl Engine {
             }
             return Ok(false);
         }
-        if let Some((cap, amount)) = cap_grant_spec {
-            batch.push((actor.clone(), EventBody::GrantRecorded { cap, amount }));
+        if let Some((cap, amount, node)) = cap_grant_spec {
+            batch.push((
+                actor.clone(),
+                EventBody::GrantRecorded { cap, amount, node },
+            ));
         }
+        batch.extend(
+            rebound.into_iter().map(|(runner, config)| {
+                (actor.clone(), EventBody::RunnerRebound { runner, config })
+            }),
+        );
         if open_dec.kind == DecisionKind::Failure
             || (open_dec.kind == DecisionKind::Reopen && params.option.as_str() != "keep")
         {
@@ -9461,6 +9523,26 @@ impl Engine {
             }
         }
         Ok(true)
+    }
+
+    /// What the answer to `decision` applied to `run`, as screens read it: each runner `rebind`
+    /// applied beside the definition the run had, and the sentence of the grant `grant`
+    /// recorded. Read from the log, so an answer sent again reads what the first one applied.
+    pub fn decision_applied(
+        &self,
+        run: &RunId,
+        decision: &DecisionId,
+    ) -> Result<(Vec<RunnerChangeView>, Option<String>), ProtocolError> {
+        let applied = yunta_domain::resolution::applied(&self.events_for_run(run)?, decision);
+        let rebound = applied
+            .rebound
+            .iter()
+            .map(|change| runner_change_view(&change.runner, change.from.as_ref(), &change.to))
+            .collect();
+        let granted = applied.grant.map(|grant| {
+            yunta_domain::grant::granted(grant.scope.cap, grant.amount, grant.scope.node.as_ref())
+        });
+        Ok((rebound, granted))
     }
 
     /// Queries the forge for the run's PR and resolves any matching open `external` gate.
@@ -10302,6 +10384,201 @@ impl Engine {
         })
     }
 
+    /// The configuration a start of this project freezes now under `allow_person`: the layers
+    /// validated as a start validates them, clamped by the organization policy in force. A
+    /// start and a `rebind` both read it, so a rebind applies what a new run would get. A
+    /// refusal names no path of the daemon's machine to a `remote_reader`.
+    fn config_a_start_freezes(
+        &self,
+        allow_person: bool,
+        remote_reader: bool,
+    ) -> Result<StartConfig, ProtocolError> {
+        let report = self.validate_config_for_start(allow_person, remote_reader)?;
+        let (policy, policy_generation) = self.active_policy_snapshot();
+        let mut config = (*report.effective).clone();
+        if let Some(policy) = policy.as_ref() {
+            apply_policy_to_config(&mut config, policy);
+        }
+        Ok(StartConfig {
+            report,
+            config,
+            policy,
+            policy_generation,
+        })
+    }
+
+    /// What the configuration says now that differs from what the run of `state` froze, for
+    /// the failure decision of `node`. Which layers it reads is the run's: the scope the run
+    /// started with. What a refusal may say is its reader's: a `remote_reader` reads no path of
+    /// the daemon's machine. The view of the decision and `rebind` both call it, so what a
+    /// person sees is what `rebind` applies.
+    pub(crate) fn live_drift(
+        &self,
+        run_id: &RunId,
+        state: &RunState,
+        events: &[Event],
+        node: &NodePath,
+        remote_reader: bool,
+    ) -> LiveDrift {
+        let allow_person = !state.remote_caller;
+        let now = match self.config_a_start_freezes(allow_person, remote_reader) {
+            Ok(now) => now,
+            Err(refusal) => {
+                return LiveDrift {
+                    change: BTreeMap::new(),
+                    refusal: Some(refusal),
+                    frozen: Vec::new(),
+                    defined_in: None,
+                }
+            }
+        };
+        let roots = self
+            .workflow_for_node_path(run_id, events, node)
+            .and_then(|workflow| {
+                workflow
+                    .nodes
+                    .get(&node.leaf())
+                    .map(|n| n.session_runners(&workflow.defaults))
+            })
+            .unwrap_or_default();
+        let mut frozen = yunta_domain::drift::frozen_keys(&state.config, &now.config.run);
+        if self.workflow_changed(state, allow_person) {
+            frozen.push("workflow".to_string());
+            frozen.sort();
+        }
+        let (change, refusal) =
+            match yunta_domain::drift::runner_change(&state.config, &now.config.run, &roots) {
+                Ok(change) => {
+                    let refusal = self.check_runner_change(state, &now.config, &change).err();
+                    (change, refusal)
+                }
+                Err(none) => {
+                    let rule = match none {
+                        yunta_domain::drift::NoRunnerChange::Unchanged => "rebind_unchanged",
+                        yunta_domain::drift::NoRunnerChange::Undefined { .. } => {
+                            "rebind_undefined_runner"
+                        }
+                    };
+                    (
+                        BTreeMap::new(),
+                        Some(ProtocolError::refused(rule, none.to_string())),
+                    )
+                }
+            };
+        let defined_in = change
+            .keys()
+            .next()
+            .and_then(|runner| self.layer_defining_runner(runner, &now.report, allow_person));
+        LiveDrift {
+            change,
+            refusal,
+            frozen,
+            defined_in,
+        }
+    }
+
+    /// Whether the workflow a start of this run's workflow would freeze now differs from the one
+    /// the run froze. A workflow that no longer loads counts as changed.
+    fn workflow_changed(&self, state: &RunState, allow_person: bool) -> bool {
+        let Some(name) = state.workflow.as_ref() else {
+            return false;
+        };
+        let now = self
+            .workflows
+            .get_with_path_scoped(name.as_str(), None, allow_person)
+            .ok()
+            .map(|(source, _, _)| Digest::of_bytes(source.source.as_bytes()));
+        now.as_ref() != state.workflow_digest.as_ref()
+    }
+
+    /// The checks a runner a start or a resume names must pass, applied to the run's launch
+    /// configuration with `change` in place: the providers resolve under the run's host
+    /// configuration, the gateways hold, and the organization policy allows each definition.
+    /// The gateway check resolves every provider the changed runners and their fallbacks name
+    /// and refuses any that does not resolve; the check before it only words the one case a
+    /// person meets after editing the project file: a provider the file declares now that the
+    /// run's start did not know.
+    fn check_runner_change(
+        &self,
+        state: &RunState,
+        now: &Config,
+        change: &BTreeMap<RunnerName, RunnerConfig>,
+    ) -> Result<(), ProtocolError> {
+        let mut run = state.config.clone();
+        run.runners.extend(
+            change
+                .iter()
+                .map(|(name, config)| (name.clone(), config.clone())),
+        );
+        let candidate = Config {
+            run,
+            host: self.run_host_config(state)?,
+        };
+        for config in change.values() {
+            let unknown_to_run = matches!(
+                candidate.host.resolve_provider_config(&config.provider),
+                Err(yunta_domain::config::ProviderLookupError::UnknownProvider(
+                    _
+                ))
+            );
+            if unknown_to_run && now.host.resolve_provider_config(&config.provider).is_ok() {
+                return Err(ProtocolError::refused(
+                    "rebind_provider_not_frozen",
+                    format!(
+                        "provider `{}` is declared only in the project's `.yunta/config.yaml` as it is now, not in the file this run started with or in a trusted layer; a live run launches only the providers its start knew, so start a new run to use it",
+                        config.provider
+                    ),
+                ));
+            }
+        }
+        let names: BTreeSet<RunnerName> = change.keys().cloned().collect();
+        yunta_domain::config::validate_effective_config_gateways(&candidate, Some(&names))
+            .map_err(gateway_issue_to_protocol_error)?;
+        if let Some(policy) = self.active_policy() {
+            for runner in change.keys() {
+                validate_runner_override_against_policy(
+                    runner.as_str(),
+                    &candidate,
+                    &policy,
+                    self.is_remote_mode(),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The layer whose file defines `runner` now, when the project file or the person's file
+    /// does; the project file wins, as it wins the merge.
+    fn layer_defining_runner(
+        &self,
+        runner: &RunnerName,
+        report: &LoadedConfigReport,
+        allow_person: bool,
+    ) -> Option<ConfigScope> {
+        let defines = |raw: &ConfigLayerRawRead, path: PathBuf, scope: ConfigScope| {
+            parse_config_layer_raw(raw, path, scope)
+                .1
+                .is_some_and(|layer| layer.config.run.runners.contains_key(runner))
+        };
+        let project = ConfigLayerRawRead::Bytes(report.project_raw_bytes.to_vec());
+        if defines(
+            &project,
+            self.project_root.join(".yunta/config.yaml"),
+            ConfigScope::Project,
+        ) {
+            return Some(ConfigScope::Project);
+        }
+        let person_path = self.person_root.join("config.yaml");
+        (allow_person
+            && !self.is_remote_mode()
+            && defines(
+                &read_config_layer_raw(&person_path),
+                person_path,
+                ConfigScope::Person,
+            ))
+        .then_some(ConfigScope::Person)
+    }
+
     /// Validates policy, pack signatures, runner override, and token cap ceilings before
     /// consuming a delegated bridge replay key for `run.resume`.
     pub fn validate_resume_run(&self, params: &RunResumeParams) -> Result<(), ProtocolError> {
@@ -10320,28 +10597,114 @@ impl Engine {
             }
         }
         if let Some(amount) = params.grant_tokens {
-            self.enforce_org_token_cap_for_grant(&params.run_id, amount)?;
+            self.check_grant(&params.run_id, CapKind::Tokens, amount, None)?;
         }
         Ok(())
     }
 
-    /// Validates cap name, run existence, and organization token cap ceiling before
-    /// consuming a delegated bridge replay key for `run.grant`.
+    /// Validates the grant's amount, its scope, the run and node it names, and the organization
+    /// ceiling before consuming a delegated bridge replay key for `run.grant`.
     pub fn validate_grant_run(&self, params: &RunGrantParams) -> Result<(), ProtocolError> {
-        let cap = match params.cap.as_str() {
-            "tokens" => CapKind::Tokens,
-            "visits" => CapKind::Visits,
-            "wall_time" => CapKind::WallTime,
-            other => {
-                return Err(ProtocolError::invalid(
-                    "unknown_cap",
-                    format!("unknown cap `{other}`; expected `tokens`, `visits`, or `wall_time`"),
+        self.checked_grant_amount(params).map(|_| ())
+    }
+
+    /// The amount `params` grants in the cap's base unit, read from the text a person wrote in
+    /// the cap's notation, once the grant passes `check_grant`.
+    fn checked_grant_amount(&self, params: &RunGrantParams) -> Result<u64, ProtocolError> {
+        let amount = params
+            .cap
+            .notation()
+            .parse(&params.amount)
+            .map_err(|refusal| ProtocolError::invalid("grant_amount", refusal.to_string()))?;
+        self.check_grant(&params.run_id, params.cap, amount, params.node.as_ref())?;
+        Ok(amount)
+    }
+
+    /// Whether `amount` of `cap`, in its base unit, may be granted to `node` of `run_id`, or to
+    /// the whole run when `node` is absent: the scope suits the cap, the node is the run's, the
+    /// run holds a limit of the cap there for the grant to raise, and the amount fits the room
+    /// the organization's ceiling leaves. `run.grant`, `run.resume` and a cap decision's `grant`
+    /// all apply this one rule.
+    fn check_grant(
+        &self,
+        run_id: &RunId,
+        cap: CapKind,
+        amount: u64,
+        node: Option<&NodePath>,
+    ) -> Result<(), ProtocolError> {
+        let events = self.events_for_run(run_id)?;
+        if events.is_empty() {
+            return Err(ProtocolError::not_found("run", run_id.as_str()));
+        }
+        let state = events.iter().fold(RunState::default(), fold);
+        self.check_grant_in(run_id, &state, &events, cap, amount, node)
+    }
+
+    /// [`Self::check_grant`] over the run's `events` and the `state` they fold to, for a caller
+    /// that holds them already.
+    fn check_grant_in(
+        &self,
+        run_id: &RunId,
+        state: &RunState,
+        events: &[Event],
+        cap: CapKind,
+        amount: u64,
+        node: Option<&NodePath>,
+    ) -> Result<(), ProtocolError> {
+        if let Some(node) = node {
+            if cap.belongs_to_run() {
+                return Err(ProtocolError::refused(
+                    "grant_scope",
+                    format!(
+                        "`{cap}` is the run's budget and no node's; grant `session_tokens` to `{node}` to raise what its sessions may spend, or grant `{cap}` with no node"
+                    ),
                 ));
             }
+        }
+        let workflow = match node {
+            Some(node) => Some(
+                self.workflow_for_node_path(run_id, events, node)
+                    .filter(|workflow| workflow.nodes.contains_key(&node.leaf()))
+                    .ok_or_else(|| {
+                        ProtocolError::invalid(
+                            "unknown_node",
+                            format!(
+                                "run `{run_id}` has no node `{node}`; name a node of its workflow"
+                            ),
+                        )
+                    })?,
+            ),
+            None => self.workflow_for_run(run_id),
         };
-        let _state = self.load_existing_run_state(&params.run_id)?;
-        if cap == CapKind::Tokens {
-            self.enforce_org_token_cap_for_grant(&params.run_id, params.amount)?;
+        let raised = workflow.iter().flat_map(|workflow| {
+            workflow
+                .nodes
+                .iter()
+                .filter(|(id, _)| node.is_none_or(|node| **id == node.leaf()))
+                .map(|(_, def)| def)
+        });
+        if !cap.limited(&state.config.limits, raised) {
+            let at = node.map(|node| format!(" at `{node}`")).unwrap_or_default();
+            return Err(ProtocolError::refused(
+                "grant_no_limit",
+                format!(
+                    "run `{run_id}` has no `{cap}` limit{at}, so a grant has nothing to raise; a grant adds to a limit and never sets one"
+                ),
+            ));
+        }
+        if let Some(org) = self.org_grant_room(state, cap) {
+            if amount > org.room {
+                return Err(ProtocolError::refused(
+                    "policy_max_tokens_per_run",
+                    format!(
+                        "token grant would raise run cap to {}, exceeding organization ceiling {}",
+                        yunta_domain::grant::grouped(
+                            state.effective_token_cap().saturating_add(amount)
+                        ),
+                        yunta_domain::grant::grouped(org.ceiling)
+                    ),
+                ));
+            }
         }
         Ok(())
     }
@@ -10563,12 +10926,13 @@ impl Engine {
         }
         let mut batch = Vec::new();
         if let Some(amount) = params.grant_tokens {
-            self.enforce_org_token_cap_for_grant(&params.run_id, amount)?;
+            self.check_grant(&params.run_id, CapKind::Tokens, amount, None)?;
             batch.push((
                 actor.clone(),
                 EventBody::GrantRecorded {
                     cap: CapKind::Tokens,
                     amount,
+                    node: None,
                 },
             ));
         }
@@ -10594,60 +10958,101 @@ impl Engine {
         self.get_run(&params.run_id)
     }
 
-    /// Grants an additional cap allowance to a live or stopped run.
+    /// Grants more of a cap to a live or stopped run, for one node or for the whole run.
     pub fn grant_run(
         &self,
         params: &RunGrantParams,
         actor: Actor,
-    ) -> Result<RunView, ProtocolError> {
-        let cap = match params.cap.as_str() {
-            "tokens" => CapKind::Tokens,
-            "visits" => CapKind::Visits,
-            "wall_time" => CapKind::WallTime,
-            other => {
-                return Err(ProtocolError::invalid(
-                    "unknown_cap",
-                    format!("unknown cap `{other}`; expected `tokens`, `visits`, or `wall_time`"),
-                ));
-            }
-        };
-        if cap == CapKind::Tokens {
-            self.enforce_org_token_cap_for_grant(&params.run_id, params.amount)?;
-        }
+    ) -> Result<RunGrantResult, ProtocolError> {
+        let amount = self.checked_grant_amount(params)?;
         self.append_next(
             &params.run_id,
             actor,
             EventBody::GrantRecorded {
-                cap,
-                amount: params.amount,
+                cap: params.cap,
+                amount,
+                node: params.node.clone(),
             },
         )?;
-        self.get_run(&params.run_id)
+        Ok(RunGrantResult {
+            run: self.get_run(&params.run_id)?,
+            granted: yunta_domain::grant::granted(params.cap, amount, params.node.as_ref()),
+        })
     }
 
-    fn enforce_org_token_cap_for_grant(
+    /// What the organization's ceiling leaves for a grant of `cap` to the run of `state`, or
+    /// `None` for a cap the organization does not bound. It bounds the run's tokens alone. A run
+    /// with no token cap of its own is held at the ceiling already, so a grant has no room.
+    fn org_grant_room(&self, state: &RunState, cap: CapKind) -> Option<OrgGrantRoom> {
+        if cap != CapKind::Tokens {
+            return None;
+        }
+        let ceiling = self
+            .active_policy()?
+            .max_tokens_per_run
+            .filter(|n| *n > 0)?;
+        let run_cap = state.effective_token_cap();
+        let room = if run_cap == 0 {
+            0
+        } else {
+            ceiling.saturating_sub(run_cap)
+        };
+        Some(OrgGrantRoom { ceiling, room })
+    }
+
+    /// The grant a cap decision on `node` of `run_id` offers now: the proposal of the cap that
+    /// stopped `node`, at most the room the organization's ceiling leaves, once it passes
+    /// `check_grant`. A decision's view and `decision.resolve` both read it when they run, so a
+    /// grant with no amount applies what the view shows. Refused, with the reason `grant` is
+    /// withheld, when no cap stopped `node`, when the ceiling leaves no room, and when
+    /// `check_grant` refuses the proposal.
+    fn offered_grant(
         &self,
         run_id: &RunId,
-        amount: u64,
-    ) -> Result<(), ProtocolError> {
-        if let Some(org_cap) = self
-            .active_policy()
-            .and_then(|p| p.max_tokens_per_run)
-            .filter(|&c| c > 0)
-        {
-            let state = self.fold_run_state(run_id)?;
-            let projected = state.effective_token_cap().saturating_add(amount);
-            if projected > org_cap {
-                return Err(ProtocolError::new(
-                    ErrorCode::Refused,
-                    Some("policy_max_tokens_per_run"),
+        state: &RunState,
+        events: &[Event],
+        node: &NodePath,
+    ) -> Result<GrantProposal, ProtocolError> {
+        let mut proposal = events
+            .iter()
+            .rev()
+            .find_map(|ev| match &ev.body {
+                EventBody::NodeFailed {
+                    node: failed,
+                    failure: yunta_domain::event::Failure::Cap { cap, used, allowed },
+                    ..
+                } if failed == node => Some(GrantProposal::for_cap(*cap, *used, *allowed, node)),
+                _ => None,
+            })
+            .ok_or_else(|| {
+                ProtocolError::refused(
+                    "grant_without_cap",
                     format!(
-                        "token grant would raise run cap to {projected}, exceeding organization ceiling {org_cap}"
+                        "no cap stopped `{node}`, so there is nothing to grant; choose another option"
+                    ),
+                )
+            })?;
+        if let Some(org) = self.org_grant_room(state, proposal.cap) {
+            if org.room == 0 {
+                return Err(ProtocolError::refused(
+                    "option_not_offered",
+                    format!(
+                        "the organization caps a run at {} weighted tokens and the run is at that ceiling, so a grant changes nothing",
+                        yunta_domain::grant::grouped(org.ceiling)
                     ),
                 ));
             }
+            proposal.amount = proposal.amount.min(org.room);
         }
-        Ok(())
+        self.check_grant_in(
+            run_id,
+            state,
+            events,
+            proposal.cap,
+            proposal.amount,
+            proposal.node.as_ref(),
+        )?;
+        Ok(proposal)
     }
 
     /// Closes a run permanently without finishing, terminating live sessions, releasing
@@ -11410,27 +11815,40 @@ impl Engine {
 
     /// Returns the hydrated [`DecisionView`] for `(run_id, decision_id)`. A `remote` reader's view
     /// is projected from events redacted for a remote reader, so it holds no daemon-side detail
-    /// of a launch.
+    /// of a launch, and why `rebind` is withheld reads as a remote reader may read it. What an
+    /// open decision offers that the configuration or the organization decides is read now: the
+    /// runner `rebind` applies, and the grant a cap decision proposes.
     pub fn get_decision_for_reader(
         &self,
         run_id: &RunId,
         decision_id: &DecisionId,
         remote: bool,
     ) -> Result<DecisionView, ProtocolError> {
-        let mut events = self.events_for_run(run_id)?;
+        let events = self.events_for_run(run_id)?;
+        let mut read = events.clone();
         if remote {
-            for event in &mut events {
+            for event in &mut read {
                 event.body.redact_launch_for_remote();
             }
         }
         let wf = self.workflow_for_run(run_id);
-        project_decision_view(
-            run_id,
-            decision_id,
-            &events,
-            wf.as_ref(),
-            self.blobs.as_ref(),
-        )
+        let mut view =
+            project_decision_view(run_id, decision_id, &read, wf.as_ref(), self.blobs.as_ref())?;
+        let lists = |option: &str| view.menu.iter().any(|e| e.option.as_str() == option);
+        let rebind = view.kind == DecisionKind::Failure && lists("rebind");
+        let grant = view.kind == DecisionKind::Cap && lists("grant");
+        if view.open && (rebind || grant) {
+            let state = events.iter().fold(RunState::default(), fold);
+            if rebind {
+                let drift = self.live_drift(run_id, &state, &events, &view.node, remote);
+                show_live_drift(&mut view, &state, drift);
+            }
+            if grant {
+                let offered = self.offered_grant(run_id, &state, &events, &view.node);
+                show_offered_grant(&mut view, offered);
+            }
+        }
+        Ok(view)
     }
 
     /// Returns one paginated slice of recorded events for `run_id` strictly after `after_seq`.
@@ -18580,6 +18998,73 @@ fn enforce_provider_gateway_policy(
     Ok(())
 }
 
+/// Puts what the configuration says now into the view of a failure decision that lists
+/// `rebind`: whether `rebind` is offered and why not, the words of `retry` when it is, and the
+/// drift a screen paints.
+fn show_live_drift(view: &mut DecisionView, state: &RunState, drift: LiveDrift) {
+    let offered = drift.refusal.is_none();
+    for entry in &mut view.menu {
+        match entry.option.as_str() {
+            "rebind" => {
+                entry.offered = offered;
+                entry.not_offered_reason =
+                    drift.refusal.as_ref().map(|refusal| refusal.fix.clone());
+            }
+            "retry" if offered => {
+                entry.label = Some(yunta_domain::drift::RETRY_AS_IT_WAS_LABEL.to_string());
+            }
+            _ => {}
+        }
+    }
+    if drift.change.is_empty() && drift.frozen.is_empty() {
+        return;
+    }
+    view.config_drift = Some(yunta_protocol::views::ConfigDriftView {
+        heading: yunta_domain::drift::heading(drift.defined_in),
+        runners: drift
+            .change
+            .iter()
+            .map(|(runner, to)| runner_change_view(runner, state.config.runners.get(runner), to))
+            .collect(),
+        kept: yunta_domain::drift::kept(&drift.frozen, !drift.change.is_empty()),
+    });
+}
+
+/// Puts the grant a cap decision offers now into its view: the amount and the words of `grant`,
+/// or, when the grant would be refused, why it is withheld.
+fn show_offered_grant(view: &mut DecisionView, offered: Result<GrantProposal, ProtocolError>) {
+    for entry in view
+        .menu
+        .iter_mut()
+        .filter(|e| e.option.as_str() == "grant")
+    {
+        match &offered {
+            Ok(proposal) => {
+                entry.label = Some(proposal.label());
+                entry.grant = Some(GrantProposalView::from(proposal));
+            }
+            Err(refusal) => {
+                entry.offered = false;
+                entry.not_offered_reason = Some(refusal.fix.clone());
+            }
+        }
+    }
+}
+
+/// One runner row a screen paints: the definition the run has, or had, beside the one `rebind`
+/// applies, or applied.
+fn runner_change_view(
+    runner: &RunnerName,
+    from: Option<&RunnerConfig>,
+    to: &RunnerConfig,
+) -> RunnerChangeView {
+    RunnerChangeView {
+        runner: runner.clone(),
+        from: from.map(RunnerConfig::label),
+        to: to.label(),
+    }
+}
+
 fn gateway_issue_to_protocol_error(
     issue: yunta_domain::config::ConfigGatewayIssue,
 ) -> ProtocolError {
@@ -20649,7 +21134,8 @@ nodes:
                 &DecisionSubmission::scoped(params.clone()),
                 actor.clone(),
                 &[],
-                None
+                None,
+                false
             )
             .unwrap());
         let source = engine

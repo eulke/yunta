@@ -1086,10 +1086,11 @@ pub(crate) async fn evaluate_closing_judgment(
         }
     }
 
-    // 4b. Enforce configured `limits.disk` ceiling over the working tree before accepting close.
-    if let Some(max_disk) = inv.state.config.limits.disk.filter(|b| b.0 > 0) {
+    // 4b. Enforce the disk ceiling over the working tree before accepting close.
+    if let Some(limit_bytes) =
+        super::budget::disk_ceiling(&inv.state, &super::budget::frame_node(&inv.node))
+    {
         let tree_for_size = inv.tree.clone();
-        let limit_bytes = max_disk.0;
         let used_bytes = tokio::task::spawn_blocking(move || {
             dir_size_bytes_bounded(&tree_for_size, limit_bytes)
         })

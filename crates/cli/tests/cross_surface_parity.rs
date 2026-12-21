@@ -38,8 +38,8 @@ mod unix_cross_surface_parity {
     use yunta_forge::port::{InMemoryForge, PullRequestState};
     use yunta_mcp::McpServer;
     use yunta_protocol::methods::{
-        DecisionNoteParams, DecisionResolveParams, ProjectInitParams, Role, RunActionParams,
-        RunRequest, TokenCreateParams, TokenPurpose,
+        DecisionNoteParams, DecisionResolveParams, DecisionResolveResult, ProjectInitParams, Role,
+        RunActionParams, RunRequest, TokenCreateParams, TokenPurpose,
     };
     use yunta_protocol::views::{
         ExpectedRevision, PreflightIssueKind, PreflightReport, ProjectInitView, RunView,
@@ -280,7 +280,7 @@ nodes:
         .await;
         assert_eq!(decide.exit_code, 0, "stderr: {}", decide.stderr);
         let after_go: Value = serde_json::from_str(&decide.stdout).unwrap();
-        let pr_num = after_go["pull_request"]["number"].as_u64().unwrap();
+        let pr_num = after_go["run"]["pull_request"]["number"].as_u64().unwrap();
         fix.forge
             .set_state(pr_num, PullRequestState::Approved)
             .unwrap();
@@ -430,7 +430,7 @@ nodes:
         )
         .await;
         assert_eq!(resolved["result"]["isError"], Value::Bool(false));
-        let pr_num = resolved["result"]["structuredContent"]["pull_request"]["number"]
+        let pr_num = resolved["result"]["structuredContent"]["run"]["pull_request"]["number"]
             .as_u64()
             .unwrap();
         fix.forge
@@ -639,7 +639,7 @@ nodes:
             }),
         )
         .await;
-        let pr_num = after_go["pull_request"]["number"].as_u64().unwrap();
+        let pr_num = after_go["run"]["pull_request"]["number"].as_u64().unwrap();
         fix.forge
             .set_state(pr_num, PullRequestState::Approved)
             .unwrap();
@@ -712,7 +712,7 @@ nodes:
             .await
             .unwrap();
         let after_go: RunView = client
-            .call(
+            .call::<_, DecisionResolveResult>(
                 "decision.resolve",
                 &DecisionResolveParams {
                     run_id: run_id.clone(),
@@ -725,7 +725,8 @@ nodes:
                 },
             )
             .await
-            .unwrap();
+            .unwrap()
+            .run;
         let pr_num = after_go.pull_request.as_ref().unwrap().number;
         fix.forge
             .set_state(pr_num, PullRequestState::Approved)

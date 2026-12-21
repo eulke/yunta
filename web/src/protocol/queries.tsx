@@ -1,4 +1,4 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { focusManager, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   createContext,
   useCallback,
@@ -658,6 +658,26 @@ export function useDecision(params: DecisionGetParams, enabled = true) {
     queryFn: () => yuntaClient.call("decision.get", params),
     enabled: enabled && params.run_id.length > 0 && params.decision_id.length > 0,
     staleTime: 5_000,
+    // The daemon words an open decision from the configuration as it stands when it is read, and
+    // no event says that a person edited a file, so an open decision is read again on focus.
+    refetchOnWindowFocus: (query) => (query.state.data?.open ? "always" : false),
+  });
+}
+
+/**
+ * Makes the browser window gaining focus count as regaining focus for the queries that read
+ * again on it, beside the tab turning visible: a person who edits a file in another window and
+ * comes back to a tab that stayed visible fires no `visibilitychange`.
+ */
+export function watchWindowFocus(): void {
+  focusManager.setEventListener((onFocus) => {
+    const listener = () => onFocus();
+    window.addEventListener("visibilitychange", listener);
+    window.addEventListener("focus", listener);
+    return () => {
+      window.removeEventListener("visibilitychange", listener);
+      window.removeEventListener("focus", listener);
+    };
   });
 }
 
@@ -1184,7 +1204,7 @@ export function useRunMutations() {
     }),
     grantRun: useMutation({
       mutationFn: (params: RunGrantParams) => yuntaClient.call("run.grant", params),
-      onSuccess: (run) => invalidateRuns(run.id),
+      onSuccess: (granted) => invalidateRuns(granted.run.id),
     }),
     syncRun: useMutation({
       mutationFn: (runId: string) => yuntaClient.call("run.sync", { run_id: runId }),
@@ -1232,7 +1252,7 @@ export function useDecisionMutations() {
           return_after_commit: true,
           supports_criterion_scopes: true,
         }),
-      onSuccess: (run, vars) => {
+      onSuccess: ({ run }, vars) => {
         qc.setQueryData<RunView>(queryKeys.run(run.id), (old) =>
           old && old.revision > run.revision ? old : run,
         );

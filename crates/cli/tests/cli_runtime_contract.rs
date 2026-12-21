@@ -70,16 +70,19 @@ nodes:
 ";
 
     async fn setup_daemon(root: &Path) -> (LocalDaemon, Arc<Engine>, PathBuf) {
+        setup_daemon_with_config(root, "version: 1\nproject:\n  base: main\n").await
+    }
+
+    async fn setup_daemon_with_config(
+        root: &Path,
+        config: &str,
+    ) -> (LocalDaemon, Arc<Engine>, PathBuf) {
         let proj = root.join("proj");
         let person = root.join("person");
         let data = root.join("data");
         let sock = root.join("daemon.sock");
         std::fs::create_dir_all(proj.join(".yunta/workflows")).unwrap();
-        std::fs::write(
-            proj.join(".yunta/config.yaml"),
-            "version: 1\nproject:\n  base: main\n",
-        )
-        .unwrap();
+        std::fs::write(proj.join(".yunta/config.yaml"), config).unwrap();
         let stop_flag = root.join("stop-slow");
         let slow_wf = format!(
             "version: 1\ndescription: Deterministic command workflow for SIGINT test\ndefaults:\n  on_failure:\n    \"*\": ask\nnodes:\n  wait-step:\n    kind: command\n    script: \"while [ ! -f '{}' ]; do sleep 0.1; done\"\n",
@@ -158,6 +161,472 @@ nodes:
             cmd.env(k, v);
         }
         cmd.output().expect("spawn compiled yunta")
+    }
+
+    async fn run_bin_async(
+        sock: &Path,
+        cwd: &Path,
+        args: &[&str],
+        envs: &[(&str, &str)],
+    ) -> std::process::Output {
+        let (sock, cwd) = (sock.to_path_buf(), cwd.to_path_buf());
+        let args: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
+        let envs: Vec<(String, String)> = envs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        tokio::task::spawn_blocking(move || {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            let envs: Vec<(&str, &str)> =
+                envs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            run_bin(&sock, &cwd, &args, &envs)
+        })
+        .await
+        .unwrap()
+    }
+
+    const REBIND_WF: &str = "\
+version: 1
+description: One agent node whose runner the person rebinds
+defaults:
+  runner: builder
+  on_failure:
+    \"*\": ask
+nodes:
+  draft:
+    kind: agent
+    prompt: Draft the change.
+    outputs:
+      summary: text
+";
+
+    const CLAUDE_BUILDER: &str =
+        "version: 1\nproject:\n  base: main\nrunners:\n  builder:\n    provider: claude\n    model: opus\n";
+
+    const CODEX_BUILDER: &str = "version: 1\nproject:\n  base: main\nrunners:\n  builder:\n    provider: codex\n    model: gpt-5.3-codex\n";
+
+    /// A runner whose account refuses every session, for a spent quota or a refused credential,
+    /// with no fallback left: a failure decision opens and the run waits. Rebind refuses an
+    /// unchanged configuration and a definition the organization forbids, each with its words,
+    /// and leaves the decision open. Once the project's configuration gives the runner another
+    /// provider, the decision shows the change, `yunta decide <run> rebind` applies it, the run
+    /// finishes on the new runner, its log holds the person's `runner_rebound`, and a replay of
+    /// that log gives the engine's state with the configuration file changed again.
+    ///
+    /// Reached by: `crates/engine/src/engine.rs`, `crates/engine/src/exec_loop/session.rs`, `crates/domain/src/drift.rs`, `crates/domain/src/fold.rs`, `crates/domain/src/resolution.rs`, `crates/domain/src/scheduler.rs`, `crates/server/src/dispatch.rs`, `crates/render/src/plan.rs`, `crates/render/src/method_views/core.rs`, `crates/cli/src/commands/runs.rs`
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rebind_applies_the_configured_runner_after_an_account_refusal() {
+        use yunta_domain::event::{ActorKind, EventBody, RunStatus, SessionFailureCause};
+        use yunta_domain::fold::{fold, RunState};
+        use yunta_domain::policy::OrgPolicy;
+        use yunta_protocol::views::{ExpectedRevision, WorkflowPlace};
+        use yunta_providers::port::SessionFailureCause as AccountRefusal;
+        use yunta_testkit::agent_double::{
+            ProtocolTestMode, ProtocolTestProvider, TestProviderTrace,
+        };
+
+        let refusals = [
+            (
+                AccountRefusal::QuotaExhausted {
+                    message: "account quota exhausted".into(),
+                },
+                SessionFailureCause::QuotaExhausted,
+            ),
+            (
+                AccountRefusal::RefusedAuthentication {
+                    message: "credential refused".into(),
+                },
+                SessionFailureCause::RefusedAuthentication,
+            ),
+        ];
+        for (refusal, cause) in refusals {
+            let tmp = TempDir::new().unwrap();
+            let home = tmp.path().join("home");
+            let home_str = home.to_str().unwrap().to_string();
+            let envs = [("HOME", home_str.as_str()), ("NO_COLOR", "1")];
+            let (daemon, engine, proj) = setup_daemon_with_config(tmp.path(), CLAUDE_BUILDER).await;
+            let sock = daemon.socket_path().to_path_buf();
+            let fake_codex = tmp.path().join("fake-bin/codex");
+            std::fs::write(&fake_codex, "#!/bin/sh\nexit 0\n").unwrap();
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+            }
+            let trace = TestProviderTrace::new();
+            engine.set_provider_factory(ProtocolTestProvider::factory(
+                ProtocolTestMode::RefusedBy {
+                    provider: "claude".into(),
+                    cause: refusal,
+                },
+                Arc::clone(&trace),
+            ));
+            engine
+                .workflows()
+                .save(
+                    "rebind",
+                    &WorkflowPlace::Project,
+                    REBIND_WF,
+                    &ExpectedRevision::Absent,
+                )
+                .unwrap();
+
+            let started = run_bin_async(
+                &sock,
+                &proj,
+                &["--json", "run", "rebind", "Draft it"],
+                &envs,
+            )
+            .await;
+            assert_eq!(
+                started.status.code(),
+                Some(3),
+                "a refused account with no fallback waits on a decision; stderr={}",
+                String::from_utf8_lossy(&started.stderr)
+            );
+            let started: Value = serde_json::from_slice(&started.stdout).unwrap();
+            let run = started["id"].as_str().unwrap().to_string();
+            let run_id = RunId::parse(&run).unwrap();
+            let events = engine.events_for_run(&run_id).unwrap();
+            assert!(!events
+                .iter()
+                .any(|e| matches!(e.body, EventBody::RunStopped { .. })));
+            assert!(events.iter().any(|e| matches!(
+                &e.body,
+                EventBody::NodeFailed {
+                    failure: yunta_domain::event::Failure::Session { cause: failed },
+                    ..
+                } if *failed == cause
+            )));
+
+            let refusal = |out: std::process::Output| -> String {
+                assert_ne!(out.status.code(), Some(0));
+                let err: Value = serde_json::from_slice(&out.stderr).unwrap_or_else(|_| {
+                    panic!("a JSON refusal: {}", String::from_utf8_lossy(&out.stderr))
+                });
+                err["fix"].as_str().unwrap_or_default().to_string()
+            };
+            let unchanged = refusal(
+                run_bin_async(&sock, &proj, &["--json", "decide", &run, "rebind"], &envs).await,
+            );
+            assert_eq!(
+                unchanged,
+                yunta_domain::drift::NoRunnerChange::Unchanged.to_string(),
+                "an unchanged configuration is refused with what to change"
+            );
+
+            std::fs::write(proj.join(".yunta/config.yaml"), CODEX_BUILDER).unwrap();
+            let policy = OrgPolicy {
+                providers_allow: vec!["claude".into()],
+                ..OrgPolicy::default()
+            };
+            let (_, policy_words) = policy
+                .check_provider_and_model("codex", Some("gpt-5.3-codex"))
+                .unwrap_err();
+            engine.set_active_policy(Some(policy));
+            let forbidden = refusal(
+                run_bin_async(&sock, &proj, &["--json", "decide", &run, "rebind"], &envs).await,
+            );
+            engine.set_active_policy(None);
+            assert!(
+                forbidden.contains(&policy_words),
+                "a definition the organization forbids is refused in the policy's words: {forbidden}"
+            );
+            let events = engine.events_for_run(&run_id).unwrap();
+            assert!(
+                !events.iter().any(|e| matches!(
+                    e.body,
+                    EventBody::DecisionResolved { .. } | EventBody::RunnerRebound { .. }
+                )),
+                "a refused rebind leaves the decision open"
+            );
+
+            let shown = run_bin_async(&sock, &proj, &["decide", &run], &envs).await;
+            assert_eq!(shown.status.code(), Some(0));
+            let shown = String::from_utf8_lossy(&shown.stdout);
+            for line in [
+                "Your .yunta/config.yaml changed since this run started:",
+                "runners.builder  claude / opus -> codex / gpt-5.3-codex",
+                "1. retry as it was (retry)",
+                "2. apply the new runner from here (rebind)",
+            ] {
+                assert!(shown.contains(line), "missing {line:?} in:\n{shown}");
+            }
+
+            let rebound = run_bin_async(&sock, &proj, &["decide", &run, "rebind"], &envs).await;
+            assert_eq!(
+                rebound.status.code(),
+                Some(0),
+                "stderr={}",
+                String::from_utf8_lossy(&rebound.stderr)
+            );
+            let rebound = String::from_utf8_lossy(&rebound.stdout);
+            assert!(
+                rebound.contains("applied runners.builder  claude / opus -> codex / gpt-5.3-codex"),
+                "the answer names what it applied: {rebound}"
+            );
+
+            assert_eq!(engine.get_run(&run_id).unwrap().status, RunStatus::Finished);
+            assert_eq!(
+                *trace.opened_providers.lock().unwrap(),
+                ["claude", "codex"],
+                "the retry launches the rebound runner"
+            );
+            let events = engine.events_for_run(&run_id).unwrap();
+            let rebound_by = events
+                .iter()
+                .find_map(|e| match &e.body {
+                    EventBody::RunnerRebound { runner, config } => {
+                        Some((runner.as_str(), config.label(), e.actor.clone()))
+                    }
+                    _ => None,
+                })
+                .expect("the log records the rebound runner");
+            assert_eq!(rebound_by.0, "builder");
+            assert_eq!(rebound_by.1, "codex / gpt-5.3-codex");
+            assert_eq!(rebound_by.2.kind, ActorKind::Person);
+            assert_eq!(rebound_by.2.id, "alice");
+
+            std::fs::write(proj.join(".yunta/config.yaml"), CLAUDE_BUILDER).unwrap();
+            let replayed = events.iter().fold(RunState::default(), fold);
+            assert_eq!(replayed, engine.fold_run_state(&run_id).unwrap());
+            assert_eq!(
+                replayed
+                    .config
+                    .runners
+                    .get(&yunta_domain::id::RunnerName::parse("builder").unwrap())
+                    .map(yunta_domain::config::RunnerConfig::label)
+                    .as_deref(),
+                Some("codex / gpt-5.3-codex"),
+                "the replay takes the runner from the log, not the file"
+            );
+
+            daemon.stop().await;
+        }
+    }
+
+    /// `yunta decide <run> grant` on a cap decision says what the engine granted, in the sentence
+    /// `yunta grant` answers with: the proposal when no amount is given, the typed amount as the
+    /// engine read it otherwise.
+    ///
+    /// Reached by: `crates/domain/src/resolution.rs`, `crates/engine/src/engine.rs`, `crates/server/src/dispatch.rs`, `crates/render/src/method_views/core.rs`
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn deciding_grant_says_what_the_engine_granted() {
+        use yunta_domain::event::CapKind;
+        use yunta_protocol::views::{ExpectedRevision, WorkflowPlace};
+        use yunta_providers::port::SessionFailureCause;
+        use yunta_testkit::agent_double::{
+            ProtocolTestMode, ProtocolTestProvider, TestProviderTrace,
+        };
+
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let home_str = home.to_str().unwrap().to_string();
+        let envs = [("HOME", home_str.as_str()), ("NO_COLOR", "1")];
+        let config = format!("{CLAUDE_BUILDER}limits:\n  session_wall: 30m\n");
+        let (daemon, engine, proj) = setup_daemon_with_config(tmp.path(), &config).await;
+        let sock = daemon.socket_path().to_path_buf();
+        engine.set_provider_factory(ProtocolTestProvider::factory(
+            ProtocolTestMode::RefusedBy {
+                provider: "claude".into(),
+                cause: SessionFailureCause::CapExceeded {
+                    cap: CapKind::WallTime,
+                    used: 1_800_400,
+                    limit: 1_800_000,
+                },
+            },
+            TestProviderTrace::new(),
+        ));
+        engine
+            .workflows()
+            .save(
+                "rebind",
+                &WorkflowPlace::Project,
+                REBIND_WF,
+                &ExpectedRevision::Absent,
+            )
+            .unwrap();
+        let started = run_bin_async(
+            &sock,
+            &proj,
+            &["--json", "run", "rebind", "Draft it"],
+            &envs,
+        )
+        .await;
+        assert_eq!(
+            started.status.code(),
+            Some(3),
+            "a cap stop waits on a decision"
+        );
+        let started: Value = serde_json::from_slice(&started.stdout).unwrap();
+        let run = started["id"].as_str().unwrap().to_string();
+
+        for (args, granted) in [
+            (
+                vec!["decide", run.as_str(), "grant"],
+                "granted node draft 7m 30s more of wall time",
+            ),
+            (
+                vec!["decide", run.as_str(), "grant", "--text", "10m"],
+                "granted node draft 10m more of wall time",
+            ),
+        ] {
+            let decided = run_bin_async(&sock, &proj, &args, &envs).await;
+            assert_eq!(
+                decided.status.code(),
+                Some(0),
+                "stderr={}",
+                String::from_utf8_lossy(&decided.stderr)
+            );
+            let decided = String::from_utf8_lossy(&decided.stdout);
+            assert!(
+                decided.contains(granted),
+                "the answer says what the engine granted: {decided}"
+            );
+        }
+
+        daemon.stop().await;
+    }
+
+    /// `yunta grant` takes the amount in the notation the configuration takes for the cap's
+    /// limit and says what it granted in those words; a bare number of milliseconds is refused
+    /// for wall time, and the cap reads in every spelling `CapKind` takes while help and refusals
+    /// name the canonical caps.
+    ///
+    /// Reached by: `crates/domain/src/grant.rs`, `crates/engine/src/engine.rs`, `crates/cli/src/cli/args.rs`, `crates/render/src/method_views/core.rs`
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_grant_reads_and_answers_in_the_notation_a_person_configures() {
+        use yunta_domain::event::{CapKind, EventBody};
+
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let home_str = home.to_str().unwrap().to_string();
+        let envs = [("HOME", home_str.as_str()), ("NO_COLOR", "1")];
+        let (daemon, engine, proj) = setup_daemon_with_config(
+            tmp.path(),
+            "version: 1\nproject:\n  base: main\nlimits:\n  session_wall: 30m\n",
+        )
+        .await;
+        let sock = daemon.socket_path().to_path_buf();
+        let started = run_bin_async(&sock, &proj, &["--json", "run", "gated"], &envs).await;
+        assert_eq!(started.status.code(), Some(3));
+        let started: Value = serde_json::from_slice(&started.stdout).unwrap();
+        let run = started["id"].as_str().unwrap().to_string();
+        let run_id = RunId::parse(&run).unwrap();
+        let wall_time_grants = || -> Vec<u64> {
+            engine
+                .events_for_run(&run_id)
+                .unwrap()
+                .iter()
+                .filter_map(|e| match &e.body {
+                    EventBody::GrantRecorded {
+                        cap: CapKind::WallTime,
+                        amount,
+                        node: Some(node),
+                    } if node.as_str() == "plan-gate" => Some(*amount),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        let granted = run_bin_async(
+            &sock,
+            &proj,
+            &[
+                "grant",
+                &run,
+                "10m",
+                "--cap",
+                "wall_time",
+                "--node",
+                "plan-gate",
+            ],
+            &envs,
+        )
+        .await;
+        assert_eq!(
+            granted.status.code(),
+            Some(0),
+            "stderr={}",
+            String::from_utf8_lossy(&granted.stderr)
+        );
+        let said = String::from_utf8_lossy(&granted.stdout);
+        assert!(
+            said.contains("granted node plan-gate 10m more of wall time"),
+            "the answer says the grant in the person's notation: {said}"
+        );
+        assert_eq!(wall_time_grants(), [600_000]);
+
+        let refused = run_bin_async(
+            &sock,
+            &proj,
+            &[
+                "--json",
+                "grant",
+                &run,
+                "600000",
+                "--cap",
+                "wall_time",
+                "--node",
+                "plan-gate",
+            ],
+            &envs,
+        )
+        .await;
+        assert_ne!(refused.status.code(), Some(0));
+        let refusal: Value = serde_json::from_slice(&refused.stderr).unwrap();
+        assert_eq!(refusal["rule"], "grant_amount");
+        assert_eq!(
+            refusal["fix"],
+            "`600000` is not a duration; give a duration such as 10m"
+        );
+        assert_eq!(wall_time_grants(), [600_000]);
+
+        let dashed = run_bin_async(
+            &sock,
+            &proj,
+            &[
+                "grant",
+                &run,
+                "1m",
+                "--cap",
+                "wall-time",
+                "--node",
+                "plan-gate",
+            ],
+            &envs,
+        )
+        .await;
+        assert_eq!(
+            dashed.status.code(),
+            Some(0),
+            "stderr={}",
+            String::from_utf8_lossy(&dashed.stderr)
+        );
+        assert_eq!(wall_time_grants(), [600_000, 60_000]);
+
+        let unknown =
+            run_bin_async(&sock, &proj, &["grant", &run, "1", "--cap", "depth"], &envs).await;
+        assert_eq!(unknown.status.code(), Some(2));
+        let unknown = String::from_utf8_lossy(&unknown.stderr);
+        assert!(
+            unknown.contains(
+                "expected one of tokens, session_tokens, wall_time, visits, memory, processes, disk"
+            ),
+            "a refused cap names the canonical caps: {unknown}"
+        );
+
+        let help = run_bin_async(&sock, &proj, &["grant", "--help"], &envs).await;
+        let help = String::from_utf8_lossy(&help.stdout);
+        for example in ["`20000`", "`10m`", "`512MiB`", "wall_time"] {
+            assert!(help.contains(example), "help shows {example}: {help}");
+        }
+        assert!(
+            !help.contains("wall-time"),
+            "help names the canonical cap: {help}"
+        );
+
+        daemon.stop().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -6,7 +6,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use yunta_contract::tools::SessionNodeKind;
 use yunta_domain::check::CheckedWorkflow;
@@ -133,10 +132,11 @@ pub async fn execute_run_tasks(
             node_secrets.extend(mcfg.secrets.iter().cloned());
         }
     }
-    let node_timeout = wf_node
-        .common
-        .timeout
-        .map(|d| Duration::from_secs(d.0.max(1)));
+    let node_timeout = super::budget::node_deadline(
+        state,
+        &super::budget::frame_node(&node),
+        wf_node.common.timeout,
+    );
 
     match &tasks_node.plan {
         TaskPlanSource::SelfPlan => {
@@ -565,7 +565,11 @@ pub async fn execute_run_tasks(
                     let width = super::budget::task_width(
                         room,
                         max_parallel,
-                        super::budget::session_ceiling(&snapshot, tasks_node.max_weighted_tokens),
+                        super::budget::session_ceiling(
+                            &snapshot,
+                            &node,
+                            tasks_node.max_weighted_tokens,
+                        ),
                     );
                     // Local judgment can recover a saved edit even with no
                     // funded turn. Provider entry still checks admission.
@@ -1781,12 +1785,15 @@ async fn run_single_plan_task(
             }));
         }
     };
-    let node_timeout = checked
-        .workflow
-        .nodes
-        .get(&node.leaf())
-        .and_then(|n| n.common.timeout)
-        .map(|d| Duration::from_secs(d.0.max(1)));
+    let node_timeout = super::budget::node_deadline(
+        state,
+        &super::budget::frame_node(node),
+        checked
+            .workflow
+            .nodes
+            .get(&node.leaf())
+            .and_then(|n| n.common.timeout),
+    );
     let bound_plan_source = plan_source.cloned().or_else(|| match &tasks_node.plan {
         TaskPlanSource::Ref(plan_ref) => {
             crate::exec_loop::prompt::PlanSource::from_plan_ref(node.parent().as_ref(), plan_ref)

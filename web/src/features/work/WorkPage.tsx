@@ -35,7 +35,13 @@ import {
 import { useActiveProject } from "../../lib/project";
 import { runStatusTone } from "../../lib/ui-helpers";
 import { hasMinimumRole } from "../../protocol/client";
-import type { RunPruneResult, RunView } from "../../protocol/generated";
+import {
+  CAP_KINDS,
+  type CapKind,
+  RUN_ONLY_CAP_KINDS,
+  type RunPruneResult,
+  type RunView,
+} from "../../protocol/generated";
 import {
   useMaintenanceState,
   usePolicyStatus,
@@ -86,8 +92,9 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
   const [runnerTarget, setRunnerTarget] = useState<RunView | null>(null);
   const [selectedRunner, setSelectedRunner] = useState("");
   const [grantTarget, setGrantTarget] = useState<RunView | null>(null);
-  const [grantCap, setGrantCap] = useState("tokens");
-  const [grantAmount, setGrantAmount] = useState("250000");
+  const [grantCap, setGrantCap] = useState<CapKind>(CAP_KINDS[0]);
+  const [grantNode, setGrantNode] = useState("");
+  const [grantAmount, setGrantAmount] = useState("");
 
   // Clean up prune modal (2-step preview via run.prune { dry_run: true }).
   const [pruneOpen, setPruneOpen] = useState(false);
@@ -145,10 +152,9 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
     );
   };
 
-  const parsedGrantAmount = /^\d+$/.test(grantAmount.trim())
-    ? Number.parseInt(grantAmount.trim(), 10)
-    : Number.NaN;
-  const grantAmountValid = Number.isInteger(parsedGrantAmount) && parsedGrantAmount > 0;
+  const grantAmountValid = grantAmount.trim() !== "";
+  // A cap that is the run's alone rises for the whole run; the engine refuses a node for it.
+  const grantTakesNode = !(RUN_ONLY_CAP_KINDS as readonly CapKind[]).includes(grantCap);
 
   return (
     <main className="mx-auto w-full max-w-5xl px-4 py-7 md:px-9 md:py-9">
@@ -302,6 +308,18 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
               <ErrorBanner error={mutations.resumeRun.error} />
             ) : null}
             {mutations.syncRun.isError ? <ErrorBanner error={mutations.syncRun.error} /> : null}
+            {!grantTarget && mutations.grantRun.data ? (
+              <p role="status" className="flex flex-wrap items-center gap-2 text-label">
+                <Link
+                  to="/runs/$runId"
+                  params={{ runId: mutations.grantRun.data.run.id }}
+                  className="font-mono text-code font-medium text-ink-primary hover:text-tone-accent-fg hover:underline"
+                >
+                  {shortRunId(mutations.grantRun.data.run.id)}
+                </Link>
+                <span className="text-tone-success-fg">{mutations.grantRun.data.granted}</span>
+              </p>
+            ) : null}
             {!closeTarget && mutations.closeRun.isError ? (
               <ErrorBanner error={mutations.closeRun.error} />
             ) : null}
@@ -353,8 +371,9 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
                             onGrant={() => {
                               mutations.grantRun.reset();
                               setGrantTarget(run);
-                              setGrantCap("tokens");
-                              setGrantAmount("250000");
+                              setGrantCap(CAP_KINDS[0]);
+                              setGrantNode("");
+                              setGrantAmount("");
                             }}
                             onSync={() => mutations.syncRun.mutate(run.id)}
                             onClose={() => {
@@ -544,7 +563,8 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
                   {
                     run_id: grantTarget.id,
                     cap: grantCap,
-                    amount: parsedGrantAmount,
+                    amount: grantAmount.trim(),
+                    ...(grantTakesNode && grantNode ? { node: grantNode } : {}),
                   },
                   { onSuccess: () => setGrantTarget(null) },
                 );
@@ -556,29 +576,47 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
         }
       >
         <div className="space-y-3">
-          {mutations.grantRun.isError ? <ErrorBanner error={mutations.grantRun.error} /> : null}
           <label className="block">
             <span className="text-label text-ink-primary">Cap</span>
             <select
               value={grantCap}
-              onChange={(e) => setGrantCap(e.target.value)}
+              onChange={(e) => setGrantCap(e.target.value as CapKind)}
               className="mt-1 w-full rounded-sm border border-border-default bg-surface-base px-2.5 py-1.5 text-body text-ink-primary"
             >
-              <option value="tokens">tokens</option>
-              <option value="visits">visits</option>
-              <option value="wall_time">wall_time (seconds)</option>
+              {CAP_KINDS.map((cap) => (
+                <option key={cap} value={cap}>
+                  {cap}
+                </option>
+              ))}
             </select>
           </label>
+          {grantTakesNode ? (
+            <label className="block">
+              <span className="text-label text-ink-primary">Node</span>
+              <select
+                value={grantNode}
+                onChange={(e) => setGrantNode(e.target.value)}
+                className="mt-1 w-full rounded-sm border border-border-default bg-surface-base px-2.5 py-1.5 text-body text-ink-primary"
+              >
+                <option value="">the whole run</option>
+                {(grantTarget?.route.nodes ?? []).map((node) => (
+                  <option key={node.path} value={node.path}>
+                    {node.path}
+                  </option>
+                ))}
+              </select>
+            </label>
+          ) : null}
           <label className="block">
             <span className="text-label text-ink-primary">Amount to add</span>
             <input
-              type="number"
-              min={1}
+              type="text"
               value={grantAmount}
               onChange={(e) => setGrantAmount(e.target.value)}
               className="mt-1 w-full rounded-sm border border-border-default bg-surface-base px-2.5 py-1.5 text-body text-ink-primary"
             />
           </label>
+          {mutations.grantRun.isError ? <ErrorBanner error={mutations.grantRun.error} /> : null}
         </div>
       </ModalDialog>
 

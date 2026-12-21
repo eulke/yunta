@@ -193,6 +193,10 @@ nodes:
             cmd.env_remove("CI");
             cmd.env_remove("GITHUB_ACTIONS");
             cmd.env_remove("YUNTA_NO_TUI");
+            // The child never reads the real home; a test that seeds one passes its own `HOME`.
+            let home = sock.parent().unwrap_or(cwd).join("home");
+            std::fs::create_dir_all(&home).expect("create the child's home");
+            cmd.env("HOME", &home);
             for (k, v) in extra_env {
                 cmd.env(k, v);
             }
@@ -1390,15 +1394,16 @@ fi
                 .grant_run(
                     &yunta_protocol::methods::RunGrantParams {
                         run_id: run_mut.clone(),
-                        cap: "tokens".to_string(),
-                        amount: 10_000,
+                        cap: yunta_domain::event::CapKind::Tokens,
+                        amount: "10000".into(),
+                        node: None,
                         delegated_actor: None,
                     },
                     Actor::person("alice", Surface::Cli),
                 )
                 .unwrap();
             assert!(
-                granted.revision > initial_rev,
+                granted.run.revision > initial_rev,
                 "grant_run must advance revision beyond {initial_rev}"
             );
             // Wait until PTY switches to Voice tab, then steer + interrupt so turn 2 streams live voice!
@@ -1942,5 +1947,218 @@ nodes:
             .mode()
             & 0o777;
         assert_eq!(mode, 0o600, "pre-migration backup must be mode 0600");
+    }
+
+    const REBIND_WF: &str = "\
+version: 1
+description: One agent node whose runner the person rebinds
+defaults:
+  runner: builder
+  on_failure:
+    \"*\": ask
+nodes:
+  draft:
+    kind: agent
+    prompt: Draft the change.
+    outputs:
+      summary: text
+";
+
+    const CLAUDE_BUILDER: &str =
+        "version: 1\nproject:\n  base: main\nrunners:\n  builder:\n    provider: claude\n    model: opus\n";
+
+    const CODEX_BUILDER: &str = "version: 1\nproject:\n  base: main\nrunners:\n  builder:\n    provider: codex\n    model: gpt-5.3-codex\n";
+
+    const NO_BUILDER: &str =
+        "version: 1\nproject:\n  base: main\nrunners:\n  spare:\n    provider: claude\n    model: opus\n";
+
+    /// The whole stumble on the real binary: a spent quota stops the run on a failure decision
+    /// whose `rebind` is withheld. The person edits the project's configuration in another window
+    /// and drops the runner by mistake: asking for `rebind` reads the decision again and says why
+    /// as the file stands, which the screen did not hold. They fix the file and come back:
+    /// regaining focus reads the decision again, the drift shows, `rebind` is chosen and
+    /// confirmed, the run screen says what it applied, and the run finishes on the new runner.
+    ///
+    /// Reached by: `crates/tui/src/state.rs`, `crates/tui/src/plan_review_state.rs`, `crates/tui/src/views/plan_review.rs`, `crates/tui/src/views/run_map.rs`, `crates/tui/src/runtime.rs`, `crates/engine/src/engine.rs`, `crates/domain/src/drift.rs`, `crates/render/src/plan.rs`
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pty_rebind_after_a_spent_quota_reads_the_edit_on_focus_and_finishes_the_run() {
+        use yunta_domain::event::{ActorKind, EventBody, RunStatus};
+        use yunta_testkit::agent_double::{
+            ProtocolTestMode, ProtocolTestProvider, TestProviderTrace,
+        };
+
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let proj = root.join("proj");
+        let home = root.join("home");
+        let sock = root.join("daemon.sock");
+        std::fs::create_dir_all(proj.join(".yunta/workflows")).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(proj.join(".yunta/config.yaml"), CLAUDE_BUILDER).unwrap();
+        std::fs::write(proj.join(".yunta/workflows/rebind.yaml"), REBIND_WF).unwrap();
+        for git_args in [
+            &["init", "-b", "main"][..],
+            &["add", "."][..],
+            &["commit", "-m", "init"][..],
+        ] {
+            let st = std::process::Command::new("git")
+                .current_dir(&proj)
+                .env("GIT_AUTHOR_NAME", "Yunta")
+                .env("GIT_AUTHOR_EMAIL", "yunta@example.invalid")
+                .env("GIT_COMMITTER_NAME", "Yunta")
+                .env("GIT_COMMITTER_EMAIL", "yunta@example.invalid")
+                .env("GIT_AUTHOR_DATE", "1700000000 +0000")
+                .env("GIT_COMMITTER_DATE", "1700000000 +0000")
+                .args(git_args)
+                .status()
+                .unwrap();
+            assert!(st.success());
+        }
+        let fake_bin = root.join("fake-bin");
+        std::fs::create_dir_all(&fake_bin).unwrap();
+        for cli in ["claude", "codex"] {
+            let path = fake_bin.join(cli);
+            std::fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let engine = Arc::new(
+            Engine::open(
+                proj.clone(),
+                root.join("person"),
+                root.join("data"),
+                Arc::new(InMemoryForge::new()),
+                fixed_clock(),
+                true,
+                yunta_sandbox::host_paths::HostPaths {
+                    path_var: format!("{}:/usr/bin:/bin", fake_bin.display()),
+                    ..yunta_testkit::host::host_paths(home)
+                },
+            )
+            .unwrap(),
+        );
+        let trace = TestProviderTrace::new();
+        engine.set_provider_factory(ProtocolTestProvider::factory(
+            ProtocolTestMode::RefusedBy {
+                provider: "claude".into(),
+                cause: yunta_providers::port::SessionFailureCause::QuotaExhausted {
+                    message: "account quota exhausted".into(),
+                },
+            },
+            Arc::clone(&trace),
+        ));
+        let run = engine
+            .start_run(
+                &RunRequest {
+                    workflow: "rebind".into(),
+                    request: Some("Draft it".into()),
+                    gates: Default::default(),
+                    inputs: Default::default(),
+                    ask_always: false,
+                    base: None,
+                    with_changes: false,
+                    runners: Default::default(),
+                    idempotency_key: None,
+                    project: None,
+                },
+                Actor::person("alice", Surface::Cli),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            run.status,
+            RunStatus::Waiting,
+            "a spent quota waits on a decision"
+        );
+        let run_id = run.id.clone();
+        let dispatcher =
+            Arc::new(Dispatcher::new(engine.clone(), sock.clone(), "alice".to_string()).unwrap());
+        let daemon = LocalDaemon::bind(sock.clone(), dispatcher).await.unwrap();
+
+        let engine_c = Arc::clone(&engine);
+        let run_c = run_id.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut pty =
+                LivePtyHarness::spawn(&sock, &proj, 140, 40, &["decide", run_c.as_str()], &[]);
+            pty.wait_for("the failure decision with rebind withheld", |scr| {
+                let txt = scr.contents();
+                txt.contains("draft failed: the provider account's quota is exhausted")
+                    && txt.contains("1. retry")
+                    && txt.contains("2. apply the new runner from here [unavailable")
+            });
+
+            // Asked for while withheld, after an edit that dropped the runner: the screen holds
+            // the reason of the file as it was, so only the decision read again can give this one.
+            // Waiting for it also puts that read behind the edit that follows.
+            std::fs::write(proj.join(".yunta/config.yaml"), NO_BUILDER).unwrap();
+            pty.send(b"2");
+            pty.wait_for("why rebind is withheld as the file stands", |scr| {
+                scr.contents().contains("no longer defines runner")
+            });
+
+            // Fixed in another window; coming back reads the decision again.
+            std::fs::write(proj.join(".yunta/config.yaml"), CODEX_BUILDER).unwrap();
+            pty.send(b"\x1b[O");
+            pty.send(b"\x1b[I");
+            pty.wait_for("the drift read again on focus", |scr| {
+                let txt = scr.contents();
+                txt.contains("Your .yunta/config.yaml changed since this run started:")
+                    && txt.contains("runners.builder  claude / opus -> codex / gpt-5.3-codex")
+                    && txt.contains("1. retry as it was")
+                    && !txt.contains("[unavailable")
+            });
+
+            pty.send(b"2");
+            pty.wait_for("rebind armed under its label", |scr| {
+                scr.contents()
+                    .contains("Confirm [2] apply the new runner from here")
+            });
+            for _ in 0..20 {
+                if pty.screen_text().contains("Enter confirm decision") {
+                    break;
+                }
+                pty.send(b"j");
+                let _ = pty.pump_once(Duration::from_millis(PTY_POLL_MS));
+            }
+            pty.wait_for("every consequence read", |scr| {
+                scr.contents().contains("Enter confirm decision")
+            });
+            pty.send(b"\r");
+            pty.wait_for("the run screen says what rebind applied", |scr| {
+                scr.contents()
+                    .contains("applied runners.builder  claude / opus -> codex / gpt-5.3-codex")
+            });
+            pty.wait_for("the run finishes on the new runner", |_| {
+                engine_c.get_run(&run_c).unwrap().status == RunStatus::Finished
+            });
+
+            pty.send(b"q");
+            pty.wait_for("returned to Runs", |scr| scr.contents().contains("Runs"));
+            pty.send(b"q");
+            pty.wait_exit_ok();
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(
+            *trace.opened_providers.lock().unwrap(),
+            ["claude", "codex"],
+            "the retry launches the rebound runner"
+        );
+        let rebound_by = engine
+            .events_for_run(&run_id)
+            .unwrap()
+            .iter()
+            .find_map(|e| match &e.body {
+                EventBody::RunnerRebound { runner, config } => {
+                    Some((runner.as_str().to_string(), config.label(), e.actor.clone()))
+                }
+                _ => None,
+            })
+            .expect("the log records the rebound runner");
+        assert_eq!(rebound_by.0, "builder");
+        assert_eq!(rebound_by.1, "codex / gpt-5.3-codex");
+        assert_eq!(rebound_by.2.kind, ActorKind::Person);
+        daemon.stop().await;
     }
 }

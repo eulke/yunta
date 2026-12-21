@@ -23,15 +23,15 @@ use yunta_domain::metrics::{FlakyTestRecord, MetricsSummaryView};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
     ConfigCheckParams, ConfigSaveParams, DecisionGetParams, DecisionMarkOpenedParams,
-    DecisionNoteParams, DecisionResolveParams, InitiativeIdParams, InitiativeListResult,
-    KnowledgeSearchHit, KnowledgeSearchParams, KnowledgeSearchResult, KnowledgeSourcesResult,
-    KnowledgeSyncParams, KnowledgeSyncResult, LearningDismissParams, LearningProposalsResult,
-    MergeQueueEvictParams, MergeQueueItemIdParams, MergeQueueStatusView, Method,
-    MetricsFlakyResult, PackParams, PolicyStatusView, PreflightMode, ProjectInitParams,
-    ProviderProbeParams, ProviderProbeResult, Role, RunDeleteParams, RunGrantParams, RunListParams,
-    RunPreflightParams, RunPruneParams, RunPruneResult, RunRequest, RunResumeParams,
-    SessionMessageParams, WorkflowCheckParams, WorkflowGetParams, WorkflowGraphParams,
-    WorkflowSaveParams, WorkflowSaveResult,
+    DecisionNoteParams, DecisionResolveParams, DecisionResolveResult, InitiativeIdParams,
+    InitiativeListResult, KnowledgeSearchHit, KnowledgeSearchParams, KnowledgeSearchResult,
+    KnowledgeSourcesResult, KnowledgeSyncParams, KnowledgeSyncResult, LearningDismissParams,
+    LearningProposalsResult, MergeQueueEvictParams, MergeQueueItemIdParams, MergeQueueStatusView,
+    Method, MetricsFlakyResult, PackParams, PolicyStatusView, PreflightMode, ProjectInitParams,
+    ProviderProbeParams, ProviderProbeResult, Role, RunDeleteParams, RunGrantParams,
+    RunGrantResult, RunListParams, RunPreflightParams, RunPruneParams, RunPruneResult, RunRequest,
+    RunResumeParams, SessionMessageParams, WorkflowCheckParams, WorkflowGetParams,
+    WorkflowGraphParams, WorkflowSaveParams, WorkflowSaveResult,
 };
 use yunta_protocol::rpc::RpcNotification;
 use yunta_protocol::views::{
@@ -152,8 +152,9 @@ pub enum Effect {
     },
     GrantRun {
         run_id: RunId,
-        cap: String,
-        amount: u64,
+        cap: yunta_domain::event::CapKind,
+        /// In the cap's notation, as a person writes it; the engine reads it.
+        amount: String,
     },
     CloseRun {
         run_id: RunId,
@@ -428,8 +429,9 @@ impl Effect {
                 amount,
             } => to_json(RunGrantParams {
                 run_id: run_id.clone(),
-                cap: cap.clone(),
-                amount: *amount,
+                cap: *cap,
+                amount: amount.clone(),
+                node: None,
                 delegated_actor: None,
             }),
             Self::DeleteRun { run_id, force } => to_json(RunDeleteParams {
@@ -688,9 +690,9 @@ impl Effect {
             }
             Self::StopRun { .. }
             | Self::ResumeRun { .. }
-            | Self::GrantRun { .. }
             | Self::CloseRun { .. }
             | Self::SyncRun { .. } => decode_or_err::<RunView>(val, News::RunUpdated),
+            Self::GrantRun { .. } => decode_or_err::<RunGrantResult>(val, News::RunGranted),
             Self::DeleteRun { run_id, .. } => News::RunDeleted(run_id.clone()),
             Self::PruneRuns { .. } => decode_or_err::<RunPruneResult>(val, News::PruneCompleted),
             Self::GetDecision { .. } => {
@@ -709,13 +711,13 @@ impl Effect {
                 })
             }
             Self::ResolveDecision { decision_id, .. } => {
-                decode_or_err::<RunView>(val, |run| News::DecisionResolved {
+                decode_or_err::<DecisionResolveResult>(val, |resolved| News::DecisionResolved {
                     decision_id: decision_id.clone(),
-                    run,
+                    resolved,
                 })
             }
-            Self::SteerSession { .. } => News::SessionSteered,
-            Self::InterruptSession { .. } => News::SessionInterrupted,
+            Self::SteerSession { run_id, .. } => News::SessionSteered(run_id.clone()),
+            Self::InterruptSession { run_id } => News::SessionInterrupted(run_id.clone()),
             Self::GetDaemonStatus => decode_or_err::<DaemonStatusView>(val, News::DaemonStatus),
             Self::GetProviderStatus => {
                 decode_or_err::<Vec<ProviderStatusView>>(val, News::ProvidersLoaded)
@@ -969,6 +971,8 @@ pub enum News {
     RunStarted(RunView),
     RunLoaded(RunView),
     RunUpdated(RunView),
+    /// A grant recorded, with the engine's sentence for what it raised.
+    RunGranted(RunGrantResult),
     RunDeleted(RunId),
     PruneCompleted(RunPruneResult),
     RunReceiptLoaded {
@@ -993,9 +997,21 @@ pub enum News {
         scope: Option<SettingsScope>,
         error: ProtocolError,
     },
+    /// The engine recorded the answer to `decision_id`: the run after it, and what it applied.
     DecisionResolved {
         decision_id: DecisionId,
-        run: RunView,
+        resolved: DecisionResolveResult,
+    },
+    /// The engine refused a resolution of `decision_id` of `run_id`; the decision stays open.
+    DecisionResolveFailed {
+        run_id: RunId,
+        decision_id: DecisionId,
+        error: ProtocolError,
+    },
+    /// A read of `decision_id` failed; what it was asked for is not answered.
+    DecisionReadFailed {
+        decision_id: DecisionId,
+        error: ProtocolError,
     },
     DecisionPlaceMarked,
     DecisionRequested {
@@ -1004,8 +1020,16 @@ pub enum News {
         decisions: Vec<DecisionSummaryView>,
     },
     VoiceReceived(VoiceMessage),
-    SessionSteered,
-    SessionInterrupted,
+    /// The live session of the run took the steering message.
+    SessionSteered(RunId),
+    /// The live session of the run took the interrupt.
+    SessionInterrupted(RunId),
+    /// The engine refused a command a person gave about the run (stop, resume, grant, close,
+    /// sync, delete, steer, interrupt).
+    RunRefused {
+        run_id: RunId,
+        error: ProtocolError,
+    },
     DaemonStatus(DaemonStatusView),
     ProvidersLoaded(Vec<ProviderStatusView>),
     MergeQueueLoaded(MergeQueueStatusView),
@@ -1379,8 +1403,8 @@ mod tests {
             },
             Effect::GrantRun {
                 run_id: run_id.clone(),
-                cap: "tokens".into(),
-                amount: 1000,
+                cap: yunta_domain::event::CapKind::Tokens,
+                amount: "1000".into(),
             },
             Effect::CloseRun {
                 run_id: run_id.clone(),

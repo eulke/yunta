@@ -372,7 +372,7 @@ async fn grant_resume_config_save_and_project_send_exact_protocol_payloads() {
         json!({
             "run_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
             "cap": "visits",
-            "amount": 50000
+            "amount": "50000"
         })
     );
     assert_eq!(calls[1].0, Method::RunGrant);
@@ -381,7 +381,7 @@ async fn grant_resume_config_save_and_project_send_exact_protocol_payloads() {
         json!({
             "run_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
             "cap": "tokens",
-            "amount": 25000
+            "amount": "25000"
         })
     );
     assert_eq!(calls[2].0, Method::RunResume);

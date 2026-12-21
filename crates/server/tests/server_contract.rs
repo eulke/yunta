@@ -57,6 +57,16 @@ fn fixed_clock() -> Clock {
 }
 
 fn setup_server_fixture() -> (TempDir, Arc<InMemoryForge>, Arc<Dispatcher>) {
+    server_fixture(SIMPLE_CONFIG, "quick", SIMPLE_WORKFLOW)
+}
+
+/// A dispatcher over a committed project under `<tmp>/project` whose configuration is `config`
+/// and whose one workflow `name` is `workflow`, with every session fulfilled.
+fn server_fixture(
+    config: &str,
+    name: &str,
+    workflow: &str,
+) -> (TempDir, Arc<InMemoryForge>, Arc<Dispatcher>) {
     let tmp = TempDir::new().expect("tempdir");
     let project = tmp.path().join("project");
     let person = tmp.path().join("person");
@@ -80,8 +90,12 @@ fn setup_server_fixture() -> (TempDir, Arc<InMemoryForge>, Arc<Dispatcher>) {
         .args(["config", "user.name", "Test"])
         .status();
     std::fs::write(project.join("README.md"), "hello\n").expect("write readme");
-    std::fs::write(project.join(".yunta/config.yaml"), SIMPLE_CONFIG).expect("write config");
-    std::fs::write(project.join(".yunta/workflows/quick.yaml"), SIMPLE_WORKFLOW).expect("write wf");
+    std::fs::write(project.join(".yunta/config.yaml"), config).expect("write config");
+    std::fs::write(
+        project.join(format!(".yunta/workflows/{name}.yaml")),
+        workflow,
+    )
+    .expect("write wf");
     let add = std::process::Command::new("git")
         .current_dir(&project)
         .args(["add", "."])
@@ -304,6 +318,215 @@ async fn restart_releases_a_dead_process_without_answering_its_question_or_waivi
     assert!(view.sessions.iter().any(|s| s.parked && !s.active));
     dispatcher.resume_interrupted_runs().await;
     assert_eq!(engine.get_run(&id).unwrap().revision, state.last_seq);
+}
+
+/// One agent node on the `builder` runner, whose failure asks the person.
+const BUILDER_WORKFLOW: &str = "version: 1
+description: One agent node whose failure the person answers
+defaults:
+  runner: builder
+  on_failure:
+    \"*\": ask
+nodes:
+  draft:
+    kind: agent
+    prompt: Draft the change.
+    outputs:
+      summary: text
+";
+
+/// A project configuration whose `builder` runner is `provider / model`.
+fn builder_config(provider: &str, model: &str) -> String {
+    format!(
+        "version: 1\nproject:\n  base: main\nrunners:\n  builder:\n    provider: {provider}\n    model: {model}\n"
+    )
+}
+
+/// Calls `method` through the dispatcher as the local person and returns its result.
+async fn rpc_ok(
+    dispatcher: &Dispatcher,
+    method: &str,
+    params: serde_json::Value,
+) -> serde_json::Value {
+    use yunta_protocol::rpc::{RpcId, RpcRequest};
+    let reply = dispatcher
+        .handle(
+            RpcRequest::new(RpcId::Number(1), method, params),
+            Surface::Cli,
+        )
+        .await;
+    assert!(reply.error.is_none(), "{method}: {:?}", reply.error);
+    reply.result.expect("a result")
+}
+
+/// The run `BUILDER_WORKFLOW` started on `dispatcher` and its open decision, once the runner's
+/// sessions fail as `cause` says.
+async fn waiting_on_a_decision(
+    dispatcher: &Dispatcher,
+    cause: yunta_providers::port::SessionFailureCause,
+) -> (RunView, yunta_domain::id::DecisionId) {
+    use yunta_testkit::agent_double::{ProtocolTestMode, ProtocolTestProvider, TestProviderTrace};
+    dispatcher
+        .engine()
+        .set_provider_factory(ProtocolTestProvider::factory(
+            ProtocolTestMode::RefusedBy {
+                provider: "claude".into(),
+                cause,
+            },
+            TestProviderTrace::new(),
+        ));
+    let run: RunView = serde_json::from_value(
+        rpc_ok(
+            dispatcher,
+            "run.start",
+            json!(RunRequest {
+                workflow: "build".into(),
+                ..Default::default()
+            }),
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(
+        run.status,
+        yunta_domain::event::RunStatus::Waiting,
+        "{run:?}"
+    );
+    let decision = run
+        .decisions
+        .iter()
+        .find(|d| d.open)
+        .expect("an open decision")
+        .id
+        .clone();
+    (run, decision)
+}
+
+/// `rebind` applies the runner the configuration gives when the answer is recorded, and the
+/// answer says so: the decision was read with one change, the file was edited again, and the
+/// result names the later definition, as the log's `runner_rebound` does. The same answer sent
+/// again reads the same.
+///
+/// Reached by: `crates/domain/src/resolution.rs`, `crates/engine/src/engine.rs`, `crates/server/src/dispatch.rs`
+#[tokio::test]
+async fn rebind_answers_the_runner_the_configuration_gives_when_the_answer_is_recorded() {
+    use yunta_domain::event::EventBody;
+    use yunta_protocol::methods::DecisionResolveResult;
+    use yunta_protocol::views::{DecisionView, RunnerChangeView};
+
+    let (tmp, _forge, dispatcher) =
+        server_fixture(&builder_config("claude", "opus"), "build", BUILDER_WORKFLOW);
+    let (run, decision) = waiting_on_a_decision(
+        &dispatcher,
+        yunta_providers::port::SessionFailureCause::QuotaExhausted {
+            message: "account quota exhausted".into(),
+        },
+    )
+    .await;
+    let config = tmp.path().join("project/.yunta/config.yaml");
+    let row = |to: &str| RunnerChangeView {
+        runner: yunta_domain::id::RunnerName::parse("builder").unwrap(),
+        from: Some("claude / opus".into()),
+        to: to.into(),
+    };
+
+    std::fs::write(&config, builder_config("codex", "gpt-5.3-codex")).unwrap();
+    let shown: DecisionView = serde_json::from_value(
+        rpc_ok(
+            &dispatcher,
+            "decision.get",
+            json!({ "run_id": run.id, "decision_id": decision }),
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(
+        shown
+            .config_drift
+            .expect("the decision shows the change")
+            .runners,
+        [row("codex / gpt-5.3-codex")]
+    );
+
+    std::fs::write(&config, builder_config("codex", "gpt-5.4")).unwrap();
+    let answer = json!({ "run_id": run.id, "decision_id": decision, "option": "rebind" });
+    for _ in 0..2 {
+        let resolved: DecisionResolveResult =
+            serde_json::from_value(rpc_ok(&dispatcher, "decision.resolve", answer.clone()).await)
+                .unwrap();
+        assert_eq!(resolved.rebound, [row("codex / gpt-5.4")]);
+        assert_eq!(resolved.granted, None);
+    }
+    let recorded: Vec<String> = dispatcher
+        .engine()
+        .events_for_run(&run.id)
+        .unwrap()
+        .iter()
+        .filter_map(|event| match &event.body {
+            EventBody::RunnerRebound { config, .. } => Some(config.label()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(recorded, ["codex / gpt-5.4"]);
+}
+
+/// A cap decision answered `grant` says what the engine raised in the sentence `run.grant`
+/// answers with: the typed amount as the engine read it, the same again when the answer is sent
+/// again, and the proposal when no amount is typed.
+///
+/// Reached by: `crates/domain/src/resolution.rs`, `crates/domain/src/grant.rs`, `crates/engine/src/engine.rs`, `crates/server/src/dispatch.rs`
+#[tokio::test]
+async fn a_grant_answers_what_the_engine_raised() {
+    use yunta_domain::event::CapKind;
+    use yunta_protocol::methods::DecisionResolveResult;
+
+    let config = format!(
+        "{}limits:\n  session_wall: 30m\n",
+        builder_config("claude", "opus")
+    );
+    let (_tmp, _forge, dispatcher) = server_fixture(&config, "build", BUILDER_WORKFLOW);
+    let (run, first) = waiting_on_a_decision(
+        &dispatcher,
+        yunta_providers::port::SessionFailureCause::CapExceeded {
+            cap: CapKind::WallTime,
+            used: 1_800_400,
+            limit: 1_800_000,
+        },
+    )
+    .await;
+    let grant = |decision: &yunta_domain::id::DecisionId, text: Option<&str>| json!({ "run_id": run.id, "decision_id": decision, "option": "grant", "text": text });
+
+    let mut next = None;
+    for _ in 0..2 {
+        let resolved: DecisionResolveResult = serde_json::from_value(
+            rpc_ok(
+                &dispatcher,
+                "decision.resolve",
+                grant(&first, Some(" 10m ")),
+            )
+            .await,
+        )
+        .unwrap();
+        assert_eq!(
+            resolved.granted.as_deref(),
+            Some("granted node draft 10m more of wall time")
+        );
+        assert!(resolved.rebound.is_empty());
+        next = resolved
+            .run
+            .decisions
+            .iter()
+            .find(|d| d.open)
+            .map(|d| d.id.clone());
+    }
+    let second = next.expect("the node stops at its cap again");
+    let resolved: DecisionResolveResult =
+        serde_json::from_value(rpc_ok(&dispatcher, "decision.resolve", grant(&second, None)).await)
+            .unwrap();
+    assert_eq!(
+        resolved.granted.as_deref(),
+        Some("granted node draft 7m 30s more of wall time")
+    );
 }
 
 #[tokio::test]

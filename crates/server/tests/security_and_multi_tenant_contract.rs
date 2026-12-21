@@ -43,10 +43,10 @@ use yunta_engine::exec_loop::confinement::{
 use yunta_forge::port::{ForgeFactory, ForgePort, InMemoryForge};
 use yunta_protocol::error::ErrorCode;
 use yunta_protocol::methods::{
-    BlobPresignGetParams, BlobPresignPutParams, DecisionResolveParams, DelegatedActor,
-    IngestionSubmitParams, MergeQueueEnqueueParams, Method, Role, RunRequest, TokenCreateParams,
-    TokenPurpose, WorkerClaimParams, WorkerControlStreamParams, WorkerHeartbeatParams,
-    WorkerRegisterParams, WorkerReleaseParams, WorkerVoiceStreamParams,
+    BlobPresignGetParams, BlobPresignPutParams, DecisionResolveParams, DecisionResolveResult,
+    DelegatedActor, IngestionSubmitParams, MergeQueueEnqueueParams, Method, Role, RunRequest,
+    TokenCreateParams, TokenPurpose, WorkerClaimParams, WorkerControlStreamParams,
+    WorkerHeartbeatParams, WorkerRegisterParams, WorkerReleaseParams, WorkerVoiceStreamParams,
 };
 use yunta_protocol::rpc::{RpcId, RpcRequest};
 use yunta_protocol::views::{RunView, VoiceMessage};
@@ -715,7 +715,7 @@ async fn multi_tenant_project_scope_rpcs_and_subscriptions_contract() {
         ("run.delete", json!({ "run_id": run_b.id })),
         (
             "run.grant",
-            json!({ "run_id": run_b.id, "cap": "tokens", "amount": 100 }),
+            json!({ "run_id": run_b.id, "cap": "tokens", "amount": "100" }),
         ),
         ("run.sync", json!({ "run_id": run_b.id })),
         ("decision.list", json!({ "run_id": run_b.id })),
@@ -2060,7 +2060,7 @@ async fn pack_blob_worker_memory_socket_and_delegated_replay_contract() {
     assert_eq!(bad_opt_err.rule.as_deref(), Some("unknown_option"));
 
     // Retrying with the SAME webhook_event_id and a valid option MUST succeed!
-    let resolved: RunView = serde_json::from_value(
+    let resolved: RunView = serde_json::from_value::<DecisionResolveResult>(
         rpc_call(
             &disp,
             &bridge_auth,
@@ -2078,7 +2078,8 @@ async fn pack_blob_worker_memory_socket_and_delegated_replay_contract() {
         .await
         .expect("retrying with valid option after failed validation must succeed without burned webhook_event_id"),
     )
-    .unwrap();
+    .unwrap()
+    .run;
     assert_eq!(resolved.status, RunStatus::Finished);
 
     // A third call replaying the now-consumed webhook_event_id MUST return Conflict(delegated_approval_replay).
@@ -2118,13 +2119,27 @@ async fn pack_blob_worker_memory_socket_and_delegated_replay_contract() {
         json!({
             "run_id": run2.id,
             "cap": "bogus_cap",
-            "amount": 100,
+            "amount": "100",
             "delegated_actor": grant_delegated
         }),
     )
     .await
     .expect_err("invalid cap name must fail without burning webhook_event_id");
-    assert_eq!(bad_cap_err.rule.as_deref(), Some("unknown_cap"));
+    assert_eq!(bad_cap_err.rule.as_deref(), Some("invalid_params"));
+    let bad_amount_err = rpc_call(
+        &disp,
+        &bridge_auth,
+        "run.grant",
+        json!({
+            "run_id": run2.id,
+            "cap": "wall_time",
+            "amount": "600000",
+            "delegated_actor": grant_delegated
+        }),
+    )
+    .await
+    .expect_err("an amount outside the cap's notation must fail without burning webhook_event_id");
+    assert_eq!(bad_amount_err.rule.as_deref(), Some("grant_amount"));
     rpc_call(
         &disp,
         &bridge_auth,
@@ -2132,7 +2147,7 @@ async fn pack_blob_worker_memory_socket_and_delegated_replay_contract() {
         json!({
             "run_id": run2.id,
             "cap": "tokens",
-            "amount": 100,
+            "amount": "100",
             "delegated_actor": grant_delegated
         }),
     )

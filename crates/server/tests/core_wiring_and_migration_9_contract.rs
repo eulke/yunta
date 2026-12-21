@@ -50,12 +50,12 @@ use yunta_forge::port::{ForgePort, InMemoryForge};
 use yunta_protocol::error::ErrorCode;
 use yunta_protocol::methods::{
     BoxRunParams, ConfigSaveParams, DecisionListParams, DecisionMarkOpenedParams,
-    DecisionNoteParams, DecisionResolveParams, MergeQueueEnqueueParams, MetricsSummaryParams,
-    PackParams, ProjectParams, Role, RunListParams, RunPruneResult, RunRequest, RunResumeParams,
-    ScheduleCatchup, ScheduleEntry, ScheduleListParams, ScheduleOverlap, ScheduleSetParams,
-    TokenCreateParams, TokenPurpose, WorkerClaimParams, WorkerRegisterParams, WorkerReleaseParams,
-    WorkflowCheckParams, WorkflowGetParams, WorkflowListParams, WorkflowSaveParams,
-    WorkflowSaveResult, WorkspacePreviewParams,
+    DecisionNoteParams, DecisionResolveParams, DecisionResolveResult, MergeQueueEnqueueParams,
+    MetricsSummaryParams, PackParams, ProjectParams, Role, RunListParams, RunPruneResult,
+    RunRequest, RunResumeParams, ScheduleCatchup, ScheduleEntry, ScheduleListParams,
+    ScheduleOverlap, ScheduleSetParams, TokenCreateParams, TokenPurpose, WorkerClaimParams,
+    WorkerRegisterParams, WorkerReleaseParams, WorkflowCheckParams, WorkflowGetParams,
+    WorkflowListParams, WorkflowSaveParams, WorkflowSaveResult, WorkspacePreviewParams,
 };
 use yunta_protocol::rpc::{RpcId, RpcRequest};
 use yunta_protocol::views::{
@@ -2574,7 +2574,7 @@ nodes:
         }),
     )
     .await;
-    let after_loop: RunView = rpc_ok(
+    let after_loop: RunView = rpc_ok::<DecisionResolveResult>(
         &disp,
         &admin,
         "decision.resolve",
@@ -2588,7 +2588,8 @@ nodes:
             expected_revision: None,
         }),
     )
-    .await;
+    .await
+    .run;
     assert_ne!(
         after_loop.status,
         RunStatus::Finished,
@@ -2606,7 +2607,7 @@ nodes:
         }),
     )
     .await;
-    let after_loop2: RunView = rpc_ok(
+    let after_loop2: RunView = rpc_ok::<DecisionResolveResult>(
         &disp,
         &admin,
         "decision.resolve",
@@ -2620,7 +2621,8 @@ nodes:
             expected_revision: None,
         }),
     )
-    .await;
+    .await
+    .run;
     assert_ne!(
         after_loop2.status,
         RunStatus::Finished,
@@ -2976,7 +2978,7 @@ nodes:
         &disp,
         &admin,
         "run.grant",
-        json!({ "run_id": visits_run.id, "cap": "tokens", "amount": 1000 }),
+        json!({ "run_id": visits_run.id, "cap": "tokens", "amount": "1000" }),
     )
     .await
     .expect_err("policy.no_self_approval must reject self-grant on run.grant");

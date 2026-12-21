@@ -28,13 +28,14 @@ use yunta_protocol::methods::{
     KnowledgeSearchHit, MergeQueueStatusView, Method, ProviderProbeResult, Role,
 };
 use yunta_protocol::views::{
-    ConfigSourceView, DaemonStatusView, DecisionSummaryView, DecisionView, InputCheckError,
-    MigrationDomain, MigrationPlanView, MigrationRisk, MigrationSeverity, NoteDestination,
-    PackSummary, PendingMigrationView, PreflightIssueKind, PreflightReport, ProjectInitView,
-    ProviderModelCatalogView, ProviderStatusView, RunView, SubscriptionEvent, VoiceCursor,
-    VoiceMessage, WorkflowCheckView, WorkflowDiagnosticView, WorkflowInputView, WorkflowPlace,
-    WorkflowSourceView, WorkflowSummaryView,
+    ConfigSourceView, DaemonStatusView, DecisionSummaryView, DecisionView, GrantProposalView,
+    InputCheckError, MigrationDomain, MigrationPlanView, MigrationRisk, MigrationSeverity,
+    NoteDestination, PackSummary, PendingMigrationView, PreflightIssueKind, PreflightReport,
+    ProjectInitView, ProviderModelCatalogView, ProviderStatusView, RunView, SubscriptionEvent,
+    VoiceCursor, VoiceMessage, WorkflowCheckView, WorkflowDiagnosticView, WorkflowInputView,
+    WorkflowPlace, WorkflowSourceView, WorkflowSummaryView,
 };
+use yunta_render::plan::option_label;
 
 use crate::actions::PRIMARY_MOD_LABEL;
 use crate::geometry::{
@@ -964,6 +965,13 @@ pub struct ArmedConfirmation {
     pub run_id: RunId,
     pub decision_id: DecisionId,
     pub option: OptionId,
+    /// The engine's words for the option, which the sheet says in place of its id.
+    pub label: Option<String>,
+    /// What a `grant` option proposes; the amount field starts with its amount.
+    pub grant: Option<GrantProposalView>,
+    /// The engine's words when it refused this confirmation once sent. Not a gate of this
+    /// screen: those are [`ConfirmationBlockReason`].
+    pub refusal: Option<String>,
     pub source_window: WindowOrigin,
     pub review_rev: u64,
     pub expected_run_revision: Option<u64>,
@@ -984,6 +992,16 @@ pub struct ArmedConfirmation {
     pub total_questions: usize,
     pub adjustment_text: String,
     pub submitting: bool,
+}
+
+/// An option a person pressed while the decision withheld it, waiting for the decision to be
+/// read again: the fresh decision opens its confirmation in `source_window` if it offers it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AskedOption {
+    pub run_id: RunId,
+    pub decision_id: DecisionId,
+    pub option: OptionId,
+    pub source_window: WindowOrigin,
 }
 
 /// Armed Layer 2 confirmation waiting for explicit signed submission before `migration.apply`.
@@ -1023,7 +1041,6 @@ pub fn read_only_role_notice(role: Role) -> Option<String> {
 /// Exact reason why a Layer 2 confirmation submission was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfirmationBlockReason {
-    InvalidGrantAmount,
     NotArmed,
     ReadOnlyAccess,
     DecisionClosed,
@@ -1047,7 +1064,6 @@ impl ConfirmationBlockReason {
             Self::NotArmed => "No decision option is armed.",
             Self::ReadOnlyAccess => "Read-only role: signing decisions is disabled.",
             Self::DecisionClosed => "Decision has already been resolved or closed.",
-            Self::InvalidGrantAmount => "Enter a positive whole amount to add to this run.",
             Self::OptionNotOffered => "Selected option is not offered on this decision menu.",
             Self::FocusOutsideDialog => {
                 "Click inside the confirmation dialog before pressing Cmd/Ctrl+Enter."
@@ -1073,6 +1089,28 @@ impl ConfirmationBlockReason {
 pub struct StatusNotice {
     pub message: String,
     pub is_error: bool,
+}
+
+/// What the place of one decision says about it, above its buttons in whichever window holds
+/// the decision, the main one or a torn-off one. Not [`StatusNotice`]: a notice is about no
+/// decision and shows in the main window's status bar, out of sight of a person reading a
+/// torn-off decision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecisionMessage {
+    pub decision_id: DecisionId,
+    pub words: DecisionWords,
+}
+
+/// The words of a [`DecisionMessage`]. Each line shows whole on its own row: a `rebind` that
+/// applies a chain of runners says every one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DecisionWords {
+    /// What the engine did with an answer: each runner it applied and what it granted, or that
+    /// it signed the answer when it applied neither.
+    Said(Vec<String>),
+    /// Why what the person asked for did not happen: the reason a withheld option gives, or the
+    /// engine's words when it refused an answer whose confirmation is no longer open.
+    Refused(String),
 }
 
 /// Group classification inside the `Cmd+K` Raycast-style palette.
@@ -1223,6 +1261,8 @@ pub struct DesktopStore {
     pub torn_off_tabs: BTreeMap<u64, TornOffTab>,
     pub review_rev: u64,
     pub armed_confirmation: Option<ArmedConfirmation>,
+    pub asked_withheld: Option<AskedOption>,
+    pub decision_message: Option<DecisionMessage>,
     pub armed_migration_confirmation: Option<ArmedMigrationConfirmation>,
 
     pub plan_review_ui: PlanReviewUiState,
@@ -1358,6 +1398,8 @@ impl DesktopStore {
             torn_off_tabs: BTreeMap::new(),
             review_rev: 1,
             armed_confirmation: None,
+            asked_withheld: None,
+            decision_message: None,
             armed_migration_confirmation: None,
             plan_review_ui: PlanReviewUiState::default(),
             pending_plan_jump: None,
@@ -2096,7 +2138,7 @@ impl DesktopStore {
                     Some(entry) if entry.offered => {}
                     Some(entry) => {
                         return Err(entry.not_offered_reason.clone().unwrap_or_else(|| {
-                            format!("Option `{option}` is not currently offered.")
+                            format!("Option `{}` is not currently offered.", option_label(entry))
                         }));
                     }
                     None => {
@@ -2276,12 +2318,20 @@ impl DesktopStore {
             .unwrap_or(0)
     }
 
-    fn mark_decision_stale(&mut self, decision_id: DecisionId) {
-        let entry = self
+    /// Records that `decision_id` was asked for while its read is in flight: the read that lands
+    /// sees a newer sequence than it started with and reads once more, because what it carries
+    /// may predate the ask. Not a stale mark: the view on display is not known to be old, so
+    /// nothing disarms.
+    pub fn owe_decision_read(&mut self, decision_id: &DecisionId) {
+        let seq = self
             .decision_invalidation_seq
             .entry(decision_id.clone())
             .or_insert(0);
-        *entry = entry.saturating_add(1);
+        *seq = seq.saturating_add(1);
+    }
+
+    fn mark_decision_stale(&mut self, decision_id: DecisionId) {
+        self.owe_decision_read(&decision_id);
         self.stale_decisions.insert(decision_id);
     }
 
@@ -2663,12 +2713,28 @@ impl DesktopStore {
         }
     }
 
-    /// Applies a loaded full [`DecisionView`].
+    /// Applies a loaded full [`DecisionView`]. A view that changed closes the armed
+    /// confirmation, and the engine's words that refused it outlive it on the decision's place.
+    /// An option the person pressed while the decision withheld it opens its confirmation when
+    /// this view offers it and no other confirmation was open, and says again why when it still
+    /// withholds it.
     pub fn apply_decision_loaded(&mut self, decision: DecisionView) {
+        let asked = self
+            .asked_withheld
+            .take_if(|asked| asked.decision_id == decision.id);
+        let armed_before = self.armed_confirmation.is_some();
         self.stale_decisions.remove(&decision.id);
         if let Some(prev) = self.loaded_decisions.get(&decision.id) {
             if prev != &decision {
+                let refusal = self
+                    .armed_confirmation
+                    .as_ref()
+                    .filter(|arm| arm.decision_id == decision.id)
+                    .and_then(|arm| arm.refusal.clone());
                 self.invalidate_review_arm();
+                if let Some(words) = refusal {
+                    self.say_about_decision(decision.id.clone(), DecisionWords::Refused(words));
+                }
             }
         }
         let is_round_3 = decision.open
@@ -2685,6 +2751,15 @@ impl DesktopStore {
             self.operational_state = OperationalState::Normal;
         }
         self.loaded_decisions.insert(decision.id.clone(), decision);
+        if let Some(asked) = asked.filter(|_| !armed_before) {
+            self.arm_confirmation(
+                asked.run_id,
+                asked.decision_id,
+                asked.option,
+                asked.source_window,
+                Instant::now(),
+            );
+        }
     }
 
     /// Removes a permanently deleted run from all local caches, session tabs, and tear-offs,
@@ -3169,13 +3244,19 @@ impl DesktopStore {
         now: Instant,
     ) {
         if let Err(reason) = self.can_arm_confirmation(&decision_id, &option) {
-            self.status_notice = Some(StatusNotice {
-                message: reason,
-                is_error: true,
-            });
+            self.say_about_decision(decision_id, DecisionWords::Refused(reason));
             return;
         }
+        // What the place said before (a withheld option's reason, a refusal) is answered by the
+        // confirmation the person opens now.
+        self.decision_message
+            .take_if(|message| message.decision_id == decision_id);
         let opened = self.opened_places_for_decision(&run_id, &decision_id);
+        let (label, grant) = self
+            .loaded_decisions
+            .get(&decision_id)
+            .and_then(|dec| dec.menu.iter().find(|m| m.option == option))
+            .map_or((None, None), |m| (m.label.clone(), m.grant.clone()));
 
         let (
             unopened_places,
@@ -3310,11 +3391,19 @@ impl DesktopStore {
             .iter()
             .find(|r| r.id == run_id)
             .map(|r| r.revision);
+        let consequence = label.clone().unwrap_or(consequence);
+        let adjustment_text = grant
+            .as_ref()
+            .map(|proposal| proposal.amount.clone())
+            .unwrap_or_default();
         self.armed_migration_confirmation = None;
         self.armed_confirmation = Some(ArmedConfirmation {
             run_id,
             decision_id,
             option,
+            label,
+            grant,
+            refusal: None,
             source_window,
             review_rev: self.review_rev,
             expected_run_revision,
@@ -3333,9 +3422,111 @@ impl DesktopStore {
             note_routing,
             answered_questions,
             total_questions,
-            adjustment_text: String::new(),
+            adjustment_text,
             submitting: false,
         });
+    }
+
+    /// Records that a person pressed `option`, which `decision_id` withholds, and says why. What
+    /// withholds an option (the configuration `rebind` applies) can change while the decision
+    /// waits and no event says so, so the caller reads the decision again; the fresh decision
+    /// opens the confirmation if it offers the option. Returns whether to read it again.
+    pub fn ask_withheld_option(
+        &mut self,
+        run_id: RunId,
+        decision_id: DecisionId,
+        option: OptionId,
+        source_window: WindowOrigin,
+    ) -> bool {
+        if let Err(reason) = self.can_arm_confirmation(&decision_id, &option) {
+            self.say_about_decision(decision_id.clone(), DecisionWords::Refused(reason));
+        }
+        let withheld = self.loaded_decisions.get(&decision_id).is_some_and(|dec| {
+            dec.open && dec.menu.iter().any(|m| m.option == option && !m.offered)
+        });
+        if !withheld || self.is_read_only() || self.active_daemon.is_preview {
+            return false;
+        }
+        self.asked_withheld = Some(AskedOption {
+            run_id,
+            decision_id,
+            option,
+            source_window,
+        });
+        true
+    }
+
+    /// Drops the press on a withheld option of `decision_id` when reading the decision again
+    /// failed, so a later read opens nothing the person no longer waits for.
+    pub fn forget_withheld_ask(&mut self, decision_id: &DecisionId) {
+        if self
+            .asked_withheld
+            .as_ref()
+            .is_some_and(|asked| &asked.decision_id == decision_id)
+        {
+            self.asked_withheld = None;
+        }
+    }
+
+    /// Says `words` on the place of `decision_id`, in whichever window holds it, in place of
+    /// what it said before.
+    pub fn say_about_decision(&mut self, decision_id: DecisionId, words: DecisionWords) {
+        self.decision_message = Some(DecisionMessage { decision_id, words });
+    }
+
+    /// What the place of `decision_id` says, if anything.
+    #[must_use]
+    pub fn decision_words(&self, decision_id: &DecisionId) -> Option<&DecisionWords> {
+        self.decision_message
+            .as_ref()
+            .filter(|message| &message.decision_id == decision_id)
+            .map(|message| &message.words)
+    }
+
+    /// The open decisions `origin` shows, which it reads again when it regains focus: the active
+    /// tab and the split tab of the main window, or a tear-off's own tab. Empty unless the
+    /// daemon is connected.
+    #[must_use]
+    pub fn open_decisions_shown_in(&self, origin: WindowOrigin) -> Vec<(RunId, DecisionId)> {
+        if self.connection_state != ConnectionState::Connected {
+            return Vec::new();
+        }
+        let tabs: Vec<&EditorTab> = match origin {
+            WindowOrigin::Main => self
+                .active_session()
+                .map(|session| {
+                    session
+                        .active_tab()
+                        .into_iter()
+                        .chain(session.split_right_tab.as_ref())
+                        .collect()
+                })
+                .unwrap_or_default(),
+            WindowOrigin::TearOff(id) => self
+                .torn_off_tabs
+                .get(&id)
+                .map(|torn| &torn.tab)
+                .into_iter()
+                .collect(),
+        };
+        let mut shown: Vec<(RunId, DecisionId)> = Vec::new();
+        for tab in tabs {
+            if let TabKind::PlanReview {
+                run_id,
+                decision_id,
+            } = &tab.kind
+            {
+                let open = self
+                    .loaded_decisions
+                    .get(decision_id)
+                    .is_some_and(|dec| dec.open);
+                let pair = (run_id.clone(), decision_id.clone());
+                if open && !shown.contains(&pair) {
+                    shown.push(pair);
+                }
+            }
+        }
+        shown
     }
 
     /// Updates optional adjustment instructions attached to an armed confirmation.
@@ -3352,6 +3543,7 @@ impl DesktopStore {
                 return false;
             }
             arm.submitting = true;
+            arm.refusal = None;
             return true;
         }
         false
@@ -3361,6 +3553,25 @@ impl DesktopStore {
     pub fn cancel_submit_confirmation(&mut self) {
         if let Some(ref mut arm) = self.armed_confirmation {
             arm.submitting = false;
+        }
+    }
+
+    /// The engine refused the confirmation sent for `decision_id`: it stays armed as the person
+    /// left it, with the engine's `words` at its field, and the decision stays open until the
+    /// caller reads it again. Returns `false` when no confirmation of that decision is armed, so
+    /// the caller says the words on the decision's place.
+    pub fn refuse_submitted_confirmation(
+        &mut self,
+        decision_id: &DecisionId,
+        words: String,
+    ) -> bool {
+        match self.armed_confirmation.as_mut() {
+            Some(arm) if &arm.decision_id == decision_id => {
+                arm.submitting = false;
+                arm.refusal = Some(words);
+                true
+            }
+            Some(_) | None => false,
         }
     }
 
@@ -3501,16 +3712,6 @@ impl DesktopStore {
         if let Some(dec) = self.loaded_decisions.get(&arm.decision_id) {
             if !dec.open {
                 return Err(ConfirmationBlockReason::DecisionClosed);
-            }
-            if dec.kind == yunta_domain::event::DecisionKind::Cap
-                && arm.option.as_str() == "grant"
-                && !arm
-                    .adjustment_text
-                    .trim()
-                    .parse::<u64>()
-                    .is_ok_and(|amount| amount > 0)
-            {
-                return Err(ConfirmationBlockReason::InvalidGrantAmount);
             }
             if !dec.menu.is_empty() && !dec.menu.iter().any(|m| m.option == arm.option && m.offered)
             {

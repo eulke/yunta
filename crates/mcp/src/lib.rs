@@ -1717,8 +1717,10 @@ mod tests {
         srv_task.await.unwrap().unwrap();
     }
 
+    /// The markdown an answer returns says what the engine applied, each runner `rebind` applied
+    /// and the sentence of a `grant`, then the run, never a JSON fence.
     #[test]
-    fn decision_resolve_renders_run_view_markdown_not_json_fence() {
+    fn decision_resolve_renders_what_it_applied_and_the_run_as_markdown() {
         let run = yunta_protocol::views::RunView {
             id: yunta_domain::id::RunId::example(),
             revision: 3,
@@ -1744,14 +1746,37 @@ mod tests {
             worker_recovery: None,
             work_item_fingerprint: None,
         };
-        let val = serde_json::to_value(&run).unwrap();
-        let md = render_result_markdown(Method::DecisionResolve, &val);
-        assert!(
-            !md.trim_start().starts_with("```json"),
-            "decision.resolve must render RunView Markdown via yunta-render, got:\n{md}"
-        );
-        assert!(md.contains(run.id.as_str()));
-        assert!(md.contains(&run.workflow));
+        let rebound = yunta_protocol::methods::DecisionResolveResult {
+            run: run.clone(),
+            rebound: vec![yunta_protocol::views::RunnerChangeView {
+                runner: yunta_domain::id::RunnerName::parse("builder").unwrap(),
+                from: Some("claude / opus".into()),
+                to: "codex / gpt-5.3-codex".into(),
+            }],
+            granted: None,
+        };
+        let granted = yunta_protocol::methods::DecisionResolveResult {
+            run: run.clone(),
+            rebound: Vec::new(),
+            granted: Some("granted node sort 7m 30s more of wall time".into()),
+        };
+        for (result, applied) in [
+            (
+                rebound,
+                "applied runners.builder  claude / opus -> codex / gpt-5.3-codex",
+            ),
+            (granted, "granted node sort 7m 30s more of wall time"),
+        ] {
+            let val = serde_json::to_value(&result).unwrap();
+            let md = render_result_markdown(Method::DecisionResolve, &val);
+            assert!(
+                !md.trim_start().starts_with("```json"),
+                "decision.resolve must render through yunta-render, got:\n{md}"
+            );
+            assert!(md.contains(applied), "missing {applied:?} in:\n{md}");
+            assert!(md.contains(run.id.as_str()));
+            assert!(md.contains(&run.workflow));
+        }
     }
 
     #[test]

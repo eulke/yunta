@@ -1,14 +1,16 @@
 //! Deterministic TypeScript 7 protocol SDK generator (`cargo xtask sdk [--check]`).
 //!
-//! Reads `crates/protocol/schemas/methods.json` and [`yunta_protocol::error::ErrorCode`]
-//! to emit `web/src/protocol/generated.ts` strictly compatible with TypeScript 7
-//! (`strict`, `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`) and Biome.
+//! Reads `crates/protocol/schemas/methods.json`, [`yunta_protocol::error::ErrorCode`] and
+//! [`yunta_domain::event::CapKind`] to emit `web/src/protocol/generated.ts` strictly compatible
+//! with TypeScript 7 (`strict`, `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`) and
+//! Biome.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
 use serde_json::{Map, Value};
+use yunta_domain::event::CapKind;
 use yunta_protocol::error::ErrorCode;
 use yunta_protocol::methods::MethodsDocument;
 
@@ -205,6 +207,20 @@ pub(crate) fn generate_typescript_sdk(doc: &MethodsDocument) -> Result<String, S
     );
 
     out.push_str("export const SUBSCRIPTION_EVENT_METHOD = \"subscription.event\" as const;\n\n");
+
+    // Emit every cap and the caps that are the run's alone from `CapKind`, so a screen that
+    // offers a grant lists what the engine accepts and asks for a node only where one can rise.
+    out.push_str("export const CAP_KINDS = [\n");
+    for cap in CapKind::ALL {
+        out.push_str(&format!("  \"{cap}\",\n"));
+    }
+    out.push_str("] as const satisfies readonly CapKind[];\n\n");
+    out.push_str("/** Caps that are the run's alone: a grant of one names no node. */\n");
+    out.push_str("export const RUN_ONLY_CAP_KINDS = [\n");
+    for cap in CapKind::ALL.into_iter().filter(|cap| cap.belongs_to_run()) {
+        out.push_str(&format!("  \"{cap}\",\n"));
+    }
+    out.push_str("] as const satisfies readonly CapKind[];\n\n");
 
     // Emit every collected named schema type in deterministic alphabetical order.
     for (name, schema) in &named_defs {
@@ -563,6 +579,35 @@ mod tests {
                 method.name()
             );
         }
+        let caps = |name: &str| -> Vec<String> {
+            let start = a
+                .find(&format!("export const {name} = [\n"))
+                .unwrap_or_else(|| panic!("{name} missing"));
+            let body = &a[start..];
+            let end = body.find("] as const").unwrap();
+            body[..end]
+                .lines()
+                .skip(1)
+                .map(|line| {
+                    line.trim()
+                        .trim_end_matches(',')
+                        .trim_matches('"')
+                        .to_string()
+                })
+                .collect()
+        };
+        let every: Vec<String> = CapKind::ALL.iter().map(ToString::to_string).collect();
+        assert_eq!(caps("CAP_KINDS"), every, "a screen offers every cap");
+        let run_only: Vec<String> = CapKind::ALL
+            .iter()
+            .filter(|cap| cap.belongs_to_run())
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            caps("RUN_ONLY_CAP_KINDS"),
+            run_only,
+            "a node's field is absent only for the caps that are the run's alone"
+        );
         assert!(a.contains("export type ConfigGetResult ="));
         assert!(a.contains("export type SubscriptionEvent ="));
         for kind in [

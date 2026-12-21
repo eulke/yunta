@@ -1840,6 +1840,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "dot-writer"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a2f7a508d3f95b7cb559acf2231c7efad02fe04061d3165b12513c2dbcc77af0"
+
+[[package]]
 name = "downcast-rs"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6522,6 +6528,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "surco-core"
+version = "1.0.0"
+source = "git+https://github.com/eulke/surco?tag=v1.0.0#151e2007c742085d4407856f047f6dbc513a6d90"
+dependencies = [
+ "surco-tokens",
+ "unicode-width",
+]
+
+[[package]]
 name = "surco-tokens"
 version = "1.0.0"
 source = "git+https://github.com/eulke/surco?tag=v1.0.0#151e2007c742085d4407856f047f6dbc513a6d90"
@@ -8635,6 +8650,7 @@ dependencies = [
  "yunta-client",
  "yunta-domain",
  "yunta-protocol",
+ "yunta-render",
 ]
 
 [[package]]
@@ -8687,6 +8703,21 @@ version = "0.1.1"
 dependencies = [
  "schemars 1.2.3",
  "serde",
+]
+
+[[package]]
+name = "yunta-render"
+version = "0.1.1"
+dependencies = [
+ "dot-writer",
+ "proc-macro2",
+ "serde",
+ "serde_json",
+ "surco-core",
+ "surco-tokens",
+ "syn 2.0.119",
+ "yunta-domain",
+ "yunta-protocol",
 ]
 
 [[package]]

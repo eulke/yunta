@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::config::RunConfig;
+use crate::config::{RunConfig, RunnerConfig};
 use crate::document::{
     DocumentKind, FindingLocation, FindingSeverity, PackManifest, PacksLock, Part, Passage,
     Receipt, RejudgmentReceipt, SpecDocument, TasksDocument, TokenTotals,
@@ -58,8 +58,6 @@ pub enum StopReason {
     Person,
     Cap { cap: CapKind },
     ProviderLimit { come_back_at: Timestamp },
-    QuotaExhausted,
-    Authentication,
     EngineFault { fault_id: String },
 }
 
@@ -356,19 +354,85 @@ impl SessionFailureCause {
     }
 }
 
-/// Resource cap discriminant.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+/// A limit that stops a node when the node reaches it. Each variant's amount, in a failure and
+/// in a grant, is in the unit named here; a person writes and reads it in the cap's
+/// `grant::Notation` instead.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum CapKind {
+    /// The run's weighted token budget.
     Tokens,
-    /// A per-session allowance, including a tighter ceiling supplied by the node.
+    /// A per-session allowance of weighted tokens, including a tighter ceiling supplied by the
+    /// node.
     SessionTokens,
+    /// Milliseconds a node's turns or its session's process may run.
     WallTime,
+    /// Node visits the run makes.
     Visits,
-    Depth,
+    /// Bytes of memory a session's process may hold.
     Memory,
+    /// Processes a session's process tree may hold.
     Processes,
+    /// Bytes the working tree may hold when a session closes.
     Disk,
+}
+
+impl CapKind {
+    /// Whether the cap is the run's alone, so a grant of it never names a node: the token
+    /// budget is shared by every node, and a node's own allowance is `session_tokens`.
+    #[must_use]
+    pub const fn belongs_to_run(self) -> bool {
+        matches!(self, Self::Tokens)
+    }
+
+    /// Every cap, in declaration order.
+    pub const ALL: [Self; 7] = [
+        Self::Tokens,
+        Self::SessionTokens,
+        Self::WallTime,
+        Self::Visits,
+        Self::Memory,
+        Self::Processes,
+        Self::Disk,
+    ];
+
+    /// The cap's name as events, parameters and the command line spell it.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Tokens => "tokens",
+            Self::SessionTokens => "session_tokens",
+            Self::WallTime => "wall_time",
+            Self::Visits => "visits",
+            Self::Memory => "memory",
+            Self::Processes => "processes",
+            Self::Disk => "disk",
+        }
+    }
+}
+
+impl std::fmt::Display for CapKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for CapKind {
+    type Err = String;
+
+    /// Reads a cap by its name, taking `-` for `_` (`wall-time` is `wall_time`).
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let name = raw.trim().to_ascii_lowercase().replace('-', "_");
+        Self::ALL
+            .into_iter()
+            .find(|cap| cap.as_str() == name)
+            .ok_or_else(|| {
+                let names: Vec<&str> = Self::ALL.iter().map(|cap| cap.as_str()).collect();
+                format!("unknown cap `{raw}`; expected one of {}", names.join(", "))
+            })
+    }
 }
 
 /// Structured note identity referenced by `notes` failures and `note_answered`.
@@ -484,6 +548,28 @@ impl Failure {
             Self::Infra { .. } => FailureKind::Infra,
             Self::LaunchRefused { .. } => FailureKind::LaunchRefused,
         }
+    }
+
+    /// Whether a workflow's `on_failure` may take this failure, under its own key or `*`. A
+    /// session the provider account refused, its quota exhausted or its credential refused,
+    /// once every runner of the chain was tried, never takes a route or an automatic retry: the
+    /// cause is the account's, not the step's, and a retry meets the same refusal. Its failure
+    /// decision opens, where a person can apply another runner.
+    ///
+    /// A refused launch does take a route, because a workflow may send it to another node. An
+    /// automatic retry of one is bounded by the route's count. When the refusal came before the
+    /// step's own process, a session or a command, started, the retry starts none and meets the
+    /// same refusal; when a check that closes a session was refused, the retry runs that
+    /// session again before it meets the refusal.
+    #[must_use]
+    pub fn takes_workflow_route(&self) -> bool {
+        !matches!(
+            self,
+            Self::Session {
+                cause: SessionFailureCause::QuotaExhausted
+                    | SessionFailureCause::RefusedAuthentication
+            }
+        )
     }
 }
 
@@ -778,6 +864,16 @@ pub enum EventBody {
     GrantRecorded {
         cap: CapKind,
         amount: u64,
+        /// The node whose cap rises. Absent for a grant to the whole run.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        node: Option<NodePath>,
+    },
+    /// A person applied, from a failure decision, the definition their configuration now gives
+    /// a runner. Later sessions of that runner launch with `config`. Not a refresh of the run's
+    /// configuration: nothing else of the run changes.
+    RunnerRebound {
+        runner: RunnerName,
+        config: RunnerConfig,
     },
     NodeStarted {
         node: NodePath,
@@ -1250,6 +1346,7 @@ impl EventBody {
             Self::RunFinished { .. } => "run_finished",
             Self::RunClosed => "run_closed",
             Self::GrantRecorded { .. } => "grant_recorded",
+            Self::RunnerRebound { .. } => "runner_rebound",
             Self::NodeStarted { .. } => "node_started",
             Self::NodeFinished { .. } => "node_finished",
             Self::NodeFailed { .. } => "node_failed",

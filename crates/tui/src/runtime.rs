@@ -794,7 +794,8 @@ async fn resync_after_lag_inner(
                             // Only actual RPC/decode errors keep global resync active; a moving run
                             // whose decision snapshot returned `revision: None` keeps Plan Review
                             // fail-closed without blocking lifecycle confirmations on other runs.
-                            if matches!(dec_news, News::Error(_)) {
+                            if matches!(dec_news, News::Error(_) | News::DecisionReadFailed { .. })
+                            {
                                 all_ok = false;
                             }
                             // best-effort: refresh open plan_review BEFORE clearing resyncing guard.
@@ -925,16 +926,24 @@ pub async fn execute_effect(transport: &dyn TuiTransport, effect: Effect) -> New
                 let rev_before = fetch_run_revision(transport, run_id).await;
                 let val = match transport.invoke(Method::DecisionGet, params.clone()).await {
                     Ok(v) => v,
-                    Err(err) => return News::Error(err),
+                    Err(error) => {
+                        return News::DecisionReadFailed {
+                            decision_id: decision_id.clone(),
+                            error,
+                        }
+                    }
                 };
                 let dec: yunta_protocol::views::DecisionView = match serde_json::from_value(val) {
                     Ok(d) => d,
                     Err(err) => {
-                        return News::Error(ProtocolError::new(
-                            ErrorCode::Internal,
-                            Some("decode_response"),
-                            format!("failed to decode decision `{decision_id}`: {err}"),
-                        ));
+                        return News::DecisionReadFailed {
+                            decision_id: decision_id.clone(),
+                            error: ProtocolError::new(
+                                ErrorCode::Internal,
+                                Some("decode_response"),
+                                format!("failed to decode decision `{decision_id}`: {err}"),
+                            ),
+                        };
                     }
                 };
                 let rev_after = fetch_run_revision(transport, run_id).await;
@@ -1046,6 +1055,18 @@ pub async fn execute_effect(transport: &dyn TuiTransport, effect: Effect) -> New
                 error: err,
             },
             (Effect::StartRun { .. }, _) => News::StartRunFailed(err),
+            (
+                Effect::ResolveDecision {
+                    run_id,
+                    decision_id,
+                    ..
+                },
+                _,
+            ) => News::DecisionResolveFailed {
+                run_id: run_id.clone(),
+                decision_id: decision_id.clone(),
+                error: err,
+            },
             (Effect::PreviewProjectInit, _) => News::ProjectInitFailed {
                 dry_run: true,
                 error: err,
@@ -1083,6 +1104,20 @@ pub async fn execute_effect(transport: &dyn TuiTransport, effect: Effect) -> New
                 }
             }
             (Effect::MarkDecisionOpened { .. }, _) => News::DecisionPlaceMarked,
+            (
+                Effect::StopRun { run_id }
+                | Effect::ResumeRun { run_id, .. }
+                | Effect::GrantRun { run_id, .. }
+                | Effect::CloseRun { run_id }
+                | Effect::SyncRun { run_id }
+                | Effect::DeleteRun { run_id, .. }
+                | Effect::SteerSession { run_id, .. }
+                | Effect::InterruptSession { run_id },
+                _,
+            ) => News::RunRefused {
+                run_id: run_id.clone(),
+                error: err,
+            },
             (Effect::ListPacks { global: true }, ErrorCode::Forbidden)
                 if err.rule.as_deref() == Some("remote_person_pack_forbidden") =>
             {
@@ -1362,11 +1397,13 @@ fn handle_tty_event<T: TuiTransport + 'static>(
             Ok(None)
         }
         TtyEvent::FocusGained => {
-            app.on_focus(true);
+            let effects = app.on_focus(true);
+            performer.dispatch_all(effects, news_tx);
             Ok(None)
         }
         TtyEvent::FocusLost => {
-            app.on_focus(false);
+            let effects = app.on_focus(false);
+            performer.dispatch_all(effects, news_tx);
             Ok(None)
         }
         TtyEvent::Suspend => {

@@ -34,7 +34,7 @@ use yunta_domain::policy::{verify_ed25519_raw, PolicyKeyPair};
 use yunta_engine::engine::{Clock, Engine};
 use yunta_forge::port::InMemoryForge;
 use yunta_protocol::error::ErrorCode;
-use yunta_protocol::methods::{Role, TokenCreateParams, TokenPurpose};
+use yunta_protocol::methods::{DecisionResolveResult, Role, TokenCreateParams, TokenPurpose};
 use yunta_protocol::rpc::{RpcId, RpcRequest};
 use yunta_server::auth::AuthContext;
 use yunta_server::dispatch::Dispatcher;
@@ -1816,7 +1816,7 @@ async fn wss_client_tls13_mtls_receives_unified_push_empty_decisions_and_initiat
     .expect("decision.note must broadcast DecisionsChanged with updated note_count");
 
     // 3. Resolve the final open decision -> MUST broadcast `DecisionsChanged` with empty `decisions`!
-    let _: RunView = wss
+    let _: DecisionResolveResult = wss
         .call(
             "decision.resolve",
             &json!({
@@ -1988,7 +1988,7 @@ nodes:
         .await
         .unwrap();
 
-    let _: RunView = wss
+    let _: DecisionResolveResult = wss
         .call(
             "decision.resolve",
             &json!({

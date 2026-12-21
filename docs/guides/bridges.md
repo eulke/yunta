@@ -30,6 +30,7 @@ In Slack, put the essential request in the slash command. Yunta does not fetch t
 - Add a live instruction with `/yunta say Keep the existing currency rounding`. If several sessions are active, identify one with `--session`.
 - Use `/yunta note <address> <text>` for a review note. A note stays attached to the selected passage. If several decisions are open, use `--decision` with the ID the bridge lists.
 - Read the available options before using `/yunta decide <option>`. The same workflow checks apply to every client. A bridge cannot accept a change while the engine offers only retry and stop.
+- Raise a cap with `/yunta grant <amount> [--cap <cap>] [--node <path>]`, in the notation `yunta grant` takes. In Slack, the slash command's reply says what the engine granted, such as `granted the run 5 more node visits`.
 
 ## Connect a bridge to a team server
 

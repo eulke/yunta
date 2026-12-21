@@ -13,7 +13,7 @@ Keep the run ID. Check `yunta status <run-id> --json` before you change anything
 | The preflight, `yunta provider status`, or a failure decision reports `login_lock_not_regular` | Remove the lock the issue names (`~/.codex/auth.lock` or `~/.codex/auth.json.lock`); Codex creates it again as a regular file. |
 | The preflight, `yunta provider status`, or a failure decision reports `codex_config_unreadable` | Make `~/.codex/config.toml` a readable UTF-8 TOML file within the size Yunta reads, or remove it, which means Codex's default login store. |
 | The preflight, a provider probe, or a failure decision reports `machine_base_url_unusable` | This machine's managed settings impose a base URL Yunta cannot open. Ask the administrator to set it to an `http://` or `https://` URL with no user name, password, or query, then declare a gateway that opens it. |
-| The provider runs out of quota | Restore access or select an allowed runner, then resume. |
+| A runner's account runs out of quota or refuses its credential | The run waits on the node's failure decision. Restore access and answer `retry`, or change the runner in your configuration and answer `rebind` (see [Change a live run](#change-a-live-run)). |
 | A gate waits on a reviewer | Open `yunta decide <run-id>`. Resuming does not answer a gate. |
 | Old runs occupy disk space | Preview cleanup and check what must remain available for audit. |
 
@@ -68,7 +68,7 @@ Replaying events produces the exact same `RunView`, open decisions, notes, pull 
 
 Every command that takes a run identifier accepts either a full 26-character ULID or a unique trailing suffix of 4 to 26 characters (such as the 6-character short ID shown in run lists). Ambiguous suffixes fail closed with all matching full ULIDs.
 
-Runs stopped by a person, cap, provider quota exhaustion, or authentication refusal remain resumable over their existing worktree and local branch:
+Runs stopped by a person or a cap remain resumable over their existing worktree and local branch:
 
 ```sh
 yunta stop <run-id>
@@ -76,7 +76,42 @@ yunta grant <run-id> 500000
 yunta resume <run-id>
 ```
 
-When a provider hits `quota_exhausted` or `authentication`, pass `--runner <alternate-runner>` to `yunta resume` to continue on another configured runner with the Handover Digest while preserving all completed tasks and worktree changes.
+`yunta grant` raises the run's token budget. `--cap` names another cap and `--node <node>` raises it at that node only: `yunta grant <run-id> 20000 --cap session_tokens --node sort`. The run's token budget belongs to the run and takes no node. The amount takes the notation your configuration takes for the same limit: a whole number of weighted tokens, visits or processes (`20000`), a duration of wall time (`10m`, `1h 30m`), or a size of memory or disk (`512MiB`, `2GiB`, or a bare number of bytes). `yunta grant <run-id> 10m --cap wall_time --node sort` prints `granted node sort 10m more of wall time`; `600000` for wall time is refused, because a duration needs its unit. A grant adds to a limit the run has and never sets one: a cap the run does not limit, such as a token budget of `0` or wall time at a node with no `timeout` and no session wall limit, is refused, because there is nothing to raise. Pass `--runner <alternate-runner>` to `yunta resume` to continue an interrupted visit on another configured runner with the Handover Digest while preserving all completed tasks and worktree changes.
+
+## Change a live run
+
+A run keeps the configuration it started with. When a node stops on a cap, or its runner's account stops answering, the run waits on a decision that carries the adjustment, and the log records each adjustment with the person who decided it.
+
+A runner whose account runs out of quota or refuses its credential, with no fallback runner left, fails its node. The failure decision offers `retry`, `rebind` and `stop`; no `on_failure` route or automatic retry takes the failure, because a retry meets the same account. When you change the runner in your configuration after the failure, the decision shows what changed:
+
+```text
+builder failed: the provider account's quota is exhausted
+  Your .yunta/config.yaml changed since this run started:
+    runners.builder  claude / opus -> codex / gpt-5.3-codex
+  1. retry as it was (retry)
+  2. apply the new runner from here (rebind)
+  3. stop
+```
+
+`yunta decide <run-id> rebind` reads your configuration again, applies the definition it gives now to the failed node's runner and to each runner of its fallback chain, records one `runner_rebound` event per runner, and retries the node; the answer prints each runner the engine recorded, `from -> to`, read from the run's log, so a configuration edited again after the decision showed it prints what was applied, not what was shown. A new definition must pass the organization policy and gateway checks a start applies, and its provider must be one the run's start knew. With nothing to apply, or a definition the checks refuse, the answer says why and the decision stays open. When other keys or the workflow changed too, the decision lists them: a live run keeps what it started with, and a new run takes them. Replay reads the recorded definitions, never your files. In `yunta tui`, the review reads the decision again when you return to the terminal window, so an edit made elsewhere shows there (see [Failure and cap decisions](tui.md#failure-and-cap-decisions)).
+
+A node over a cap opens a decision that proposes a grant:
+
+```text
+sort stopped: 82,063 weighted tokens, over its cap of 80,000
+  1. grant this node 20,000 more (grant)
+  2. stop
+```
+
+`yunta decide <run-id> grant` grants the proposed amount, a quarter of the cap and at least what the node went over by, rounded up to a whole second of wall time or a whole MiB of memory or disk, and for the run's token budget never more than the organization's ceiling leaves above the run's cap; `yunta decide <run-id> grant --text 30000` grants another amount, written in the same notation as `yunta grant` takes. The answer prints the grant the engine recorded, such as `granted node sort 7m 30s more of wall time`. A stop and its proposal read in that notation too:
+
+```text
+sort stopped: 30m 1s of wall time, over its cap of 30m
+  1. grant this node 7m 30s more (grant)
+  2. stop
+```
+
+A grant of the run's token budget goes to the run; a grant of `session_tokens`, `wall_time`, `memory`, `processes`, `disk` or `visits` goes to the node that stopped, and the retry runs under the raised limit. The organization's ceiling still wins: a run whose token budget is 80,000 under a ceiling of 90,000 is offered `grant the run 10,000 more`, a typed amount over that room is refused, and a run already at the ceiling sees `grant` withheld with the reason.
 
 ### Waiting for more than one decision
 

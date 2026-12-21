@@ -47,6 +47,28 @@ On Windows, where there is no local Unix domain socket daemon, `yunta-desktop` c
 3. Answer the required questions. Choose an option, read the confirmation sheet and confirm in the focused window. A newer revision requires a fresh review.
 4. To keep two tasks in view, move the active tab to its own window with **Cmd+Shift+O** or **Ctrl+Shift+O**. Closing that window returns the tab and cancels any pending confirmation there.
 
+## Failure and cap decisions
+
+A failure or cap decision reads in the engine's words, the same as `yunta decide <run-id>` prints them. The summary shows the question and, when your configuration changed since the run started, what changed:
+
+```text
+builder failed: the provider account's quota is exhausted
+
+Your .yunta/config.yaml changed since this run started:
+  runners.builder  claude / opus -> codex / gpt-5.3-codex
+```
+
+Each option's button carries the engine's label, such as **apply the new runner from here...**. An option the decision withholds says why beside its label.
+
+What the app says about a decision shows on the decision itself, in a line above its buttons, in whichever window holds it: the main window or a window you tore it off into. Each thing said takes its own row.
+
+- The review reads the decision again when its window regains focus. Edit your configuration in another window, come back, and the change shows without a restart. Choosing an option the decision withholds, such as `rebind` before anything changed, says why on the decision and reads the decision again; if the fresh decision offers it and no other confirmation is open, the confirmation sheet opens.
+- The confirmation sheet names the option by its label. A cap decision's `grant` opens with the proposed amount in its field, such as `7m 30s` under `grant this node 7m 30s more`. Confirm to grant it, or replace it with another amount in the same notation as `yunta grant` takes. An empty field grants the proposal.
+- When the engine refuses your answer, such as an amount it cannot read or a runner the organization forbids, its words show in the sheet under the field, your text stays in the field and the decision stays open. The app reads the decision again: if the decision changed, such as the option no longer being on offer, the sheet closes and the engine's words show on the decision. A refusal that arrives after you closed the sheet shows on the decision too.
+- After `rebind`, the decision says what the engine applied, which is what your configuration gave when you confirmed, one row per runner: `applied runners.builder  claude / opus -> codex / gpt-5.3-codex`. After `grant`, it says what the engine granted: `granted node sort 7m 30s more of wall time`. An answer that applied neither says that it was signed, naming the option by its label.
+
+The desktop app grants more only through a decision's `grant`. To raise a run's token budget without a decision, use `yunta grant` or the terminal UI.
+
 ## Inspect files and steer the agent
 
 Open the left dock with **Cmd+B** or **Ctrl+B** for sessions and files. Open the agent dock with **Alt+Cmd+B** or **Alt+Ctrl+B** to follow live activity and send guidance.

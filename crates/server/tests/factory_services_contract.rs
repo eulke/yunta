@@ -258,6 +258,7 @@ async fn continuous_worker_daemon_local_blobs_wfq_checkpoint_and_fencing_e2e() {
             vec![EventBody::GrantRecorded {
                 cap: CapKind::Tokens,
                 amount: 999_999,
+                node: None,
             }],
         )
         .await

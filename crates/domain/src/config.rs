@@ -540,6 +540,18 @@ pub struct RunnerConfig {
     pub fallback: Vec<RunnerName>,
 }
 
+impl RunnerConfig {
+    /// How a person names the definition: `claude / opus`, or the provider alone when no model
+    /// is pinned.
+    #[must_use]
+    pub fn label(&self) -> String {
+        match &self.model {
+            Some(model) => format!("{} / {model}", self.provider),
+            None => self.provider.to_string(),
+        }
+    }
+}
+
 /// MCP server definition in `mcp:`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct McpServerConfig {

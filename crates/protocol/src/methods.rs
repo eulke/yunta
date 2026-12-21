@@ -11,7 +11,9 @@ use yunta_domain::cluster::{
 };
 use yunta_domain::document::{KnowledgePin, Part, Passage, Receipt, RejudgmentReceipt};
 use yunta_domain::event::{Event, EventBody, Surface};
-use yunta_domain::id::{DecisionId, Digest, GateId, OptionId, RunId, RunnerName, SessionId};
+use yunta_domain::id::{
+    DecisionId, Digest, GateId, NodePath, OptionId, RunId, RunnerName, SessionId,
+};
 use yunta_domain::ingestion::{AdoptionLevel, WorkItemEnvelope};
 use yunta_domain::initiative::{InitiativeSpec, InitiativeView};
 use yunta_domain::knowledge::{CompiledKnowledge, KnowledgeSourceSpec};
@@ -27,8 +29,8 @@ use crate::error::ErrorCode;
 use crate::views::{
     ConfigGetResult, DaemonStatusView, DecisionSummaryView, DecisionView, ExpectedRevision,
     LaunchIssueView, PackSummary, Page, PreflightReport, ProjectInitView, ProviderModelCatalogView,
-    ProviderStatusView, RunView, StatsView, SubscriptionEvent, VerifyReport, WorkflowCheckView,
-    WorkflowGraphView, WorkflowPlace, WorkflowSourceView, WorkflowSummaryView,
+    ProviderStatusView, RunView, RunnerChangeView, StatsView, SubscriptionEvent, VerifyReport,
+    WorkflowCheckView, WorkflowGraphView, WorkflowPlace, WorkflowSourceView, WorkflowSummaryView,
     SUBSCRIPTION_EVENT_METHOD,
 };
 
@@ -1149,10 +1151,24 @@ pub struct RunResumeParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RunGrantParams {
     pub run_id: RunId,
-    pub cap: String,
-    pub amount: u64,
+    pub cap: yunta_domain::event::CapKind,
+    /// The amount as a person wrote it, in the notation the configuration takes for the cap's
+    /// limit: `20000`, `10m`, `512MiB`. The engine reads it with the cap.
+    pub amount: String,
+    /// The node whose cap rises. Absent for a grant to the whole run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<NodePath>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegated_actor: Option<DelegatedActor>,
+}
+
+/// Result of `run.grant`: the run the grant raised, and what it raised in a person's words.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RunGrantResult {
+    pub run: RunView,
+    /// The amount read back with its unit and its scope:
+    /// `granted node sort 7m 30s more of wall time`.
+    pub granted: String,
 }
 
 /// Parameters for `run.stats`.
@@ -1278,6 +1294,22 @@ impl DecisionSubmission {
             return_after_commit: false,
         }
     }
+}
+
+/// Result of `decision.resolve`: the run once the answer is recorded, and what the answer applied
+/// to it as the engine recorded it. Not what the decision showed: `rebind` applies the
+/// configuration as it stands when the answer is recorded, and `grant` the amount as the engine
+/// read it. An answer sent again reads the same.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct DecisionResolveResult {
+    pub run: RunView,
+    /// The runner definitions `rebind` applied, each beside the one the run had.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rebound: Vec<RunnerChangeView>,
+    /// What `grant` raised, in the sentence `run.grant` answers with:
+    /// `granted node sort 7m 30s more of wall time`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub granted: Option<String>,
 }
 
 /// Parameters for `session.steer` and `session.interrupt`.
@@ -1931,7 +1963,10 @@ fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
         ),
         Method::RunList => (schema_val::<RunListParams>(), schema_val::<Page<RunView>>()),
         Method::RunResume => (schema_val::<RunResumeParams>(), schema_val::<RunView>()),
-        Method::RunGrant => (schema_val::<RunGrantParams>(), schema_val::<RunView>()),
+        Method::RunGrant => (
+            schema_val::<RunGrantParams>(),
+            schema_val::<RunGrantResult>(),
+        ),
         Method::RunEvents => (schema_val::<RunEventsParams>(), schema_val::<Page<Event>>()),
         Method::RunReceipt => (schema_val::<RunIdParams>(), schema_val::<Receipt>()),
         Method::RunStats => (schema_val::<RunStatsParams>(), schema_val::<StatsView>()),
@@ -1948,7 +1983,10 @@ fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
             schema_val::<DecisionNoteRequest>(),
             schema_val::<DecisionView>(),
         ),
-        Method::DecisionResolve => (schema_val::<DecisionSubmission>(), schema_val::<RunView>()),
+        Method::DecisionResolve => (
+            schema_val::<DecisionSubmission>(),
+            schema_val::<DecisionResolveResult>(),
+        ),
         Method::DecisionMarkOpened => (
             schema_val::<DecisionMarkOpenedParams>(),
             schema_val::<AckResult>(),

@@ -90,23 +90,41 @@
       "type": "object"
     },
     "CapKind": {
-      "description": "Resource cap discriminant.",
+      "description": "A limit that stops a node when the node reaches it. Each variant's amount, in a failure and\nin a grant, is in the unit named here; a person writes and reads it in the cap's\n`grant::Notation` instead.",
       "oneOf": [
         {
-          "enum": [
-            "tokens",
-            "wall_time",
-            "visits",
-            "depth",
-            "memory",
-            "processes",
-            "disk"
-          ],
+          "const": "tokens",
+          "description": "The run's weighted token budget.",
           "type": "string"
         },
         {
           "const": "session_tokens",
-          "description": "A per-session allowance, including a tighter ceiling supplied by the node.",
+          "description": "A per-session allowance of weighted tokens, including a tighter ceiling supplied by the\nnode.",
+          "type": "string"
+        },
+        {
+          "const": "wall_time",
+          "description": "Milliseconds a node's turns or its session's process may run.",
+          "type": "string"
+        },
+        {
+          "const": "visits",
+          "description": "Node visits the run makes.",
+          "type": "string"
+        },
+        {
+          "const": "memory",
+          "description": "Bytes of memory a session's process may hold.",
+          "type": "string"
+        },
+        {
+          "const": "processes",
+          "description": "Processes a session's process tree may hold.",
+          "type": "string"
+        },
+        {
+          "const": "disk",
+          "description": "Bytes the working tree may hold when a session closes.",
           "type": "string"
         }
       ]
@@ -778,12 +796,44 @@
             "kind": {
               "const": "grant_recorded",
               "type": "string"
+            },
+            "node": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/NodePath"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The node whose cap rises. Absent for a grant to the whole run."
             }
           },
           "required": [
             "kind",
             "cap",
             "amount"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A person applied, from a failure decision, the definition their configuration now gives\na runner. Later sessions of that runner launch with `config`. Not a refresh of the run's\nconfiguration: nothing else of the run changes.",
+          "properties": {
+            "config": {
+              "$ref": "#/$defs/RunnerConfig"
+            },
+            "kind": {
+              "const": "runner_rebound",
+              "type": "string"
+            },
+            "runner": {
+              "$ref": "#/$defs/RunnerName"
+            }
+          },
+          "required": [
+            "kind",
+            "runner",
+            "config"
           ],
           "type": "object"
         },
@@ -5933,30 +5983,6 @@
           "required": [
             "kind",
             "come_back_at"
-          ],
-          "type": "object"
-        },
-        {
-          "properties": {
-            "kind": {
-              "const": "quota_exhausted",
-              "type": "string"
-            }
-          },
-          "required": [
-            "kind"
-          ],
-          "type": "object"
-        },
-        {
-          "properties": {
-            "kind": {
-              "const": "authentication",
-              "type": "string"
-            }
-          },
-          "required": [
-            "kind"
           ],
           "type": "object"
         },

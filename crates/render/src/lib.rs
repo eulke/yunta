@@ -64,6 +64,135 @@ mod tests {
         }
     }
 
+    /// The fixture every screen paints holds a decision exactly as the protocol sends it, worded
+    /// by the engine's owners of those words, and the decision page the CLI and MCP print reads
+    /// every line it lists, each option with the id a person types. The page they print for an
+    /// answer reads what the answer applied, in the lines the fixture lists after it.
+    ///
+    /// Reached by: `crates/domain/src/drift.rs`, `crates/domain/src/grant.rs`, `crates/testkit/data/live_change_decisions.json`, `crates/render/src/method_views/core.rs`
+    #[test]
+    fn the_live_change_fixture_reads_in_the_engines_words_on_the_decision_page() {
+        use yunta_domain::config::ConfigScope;
+        use yunta_domain::event::CapKind;
+        use yunta_domain::grant::{cap_stop, granted, GrantProposal};
+        use yunta_domain::id::NodePath;
+        use yunta_protocol::methods::Method;
+        use yunta_protocol::views::{DecisionView, GrantProposalView};
+
+        use crate::method_views::render_method_result;
+        use crate::plan::{applied_lines, runner_change_line};
+
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../testkit/data/live_change_decisions.json"
+        ))
+        .unwrap();
+        let case = |name: &str| -> (DecisionView, Vec<String>) {
+            let raw = &fixture[name]["view"];
+            let view: DecisionView = serde_json::from_value(raw.clone()).unwrap();
+            assert_eq!(
+                &serde_json::to_value(&view).unwrap(),
+                raw,
+                "the {name} view is written as the protocol sends it"
+            );
+            let lines = serde_json::from_value(fixture[name]["lines"].clone()).unwrap();
+            (view, lines)
+        };
+
+        let (failure, failure_lines) = case("failure");
+        let drift = failure.config_drift.as_ref().unwrap();
+        assert_eq!(
+            drift.heading,
+            yunta_domain::drift::heading(Some(ConfigScope::Project))
+        );
+        assert_eq!(
+            drift.kept,
+            yunta_domain::drift::kept(&["commands".into(), "guards".into()], true)
+        );
+        let labels: Vec<Option<&str>> = failure.menu.iter().map(|e| e.label.as_deref()).collect();
+        assert_eq!(
+            labels,
+            [
+                Some(yunta_domain::drift::RETRY_AS_IT_WAS_LABEL),
+                Some(yunta_domain::drift::REBIND_LABEL),
+                None
+            ]
+        );
+        let row = runner_change_line(&drift.runners[0]);
+        assert!(failure_lines.contains(&row));
+        let after: Vec<String> =
+            serde_json::from_value(fixture["failure"]["after_rebind"].clone()).unwrap();
+
+        let (cap, cap_lines) = case("cap");
+        let sort = NodePath::parse("sort").unwrap();
+        let (used, allowed) = (1_800_400, 1_800_000);
+        assert_eq!(
+            cap.question,
+            cap_stop(&sort, CapKind::WallTime, used, allowed)
+        );
+        let proposal = GrantProposal::for_cap(CapKind::WallTime, used, allowed, &sort);
+        assert_eq!(cap.menu[0].label, Some(proposal.label()));
+        assert_eq!(cap.menu[0].grant, Some(GrantProposalView::from(&proposal)));
+        let after_grant: Vec<String> =
+            serde_json::from_value(fixture["cap"]["after_grant"].clone()).unwrap();
+        assert_eq!(
+            after_grant,
+            [granted(
+                proposal.cap,
+                proposal.amount,
+                proposal.node.as_ref()
+            )]
+        );
+
+        let run = serde_json::json!({
+            "id": failure.run, "revision": 5, "workflow": "build", "status": "running",
+            "base_sha": "abc1234", "head_commit": "abc1234", "route": { "nodes": [] },
+            "tasks": [], "decisions": [], "findings": [], "sessions": [], "trees": [],
+            "delivery": [], "usage": yunta_protocol::views::UsageView::default(),
+        });
+        for (result, after) in [
+            (
+                serde_json::json!({ "run": run, "rebound": drift.runners }),
+                &after,
+            ),
+            (
+                serde_json::json!({ "run": run, "granted": after_grant[0] }),
+                &after_grant,
+            ),
+        ] {
+            let resolved = serde_json::from_value(result.clone()).unwrap();
+            assert_eq!(&applied_lines(&resolved), after);
+            let page = render_method_result(Method::DecisionResolve, &result).unwrap();
+            let cells = plain_terminal(140, GlyphSet::Unicode).draw(&page);
+            let markdown = surco_markdown::page(&page);
+            for line in after {
+                assert!(cells.contains(line), "missing {line:?} in:\n{cells}");
+                assert!(markdown.contains(line), "missing {line:?} in:\n{markdown}");
+            }
+        }
+
+        for (view, lines, typed) in [
+            (
+                &failure,
+                failure_lines,
+                vec![
+                    "1. retry as it was (retry)",
+                    "2. apply the new runner from here (rebind)",
+                    "3. stop",
+                ],
+            ),
+            (
+                &cap,
+                cap_lines,
+                vec!["1. grant this node 7m 30s more (grant)", "2. stop"],
+            ),
+        ] {
+            let output = plain_terminal(140, GlyphSet::Unicode).draw(&render_decision(view));
+            for needle in lines.iter().map(String::as_str).chain(typed) {
+                assert!(output.contains(needle), "missing {needle:?} in:\n{output}");
+            }
+        }
+    }
+
     #[test]
     fn approval_shows_pending_proof_commands_even_without_a_plan_or_files() {
         let mut view = sample_plan_review_decision();

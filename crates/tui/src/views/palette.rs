@@ -1,6 +1,8 @@
 //! Centered overlays for the `nucleo-matcher` fuzzy command palette (`:` / `Ctrl+K`)
 //! and the contextual `?` keymap cheat-sheet.
 
+use std::borrow::Cow;
+
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
@@ -148,7 +150,7 @@ pub(crate) fn render_keymap_overlay(
         .map(|(keys, desc)| {
             if keys.is_empty() {
                 Line::from(Span::styled(
-                    truncate_to_width(desc, w, theme.ellipsis()),
+                    truncate_to_width(&desc, w, theme.ellipsis()),
                     theme.primary(),
                 ))
             } else {
@@ -182,7 +184,7 @@ fn screen_label(screen: ScreenId) -> &'static str {
     }
 }
 
-fn contextual_keymap_entries(screen: ScreenId) -> Vec<(&'static str, &'static str)> {
+fn contextual_keymap_entries(screen: ScreenId) -> Vec<(&'static str, Cow<'static, str>)> {
     let mut rows: Vec<(&'static str, &'static str)> = vec![
         ("", "Global"),
         (": / Ctrl+K", "Open fuzzy command palette"),
@@ -218,7 +220,7 @@ fn contextual_keymap_entries(screen: ScreenId) -> Vec<(&'static str, &'static st
                 ("d", "Open Plan Review on waiting decision"),
                 ("v / m / !", "Live voice / Steer session / Interrupt"),
                 ("e", "Edit workflow YAML in $EDITOR"),
-                ("o / u / g", "Cycle runner / Resume / Grant tokens"),
+                ("o / u", "Cycle runner / Resume"),
                 ("y / x / c / D", "Sync / Stop / Close / Delete run"),
                 ("q / Esc", "Back to Runs"),
             ]);
@@ -308,6 +310,21 @@ fn contextual_keymap_entries(screen: ScreenId) -> Vec<(&'static str, &'static st
                 ("q / Esc", "Back to Runs"),
             ]);
         }
+    }
+    let mut rows: Vec<(&'static str, Cow<'static, str>)> = rows
+        .into_iter()
+        .map(|(keys, desc)| (keys, Cow::Borrowed(desc)))
+        .collect();
+    // `g` grants on the run map; on the live session it jumps to the top of the stream.
+    if screen == ScreenId::RunMap {
+        let after_resume = rows
+            .iter()
+            .position(|(keys, _)| *keys == "o / u")
+            .map_or(rows.len(), |at| at + 1);
+        rows.insert(
+            after_resume,
+            ("g", Cow::Owned(crate::state::quick_grant_hint())),
+        );
     }
     rows
 }

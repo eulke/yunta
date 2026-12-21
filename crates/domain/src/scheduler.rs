@@ -14,6 +14,7 @@ use crate::event::{
 };
 use crate::expr::{eval_expr, eval_fits, ExprError, ExprValue, FitsOutcome, MapValueEnv};
 use crate::fold::RunState;
+use crate::grant::GrantProposal;
 use crate::id::{
     DecisionId, Digest, GateId, InputName, NodeId, NodePath, OptionId, OutputName, RunId, Seq,
     StepId, StepKind, Timestamp,
@@ -285,6 +286,29 @@ pub fn project_call_state(
         .as_ref()
         .and_then(|p| p.strip_prefix(call_path));
 
+    // A grant to the whole run stays the run's; a grant to a node of this call reads under the
+    // path the call knows the node by; a grant to any other node is not this call's.
+    let grants = root_state
+        .grants
+        .iter()
+        .filter_map(|(scope, amount)| {
+            let node = match &scope.node {
+                None => None,
+                Some(path) => Some(
+                    path.strip_prefix(call_path)
+                        .filter(|rel| rel.depth() == 1)?,
+                ),
+            };
+            Some((
+                crate::grant::GrantScope {
+                    cap: scope.cap,
+                    node,
+                },
+                *amount,
+            ))
+        })
+        .collect();
+
     RunState {
         run_id: root_state.run_id.clone(),
         project: root_state.project.clone(),
@@ -311,7 +335,7 @@ pub fn project_call_state(
         active_leases: root_state.active_leases.clone(),
         deadlines: root_state.deadlines.clone(),
         tokens: root_state.tokens,
-        grants: root_state.grants.clone(),
+        grants,
         open_findings: root_state.open_findings.clone(),
         delivery_judgments: frame.delivery_judgments.clone(),
         allocations: root_state.allocations.clone(),
@@ -727,7 +751,7 @@ fn next_inner(state: &RunState, plan: &CheckedWorkflow, is_subworkflow: bool) ->
                 return vec![step];
             }
             if !matches!(node.kind, NodeKind::Gate(_)) {
-                let visits_cap = state.effective_visits_cap();
+                let visits_cap = state.effective_visits_cap(Some(&path));
                 if state.total_node_visits >= visits_cap {
                     let failure = Failure::Cap {
                         cap: CapKind::Visits,
@@ -737,6 +761,7 @@ fn next_inner(state: &RunState, plan: &CheckedWorkflow, is_subworkflow: bool) ->
                     let default_ns = crate::fold::NodeVisitState::default();
                     return vec![open_failure_decision_step(
                         &path,
+                        node,
                         ns.unwrap_or(&default_ns),
                         &failure,
                         state,
@@ -803,7 +828,7 @@ fn next_inner(state: &RunState, plan: &CheckedWorkflow, is_subworkflow: bool) ->
         }
 
         if !matches!(node.kind, NodeKind::Gate(_)) {
-            let visits_cap = state.effective_visits_cap();
+            let visits_cap = state.effective_visits_cap(Some(&path));
             let projected_visits = state
                 .total_node_visits
                 .saturating_add(u32::try_from(ready_steps.len()).unwrap_or(u32::MAX));
@@ -819,6 +844,7 @@ fn next_inner(state: &RunState, plan: &CheckedWorkflow, is_subworkflow: bool) ->
                 let default_ns = crate::fold::NodeVisitState::default();
                 return vec![open_failure_decision_step(
                     &path,
+                    node,
                     state.nodes.get(&path).unwrap_or(&default_ns),
                     &failure,
                     state,
@@ -1359,14 +1385,18 @@ fn route_failed_node(
     env: &MapValueEnv,
 ) -> Option<Step> {
     let key = failure.kind().as_str();
-    let route = node
-        .common
-        .on_failure
-        .get(key)
-        .or_else(|| node.common.on_failure.get("*"))
-        .or_else(|| plan.workflow.defaults.on_failure.get(key))
-        .or_else(|| plan.workflow.defaults.on_failure.get("*"))
-        .map(|(_, r)| r);
+    let route = failure
+        .takes_workflow_route()
+        .then(|| {
+            node.common
+                .on_failure
+                .get(key)
+                .or_else(|| node.common.on_failure.get("*"))
+                .or_else(|| plan.workflow.defaults.on_failure.get(key))
+                .or_else(|| plan.workflow.defaults.on_failure.get("*"))
+                .map(|(_, r)| r)
+        })
+        .flatten();
 
     match route {
         Some(FailureRoute::Retry { max }) if ns.consecutive_failures <= *max => {
@@ -1409,44 +1439,55 @@ fn route_failed_node(
             }
             Some(open_failure_decision_step(
                 path,
+                node,
                 ns,
                 failure,
                 state,
                 target_reachable.then_some(target),
             ))
         }
-        Some(FailureRoute::Retry { .. }) | Some(FailureRoute::Ask) | None => {
-            Some(open_failure_decision_step(path, ns, failure, state, None))
-        }
+        Some(FailureRoute::Retry { .. }) | Some(FailureRoute::Ask) | None => Some(
+            open_failure_decision_step(path, node, ns, failure, state, None),
+        ),
     }
 }
 
+/// The menu a failed node's decision opens with: the decision the scheduler opens for a node
+/// whose visit failed and for a cap it stops a node at. A cap offers `grant` with the amount its
+/// proposal names; any other failure offers `retry`, and, for a node that runs a session,
+/// `rebind`. A step that starts from a runner fails as its node, so this is the one place that
+/// lists `rebind`. Two failure decisions build their own menu and list no `rebind`, because
+/// neither starts from a runner: a delivery judgment runs confined commands and no model, and a
+/// worker interruption asks whether the command a lost worker ran may run again, and a worker
+/// runs commands, never a session. The decision stores only that `rebind` is listed: whether the
+/// configuration holds a change to apply is read each time the decision is shown and again
+/// when it resolves.
 fn open_failure_decision_step(
     path: &NodePath,
+    node: &crate::workflow::Node,
     ns: &crate::fold::NodeVisitState,
     failure: &Failure,
     state: &RunState,
     route_target: Option<&NodeId>,
 ) -> Step {
-    let mut menu = Vec::new();
-    if matches!(failure, Failure::Cap { cap, .. } if *cap != CapKind::SessionTokens) {
-        if let Ok(grant_id) = OptionId::parse("grant") {
-            menu.push(DecisionOption {
-                id: grant_id,
-                label: format!("Grant more budget for `{}`", path.as_str()),
-                offered: true,
-                withheld_reason: None,
-                to: None,
-            });
-        }
-    } else if let Ok(retry_id) = OptionId::parse("retry") {
-        menu.push(DecisionOption {
-            id: retry_id,
-            label: format!("Retry `{}`", path.as_str()),
+    let option = |id: &str, label: String| {
+        OptionId::parse(id).ok().map(|id| DecisionOption {
+            id,
+            label,
             offered: true,
             withheld_reason: None,
             to: None,
-        });
+        })
+    };
+    let mut menu = Vec::new();
+    if let Failure::Cap { cap, used, allowed } = failure {
+        let proposal = GrantProposal::for_cap(*cap, *used, *allowed, path);
+        menu.extend(option("grant", proposal.label()));
+    } else {
+        menu.extend(option("retry", format!("Retry `{}`", path.as_str())));
+        if node.runs_session() {
+            menu.extend(option("rebind", crate::drift::REBIND_LABEL.to_string()));
+        }
     }
     if let Some(target) = route_target {
         let raw_id = format!("route-{}", target.as_str());
@@ -2365,6 +2406,225 @@ nodes:
             },
         );
         cfg
+    }
+
+    /// The visit cap stops the next node with a decision whose `grant` names that node; a grant
+    /// of visits to that node lets it run, and a grant to another node does not.
+    #[test]
+    fn a_visits_grant_lets_the_node_it_names_run() {
+        let workflow = parse_workflow(
+            "version: 1\ndefaults: {on_failure: {\"*\": ask}}\nnodes:\n  build: {kind: command, script: \"true\"}\n  publish: {kind: command, after: [build], script: \"true\"}\n",
+        )
+        .unwrap();
+        let plan = check_workflow(workflow, &test_cfg(), &CheckContext::default()).unwrap();
+        let build = NodePath::parse("build").unwrap();
+        let publish = NodePath::parse("publish").unwrap();
+        let mut created = base_created();
+        if let EventBody::RunCreated { config, .. } = &mut created {
+            config.limits.visits = 1;
+        }
+        let grant = |seq, node: &NodePath| {
+            mk_ev(
+                seq,
+                EventBody::GrantRecorded {
+                    cap: CapKind::Visits,
+                    amount: 1,
+                    node: Some(node.clone()),
+                },
+            )
+        };
+        let state = replay(&[
+            mk_ev(1, created),
+            mk_ev(
+                2,
+                EventBody::NodeStarted {
+                    node: build.clone(),
+                    visit: 1,
+                    base_commit: "a".repeat(40),
+                    reads: vec![],
+                    owed_by_route: None,
+                    run_changed_digest: None,
+                },
+            ),
+            mk_ev(
+                3,
+                EventBody::NodeFinished {
+                    node: build.clone(),
+                    visit: 1,
+                    outputs: BTreeMap::new(),
+                },
+            ),
+        ]);
+        let steps = next(&state, &plan);
+        assert!(
+            matches!(steps.as_slice(), [Step::OpenFailureDecision { node, menu, .. }]
+                if node == &publish
+                    && menu.iter().map(|o| (o.id.as_str(), o.label.as_str())).collect::<Vec<_>>()
+                        == [("grant", "grant this node 1 more"), ("stop", "Stop run")]),
+            "{steps:?}"
+        );
+        let elsewhere = fold(state.clone(), &grant(4, &build));
+        assert!(matches!(
+            next(&elsewhere, &plan).as_slice(),
+            [Step::OpenFailureDecision { .. }]
+        ));
+        let granted = fold(state, &grant(4, &publish));
+        assert!(
+            matches!(next(&granted, &plan).as_slice(), [Step::RunCommand { node, .. }] if node == &publish),
+            "{:?}",
+            next(&granted, &plan)
+        );
+    }
+
+    /// A called workflow's scheduler reads a grant by the path the grant names: a visits grant to
+    /// a node under the call lets that node run, in a call nested in another too; a grant to a
+    /// node of the same name outside the call is not the call's; a grant to the whole run is.
+    #[test]
+    fn a_called_node_reads_the_grants_that_name_it() {
+        let child = parse_workflow(
+            "version: 1\ndefaults: {on_failure: {\"*\": ask}}\nnodes:\n  x: {kind: command, script: \"true\"}\n",
+        )
+        .unwrap();
+        let plan = check_workflow(child, &test_cfg(), &CheckContext::default()).unwrap();
+        let x = NodePath::parse("x").unwrap();
+        for calls in [&["sub"][..], &["outer", "outer/inner"][..]] {
+            let mut created = base_created();
+            if let EventBody::RunCreated { config, .. } = &mut created {
+                config.limits.visits = u32::try_from(calls.len()).unwrap();
+            }
+            let mut events = vec![mk_ev(1, created)];
+            for (depth, call) in calls.iter().enumerate() {
+                let node = NodePath::parse(call).unwrap();
+                let seq = u64::try_from(events.len()).unwrap() + 1;
+                events.push(mk_ev(
+                    seq,
+                    EventBody::NodeStarted {
+                        node: node.clone(),
+                        visit: 1,
+                        base_commit: "a".repeat(40),
+                        reads: vec![],
+                        owed_by_route: None,
+                        run_changed_digest: None,
+                    },
+                ));
+                events.push(mk_ev(
+                    seq + 1,
+                    EventBody::CallEntered {
+                        node,
+                        visit: 1,
+                        workflow: WorkflowName::parse("child").unwrap(),
+                        workflow_digest: Digest::of_bytes(b"child"),
+                        inputs: BTreeMap::new(),
+                        given_gates: BTreeMap::new(),
+                        call_depth: u32::try_from(depth).unwrap() + 1,
+                        workflow_pack: None,
+                        workflow_pack_digest: None,
+                        input_documents: BTreeMap::new(),
+                        prompt_files: BTreeMap::new(),
+                    },
+                ));
+            }
+            let call = NodePath::parse(calls[calls.len() - 1]).unwrap();
+            let steps_with = |grant: Option<Option<NodePath>>| {
+                let mut log = events.clone();
+                if let Some(node) = grant {
+                    let seq = u64::try_from(log.len()).unwrap() + 1;
+                    log.push(mk_ev(
+                        seq,
+                        EventBody::GrantRecorded {
+                            cap: CapKind::Visits,
+                            amount: 1,
+                            node,
+                        },
+                    ));
+                }
+                let state = replay(&log);
+                let frame = state.active_calls.get(&call).unwrap();
+                next_for_call(&project_call_state(&state, &call, frame), &plan)
+            };
+            let stops = |steps: &[Step]| matches!(steps, [Step::OpenFailureDecision { node, failure: Failure::Cap { cap: CapKind::Visits, .. }, .. }] if node == &x);
+            let runs =
+                |steps: &[Step]| matches!(steps, [Step::RunCommand { node, .. }] if node == &x);
+
+            let ungranted = steps_with(None);
+            assert!(stops(&ungranted), "{call}: {ungranted:?}");
+            let outside = steps_with(Some(Some(x.clone())));
+            assert!(
+                stops(&outside),
+                "{call}: a grant to `x` outside the call: {outside:?}"
+            );
+            let named = steps_with(Some(Some(call.join_path(&x))));
+            assert!(runs(&named), "{call}: a grant to `{call}/x`: {named:?}");
+            let run_wide = steps_with(Some(None));
+            assert!(runs(&run_wide), "{call}: a grant to the run: {run_wide:?}");
+        }
+    }
+
+    /// An account that refuses the runner is no failure a workflow route can fix: neither a
+    /// `session` route nor `*` takes it, at the node or in the defaults, and the node's failure
+    /// decision offers to retry once the account is back or to apply another runner. A session
+    /// that died still takes the route.
+    ///
+    /// Reached by: `crates/domain/src/event.rs`
+    #[test]
+    fn an_account_refusal_skips_every_route_and_asks_the_person() {
+        let node = NodePath::parse("draft").unwrap();
+        let failed = |cause| {
+            replay(&[
+                mk_ev(1, base_created()),
+                mk_ev(
+                    2,
+                    EventBody::NodeStarted {
+                        node: node.clone(),
+                        visit: 1,
+                        base_commit: "a".repeat(40),
+                        reads: vec![],
+                        owed_by_route: None,
+                        run_changed_digest: None,
+                    },
+                ),
+                mk_ev(
+                    3,
+                    EventBody::NodeFailed {
+                        node: node.clone(),
+                        visit: 1,
+                        failure: Failure::Session { cause },
+                        retry_at: None,
+                    },
+                ),
+            ])
+        };
+        for (node_route, default_route) in [
+            ("on_failure: {session: {retry: 3}}", r#"{"*": ask}"#),
+            (r#"on_failure: {"*": {retry: 3}}"#, r#"{"*": ask}"#),
+            ("", r#"{session: {retry: 3}, "*": ask}"#),
+            ("", r#"{"*": {retry: 3}}"#),
+        ] {
+            let workflow = parse_workflow(&format!(
+                "version: 1\ndefaults: {{runner: builder, on_failure: {default_route}}}\nnodes:\n  draft:\n    kind: agent\n    prompt: Draft\n    outputs: {{summary: text}}\n    {node_route}\n"
+            ))
+            .unwrap();
+            let plan = check_workflow(workflow, &test_cfg(), &CheckContext::default()).unwrap();
+            for cause in [
+                SessionFailureCause::QuotaExhausted,
+                SessionFailureCause::RefusedAuthentication,
+            ] {
+                let steps = next(&failed(cause.clone()), &plan);
+                assert!(
+                    matches!(steps.as_slice(), [Step::OpenFailureDecision { menu, .. }]
+                        if menu.iter().map(|o| o.id.as_str()).collect::<Vec<_>>()
+                            == ["retry", "rebind", "stop"]),
+                    "{node_route} {default_route} {cause:?}: {steps:?}"
+                );
+            }
+            let retried = next(&failed(SessionFailureCause::Died), &plan);
+            assert!(
+                retried
+                    .iter()
+                    .any(|step| matches!(step, Step::RunAgent { .. } | Step::LeaseTree { .. })),
+                "{node_route} {default_route}: a died session takes the route: {retried:?}"
+            );
+        }
     }
 
     /// Reached by: `crates/domain/src/fold.rs`, `crates/engine/src/exec_loop/tasks.rs`
