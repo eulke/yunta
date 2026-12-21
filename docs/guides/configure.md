@@ -1,10 +1,10 @@
-# Set up a repository for real changes
+# Configure a repository for real changes
 
-Start with a Git repository that has a base commit. Decide which agent can edit it, what test proves a change works and who can publish a pull request.
+Start with a Git repository that has an initial base commit. Decide which runner role executes each job, which test command proves a change works, and how pull requests publish.
 
 ## Install Yunta
 
-On macOS or Linux, choose Homebrew or the installer. The installer verifies the downloaded archive against its SHA-256 checksum.
+On macOS or Linux, install with Homebrew or the checksum-verified installer script:
 
 ```sh
 brew install eulke/tap/yunta
@@ -14,9 +14,9 @@ brew install eulke/tap/yunta
 curl -fsSL https://raw.githubusercontent.com/eulke/yunta/main/install.sh | sh
 ```
 
-Set `YUNTA_INSTALL_WORKER=1` on the installer process to include the standalone worker. For Windows clients, desktop archives, checksums and schemas, see the [release downloads](https://github.com/eulke/yunta/releases) and [compatibility guide](../compatibility.md). Windows clients connect to a [Unix team server](server.md).
-
-To inspect the container binaries, run the following commands. To run sessions in a container, check the [runtime requirements](organizations.md#rootless-container-deployment).
+- Set `YUNTA_INSTALL_WORKER=1` with the installer to include the standalone `yunta-worker` binary.
+- For Windows clients, desktop bundles, checksums, and schemas, see [release downloads](https://github.com/eulke/yunta/releases) and the [compatibility matrix](../compatibility.md). Windows clients connect to a [Unix team server](server.md).
+- To verify container images (see [rootless container requirements](organizations.md#rootless-container-deployment) before running confined sessions in containers):
 
 ```sh
 docker run --rm ghcr.io/eulke/yunta:latest --version
@@ -25,7 +25,7 @@ docker run --rm ghcr.io/eulke/yunta-worker:latest --version
 
 ## Initialize the project
 
-From the repository root, preview the files before writing them. Skip initialization if the project already has a configuration.
+From the repository root, preview what Yunta detects before writing files:
 
 ```sh
 yunta init --dry-run
@@ -33,13 +33,11 @@ yunta init
 yunta list
 ```
 
-Look for the starter workflows. If you just want to try a local decision, use the [command-only tutorial](../tutorial.md).
+Initialization creates `.yunta/config.yaml` and installs the starter pack (`yunta/fix` and `yunta/review`). If you want to test a local decision without a provider first, follow the [5-minute quickstart](../tutorial.md).
 
 ## Connect a provider and a real test
 
-Install and authenticate a [supported provider CLI](../compatibility.md) on the machine that runs the session. Open `.yunta/config.yaml` or **Settings → Project** in the browser. Keep the generated roles you use. Merge the relevant keys into your existing configuration.
-
-This minimal example uses Codex for the starter roles and the [shipping exercise](writing-workflows.md). For another project, replace the shell command with the suite you actually run, such as `cargo test`.
+Install and authenticate a [supported provider CLI](../compatibility.md#provider-cli-version-matrix) on the execution host. Open `.yunta/config.yaml` (or **Settings → Project** in the browser) and merge your runner roles and test command:
 
 ```yaml config=project
 version: 1
@@ -47,14 +45,14 @@ runners:
   builder: { provider: codex }
   reviewer: { provider: codex }
 commands:
-  test: { cmd: "sh tests/shipping.sh" }
+  test: { cmd: "sh tests/retry.sh" }
 ```
 
-A **runner** names a job so a workflow can ask for `builder` without naming a particular model. Omitting `model` lets the provider select its default. [Runner configuration](../reference/language.md#runner-configuration-model-and-effort) covers model pins, effort and fallback.
+A **runner** names a logical role (`builder`, `reviewer`) so workflows stay portable across models. Omitting `model` tracks the provider's automatic default; see [runner configuration](../reference/language.md#runner-configuration-model-and-effort) for explicit pins, `effort: adaptive`, and fallback chains.
 
 ### Corporate TLS root CAs and upstream proxies
 
-When a corporate TLS-inspecting proxy or internal certificate authority signs outbound HTTPS connections, configure `network.ca_bundle` and `network.upstream_proxy` in machine (`/etc/yunta/config.yaml`), organization, or personal (`~/.yunta/config.yaml`) config—never in repository `.yunta/config.yaml`:
+When a corporate TLS-inspecting proxy or internal certificate authority signs outbound HTTPS connections, set `network.ca_bundle` and `network.upstream_proxy` in the machine (`/etc/yunta/config.yaml`), organization, or personal (`~/.yunta/config.yaml`) layer—never in repository `.yunta/config.yaml`:
 
 ```yaml
 version: 1
@@ -63,24 +61,20 @@ network:
   ca_bundle: "/etc/ssl/certs/corp-root-ca.pem"
 ```
 
-`network.ca_bundle` is the one trust store of everything Yunta runs, and one bundle holds every root you trust, including the root of a corporate gateway. Each holds the system's roots plus the bundle's:
+`network.ca_bundle` is the one trust store of everything Yunta runs, and one bundle holds every root you trust, including the root of a corporate gateway. Every process Yunta launches and every TLS client of the daemon trust the system's roots plus the bundle's:
 
-- **Every process Yunta launches:** Yunta stages the corporate PEM (`corp-ca.pem`) and a combined OS-root plus corporate bundle (`ca-bundle.pem`) read-only (`0444`) inside each session directory and exports `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `GIT_SSL_CAINFO`, `CARGO_HTTP_CAINFO`, and `CODEX_CA_CERTIFICATE` across agent sessions, model discovery, `yunta doctor --box` and `--provider`, networked command judges, closing checks, and environment seed commands. Each launch reads the bundle its live trusted layers name, so a rotated bundle reaches the next launch.
-- **Every TLS client of the daemon:** knowledge search (`kind: rag`), webhook delivery, OIDC discovery and JWKS, the built-in model gateway's upstream, the GitHub forge, the S3 blob store, and the PostgreSQL control store trust the bundle the trusted layers name when `yunta daemon start` runs (machine, organization, and personal, or machine and organization under `--listen`). A changed bundle reaches them at the next daemon restart. When a trusted layer does not parse or the bundle does not load, the daemon still starts, so that `yunta check --config` can report the cause, and it trusts nothing in the bundle's place: the forge, webhook deliveries, and knowledge searches fail with the configuration's diagnostic until `yunta daemon restart` finds a bundle it can load, and a daemon that needs a client to start (OIDC, the S3 store, the PostgreSQL store, the built-in gateway) exits with code 1. `yunta migrate --postgres-url` trusts the same roots.
-
-The system's roots in the combined file come from the first system roots file the machine has (such as `/etc/ssl/cert.pem` or `/etc/ssl/certs/ca-certificates.crt`); the daemon looks it up once, when it loads the bundle. On a machine with none, the combined file holds the bundle alone, and a launched tool that replaces its own roots with it trusts only the bundle. Every daemon screen says so: `yunta daemon status`, `yunta doctor`, the TUI's daemon screen, the desktop app's Migrations section, and the web app's Daemon page. The same screens say when the daemon has no trust store for its own clients, with the fix, beside each warning the daemon reports.
-
-The bundle must be a regular PEM file of root certificates outside the repository, outside credential directories, and outside `permissions.read.deny`.
-
-When a session fails and neither the CLI nor the egress proxy says why, Yunta checks the certificate of each model host the session reached with a TLS handshake of its own, through `network.upstream_proxy` when the host is public and one is set, against the roots the session was given. A host whose issuer those roots lack fails the session with `untrusted_certificate`, naming the host and the fix: add that issuer to `network.ca_bundle` and retry.
-
-Client-side processes that run where no host configuration exists (CLI, MCP, and TUI against `--server`, the bridges, `yunta worker`, and `yunta login`) trust the system's roots plus the PEM file `YUNTA_CA_CERT` names.
-
-Confinement blocks TLS CA trust-store variables (`SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `GIT_SSL_CAINFO`, `CARGO_HTTP_CAINFO`, `CODEX_CA_CERTIFICATE`, `SSL_CERT_DIR`) in `env.pass` so untrusted layers cannot hijack trust anchors; `yunta doctor` emits a non-blocking warning if `env.pass` still lists them or if ambient `HTTPS_PROXY`/`HTTP_PROXY` is set while `network.upstream_proxy` is unset.
+- **Every process Yunta launches:** Yunta stages the corporate PEM (`corp-ca.pem`) and a combined OS-root plus corporate bundle (`ca-bundle.pem`) read-only (`0444`) inside each session directory, and exports `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `GIT_SSL_CAINFO`, `CARGO_HTTP_CAINFO`, and `CODEX_CA_CERTIFICATE` across agent sessions, model discovery, `yunta doctor --box` and `--provider`, networked command judges, closing checks, and environment seed commands. Each launch reads the bundle its live trusted layers name, so a rotated bundle reaches the next launch.
+- **Every TLS client of the daemon:** Knowledge search (`kind: rag`), webhook delivery, OIDC discovery and JWKS, the built-in model gateway's upstream, the GitHub forge, the S3 blob store, and the PostgreSQL control store trust the bundle the trusted layers name when `yunta daemon start` runs (machine, organization, and personal, or machine and organization under `--listen`). A changed bundle reaches them at the next daemon restart. `yunta migrate --postgres-url` trusts the same roots.
+- **A bundle that does not load:** When a trusted layer does not parse or the bundle does not load, the daemon still starts, so that `yunta check --config` can report the cause, and it trusts nothing in the bundle's place. The forge, webhook deliveries, and knowledge searches fail with the configuration's diagnostic until `yunta daemon restart` finds a bundle it can load, and a daemon that needs a client to start (OIDC, the S3 store, the PostgreSQL store, the built-in gateway) exits with code `1`.
+- **System roots:** The system's roots in the combined file come from the first system roots file the machine has (such as `/etc/ssl/cert.pem` or `/etc/ssl/certs/ca-certificates.crt`); the daemon looks it up once, when it loads the bundle. On a machine with none, the combined file holds the bundle alone, and a launched tool that replaces its own roots with it trusts only the bundle. Every daemon screen says so: `yunta daemon status`, `yunta doctor`, the TUI's daemon screen, the desktop app's Migrations section, and the web app's Daemon page. The same screens say when the daemon has no trust store for its own clients, with the fix, beside each warning the daemon reports.
+- **The bundle file:** It must be a regular PEM file of root certificates outside the repository, outside credential directories, and outside `permissions.read.deny`.
+- **An issuer the roots lack:** When a session fails and neither the CLI nor the egress proxy says why, Yunta checks the certificate of each model host the session reached with a TLS handshake of its own (through `network.upstream_proxy` when the host is public and one is set) against the roots the session was given. A host whose issuer those roots lack fails the session with `untrusted_certificate`, naming the host and the fix: add that issuer to `network.ca_bundle` and retry.
+- **Client-side processes:** Processes that run where no host configuration exists (the CLI, MCP, and TUI against `--server`, the bridges, `yunta worker`, and `yunta login`) trust the system's roots plus the PEM file `YUNTA_CA_CERT` names.
+- **Trust-store variables:** Confinement blocks TLS CA trust-store variables (`SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `GIT_SSL_CAINFO`, `CARGO_HTTP_CAINFO`, `CODEX_CA_CERTIFICATE`, `SSL_CERT_DIR`) in `env.pass` so untrusted layers cannot hijack trust anchors. `yunta doctor` warns, without blocking, if `env.pass` still lists them or if ambient `HTTPS_PROXY`/`HTTP_PROXY` is set while `network.upstream_proxy` is unset.
 
 ### Routing through a local or corporate gateway
 
-When your environment routes Claude Code, Codex, or ACP sessions through a local loopback proxy or an internal corporate gateway, set the provider's `gateway` in `~/.yunta/config.yaml` (personal scope) or an organization/machine layer—never in repository `.yunta/config.yaml`. The gateway's credential is one of the provider's `secrets`, and its root CA goes in `network.ca_bundle`:
+When your environment routes Claude Code, Codex, or ACP sessions through a local loopback proxy or corporate gateway, set the provider's `gateway` in `~/.yunta/config.yaml` (personal scope) or an organization/machine layer—never in repository `.yunta/config.yaml`. The gateway's credential is one of the provider's `secrets`, and its root CA goes in `network.ca_bundle`:
 
 ```yaml
 version: 1
@@ -99,19 +93,20 @@ providers:
       - ANTHROPIC_AUTH_TOKEN: CORP_GATEWAY_TOKEN
 ```
 
-Because the secret lands in a Claude Code credential variable, the session never sees your own Claude login. With a gateway, Claude's public hosts stay closed unless the provider's `hosts:` lists them. The [configuration reference](../reference/language.md) lists every gateway key.
+Because the secret lands in a Claude Code credential variable, the session never sees your own Claude login. With a gateway, Claude's public hosts stay closed unless the provider's `hosts:` lists them. The [configuration reference](../reference/language.md#provider-gateways-and-secrets-providersidgateway-providersidsecrets) lists every gateway key.
 
-When a Claude profile binds to a gateway under `loads: person`, Yunta passes `--setting-sources user` so untrusted repository `.claude/` settings cannot override gateway routing while personal `~/.claude/settings.json`, enterprise `managed-settings.json`, and Yunta's skills and MCP tools stay active.
-
-Test gateway reachability inside the real OS sandbox (without injecting secrets) before starting a run:
+Under `loads: person`, gateway-bound Claude profiles pass `--setting-sources user` so untrusted repository `.claude/` settings cannot override gateway routing while personal settings, enterprise managed settings, and Yunta tools stay active. Verify reachability inside the real OS sandbox (without injecting secrets) before starting a run:
 
 ```sh
 yunta doctor --box --provider claude -- /usr/bin/nc -vz -w 2 127.0.0.1 18787
 ```
 
-**Check the generated test command.** In a repository without a recognized build manifest, setup can select `true`. That command always succeeds. Replace it and confirm your test fails on a known bad change before trusting the result.
+> [!WARNING]
+> Check the generated `commands.test` entry. When a repository has no recognized build manifest, `yunta init` can emit `true`, which always passes. Replace it with your real test command (such as `cargo test` or `npm test`) and verify it fails on a broken change before relying on it.
 
 ## Check readiness
+
+Verify configuration, sandbox support, provider availability, and workflow validity before starting a session:
 
 ```sh
 yunta check --config
@@ -122,25 +117,30 @@ yunta provider models
 yunta check yunta/fix
 ```
 
-| What you see | What to do |
+| Symptom | First action |
 | --- | --- |
-| Project not initialized | Run setup in the repository that owns the workflow. |
-| A provider cannot launch | The preflight and `yunta provider status` name each issue a session would be refused with, by its code, message, and fix (such as `provider_binary_not_found` or `provider_login_missing`); follow its fix. `yunta check --config` names the ones an edit to a configuration layer fixes (such as `provider_secret_undeclared` or `read_deny_hides_provider_path`), so a configuration that is right passes on a machine with no CLI installed and no login. `doctor` can exit 1 even when the command-only tutorial works. |
-| Sandbox unavailable | Check the [platform requirements](../explanation/security-and-sessions.md) before launching an agent. |
-| Gateway unavailable or denied | Confirm the local gateway is listening, verify `yunta doctor --box --provider <id> -- <cmd>`, and check `yunta check --config` for policy or configuration errors. |
-| `read_deny_hides_provider_path` | A `permissions.read.deny` entry hides what a session of that provider opens: its binary, its toolchain (including `~/.codex/packages`), or the login it uses. Narrow the entry. An entry may use `*` only in its last component; a layer with any other pattern does not parse. For full isolated `CODEX_HOME` on macOS when using ChatGPT login, set `cli_auth_credentials_store = "file"` in `~/.codex/config.toml` or use API keys or a gateway. |
-| Unknown runner or command | Match the workflow's role and `run` names to the project configuration. |
-| The wrong base or files | Inspect the configured base and Git status. Use `--base` for another ref or `--with-changes` to include local edits deliberately. |
+| Project not initialized | Run `yunta init` at the repository root that owns the workflow. |
+| A provider cannot launch | Follow the fix of each issue the preflight and `yunta provider status` name by code, message, and fix (such as `provider_binary_not_found` or `provider_login_missing`): the issues a session would be refused with. `yunta check --config` names the ones an edit to a configuration layer fixes (such as `provider_secret_undeclared` or `read_deny_hides_provider_path`), so a configuration that is right passes on a machine with no CLI installed and no login. (`yunta doctor` can exit `1` even when command-only runs work.) |
+| Sandbox unavailable | Review [OS confinement prerequisites](../explanation/security-and-sessions.md). |
+| Gateway unavailable or denied | Confirm the gateway is listening, test `yunta doctor --box --provider <id> -- <cmd>`, and check `yunta check --config` for policy errors. |
+| `read_deny_hides_provider_path` | A `permissions.read.deny` entry hides what a session of that provider opens: its binary, its toolchain (including `~/.codex/packages`), or the login it uses. Narrow the entry. An entry may use `*` only in its last component; a layer with any other pattern does not parse. For full isolated `CODEX_HOME` on macOS with a ChatGPT login, set `cli_auth_credentials_store = "file"` in `~/.codex/config.toml`, or use API keys or a gateway. |
+| Unknown runner or command | Match workflow `runner:` and `run:` names to keys under `runners:` and `commands:`. |
+| Wrong base commit or dirty tree | Check `project.base` and `git status`; pass `--base <ref>` or `--with-changes` explicitly when intended. |
 
 ## Take a fix to a pull request
 
-Use a project with a real test suite. For GitHub delivery, check the Git remote, push access and the daemon's GitHub credentials. Yunta can infer the repository from `origin` or use `forge.repo`, resolves the repository default base branch and allowed merge method (merge commit, squash, or rebase) from GitHub, refuses HTTP redirects (`http.followRedirects=false`, so a renamed repository requires updating the remote URL) so bearer tokens cannot leak, and keeps remote Git pushes and fetches hook-free while authenticating HTTPS remotes via an ephemeral `0600` `GIT_ASKPASS` helper (host-filtered to trusted forge hosts) or forwarding `SSH_AUTH_SOCK` and `GIT_SSH_COMMAND` for SSH remotes. Re-pushes to an existing pull request branch pin `--force-with-lease` to the commit SHA Yunta last pushed so external reviewer commits or forge branch syncs stop the push instead of being overwritten. Keep tokens out of project YAML. A daemon using `GITHUB_TOKEN` or `GH_TOKEN` needs the credential in its own environment.
+For GitHub delivery, verify the `origin` remote (or `forge.repo`), push access, and daemon credentials (`GITHUB_TOKEN` or `GH_TOKEN` in the daemon environment—keep tokens out of project `.yunta/config.yaml`):
+
+- **Safe remote Git transport:** Yunta resolves the default base branch and allowed merge methods from GitHub, disables HTTP redirects (`http.followRedirects=false`) so bearer tokens cannot leak, runs pushes and fetches hook-free, and authenticates HTTPS via a host-filtered ephemeral `0600` `GIT_ASKPASS` helper (or forwards `SSH_AUTH_SOCK` / `GIT_SSH_COMMAND` for SSH).
+- **Non-destructive re-pushes:** Updates to an existing PR branch use `--force-with-lease` pinned to the last SHA Yunta pushed, stopping rather than overwriting external commits.
+
+Start the starter fix workflow with explicit human approval:
 
 ```sh
-yunta run yunta/fix 'Apply free shipping to orders of $50 or more' --ask always
+yunta run yunta/fix 'Cap webhook retry backoff at 30 seconds' --ask always
 ```
 
-Inspect the waiting decision before choosing an option. A failure asks for recovery. At the starter workflow's `ship` gate, `revise` routes the work back and `ship` authorizes a push and a pull request. Use the next commands only when you intend to publish the change.
+Inspect the waiting decision before resolving. At the `ship` gate, `revise` routes back to `fix`, `local` keeps the verified commit on a local branch, and `ship` pushes and opens the pull request:
 
 ```sh
 yunta decide <run-id> --json
@@ -148,6 +148,6 @@ yunta decide <run-id> ship
 yunta status <run-id> --json
 ```
 
-Check the pull request URL and verify the receipt when the run finishes. Workflows that wait on an external forge gate can use `yunta sync <run-id>` to refresh that state. The starter's shipping choice is a local gate.
+Verify the receipt (`yunta verify <run-id> --json`) once finished. For workflows waiting on an external forge gate, run `yunta sync <run-id>` to refresh status.
 
-[Choose a different workflow](../gallery.md) · [Start from an issue](bridges.md) · [Recover a stopped run](recovery.md)
+[Choose a workflow from the gallery](../gallery.md) · [Start runs from GitHub, Jira, or Slack](bridges.md) · [CLI and config reference](../reference/cli-and-config.md)

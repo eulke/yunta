@@ -1,29 +1,142 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 340" role="img" aria-labelledby="title desc">
-  <title id="title">How a team improves its next run</title>
-  <desc id="desc">Authorized local files, Git sources and external search inform a run. Yunta records outcomes. A learning check groups patterns and can open a draft pull request. A person investigates, edits and approves useful guidance. The team updates the source or workflow and checks the next run.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 356" role="img" aria-labelledby="title desc">
+  <title id="title">How a team improves the next run</title>
+  <desc id="desc">Authorized knowledge informs scoped runs. Outcomes generate signals that cluster into patterns. A learning check opens a draft pull request for human review. Approved guidance or tests feed back into the next run.</desc>
   <defs>
-    <style>text{font-family:system-ui,sans-serif;fill:#172e4f;font-size:20px;font-weight:650}.s{fill:#445c78;font-size:16px;font-weight:450}.l{fill:#345eae;font-size:14px;letter-spacing:1.3px}</style>
-    <marker id="tip" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0 7 3.5 0 7z" fill="#5574a9"/></marker>
+    <style>
+      :root {
+        --bg: #f8fafd;
+        --surface: #ffffff;
+        --dot: #d6dce6;
+        --ink: #13161d;
+        --body: #2a2e35;
+        --muted: #555a64;
+        --border-subtle: #e0e3e8;
+        --border-default: #c8ccd3;
+        --edge: #7b8391;
+        --accent: #1753cb;
+        --accent-fg: #114cbf;
+        --accent-bg: #e3edff;
+        --accent-border: #7da4ed;
+        --success-line: #007439;
+        --success-fg: #005b2b;
+        --success-bg: #e1f4e5;
+        --success-card: #f2fbf4;
+        --success-border: #6cb481;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #07090d;
+          --surface: #101318;
+          --dot: #202531;
+          --ink: #edf0f6;
+          --body: #d3d6dd;
+          --muted: #989da7;
+          --border-subtle: #22252c;
+          --border-default: #323742;
+          --edge: #747c8c;
+          --accent: #4c86f7;
+          --accent-fg: #8bb4ff;
+          --accent-bg: #0f1d38;
+          --accent-border: #3a64b6;
+          --success-line: #2ba45e;
+          --success-fg: #6bd38c;
+          --success-bg: #072210;
+          --success-card: #0a1d11;
+          --success-border: #1c7d43;
+        }
+      }
+      text {
+        font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        fill: var(--body);
+      }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace; }
+      .tag { font-size: 11px; font-weight: 650; letter-spacing: 0.04em; fill: var(--accent-fg); }
+      .t { font-size: 15.5px; font-weight: 660; fill: var(--ink); }
+      .s { font-size: 12.5px; fill: var(--muted); }
+      .pill { font-size: 11px; font-weight: 600; }
+    </style>
+
+    <pattern id="cy-dots" width="16" height="16" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="0.9" fill="var(--dot)"/>
+    </pattern>
+    <filter id="cy-shadow" x="-5%" y="-8%" width="110%" height="122%">
+      <feDropShadow dx="0" dy="1.5" stdDeviation="2.2" flood-color="#000000" flood-opacity="0.08"/>
+    </filter>
+    <clipPath id="cy-clip">
+      <rect x="0.5" y="0.5" width="879" height="355" rx="13.5"/>
+    </clipPath>
+    <marker id="cy-arr" markerWidth="9" markerHeight="9" refX="7.2" refY="4.5" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M1.5 1.5 L7.2 4.5 L1.5 7.5" fill="none" stroke="var(--edge)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="cy-arr-ok" markerWidth="9" markerHeight="9" refX="7.2" refY="4.5" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M1.5 1.5 L7.2 4.5 L1.5 7.5" fill="none" stroke="var(--success-line)" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
   </defs>
-  <rect width="880" height="340" rx="18" fill="#f2f6fc"/>
-  <g fill="white" stroke="#bacbe5">
-    <rect x="25" y="25" width="238" height="114" rx="12"/><rect x="321" y="25" width="238" height="114" rx="12"/>
-    <rect x="617" y="25" width="238" height="114" rx="12"/><rect x="617" y="201" width="238" height="114" rx="12"/>
-    <rect x="321" y="201" width="238" height="114" rx="12" fill="#d8f2e8" stroke="#abdcca"/><rect x="25" y="201" width="238" height="114" rx="12"/>
+
+  <g clip-path="url(#cy-clip)">
+    <rect x="0" y="0" width="880" height="356" fill="var(--bg)"/>
+    <rect x="0" y="0" width="880" height="356" fill="url(#cy-dots)"/>
+
+    <!-- Top Automated Band: Sources -> Run -> Signals -->
+    <g stroke="var(--edge)" stroke-width="1.8" fill="none" marker-end="url(#cy-arr)">
+      <path d="M272 86 H316"/>
+      <path d="M564 86 H608"/>
+      <path d="M730 144 V204"/>
+      <path d="M608 264 H568"/>
+    </g>
+    <!-- Return path from Human Review back into Knowledge/Tests -->
+    <path d="M312 264 H150 Q140 264 140 254 V150" fill="none" stroke="var(--success-line)" stroke-width="2" marker-end="url(#cy-arr-ok)"/>
+    <rect x="172" y="253" width="108" height="22" rx="11" fill="var(--success-bg)" stroke="var(--success-border)"/>
+    <text x="226" y="268" text-anchor="middle" class="pill mono" style="fill:var(--success-fg)">merged rule</text>
+
+    <!-- Row 1 Cards -->
+    <g filter="url(#cy-shadow)">
+      <rect x="28" y="32" width="240" height="110" rx="10" fill="var(--surface)" stroke="var(--border-default)" stroke-width="1.2"/>
+      <rect x="320" y="32" width="240" height="110" rx="10" fill="var(--surface)" stroke="var(--border-default)" stroke-width="1.2"/>
+      <rect x="612" y="32" width="240" height="110" rx="10" fill="var(--surface)" stroke="var(--border-default)" stroke-width="1.2"/>
+    </g>
+
+    <text x="46" y="57" class="tag mono">SOURCES</text>
+    <text x="46" y="83" class="t">Resolve guidance</text>
+    <text x="46" y="106" class="s">Local playbooks, Git mirrors,</text>
+    <text x="46" y="124" class="s">and authorized search</text>
+
+    <text x="338" y="57" class="tag mono">WORKFLOW</text>
+    <text x="338" y="83" class="t">Run and verify</text>
+    <text x="338" y="106" class="s">Confined agents use pinned</text>
+    <text x="338" y="124" class="s">context; invariants judge diffs</text>
+
+    <text x="630" y="57" class="tag mono">SIGNALS</text>
+    <text x="630" y="83" class="t">Record outcomes</text>
+    <text x="630" y="106" class="s">Capture rework, review notes,</text>
+    <text x="630" y="124" class="s">and merge-queue repairs</text>
+
+    <!-- Row 2 Cards: Cluster -> Human Review (highlighted gate) -->
+    <g filter="url(#cy-shadow)">
+      <rect x="612" y="208" width="240" height="112" rx="10" fill="var(--surface)" stroke="var(--border-default)" stroke-width="1.2"/>
+      <rect x="316" y="208" width="248" height="112" rx="10" fill="var(--success-card)" stroke="var(--success-border)" stroke-width="1.4"/>
+    </g>
+
+    <text x="630" y="233" class="tag mono">LEARNING CHECK</text>
+    <text x="630" y="259" class="t">Group recurring patterns</text>
+    <text x="630" y="282" class="s">Qualifying clusters open a</text>
+    <text x="630" y="300" class="s">draft pull request under rules/</text>
+
+    <text x="334" y="233" class="tag mono" style="fill:var(--success-fg)">HUMAN REVIEW · GATE</text>
+    <text x="334" y="259" class="t" style="fill:var(--success-fg)">Investigate and approve</text>
+    <text x="334" y="282" class="s">Turn a verified cause into a</text>
+    <text x="334" y="300" class="s">rule, prompt, or test — or dismiss</text>
+
+    <!-- Ports -->
+    <g fill="var(--surface)" stroke="var(--edge)" stroke-width="1.8">
+      <circle cx="268" cy="86" r="3.6"/><circle cx="320" cy="86" r="3.6"/>
+      <circle cx="560" cy="86" r="3.6"/><circle cx="612" cy="86" r="3.6"/>
+      <circle cx="730" cy="142" r="3.6"/><circle cx="730" cy="208" r="3.6"/>
+      <circle cx="612" cy="264" r="3.6"/>
+    </g>
+    <g fill="var(--surface)" stroke="var(--success-line)" stroke-width="1.8">
+      <circle cx="564" cy="264" r="3.6"/><circle cx="316" cy="264" r="3.6"/><circle cx="140" cy="142" r="3.6"/>
+    </g>
   </g>
-  <g stroke="#5574a9" stroke-width="2" fill="none" marker-end="url(#tip)">
-    <path d="M263 82h54"/><path d="M559 82h54"/><path d="M736 139v58"/><path d="M617 258h-54"/><path d="M321 258h-54"/><path d="M144 201v-58"/>
-  </g>
-  <text x="43" y="52" class="l">01 · SOURCES</text><text x="43" y="82">Select guidance</text>
-  <text x="43" y="106" class="s">Local files, Git mirrors,</text><text x="43" y="126" class="s">external search</text>
-  <text x="339" y="52" class="l">02 · WORKFLOW</text><text x="339" y="82">Run and check</text>
-  <text x="339" y="106" class="s">Agents use context.</text><text x="339" y="126" class="s">Yunta tests the result.</text>
-  <text x="635" y="52" class="l">03 · SIGNALS</text><text x="635" y="82">Record outcomes</text>
-  <text x="635" y="106" class="s">For example, a repair</text><text x="635" y="126" class="s">on a queued change</text>
-  <text x="635" y="228" class="l">04 · LEARNING CHECK</text><text x="635" y="258">Group patterns</text>
-  <text x="635" y="282" class="s">An eligible group can</text><text x="635" y="302" class="s">produce a draft PR.</text>
-  <text x="339" y="228" class="l" style="fill:#12634c">05 · HUMAN REVIEW</text><text x="339" y="258">Check the cause</text>
-  <text x="339" y="282" class="s">Refine the rule, test it,</text><text x="339" y="302" class="s">or dismiss the proposal.</text>
-  <text x="43" y="228" class="l">06 · TEAM</text><text x="43" y="258">Put it to work</text>
-  <text x="43" y="282" class="s">Merge, refresh sources,</text><text x="43" y="302" class="s">compare later runs.</text>
+  <rect x="0.5" y="0.5" width="879" height="355" rx="13.5" fill="none" stroke="var(--border-subtle)" stroke-width="1"/>
 </svg>

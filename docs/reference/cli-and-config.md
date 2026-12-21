@@ -1,0 +1,126 @@
+# CLI and configuration reference
+
+Every `yunta` subcommand calls the daemon over JSON-RPC 2.0. Pass `--json` for structured payloads or `--tsv` for headerless tab-separated rows.
+
+## Global flags
+
+| Flag | Environment variable | Purpose |
+| --- | --- | --- |
+| `--json` | — | Print raw protocol JSON views instead of formatted terminal output |
+| `--tsv` | — | Print headerless tab-separated records with zero ANSI escape sequences |
+| `--color <auto\|always\|never>` | `NO_COLOR` | Control ANSI terminal color output |
+| `--glyphs <auto\|unicode\|ascii>` | `YUNTA_GLYPHS` | Select Unicode or 7-bit ASCII boxes and sparklines |
+| `--socket <path>` | `YUNTA_SOCKET` | Connect to a specific local Unix daemon socket |
+| `--server <url>` | `YUNTA_SERVER` | Connect to a remote HTTPS team server |
+| `--token <token>` | `YUNTA_TOKEN` | Authenticate to a remote server with a bearer token |
+| `--no-tui` | `YUNTA_NO_TUI` | Stay in plain CLI mode instead of launching the full-screen TUI |
+
+## Core workflow and run commands
+
+| Command | What it does |
+| --- | --- |
+| `yunta init [--dry-run] [--force]` | Detect providers and tests, create `.yunta/config.yaml`, and install the starter pack |
+| `yunta list [--runs] [--all]` | List available workflows, or active and finished runs with `--runs --all` |
+| `yunta new <name> [--shape <shape>]` | Scaffold a new workflow YAML file (`one-node`, `tasks`, etc.) |
+| `yunta show <workflow>` | Inspect a workflow's declared inputs, gates, and revision |
+| `yunta check <workflow> [--profile untrusted-safe]` | Validate workflow references, routes, permissions, and expressions statically |
+| `yunta check --config [path] [--scope project\|person]` | Validate configuration YAML layers without starting a run |
+| `yunta graph <workflow\|--run <id>> [--format mermaid]` | Render a workflow dependency graph (`diagram`, `mermaid`, `dot`, `json`) |
+| `yunta run <workflow> [request]` | Start a run (`--input KEY=VAL`, `--gate GATE=OPT`, `--ask always`, `--base REF`, `--with-changes`, `--runner ROLE=NAME`, `--detach`) |
+| `yunta status <run-id> [--follow] [--node <path>]` | Show run status, live map, or a specific node |
+| `yunta decide <run-id> [option]` | Inspect a waiting gate, attach inline notes (`--note PART TEXT`), or resolve an option (`--text`) |
+| `yunta say <run-id> [message] [--interrupt]` | Steer or interrupt a live provider session |
+| `yunta open [run-id]` | Open the local web workspace (or a specific run) in a browser |
+| `yunta tui` | Open the interactive Ratatui terminal workspace |
+| `yunta mcp` | Run the control MCP server over stdio for Claude Code, Codex, or another MCP client |
+
+## Lifecycle, receipts, and recovery commands
+
+| Command | What it does |
+| --- | --- |
+| `yunta receipt <run-id>` | Print the recorded evidence receipt for a run |
+| `yunta verify <run-id> \| --queue-item <id>` | Verify receipt integrity against recorded events without re-running code |
+| `yunta events <run-id>` / `yunta events --public --reader <name>` | Inspect raw run events or poll the public event stream (`yunta events ack <reader> <cursor>`) |
+| `yunta stop <run-id>` / `yunta resume <run-id> [--runner <name>]` | Pause a live run or resume a stopped run over its intact worktree |
+| `yunta grant <run-id> <amount> [--cap tokens\|visits\|wall_time]` | Raise a run-level cap on a live or stopped run |
+| `yunta sync <run-id>` | Refresh external forge state for a run |
+| `yunta close <run-id>` / `yunta delete <run-id> [--force]` | End a run and drop its worktree (`close`) or permanently delete its record (`delete`) |
+| `yunta prune --dry-run \| --apply [--finished]` | Bulk-delete closed (and optionally finished) runs and unreferenced worktrees |
+| `yunta gc [--dry-run]` | Reclaim orphaned worktrees and unreferenced content-addressed blobs |
+| `yunta doctor [--rebuild] \| [--box [--provider <id>] -- <cmd>]` | Check host readiness, rebuild SQLite projections, or probe the OS confinement box (with optional provider gateway network rules) |
+| `yunta migrate --check \| --apply [--offline]` | Inspect or apply forward storage and advisory configuration migrations |
+| `yunta backup <dest>` / `yunta restore <src>` | Take a live checksummed backup or restore offline while the daemon is stopped |
+| `yunta diagnose [run-id] [-o <archive.tar.gz>]` | Export a redacted diagnostic bundle for incident triage |
+
+## Team, server, and platform commands
+
+| Command | What it does |
+| --- | --- |
+| `yunta daemon <status\|start\|restart\|stop\|install>` | Manage the local Unix daemon, remote HTTP listener, or user service unit |
+| `yunta login [--device]` / `yunta logout` | Authenticate via OIDC PKCE or Device Flow to a remote server |
+| `yunta token <create\|list\|revoke>` | Issue and manage scoped RBAC bearer tokens |
+| `yunta project <list\|add\|show\|remove>` | Manage registered repositories on a daemon |
+| `yunta pack <list\|add\|update\|remove\|audit\|new>` | Install, update, and verify SHA-256 locked workflow packs |
+| `yunta provider <list\|status\|models>` | Inspect installed provider CLIs, allowed hosts, and available models |
+| `yunta config [show\|save <file>]` | View merged configuration or save with compare-and-swap validation |
+| `yunta policy [status\|save <file>]` | Inspect or update signed organization policy ceilings |
+| `yunta schedule <list\|set\|fire\|remove>` | Manage restart-idempotent UTC cron schedules |
+| `yunta webhook <list\|set\|remove>` | Manage HMAC-SHA256 signed outbound webhooks |
+| `yunta bridge <github\|jira\|slack>` | Run an optional webhook relay bridge for issues, tickets, or chat |
+| `yunta knowledge <sources\|resolve\|search\|get\|sync>` | Inspect, search, and sync federated knowledge sources |
+| `yunta learning <signals\|proposals\|trigger\|dismiss\|purge-run\|purge-actor>` | Manage outcome signals and draft PR learning proposals |
+| `yunta metrics <summary\|flaky\|export>` | Query Health metrics, flaky tests, and OpenMetrics output |
+| `yunta merge-queue <status\|enqueue\|pause\|resume\|evict>` | Manage the PR-only merge queue (alias: `yunta queue`) |
+| `yunta initiative <check\|define\|start\|list\|pause\|resume\|abort>` | Coordinate ordered multi-repository rollouts |
+| `yunta adoption <status\|promote>` / `yunta deployment status` | Track gradual adoption levels and report deployment outcomes |
+| `yunta workspace preview` | Preview branch and worktree naming templates before running |
+| `yunta ingest submit <envelope.json>` | Submit a normalized external work item |
+| `yunta audit export [--jsonl]` | Export the separate protocol authorization audit log |
+| `yunta schema [document]` / `yunta completions <shell>` | Print JSON schemas or generate shell completion scripts |
+
+## Configuration layers and merge order
+
+Yunta merges up to four YAML layers from highest trust to lowest. Lower layers can tighten ceilings (shorter timeouts, narrower host allowlists) and never widen upper ceilings:
+
+1. **Machine layer** — host-wide defaults set by the operator (such as `sandbox: external` inside a dedicated VM or corporate `network.upstream_proxy`).
+2. **Organization layer** (`<data_dir>/org-config.yaml` or `YUNTA_ORG_CONFIG`) — signed policy ceilings, `providers_allow`, `models_allow`, and spend limits.
+3. **Person layer** (`~/.yunta/config.yaml`, mode `0600`) — developer runner preferences, personal credentials, and forge tokens.
+4. **Project layer** (`.yunta/config.yaml`, committed in Git) — shared `runners`, `commands`, `workspace` paths/templates, and project-narrowed limits.
+
+> [!WARNING]
+> Project-scope `.yunta/config.yaml` is untrusted repository content. Yunta rejects `pricing:`, `gateways:`, `providers.<id>.gateway`, `secrets:` source bindings (`env`, `file`, `exec`), `forge.token`, `network.upstream_proxy`, and `knowledge.sources` with `kind: local` inside project YAML fail-closed.
+
+### Common `.yunta/config.yaml` keys
+
+```yaml
+version: 1
+project:
+  base: main
+runners:
+  builder: { provider: codex }
+  reviewer: { provider: claude, model: sonnet, effort: adaptive }
+commands:
+  test: { cmd: "sh tests/retry.sh" }
+workspace:
+  test_paths: ["tests/**"]
+  branch:
+    template: "fix/${work_item.key?}-${slug(work_item.title)}"
+limits:
+  judgment_timeout: 10m
+  downstream_tokens: 100000
+```
+
+## Key environment variables
+
+| Variable | Scope | Purpose |
+| --- | --- | --- |
+| `YUNTA_HOME` | Client & local daemon | Redirects local socket, personal config, credentials, and default data directory together |
+| `YUNTA_DATA_DIR` | Daemon | Overrides the SQLite database, blobs, worktrees, and logs directory |
+| `YUNTA_SOCKET` / `YUNTA_SERVER` / `YUNTA_TOKEN` | Clients | Connection target and bearer credential |
+| `YUNTA_CA_CERT` / `YUNTA_CLIENT_IDENTITY_PEM` | Remote clients | Enterprise CA bundle and mTLS client identity |
+| `YUNTA_ORG_CONFIG` | Daemon | Explicit path to the organization configuration layer |
+| `YUNTA_LOG` | Daemon | Structured JSON log filter for `<data_dir>/logs/daemon.log*` |
+| `YUNTA_NO_BROWSER` | `yunta open` | Print the loopback login URL without opening a browser |
+| `YUNTA_WEB_DIST` | Development daemon | Serve an unpacked web bundle directory |
+
+[Workflow language reference](language.md) · [Protocol and exit codes](protocol.md) · [Configure a repository](../guides/configure.md)

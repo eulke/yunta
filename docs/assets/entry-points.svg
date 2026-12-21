@@ -1,62 +1,211 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 440" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 416" role="img" aria-labelledby="title desc">
   <title id="title">Two ways to start a Yunta workflow</title>
-  <desc id="desc">Start directly from the command line, terminal UI, web app, desktop app or an MCP client such as Claude Code or Codex. A separate, optional route connects GitHub, Jira or Slack to the same engine and carries updates back.</desc>
+  <desc id="desc">Start directly from the command line, terminal UI, web app, desktop app, or an MCP client such as Claude Code or Codex. Optional bridges connect GitHub, Jira, or Slack to the same daemon over JSON-RPC and carry updates back.</desc>
   <defs>
     <style>
-      text { font: 630 22px system-ui, sans-serif; fill: #142b4b }
-      .heading { font-size: 25px; font-weight: 700; fill: #194ebf }
-      .hint { font: 19px ui-monospace, monospace; text-anchor: end; fill: #38516f }
-      .clients { font-weight: 450; font-size: 20px; text-anchor: end; fill: #38516f }
-      .engine { fill: white; text-anchor: middle; font-size: 29px; font-weight: 700 }
-      .detail { fill: #e4edff; text-anchor: middle; font-size: 20px; font-weight: 500 }
+      :root {
+        --bg: #f8fafd;
+        --surface: #ffffff;
+        --dot: #d6dce6;
+        --ink: #13161d;
+        --body: #2a2e35;
+        --muted: #555a64;
+        --border-subtle: #e0e3e8;
+        --border-default: #c8ccd3;
+        --edge: #7b8391;
+        --accent: #1753cb;
+        --accent-fg: #114cbf;
+        --accent-bg: #e3edff;
+        --accent-border: #7da4ed;
+        --success-line: #007439;
+        --success-fg: #005b2b;
+        --success-bg: #e1f4e5;
+        --success-card: #f2fbf4;
+        --success-border: #6cb481;
+        --pill-bg: #f3f5f9;
+        --engine-bg: #132544;
+        --engine-ink: #ffffff;
+        --engine-sub: #c9dbff;
+        --engine-line: #324f82;
+        --engine-chip: #1d3661;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #07090d;
+          --surface: #101318;
+          --dot: #202531;
+          --ink: #edf0f6;
+          --body: #d3d6dd;
+          --muted: #989da7;
+          --border-subtle: #22252c;
+          --border-default: #323742;
+          --edge: #747c8c;
+          --accent: #4c86f7;
+          --accent-fg: #8bb4ff;
+          --accent-bg: #0f1d38;
+          --accent-border: #3a64b6;
+          --success-line: #2ba45e;
+          --success-fg: #6bd38c;
+          --success-bg: #072210;
+          --success-card: #0a1d11;
+          --success-border: #1c7d43;
+          --pill-bg: #171b24;
+          --engine-bg: #0f1d38;
+          --engine-ink: #edf0f6;
+          --engine-sub: #a8c7ff;
+          --engine-line: #2a4678;
+          --engine-chip: #162a4f;
+        }
+      }
+      text {
+        font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        fill: var(--body);
+      }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace; }
+      .sec { font-size: 12px; font-weight: 650; letter-spacing: 0.04em; fill: var(--accent-fg); }
+      .sec-opt { font-size: 12px; font-weight: 650; letter-spacing: 0.04em; fill: var(--success-fg); }
+      .row-title { font-size: 15px; font-weight: 630; fill: var(--ink); }
+      .row-cmd { font-size: 13px; fill: var(--muted); }
+      .bridge-name { font-size: 15px; font-weight: 630; fill: var(--success-fg); }
+      .bridge-sub { font-size: 12px; fill: var(--muted); }
+      .pill { font-size: 11px; font-weight: 600; }
+      .eng-title { font-size: 21px; font-weight: 680; fill: var(--engine-ink); }
+      .eng-sub { font-size: 13px; fill: var(--engine-sub); }
+      .eng-chip { font-size: 12.5px; font-weight: 550; fill: var(--engine-ink); }
     </style>
-    <marker id="arrow" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto-start-reverse">
-      <path d="M0 0 6 3 0 6Z" fill="#516f9f"/>
+
+    <pattern id="ep-dots" width="16" height="16" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="0.9" fill="var(--dot)"/>
+    </pattern>
+    <filter id="ep-shadow" x="-5%" y="-6%" width="110%" height="118%">
+      <feDropShadow dx="0" dy="1.5" stdDeviation="2.2" flood-color="#000000" flood-opacity="0.08"/>
+    </filter>
+    <clipPath id="ep-clip">
+      <rect x="0.5" y="0.5" width="879" height="415" rx="13.5"/>
+    </clipPath>
+    <marker id="ep-arr-a" markerWidth="9" markerHeight="9" refX="7.2" refY="4.5" orient="auto-start-reverse" markerUnits="userSpaceOnUse">
+      <path d="M1.5 1.5 L7.2 4.5 L1.5 7.5" fill="none" stroke="var(--accent)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="ep-arr-b" markerWidth="9" markerHeight="9" refX="7.2" refY="4.5" orient="auto-start-reverse" markerUnits="userSpaceOnUse">
+      <path d="M1.5 1.5 L7.2 4.5 L1.5 7.5" fill="none" stroke="var(--success-line)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
     </marker>
   </defs>
-  <rect width="760" height="440" rx="18" fill="#f2f6fc"/>
 
-  <text x="24" y="39" class="heading">Start directly</text>
-  <rect x="24" y="55" width="444" height="250" rx="13" fill="white" stroke="#b4c8e7"/>
-  <path d="M42 105H450 M42 155H450 M42 205H450 M42 255H450" stroke="#dae4f4"/>
-  <g fill="none" stroke="#215ce0" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M47 72l8 8-8 8m12 0h10"/>
-    <rect x="45" y="120" width="26" height="20" rx="3"/>
-    <path d="M54 120v20m5-14h7m-7 6h4"/>
-    <rect x="45" y="170" width="26" height="20" rx="3"/>
-    <path d="M45 177h26m-21-3.5h.1m4 0h.1"/>
-    <rect x="45" y="218" width="26" height="18" rx="3"/>
-    <path d="M58 236v6m-7 0h14"/>
-    <path d="M49 269h18a4 4 0 0 1 4 4v11a4 4 0 0 1-4 4H56l-7 5v-5a4 4 0 0 1-4-4v-11a4 4 0 0 1 4-4Z M52 278.5h.1m5.9 0h.1m5.9 0h.1"/>
-  </g>
-  <text x="88" y="88">CLI</text><text x="448" y="87" class="hint">yunta run &lt;workflow&gt;</text>
-  <text x="88" y="138">TUI</text><text x="448" y="137" class="hint">yunta tui</text>
-  <text x="88" y="188">Web app</text><text x="448" y="187" class="hint">yunta open</text>
-  <text x="88" y="238">Desktop app</text><text x="448" y="237" class="hint">yunta-desktop</text>
-  <text x="88" y="288">MCP</text><text x="448" y="287" class="clients">Claude Code, Codex</text>
+  <g clip-path="url(#ep-clip)">
+    <rect x="0" y="0" width="880" height="416" fill="var(--bg)"/>
+    <rect x="0" y="0" width="880" height="416" fill="url(#ep-dots)"/>
 
-  <text x="24" y="346" class="heading" style="fill:#11634f">Optional bridges</text>
-  <rect x="24" y="361" width="444" height="56" rx="13" fill="#e0f4ed" stroke="#99cdbd"/>
-  <g text-anchor="middle">
-    <text x="103" y="397">GitHub</text><text x="246" y="397">Jira</text><text x="389" y="397">Slack</text>
-  </g>
-  <path d="M175 376v26m142-26v26" stroke="#9dc6bc"/>
+    <!-- Left Top: Direct clients -->
+    <text x="28" y="34" class="sec mono">START DIRECTLY</text>
+    <g filter="url(#ep-shadow)">
+      <rect x="28" y="46" width="466" height="236" rx="10" fill="var(--surface)" stroke="var(--border-default)" stroke-width="1.2"/>
+    </g>
+    <line x1="44" y1="93" x2="478" y2="93" stroke="var(--border-subtle)"/>
+    <line x1="44" y1="140" x2="478" y2="140" stroke="var(--border-subtle)"/>
+    <line x1="44" y1="187" x2="478" y2="187" stroke="var(--border-subtle)"/>
+    <line x1="44" y1="234" x2="478" y2="234" stroke="var(--border-subtle)"/>
 
-  <g fill="none" stroke="#516f9f" stroke-width="3" marker-start="url(#arrow)" marker-end="url(#arrow)">
-    <path d="M475 180H539"/>
-    <path d="M475 389h17q15 0 15-15v-77q0-15 15-15h17"/>
+    <!-- Row icons (consistent 1.7px stroke) -->
+    <g fill="none" stroke="var(--accent-fg)" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+      <!-- CLI -->
+      <rect x="44" y="59" width="22" height="22" rx="5" fill="var(--accent-bg)" stroke="none"/>
+      <path d="M50 66.5 L53.5 70 L50 73.5 M55.5 73.5 H60"/>
+      <!-- TUI -->
+      <rect x="44" y="106" width="22" height="22" rx="5" fill="var(--accent-bg)" stroke="none"/>
+      <rect x="48.5" y="111" width="13" height="12" rx="2"/>
+      <path d="M53.5 111 V123"/>
+      <!-- Web -->
+      <rect x="44" y="153" width="22" height="22" rx="5" fill="var(--accent-bg)" stroke="none"/>
+      <rect x="48.5" y="158" width="13" height="12" rx="2"/>
+      <path d="M48.5 162 H61.5"/>
+      <!-- Desktop -->
+      <rect x="44" y="200" width="22" height="22" rx="5" fill="var(--accent-bg)" stroke="none"/>
+      <rect x="48.5" y="204.5" width="13" height="9.5" rx="2"/>
+      <path d="M55 214 V217.5 M51.5 217.5 H58.5"/>
+      <!-- MCP -->
+      <rect x="44" y="247" width="22" height="22" rx="5" fill="var(--accent-bg)" stroke="none"/>
+      <path d="M49.5 253 H60.5 A2 2 0 0 1 62.5 255 V260.5 A2 2 0 0 1 60.5 262.5 H54 L50.5 265 V262.5 H49.5 A2 2 0 0 1 47.5 260.5 V255 A2 2 0 0 1 49.5 253 Z"/>
+    </g>
+
+    <text x="80" y="75" class="row-title">Command line (CLI)</text>
+    <rect x="312" y="59" width="166" height="22" rx="5" fill="var(--pill-bg)"/>
+    <text x="470" y="74" text-anchor="end" class="row-cmd mono">yunta run &lt;flow&gt;</text>
+
+    <text x="80" y="122" class="row-title">Terminal UI (TUI)</text>
+    <rect x="382" y="106" width="96" height="22" rx="5" fill="var(--pill-bg)"/>
+    <text x="470" y="121" text-anchor="end" class="row-cmd mono">yunta tui</text>
+
+    <text x="80" y="169" class="row-title">Web app &amp; Studio</text>
+    <rect x="374" y="153" width="104" height="22" rx="5" fill="var(--pill-bg)"/>
+    <text x="470" y="168" text-anchor="end" class="row-cmd mono">yunta open</text>
+
+    <text x="80" y="216" class="row-title">Desktop app</text>
+    <rect x="348" y="200" width="130" height="22" rx="5" fill="var(--pill-bg)"/>
+    <text x="470" y="215" text-anchor="end" class="row-cmd mono">yunta-desktop</text>
+
+    <text x="80" y="263" class="row-title">Coding assistants (MCP)</text>
+    <text x="470" y="262" text-anchor="end" class="row-cmd">Claude Code, Codex</text>
+
+    <!-- Left Bottom: Optional bridges -->
+    <text x="28" y="314" class="sec-opt mono">OPTIONAL BRIDGES</text>
+    <g filter="url(#ep-shadow)">
+      <rect x="28" y="326" width="466" height="62" rx="10" fill="var(--success-card)" stroke="var(--success-border)" stroke-width="1.2"/>
+    </g>
+    <line x1="183" y1="338" x2="183" y2="376" stroke="var(--success-border)" stroke-opacity="0.5"/>
+    <line x1="339" y1="338" x2="339" y2="376" stroke="var(--success-border)" stroke-opacity="0.5"/>
+    <g text-anchor="middle">
+      <text x="105" y="354" class="bridge-name">GitHub</text>
+      <text x="105" y="373" class="bridge-sub">Issues &amp; PRs</text>
+      <text x="261" y="354" class="bridge-name">Jira</text>
+      <text x="261" y="373" class="bridge-sub">Tickets &amp; transitions</text>
+      <text x="416" y="354" class="bridge-name">Slack</text>
+      <text x="416" y="373" class="bridge-sub">Commands &amp; threads</text>
+    </g>
+
+    <!-- Connectors -->
+    <path d="M500 164 H612" fill="none" stroke="var(--accent)" stroke-width="2" marker-start="url(#ep-arr-a)" marker-end="url(#ep-arr-a)"/>
+    <rect x="515" y="133" width="84" height="20" rx="10" fill="var(--accent-bg)" stroke="var(--accent-border)"/>
+    <text x="557" y="146.5" text-anchor="middle" class="pill mono" style="fill:var(--accent-fg)">JSON-RPC</text>
+
+    <path d="M500 357 H544 Q558 357 558 343 V286 Q558 272 572 272 H612" fill="none" stroke="var(--success-line)" stroke-width="2" marker-start="url(#ep-arr-b)" marker-end="url(#ep-arr-b)"/>
+
+    <!-- Ports -->
+    <circle cx="494" cy="164" r="3.8" fill="var(--surface)" stroke="var(--accent)" stroke-width="2"/>
+    <circle cx="494" cy="357" r="3.8" fill="var(--surface)" stroke="var(--success-line)" stroke-width="2"/>
+
+    <!-- Right: Yunta Daemon Engine Card -->
+    <g filter="url(#ep-shadow)">
+      <rect x="618" y="46" width="234" height="342" rx="12" fill="var(--engine-bg)" stroke="var(--accent-border)" stroke-width="1.2"/>
+    </g>
+    <circle cx="618" cy="164" r="3.8" fill="var(--engine-bg)" stroke="var(--accent-border)" stroke-width="2"/>
+    <circle cx="618" cy="272" r="3.8" fill="var(--engine-bg)" stroke="var(--success-border)" stroke-width="2"/>
+
+    <!-- Mini workflow emblem -->
+    <g transform="translate(692, 74)" fill="none" stroke="var(--engine-sub)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="0" y="18" width="16" height="16" rx="3.5"/>
+      <path d="M16 26 H34 Q42 26 42 18 V14 Q42 6 50 6 H66"/>
+      <path d="M34 26 Q42 26 42 34 V38 Q42 46 50 46 H66"/>
+      <rect x="66" y="0" width="16" height="14" rx="3.5"/>
+      <path d="M74 38 L83 46 L74 54 L65 46 Z" fill="var(--engine-sub)"/>
+    </g>
+
+    <text x="735" y="162" text-anchor="middle" class="eng-title">Yunta daemon</text>
+    <text x="735" y="184" text-anchor="middle" class="eng-sub">Single workflow engine</text>
+    <line x1="642" y1="204" x2="828" y2="204" stroke="var(--engine-line)"/>
+
+    <g transform="translate(642, 222)">
+      <rect x="0" y="0" width="186" height="30" rx="6" fill="var(--engine-chip)"/>
+      <text x="93" y="19.5" text-anchor="middle" class="eng-chip">Scoped steps &amp; sandbox</text>
+
+      <rect x="0" y="40" width="186" height="30" rx="6" fill="var(--engine-chip)"/>
+      <text x="93" y="59.5" text-anchor="middle" class="eng-chip">Invariant checks</text>
+
+      <rect x="0" y="80" width="186" height="30" rx="6" fill="var(--engine-chip)"/>
+      <text x="93" y="99.5" text-anchor="middle" class="eng-chip">Human review gates</text>
+
+      <rect x="0" y="120" width="186" height="30" rx="6" fill="var(--engine-chip)"/>
+      <text x="93" y="139.5" text-anchor="middle" class="eng-chip">Event log &amp; receipts</text>
+    </g>
   </g>
-  <rect x="546" y="81" width="190" height="296" rx="16" fill="#19386b"/>
-  <g fill="none" stroke="#a9cbff" stroke-width="3" stroke-linejoin="round">
-    <path d="M612 144h10q8 0 8-8v-4q0-8 8-8h18m-26 12v20q0 8 8 8h18"/>
-    <rect x="594" y="135" width="18" height="18" rx="4"/>
-    <rect x="656" y="115" width="18" height="18" rx="4"/>
-    <path d="M665 153l11 11-11 11-11-11Z" fill="#a9cbff"/>
-  </g>
-  <text x="641" y="214" class="engine">Yunta</text>
-  <text x="641" y="242" class="detail">Workflow engine</text>
-  <path d="M571 263h140" stroke="#5677ad"/>
-  <text x="641" y="294" class="detail">Steps</text>
-  <text x="641" y="322" class="detail">Checks</text>
-  <text x="641" y="350" class="detail">Decisions</text>
+  <rect x="0.5" y="0.5" width="879" height="415" rx="13.5" fill="none" stroke="var(--border-subtle)" stroke-width="1"/>
 </svg>

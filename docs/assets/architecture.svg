@@ -1,30 +1,145 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 432" role="img" aria-labelledby="title desc">
-  <title id="title">One daemon connects clients, execution and evidence</title>
-  <desc id="desc">The CLI, TUI, web app, desktop app, MCP clients and optional bridges send requests over a shared protocol. The daemon runs the workflow with its configuration, policy and knowledge. It schedules confined work in Git, records events and can publish a pull request through the forge. Clients read the same run history.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 416" role="img" aria-labelledby="title desc">
+  <title id="title">One daemon connects clients, execution, and evidence</title>
+  <desc id="desc">Yunta clients, MCP clients, and optional bridges communicate over JSON-RPC with one daemon. The daemon coordinates confined execution in Git worktrees, records the append-only event log and receipts, and integrates with the forge for pull requests and merge checks.</desc>
   <defs>
-    <style>text{font-family:system-ui,sans-serif;fill:#172e4f;font-size:20px;font-weight:650}.s{fill:#445c78;font-size:16px;font-weight:450}.l{fill:#345eae;font-size:14px;letter-spacing:1.2px}</style>
-    <marker id="tip" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse"><path d="M0 0 7 3.5 0 7z" fill="#5574a9"/></marker>
+    <style>
+      :root {
+        --bg: #f8fafd;
+        --surface: #ffffff;
+        --dot: #d6dce6;
+        --ink: #13161d;
+        --body: #2a2e35;
+        --muted: #555a64;
+        --border-subtle: #e0e3e8;
+        --border-default: #c8ccd3;
+        --edge: #7b8391;
+        --accent: #1753cb;
+        --accent-fg: #114cbf;
+        --accent-bg: #e3edff;
+        --accent-border: #7da4ed;
+        --engine-bg: #132544;
+        --engine-ink: #ffffff;
+        --engine-sub: #c9dbff;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #07090d;
+          --surface: #101318;
+          --dot: #202531;
+          --ink: #edf0f6;
+          --body: #d3d6dd;
+          --muted: #989da7;
+          --border-subtle: #22252c;
+          --border-default: #323742;
+          --edge: #747c8c;
+          --accent: #4c86f7;
+          --accent-fg: #8bb4ff;
+          --accent-bg: #0f1d38;
+          --accent-border: #3a64b6;
+          --engine-bg: #0f1d38;
+          --engine-ink: #edf0f6;
+          --engine-sub: #a8c7ff;
+        }
+      }
+      text {
+        font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        fill: var(--body);
+      }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace; }
+      .t { font-size: 16px; font-weight: 660; fill: var(--ink); }
+      .s { font-size: 13px; fill: var(--muted); }
+      .pill { font-size: 11px; font-weight: 600; fill: var(--accent-fg); }
+      .eng-t { font-size: 19px; font-weight: 680; fill: var(--engine-ink); }
+      .eng-s { font-size: 13.5px; fill: var(--engine-sub); }
+    </style>
+
+    <pattern id="ar-dots" width="16" height="16" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="0.9" fill="var(--dot)"/>
+    </pattern>
+    <filter id="ar-shadow" x="-5%" y="-8%" width="110%" height="122%">
+      <feDropShadow dx="0" dy="1.5" stdDeviation="2.2" flood-color="#000000" flood-opacity="0.08"/>
+    </filter>
+    <clipPath id="ar-clip">
+      <rect x="0.5" y="0.5" width="879" height="415" rx="13.5"/>
+    </clipPath>
+    <marker id="ar-arr" markerWidth="9" markerHeight="9" refX="7.2" refY="4.5" orient="auto-start-reverse" markerUnits="userSpaceOnUse">
+      <path d="M1.5 1.5 L7.2 4.5 L1.5 7.5" fill="none" stroke="var(--edge)" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
   </defs>
-  <rect width="880" height="432" rx="18" fill="#f2f6fc"/>
-  <g stroke="#bacbe5" fill="white">
-    <rect x="25" y="25" width="260" height="88" rx="11"/><rect x="310" y="25" width="260" height="88" rx="11"/><rect x="595" y="25" width="260" height="88" rx="11"/>
-    <rect x="25" y="309" width="260" height="98" rx="11"/><rect x="310" y="309" width="260" height="98" rx="11"/><rect x="595" y="309" width="260" height="98" rx="11"/>
+
+  <g clip-path="url(#ar-clip)">
+    <rect x="0" y="0" width="880" height="416" fill="var(--bg)"/>
+    <rect x="0" y="0" width="880" height="416" fill="url(#ar-dots)"/>
+
+    <!-- Connectors -->
+    <g stroke="var(--edge)" stroke-width="1.8" fill="none" marker-start="url(#ar-arr)" marker-end="url(#ar-arr)">
+      <path d="M156 113 V163"/>
+      <path d="M440 113 V163"/>
+      <path d="M724 113 V163"/>
+      <path d="M156 257 V297"/>
+      <path d="M440 257 V297"/>
+      <path d="M724 257 V297"/>
+    </g>
+
+    <!-- Protocol pill -->
+    <rect x="462" y="127" width="114" height="22" rx="11" fill="var(--accent-bg)" stroke="var(--accent-border)"/>
+    <text x="519" y="142" text-anchor="middle" class="pill mono">JSON-RPC 2.0</text>
+
+    <!-- Top row cards -->
+    <g filter="url(#ar-shadow)">
+      <rect x="28" y="26" width="256" height="82" rx="10" fill="var(--surface)" stroke="var(--border-default)" stroke-width="1.2"/>
+      <rect x="312" y="26" width="256" height="82" rx="10" fill="var(--surface)" stroke="var(--border-default)" stroke-width="1.2"/>
+      <rect x="596" y="26" width="256" height="82" rx="10" fill="var(--surface)" stroke="var(--border-default)" stroke-width="1.2"/>
+    </g>
+    <g text-anchor="middle">
+      <text x="156" y="59" class="t">Yunta clients</text>
+      <text x="156" y="83" class="s">CLI, TUI, web app, desktop</text>
+
+      <text x="440" y="59" class="t">MCP clients</text>
+      <text x="440" y="83" class="s">Claude Code, Codex, custom</text>
+
+      <text x="724" y="59" class="t">Optional bridges</text>
+      <text x="724" y="83" class="s">GitHub, Jira, Slack</text>
+    </g>
+
+    <!-- Center daemon bar -->
+    <g filter="url(#ar-shadow)">
+      <rect x="28" y="168" width="824" height="84" rx="11" fill="var(--engine-bg)" stroke="var(--accent-border)" stroke-width="1.2"/>
+    </g>
+    <g text-anchor="middle">
+      <text x="440" y="202" class="eng-t">Yunta daemon</text>
+      <text x="440" y="229" class="eng-s">Workflow engine  ·  Policy &amp; permissions  ·  Knowledge  ·  Decisions</text>
+    </g>
+
+    <!-- Bottom row cards -->
+    <g filter="url(#ar-shadow)">
+      <rect x="28" y="302" width="256" height="88" rx="10" fill="var(--surface)" stroke="var(--border-default)" stroke-width="1.2"/>
+      <rect x="312" y="302" width="256" height="88" rx="10" fill="var(--surface)" stroke="var(--border-default)" stroke-width="1.2"/>
+      <rect x="596" y="302" width="256" height="88" rx="10" fill="var(--surface)" stroke="var(--border-default)" stroke-width="1.2"/>
+    </g>
+    <g text-anchor="middle">
+      <text x="156" y="334" class="t">Execution</text>
+      <text x="156" y="357" class="s">Confined agents and checks</text>
+      <text x="156" y="376" class="s">in isolated Git worktrees</text>
+
+      <text x="440" y="334" class="t">Evidence</text>
+      <text x="440" y="357" class="s">Append-only event log,</text>
+      <text x="440" y="376" class="s">artifacts, and receipts</text>
+
+      <text x="724" y="334" class="t">Forge</text>
+      <text x="724" y="357" class="s">Pull requests, reviews,</text>
+      <text x="724" y="376" class="s">and PR-only merge queue</text>
+    </g>
+
+    <!-- Ports -->
+    <g fill="var(--surface)" stroke="var(--edge)" stroke-width="1.8">
+      <circle cx="156" cy="108" r="3.6"/><circle cx="440" cy="108" r="3.6"/><circle cx="724" cy="108" r="3.6"/>
+      <circle cx="156" cy="302" r="3.6"/><circle cx="440" cy="302" r="3.6"/><circle cx="724" cy="302" r="3.6"/>
+    </g>
+    <g fill="var(--engine-bg)" stroke="var(--accent-border)" stroke-width="1.8">
+      <circle cx="156" cy="168" r="3.6"/><circle cx="440" cy="168" r="3.6"/><circle cx="724" cy="168" r="3.6"/>
+      <circle cx="156" cy="252" r="3.6"/><circle cx="440" cy="252" r="3.6"/><circle cx="724" cy="252" r="3.6"/>
+    </g>
   </g>
-  <g stroke="#5574a9" stroke-width="2" fill="none" marker-start="url(#tip)" marker-end="url(#tip)">
-    <path d="M155 118v49"/><path d="M440 118v49"/><path d="M725 118v49"/>
-    <path d="M155 259v45"/><path d="M440 259v45"/><path d="M725 259v45"/>
-  </g>
-  <g text-anchor="middle">
-    <text x="155" y="61">Yunta clients</text><text x="155" y="90" class="s">CLI, TUI, web, desktop</text>
-    <text x="440" y="61">MCP clients</text><text x="440" y="90" class="s">Claude Code, Codex</text>
-    <text x="725" y="61">Optional bridges</text><text x="725" y="90" class="s">GitHub, Jira, Slack</text>
-    <rect x="458" y="128" width="147" height="30" rx="15" fill="#dfebff"/>
-    <text x="532" y="149" class="l">JSON-RPC</text>
-    <rect x="25" y="171" width="830" height="84" rx="12" fill="#19386b"/>
-    <text x="440" y="203" style="fill:white;font-size:23px">Yunta daemon</text>
-    <text x="440" y="232" class="s" style="fill:white">Workflow engine  ·  Permissions  ·  Knowledge  ·  Decisions</text>
-    <text x="155" y="342">Execution</text><text x="155" y="368" class="s">Confined agents and checks</text><text x="155" y="389" class="s">in a Git worktree</text>
-    <text x="440" y="342">Evidence</text><text x="440" y="368" class="s">Event log, stored artifacts</text><text x="440" y="389" class="s">and receipts</text>
-    <text x="725" y="342">Forge</text><text x="725" y="368" class="s">Pull requests, reviews</text><text x="725" y="389" class="s">and merge checks</text>
-  </g>
+  <rect x="0.5" y="0.5" width="879" height="415" rx="13.5" fill="none" stroke="var(--border-subtle)" stroke-width="1"/>
 </svg>

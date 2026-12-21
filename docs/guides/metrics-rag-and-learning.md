@@ -2,13 +2,13 @@
 
 A team sees more repairs after a change to its review process. Start in **Health**. Select a repository and time range, then check how many runs actually finish. Compare similar workloads before drawing a conclusion from a percentage.
 
-![Health shows one waiting run and no finished runs. The report separates activity, rework, harness health and cost.](../assets/health.png)
+![Health separates Flow, Quality and rework, Harness health, and Cost and economics across recent runs.](../assets/health.png)
 
 ## Investigate a change
 
-1. Check **Flow** for waiting runs and delivery counts. In the example above, the only run is waiting. There is no completed work to evaluate yet.
-2. Check **Quality & rework** for reroutes, findings and flaky tests. Open the relevant runs in **Work** and inspect their decisions.
-3. Check **Harness health** for policy refusals and engine faults. Check **Cost & economics** for token use and estimated cost. Use **View as table** to read individual values.
+1. Check **Flow** for delivered versus waiting or failed runs across the selected time range.
+2. Check **Quality & rework** for reroutes, findings, and flaky tests. Open linked runs in **Work** to inspect their decisions.
+3. Check **Harness health** for confined runs, policy refusals, and engine faults, and **Cost & economics** for token usage and estimated cost. Choose **View as table** to inspect raw rows.
 
 ```bash
 yunta metrics summary

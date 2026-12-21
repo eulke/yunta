@@ -1,27 +1,137 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 325" role="img" aria-labelledby="title desc">
-  <title id="title">How an optional bridge connects an issue, ticket or chat to a run</title>
-  <desc id="desc">GitHub and Jira pass issue context. Slack passes the command and a reply destination. The bridge sends a work item to Yunta. The run sends decisions and updates back through the bridge.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 340" role="img" aria-labelledby="title desc">
+  <title id="title">How an optional bridge connects an issue, ticket, or chat to a run</title>
+  <desc id="desc">GitHub, Jira, and Slack send issue context or commands through an optional bridge that checks identity and trust. Yunta applies policy, runs the workflow, and routes decisions and receipts back to the original thread.</desc>
   <defs>
-    <style>text{font-family:system-ui,sans-serif;font-size:20px;font-weight:650;fill:#162e51}.s{font-size:16px;font-weight:450;fill:#405979}.l{font-size:14px;letter-spacing:1.5px;fill:#385ba4}</style>
-    <marker id="tip" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0 7 3.5 0 7z" fill="#5574a9"/></marker>
+    <style>
+      :root {
+        --bg: #f8fafd;
+        --surface: #ffffff;
+        --dot: #d6dce6;
+        --ink: #13161d;
+        --body: #2a2e35;
+        --muted: #555a64;
+        --border-subtle: #e0e3e8;
+        --border-default: #c8ccd3;
+        --edge: #7b8391;
+        --accent: #1753cb;
+        --accent-fg: #114cbf;
+        --accent-bg: #e3edff;
+        --accent-border: #7da4ed;
+        --engine-bg: #132544;
+        --engine-ink: #ffffff;
+        --engine-sub: #c9dbff;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #07090d;
+          --surface: #101318;
+          --dot: #202531;
+          --ink: #edf0f6;
+          --body: #d3d6dd;
+          --muted: #989da7;
+          --border-subtle: #22252c;
+          --border-default: #323742;
+          --edge: #747c8c;
+          --accent: #4c86f7;
+          --accent-fg: #8bb4ff;
+          --accent-bg: #0f1d38;
+          --accent-border: #3a64b6;
+          --engine-bg: #0f1d38;
+          --engine-ink: #edf0f6;
+          --engine-sub: #a8c7ff;
+        }
+      }
+      text {
+        font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        fill: var(--body);
+      }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace; }
+      .sec { font-size: 11.5px; font-weight: 650; letter-spacing: 0.04em; fill: var(--accent-fg); }
+      .t { font-size: 15.5px; font-weight: 660; fill: var(--ink); }
+      .s { font-size: 12.5px; fill: var(--muted); }
+      .eng-t { font-size: 17px; font-weight: 680; fill: var(--engine-ink); }
+      .eng-s { font-size: 13px; fill: var(--engine-sub); }
+      .ret { font-size: 12px; font-weight: 550; fill: var(--accent-fg); }
+    </style>
+
+    <pattern id="br-dots" width="16" height="16" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="0.9" fill="var(--dot)"/>
+    </pattern>
+    <filter id="br-shadow" x="-5%" y="-8%" width="110%" height="122%">
+      <feDropShadow dx="0" dy="1.5" stdDeviation="2.2" flood-color="#000000" flood-opacity="0.08"/>
+    </filter>
+    <clipPath id="br-clip">
+      <rect x="0.5" y="0.5" width="879" height="339" rx="13.5"/>
+    </clipPath>
+    <marker id="br-arr" markerWidth="9" markerHeight="9" refX="7.2" refY="4.5" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M1.5 1.5 L7.2 4.5 L1.5 7.5" fill="none" stroke="var(--edge)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="br-arr-a" markerWidth="9" markerHeight="9" refX="7.2" refY="4.5" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M1.5 1.5 L7.2 4.5 L1.5 7.5" fill="none" stroke="var(--accent)" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
   </defs>
-  <rect width="880" height="325" rx="18" fill="#f2f6fc"/>
-  <text x="28" y="36" class="l">ISSUE, TICKET OR CHAT</text><text x="372" y="36" class="l">OPTIONAL BRIDGE</text><text x="652" y="36" class="l">ONE RUN</text>
-  <g stroke="#5574a9" stroke-width="2" fill="none">
-    <path d="M274 83h20q21 0 21 21v88q0 21-21 21h-20"/>
-    <path d="M274 148h96" marker-end="url(#tip)"/><path d="M565 148h84" marker-end="url(#tip)"/>
-    <path d="M750 214v57q0 19-19 19H166q-18 0-18-18v-29" marker-end="url(#tip)"/>
+
+  <g clip-path="url(#br-clip)">
+    <rect x="0" y="0" width="880" height="340" fill="var(--bg)"/>
+    <rect x="0" y="0" width="880" height="340" fill="url(#br-dots)"/>
+
+    <text x="28" y="34" class="sec mono">ISSUE, TICKET, OR CHAT</text>
+    <text x="364" y="34" class="sec mono">OPTIONAL BRIDGE</text>
+    <text x="646" y="34" class="sec mono">ONE RUN</text>
+
+    <!-- Forward connectors -->
+    <g fill="none" stroke="var(--edge)" stroke-width="1.8">
+      <path d="M276 80 H298 Q314 80 314 96 V202 Q314 218 298 218 H276"/>
+      <path d="M276 149 H358" marker-end="url(#br-arr)"/>
+      <path d="M566 149 H640" marker-end="url(#br-arr)"/>
+    </g>
+
+    <!-- Return loop -->
+    <path d="M748 220 V284 Q748 296 736 296 H162 Q150 296 150 284 V252" fill="none" stroke="var(--accent)" stroke-width="2" marker-end="url(#br-arr-a)"/>
+    <rect x="268" y="282" width="356" height="28" rx="14" fill="var(--accent-bg)" stroke="var(--accent-border)"/>
+    <text x="446" y="300" text-anchor="middle" class="ret">Decisions, review links, and receipts return to the source</text>
+
+    <!-- Sources -->
+    <g filter="url(#br-shadow)">
+      <rect x="28" y="52" width="244" height="56" rx="9" fill="var(--surface)" stroke="var(--border-default)" stroke-width="1.2"/>
+      <rect x="28" y="121" width="244" height="56" rx="9" fill="var(--surface)" stroke="var(--border-default)" stroke-width="1.2"/>
+      <rect x="28" y="190" width="244" height="56" rx="9" fill="var(--surface)" stroke="var(--border-default)" stroke-width="1.2"/>
+    </g>
+    <text x="46" y="76" class="t">GitHub</text>
+    <text x="46" y="96" class="s">Issue title, body, and labels</text>
+
+    <text x="46" y="145" class="t">Jira</text>
+    <text x="46" y="165" class="s">Ticket key and description</text>
+
+    <text x="46" y="214" class="t">Slack</text>
+    <text x="46" y="234" class="s">Slash command and thread</text>
+
+    <!-- Bridge Box -->
+    <g filter="url(#br-shadow)">
+      <rect x="364" y="82" width="200" height="134" rx="10" fill="var(--surface)" stroke="var(--border-default)" stroke-width="1.2"/>
+    </g>
+    <text x="382" y="112" class="t">Verified relay</text>
+    <text x="382" y="138" class="s">Normalizes request,</text>
+    <text x="382" y="159" class="s">actor identity, trust level,</text>
+    <text x="382" y="180" class="s">and reply destination</text>
+
+    <!-- Yunta Engine Box -->
+    <g filter="url(#br-shadow)">
+      <rect x="646" y="82" width="206" height="134" rx="10" fill="var(--engine-bg)" stroke="var(--accent-border)" stroke-width="1.2"/>
+    </g>
+    <text x="664" y="112" class="eng-t">Yunta daemon</text>
+    <text x="664" y="140" class="eng-s">Check policy &amp; dedupe</text>
+    <text x="664" y="163" class="eng-s">Run scoped workflow</text>
+    <text x="664" y="186" class="eng-s">Record receipt &amp; events</text>
+
+    <!-- Ports -->
+    <g fill="var(--surface)" stroke="var(--edge)" stroke-width="1.8">
+      <circle cx="272" cy="80" r="3.4"/><circle cx="272" cy="149" r="3.4"/><circle cx="272" cy="218" r="3.4"/>
+      <circle cx="364" cy="149" r="3.6"/><circle cx="564" cy="149" r="3.6"/>
+    </g>
+    <circle cx="646" cy="149" r="3.6" fill="var(--engine-bg)" stroke="var(--accent-border)" stroke-width="1.8"/>
+    <circle cx="748" cy="216" r="3.6" fill="var(--engine-bg)" stroke="var(--accent-border)" stroke-width="1.8"/>
+    <circle cx="150" cy="246" r="3.6" fill="var(--surface)" stroke="var(--accent)" stroke-width="1.8"/>
   </g>
-  <g fill="white" stroke="#bacbe5">
-    <rect x="28" y="54" width="246" height="56" rx="10"/><rect x="28" y="119" width="246" height="56" rx="10"/><rect x="28" y="184" width="246" height="56" rx="10"/>
-    <rect x="372" y="87" width="193" height="125" rx="12"/>
-  </g>
-  <text x="45" y="78">GitHub</text><text x="45" y="99" class="s">Issue title and body</text>
-  <text x="45" y="143">Jira</text><text x="45" y="164" class="s">Key and description</text>
-  <text x="45" y="208">Slack</text><text x="45" y="229" class="s">Command and channel</text>
-  <text x="389" y="120">Context</text><text x="389" y="149" class="s">Request, identity,</text><text x="389" y="172" class="s">trust and where</text><text x="389" y="195" class="s">to reply</text>
-  <rect x="652" y="87" width="200" height="127" rx="12" fill="#19386b"/>
-  <g style="fill:white"><text x="670" y="120" style="fill:inherit">Yunta</text><text x="670" y="151" class="s" style="fill:inherit">Apply policy</text><text x="670" y="174" class="s" style="fill:inherit">Run workflow</text><text x="670" y="197" class="s" style="fill:inherit">Record evidence</text></g>
-  <rect x="241" y="269" width="420" height="40" rx="20" fill="#e0ebfc"/>
-  <text x="451" y="295" text-anchor="middle" class="s">Decisions and updates return to the source</text>
+  <rect x="0.5" y="0.5" width="879" height="339" rx="13.5" fill="none" stroke="var(--border-subtle)" stroke-width="1"/>
 </svg>

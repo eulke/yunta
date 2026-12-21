@@ -1,25 +1,25 @@
 # Start a workflow from GitHub, Jira or Slack
 
-A **bridge** is an optional connection between Yunta and a tool your team uses. It lets you start a workflow from a bug report or a Slack command and get updates in the same conversation. You can [start directly in Yunta](../index.md#choose-how-to-start) without setting up a bridge.
+A **bridge** is an optional connection between Yunta and a tool your team uses. It lets you start a workflow from a bug report or a Slack command and receive updates in the same conversation. You can [start directly in Yunta](../index.md#clients-and-integrations) without setting up a bridge.
 
-![GitHub, Jira and Slack send a request and identity through a bridge. Yunta routes work and returns updates to the source.](../assets/bridge.svg)
+![GitHub, Jira, and Slack send a request and identity through a bridge. Yunta routes work and returns updates to the source.](../assets/bridge.svg)
 
 ## Try it on an issue
 
-Assume the team connects the project, installs the starter pack and authorizes your account. GitHub issue #42 is titled “Shipping costs $5 at the free shipping threshold.” Its body contains the steps to reproduce the problem.
+Assume the team connects the project, installs the starter pack, and authorizes your account. GitHub issue `#42` is titled “Webhook retries overflow and stall past attempt 10.” Its body includes reproduction details.
 
-1. Comment `/yunta run yunta/fix` on the issue. You can leave the description where it is.
-2. The bridge submits the title, body, labels, issue identity and a return address. Yunta checks the source, user and project policy. An untrusted report can require human approval before the agent starts.
-3. When a decision arrives, open the review link to inspect the change. If the team enables delegated actions, you can answer an available choice from the issue. For example, at the starter's shipping gate, use `/yunta decide revise Check the order at exactly $50`.
-4. The linked run keeps its history. Its updates and receipt can return to the issue even when a teammate reviews the diff in the [browser](web.md).
+1. Comment `/yunta run yunta/fix` on the issue—you do not need to repeat the description.
+2. The bridge submits the title, body, labels, issue identity, and reply destination. Yunta verifies source, actor, and project policy (untrusted external reports can pause for human approval before any agent starts).
+3. When a decision arrives, open the review link to inspect the diff. If delegated actions are enabled, you can resolve offered options directly from the issue—for example, `/yunta decide revise Cap delay at 30 seconds and test attempt 64`.
+4. The linked run preserves one unified history, returning updates and receipts to the issue even when a teammate reviews in the [browser](web.md).
 
 ## What travels with a request?
 
 | Start here | Example | Context the bridge sends |
 | --- | --- | --- |
-| GitHub issue | `/yunta run yunta/fix` | Repository and issue number, title, body, issue type and labels. The issue identifies the reply destination. |
-| Jira ticket | `/yunta run yunta/fix` | Site and issue key, summary, description, issue type and labels. Updates go back to that ticket. |
-| Slack channel | `/yunta run yunta/fix Check free shipping at $50` | The command supplies the brief. The channel and associated thread tell the bridge where to continue. |
+| GitHub issue | `/yunta run yunta/fix` | Repository, issue number, title, body, issue type, labels, and reply destination. |
+| Jira ticket | `/yunta run yunta/fix` | Site, issue key, summary, description, issue type, labels, and reply destination. |
+| Slack channel | `/yunta run yunta/fix Cap webhook retry backoff at 30s` | Brief from the slash command plus channel and thread reply target. |
 
 On GitHub and Jira, an explicit prompt **replaces** the body or description for this request. Omit it to reuse the original. The default workflow request combines title and body. Labels can guide routing. The bridges do not copy the entire comment history.
 

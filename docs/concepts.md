@@ -1,42 +1,50 @@
-# Why the engine owns the workflow
+# How Yunta works
 
-Suppose a prompt asks an agent to plan a change, wait for approval, edit two files, run tests and open a pull request. Each step depends on the model remembering the instructions and interpreting them correctly. A sentence like “all tests pass” gives the reviewer a claim to investigate.
+When a single prompt asks a coding agent to analyze a bug, edit code, run tests, and open a pull request, every obligation relies on the model following prose instructions. A claim like “all tests pass” gives a reviewer no guarantee that the right test ran or stayed untouched.
 
-With Yunta, the team writes those obligations into a **workflow**. The model sees its assigned task. The engine decides which step is ready, runs the checks and exposes only the choices the workflow allows.
+Yunta moves those obligations out of the prompt and into a checked **workflow** stored in Git. Each agent sees only its assigned phase and allowed files. The engine enforces order, confinement, external checks, and human decisions.
 
-![The engine assigns a scoped edit, tests the result and routes failure to recovery or success to review.](assets/flow.svg)
+![A workflow in Git confines the editing agent to src/**, runs invariant tests outside the agent, and routes passing diffs to review or failures to recovery.](assets/flow.svg)
 
-## What stays the same when the model changes?
+## What stays predictable across models
 
-The repository holds the workflow in YAML. A **node** is a unit of work, such as an edit or a command. A **gate** is a decision with named options. A **run** is one execution of that workflow against a particular request and starting commit.
+A **node** is a unit of work (an agent session, a shell command, a sub-workflow call, or a pull request). A **gate** is a human or policy decision with named options. A **run** is one execution of a workflow against a specific request and Git base commit.
 
 | The team declares | The engine enforces | What can vary |
 | --- | --- | --- |
-| Which step depends on which | A step waits for its prerequisites | The route changes with evidence and choices |
-| Which files an agent can edit | The session runs with a defined scope | The agent chooses a patch within that scope |
-| What proves the change works | The engine evaluates the declared checks | The patch, test results and external systems can differ |
-| Where a person must decide | A gate with `ask: always` waits for a choice | The reviewer can accept or request a revision |
+| Phase order (`after`, `when`) | Downstream nodes wait for prerequisites and truthy predicates | Active branches follow evidence and gate choices |
+| Write boundaries (`permissions`, `scope`) | OS confinement restricts writes to the worktree and allowed globs | The agent chooses the implementation inside that scope |
+| Proof obligations (`invariant`, `criteria`) | The engine runs checks outside the editing session | Test outcomes and diffs differ per attempt |
+| Human checkpoints (`kind: gate`, `ask: always`) | Execution pauses until an authorized actor resolves an offered option | Reviewers accept, attach line notes, or route work back |
 
-A fresh run can produce different code. Given the same checked workflow and recorded history, the engine derives the same state and next steps. **Replay** reads that history. It does not ask a model to recreate its answer or run a test again.
+## Phase permissions: why tests stay trustworthy
 
-## From conversation to evidence
+Multi-phase workflows separate **who analyzes**, **who writes proof**, **who edits production code**, and **who reviews**:
 
-1. **Choose how to start.** [Start a run directly](index.md#choose-how-to-start) or use an [optional bridge](guides/bridges.md) to bring in a request and a reply destination from an issue, ticket or chat.
-2. **Check the definition.** Yunta checks references, routes, types and permissions before launching a model. The daemon manages a Git worktree for the run.
-3. **Give the agent context.** The task can include a plan, findings, selected documents and [authorized knowledge](guides/knowledge-sources.md). Filesystem and network access depend on the [session policy](explanation/security-and-sessions.md).
-4. **Judge the change.** A step can have its own criteria. A delivery check can also require the combined change to pass before a reviewer sees a shipping decision.
-5. **Record the outcome.** The event log keeps decisions and verdicts. A finished run has a receipt you can verify. A pull request requires an explicit delivery step.
+1. **Analyze (`permissions: read`, `network: none`):** inspect the repository and emit a structured plan or diagnosis without changing files.
+2. **Prove (`scope: ["tests/**"]` or protected project tests):** establish a test that fails on the base commit before implementation starts.
+3. **Implement (`scope: ["src/**"]`):** edit only source files inside an OS sandbox (`sandbox-exec` on macOS, `bubblewrap` on Linux) with an allowlisted egress proxy. Protected paths (`.git`, `.yunta/`, tests outside scope) remain read-only.
+4. **Judge (`invariant: true`):** run the project test command independently against the full candidate tree before any human sees a shipping decision.
+5. **Review (`kind: gate`, `shows: [changes]`):** inspect the diff, attach line notes, and either accept or route back to `fix` with a bounded `max` retry count.
 
-## One history across clients
+## Deterministic replay and receipts
 
-![Clients and bridges connect to one daemon. The daemon connects execution, stored evidence and the forge.](assets/architecture.svg)
+Every transition appends a typed record to the run's **event log** (`node_started`, `delivery_judged`, `decision_opened`, `decision_resolved`, and more).
 
-The daemon keeps the run. You can [start the shipping fix in Codex](guides/mcp.md), open the diff in the [web app](guides/web.md) and check progress with `yunta status <run-id>`. Each client reads the run history through a [shared protocol](reference/protocol.md). Authentication and permissions still apply when you switch clients.
+- **Replay never re-calls a model or re-runs a shell command.** Folding the recorded event log deterministically reconstructs the exact run state, open gates, and next executable steps.
+- **Crashes and restarts preserve progress.** Rebuilding derived SQLite or PostgreSQL projections (`yunta doctor --rebuild`) yields the identical `RunView`, open decisions, and receipt digest.
+- **Receipts are independently verifiable.** Running `yunta verify <run-id> --json` checks the integrity of the recorded evidence without executing project code.
 
-A workstation can run a local daemon. A [team server](guides/server.md) adds shared access and organization policy. [Workers](guides/cluster-and-initiatives.md) let a team spread execution across hosts.
+## One daemon across every surface
 
-## What happens after delivery?
+![Yunta clients, MCP clients, and optional bridges communicate over JSON-RPC 2.0 with one daemon that coordinates execution, evidence, and the forge.](assets/architecture.svg)
 
-Teams can compare later outcomes with the original request. If the same kind of rework keeps appearing, a [learning check](guides/learning.md) can propose a rule for review. A team can turn a useful rule into an instruction for an agent or an executable test for the engine.
+Business logic lives once in the daemon. You can [start a fix from Codex via MCP](guides/mcp.md), inspect the diff and leave line notes in the [web app](guides/web.md), and verify the receipt from the CLI with `yunta verify <run-id>`. All surfaces share one [JSON-RPC 2.0 protocol](reference/protocol.md), one authentication boundary, and one event history.
 
-[See why a one-character change matters](example.md) · [Build a first workflow](tutorial.md)
+A solo developer runs a local daemon on demand. A [team server](guides/server.md) adds TLS, OIDC login, RBAC tokens, and [organization policy](guides/organizations.md). Standalone [workers](guides/cluster-and-initiatives.md) spread confined execution across hosts.
+
+## Continuous improvement with human sign-off
+
+After delivery, teams can compare review notes and merge-queue repairs against prior runs. When the same failure pattern repeats, a [learning check](guides/learning.md) can open a draft pull request. A person verifies the root cause and decides whether it belongs in [knowledge sources](guides/knowledge-sources.md), a workflow prompt, or an invariant test.
+
+[Follow the multi-phase walkthrough](example.md) · [Run the 5-minute quickstart](tutorial.md)

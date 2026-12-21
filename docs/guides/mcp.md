@@ -22,7 +22,7 @@ For another MCP client, choose the standard input/output transport (`stdio`), se
 
 Start a new session in the repository. For local runs, Yunta uses the directory where the client starts `yunta mcp` to identify the project. On Windows, [connect to a team server](server.md) instead.
 
-## Try the shipping fix
+## Try the retry backoff fix
 
 In a [configured project](configure.md#check-readiness), ask your assistant to inspect the workflow first.
 
@@ -30,10 +30,10 @@ In a [configured project](configure.md#check-readiness), ask your assistant to i
 
 Check that the workflow and repository match your intent. Then ask the assistant to start the run.
 
-> Use Yunta to start `yunta/fix` with the request “Apply free shipping to orders of $50 or more.” Give me the run ID.
+> Use Yunta to start `yunta/fix` with the request “Cap webhook retry backoff at 30 seconds without altering early attempts.” Give me the run ID.
 
 ## Review the same run
 
 Ask the assistant for the status of that run, or open it in the [web app](web.md) with `yunta open <run-id>`. Use the same server and project. When a decision is ready, inspect the diff and the checks before you choose a route.
 
-[Inspect the MCP tools and confirmation rules](../reference/protocol.md#control-mcp-parity) · [See how the engine controls a run](../concepts.md)
+[Inspect the MCP tools and confirmation rules](../reference/protocol.md#control-mcp-server-yunta-mcp) · [How Yunta works](../concepts.md)

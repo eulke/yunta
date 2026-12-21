@@ -3,55 +3,51 @@
   <img src="docs/assets/yunta-light.png" alt="Yunta. Agents write code. Yunta runs the workflow.">
 </picture>
 
-# Give a coding agent a task. Keep the workflow in Git.
+# Yunta
 
-Yunta is a workflow engine for software teams. You decide which steps run, what an agent can change, which tests count and where a person has a say. Yunta enforces those decisions outside the model and records the result of each run.
+Yunta is a workflow engine for software teams working with coding agents. Declare steps, file write scopes, test invariants, and human review gates in Git YAML—Yunta runs each agent inside an OS sandbox, verifies the diff outside the model, and derives every state from an append-only event log.
 
-Say the rule is “Free shipping on orders of $50 or more.” Two agents can both say “Done.” One writes `> 50`. The other writes `>= 50`. A test at **exactly $50** catches the difference before a reviewer accepts the change.
+[**Read the manual**](https://eulke.github.io/yunta/) · [5-minute quickstart](docs/tutorial.md)
 
-![Yunta runs the check outside the editing agent. Failure offers retry or stop. A passing check opens review.](docs/assets/flow.svg)
+![Yunta confines the editing agent inside an OS sandbox scoped to src/**, runs the invariant test suite outside the agent, and opens human review only when checks pass.](docs/assets/flow.svg)
 
-[**Open the interactive manual**](https://eulke.github.io/yunta/) · [Run your first workflow](docs/tutorial.md) · [See the shipping example](docs/example.md) · [Choose a workflow](docs/gallery.md)
+## Why Yunta
 
-To read offline, download **yunta-manual** from a successful [CI run](https://github.com/eulke/yunta/actions/workflows/ci.yml), unzip it and open `index.html`. You can also [browse the Markdown](docs/index.md) or [build the manual locally](CONTRIBUTING.md#build-and-check-the-manual).
+- **Confined edits:** Each agent works in an isolated Git worktree inside an OS sandbox (`sandbox-exec` on macOS, `bubblewrap` on Linux) scoped to the paths you allow. Protected tests and workflow rules stay read-only.
+- **Independent verification:** Test invariants run outside the editing agent. If a check fails, human approval stays locked and Yunta routes to recovery instead of trusting "Done".
+- **One engine, every surface:** Run and review the same workflow from the CLI, terminal UI, web app with Workflow Studio, desktop app, MCP, or GitHub, Jira, and Slack bridges.
+- **Deterministic replay:** Every turn, check, note, and decision appends to an event log with verifiable receipts.
 
-## Choose how to start
+## Quickstart
 
-Run a workflow from the [command line](docs/tutorial.md), the [interactive terminal](docs/guides/tui.md), the [web app](docs/guides/web.md) or the [desktop app](docs/guides/desktop.md). You can also [ask Claude Code or Codex to start the workflow through MCP](docs/guides/mcp.md), then review the same run in your browser.
-
-![The CLI, TUI, web app, desktop app and MCP connect directly to Yunta. GitHub, Jira and Slack connect through optional bridges.](docs/assets/entry-points.svg)
-
-If the request already lives in a ticket or conversation, [connect an optional bridge](docs/guides/bridges.md). Comment `/yunta run yunta/fix` on a GitHub issue or Jira ticket to reuse its description, or add a short brief to the command in Slack. Updates can return to the same conversation.
-
-## Try it locally
-
-Install on macOS or Linux with [Homebrew or the installer](docs/guides/configure.md#install-yunta). In a Git repository with an initial commit, preview the setup and inspect the starter workflows.
+Install on macOS or Linux:
 
 ```sh
-yunta init --dry-run
-yunta init
-yunta list
-yunta check yunta/fix
+brew install eulke/tap/yunta
 ```
 
-The [first run](docs/tutorial.md) uses a shell check and a human decision. It needs no model or GitHub account. For a real change, [connect a provider and your test command](docs/guides/configure.md).
+Or use the checksum-verified installer script:
 
-## See the workflow you run
+```sh
+curl -fsSL https://raw.githubusercontent.com/eulke/yunta/main/install.sh | sh
+```
 
-Run `yunta open` and choose **Studio**. In this example, approving the change continues to a handoff. Asking for an adjustment takes the blue route to a revision step.
+Initialize a Git repository and open the visual workspace:
 
-![Workflow Studio shows the prepare command, the review decision and two routes to ship or revise.](docs/assets/studio.png)
+```sh
+yunta init
+yunta check yunta/fix
+yunta open
+```
 
-[Build a workflow](docs/guides/writing-workflows.md) · [Understand the engine](docs/concepts.md) · [Connect a team server](docs/guides/server.md)
+![Workflow Studio shows the workflow graph, human review gate, revision route, and node inspector.](docs/assets/studio.png)
 
-## Improve the next run
+## Learn more
 
-When a team keeps fixing the same problem after review, the history gives it a place to look. Yunta groups outcome signals and can open a draft pull request. A reviewer investigates the pattern and decides which instruction, example or check belongs in the project.
+- **[Interactive manual](https://eulke.github.io/yunta/)** — Full docs, workflow gallery, and CLI reference ([Markdown](docs/index.md) · [`llms.txt`](https://eulke.github.io/yunta/llms.txt))
+- **[Multi-phase walkthrough](docs/example.md)** — Trace a real fix from read-only plan through scoped edits, protected tests, and review
+- **[Configure a repository](docs/guides/configure.md)** — Connect Claude Code, Codex, or Antigravity and your test command
 
-![Sources feed runs. Repeated outcomes can lead to a reviewed change and a new round of checks.](docs/assets/cycle.svg)
+---
 
-[Trace the sources](docs/guides/knowledge-sources.md) · [Walk through a learning proposal](docs/guides/learning.md) · [Inspect the evidence](docs/guides/metrics-rag-and-learning.md)
-
-## Project
-
-[Security](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [Code of Conduct](CODE_OF_CONDUCT.md) · [Changelog](CHANGELOG.md) · [Apache 2.0 license](LICENSE) · [Notice](NOTICE)
+[Apache 2.0](LICENSE) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md)

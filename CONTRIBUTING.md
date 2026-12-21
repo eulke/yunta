@@ -43,7 +43,7 @@ npm --prefix web ci
 npm --prefix web run docs:build
 ```
 
-The build checks local files, section anchors, Markdown navigation, images and YAML syntax. Browser tests cover search, interactive diagrams and offline reading at three widths. The CLI test parses documented shell commands. The example check uses an isolated repository, exercises the command-only tutorial, checks the shipping workflow and compares the Fragua routes with the simulator.
+The build checks local files, section anchors, Markdown navigation, images, and YAML syntax, and emits `llms.txt`, `llms-full.txt`, and mirrored `.md` pages alongside HTML. Browser tests cover search, interactive explorers, syntax-highlighted YAML tracers, theme switching, and offline reading at three widths. The CLI test parses documented shell commands. The example check uses an isolated repository, exercises the command-only tutorial, checks the backoff workflow, and compares the Fragua routes with the simulator.
 
 ```sh
 (cd web && npx playwright install chromium)

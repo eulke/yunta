@@ -1,28 +1,30 @@
-# Review a change in the browser
+# Web app and Workflow Studio
 
-Open the local workspace to see what needs a decision. You can follow an agent, leave a note on a line of code and inspect the workflow that brings the change to review. The packaged app includes the browser bundle.
+Open the browser workspace to see waiting decisions, follow live agent sessions, leave line-anchored review notes, and edit workflow YAML visually. The packaged `yunta` binary bundles the static web app directly.
 
 ```sh
 yunta open
 yunta open <run-id>
 ```
 
-## Find the next decision
+## Navigate the workspace
 
-**Today** shows waiting decisions. Choose **Start run** to check workflow readiness and fill declared workflow inputs. Readiness preflight validates repository configuration, providers, and workflow defaults without blocking on unsupplied form fields, then displays required inputs directly and optional inputs under a collapsible **Workflow inputs** section while keeping drafts isolated per project and workflow. When multiple repositories are registered, use the project selector in the header to scope runs, workflows, project settings, adoption status, packs, merge queue entries, knowledge queries and health metrics to one project (workspace-wide operations such as run cleanup and default-workspace config migrations remain available under the default workspace). **Work → Runs** lists active and past work. Open a run to see its map, follow a live session, send a steering message, verify a receipt or inspect the events behind a decision.
+- **Today:** Lists every open decision waiting on a human. Choose **Start run** to check workflow readiness (config, providers, and defaults) and fill declared inputs—required inputs appear directly while optional inputs stay grouped under **Workflow inputs**, with drafts isolated per project and workflow.
+- **Project switcher:** On multi-repository daemons, use the header selector to scope runs, workflows, settings, packs, merge queue, knowledge, and Health metrics to one project.
+- **Work → Runs:** Inspect active and past runs, follow live voice output, send steering messages, verify receipts, and read the event trail behind any decision.
 
-## Leave a note and choose a route
+## Review changes in Decision Desk
 
-This example shows a change to a retry delay. The file list sits on the left, the selected diff in the center and the available choices at the bottom.
+Decision Desk places changed files and proof artifacts under **Places** on the left, the selected diff in the center, and available workflow options pinned along the bottom bar.
 
-![A reviewer selects line one of app.rs and opens a note. The decision bar offers Approve or Adjust.](../assets/decision.png)
+![Decision Desk displays changed files, inline line-anchored review notes, and the pinned Approve and Adjust decision bar.](../assets/decision.png)
 
-1. Open the change and select a file under **Places**. Select a line or use **Shift+click** to mark a range.
-2. Write the specific correction you want and choose **Keep note**. For example, “Check the delay at the retry limit.” Saving the note leaves the decision open.
-3. Read the option and its destination. Here, **Adjust** sends the run to `revise`. **Approve** continues to `ship`. The workflow defines what these names mean.
-4. Review the confirmation, then confirm. If the decision changes while you read it, reload and check the current diff and options.
+1. Select a file under **Places** and click a line (or **Shift+click** for a range).
+2. Write concrete revision feedback—for example, *“Cap backoff at 30 seconds and cover attempt 64 overflow.”*—and choose **Keep note**. Saving a note keeps the decision open.
+3. Inspect each option's destination before clicking (here, **Adjust** routes to `revise` while **Approve** continues to `ship`).
+4. Review the confirmation sheet and confirm. If another actor resolves or updates the decision while you read, reload to inspect the live revision.
 
-**Copy link** preserves the location in the review. The recipient still needs access. On a phone the places and review content stack vertically.
+Use **Copy link** to share a deep link preserving `?place=` and `?lines=` (recipients still authenticate with their own permissions).
 
 ## Failure and cap decisions
 
@@ -46,30 +48,31 @@ To raise a stopped run's cap without a decision, choose **Grant cap…** on its 
 
 ## Edit a workflow in Studio
 
-Choose **Studio**, then open a workflow. In the example, the gray connection specifies ordering. The blue branch routes the request for an adjustment to a standby step.
+Choose **Studio** and open a workflow. Gray edges represent `after` ordering; royal-blue branches show revision routes to standby steps.
 
-![Studio shows prepare, review, ship and the standby revise step. The inspector includes Properties, YAML and Run.](../assets/studio.png)
+![Workflow Studio shows the workflow graph, standby revision branch, and live Properties, YAML, and Run inspector.](../assets/studio.png)
 
-Select a node to inspect **Properties**. Switch to **YAML** to see the same definition as text. Try changing the review message and inspect the result before you save. Use **Overlay run** to compare a particular execution with its definition.
+- Select any node to inspect **Properties**, switch to **YAML** to edit text directly, or use **Overlay run** to compare a live execution against the graph.
+- Studio checks the workflow instantly in the browser via `yunta-domain-wasm` and confirms with the daemon before showing **Valid**.
+- Canvas edits and YAML text edits share one undo/redo stack and preserve YAML comments and key ordering. Pack-provided workflows open read-only; project saves enforce compare-and-swap revisions so concurrent edits never overwrite silently.
 
-Studio parses and checks the workflow in the browser against the effective project configuration using the domain checker compiled to WebAssembly, and confirms the result with the daemon checker before reporting **Valid**. Canvas edits and YAML text edits share one undo and redo stack, and switching inspector tabs keeps editor state intact. Structural edits preserve comments. Pack-provided workflows open read-only. A save uses the file revision and workflow place you open. If the file changes elsewhere, reload the latest text or confirm an explicit overwrite.
+[Write a workflow from scratch](writing-workflows.md) · [Share a workflow pack](writing-packs.md)
 
-[Build a workflow from scratch](writing-workflows.md) · [Share it as a pack](writing-packs.md)
+## Where to go next in the UI
 
-## Where to look next
-
-| You want to… | Open |
+| Goal | Destination |
 | --- | --- |
-| See repairs, waiting runs and cost | [Health](metrics-rag-and-learning.md) |
-| Inspect a source or a proposed rule | [Knowledge](knowledge-sources.md) or [Learning proposals](learning.md) |
-| Change a project setting or preview a migration | [Settings](configure.md) or [Daemon](recovery.md) |
-| Inspect provider availability, gateway status, or installed packs | The command palette with **Cmd+K** or **Ctrl+K** (Providers shows each profile's gateway origin, access class, and static policy state, and readiness blockers link directly to Providers when a gateway is unreachable) |
-| Follow a queued change or a multi-repository rollout | **Work → Merge Queue** or **Work → Initiatives** |
+| Check rework, waiting runs, and spend | [Health](metrics-rag-and-learning.md) |
+| Inspect sources or review learning proposals | [Knowledge](knowledge-sources.md) or [Learning](learning.md) |
+| Edit project settings or apply migrations | [Settings](configure.md) or [Daemon](recovery.md) |
+| Inspect providers, gateway status, or installed packs | Command palette (`Cmd+K` / `Ctrl+K`) → **Providers** (shows gateway origin, access class, and policy state; unreachable gateways link directly from readiness checks) |
+| Follow queued PRs or multi-repo rollouts | **Work → Merge Queue** or **Work → Initiatives** |
 
-## Local access and troubleshooting
+## Local loopback access and troubleshooting
 
-`yunta open` requests a single-use login URL over the local socket. The daemon starts a loopback HTTP listener, exchanges the token for an HTTP-only session cookie and removes the token from the URL. Treat that initial URL as a credential. The listener checks host and origin, streams updates over WebSocket and closes after ten minutes without browser connections.
+`yunta open` mints a single-use login URL over the local Unix socket, starts a loopback HTTP listener, exchanges the token for an `HttpOnly` session cookie, strips the token from the URL, streams live updates over WebSocket, and closes after 10 minutes without browser connections.
 
-Use `YUNTA_NO_BROWSER=1` or `--json` for a headless launch. If the URL expires, request a new one. If a development binary reports that its bundle is missing, run `cargo xtask web` from a source checkout or point `YUNTA_WEB_DIST` at a built bundle when starting the daemon.
+> [!NOTE]
+> Treat the initial `yunta open` URL as a short-lived credential. Pass `YUNTA_NO_BROWSER=1` or `--json` for headless sessions. In a source checkout, run `cargo xtask web` (or set `YUNTA_WEB_DIST`) if a development binary reports a missing bundle.
 
-[Connect a remote server](server.md) · [Use the terminal](tui.md) · [Open the desktop app](desktop.md)
+[Connect a remote server](server.md) · [Use the terminal UI](tui.md) · [Use the desktop app](desktop.md)

@@ -1,16 +1,16 @@
 # Give agents the right knowledge
 
-A ticket tells the agent what someone wants today. A project rule explains what the team expects every time. Keep the shipping policy in one place, make it available to the right projects and prove the critical cases with a test.
+A ticket tells the agent what someone wants today. A project rule explains what the team expects every time. Keep retry and backoff standards in one place, make them available to the right projects, and prove critical bounds with a test.
 
 ## Choose where the context comes from
 
 | What you have | How Yunta can use it | Example |
 | --- | --- | --- |
-| A request or review note | The [bridge](bridges.md) or client supplies it to this run. | “An order for exactly $50 still pays shipping.” |
-| A workflow prompt or upstream output | A step reads the instructions and the context the workflow declares. | A plan, a proof specification or findings from review |
+| A request or review note | The [bridge](bridges.md) or client supplies it to this run. | “Webhook retries overflow past attempt 10 and must cap at 30 seconds.” |
+| A workflow prompt or upstream output | A step reads the instructions and the context the workflow declares. | A plan, a proof specification, or findings from review |
 | Local documents | A registered directory supplies text and Markdown. | A team's working playbook |
-| A Git source | A mirror supplies documents at a pinned commit. | Shared checkout rules across repositories |
-| A remote search service | A broker retrieves authorized snippets on demand over HTTPS. | A large internal product catalog |
+| A Git source | A mirror supplies documents at a pinned commit. | Shared reliability rules across services |
+| A remote search service | A broker retrieves authorized snippets on demand over HTTPS. | A large internal service catalog |
 
 A request, a comment and a model response stay part of their run unless someone deliberately turns them into reusable guidance. [Learning proposals](learning.md) give the team a review point for that decision.
 
@@ -29,12 +29,12 @@ For an integration, the [knowledge registry](../../crates/engine/src/knowledge.r
 
 ### Follow one document
 
-Suppose the daemon lists a Git source called `commerce` with a file called `rules/shipping.md`. Substitute your own source ID, project and path. Ask an administrator to sync the mirror if you lack permission.
+Suppose the daemon lists a Git source called `platform` with a file called `rules/webhooks.md`. Substitute your own source ID, project, and path. Ask an administrator to sync the mirror if you lack permission.
 
 ```sh
 yunta knowledge sync
-yunta knowledge search "shipping" --source commerce --project default
-yunta knowledge get commerce rules/shipping.md --project default --start 1 --max-lines 40
+yunta knowledge search "retry backoff" --source platform --project default
+yunta knowledge get platform rules/webhooks.md --project default --start 1 --max-lines 40
 yunta knowledge resolve --project default --budget 24576 --json
 ```
 
@@ -59,6 +59,6 @@ A successful query stores its result for the same run, node visit, source and qu
 
 ## Update guidance and check the result
 
-For the shipping example, put the inclusive threshold and three expected prices in the source the team maintains. Review the change, sync a Git mirror, resolve it for the target project and inspect the pin on a new run. Older receipts keep their recorded evidence.
+For the webhook retry example, document the 30-second cap and overflow guard in the team's shared source. Review the change, sync the Git mirror, resolve it for the target project, and inspect `knowledge_pins` on a new run. Older receipts retain their recorded pins.
 
 [Improve a rule from repeated work](learning.md) · [Control project access](organizations.md) · [Inspect provider sessions](../explanation/security-and-sessions.md)

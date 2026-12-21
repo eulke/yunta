@@ -1,43 +1,59 @@
-# Build a workflow with a delivery check
+# Write and test a workflow
 
-Give a coding agent permission to change shipping logic, keep the tests outside its write scope and put a person in charge of the final decision. This exercise ends locally. It has no pull request step.
+Build a multi-phase workflow that investigates a webhook retry bug in read-only mode, restricts code edits to `src/**`, runs a protected test invariant outside the agent, and opens human review only when every boundary case passes. This exercise runs locally without pushing a pull request.
 
-## Give the engine a test it can trust
+## 1. Give the engine a test it can trust
 
-Use a disposable Git repository with [the shipping configuration](configure.md#connect-a-provider-and-a-real-test) and an authenticated provider. Create `src` and `tests`. Save this starting implementation as `src/shipping.sh`.
+Start in a disposable Git repository configured with [a provider and the retry test command](configure.md#connect-a-provider-and-a-real-test). Create `src/` and `tests/`, then save the uncapped starting implementation as `src/retry.sh`:
 
-```sh file=src/shipping.sh
-if [ "$1" -gt 50 ]; then echo 0; else echo 5; fi
+```sh file=src/retry.sh
+attempt="$1"
+delay=1000
+i=0
+while [ "$i" -lt "$attempt" ]; do
+  delay=$((delay * 2))
+  i=$((i + 1))
+done
+echo "$delay"
 ```
 
-Save the following check as `tests/shipping.sh`. It asks for the price just below, at and just above the threshold.
+Save the boundary test suite as `tests/retry.sh`. It checks early exponential steps (`0` and `3`) and verifies that attempts `5` and `10` cap cleanly at `30000 ms`:
 
-```sh file=tests/shipping.sh
+```sh file=tests/retry.sh
 set -eu
-test "$(sh src/shipping.sh 49)" = 5
-test "$(sh src/shipping.sh 50)" = 0
-test "$(sh src/shipping.sh 51)" = 0
+test "$(sh src/retry.sh 0)" = 1000
+test "$(sh src/retry.sh 3)" = 8000
+test "$(sh src/retry.sh 5)" = 30000
+test "$(sh src/retry.sh 10)" = 30000
 ```
 
-Run `sh tests/shipping.sh`. The command exits with status 1 at $50. Commit both files to the repository's base branch so the run starts with that failure.
+Run `sh tests/retry.sh`. It exits non-zero at attempt `5` (`32000` instead of `30000`). Commit both files to your base branch so the workflow begins from a verified failing baseline.
 
-## Define the workflow
+## 2. Define the multi-phase workflow
 
-Save the following file as `.yunta/workflows/shipping.yaml`. The project directory holds team workflows. The personal equivalent is `~/.yunta/workflows/`.
+Save `.yunta/workflows/backoff.yaml` (team workflows live under `.yunta/workflows/`; personal workflows live under `~/.yunta/workflows/`). Click any node card above the YAML to trace its block:
 
-```yaml workflow=shipping
+```yaml workflow=backoff
 version: 1
-description: Check the free shipping threshold before review.
+description: Cap webhook retry backoff at 30 seconds before review.
 defaults:
   runner: builder
   on_failure: { "*": ask }
 nodes:
+  plan:
+    kind: agent
+    permissions: read
+    network: none
+    outputs: { summary: text }
+    prompt: Inspect src/retry.sh and identify why large retry attempts exceed 30000 ms.
   fix:
     kind: agent
+    after: [plan]
     permissions: edit
     scope: ["src/**"]
-    prompt: Apply free shipping to orders of $50 or more.
-  shipping:
+    context: [nodes.plan.summary]
+    prompt: Cap the retry delay in src/retry.sh at 30000 ms while preserving early attempts.
+  retry-tests:
     kind: command
     run: test
     invariant: true
@@ -46,42 +62,47 @@ nodes:
     after: [fix]
     ask: always
     shows: [changes]
-    message: Accept the shipping change?
+    message: Accept the retry backoff cap?
     options:
       - { id: accept, label: Accept change }
       - { id: revise, label: Revise change, to: fix, max: 2 }
 ```
 
-## Read the route
+## 3. Understand how each node executes
 
-![The engine checks a scoped edit before a person can accept it.](../assets/flow.svg)
+![Yunta confines fix to src/**, evaluates tests outside the agent, and opens review only on pass while routing failure to recovery.](../assets/flow.svg)
 
-1. **`fix`** asks the `builder` runner to edit only `src/**`. The test lives under `tests/`.
-2. **`shipping`** references the project's `test` command. An `invariant` stands alone in the graph. The engine applies it at delivery, including before a gate that shows changes on a new commit. Adding `after: [fix]` to this invariant makes it invalid.
-3. **`review`** depends on `fix`. A passing judgment opens the diff for a person. `revise` sends it back to `fix` at most twice. A failed judgment takes the failure route, where `accept` is unavailable.
+1. **`plan`** runs read-only with `network: none`. It inspects the code without modifying the worktree.
+2. **`fix`** waits for `plan` (`after: [plan]`) and can edit only `src/**`. Protected files under `tests/` and `.yunta/` are read-only at the OS sandbox boundary.
+3. **`retry-tests`** invokes the project's configured `test` command (`sh tests/retry.sh`) outside the agent's session before any gate that shows changes.
+4. **`review`** opens only when `retry-tests` passes. Choosing `revise` routes back to `fix` (at most twice), and every revised commit faces `retry-tests` again.
 
-## Check, inspect and run
+> [!WARNING]
+> Keep `invariant: true` commands independent. Adding `after: [fix]` to an invariant fails `yunta check` because the engine schedules invariants automatically across delivery checkpoints rather than at one fixed graph edge.
 
-```sh
-yunta check shipping
-yunta show shipping
-yunta graph shipping --format mermaid
-yunta run shipping --json
-```
-
-The graph shows declared dependencies. A standalone check can appear disconnected because the engine schedules it at delivery. Open `yunta decide <run-id> --json` to see which choices are available. At review, accept the result or ask for a specific revision.
+## 4. Check, graph, and run
 
 ```sh
-yunta decide <run-id> revise --text "Keep the $49 and $51 cases intact."
+yunta check backoff
+yunta show backoff
+yunta graph backoff --format mermaid
+yunta run backoff --json
 ```
 
-For an accepted change, run `yunta verify <run-id> --json`. [Compare the event trails](../example.md#read-the-trail) if the decision differs from what you expect.
+When the run pauses at `review`, inspect available choices and either accept or send back a concrete revision note:
 
-## Make it your own
+```sh
+yunta decide <run-id> --json
+yunta decide <run-id> revise --text "Keep attempt 0 at 1000 ms and guard overflow on attempt 64."
+```
 
-- **Start with a plan.** Run `yunta new feature --shape tasks`, then `yunta check feature`. The scaffold plans, asks for approval and implements tasks. Add a delivery step if you want a PR. See the [starter fix](../../packs/starter/workflows/fix.yaml) for an example.
-- **Pass data between steps.** A command's `reads` can expose upstream context through the read-only file at `YUNTA_CONTEXT`. Write declared command outputs to `YUNTA_OUTPUTS`. Yunta validates them together after the command exits. Use an agent for plans, specifications and recommendations.
-- **Control failure.** Keep the default question while exploring. A budget decision can offer `grant` within policy or `stop`. For automated recovery, use a bounded retry or route to a repair step. [Fragua](../gallery.md#explore-fragua) shows both.
-- **Edit visually.** In [Studio](web.md#edit-a-workflow-in-studio), inspect a node and its YAML together. A save compares your revision with the current file. If someone else saves first, reload and reapply your changes.
+After acceptance, confirm the recorded receipt with `yunta verify <run-id> --json` or [compare the event trails](../example.md#3-inspect-the-event-trail-and-verify-the-receipt).
 
-[Look up the language](../reference/language.md) · [Package your workflow](writing-packs.md)
+## 5. Next steps for custom workflows
+
+- **Scaffold multi-task flows:** run `yunta new feature --shape tasks` and `yunta check feature` to generate a plan → approve → implement skeleton, or inspect [the starter fix](../../packs/starter/workflows/fix.yaml) for adding a `pull_request` node.
+- **Pass structured data between steps:** declare `reads` on a command node to receive upstream context at `$YUNTA_CONTEXT`, and write declared outputs to `$YUNTA_OUTPUTS` (validated atomically on exit).
+- **Automate bounded recovery:** start with `on_failure: { "*": ask }` while developing, then add bounded retries (`{ retry: 1 }`) or standby repair routes as shown in [Fragua](../gallery.md#explore-fraguas-three-depths).
+- **Edit visually without losing comments:** open the workflow in [Studio](web.md#edit-a-workflow-in-studio) to modify nodes and YAML together with compare-and-swap save protection.
+
+[Workflow language reference](../reference/language.md) · [Package your workflow as a pack](writing-packs.md)
