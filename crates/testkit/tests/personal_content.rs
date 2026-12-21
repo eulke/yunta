@@ -26,6 +26,7 @@ mod unix_personal_content {
     use yunta_domain::config::{LoadsPolicy, ReadMode};
     use yunta_domain::event::{Actor, Surface};
     use yunta_domain::id::Timestamp;
+    use yunta_domain::launch::SandboxBackend;
     use yunta_engine::engine::{Clock, Engine};
     use yunta_forge::port::InMemoryForge;
     use yunta_protocol::methods::RunRequest;
@@ -47,6 +48,11 @@ mod unix_personal_content {
         provider: &'static str,
         double: &'static str,
         decoys: &'static [Decoy],
+        /// The variable the provider's key goes in where the sandbox refuses the CLI's own login
+        /// to a session: Codex refreshes its login by replacing its login file, which `bwrap`
+        /// cannot allow. Where the sandbox allows it, the session keeps the CLI's own login, as
+        /// a person's does.
+        key_variable: Option<&'static str>,
     }
 
     const CLAUDE_CODE: Cli = Cli {
@@ -69,6 +75,7 @@ mod unix_personal_content {
                 marker: "decoy-claude-skill",
             },
         ],
+        key_variable: None,
     };
 
     const CODEX: Cli = Cli {
@@ -96,6 +103,7 @@ mod unix_personal_content {
                 marker: "decoy-agents-skill",
             },
         ],
+        key_variable: Some("OPENAI_API_KEY"),
     };
 
     const ANTIGRAVITY: Cli = Cli {
@@ -118,6 +126,7 @@ mod unix_personal_content {
                 marker: "decoy-antigravity-skill",
             },
         ],
+        key_variable: None,
     };
 
     /// What the double's report starts with (`yunta_testkit::personal::personal_report`).
@@ -134,7 +143,8 @@ mod unix_personal_content {
 
     /// The report `cli`'s double gives in a session of a one-node workflow that `loads` its
     /// content, run by the engine in the real sandbox over a home holding every decoy, with the
-    /// person's `permissions.read.mode` set to `read`.
+    /// person's `permissions.read.mode` set to `read`, and with the key `cli.key_variable` names
+    /// where this machine's sandbox refuses the CLI's own login.
     async fn session_report(cli: &Cli, loads: LoadsPolicy, read: ReadMode) -> String {
         yunta_sandbox::probe::probe_sandbox(false)
             .expect("the decoys are proven inside the real OS sandbox");
@@ -146,17 +156,34 @@ mod unix_personal_content {
         }
 
         // Outside the home, the project and the data directory, which the sandbox hides, and
-        // absolute: not every driver starts its CLI in the run's tree.
-        let script = tmp.path().join("script/double-script.json");
+        // absolute: not every driver starts its CLI in the run's tree. Cargo's scratch directory
+        // for integration tests, not the system temporary directory: `bwrap` covers `/tmp` with
+        // a tmpfs of its own, and `permissions.read.allow` opens nothing under `read.mode: open`.
+        let fixtures = TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let script = fixtures.path().join("double-script.json");
         write(
             &script,
             r#"{"session_id":"personal-1","turns":[[{"action":"report_personal_content"}]]}"#,
         );
+        // The key's source is the person's to declare; the provider names it.
+        let keeps_its_login =
+            SandboxBackend::on_host(false).is_some_and(SandboxBackend::replaces_files);
+        let (key_source, key_entry) = match cli.key_variable.filter(|_| !keeps_its_login) {
+            Some(variable) => {
+                let key = tmp.path().join("key");
+                write(&key, "sk-personal-content\n");
+                (
+                    format!("secrets:\n  CLI_KEY:\n    file: \"{}\"\n", key.display()),
+                    format!("    secrets:\n      - {variable}: CLI_KEY\n"),
+                )
+            }
+            None => (String::new(), String::new()),
+        };
         let proj = tmp.path().join("proj");
         write(
             &proj.join(".yunta/config.yaml"),
             &format!(
-                "version: 1\nproviders:\n  {id}:\n    cli: {id}\n    command: [\"{double}\", \"--script\", \"{script}\"]\nrunners:\n  builder:\n    provider: {id}\n",
+                "version: 1\nproviders:\n  {id}:\n    cli: {id}\n    command: [\"{double}\", \"--script\", \"{script}\"]\n{key_entry}runners:\n  builder:\n    provider: {id}\n",
                 id = cli.provider,
                 double = cli.double,
                 script = script.display(),
@@ -177,7 +204,7 @@ mod unix_personal_content {
         };
         write(
             &person.join("config.yaml"),
-            &format!("version: 1\npermissions:\n  read:\n    mode: {mode}\n"),
+            &format!("version: 1\n{key_source}permissions:\n  read:\n    mode: {mode}\n"),
         );
 
         let engine = Engine::open(

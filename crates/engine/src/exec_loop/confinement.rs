@@ -365,10 +365,11 @@ fn collect_matching_paths(root: &Path, globs: &globset::GlobSet, out: &mut BTree
 /// Resolves the `yunta` executable capable of serving `yunta sandbox-helper` and
 /// `yunta session-bridge`.
 ///
-/// Returns the current executable when it is `yunta`, or a sibling `yunta` binary
-/// in the same directory or parent Cargo profile directory (when invoked from a test
-/// binary under `target/<profile>/deps/`). Returns `None` when neither exists so Linux
-/// `bwrap` never invokes a test harness binary with `sandbox-helper` flags.
+/// Returns the current executable when it is `yunta`; from a test binary, the `yunta` binary
+/// beside it, or the one its Cargo profile directory holds when the test binary sits under
+/// `target/<profile>/build/<package>/<hash>/out/`, where Cargo puts every test binary and
+/// `cargo build --bin yunta` leaves `target/<profile>/yunta`. Returns `None` when neither exists
+/// so Linux `bwrap` never invokes a test harness binary with `sandbox-helper` flags.
 pub(crate) fn resolve_helper_binary() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     resolve_helper_binary_from(&exe)
@@ -379,21 +380,17 @@ fn resolve_helper_binary_from(exe: &Path) -> Option<PathBuf> {
         return Some(exe.to_path_buf());
     }
     let bin_name = format!("yunta{}", std::env::consts::EXE_SUFFIX);
-    if let Some(dir) = exe.parent() {
-        let direct = dir.join(&bin_name);
-        if direct.is_file() {
-            return Some(direct);
-        }
-        if dir.file_name().and_then(|s| s.to_str()) == Some("deps") {
-            if let Some(profile_dir) = dir.parent() {
-                let sibling = profile_dir.join(&bin_name);
-                if sibling.is_file() {
-                    return Some(sibling);
-                }
-            }
-        }
-    }
-    None
+    let dir = exe.parent()?;
+    let profile_dir = (dir.file_name() == Some(std::ffi::OsStr::new("out")))
+        .then(|| dir.ancestors().nth(3))
+        .flatten()
+        .filter(|build| build.file_name() == Some(std::ffi::OsStr::new("build")))
+        .and_then(Path::parent);
+    [Some(dir), profile_dir]
+        .into_iter()
+        .flatten()
+        .map(|candidate_dir| candidate_dir.join(&bin_name))
+        .find(|candidate| candidate.is_file())
 }
 
 fn is_yunta_executable(path: &Path) -> bool {
@@ -1910,11 +1907,13 @@ mod tests {
         assert!(is_yunta_executable(Path::new("/usr/local/bin/yunta")));
         assert!(is_yunta_executable(Path::new("C:/bin/yunta.exe")));
         assert!(!is_yunta_executable(Path::new(
-            "/tmp/target/debug/deps/real_exec_loop-0123456789abcdef"
+            "/tmp/target/debug/build/yunta-engine/0123456789abcdef/out/real_exec_loop-0123456789abcdef"
         )));
-        let empty_deps = td.path().join("fake-target/debug/deps");
-        std::fs::create_dir_all(&empty_deps).expect("create deps");
-        let fake_test_exe = empty_deps.join("real_exec_loop-deadbeef");
+        let test_out = td
+            .path()
+            .join("fake-target/debug/build/yunta-engine/deadbeef/out");
+        std::fs::create_dir_all(&test_out).expect("create test binary directory");
+        let fake_test_exe = test_out.join("real_exec_loop-deadbeef");
         assert_eq!(resolve_helper_binary_from(&fake_test_exe), None);
         let sibling_yunta = td.path().join(format!(
             "fake-target/debug/yunta{}",

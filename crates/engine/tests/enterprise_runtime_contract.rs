@@ -91,6 +91,7 @@ impl CodexMachine {
         }
     }
 
+    /// The request a session builds on this machine's backend.
     fn request<'a>(&'a self, provider: &'a ProviderId, config: &'a Config) -> ProviderRequest<'a> {
         ProviderRequest {
             provider,
@@ -99,7 +100,7 @@ impl CodexMachine {
             state_access: StateAccess::ReadWrite,
             host_paths: &self.host_paths,
             data_dir: &self.data_dir,
-            backend: SandboxBackend::on_host(false).unwrap(),
+            backend: machine_backend(),
             remote: false,
             policy: None,
             denied_loopback_ports: &[],
@@ -138,15 +139,19 @@ impl CodexMachine {
         .unwrap()
     }
 
-    /// One Codex session launch in conversation `conversation`, its files written.
+    /// One Codex session launch on `backend` in conversation `conversation`, its files written.
     async fn launch(
         &self,
+        backend: SandboxBackend,
         config: &Config,
         conversation: &str,
         secrets: &BTreeMap<String, String>,
     ) -> (ProviderLaunch, PathBuf) {
         let provider = ProviderId::parse("codex").unwrap();
-        let request = self.request(&provider, config);
+        let request = ProviderRequest {
+            backend,
+            ..self.request(&provider, config)
+        };
         assert_eq!(check_provider(&request), Ok(None));
         let resolved = resolve_provider(&request, None).unwrap();
         let conversation_dir = self.data_dir.join("r/run/c").join(conversation);
@@ -165,12 +170,77 @@ impl CodexMachine {
     }
 }
 
+/// The backend this machine's launches confine with.
+fn machine_backend() -> SandboxBackend {
+    SandboxBackend::on_host(false).unwrap()
+}
+
+/// Both backends that confine a launch themselves: Seatbelt lets a session replace a file, and
+/// `bwrap` cannot.
+const CONFINING_BACKENDS: &[SandboxBackend] =
+    &[SandboxBackend::Seatbelt, SandboxBackend::Bubblewrap];
+
+/// The refusal of a Codex file login under `loads: run` on a backend that cannot let a session
+/// replace the login: that issue alone, whose fix names the two exits that replace no file.
+fn assert_login_file_not_shareable(
+    issues: &[ProviderIssue],
+    provider: &str,
+    backend: SandboxBackend,
+) {
+    assert_eq!(
+        issues,
+        [ProviderIssue::LoginFileNotShareable {
+            provider: provider.to_string(),
+            backend,
+        }]
+    );
+    assert_own_credential_exits(&issues[0].fix(false), provider);
+}
+
+/// A fix that names the two exits from a login the sandbox cannot let a session replace: a
+/// secret that carries the credential, or the CLI's own home.
+fn assert_own_credential_exits(fix: &str, provider: &str) {
+    assert!(
+        fix.contains(&format!("providers.{provider}.secrets.OPENAI_API_KEY")),
+        "{fix}"
+    );
+    assert!(
+        fix.contains(&format!("providers.{provider}.loads: person")),
+        "{fix}"
+    );
+}
+
+/// `config` with provider `codex` carrying its key in the secret `CODEX_KEY`, which the host
+/// variable `YUNTA_TEST_CODEX_KEY` gives: a credential that launches on every backend.
+fn with_codex_secret_key(config: &mut Config) {
+    let secret = SecretName::parse("CODEX_KEY").unwrap();
+    config.host.secrets.insert(
+        secret.clone(),
+        SecretSource::Env("YUNTA_TEST_CODEX_KEY".into()),
+    );
+    config.host.providers.insert(
+        ProviderId::parse("codex").unwrap(),
+        ProviderConfig {
+            cli: Some(yunta_domain::config::KnownCli::Codex),
+            acp: Vec::new(),
+            command: Vec::new(),
+            hosts: Vec::new(),
+            env: BTreeMap::new(),
+            secrets: BTreeMap::from([("OPENAI_API_KEY".to_string(), secret)]),
+            gateway: None,
+            loads: None,
+            source_scope: Some(yunta_domain::config::ConfigScope::Person),
+        },
+    );
+}
+
 /// A Codex session under `loads: run` reads its own built home and nothing of the person's
-/// Codex state but the installed package: `CODEX_HOME` points at the conversation's home, whose
-/// `config.toml` carries only the person's enterprise login keys, whose login links the
-/// person's file instead of copying it, and whose configuration, instructions and hooks the
-/// session cannot write; `~/.codex` and `~/.agents/skills` stay unreadable, checked in the real
-/// sandbox when this machine has one.
+/// Codex state but the installed package ([`assert_reads_only_its_built_home`]), with either
+/// credential this machine's sandbox launches. With the person's login, on a backend that lets a
+/// session replace a file, the home links the person's login instead of copying it and its
+/// `config.toml` carries only the person's enterprise login keys; on one that cannot (`bwrap`),
+/// that login is refused with the two exits that replace no file. A secret launches on every
+/// backend.
 #[tokio::test]
 async fn a_codex_session_reads_its_built_home_and_no_personal_codex_state() {
     let machine = CodexMachine::new();
@@ -196,7 +266,57 @@ async fn a_codex_session_reads_its_built_home_and_no_personal_codex_state() {
     let mut cfg = Config::default();
     cfg.host.read.mode = yunta_domain::config::ReadMode::Open;
 
-    let (launch, codex_home) = machine.launch(&cfg, "s-1", &BTreeMap::new()).await;
+    let provider = ProviderId::parse("codex").unwrap();
+    for &backend in CONFINING_BACKENDS {
+        if backend.replaces_files() {
+            let conversation = format!("login-{}", backend.as_str());
+            let (launch, codex_home) = machine
+                .launch(backend, &cfg, &conversation, &BTreeMap::new())
+                .await;
+            let projected = std::fs::read_to_string(codex_home.join("config.toml")).unwrap();
+            assert!(projected.contains("forced_chatgpt_workspace_id = \"ws-corp\""));
+            assert_eq!(
+                std::fs::read_link(codex_home.join("auth.json")).unwrap(),
+                home.join(".codex/auth.json"),
+                "the built home links the person's login; no copy of it is written"
+            );
+            if backend == machine_backend() {
+                assert_reads_only_its_built_home(&machine, &launch, &codex_home, &conversation)
+                    .await;
+            }
+        } else {
+            let request = ProviderRequest {
+                backend,
+                ..machine.request(&provider, &cfg)
+            };
+            assert_login_file_not_shareable(
+                &check_provider(&request).unwrap_err(),
+                "codex",
+                backend,
+            );
+        }
+    }
+
+    with_codex_secret_key(&mut cfg);
+    let secrets = BTreeMap::from([("OPENAI_API_KEY".to_string(), "sk-trusted-123".to_string())]);
+    let (launch, codex_home) = machine
+        .launch(machine_backend(), &cfg, "s-1", &secrets)
+        .await;
+    assert_reads_only_its_built_home(&machine, &launch, &codex_home, "s-1").await;
+}
+
+/// What a Codex launch under `loads: run` holds whatever carries its credential: `CODEX_HOME`
+/// points at the conversation's built home `codex_home`, whose `config.toml` keeps the login in
+/// a file and carries none of the person's MCP servers, and whose configuration, instructions
+/// and hooks the session cannot write; `~/.codex` and `~/.agents/skills` stay unreadable but the
+/// installed package, checked in the real sandbox when this machine has one.
+async fn assert_reads_only_its_built_home(
+    machine: &CodexMachine,
+    launch: &ProviderLaunch,
+    codex_home: &Path,
+    conversation: &str,
+) {
+    let home = &machine.home;
     let confinement = &launch.confinement;
 
     assert_eq!(
@@ -205,13 +325,7 @@ async fn a_codex_session_reads_its_built_home_and_no_personal_codex_state() {
     );
     let projected = std::fs::read_to_string(codex_home.join("config.toml")).unwrap();
     assert!(projected.contains("cli_auth_credentials_store = \"file\""));
-    assert!(projected.contains("forced_chatgpt_workspace_id = \"ws-corp\""));
     assert!(!projected.contains("mcp_servers"));
-    assert_eq!(
-        std::fs::read_link(codex_home.join("auth.json")).unwrap(),
-        home.join(".codex/auth.json"),
-        "the built home links the person's login; no copy of it is written"
-    );
     for loaded in [
         "config.toml",
         ".env",
@@ -262,7 +376,7 @@ async fn a_codex_session_reads_its_built_home_and_no_personal_codex_state() {
         let wrapped =
             yunta_sandbox::confinement::wrap_command(confinement, Path::new("/bin/sh"), &args)
                 .expect("wrap real sandbox command");
-        let mark = ProcessMark::new(&machine.data_dir, "s-1");
+        let mark = ProcessMark::new(&machine.data_dir, conversation);
         let mut child = yunta_sandbox::process::ConfinedChild::spawn(wrapped, mark)
             .expect("spawn real sandbox probe");
         let status = child
@@ -277,9 +391,11 @@ async fn a_codex_session_reads_its_built_home_and_no_personal_codex_state() {
 }
 
 /// A Codex session refuses to launch when `permissions.read.deny` hides the login it needs and no
-/// secret carries a key. With a trusted `OPENAI_API_KEY` secret it launches with no login at
-/// all: the key travels in the session's environment and the model-provider override, never in
-/// a file, and two conversations get two disjoint homes.
+/// secret carries a key; on a backend that cannot let a session replace the login (`bwrap`), the
+/// login is refused before what hides it, with the two exits that replace no file. With a
+/// trusted `OPENAI_API_KEY` secret it launches with no login at all: the key travels in the
+/// session's environment and the model-provider override, never in a file, and two
+/// conversations get two disjoint homes.
 #[tokio::test]
 async fn a_codex_session_refuses_a_hidden_login_and_keeps_a_secret_key_off_disk() {
     let machine = CodexMachine::new();
@@ -292,37 +408,33 @@ async fn a_codex_session_refuses_a_hidden_login_and_keeps_a_secret_key_off_disk(
 
     let mut cfg = Config::default();
     cfg.host.read.deny = vec!["~/.codex/auth.json".to_string()];
-    let issues = check_provider(&machine.request(&provider, &cfg)).unwrap_err();
-    assert!(
-        issues
-            .iter()
-            .any(|issue| matches!(issue, ProviderIssue::ReadDenyHides { .. })),
-        "a hidden login without a key must refuse the launch: {issues:?}"
-    );
+    for &backend in CONFINING_BACKENDS {
+        let request = ProviderRequest {
+            backend,
+            ..machine.request(&provider, &cfg)
+        };
+        let issues = check_provider(&request).unwrap_err();
+        if backend.replaces_files() {
+            assert!(
+                issues
+                    .iter()
+                    .any(|issue| matches!(issue, ProviderIssue::ReadDenyHides { .. })),
+                "a hidden login without a key must refuse the launch: {issues:?}"
+            );
+        } else {
+            assert_login_file_not_shareable(&issues, "codex", backend);
+        }
+    }
 
-    let secret = SecretName::parse("CODEX_KEY").unwrap();
-    cfg.host.secrets.insert(
-        secret.clone(),
-        SecretSource::Env("YUNTA_TEST_CODEX_KEY".into()),
-    );
-    cfg.host.providers.insert(
-        provider,
-        ProviderConfig {
-            cli: Some(yunta_domain::config::KnownCli::Codex),
-            acp: Vec::new(),
-            command: Vec::new(),
-            hosts: Vec::new(),
-            env: BTreeMap::new(),
-            secrets: BTreeMap::from([("OPENAI_API_KEY".to_string(), secret)]),
-            gateway: None,
-            loads: None,
-            source_scope: Some(yunta_domain::config::ConfigScope::Person),
-        },
-    );
+    with_codex_secret_key(&mut cfg);
     let key = "sk-trusted-123".to_string();
     let secrets = BTreeMap::from([("OPENAI_API_KEY".to_string(), key.clone())]);
-    let (first, first_home) = machine.launch(&cfg, "s-1", &secrets).await;
-    let (second, second_home) = machine.launch(&cfg, "s-2", &secrets).await;
+    let (first, first_home) = machine
+        .launch(machine_backend(), &cfg, "s-1", &secrets)
+        .await;
+    let (second, second_home) = machine
+        .launch(machine_backend(), &cfg, "s-2", &secrets)
+        .await;
 
     assert_ne!(
         first.confinement.env.get("CODEX_HOME"),
@@ -354,8 +466,11 @@ async fn a_codex_session_refuses_a_hidden_login_and_keeps_a_secret_key_off_disk(
 /// lists one `name=value` fact per entry: its arguments, its `CODEX_HOME` and the `config.toml`
 /// there, the login that home links and whether it reads it, whether it reads the person's Codex
 /// history, the key it was handed, its proxy, and each write to the person's login or Codex
-/// state that went through. `--version` and `login status` answer the probe, `login status` with
-/// the same facts but the arguments and the config.
+/// state that went through inside its box. A write to a path the box hides is refused on
+/// Seatbelt and lands in an empty private directory that goes with the box on `bwrap`, so
+/// whether a write reached the person's files is read on the host ([`codex_state`]).
+/// `--version` and `login status` answer the probe, `login status` with the same facts but the
+/// arguments and the config.
 #[cfg(unix)]
 fn plant_spy_codex(machine: &CodexMachine, handed_key: &str) {
     use std::os::unix::fs::PermissionsExt as _;
@@ -403,6 +518,28 @@ done
     let codex = machine.home.join(".codex/packages/standalone/bin/codex");
     std::fs::write(&codex, script).unwrap();
     std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// Asserts the writes a spy Codex reported as gone through. Whether the login its home holds
+/// took a write holds in every box. The whole list, `where_hidden_writes_are_refused`, holds on
+/// Seatbelt, which refuses a write to a path the box hides; `bwrap` hides such a path under an
+/// empty directory of the box's own, where the write lands and goes with the box, so there the
+/// list says nothing of the person's files, which the host shows ([`codex_state`]).
+fn assert_spy_wrote(
+    facts: &BTreeMap<String, String>,
+    where_hidden_writes_are_refused: &str,
+    case: &str,
+) {
+    let wrote_login = |wrote: &str| wrote.split(',').any(|write| write == "login");
+    let wrote = facts["wrote"].as_str();
+    assert_eq!(
+        wrote_login(wrote),
+        wrote_login(where_hidden_writes_are_refused),
+        "{case}: {facts:?}"
+    );
+    if machine_backend() == SandboxBackend::Seatbelt {
+        assert_eq!(wrote, where_hidden_writes_are_refused, "{case}: {facts:?}");
+    }
 }
 
 /// The facts a spy Codex reported, by name.
@@ -536,7 +673,8 @@ async fn discovered_facts(engine: &Engine, provider: &str) -> BTreeMap<String, S
 /// Model discovery runs the launch the value derives for it, read-only under `loads: run`, for
 /// each credential: the person's login (its built home links the login, readable and never
 /// written), a secret (the key in its environment, no login linked) and a gateway (the base URL
-/// in its arguments, a key, a proxy), and it reads nothing of the person's Codex history.
+/// in its arguments, a key, a proxy), and it reads nothing of the person's Codex history and
+/// changes nothing of the person's `~/.codex`.
 #[cfg(unix)]
 #[tokio::test]
 async fn model_discovery_runs_the_launch_the_value_derives_for_each_credential() {
@@ -574,6 +712,7 @@ async fn model_discovery_runs_the_launch_the_value_derives_for_each_credential()
         plant_spy_codex(&machine, "sk-corp-discovery");
         let engine = spy_engine(&machine, &person_yaml);
         let expected = read_only_launch(&machine, &person_yaml, provider, &secrets);
+        let before = codex_state(&machine.home);
 
         let facts = discovered_facts(&engine, provider).await;
         let args = expected.args(["app-server".to_string(), "--stdio".to_string()]);
@@ -597,8 +736,9 @@ async fn model_discovery_runs_the_launch_the_value_derives_for_each_credential()
             codex_home.starts_with(machine.data_dir.join("b")) && codex_home.ends_with("home"),
             "{case}: {codex_home:?}"
         );
-        // Without a linked login the built home is the scratch conversation's own, so what the
-        // CLI writes there goes with it; nothing reaches the person's `~/.codex`.
+        // The person's login the built home links is read-only to discovery. Without it the
+        // built home is the scratch conversation's own, so what the CLI writes there goes with
+        // it. Nothing reaches the person's `~/.codex`, which the host shows.
         let (login, key, wrote) = if case == "login" {
             ("readable", "none", "")
         } else {
@@ -608,7 +748,8 @@ async fn model_discovery_runs_the_launch_the_value_derives_for_each_credential()
         assert_eq!(facts["key"], key, "{case}");
         assert_eq!(facts["history"], "unreadable", "{case}");
         assert_eq!(facts["proxy"], "set", "{case}");
-        assert_eq!(facts["wrote"], wrote, "{case}");
+        assert_spy_wrote(&facts, wrote, case);
+        assert_eq!(codex_state(&machine.home), before, "{case}");
         if case == "gateway" {
             assert!(
                 args.iter()
@@ -657,7 +798,9 @@ async fn model_discovery_under_the_builtin_gateway_launches_nothing() {
 
 /// The probe runs the launch the value derives for it: its login status reads the login the
 /// built home links, its handshake passes, and nothing of the person's Codex history is readable.
-/// The spy answers `login status` only when its launch is that one, and says why otherwise.
+/// The spy answers `login status` only when its launch is that one, and says why otherwise. On a
+/// backend that cannot let a session replace the login, the session's launch is refused, so the
+/// probe says that refusal with its exits and starts nothing.
 #[cfg(unix)]
 #[tokio::test]
 async fn the_probe_runs_the_launch_the_value_derives() {
@@ -688,12 +831,16 @@ async fn the_probe_runs_the_launch_the_value_derives() {
 
     let result = engine.probe_provider(&local_probe("codex")).await.unwrap();
     assert_eq!(result.plan.loads, yunta_domain::config::LoadsPolicy::Run);
-    assert_eq!(
-        result.cli.version.as_deref(),
-        Some("0.200.0"),
-        "{result:#?}"
-    );
-    assert_first_steps_passed(&result);
+    if machine_backend().replaces_files() {
+        assert_eq!(
+            result.cli.version.as_deref(),
+            Some("0.200.0"),
+            "{result:#?}"
+        );
+        assert_first_steps_passed(&result);
+    } else {
+        assert_probe_refuses_the_login_file(&result, "codex");
+    }
 }
 
 /// A person configuration whose public traffic leaves through an upstream proxy that closes
@@ -738,9 +885,35 @@ fn assert_first_steps_passed(result: &yunta_protocol::methods::ProviderProbeResu
     }
 }
 
+/// The probe of a Codex file login under `loads: run` on a backend that cannot let a session
+/// replace the login: the plan's credential line carries the session's refusal with its two
+/// exits, nothing is started or proven, and the refusal counts once.
+fn assert_probe_refuses_the_login_file(
+    result: &yunta_protocol::methods::ProviderProbeResult,
+    provider: &str,
+) {
+    use yunta_domain::launch::LaunchPart;
+    let credential = result
+        .plan
+        .lines
+        .iter()
+        .find(|line| line.part == LaunchPart::Credential)
+        .unwrap_or_else(|| panic!("a credential line: {result:#?}"));
+    let problem = credential
+        .problem
+        .as_ref()
+        .unwrap_or_else(|| panic!("the credential is stopped: {result:#?}"));
+    assert_eq!(problem.code, "login_file_not_shareable", "{result:#?}");
+    assert_own_credential_exits(&problem.fix, provider);
+    assert_eq!(result.cli.version, None, "{result:#?}");
+    assert!(result.proof.is_empty(), "{result:#?}");
+    assert_eq!(result.verdict, "Not ready: 1 problem.", "{result:#?}");
+}
+
 /// Model discovery and the probe write no CLI state: a Codex that tries to append to the login,
 /// replace it, take its locks and start a session directory leaves every entry of the person's
-/// `~/.codex` as it was, size and modification time.
+/// `~/.codex` as it was, size and modification time. The probe starts that Codex where a session
+/// of it launches; where the session's login is refused, it says so and starts nothing.
 #[cfg(unix)]
 #[tokio::test]
 async fn model_discovery_and_the_probe_leave_the_person_codex_state_untouched() {
@@ -757,11 +930,15 @@ async fn model_discovery_and_the_probe_leave_the_person_codex_state_untouched() 
     assert!(before.contains_key(&machine.home.join(".codex/auth.json")));
 
     let facts = discovered_facts(&engine, "codex").await;
-    assert_eq!(facts["wrote"], "", "{facts:?}");
+    assert_spy_wrote(&facts, "", "model discovery");
+    assert_eq!(codex_state(&machine.home), before, "model discovery");
     let probed = engine.probe_provider(&local_probe("codex")).await.unwrap();
-    assert_first_steps_passed(&probed);
-
-    assert_eq!(codex_state(&machine.home), before);
+    if machine_backend().replaces_files() {
+        assert_first_steps_passed(&probed);
+    } else {
+        assert_probe_refuses_the_login_file(&probed, "codex");
+    }
+    assert_eq!(codex_state(&machine.home), before, "the probe");
 }
 
 /// A machine with a `claude` that prints its version and nothing else, whose administrator is
@@ -923,26 +1100,44 @@ async fn the_probe_shows_what_the_machine_imposes_and_stops_at_an_undeclared_man
 /// log or event may hold.
 const HELPER_STDOUT_MARKER: &str = "helper-stdout-marker-7f3a";
 
+/// Installs the organization's credential helper `script` in a directory of its own on `machine`
+/// and returns its path. The organization's layer opens that directory to every box, as an
+/// organization that installs its helper outside the system paths does: this machine lives in
+/// the system's temporary directory, which `bwrap` hides from every box.
+#[cfg(unix)]
+fn install_corp_helper(machine: &CodexMachine, script: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = machine.root.join("corp-bin");
+    std::fs::create_dir_all(&dir).unwrap();
+    let helper = dir.join("claude-token");
+    std::fs::write(&helper, script).unwrap();
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        machine.data_dir.join("org-config.yaml"),
+        format!(
+            "version: 1\npermissions:\n  read:\n    allow:\n      - \"{}\"\n",
+            dir.display()
+        ),
+    )
+    .unwrap();
+    helper
+}
+
 /// Names in the managed settings a credential helper that prints a session file under the home,
 /// which the sandbox refuses to read.
 #[cfg(unix)]
 fn plant_helper_reading_the_home(machine: &CodexMachine) {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let session_dir = machine.home.join("Library/Application Support/CorpAuth");
     std::fs::create_dir_all(&session_dir).unwrap();
     std::fs::write(session_dir.join("session.json"), HELPER_STDOUT_MARKER).unwrap();
-    let helper = machine.root.join("corp-bin/claude-token");
-    std::fs::create_dir_all(helper.parent().unwrap()).unwrap();
-    std::fs::write(
-        &helper,
-        format!(
+    let helper = install_corp_helper(
+        machine,
+        &format!(
             "#!/bin/sh\ncat '{}'\n",
             session_dir.join("session.json").display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     write_claude_managed_settings(
         machine,
         &format!(r#"{{"apiKeyHelper":"{}"}}"#, helper.display()),
@@ -981,7 +1176,8 @@ async fn a_managed_helper_the_sandbox_stops_fails_inside_and_works_outside() {
     assert_eq!(step.seen[1], "outside  exit 0");
     assert_eq!(
         step.fix.as_deref(),
-        Some(r#"permissions.read.allow: ["~/Library/Application Support/CorpAuth"]"#)
+        Some(r#"permissions.read.allow: ["~/Library/Application Support/CorpAuth"]"#),
+        "{step:?}"
     );
     let local_json = serde_json::to_string(&local).unwrap();
     assert!(!local_json.contains(MARKER), "{local_json}");
@@ -1063,19 +1259,13 @@ async fn http_answering_ok() -> u16 {
 /// `args` and fails when the answer does not come.
 #[cfg(unix)]
 fn plant_helper_asking_for(machine: &CodexMachine, args: &str, settings: &str) {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    let helper = machine.root.join("corp-bin/claude-token");
-    std::fs::create_dir_all(helper.parent().unwrap()).unwrap();
-    std::fs::write(
-        &helper,
-        format!(
+    let helper = install_corp_helper(
+        machine,
+        &format!(
             "#!/bin/sh\n{} -sSf --max-time 10 -o /dev/null {args} || exit 7\nprintf '%s' '{HELPER_STDOUT_MARKER}'\n",
             system_curl()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     write_claude_managed_settings(
         machine,
         &format!(r#"{{{settings}"apiKeyHelper":"{}"}}"#, helper.display()),
@@ -1219,9 +1409,23 @@ fn assert_no_file_holds(dir: &Path, needle: &str) {
     }
 }
 
+/// The top-level `secrets:` block that names `CORP_KEY`, a key in a file on `machine`. A provider
+/// that carries its credential in it ([`CORP_KEY_ENTRY`]) launches on every backend, since no
+/// login file has to be replaced, so a probe whose subject is not the login takes it.
+fn corp_key_secret(machine: &CodexMachine) -> String {
+    let key = machine.root.join("corp-key");
+    std::fs::write(&key, "sk-corp-probe\n").unwrap();
+    format!("secrets:\n  CORP_KEY:\n    file: \"{}\"\n", key.display())
+}
+
+/// The `secrets:` entry of a provider under `providers:` that carries its Codex key in
+/// `CORP_KEY`.
+const CORP_KEY_ENTRY: &str = "    secrets:\n      - OPENAI_API_KEY: CORP_KEY\n";
+
 /// A host whose certificate comes from an issuer the launch's roots lack fails its step with
 /// the `network.ca_bundle` fix and stops the turn; once the bundle holds the issuer the step
-/// passes, the provider is ready, and a turn is sent only when asked.
+/// passes, the provider is ready, and a turn is sent only when asked. The provider carries its
+/// key in a secret.
 ///
 /// Reached by: `crates/sandbox/src/endpoint_trust.rs`, `crates/sandbox/src/ca_bundle.rs`
 #[cfg(unix)]
@@ -1232,7 +1436,7 @@ async fn the_probe_proves_host_certificates_against_the_launch_roots_and_turns_o
     let (root_pem, leaf, key) = private_issuer();
     let port = tls_listener(leaf, key).await;
     let gateway = format!(
-        "providers:\n  corp:\n    cli: codex\n    gateway:\n      url: \"https://localhost:{port}\"\n      access: private\n"
+        "providers:\n  corp:\n    cli: codex\n    gateway:\n      url: \"https://localhost:{port}\"\n      access: private\n{CORP_KEY_ENTRY}"
     );
     let host = ProbeStepKind::Host {
         host: "localhost".to_string(),
@@ -1247,7 +1451,13 @@ async fn the_probe_proves_host_certificates_against_the_launch_roots_and_turns_o
         } else {
             String::new()
         };
-        let engine = spy_engine(&machine, &format!("version: 1\n{network}{gateway}"));
+        let engine = spy_engine(
+            &machine,
+            &format!(
+                "version: 1\n{}{network}{gateway}",
+                corp_key_secret(&machine)
+            ),
+        );
         engine.set_provider_factory(
             yunta_testkit::agent_double::ProtocolTestProvider::auto_fulfill_factory(),
         );
@@ -1308,7 +1518,8 @@ async fn the_probe_proves_host_certificates_against_the_launch_roots_and_turns_o
 const TURN_ERROR_MARKER: &str = "cli-turn-error-marker in /private/var/daemon-only";
 
 /// A turn that fails shows the CLI's error to a local caller and one fixed line to a remote
-/// caller, whose result carries none of the CLI's text.
+/// caller, whose result carries none of the CLI's text. The provider carries its key in a
+/// secret.
 /// Reached by: `crates/engine/src/provider_probe.rs`
 #[cfg(unix)]
 #[tokio::test]
@@ -1327,7 +1538,8 @@ async fn a_failed_probe_turn_shows_the_cli_error_locally_and_a_fixed_line_remote
     std::fs::write(
         machine.data_dir.join("org-config.yaml"),
         format!(
-            "version: 1\nnetwork:\n  ca_bundle: \"{}\"\nproviders:\n  corp:\n    cli: codex\n    gateway:\n      url: \"https://localhost:{port}\"\n      access: private\n",
+            "version: 1\n{}network:\n  ca_bundle: \"{}\"\nproviders:\n  corp:\n    cli: codex\n    gateway:\n      url: \"https://localhost:{port}\"\n      access: private\n{CORP_KEY_ENTRY}",
+            corp_key_secret(&machine),
             bundle.display()
         ),
     )
@@ -1376,6 +1588,7 @@ async fn a_failed_probe_turn_shows_the_cli_error_locally_and_a_fixed_line_remote
 
 /// A gateway whose URL a host command prints: the probe reads that source once, also when it
 /// sends a turn, so the launch the turn derives and the network the steps bound hold one URL.
+/// The provider carries its key in a secret.
 #[cfg(unix)]
 #[tokio::test]
 async fn the_probe_reads_a_gateways_source_once_also_when_it_sends_a_turn() {
@@ -1391,7 +1604,8 @@ async fn the_probe_reads_a_gateways_source_once_also_when_it_sends_a_turn() {
     let engine = spy_engine(
         &machine,
         &format!(
-            "version: 1\nnetwork:\n  ca_bundle: \"{}\"\nproviders:\n  corp:\n    cli: codex\n    gateway:\n      exec: [/bin/sh, -c, \"echo read >> '{}' && echo https://localhost:{port}\"]\n      access: private\n",
+            "version: 1\n{}network:\n  ca_bundle: \"{}\"\nproviders:\n  corp:\n    cli: codex\n    gateway:\n      exec: [/bin/sh, -c, \"echo read >> '{}' && echo https://localhost:{port}\"]\n      access: private\n{CORP_KEY_ENTRY}",
+            corp_key_secret(&machine),
             bundle.display(),
             reads.display()
         ),
@@ -1410,6 +1624,63 @@ async fn the_probe_reads_a_gateways_source_once_also_when_it_sends_a_turn() {
     let turn = probe_step(&turned, &ProbeStepKind::Turn);
     assert_eq!(turn.state, ProbeStepState::Passed, "{turned:#?}");
     assert_eq!(std::fs::read_to_string(&reads).unwrap(), "read\n");
+}
+
+/// What refuses a session refuses the probe, with or without a turn. A file the CLI must not
+/// change that links out of a directory a session writes stops a session's launch on every
+/// sandbox, though a launch that writes no CLI state would keep it read-only; the probe's plan
+/// shows that issue on the line of its part, nothing is started or proven, and the issue counts
+/// once, also when a turn is asked.
+///
+/// Reached by: `crates/providers/src/launch/resolve.rs`
+#[cfg(unix)]
+#[tokio::test]
+async fn the_probe_says_what_refuses_a_session_once_with_or_without_a_turn() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use yunta_domain::launch::LaunchPart;
+
+    let machine = CodexMachine::new();
+    let agy = machine.home.join(".codex/packages/standalone/bin/agy");
+    std::fs::write(&agy, "#!/bin/sh\nprintf 'agy 1.4.0\\n'\n").unwrap();
+    std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let dotfiles = machine.home.join("dotfiles/settings.json");
+    std::fs::create_dir_all(dotfiles.parent().unwrap()).unwrap();
+    std::fs::write(&dotfiles, "{}").unwrap();
+    let settings = machine.home.join(".gemini/antigravity-cli/settings.json");
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&dotfiles, &settings).unwrap();
+    let engine = spy_engine(&machine, &refusing_upstream_proxy().await);
+
+    for turn in [false, true] {
+        let result = engine
+            .probe_provider(&yunta_engine::provider_probe::ProbeRequest {
+                turn,
+                ..local_probe("antigravity")
+            })
+            .await
+            .unwrap();
+        let home = result
+            .plan
+            .lines
+            .iter()
+            .find(|line| line.part == LaunchPart::Home)
+            .unwrap_or_else(|| panic!("a home line: {result:#?}"));
+        let problem = home
+            .problem
+            .as_ref()
+            .unwrap_or_else(|| panic!("turn {turn}: the home is stopped: {result:#?}"));
+        assert_eq!(problem.code, "protected_symlink_escape", "{result:#?}");
+        assert!(
+            problem
+                .message
+                .contains("~/.gemini/antigravity-cli/settings.json"),
+            "{problem:?}"
+        );
+        assert_eq!(result.cli.version, None, "turn {turn}: {result:#?}");
+        assert!(result.proof.is_empty(), "turn {turn}: {result:#?}");
+        assert_eq!(result.problems, 1, "turn {turn}: {result:#?}");
+        assert_eq!(result.verdict, "Not ready: 1 problem.");
+    }
 }
 
 /// `--loads person` launches the person's own CLI configuration: the plan says so.

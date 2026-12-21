@@ -88,7 +88,9 @@ pub(crate) const JOBS: &[Job] = &[
     Job {
         id: "lint",
         os: Os::Linux,
-        timeout_minutes: 12,
+        // The steps take about 13 minutes on a hosted runner, where only third-party crates
+        // come from the cache. The limit stops a hung job, not a healthy one that grew.
+        timeout_minutes: 20,
         extra_targets: "wasm32-unknown-unknown",
         steps: &[
             Step::Shell {

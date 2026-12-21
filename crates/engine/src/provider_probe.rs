@@ -2,16 +2,19 @@
 //! the proof of each step, as one typed value every surface paints.
 //!
 //! The probe resolves the launch a session of the provider gets (the same [`ProviderRequest`],
-//! read-only, so the CLI writes none of the person's state), shows the managed settings that value
-//! read ([`yunta_providers::machine`]; when the launch does not resolve the files are read for
-//! display only, and the issues shown are the resolution's alone), and then proves the launch step
-//! by step: the CLI starts inside the sandbox; the login the plan names is found, or the managed
-//! credential helper works inside the box a session gets (and, for a local caller and a file the
-//! administrator owns, outside it); the protocol's handshake; each host the launch reaches answers
-//! through the session's exit with a certificate the launch's roots trust ([`endpoint_trust`]);
-//! and one turn, only when asked. A step that needs one that failed does not run and says why. No
-//! step spends tokens except the turn. A plan with a problem is not proven: its CLI is still
-//! started once, for its version, when the launch resolves.
+//! with the CLI writing its state), so what refuses a session refuses the probe: its issues are
+//! the plan's, with or without a turn. The steps the probe runs itself take that request
+//! read-only, so the CLI writes none of the person's state; both read the gateway's host source
+//! once. The probe shows the managed settings that value read ([`yunta_providers::machine`]; when
+//! the launch does not resolve the files are read for display only, and the issues shown are the
+//! resolution's alone), and then proves the launch step by step: the CLI starts inside the
+//! sandbox; the login the plan names is found, or the managed credential helper works inside the
+//! box a session gets (and, for a local caller and a file the administrator owns, outside it);
+//! the protocol's handshake; each host the launch reaches answers through the session's exit with
+//! a certificate the launch's roots trust ([`endpoint_trust`]); and one turn in the session's
+//! launch, only when asked. A step that needs one that failed does not run and says why. No step
+//! spends tokens except the turn. A plan with a problem is not proven: its CLI is still started
+//! once, for its version, when the launch resolves.
 //!
 //! The start, the login and the handshake run with no network, so they cannot refresh or write
 //! the person's login. The helper and the turn run with the session's network: the egress proxy
@@ -179,27 +182,37 @@ impl Engine {
             builtin_gateway: builtin_gateway.as_ref(),
             ca_bundle: ca_bundle.clone(),
         };
-        let (resolved, gateway_url) =
-            match crate::exec_loop::gateway::resolve_keeping_gateway_source(&provider_request(
-                StateAccess::ReadOnly,
-            ))
-            .await
-            {
-                Ok((resolved, gateway_url)) => (Some(resolved), gateway_url),
-                Err(provider_issues) => {
-                    if let Some(unnamed) = provider_issues.iter().find(|issue| {
-                        matches!(
-                            issue,
-                            ProviderIssue::UnknownProvider { .. }
-                                | ProviderIssue::AmbiguousCliGateway { .. }
-                        )
-                    }) {
-                        return Err(launch_refusal(unnamed.clone(), remote));
-                    }
-                    issues.extend(provider_issues.into_iter().map(LaunchIssue::from));
-                    (None, None)
+        // The session's launch first, so what refuses a session refuses the probe; then the same
+        // request read-only, for the steps the probe runs itself, with the URL the gateway's host
+        // source printed for the first.
+        let resolutions = async {
+            let (session, gateway_url) = crate::exec_loop::gateway::resolve_keeping_gateway_source(
+                &provider_request(StateAccess::ReadWrite),
+            )
+            .await?;
+            let read_only = yunta_providers::launch::resolve_provider(
+                &provider_request(StateAccess::ReadOnly),
+                gateway_url,
+            )?;
+            Ok::<_, Vec<ProviderIssue>>((session, read_only))
+        }
+        .await;
+        let (session, resolved) = match resolutions {
+            Ok((session, read_only)) => (Some(session), Some(read_only)),
+            Err(provider_issues) => {
+                if let Some(unnamed) = provider_issues.iter().find(|issue| {
+                    matches!(
+                        issue,
+                        ProviderIssue::UnknownProvider { .. }
+                            | ProviderIssue::AmbiguousCliGateway { .. }
+                    )
+                }) {
+                    return Err(launch_refusal(unnamed.clone(), remote));
                 }
-            };
+                issues.extend(provider_issues.into_iter().map(LaunchIssue::from));
+                (None, None)
+            }
+        };
         let Some((canonical_id, decl)) = provider_declaration(&cfg, &pid) else {
             return Err(refuse_unknown());
         };
@@ -272,13 +285,14 @@ impl Engine {
             .and_then(|start| start.version.as_ref())
             .map(ToString::to_string);
 
-        let plan = plan_of(loads, resolved.as_ref(), &cfg, &issues, remote);
-        let proof = match (&resolved, &launch, start) {
-            (Some(resolved), Ok(launch), Some(start)) if issues.is_empty() => {
+        let plan = plan_of(loads, session.as_ref(), &cfg, &issues, remote);
+        let proof = match (&session, &resolved, &launch, start) {
+            (Some(session), Some(resolved), Ok(launch), Some(start)) if issues.is_empty() => {
                 let steps = ProofSteps {
                     engine: self,
                     decl: &decl,
                     resolved,
+                    session,
                     launch,
                     machine: machine.as_ref(),
                     cfg: &cfg,
@@ -289,12 +303,11 @@ impl Engine {
                     redaction_values: &redaction_values,
                     redaction_patterns: &redaction_patterns,
                     remote,
-                    gateway_url: &gateway_url,
                     network: tokio::sync::OnceCell::new(),
                 };
-                steps.prove(start, request.turn, &provider_request).await
+                steps.prove(start, request.turn).await
             }
-            (_, Err(why), _) if issues.is_empty() => vec![failed(
+            (_, _, Err(why), _) if issues.is_empty() => vec![failed(
                 ProbeStepKind::Starts,
                 "does not start inside the sandbox",
                 vec![why.clone()],
@@ -302,6 +315,7 @@ impl Engine {
             )],
             // A plan with a problem is not proven; a CLI that does not start is still said.
             (
+                _,
                 _,
                 _,
                 Some(StartProbe {
@@ -517,7 +531,10 @@ fn not_run(step: ProbeStepKind, why: impl Into<String>) -> ProbeStep {
 struct ProofSteps<'a> {
     engine: &'a Engine,
     decl: &'a ProviderDeclaration,
+    /// The launch read-only, which every step but the turn runs.
     resolved: &'a ResolvedProvider,
+    /// The launch a session gets, with the CLI writing its state, which the turn runs.
+    session: &'a ResolvedProvider,
     launch: &'a ProviderLaunch,
     machine: Option<&'a MachineSettings>,
     cfg: &'a Config,
@@ -528,9 +545,6 @@ struct ProofSteps<'a> {
     redaction_values: &'a [String],
     redaction_patterns: &'a [String],
     remote: bool,
-    /// What the gateway's host source printed when the plan was resolved. The turn resolves the
-    /// provider again with it, so the source is read once per probe.
-    gateway_url: &'a Option<Result<String, String>>,
     /// The session's network, bound by the first step that needs it (the helper's or the turn)
     /// and closed when the proof ends; the text of why it could not be bound.
     network: tokio::sync::OnceCell<Result<ProviderNetwork, String>>,
@@ -538,25 +552,15 @@ struct ProofSteps<'a> {
 
 impl ProofSteps<'_> {
     /// The proof, in order, after the CLI was started once (`start`).
-    async fn prove<'r>(
-        mut self,
-        start: StartProbe,
-        turn: bool,
-        provider_request: &(dyn Fn(StateAccess) -> ProviderRequest<'r> + Sync),
-    ) -> Vec<ProbeStep> {
-        let steps = self.steps(start, turn, provider_request).await;
+    async fn prove(mut self, start: StartProbe, turn: bool) -> Vec<ProbeStep> {
+        let steps = self.steps(start, turn).await;
         if let Some(Ok(network)) = self.network.take() {
             network.close().await;
         }
         steps
     }
 
-    async fn steps<'r>(
-        &self,
-        start: StartProbe,
-        turn: bool,
-        provider_request: &(dyn Fn(StateAccess) -> ProviderRequest<'r> + Sync),
-    ) -> Vec<ProbeStep> {
+    async fn steps(&self, start: StartProbe, turn: bool) -> Vec<ProbeStep> {
         let mut steps = Vec::new();
         let started = start.failure.is_none();
         match start.failure {
@@ -590,7 +594,7 @@ impl ProofSteps<'_> {
         } else if blocked {
             not_run(ProbeStepKind::Turn, "no turn sent: a step above failed")
         } else {
-            self.turn_step(provider_request).await
+            self.turn_step().await
         });
         steps
     }
@@ -823,9 +827,10 @@ impl ProofSteps<'_> {
     }
 
     /// The session's network, bound once per probe from the plan's: the egress proxy with what
-    /// the launch opens, and its pinned loopback endpoints. The turn's launch is resolved with
-    /// the gateway URL the plan read and differs only in the state the CLI may write, which does
-    /// not change a launch's network, so the helper's read-only box and the turn's share it.
+    /// the launch opens, and its pinned loopback endpoints. The session's launch, which the turn
+    /// runs, is resolved with the same gateway URL and differs only in the state the CLI may
+    /// write, which does not change a launch's network, so the helper's read-only box and the
+    /// turn's share it.
     async fn session_network(&self) -> Result<&ProviderNetwork, String> {
         self.network
             .get_or_init(|| async {
@@ -1060,31 +1065,11 @@ impl ProofSteps<'_> {
         )
     }
 
-    /// One turn through the provider's driver, with the session's network and the read-write
-    /// state a session gets.
-    async fn turn_step<'r>(
-        &self,
-        provider_request: &(dyn Fn(StateAccess) -> ProviderRequest<'r> + Sync),
-    ) -> ProbeStep {
+    /// One turn through the provider's driver in the launch a session gets: the session's network
+    /// and the read-write state.
+    async fn turn_step(&self) -> ProbeStep {
         let step = ProbeStepKind::Turn;
-        let resolved = match yunta_providers::launch::resolve_provider(
-            &provider_request(StateAccess::ReadWrite),
-            self.gateway_url.clone(),
-        ) {
-            Ok(resolved) => resolved,
-            Err(issues) => {
-                return failed(
-                    step,
-                    "no turn sent: the session's launch does not resolve",
-                    issues
-                        .iter()
-                        .map(|issue| issue.message(self.remote))
-                        .collect(),
-                    issues.first().map(|issue| issue.fix(self.remote)),
-                );
-            }
-        };
-        if resolved.credential == CredentialSource::RunToken {
+        if self.session.credential == CredentialSource::RunToken {
             return not_run(
                 step,
                 "no turn sent: the built-in gateway mints a token only for a run's session",
@@ -1102,7 +1087,7 @@ impl ProofSteps<'_> {
             }
         };
         let redactor = self.redactor_with(network);
-        match self.send_turn(&resolved, network, &redactor).await {
+        match self.send_turn(network, &redactor).await {
             Ok(()) => passed(step, "one turn sent and answered"),
             Err(_) if self.remote => failed(
                 step,
@@ -1116,13 +1101,14 @@ impl ProofSteps<'_> {
 
     async fn send_turn(
         &self,
-        resolved: &ResolvedProvider,
         network: &ProviderNetwork,
         redactor: &SecretRedactor,
     ) -> Result<(), String> {
         let engine = self.engine;
         let turn_dir = self.workspace.root().join("turn");
-        let (launch, _private_files) = self.networked_launch(resolved, &turn_dir, network).await?;
+        let (launch, _private_files) = self
+            .networked_launch(self.session, &turn_dir, network)
+            .await?;
         let policy: Arc<dyn PolicyBroker> = Arc::new(
             DefaultPolicyBroker::new(self.workspace.tree.clone(), &[], Vec::new(), false)
                 .map_err(|e| e.to_string())?,
@@ -1131,7 +1117,7 @@ impl ProofSteps<'_> {
         let spec = SessionSpec {
             process_mark: self.process_mark.within("turn"),
             step_id: Some(PROBE_STEP.to_string()),
-            provider: resolved.clone(),
+            provider: self.session.clone(),
             launch,
             model: None,
             effort: None,
@@ -1211,17 +1197,32 @@ fn helper_seen(run: &HelperRun, home: &Path, remote: bool) -> String {
 }
 
 /// The fix for a helper the sandbox stopped from reading: the directory of the path its first
-/// error line says was refused, under `permissions.read.allow`. `None` when the line names no
-/// such path, since then nothing says a read was the cause.
+/// error line says it could not open, under `permissions.read.allow`, when that path exists on
+/// this machine. The line says refused where Seatbelt denies the read and absent where `bwrap`
+/// leaves the path out of the box, so a path that exists outside the box is what tells the
+/// sandbox hid it. `None` when the line names no such path, since then nothing says a read was
+/// the cause.
 fn read_allow_fix(run: &HelperRun, home: &Path) -> Option<String> {
-    let refused = run.first_error_line.as_deref().and_then(|line| {
-        let lower = line.to_ascii_lowercase();
-        if !(lower.contains("operation not permitted") || lower.contains("permission denied")) {
+    /// How a shell, `cat` and the C library say a path could not be opened.
+    const NOT_OPENED: &[&str] = &[
+        "operation not permitted",
+        "permission denied",
+        "no such file or directory",
+        "not found",
+    ];
+    let line = run.first_error_line.as_deref()?;
+    let parts: Vec<&str> = line.split(": ").collect();
+    let refused = parts.windows(2).find_map(|pair| {
+        let [path, error] = pair else {
             return None;
-        }
-        line.split(": ")
-            .find(|part| part.starts_with('/'))
-            .map(PathBuf::from)
+        };
+        let error = error.to_ascii_lowercase();
+        // GNU tools quote a path that holds a space; BSD tools print it bare.
+        let path = Path::new(path.trim_matches(['\'', '"']));
+        (path.is_absolute()
+            && NOT_OPENED.iter().any(|said| error.starts_with(said))
+            && path.exists())
+        .then(|| path.to_path_buf())
     })?;
     let dir = refused.parent().unwrap_or(&refused);
     Some(format!(
@@ -1473,5 +1474,65 @@ pub fn redact_probe_result(result: &mut ProviderProbeResult, redactor: &SecretRe
         if let Some(fix) = &mut step.fix {
             *fix = redactor.redact(fix);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The fix for a helper the sandbox stopped names the directory of the path its first error
+    /// line could not open, in the words of either system's tools: refused and bare (Seatbelt and
+    /// BSD `cat`), absent and quoted (`bwrap` and GNU `cat`), or a program the shell did not
+    /// find. A path that does not exist on this machine was not hidden by the sandbox, so it gets
+    /// no fix.
+    #[test]
+    fn a_helper_the_sandbox_stopped_gets_the_directory_it_could_not_open() {
+        let td = tempfile::tempdir().unwrap();
+        let home = td.path().join("home");
+        let session = home.join("Library/Application Support/CorpAuth/session.json");
+        let helper = td.path().join("corp-bin/claude-token");
+        for file in [&session, &helper] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "").unwrap();
+        }
+        let failed_with = |line: String| HelperRun {
+            exit_code: Some(1),
+            timed_out: false,
+            first_error_line: Some(line),
+        };
+        let allow_session =
+            r#"permissions.read.allow: ["~/Library/Application Support/CorpAuth"]"#.to_string();
+        for line in [
+            format!("cat: {}: Operation not permitted", session.display()),
+            format!("cat: '{}': No such file or directory", session.display()),
+        ] {
+            assert_eq!(
+                read_allow_fix(&failed_with(line.clone()), &home),
+                Some(allow_session.clone()),
+                "{line}"
+            );
+        }
+        assert_eq!(
+            read_allow_fix(
+                &failed_with(format!("/bin/sh: 1: {}: not found", helper.display())),
+                &home
+            ),
+            Some(format!(
+                "permissions.read.allow: [\"{}\"]",
+                helper.parent().unwrap().display()
+            ))
+        );
+        let absent = home.join("absent/token");
+        assert_eq!(
+            read_allow_fix(
+                &failed_with(format!(
+                    "cat: {}: No such file or directory",
+                    absent.display()
+                )),
+                &home
+            ),
+            None
+        );
     }
 }

@@ -42,6 +42,7 @@ mod unix_process_marks {
     /// directory, whose provider is the Claude Code double waiting in its turn on `release`.
     struct Daemon {
         _tmp: TempDir,
+        _fifo: TempDir,
         engine: Engine,
         release: PathBuf,
     }
@@ -49,15 +50,17 @@ mod unix_process_marks {
     impl Daemon {
         fn open(clock: Clock) -> Self {
             let tmp = TempDir::new().unwrap();
-            // Outside the home, the project and the data directory, which the sandbox hides.
-            let release = tmp.path().join("fifo/release");
-            std::fs::create_dir_all(release.parent().unwrap()).unwrap();
+            // Outside the home, the project and the data directory, which the sandbox hides: in
+            // Cargo's scratch directory for integration tests, not the system temporary
+            // directory, since `bwrap` covers `/tmp` with a tmpfs of its own.
+            let fifo = TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+            let release = fifo.path().join("release");
             let made = std::process::Command::new("mkfifo")
                 .arg(&release)
                 .status()
                 .unwrap();
             assert!(made.success(), "mkfifo failed: {made:?}");
-            let script = tmp.path().join("fifo/double-script.json");
+            let script = fifo.path().join("double-script.json");
             let turn = DoubleScript {
                 session_id: "two-daemons".to_string(),
                 turns: vec![vec![
@@ -109,6 +112,7 @@ mod unix_process_marks {
                 .unwrap();
             Self {
                 _tmp: tmp,
+                _fifo: fifo,
                 engine,
                 release,
             }
