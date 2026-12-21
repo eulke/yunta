@@ -37,9 +37,9 @@ trap cleanup EXIT
 git init -q -b main
 git config user.name "Manual Test"
 git config user.email "manual@example.invalid"
-printf '%s\n' '# My shop' > README.md
+printf '%s\n' '# Webhook service' > README.md
 git add README.md
-git commit -q -m "Introduce the shop"
+git commit -q -m "Initialize webhook service"
 "$bin" init --dry-run
 "$bin" init
 "$bin" check yunta/fix
@@ -59,12 +59,24 @@ id="$(python3 -c 'import json,sys; run=json.load(sys.stdin); assert run["status"
 
 cp -R "$examples/.yunta" "$examples/src" "$examples/tests" .
 "$bin" check --config
-"$bin" check shipping
-if sh tests/shipping.sh; then
-  echo "The example test accepts the broken boundary." >&2
+"$bin" check backoff
+if sh tests/retry.sh; then
+  echo "The example test accepts the uncapped retry delay." >&2
   exit 1
 fi
-sed 's/ -gt / -ge /' src/shipping.sh > "$tmp/fixed"
-mv "$tmp/fixed" src/shipping.sh
-sh tests/shipping.sh
+cat > src/retry.sh <<'EOF'
+attempt="$1"
+delay=1000
+i=0
+while [ "$i" -lt "$attempt" ]; do
+  delay=$((delay * 2))
+  if [ "$delay" -ge 30000 ]; then
+    delay=30000
+    break
+  fi
+  i=$((i + 1))
+done
+echo "$delay"
+EOF
+sh tests/retry.sh
 echo "Manual examples pass."

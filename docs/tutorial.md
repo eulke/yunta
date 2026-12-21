@@ -1,29 +1,29 @@
-# Run a workflow without a model
+# Run your first workflow in 5 minutes
 
-Create a repository, check that its introduction exists, then decide whether to accept it. This exercise uses Git, a shell and [Yunta on macOS or Linux](guides/configure.md#install-yunta). It needs no provider account, remote repository or API token.
+Create a temporary Git repository, run a shell check, answer a human decision gate, and verify the receipt. This quickstart uses only Git, a shell, and [Yunta on macOS or Linux](guides/configure.md#install-yunta)—no model provider, API key, or GitHub account required.
 
-**Your route** · Create a repository → Run a check → Review the result → Verify the receipt
+**Your route:** Initialize a repository → Define a 2-node workflow → Run and pause at a gate → Decide → Verify the receipt
 
-## Prepare a small project
+## 1. Prepare a disposable repository
 
-Start in a directory where you can create a new project. Git needs a name and email for the first commit.
+Git requires a user name, email, and an initial commit on the base branch:
 
 ```sh
 git init -b main yunta-intro
 cd yunta-intro
-printf '%s\n' '# My shop' > README.md
+printf '%s\n' '# Webhook service' > README.md
 git add README.md
-git commit -m "Introduce the shop"
+git commit -m "Initialize webhook service"
 yunta init --dry-run
 yunta init
 yunta list
 ```
 
-The preview shows what Yunta intends to write. Initialization creates the project configuration and installs the starter pack. Look for `yunta/fix` and `yunta/review` in the list. Both use an agent. The workflow you add next uses only a command and a decision.
+`yunta init --dry-run` previews every file before writing. Initialization creates `.yunta/config.yaml` and installs the starter pack (`yunta/fix` and `yunta/review`). Those starter workflows invoke an agent; the workflow below runs purely with a shell command and a gate.
 
-## Add a check and a decision
+## 2. Add a check and a human gate
 
-Create the directory with `mkdir -p .yunta/workflows`. Save this file as `.yunta/workflows/intro.yaml`.
+Create `.yunta/workflows/` (`mkdir -p .yunta/workflows`) and save `.yunta/workflows/intro.yaml`:
 
 ```yaml workflow=intro
 version: 1
@@ -37,43 +37,45 @@ nodes:
     kind: gate
     after: [check]
     ask: always
-    message: Accept the project introduction?
+    message: Accept the repository introduction?
     options:
       - { id: accept, label: Accept }
       - { id: repeat, label: Check again, to: check, max: 2 }
 ```
 
-The shell command succeeds when the file has content. The dependency `after: [check]` keeps review behind the check. The reviewer can send it back up to twice.
+- `check` runs `test -s README.md` inside a clean worktree checked out at the base commit.
+- `review` waits on `after: [check]` and pauses for a person. Choosing `repeat` loops back to `check` at most twice.
 
-## Start the run
+## 3. Check and start the run
 
 ```sh
 yunta check intro
 yunta run intro --json
 ```
 
-The first command checks the definition. The second runs it against the base commit. Copy the run's `id` from the JSON. Exit code **3** means the run is waiting for you. In a script with `set -e`, handle that code explicitly.
+`yunta check` validates references, routes, and types statically before anything executes. `yunta run` executes `check` and stops at `review` with **exit code `3`** (waiting on a human decision). Copy the `id` field from the JSON output.
 
-If you see a failed command instead of the question, check that `README.md` has content **in the base commit**. Fix and commit the file, then start a new run. [Troubleshoot setup and confinement](guides/configure.md#check-readiness) if the command cannot start.
+> [!TIP]
+> Exit code `3` is a normal pause, not an error. In shell scripts with `set -e`, handle exit code `3` explicitly. If `check` fails instead of opening `review`, make sure `README.md` is committed on `main` and [check host readiness](guides/configure.md#check-readiness).
 
-## Make the decision
+## 4. Resolve the decision
 
-Replace `<run-id>` with your ID. The first command shows the question and the choices. The second records your answer.
+Replace `<run-id>` with the ID from step 3 (any unique 4–26 character trailing suffix works):
 
 ```sh
 yunta decide <run-id> --json
 yunta decide <run-id> accept
 ```
 
-To explore the other path, choose `repeat` in place of `accept`, inspect the new decision and then accept. To use a visual interface, open `yunta open <run-id>` while the decision is waiting.
+To try the loop-back route first, resolve with `repeat` instead of `accept`, inspect the reopened decision, and then accept. You can also open the same waiting decision visually in the browser with `yunta open <run-id>`.
 
-## Verify your result
+## 5. Verify the receipt
 
 ```sh
 yunta receipt <run-id>
 yunta verify <run-id> --json
 ```
 
-Look for `"ok": true`. The workflow finishes without changing any files. You have a record of the check and your answer. Verification checks the receipt's integrity and leaves the shell command untouched.
+Look for `"ok": true`. Verification confirms the event log and receipt digest match without re-running the shell command.
 
-[Add a coding agent](guides/configure.md#connect-a-provider-and-a-real-test) · [Build a workflow with a delivery check](guides/writing-workflows.md) · [Inspect a decision in the browser](guides/web.md)
+[Connect a provider and test suite](guides/configure.md) · [Build the multi-phase backoff workflow](guides/writing-workflows.md) · [Review changes in the browser](guides/web.md)
