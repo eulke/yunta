@@ -1598,13 +1598,15 @@ fi
             );
 
             // Open StartForm (`s`), verify installed person-pack workflow + its DAG node appear,
-            // and launch it directly (`Enter`) against the cold auto-started daemon!
+            // and launch it (`Enter`) against the cold auto-started daemon once the form says the
+            // workflow is ready: the form drops an `Enter` pressed while its check is in flight.
             pty.send(b"s");
-            pty.wait_for("installed pack workflow visible in StartForm", |scr| {
+            pty.wait_for("installed pack workflow ready in StartForm", |scr| {
                 let txt = scr.contents();
                 txt.contains("Start a run")
                     && txt.contains("demo/pack-check")
                     && txt.contains("verify")
+                    && txt.contains("Readiness: ready")
             });
             pty.send(b"\r");
             pty.wait_for(
@@ -1743,7 +1745,7 @@ nodes:
             pty.wait_for("guided init succeeded and preflight cleared", |scr| {
                 let txt = scr.contents();
                 txt.contains("Start a run")
-                    && txt.contains("Enter start")
+                    && txt.contains("Readiness: ready")
                     && !txt.contains("I init project")
             });
 
