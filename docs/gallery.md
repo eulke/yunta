@@ -1,46 +1,64 @@
-# Choose a workflow
+# Workflow gallery and recipes
 
-Start with the outcome you need. Each link opens the actual workflow definition so you can inspect its permissions, decisions and delivery step before you run it.
+Start with the outcome you need. Every link in the table opens the real YAML definition in the repository so you can inspect its scopes, gates, and delivery step before running it.
 
-## Pick a starting point
+## Bundled workflows
 
-| Your goal | Workflow | Where you take part |
+| Goal | Workflow | Human checkpoints and write boundary |
 | --- | --- | --- |
-| Fix a small bug | [`yunta/fix`](../packs/starter/workflows/fix.yaml) | Inspect the tested change and ship a PR or request a revision. |
-| Review changes | [`yunta/review`](../packs/starter/workflows/review.yaml) | Read findings and accept them or ask for another pass. |
-| Reproduce a report | [`yunta/bugfix-repro`](../packs/bugfix-repro/workflows/bugfix-repro.yaml) | Approve the analysis before an agent writes a reproduction in `tests/**` and opens a PR. |
-| Stabilize a test | [`yunta/test-coverage`](../packs/test-coverage/workflows/test-coverage.yaml) | Review the test plan. Edits stay within configured `workspace.test_paths`. |
-| Adapt review depth to the change | [`yunta/fragua`](../packs/fragua/workflows/fragua.yaml) | Choose a depth and review the result. Thorough work includes a plan gate. |
-| Repair a queued PR | [`yunta/merge-repair`](../packs/merge-repair/workflows/merge-repair.yaml) | Review a repair against the queue's baseline on the existing branch. |
+| Fix a bug with red-to-green proof | [`yunta/fix`](../packs/starter/workflows/fix.yaml) | Self-planned fix guarded by the project test invariant; `ship` gate opens PR or keeps local branch. |
+| Review existing changes | [`yunta/review`](../packs/starter/workflows/review.yaml) | Read-only review; inspect findings and accept or request another pass. |
+| Reproduce a bug before fixing | [`yunta/bugfix-repro`](../packs/bugfix-repro/workflows/bugfix-repro.yaml) | Read-only triage with `network: none` → human approval → reproduction confined to `workspace.test_paths`. |
+| Add or stabilize tests | [`yunta/test-coverage`](../packs/test-coverage/workflows/test-coverage.yaml) | Plan review before edits; writes stay strictly inside `workspace.test_paths`. |
+| Scale process to change risk | [`yunta/fragua`](../packs/fragua/workflows/fragua.yaml) | Adaptive depth (`quick`, `direct`, `thorough`) with optional spec gate and two independent reviewers. |
+| Repair a failing queued PR | [`yunta/merge-repair`](../packs/merge-repair/workflows/merge-repair.yaml) | Repaired commit against the merge-queue baseline; requires fresh human approval on the repaired SHA. |
 
-`yunta init` installs the starter pack. The other packs live in the [source tree](../packs). [Install and audit](guides/writing-packs.md) the pack you want before checking its workflows. The [merge queue](guides/environments-and-merge-queue.md) supplies the inputs for a repair.
+`yunta init` installs the `starter` pack (`yunta/fix`, `yunta/review`). Install other bundled packs by name (`yunta pack add fragua`) and [audit their capabilities](guides/writing-packs.md) before use.
 
-## Explore Fragua
+## Explore Fragua's three depths
 
-Fragua starts with `sort`, a recommendation about the work. The `kind` and `depth` gates determine how it proceeds. The routes below show a clean pass with the shipping choice set to `ship`.
+`yunta/fragua` begins with a read-only `sort` step that recommends a `kind` and `depth`. Compare the forward paths when the shipping gate selects `ship`:
 
 | Depth | Route after choosing depth | When to use it |
 | --- | --- | --- |
-| Quick | `change` → `ship` → `pr` | A small edit. The task step makes its own plan. |
-| Direct | `plan` → `implement` → `review-direct` → `ship` → `pr` | A plan with up to three tasks and a separate reviewer. |
-| Thorough | `plan` → `spec` → `approve-plan` → `implement` → `review-thorough` → `ship` → `pr` | Agree on proof before implementation and use two reviewers. |
+| Quick | `change` → `ship` → `pr` | Small, self-contained edits (up to two estimated files). |
+| Direct | `plan` → `implement` → `review-direct` → `ship` → `pr` | Multi-step changes (up to three planned tasks) with a separate reviewer. |
+| Thorough | `plan` → `spec` → `approve-plan` → `implement` → `review-thorough` → `ship` → `pr` | High-risk changes requiring approved proof specs before edits and two independent reviewers. |
 
-A quick change can move up when the file estimate exceeds two. A direct plan can move up when it grows beyond three tasks. The workflow evaluates `fits` as more information becomes available.
+Fragua uses `fits` expressions to escalate automatically when scope grows: a `quick` estimate exceeding two files moves to `direct`, and a `direct` plan exceeding three tasks escalates to `thorough`.
 
-**A review finds a major issue.** The review routes to `fix-findings` and returns for another review, with at most two repair routes. All depths keep the delivery test. It is an invariant, so the engine schedules it separately from the forward route.
+If a reviewer leaves an open `major` finding (`open("major") == 0` fails), Fragua routes to the standby `fix-findings` agent and re-runs review (up to `max: 2`). Every depth enforces the standalone `tests` invariant at delivery.
 
-## Inspect a path without paying for a session
+## Recipes for reliable workflows
 
-From a Yunta source checkout with the Rust toolchain, use the domain walker. It simulates routing with sample answers. It neither calls a model nor publishes a PR.
+### 1. Repro-first bug fix (protect tests from the fixer)
+
+Split reproduction and implementation into two nodes with disjoint scopes:
+
+- `repro` uses `scope: ["tests/**"]` (or `scope: test_paths`) to add a failing regression test first.
+- `fix` uses `after: [repro]` and `scope: ["src/**"]`, so the editing agent physically cannot modify or weaken the test it must satisfy.
+
+See [`packs/bugfix-repro`](../packs/bugfix-repro/workflows/bugfix-repro.yaml) for a complete pack built on this pattern.
+
+### 2. Approve the plan before any code edit
+
+Add a read-only `plan` agent emitting structured tasks (`outputs: { tasks: tasks }`), followed by a human `gate` with `shows: [nodes.plan.tasks]` and a `revise` loop back to `plan`. Downstream `kind: tasks` nodes run only after approval.
+
+### 3. Independent multi-model review
+
+Assign a separate `reviewer` runner—or multiple roles (`runners: [reviewer, reviewer-alt]`) with `independence: provider` or `independence: model`—to evaluate `context: [changes]` against `criteria: [{ expect: 'open("major") == 0' }]`.
+
+## Preview a workflow graph before spending tokens
+
+Validate and inspect any installed workflow locally without calling a provider:
 
 ```sh
-cargo run -q -p yunta-domain --example walk -- \
-  packs/fragua/workflows/fragua.yaml \
-  --config crates/domain/tests/fixtures/pack-config.yaml \
-  --gate kind=bug --gate depth=thorough \
-  --gate approve-plan=approve --gate ship=ship
+yunta check yunta/fix
+yunta graph yunta/fix --format mermaid
 ```
 
-Try `--major-finding` to see the repair route. For your own repository, inspect `yunta graph yunta/fragua --format mermaid` after installation.
+> [!TIP]
+> From a Yunta source checkout with the Rust toolchain, you can also simulate routing decisions offline with the domain walker:
+> `cargo run -q -p yunta-domain --example walk -- packs/fragua/workflows/fragua.yaml --config crates/domain/tests/fixtures/pack-config.yaml --gate kind=bug --gate depth=thorough --gate approve-plan=approve --gate ship=ship` (add `--major-finding` to inspect the repair loop).
 
-[Write a smaller workflow](guides/writing-workflows.md) · [Configure the runners](guides/configure.md) · [Use the visual editor](guides/web.md#edit-a-workflow-in-studio)
+[Write a custom multi-phase workflow](guides/writing-workflows.md) · [Configure runners and models](guides/configure.md) · [Edit workflows visually in Studio](guides/web.md#edit-a-workflow-in-studio)

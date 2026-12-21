@@ -1,71 +1,83 @@
 # Agents write code. Yunta runs the workflow.
 
-Yunta is a workflow engine for software teams. Keep the steps, checks and human decisions in Git. Give a model one job at a time. When it hands back a change, Yunta runs the checks that decide what happens next.
+Yunta is a workflow engine for software teams working with coding agents. Keep steps, file scopes, checks, and human decision gates in Git. Give a model one confined job at a time—Yunta evaluates the tests and policies that decide what happens next.
 
-## What does “done” mean?
+![A workflow in Git runs a confined editing agent inside an OS sandbox scoped to src/**, runs invariant tests outside the agent, and opens human review only on passing checks.](assets/flow.svg)
 
-A shopper spends **$50**. Shipping should be free. The agent reports **“Done”** in both runs.
+## The mental model in four pieces
 
-| Patch | Condition | Shipping at $50 | Test | Available decision |
+| Concept | What it is | Why it matters |
+| --- | --- | --- |
+| **Workflow** | A checked YAML graph in `.yunta/workflows/` or a locked pack | Turns ad-hoc prompts into versioned steps, scopes, and routes |
+| **Run** | One execution against a Git base commit in an isolated worktree | Confines every agent CLI inside an OS sandbox and egress proxy |
+| **Invariant & criteria** | Shell commands and assertions evaluated outside the editing agent | Prevents an agent from marking work done by skipping or editing tests |
+| **Gate & receipt** | A named human decision plus an append-only event log | Produces deterministic replay and a cryptographically verifiable receipt |
+
+### How Yunta fits with your agents and CI
+
+| Layer | Owns | Examples |
+| --- | --- | --- |
+| **Coding agent CLI** | Code analysis, planning, and edits inside one confined session | Claude Code, Codex, Antigravity |
+| **Yunta** | Multi-phase routing, OS write scopes, external checks, human gates, and replay | `yunta run`, Studio, Decision Desk, MCP |
+| **Forge & CI** | Repository hosting, branch protection, and post-PR integration checks | GitHub Actions, GitHub PRs, Jira, Slack |
+
+## See the engine judge three candidates
+
+An issue asks to cap exponential webhook retry delays at **30 seconds (`30000 ms`)** without altering earlier attempts. The agent reports **“Done”** in every run. Compare what the engine allows:
+
+| Candidate | Agent change | Engine check | Invariant | Available decision |
 | --- | --- | --- | --- | --- |
-| First patch | `total > 50` | $5 | Fails | Retry or stop |
-| Corrected patch | `total >= 50` | $0 | Passes | Accept or revise |
+| Uncapped shift | `1000 * 2^attempt` | Attempt 10 returns `1024000 ms` | Fails | Retry or stop |
+| Weakened test attempt | Edits `tests/retry.sh` | Denied by `scope: ["src/**"]` | Blocked | Retry or stop |
+| Bounded 30s cap | `min(1000 * 2^attempt, 30000)` | Attempts 0, 3, 5, and 10 match | Passes | Accept or revise |
 
-- [From a failed check to review](example.md) follows the shipping change through both outcomes.
-- [Why the engine owns the workflow](concepts.md) explains what stays predictable when you change models.
+## Start here
 
-## Choose how to start
+- [5-minute quickstart (no model)](tutorial.md) — Create a repository, run a shell check, answer a gate, and verify a receipt without an API key.
+- [How Yunta works](concepts.md) — Understand phase permissions, deterministic replay, and the single-daemon architecture.
+- [Multi-phase walkthrough: webhook retry cap](example.md) — Follow a real bug from read-only plan through protected tests, scoped edit, and review.
 
-You can run the same workflow from a terminal, the web app, the desktop app or a coding assistant. For example, ask Claude Code or Codex to start the shipping fix through MCP, then open the run in your browser to review the diff.
+## Build workflows
 
-![The CLI, TUI, web app, desktop app and MCP connect directly to Yunta. Optional bridges connect GitHub, Jira and Slack to the same engine.](assets/entry-points.svg)
+- [Configure a repository](guides/configure.md) — Install Yunta, connect a provider CLI, wire your real test suite, and ship a pull request.
+- [Workflow gallery and recipes](gallery.md) — Compare starter workflows, explore Fragua's three depths, and reuse proven patterns.
+- [Write and test a workflow](guides/writing-workflows.md) — Author a multi-phase YAML workflow, trace each node, and run local verification.
+- [Share workflow packs](guides/writing-packs.md) — Bundle workflows, prompts, and skills with capability manifests and lockfile audits.
+- [Name branches and worktrees](guides/workspace-and-knowledge.md) — Preview ticket-key naming templates and collision handling before a run.
 
-**Bridges are optional.** If the bug report is already in a connected GitHub issue or Jira ticket, comment `/yunta run yunta/fix` to use its description. In Slack, include the request in the command. The bridge can send updates and review links back to the issue, ticket or thread.
+## Clients and integrations
 
-- [Command line (CLI)](tutorial.md) — Run your first workflow without a model.
-- [Interactive terminal (TUI)](guides/tui.md) — Start and review a run with the keyboard.
-- [Web app](guides/web.md) — Inspect a diff or edit a workflow visually.
-- [Desktop app](guides/desktop.md) — Launch a run and return to it from a notification.
-- [Claude Code or Codex (MCP)](guides/mcp.md) — Connect your assistant and start a run from a conversation.
-- [Start in GitHub, Jira or Slack](guides/bridges.md) — Connect a bridge and see what context it carries.
+You can start, follow, and review the same run from any client—or from an optional ticket or chat bridge.
 
-## Build your own flow
+![The CLI, TUI, web app, desktop app, and MCP connect directly to the Yunta daemon. Optional bridges connect GitHub, Jira, and Slack.](assets/entry-points.svg)
 
-Each box in Studio is a step in the workflow file. Follow the blue line to see where a reviewer sends work that needs another pass.
+- [Interactive terminal (TUI)](guides/tui.md) — Start runs, inspect diffs, leave line notes, and confirm decisions from the keyboard.
+- [Web app and Studio](guides/web.md) — Review changes in Decision Desk and edit workflow YAML visually in Studio.
+- [Desktop app](guides/desktop.md) — Manage multiple daemons, native notifications, and embedded terminals.
+- [Claude Code and Codex (MCP)](guides/mcp.md) — Trigger and monitor Yunta workflows directly from your coding assistant.
+- [GitHub, Jira, and Slack bridges](guides/bridges.md) — Start runs from issues, tickets, or threads and route updates back.
 
-![The same workflow in Studio, with review connected to ship and revise.](assets/studio.png)
+## Knowledge and team operations
 
-- [Install and configure Yunta](guides/configure.md) connects a provider, a test command and a repository.
-- [Workflow gallery](gallery.md) compares a quick fix, a review, a test-first repair and the three paths through Fragua.
-- [Write and test a workflow](guides/writing-workflows.md) maps each step to the YAML that controls it.
-- [Share a workflow pack](guides/writing-packs.md) covers manifests, installation and auditing.
-- [Name branches and worktrees](guides/workspace-and-knowledge.md) previews a naming convention before a run.
+![Knowledge informs runs; recorded outcomes cluster into draft pull requests that a person reviews before updating guidance.](assets/cycle.svg)
 
-## Review and improve
-
-A reviewer keeps fixing the same mistake. Yunta can surface the pattern in a draft PR. The team checks the cause and decides what the next run should know or test.
-
-![Knowledge informs a run. Outcomes inform a proposal that a person reviews before it becomes guidance.](assets/cycle.svg)
-
-- [Give agents the right knowledge](guides/knowledge-sources.md) traces local files, Git sources and external search.
-- [Learn from repeated work](guides/learning.md) follows an outcome pattern into a draft pull request and a better instruction.
-- [Read metrics and manage storage](guides/metrics-rag-and-learning.md) helps you investigate rework, failures and cost.
-
-## Run Yunta for a team
-
-- [Connect a team server](guides/server.md) covers authentication, remote clients and schedules.
-- [Set organization policy](guides/organizations.md) limits access across projects.
-- [Route incoming work safely](guides/ingestion-and-adoption.md) covers duplicates, trust and gradual adoption.
-- [Test and queue a pull request](guides/environments-and-merge-queue.md) covers isolated environments, flaky tests and repairs.
-- [Coordinate workers and repositories](guides/cluster-and-initiatives.md) covers distributed execution and initiatives.
-- [Recover a run or a workspace](guides/recovery.md) covers restarts, migrations, backups and cleanup.
+- [Give agents the right knowledge](guides/knowledge-sources.md) — Resolve local playbooks, pinned Git mirrors, and authorized remote search.
+- [Learn from repeated work](guides/learning.md) — Turn recurring review findings into draft pull requests and permanent checks.
+- [Track metrics and manage storage](guides/metrics-rag-and-learning.md) — Read Health quadrants, configure access ceilings, and run PostgreSQL + S3 storage.
+- [Connect a team server](guides/server.md) — Run a shared TLS/OIDC daemon with RBAC tokens, schedules, and signed webhooks.
+- [Set organization policy](guides/organizations.md) — Enforce provider, model, network, spend, and approval ceilings across repositories.
+- [Route incoming work safely](guides/ingestion-and-adoption.md) — Deduplicate webhooks, guard untrusted inputs, and promote adoption levels.
+- [Test and queue a pull request](guides/environments-and-merge-queue.md) — Provision ephemeral environments, diagnose flaky tests, and run the PR-only merge queue.
+- [Coordinate workers and initiatives](guides/cluster-and-initiatives.md) — Scale isolated `yunta-worker` pools and orchestrate multi-repository rollouts.
+- [Recover a run or workspace](guides/recovery.md) — Restart daemons, run storage migrations, resume interrupted runs, and restore backups.
 
 ## Technical reference
 
-- [Workflow language and replay](reference/language.md) explains expressions, checks and the event log.
-- [Protocol, CLI and MCP](reference/protocol.md) connects the method catalog to integrations and exit codes.
-- [Sandbox and provider sessions](explanation/security-and-sessions.md) describes the operating system boundary.
-- [Compatibility](compatibility.md) covers clients, providers and release artifacts.
-- [Capabilities and scope](roadmap.md) maps product decisions to implementation guides.
+- [Workflow language and replay](reference/language.md) — YAML schema, typed inputs, expressions, sub-workflow calls, token budgets, and fold replay.
+- [CLI and configuration reference](reference/cli-and-config.md) — Complete `yunta` command map, global flags, environment variables, and configuration layers.
+- [Protocol and MCP reference](reference/protocol.md) — JSON-RPC 2.0 methods, live subscriptions, structured errors, MCP tools, and exit codes.
+- [Sandbox and provider sessions](explanation/security-and-sessions.md) — OS confinement, egress proxy, secret redaction, and persistent provider drivers.
+- [Compatibility guarantees](compatibility.md) — Protocol and schema versioning, supported provider CLI ranges, and release artifacts.
+- [Capabilities and scope](roadmap.md) — Operational modes, shared responsibilities, and clear boundaries to plan for.
 
 [Security policy](../SECURITY.md) · [Contribute and build the manual](../CONTRIBUTING.md) · [Changelog](../CHANGELOG.md) · [Code of conduct](../CODE_OF_CONDUCT.md)

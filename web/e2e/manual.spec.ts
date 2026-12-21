@@ -1,8 +1,10 @@
+import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { expect, test } from "@playwright/test";
 
-const home = pathToFileURL(resolve("../target/manual/index.html")).href;
+const manualRoot = resolve("../target/manual");
+const home = pathToFileURL(resolve(manualRoot, "index.html")).href;
 
 test("the manual works offline and every page fits the viewport", async ({ page }) => {
   const failures: string[] = [];
@@ -13,9 +15,9 @@ test("the manual works offline and every page fits the viewport", async ({ page 
   });
   await page.goto(home);
   const links = await page
-    .locator("nav a")
+    .locator("#topics a")
     .evaluateAll((nodes) => nodes.map((node) => (node as HTMLAnchorElement).href));
-  expect(links.length).toBeGreaterThan(20);
+  expect(links.length).toBeGreaterThan(25);
   for (const href of new Set([home, ...links])) {
     await page.goto(href);
     await expect(page.locator("main h1")).toHaveCount(1);
@@ -35,32 +37,66 @@ test("the manual works offline and every page fits the viewport", async ({ page 
   expect(failures).toEqual([]);
 });
 
-test("compare two runs and trace a YAML node", async ({ page }) => {
+test("compare candidates, toggle Surco theme, and trace a YAML node with its mini-graph", async ({
+  page,
+}) => {
   await page.goto(home);
   await expect(page.locator("#outcome")).toContainText("Retry");
-  await page.getByRole("button", { name: "Corrected patch" }).click();
+  await page.getByRole("button", { name: "Weakened test attempt" }).click();
+  await expect(page.locator("#outcome")).toContainText("scope");
+  await expect(page.locator("#outcome")).toContainText("Retry");
+  await page.getByRole("button", { name: "Bounded 30s cap" }).click();
   await expect(page.locator("#outcome")).toContainText("Accept");
-  await expect(page.locator("#outcome")).toContainText("$0");
+  await expect(page.locator("#outcome")).toContainText("30000");
+
+  await page.locator("#theme-toggle").click();
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+  await expect(page.locator("main img[data-themed-svg]").first()).toHaveAttribute(
+    "src",
+    /\.dark\.svg$/,
+  );
+  await page.locator("#theme-toggle").click();
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+  await expect(page.locator("main img[data-themed-svg]").first()).toHaveAttribute(
+    "src",
+    /\.light\.svg$/,
+  );
+
   await page.goto(new URL("guides/writing-workflows.html", home).href);
-  await page.getByRole("button", { name: "review · gate" }).click();
+  await page.locator(".yaml-graph-node", { hasText: "review" }).click();
   await expect(page.locator("pre mark")).toContainText("after: [fix]");
   await expect(page.locator("pre mark")).toContainText("max: 2");
+  await expect(page.locator('.yaml-graph-node[aria-pressed="true"]')).toContainText("review");
 });
 
-test("switch Fragua paths and find a section from a nested page", async ({ page }) => {
+test("switch Fragua paths, search with snippets, and publish agent-ready Markdown", async ({
+  page,
+}) => {
   await page.goto(new URL("gallery.html", home).href);
   await page.getByRole("button", { name: "Thorough" }).click();
   await expect(page.locator("#route")).toContainText("approve-plan");
   await page.getByRole("button", { name: "Quick" }).click();
   await expect(page.locator("#route")).not.toContainText("approve-plan");
+
   await page.goto(new URL("guides/bridges.html", home).href);
+  await expect(page.getByRole("button", { name: "Copy page as Markdown" })).toBeVisible();
+  await expect(page.locator("a.raw-md")).toHaveAttribute("href", /\.\.\/guides\/bridges\.md$/);
   await page.getByRole("searchbox").fill("recurring signals");
+  await expect(page.locator("#results .result-snippet mark").first()).toBeVisible();
   await page.locator("#results a").first().click();
   await expect(page).toHaveURL(/learning\.html#/);
   await expect(page.locator("h1")).toContainText("repeat");
+
+  expect(existsSync(resolve(manualRoot, "llms.txt"))).toBe(true);
+  expect(existsSync(resolve(manualRoot, "llms-full.txt"))).toBe(true);
+  const llms = readFileSync(resolve(manualRoot, "llms.txt"), "utf8");
+  expect(llms).toContain("reference/cli-and-config.md");
+  expect(llms).toContain("llms-full.txt");
 });
 
-test("the project site keeps links, assets and search under its Pages prefix", async ({ page }) => {
+test("the project site keeps links, assets, and search under its Pages prefix", async ({
+  page,
+}) => {
   const site = "https://eulke.github.io/yunta/";
   const failures: string[] = [];
   await page.route("**/*", async (route) => {
@@ -70,13 +106,13 @@ test("the project site keeps links, assets and search under its Pages prefix", a
       return route.abort();
     }
     const file = new URL(url).pathname.slice(new URL(site).pathname.length) || "index.html";
-    await route.fulfill({ path: resolve("../target/manual", file) });
+    await route.fulfill({ path: resolve(manualRoot, file) });
   });
   await page.goto(site);
   await expect(page.getByRole("banner").getByRole("img", { name: "Yunta" })).toBeVisible();
-  await page.getByRole("button", { name: "Corrected patch" }).click();
+  await page.getByRole("button", { name: "Bounded 30s cap" }).click();
   await expect(page.locator("#outcome")).toContainText("Accept");
-  await page.locator("main").getByRole("link", { name: "Start in GitHub, Jira or Slack" }).click();
+  await page.locator("main").getByRole("link", { name: "GitHub, Jira, and Slack bridges" }).click();
   await expect(page).toHaveURL(new URL("guides/bridges.html", site).href);
   await expect(page.locator('meta[property="og:url"]')).toHaveAttribute("content", page.url());
   const images = await page.evaluate(() => [

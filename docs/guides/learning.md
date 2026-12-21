@@ -1,6 +1,6 @@
 # Learn from work that keeps repeating
 
-Every time a shipping rule changes, a reviewer has to add the same missing boundary test. How do you turn that extra work into something the next agent can use?
+Every time a retry helper changes, reviewers keep adding the same missing upper-bound and overflow tests. How do you turn that recurring rework into durable guidance for the next run?
 
 Yunta records outcomes, groups similar signals and can open a draft pull request. Your team investigates the cause, decides what to change and checks whether later runs improve. The knowledge lives in files and services you control. The model's weights stay unchanged.
 
@@ -26,7 +26,7 @@ yunta learning trigger project-knowledge --json
 yunta learning proposals
 ```
 
-![The Learning proposals tab shows the Run learning check action and an empty list before a proposal opens.](../assets/knowledge.png)
+![The Knowledge view lists synced sources and open learning proposals ready for human review.](../assets/knowledge.png)
 
 The [grouping logic](../../crates/domain/src/learning.rs) uses the failure category, stack, area and file pattern. A group qualifies with **at least three signals or at least 15% of the batch**. Four out of 20 qualify by both measures. A single signal can qualify in a small batch. Counts refer to signals, and even outcomes with no failure category can group together.
 
@@ -36,13 +36,13 @@ The [proposal process](../../crates/engine/src/learning.rs) reads up to 100 sign
 
 The standard trigger creates a starting rule under `rules/` on a `learning/` branch in the project repository. The draft summarizes the category and its frequency. A source ID controls eligibility. It does not direct a write to an arbitrary external knowledge service.
 
-Here is what a reviewer might write after examining the shipping cases.
+Here is what a reviewer might write after examining recurring retry-backoff findings:
 
 | Where the change belongs | Example |
 | --- | --- |
-| Guidance in a [knowledge source](knowledge-sources.md) | “An inclusive threshold includes the exact amount. Check below, at and above it.” |
-| A workflow prompt | “List the three boundary cases in the plan and give the expected charge for each.” |
-| An executable check | Assert $5 at $49, $0 at $50 and $0 at $51 in the [project test](writing-workflows.md#give-the-engine-a-test-it-can-trust). |
+| Guidance in a [knowledge source](knowledge-sources.md) | “Cap exponential backoff at 30 seconds (`30000 ms`) and use saturating arithmetic for high attempt counts.” |
+| A workflow prompt | “List early, cap-boundary, and overflow attempts in the plan before editing `src/`.” |
+| An executable check | Assert attempts `0`, `3`, `5`, and `10` in the [project test](writing-workflows.md#1-give-the-engine-a-test-it-can-trust). |
 
 The reviewer supplies this diagnosis. A draft alone changes neither the active prompt nor the test command. If a property must hold on every delivery, put it in a check that the engine runs.
 
