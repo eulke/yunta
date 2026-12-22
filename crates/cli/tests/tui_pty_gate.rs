@@ -1714,6 +1714,7 @@ nodes:
             pty.wait_for("guided init succeeded and preflight cleared", |scr| {
                 let txt = scr.contents();
                 txt.contains("Start a run")
+                    && txt.contains("Readiness: ready")
                     && txt.contains("Enter start")
                     && !txt.contains("I init project")
             });
