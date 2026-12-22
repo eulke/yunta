@@ -88,9 +88,9 @@ pub(crate) const JOBS: &[Job] = &[
     Job {
         id: "lint",
         os: Os::Linux,
-        // The steps take about 13 minutes on a hosted runner, where only third-party crates
-        // come from the cache. The limit stops a hung job, not a healthy one that grew.
-        timeout_minutes: 20,
+        // The steps take 13 to 17 minutes on a hosted runner, where only third-party crates
+        // come from the cache. The limit stops a hung job, not a healthy one on a slow runner.
+        timeout_minutes: 30,
         extra_targets: "wasm32-unknown-unknown",
         steps: &[
             Step::Shell {
@@ -189,7 +189,9 @@ pub(crate) const JOBS: &[Job] = &[
     Job {
         id: "test-linux",
         os: Os::Linux,
-        timeout_minutes: 25,
+        // The steps take 9 to 21 minutes on a hosted runner, up to 10 of them in the release
+        // build of the last step. The limit stops a hung job, not a healthy one on a slow runner.
+        timeout_minutes: 35,
         extra_targets: "",
         steps: &[
             Step::Shell {
@@ -260,7 +262,10 @@ pub(crate) const JOBS: &[Job] = &[
     Job {
         id: "test-macos",
         os: Os::MacOs,
-        timeout_minutes: 25,
+        // The steps take 13 to 23 minutes on a hosted runner, and a slow runner passes 25 with
+        // every test green and the release build of the last step unfinished. The limit stops a
+        // hung job, not a healthy one on a slow runner.
+        timeout_minutes: 40,
         extra_targets: "",
         steps: &[
             Step::Shell {
