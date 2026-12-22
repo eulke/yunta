@@ -915,7 +915,10 @@ impl MainWindow {
             .map(|w| w.name.clone())
             .unwrap_or_else(|| "Workspaces".into());
         let show_picker = s.maintenance_reason.is_none()
-            && (s.workspace_picker.can_manage || !s.workspace_picker.items.is_empty());
+            && (s.workspace_picker.can_manage
+                || !s.workspace_picker.items.is_empty()
+                || s.workspace_admin
+                    .has_any_management_scope(s.connected_role, false));
         let active_session_id = s.active_session_id.clone();
         let files = s
             .file_trees
@@ -1510,11 +1513,11 @@ impl MainWindow {
                         .child("⌄")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.store.update(cx, |s, cx| {
-                                s.open_factory_tab(FactorySection::StartRun);
+                                s.open_factory_tab(FactorySection::Workspaces);
                                 cx.notify();
                             });
                             this.connection.update(cx, |c, cx| {
-                                c.hydrate_factory_section(FactorySection::StartRun, cx)
+                                c.hydrate_factory_section(FactorySection::Workspaces, cx)
                             });
                         })),
                 )

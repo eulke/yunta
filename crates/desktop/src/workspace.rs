@@ -42,6 +42,9 @@ use crate::geometry::{
 };
 use crate::preview::build_preview_dataset;
 use crate::theme::DesktopTheme;
+use crate::workspaces_model::{
+    effective_project_access, InitiativePanelState, WorkInboxState, WorkspaceAdminState,
+};
 
 /// Minimum delay in milliseconds after arming a Layer 2 confirmation before `Cmd+Enter`
 /// or Confirm can submit, preventing accidental double-keythrough.
@@ -73,6 +76,7 @@ pub const OVERVIEW_SESSION_ID: &str = "workspace";
 pub enum FactorySection {
     StartRun,
     Work,
+    Workspaces,
     Health,
     Knowledge,
     Settings,
@@ -82,10 +86,11 @@ pub enum FactorySection {
 }
 
 impl FactorySection {
-    /// Ordered list of all eight on-demand control-plane sections.
-    pub const ALL: [Self; 8] = [
+    /// Ordered list of all nine on-demand control-plane sections.
+    pub const ALL: [Self; 9] = [
         Self::StartRun,
         Self::Work,
+        Self::Workspaces,
         Self::Health,
         Self::Knowledge,
         Self::Settings,
@@ -100,6 +105,7 @@ impl FactorySection {
         match self {
             Self::StartRun => "Start Run",
             Self::Work => "Work",
+            Self::Workspaces => "Workspaces",
             Self::Health => "Health",
             Self::Knowledge => "Knowledge",
             Self::Settings => "Settings",
@@ -114,7 +120,10 @@ impl FactorySection {
     pub const fn subtitle(self) -> &'static str {
         match self {
             Self::StartRun => "Preflight readiness check, project setup, and workflow launch",
-            Self::Work => "Runs, merge queue, and multi-repository initiatives",
+            Self::Work => "Work items inbox, runs, merge queue, and multi-repository initiatives",
+            Self::Workspaces => {
+                "Organizations, teams, workspaces, project access, channels, operations, and automations"
+            }
             Self::Health => "Four-quadrant flow, quality, harness, and token telemetry",
             Self::Knowledge => "Federated knowledge sources, search, and learning proposals",
             Self::Settings => "Three-scope Person, Project, and Organization configuration",
@@ -130,6 +139,7 @@ impl FactorySection {
         match self {
             Self::StartRun => "▶",
             Self::Work => "▤",
+            Self::Workspaces => "◫",
             Self::Health => "◈",
             Self::Knowledge => "✦",
             Self::Settings => "⚙",
@@ -143,6 +153,7 @@ impl FactorySection {
 /// Active subtab inside the on-demand `Work` factory view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkSubtab {
+    WorkItems,
     Runs,
     MergeQueue,
     Initiatives,
@@ -559,10 +570,10 @@ impl WorkspaceCreationNotice {
     pub const fn warning_banner(self) -> Option<&'static str> {
         match self {
             Self::FirstWorkspace => Some(
-                "The first workspace enables project access checks across the entire server, including unassigned projects. Removing the last workspace leaves these checks active.",
+                "Saving the first organization or workspace activates project access checks across the entire server, including unassigned projects. Removing the last record keeps these checks active.",
             ),
             Self::PossibleFirstWorkspace => Some(
-                "If this is the server's first workspace, saving enables project access checks across the entire server, including unassigned projects. Removing the last workspace leaves these checks active.",
+                "If this is the server's first organization or workspace, saving activates project access checks across the entire server, including unassigned projects. Removing the last record keeps these checks active.",
             ),
             Self::ManagedEmpty | Self::Managed => None,
         }
@@ -573,10 +584,10 @@ impl WorkspaceCreationNotice {
     pub const fn creation_hint(self) -> &'static str {
         match self {
             Self::ManagedEmpty => {
-                "Project access checks remain active across the server. Choose registered projects. New workspaces start with administrator access; grant team access in the web app or CLI."
+                "Project access checks remain active across the server. Choose registered projects, and configure members, teams, or routing rules in Workspaces."
             }
             Self::FirstWorkspace | Self::PossibleFirstWorkspace | Self::Managed => {
-                "Choose registered projects. New workspaces start with administrator access; grant team access in the web app or CLI."
+                "Choose registered projects. Configure members, teams, channels, operations, and automations directly in Workspaces."
             }
         }
     }
@@ -623,12 +634,7 @@ impl WorkspacePicker {
         let (Some(workspace), Some(project)) = (self.active(), &self.project) else {
             return false;
         };
-        workspace.projects.contains(project)
-            && (self.can_manage
-                || workspace
-                    .members
-                    .iter()
-                    .any(|m| &m.project == project && m.access >= Access::Run))
+        effective_project_access(workspace, project).is_some_and(|access| access >= Access::Run)
     }
 
     pub fn new_workspace(&self) -> Result<Workspace, String> {
@@ -1298,6 +1304,8 @@ pub struct DesktopStore {
 
     pub projects: Vec<ProjectEntry>,
     pub workspace_picker: WorkspacePicker,
+    pub workspace_admin: WorkspaceAdminState,
+    pub work_inbox: WorkInboxState,
     pub runs: Vec<RunView>,
     pub workflows: Vec<WorkflowSummaryView>,
     pub open_decisions: BTreeMap<RunId, Vec<DecisionSummaryView>>,
@@ -1355,6 +1363,7 @@ pub struct DesktopStore {
     pub learning_proposals: Vec<LearningProposal>,
     pub merge_queue: Option<MergeQueueStatusView>,
     pub initiatives: Vec<InitiativeView>,
+    pub initiative_panel: InitiativePanelState,
     pub packs: Vec<PackSummary>,
     pub global_packs: Vec<PackSummary>,
     pub providers: Vec<ProviderStatusView>,
@@ -1426,6 +1435,8 @@ impl DesktopStore {
             status_notice: None,
             projects: Vec::new(),
             workspace_picker: WorkspacePicker::default(),
+            workspace_admin: WorkspaceAdminState::default(),
+            work_inbox: WorkInboxState::default(),
             runs: Vec::new(),
             workflows: Vec::new(),
             open_decisions: BTreeMap::new(),
@@ -1478,6 +1489,7 @@ impl DesktopStore {
             learning_proposals: Vec::new(),
             merge_queue: None,
             initiatives: Vec::new(),
+            initiative_panel: InitiativePanelState::default(),
             packs: Vec::new(),
             global_packs: Vec::new(),
             providers: Vec::new(),
@@ -1524,14 +1536,33 @@ impl DesktopStore {
         self.workspace_picker = WorkspacePicker {
             can_manage: true,
             access_checks_enabled: Some(true),
-            items: vec![Workspace {
-                name: "Engineering".into(),
-                id: "engineering".into(),
-                projects: self.projects.iter().map(|p| p.name.clone()).collect(),
-                ..Default::default()
-            }],
+            items: data.workspaces.clone(),
             ..Default::default()
         };
+        let managed_org_ids: Vec<String> =
+            data.organizations.iter().map(|o| o.id.clone()).collect();
+        self.workspace_admin = WorkspaceAdminState {
+            organizations: data.organizations,
+            can_manage_organizations: true,
+            can_create_organizations: true,
+            managed_organization_ids: managed_org_ids,
+            organizations_loaded: true,
+            organizations_supported: true,
+            teams: data.teams,
+            can_manage_teams: true,
+            teams_supported: true,
+            workspaces: data.workspaces,
+            can_manage_workspaces: true,
+            workspace_workflows: data.workspace_workflows,
+            ..Default::default()
+        };
+        self.work_inbox = WorkInboxState {
+            selected_id: data.work_items.first().map(|item| item.id.clone()),
+            selected_detail: data.work_items.first().cloned(),
+            items: data.work_items,
+            ..Default::default()
+        };
+        self.initiative_panel = InitiativePanelState::default();
         self.workflows = data.workflows;
         self.loaded_decisions = data.decisions;
         self.voice_streams = data.voice;
@@ -3060,6 +3091,8 @@ impl DesktopStore {
         self.workflows.clear();
         self.projects.clear();
         self.workspace_picker = WorkspacePicker::default();
+        self.workspace_admin = WorkspaceAdminState::default();
+        self.work_inbox = WorkInboxState::default();
         self.open_decisions.clear();
         self.loaded_decisions.clear();
         self.voice_streams.clear();
@@ -3083,6 +3116,7 @@ impl DesktopStore {
         self.learning_proposals.clear();
         self.merge_queue = None;
         self.initiatives.clear();
+        self.initiative_panel = InitiativePanelState::default();
         self.packs.clear();
         self.global_packs.clear();
         self.providers.clear();
@@ -3150,25 +3184,65 @@ impl DesktopStore {
         true
     }
 
+    /// Classifies whether saving a new organization or workspace may activate server-wide
+    /// project access checks across all projects (including unassigned ones).
+    #[must_use]
+    pub fn catalog_creation_notice(&self) -> WorkspaceCreationNotice {
+        if !self.workspace_picker.items.is_empty() || !self.workspace_admin.organizations.is_empty()
+        {
+            return WorkspaceCreationNotice::Managed;
+        }
+        self.workspace_picker.creation_notice()
+    }
+
     pub fn apply_workspace_list(
         &mut self,
         list: WorkspaceListResult,
         access_checks_enabled: Option<bool>,
     ) {
-        self.workspace_picker.items = list.items;
-        self.workspace_picker.can_manage = list.can_manage;
+        self.apply_workspace_catalog(list, access_checks_enabled);
+    }
+
+    /// Applies a `workspace.list` catalog snapshot to both `workspace_admin` and
+    /// `workspace_picker`, synchronizing permissions and revalidating active editors.
+    pub fn apply_workspace_catalog(
+        &mut self,
+        catalog: WorkspaceListResult,
+        access_checks_enabled: Option<bool>,
+    ) {
+        self.workspace_admin.workspaces = catalog.items.clone();
+        self.workspace_admin.can_manage_workspaces = catalog.can_manage;
+        self.workspace_admin.workspaces_error = None;
+        self.workspace_picker.items = catalog.items;
+        self.workspace_picker.can_manage = catalog.can_manage;
         self.workspace_picker.access_checks_enabled = if self.workspace_picker.items.is_empty() {
             access_checks_enabled
         } else {
             Some(true)
         };
-        if !list.can_manage {
+        if !catalog.can_manage {
             self.workspace_picker.draft = None;
         }
         if !self.workspace_picker.allows_run() {
             self.start_preflight = None;
             self.init_preview = None;
         }
+        self.work_inbox
+            .submit_draft
+            .reconcile_with_workspaces(&self.workspace_admin.workspaces);
+        self.revalidate_workspace_and_work_permissions();
+    }
+
+    /// Revalidates workspace administration, Work Inbox, and initiative mutation permissions
+    /// against the current daemon role, maintenance mode, and delegated scopes.
+    pub fn revalidate_workspace_and_work_permissions(&mut self) {
+        let role = self.connected_role;
+        let in_maintenance = self.maintenance_reason.is_some();
+        self.workspace_admin
+            .revalidate_permissions(role, in_maintenance);
+        self.work_inbox.revalidate_permissions(role, in_maintenance);
+        self.initiative_panel
+            .revalidate_permissions(role, in_maintenance);
     }
 
     /// Updates registered projects from `project.list` `"name=path"` items without dismissing

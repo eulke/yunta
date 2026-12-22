@@ -6,14 +6,19 @@ A personal daemon can run directly in the current repository. Skip workspace set
 
 ## Create a workspace
 
-**Plan access before the first save.** The first workspace enables project grants across the server. Remote members lose access to projects without grants. Keep an unscoped administrator available during setup. Removing the last workspace leaves grant checks active.
+**Plan access before the first save.** Saving the first organization or workspace activates project access checks across the entire server, including unassigned projects. Remote members lose access to projects without grants. Keep an unscoped administrator available during setup. Removing the last record keeps these checks active.
 
 1. Register each project on the server. For example, run `yunta project add shop /srv/shop` and `yunta project add mobile /srv/mobile`.
-2. In the web header, choose **New workspace**. Enter a name and a stable ID such as `checkout`. Select both projects.
-3. Add members and their access to each project. Choose [knowledge sources](knowledge-sources.md) and bind [Slack channels](bridges.md) as needed.
-4. Choose **Create workspace**. Switch projects in the header and open **Work** to check what each person can see.
+2. Open **Workspaces** on Desktop (or **New workspace** in the web header). Enter a name and a stable ID such as `checkout`. Select both projects.
+3. Add members and their access to each project (individual subjects, `group:<id>`, or `team:<id>`), assign an organization or delegated administrators as needed, choose [knowledge sources](knowledge-sources.md), bind [Slack channels](bridges.md), and declare published operations or automations.
+4. Choose **Create workspace**. Switch projects in the workspace picker and open **Work** to check what each person can see.
 
-On Desktop, open **Workspaces** to create a workspace and choose its projects. A workspace created there starts with administrator access. Use the web editor or CLI to grant team access.
+On Desktop, open **Workspaces** to manage **Workspaces**, **Organizations**, and **Teams**, or switch to **Advanced JSON** to validate and edit raw definitions. Desktop enforces your server scope:
+
+- Server administrators manage organizations, teams, and workspaces across the server.
+- Organization owners update their organization's name and owners, plus teams and workspaces bound to that organization.
+- Delegated workspace administrators update members and Slack channels on their workspace without deleting it.
+- Starting runs requires an effective project grant (`project_access`), separate from administration rights.
 
 For a repeatable setup, save a workspace as `checkout.json` and run `yunta workspace save checkout.json`. This example grants Alice access to run workflows on the shop and read the mobile project.
 
@@ -37,7 +42,7 @@ Use `yunta workspace list --json` to read the saved object and include its curre
 
 ## Resolve and confirm a request
 
-Choose **Work → Work items** or submit from the CLI. The following example assumes the projects offer a workflow named `review`.
+Choose **Work → Work Items** on Desktop or web, or submit from the CLI. The following example assumes the projects offer a workflow named `review`.
 
 ```sh
 yunta work submit checkout "Review mobile totals" --workflow review --key order-42
@@ -45,6 +50,14 @@ yunta work list --workspace checkout
 yunta work respond <work-id> select --project mobile
 yunta work respond <work-id> start
 ```
+
+On Desktop, open **Work → Work Items** to handle requests:
+
+1. Filter by workspace or choose **New work item** to submit a local workflow or a published team operation with any declared inputs.
+2. Choose **Diagnose target** to preview matching projects and workflows without starting a run.
+3. Select an item to inspect its history and linked runs, select a project, confirm preflight before starting or accepting/declining a handoff, or continue it into a defined initiative.
+
+Open **Work → Initiatives** to define and check initiatives with local or published-operation stages, reference public `${stages.<id>.outputs.<key>}` values, start an initiative standalone or from a work item, and track stage status and exported outputs.
 
 Use the same key and request to retry a submission. A request can wait for a project before any run exists. Select only when Yunta offers choices. A project name in the request can suggest one visible choice. You still confirm the target. An explicit project outside your grants stops the request.
 

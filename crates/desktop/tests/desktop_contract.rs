@@ -7414,14 +7414,41 @@ fn start_run_readiness_and_typed_inputs_contract(cx: &mut TestAppContext) {
                         rv.revision = idx as u64;
                         Ok(serde_json::to_value(rv).unwrap())
                     }
-                    Method::WorkspaceSave => Ok(params["workspace"].clone()),
+                    Method::WorkspaceSave => {
+                        let mut ws: yunta_domain::workspaces::Workspace =
+                            serde_json::from_value(params["workspace"].clone()).unwrap();
+                        ws.revision += 1;
+                        ws.can_manage = Some(true);
+                        ws.can_configure = Some(true);
+                        ws.project_access = Some(
+                            ws.projects
+                                .iter()
+                                .map(|p| (p.clone(), yunta_domain::workspaces::Access::Approve))
+                                .collect(),
+                        );
+                        Ok(serde_json::to_value(ws).unwrap())
+                    }
                     Method::WorkspaceList => {
                         let saved = recorded
                             .lock()
                             .unwrap()
                             .iter()
                             .filter(|(method, _)| *method == Method::WorkspaceSave)
-                            .map(|(_, params)| params["workspace"].clone())
+                            .map(|(_, params)| {
+                                let mut ws: yunta_domain::workspaces::Workspace =
+                                    serde_json::from_value(params["workspace"].clone()).unwrap();
+                                ws.can_manage = Some(true);
+                                ws.can_configure = Some(true);
+                                ws.project_access = Some(
+                                    ws.projects
+                                        .iter()
+                                        .map(|p| {
+                                            (p.clone(), yunta_domain::workspaces::Access::Approve)
+                                        })
+                                        .collect(),
+                                );
+                                serde_json::to_value(ws).unwrap()
+                            })
                             .collect::<Vec<_>>();
                         Ok(json!({"items": saved, "can_manage": true}))
                     }
@@ -8136,13 +8163,14 @@ fn workspace_creation_notice_distinguishes_first_managed_empty_and_unknown_state
         .creation_notice()
         .warning_banner()
         .expect("first workspace must warn before saving");
+    assert!(first_warning.contains("first organization or workspace"));
     assert!(first_warning.contains("entire server"));
     assert!(first_warning.contains("unassigned projects"));
-    assert!(first_warning.contains("Removing the last workspace leaves these checks active"));
+    assert!(first_warning.contains("Removing the last record keeps these checks active"));
     assert!(picker
         .creation_notice()
         .creation_hint()
-        .contains("web app or CLI"));
+        .contains("Workspaces"));
 
     picker.access_checks_enabled = Some(true);
     assert_eq!(
@@ -8157,7 +8185,7 @@ fn workspace_creation_notice_distinguishes_first_managed_empty_and_unknown_state
     assert!(picker
         .creation_notice()
         .creation_hint()
-        .contains("web app or CLI"));
+        .contains("Workspaces"));
 
     picker.access_checks_enabled = None;
     assert_eq!(
@@ -8168,10 +8196,12 @@ fn workspace_creation_notice_distinguishes_first_managed_empty_and_unknown_state
         .creation_notice()
         .warning_banner()
         .expect("unavailable state must warn conditionally");
-    assert!(conditional_warning.starts_with("If this is the server's first workspace"));
+    assert!(
+        conditional_warning.starts_with("If this is the server's first organization or workspace")
+    );
     assert!(conditional_warning.contains("entire server"));
     assert!(conditional_warning.contains("unassigned projects"));
-    assert!(conditional_warning.contains("Removing the last workspace leaves these checks active"));
+    assert!(conditional_warning.contains("Removing the last record keeps these checks active"));
 
     picker.items.push(Workspace {
         id: "payments".into(),
@@ -8184,7 +8214,7 @@ fn workspace_creation_notice_distinguishes_first_managed_empty_and_unknown_state
     assert!(picker
         .creation_notice()
         .creation_hint()
-        .contains("web app or CLI"));
+        .contains("Workspaces"));
 
     let preview_opt = DaemonOption {
         id: "preview".to_string(),

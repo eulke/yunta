@@ -10,6 +10,8 @@
 //! - Every pushed notification is tagged with its transport `generation` (`u64`) so
 //!   runtime daemon switches discard stale in-flight RPCs and buffered push frames.
 
+mod workspaces_rpc;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,7 +28,7 @@ use yunta_client::ws::WssClient;
 use yunta_domain::event::{RunStatus, Surface};
 use yunta_domain::id::{DecisionId, OptionId, RunId};
 use yunta_domain::metrics::MetricsSummaryView;
-use yunta_domain::workspaces::{Workspace, WorkspaceListResult, WorkspaceSaveParams};
+use yunta_domain::workspaces::{Access, Workspace, WorkspaceListResult, WorkspaceSaveParams};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
     AckResult, ConfigGetParams, ConfigSaveParams, DecisionGetParams, DecisionMarkOpenedParams,
@@ -1123,6 +1125,13 @@ pub struct DaemonConnection {
     preflight_seq: Arc<AtomicU64>,
     migration_plan_seq: Arc<AtomicU64>,
     init_preview_seq: Arc<AtomicU64>,
+    workspace_admin_seq: Arc<AtomicU64>,
+    workspace_workflows_seq: Arc<AtomicU64>,
+    work_list_seq: Arc<AtomicU64>,
+    work_detail_seq: Arc<AtomicU64>,
+    work_diagnose_seq: Arc<AtomicU64>,
+    work_review_preflight_seq: Arc<AtomicU64>,
+    initiative_check_seq: Arc<AtomicU64>,
     watched_run: Arc<Mutex<Option<String>>>,
     loading_decisions: Arc<Mutex<BTreeSet<DecisionId>>>,
     loading_workflows: Arc<Mutex<BTreeSet<String>>>,
@@ -1150,6 +1159,13 @@ impl DaemonConnection {
             preflight_seq: Arc::new(AtomicU64::new(0)),
             migration_plan_seq: Arc::new(AtomicU64::new(0)),
             init_preview_seq: Arc::new(AtomicU64::new(0)),
+            workspace_admin_seq: Arc::new(AtomicU64::new(0)),
+            workspace_workflows_seq: Arc::new(AtomicU64::new(0)),
+            work_list_seq: Arc::new(AtomicU64::new(0)),
+            work_detail_seq: Arc::new(AtomicU64::new(0)),
+            work_diagnose_seq: Arc::new(AtomicU64::new(0)),
+            work_review_preflight_seq: Arc::new(AtomicU64::new(0)),
+            initiative_check_seq: Arc::new(AtomicU64::new(0)),
             watched_run: Arc::new(Mutex::new(None)),
             loading_decisions: Arc::new(Mutex::new(BTreeSet::new())),
             loading_workflows: Arc::new(Mutex::new(BTreeSet::new())),
@@ -1627,7 +1643,7 @@ impl DaemonConnection {
                             apply_migration_plan_fetch(s, migration_plan);
                         }
                         s.workflows = workflows;
-                        s.apply_workspace_list(
+                        s.apply_workspace_catalog(
                             workspaces.unwrap_or(WorkspaceListResult {
                                 items: Vec::new(),
                                 can_manage: false,
@@ -1858,7 +1874,15 @@ impl DaemonConnection {
                             s.migration_plan.is_none() && s.migration_plan_error.is_none()
                         }
                         FactorySection::Work => {
-                            s.maintenance_reason.is_none() && s.merge_queue.is_none()
+                            s.maintenance_reason.is_none()
+                                && s.merge_queue.is_none()
+                                && s.work_inbox.items.is_empty()
+                        }
+                        FactorySection::Workspaces => {
+                            s.maintenance_reason.is_none()
+                                && !s.workspace_admin.loading
+                                && s.workspace_admin.organizations.is_empty()
+                                && s.workspace_admin.teams.is_empty()
                         }
                         FactorySection::Health => {
                             s.maintenance_reason.is_none() && s.metrics_summary.is_none()
@@ -2931,14 +2955,21 @@ impl DaemonConnection {
         }
     }
 
-    /// Refreshes whether server-wide workspace access checks are active before creating a workspace.
+    /// Refreshes whether server-wide workspace access checks are active before creating the
+    /// first organization or workspace.
     pub fn refresh_workspace_access_state(&self, cx: &mut Context<Self>) {
         let s = self.store.read(cx);
+        let can_bootstrap = s
+            .workspace_admin
+            .can_create_organization(s.connected_role, false)
+            || s.workspace_admin
+                .can_create_workspace(s.connected_role, false)
+            || (s.is_admin() && s.workspace_picker.can_manage);
         if s.active_daemon.is_preview
             || s.active_daemon.is_unconfigured()
-            || !s.is_admin()
-            || !s.workspace_picker.can_manage
+            || !can_bootstrap
             || !s.workspace_picker.items.is_empty()
+            || !s.workspace_admin.organizations.is_empty()
             || s.maintenance_reason.is_some()
         {
             return;
@@ -2966,7 +2997,9 @@ impl DaemonConnection {
             // best-effort: a closed desktop window no longer needs the notice state update.
             let _ = entity.update(cx, |conn, cx| {
                 conn.store.update(cx, |s, cx| {
-                    if s.workspace_picker.items.is_empty() {
+                    if s.workspace_picker.items.is_empty()
+                        && s.workspace_admin.organizations.is_empty()
+                    {
                         s.workspace_picker.access_checks_enabled = enabled;
                         cx.notify();
                     }
@@ -2976,11 +3009,12 @@ impl DaemonConnection {
         .detach();
     }
 
-    /// Creates a workspace on the selected daemon.
+    /// Creates a workspace on the selected daemon from the Start Run quick-create card.
     pub fn create_workspace(&self, cx: &mut Context<Self>) {
         let s = self.store.read(cx);
-        if !s.is_admin()
-            || !s.workspace_picker.can_manage
+        if !s
+            .workspace_admin
+            .can_create_unbound_workspace(s.connected_role, s.maintenance_reason.is_some())
             || s.workspace_picker.saving
             || s.maintenance_reason.is_some()
             || s.start_run_submitting
@@ -2988,7 +3022,7 @@ impl DaemonConnection {
         {
             return;
         }
-        let draft = match s.workspace_picker.new_workspace() {
+        let mut draft = match s.workspace_picker.new_workspace() {
             Ok(draft) => draft,
             Err(message) => {
                 self.store.update(cx, |s, cx| {
@@ -2998,6 +3032,7 @@ impl DaemonConnection {
                 return;
             }
         };
+        draft.clear_derived();
         let preview = s.active_daemon.is_preview;
         let transport = Arc::clone(&self.transport);
         let expected_gen = transport.current_generation();
@@ -3011,7 +3046,18 @@ impl DaemonConnection {
         });
         cx.spawn(async move |entity, cx| {
             let result = if preview {
-                Ok(draft)
+                let mut saved = draft;
+                saved.revision = saved.revision.saturating_add(1);
+                saved.can_manage = Some(true);
+                saved.can_configure = Some(true);
+                saved.project_access = Some(
+                    saved
+                        .projects
+                        .iter()
+                        .map(|p| (p.clone(), Access::Approve))
+                        .collect(),
+                );
+                Ok(saved)
             } else {
                 runtime
                     .spawn(async move {
@@ -3040,6 +3086,8 @@ impl DaemonConnection {
                     match result {
                         Ok(workspace) => {
                             let id = workspace.id.clone();
+                            s.workspace_admin.workspaces.retain(|item| item.id != id);
+                            s.workspace_admin.workspaces.push(workspace.clone());
                             s.workspace_picker.items.retain(|item| item.id != id);
                             s.workspace_picker.items.push(workspace);
                             s.workspace_picker.access_checks_enabled = Some(true);
@@ -4106,6 +4154,14 @@ impl DaemonConnection {
         self.preflight_seq.fetch_add(1, Ordering::AcqRel);
         self.migration_plan_seq.fetch_add(1, Ordering::AcqRel);
         self.init_preview_seq.fetch_add(1, Ordering::AcqRel);
+        self.workspace_admin_seq.fetch_add(1, Ordering::AcqRel);
+        self.workspace_workflows_seq.fetch_add(1, Ordering::AcqRel);
+        self.work_list_seq.fetch_add(1, Ordering::AcqRel);
+        self.work_detail_seq.fetch_add(1, Ordering::AcqRel);
+        self.work_diagnose_seq.fetch_add(1, Ordering::AcqRel);
+        self.work_review_preflight_seq
+            .fetch_add(1, Ordering::AcqRel);
+        self.initiative_check_seq.fetch_add(1, Ordering::AcqRel);
         self.store.update(cx, |s, cx| {
             s.invalidate_review_arm();
             s.disarm_migration_confirmation();
@@ -4268,6 +4324,14 @@ impl DaemonConnection {
         self.preflight_seq.fetch_add(1, Ordering::AcqRel);
         self.migration_plan_seq.fetch_add(1, Ordering::AcqRel);
         self.init_preview_seq.fetch_add(1, Ordering::AcqRel);
+        self.workspace_admin_seq.fetch_add(1, Ordering::AcqRel);
+        self.workspace_workflows_seq.fetch_add(1, Ordering::AcqRel);
+        self.work_list_seq.fetch_add(1, Ordering::AcqRel);
+        self.work_detail_seq.fetch_add(1, Ordering::AcqRel);
+        self.work_diagnose_seq.fetch_add(1, Ordering::AcqRel);
+        self.work_review_preflight_seq
+            .fetch_add(1, Ordering::AcqRel);
+        self.initiative_check_seq.fetch_add(1, Ordering::AcqRel);
         self.store.update(cx, |s, cx| {
             s.invalidate_review_arm();
             s.disarm_migration_confirmation();
@@ -5046,8 +5110,12 @@ impl DaemonConnection {
             }
             _ if in_maintenance => {}
             FactorySection::Work => {
+                self.load_work_items(None, cx);
                 self.load_merge_queue(cx);
                 self.load_initiatives(cx);
+            }
+            FactorySection::Workspaces => {
+                self.load_workspace_admin_data(cx);
             }
             FactorySection::Health => self.load_health_metrics(cx),
             FactorySection::Knowledge => self.load_knowledge_data(cx),
@@ -5807,6 +5875,7 @@ fn apply_role_operational_state(store: &mut DesktopStore, role: Option<Role>) {
     ) {
         store.operational_state = OperationalState::Normal;
     }
+    store.revalidate_workspace_and_work_permissions();
 }
 
 enum MigrationPlanFetch {

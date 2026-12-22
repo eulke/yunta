@@ -2,22 +2,30 @@
 
 use gpui::{div, prelude::*, Context, Div, Focusable, SharedString};
 use surco_tokens::{RadiusStep, Space, TypeRole};
-use yunta_domain::workspaces::Workspace;
+use yunta_domain::workspaces::{Access, Workspace};
 use yunta_protocol::views::RunTargetView;
 
 use super::{primary_btn, section_label, small_btn, DesktopTheme, FactoryWorkspaceView};
+use crate::workspaces_model::effective_project_access;
 
 pub(super) fn destination(target: &RunTargetView) -> String {
-    let mut parts = Vec::new();
+    let mut parts: Vec<String> = Vec::new();
     if let Some(workspace) = &target.workspace {
-        parts.push(workspace.as_str());
+        parts.push(workspace.clone());
     }
-    parts.push(&target.project_id);
-    if let Some(repository) = &target.repository {
-        parts.push(repository);
+    parts.push(target.project_id.clone());
+    match &target.repository {
+        Some(repository) if repository != &target.project_id => parts.push(repository.clone()),
+        Some(_) => {}
+        None => {
+            let raw = target.repository_id.as_str();
+            let hex = raw.strip_prefix("sha256:").unwrap_or(raw);
+            let short = &hex[..hex.len().min(12)];
+            parts.push(format!("local:{short}"));
+        }
     }
     if let Some(item) = &target.work_item {
-        parts.push(item);
+        parts.push(item.clone());
     }
     parts.join("  /  ")
 }
@@ -49,7 +57,10 @@ impl FactoryWorkspaceView {
     pub(super) fn workspace_picker(&self, theme: &DesktopTheme, cx: &mut Context<Self>) -> Div {
         let s = self.store.read(cx);
         let picker = s.workspace_picker.clone();
-        let can_manage = picker.can_manage && s.is_admin() && s.maintenance_reason.is_none();
+        let can_manage = s
+            .workspace_admin
+            .can_create_unbound_workspace(s.connected_role, s.maintenance_reason.is_some());
+        let creation_notice = s.catalog_creation_notice();
         let enabled = !s.start_run_submitting && !s.init_submitting && !picker.saving;
         let projects = s.projects.clone();
         let mut card = div()
@@ -64,7 +75,7 @@ impl FactoryWorkspaceView {
             .border_color(theme.border_subtle());
 
         if let Some(draft) = picker.draft.as_ref().filter(|_| can_manage) {
-            let notice = picker.creation_notice();
+            let notice = creation_notice;
             card = card.child(section_label("NEW WORKSPACE", theme));
             if let Some(warning) = notice.warning_banner() {
                 card = card.child(warning_banner(warning, theme));
@@ -149,33 +160,54 @@ impl FactoryWorkspaceView {
             );
         }
 
-        let mut heading = div()
+        let heading = div()
             .flex()
             .flex_row()
             .items_center()
             .justify_between()
-            .child(section_label("WORKSPACE", theme));
-        if can_manage {
-            heading = heading.child(small_btn(
-                "workspace-new",
-                "+ New workspace",
-                enabled,
-                theme,
-                cx.listener(|this, _, window, cx| {
-                    let should_refresh_access = this.store.update(cx, |s, cx| {
-                        s.workspace_picker.draft = Some(Workspace::default());
-                        s.workspace_picker.error = None;
-                        cx.notify();
-                        s.workspace_picker.items.is_empty() && !s.active_daemon.is_preview
-                    });
-                    if should_refresh_access {
-                        this.connection
-                            .update(cx, |c, cx| c.refresh_workspace_access_state(cx));
-                    }
-                    this.workspace_name_input.focus_handle(cx).focus(window, cx);
-                }),
-            ));
-        }
+            .child(section_label("WORKSPACE", theme))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(theme.space(Space::Xs))
+                    .child(small_btn(
+                        "workspace-open-admin",
+                        "Manage",
+                        enabled,
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.jump_to_factory_section(
+                                crate::workspace::FactorySection::Workspaces,
+                                cx,
+                            );
+                        }),
+                    ))
+                    .when(can_manage, |row| {
+                        row.child(small_btn(
+                            "workspace-new",
+                            "+ New workspace",
+                            enabled,
+                            theme,
+                            cx.listener(|this, _, window, cx| {
+                                let should_refresh_access = this.store.update(cx, |s, cx| {
+                                    s.workspace_picker.draft = Some(Workspace::default());
+                                    s.workspace_picker.error = None;
+                                    cx.notify();
+                                    s.workspace_picker.items.is_empty()
+                                        && s.workspace_admin.organizations.is_empty()
+                                        && !s.active_daemon.is_preview
+                                });
+                                if should_refresh_access {
+                                    this.connection
+                                        .update(cx, |c, cx| c.refresh_workspace_access_state(cx));
+                                }
+                                this.workspace_name_input.focus_handle(cx).focus(window, cx);
+                            }),
+                        ))
+                    }),
+            );
         let mut choices = div()
             .flex()
             .flex_row()
@@ -251,8 +283,11 @@ impl FactoryWorkspaceView {
                 .child(projects);
             if !picker.allows_run() {
                 card = card.child(hint(
-                    if picker.project.is_some() {
-                        "You have read access to this project."
+                    if let Some(proj) = picker.project.as_deref() {
+                        match effective_project_access(active, proj) {
+                            Some(Access::Read) => "You have read access to this project.",
+                            _ => "You do not have run access to this project.",
+                        }
                     } else {
                         "Select one project to load its workflows."
                     },
