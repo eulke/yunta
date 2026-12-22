@@ -574,7 +574,10 @@ impl Desk<'_> {
             .max_by_key(|f| f.severity);
         let required = self.state.unanswered_required_questions(&d.run, &d.id);
         let next = if let Some(f) = finding {
-            let mut description = format!("Open · {:?}", f.severity);
+            let mut description = format!(
+                "Open · {}",
+                yunta_render::plan::finding_severity_label(f.severity)
+            );
             if let Some(location) = &f.location {
                 description.push_str(&format!(" · {location}"));
             }
@@ -986,33 +989,59 @@ pub fn receipt(
     connection: &Entity<DaemonConnection>,
 ) -> gpui::Div {
     let t = &s.theme;
-    let (label, enable) = match s.inbox.check(run) {
-        Some(ReceiptCheck::Verified) => ("Receipt verified".to_owned(), false),
-        Some(ReceiptCheck::Checking) => ("Checking receipt…".to_owned(), false),
-        Some(ReceiptCheck::Failed(reason)) => (format!("Verification failed · {reason}"), true),
-        None => ("Receipt ready · Unverified".to_owned(), true),
+    let check = s.inbox.check(run);
+    let (label, color) = match check {
+        Some(ReceiptCheck::Verified) => ("Receipt verified", t.tone_success_fg()),
+        Some(ReceiptCheck::Checking) => ("Checking receipt…", t.ink_muted()),
+        Some(ReceiptCheck::Failed(_)) => ("Verification failed", t.tone_danger_fg()),
+        None => ("Receipt ready · Unverified", t.ink_body()),
     };
     let conn = connection.clone();
     let id = run.id.clone();
-    div()
+    let mut actions = div()
         .flex()
-        .flex_wrap()
         .items_center()
+        .flex_wrap()
         .gap(t.space(Space::Sm))
-        .child(label)
-        .when(enable, |row| {
-            row.child(small_btn(
-                &format!("verify-{id}"),
-                "Verify receipt",
-                s.online()
-                    && !s.active_daemon.is_preview
-                    && s.connected_role
-                        .is_some_and(|role| role.can_invoke(Method::RunVerify)),
-                t,
-                move |_, _, cx| {
-                    cx.stop_propagation();
-                    conn.update(cx, |c, cx| c.verify_receipt(id.clone(), cx));
-                },
-            ))
-        })
+        .child(
+            div()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(color)
+                .child(label),
+        );
+    if matches!(check, None | Some(ReceiptCheck::Failed(_))) {
+        actions = actions.child(small_btn(
+            &format!("verify-{id}"),
+            "Verify receipt",
+            s.online()
+                && !s.active_daemon.is_preview
+                && s.connected_role
+                    .is_some_and(|role| role.can_invoke(Method::RunVerify)),
+            t,
+            move |_, _, cx| {
+                cx.stop_propagation();
+                conn.update(cx, |c, cx| c.verify_receipt(id.clone(), cx));
+            },
+        ));
+    }
+    let panel = column(t, 6.).w_full();
+    if let Some(ReceiptCheck::Failed(reason)) = check {
+        let diagnostic = format!("Run {} · {label}\n{reason}", run.id);
+        actions = actions.child(small_btn(
+            &format!("receipt-details-{}", run.id),
+            "Copy diagnostic",
+            true,
+            t,
+            move |_, _, cx| {
+                cx.stop_propagation();
+                cx.write_to_clipboard(ClipboardItem::new_string(diagnostic.clone()));
+            },
+        ));
+        return panel.child(actions)
+            .child(div().w_full().text_color(t.ink_body())
+                .child("Keep this receipt unverified. Check the run history and share the diagnostic with the project owner."))
+            .child(div().w_full().truncate().text_size(t.scaled(12.)).text_color(t.ink_muted())
+                .child(reason.clone()));
+    }
+    panel.child(actions)
 }

@@ -6,6 +6,8 @@ Open `yunta-desktop` to see **Inbox**. The badge counts decisions you can answer
 
 Use **In progress** to follow a run and **Recent history** for completed runs and receipts. On a small screen, scroll past the active runs to reach history and help. **All runs** includes runs you close in the sidebar. **Delivery** opens the work queues. Choosing a workspace filters **Open runs** and **Sessions and files** and sets the destination for new work. Check the project on the review and confirmation sheet. Choose **Workspaces** to check access.
 
+Open a completed run and choose **Verify receipt**. If verification fails, the run can still display **Finished**. Keep the receipt unverified. **Copy diagnostic** copies the full reason and run ID even in a narrow window. Check the run history with the project owner before relying on the result.
+
 ## Get started
 
 **Getting started** opens automatically when Inbox is empty. With runs in the Inbox, use the **Getting started** link beside history.

@@ -40,11 +40,11 @@ fn key(key: &str, t: &DesktopTheme) -> Div {
         .child(format!("{modifier} {key}"))
 }
 
-fn selected(s: &DesktopStore) -> Option<Destination> {
-    match &s.active_session()?.active_tab()?.kind {
+fn selected_destination(store: &DesktopStore) -> Option<Destination> {
+    match &store.active_session()?.active_tab()?.kind {
         TabKind::Workflow { .. } => Some(Destination::Studio),
         TabKind::FactoryView { section } => Some(match section {
-            FactorySection::Work if s.work_subtab == WorkSubtab::Runs => Destination::AllRuns,
+            FactorySection::Work if store.work_subtab == WorkSubtab::Runs => Destination::AllRuns,
             FactorySection::Work => Destination::Delivery,
             FactorySection::Packs | FactorySection::Migrations => {
                 Destination::Section(FactorySection::Providers)
@@ -126,7 +126,7 @@ impl MainWindow {
     ) -> Stateful<Div> {
         let s = self.store.read(cx);
         let t = &s.theme;
-        let active = selected(s) == Some(dest);
+        let active = selected_destination(s) == Some(dest);
         let new_run = dest == Destination::Section(FactorySection::StartRun);
         let pending = if dest == Destination::Section(FactorySection::Inbox) {
             s.pending_decision_count()
@@ -409,7 +409,7 @@ impl MainWindow {
         let zoom = t.zoom_percent_label();
         let active = s.active_run();
         let current = s.active_session().and_then(|session| session.active_tab());
-        let inbox = selected(s) == Some(Destination::Section(FactorySection::Inbox));
+        let inbox = selected_destination(s) == Some(Destination::Section(FactorySection::Inbox));
         let file = current.is_some_and(|tab| matches!(tab.kind, TabKind::File { .. }));
         let bar = div()
             .flex()

@@ -933,6 +933,8 @@ fn render_session_pane(
                 .child(crate::views::inbox::receipt(run, s, connection))
                 .child(
                     div()
+                        .w_full()
+                        .truncate()
                         .text_size(theme.scaled(12.))
                         .text_color(theme.ink_muted())
                         .child(digest.to_string()),

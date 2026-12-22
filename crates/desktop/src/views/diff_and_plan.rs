@@ -400,7 +400,7 @@ impl PlanReviewView {
                 let range = if start == end {
                     format!("L{start}")
                 } else {
-                    format!("L{start}–{end}")
+                    format!("L{start}-L{end}")
                 };
                 let can_edit = state.review_editable(&dec.id)
                     && (dec.diff_files.contains_key(&file) || dec.proof_files.contains_key(&file));
