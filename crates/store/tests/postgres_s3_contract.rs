@@ -1594,3 +1594,57 @@ fn postgres_gateway_reservations_survive_late_receipts() {
         .unwrap()
     });
 }
+
+fn workspace_history(open: impl Fn() -> yunta_store::backend::ControlStore) {
+    let first = open();
+    assert!(first
+        .append_workspace_event("catalog", 1, "grants")
+        .unwrap());
+    assert!(!first.append_workspace_event("item:a", 2, "gap").unwrap());
+    assert!(first.append_workspace_event("item:a", 1, "ready").unwrap());
+    let second = open();
+    assert!(second
+        .append_workspace_event("item:a", 2, "running")
+        .unwrap());
+    assert!(!first.append_workspace_event("item:a", 2, "stale").unwrap());
+    assert!(first
+        .append_workspace_event("item:b", 1, "selection")
+        .unwrap());
+    drop(first);
+    drop(second);
+    let restarted = open();
+    assert_eq!(
+        restarted.workspace_items().unwrap(),
+        vec!["running", "selection"]
+    );
+    assert_eq!(
+        restarted.workspace_head("catalog").unwrap(),
+        Some((1, "grants".to_owned()))
+    );
+}
+
+/// Reached by: `crates/store/src/server_state.rs`, `crates/store/src/migrations.rs`
+#[test]
+fn sqlite_workspace_revisions_are_contiguous_across_connections() {
+    let tmp = tempfile::tempdir().unwrap();
+    workspace_history(|| {
+        yunta_store::backend::ControlStore::open_sqlite(tmp.path().join("catalog.db")).unwrap()
+    });
+}
+
+/// Reached by: `crates/store/src/postgres/server_state.rs`, `crates/store/src/postgres/migrations.rs`
+#[test]
+fn postgres_workspace_revisions_are_contiguous_across_connections() {
+    let Some(dsn) = require_or_skip_env("YUNTA_TEST_POSTGRES_URL") else {
+        return;
+    };
+    let schema = unique_test_schema("workspace");
+    workspace_history(|| {
+        yunta_store::backend::ControlStore::connect_postgres(PostgresConfig {
+            dsn: dsn.clone(),
+            schema: schema.clone(),
+            ..PostgresConfig::default()
+        })
+        .unwrap()
+    });
+}

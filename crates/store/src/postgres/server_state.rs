@@ -8,10 +8,52 @@ use yunta_domain::fold::RunState;
 use yunta_domain::id::{RunId, Seq, Timestamp};
 
 use crate::postgres::{get_client, pg_err, PostgresStore};
+use crate::server_state::{APPEND_WORKSPACE_EVENT, WORKSPACE_HEAD, WORKSPACE_ITEMS};
 use crate::sqlite::deserialize_event_body;
 use crate::traits::StoreError;
 
 impl PostgresStore {
+    pub fn workspace_head(&self, stream: &str) -> Result<Option<(i64, String)>, StoreError> {
+        let pool = self.pool();
+        let stream = stream.to_owned();
+        self.block_on(async move {
+            let client = get_client(&pool).await?;
+            let row = client
+                .query_opt(WORKSPACE_HEAD, &[&stream])
+                .await
+                .map_err(pg_err)?;
+            Ok(row.map(|r| (r.get(0), r.get(1))))
+        })
+    }
+
+    pub fn workspace_items(&self) -> Result<Vec<String>, StoreError> {
+        let pool = self.pool();
+        self.block_on(async move {
+            let client = get_client(&pool).await?;
+            let rows = client.query(WORKSPACE_ITEMS, &[]).await.map_err(pg_err)?;
+            Ok(rows.into_iter().map(|r| r.get(0)).collect())
+        })
+    }
+
+    pub fn append_workspace_event(
+        &self,
+        stream: &str,
+        revision: i64,
+        body: &str,
+    ) -> Result<bool, StoreError> {
+        let pool = self.pool();
+        let stream = stream.to_owned();
+        let body = body.to_owned();
+        self.block_on(async move {
+            let client = get_client(&pool).await?;
+            let inserted = client
+                .execute(APPEND_WORKSPACE_EVENT, &[&stream, &revision, &body])
+                .await
+                .map_err(pg_err)?;
+            Ok(inserted == 1)
+        })
+    }
+
     /// Returns the highest persisted `(count)` seed for monotonic ULID generation across restarts.
     pub fn max_event_rowid(&self) -> Result<u64, StoreError> {
         let pool = self.pool();
