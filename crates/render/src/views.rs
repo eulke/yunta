@@ -20,10 +20,10 @@ use yunta_domain::event::{
 use yunta_domain::id::{Digest, NodePath, RunId};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::views::{
-    DaemonStatusView, MigrationApplyResult, MigrationDomain, MigrationPlanView, MigrationRisk,
-    MigrationSeverity, PackSummary, PreflightReport, ProviderStatusView, RunView, StatsView,
-    VerifyReport, WorkflowCheckView, WorkflowGraphView, WorkflowInputKind, WorkflowInputView,
-    WorkflowSourceView, WorkflowSummaryView,
+    DaemonNoticeTone, DaemonStatusView, MigrationApplyResult, MigrationDomain, MigrationPlanView,
+    MigrationRisk, MigrationSeverity, PackSummary, PreflightReport, ProviderStatusView, RunView,
+    StatsView, VerifyReport, WorkflowCheckView, WorkflowGraphView, WorkflowInputKind,
+    WorkflowInputView, WorkflowSourceView, WorkflowSummaryView,
 };
 
 use crate::blocks::{
@@ -474,25 +474,26 @@ pub fn render_workflow_list(items: &[WorkflowSummaryView]) -> Document {
     ))
 }
 
-/// Renders a workflow's inputs, gates, and revision metadata for `yunta show`.
+/// Renders a workflow's inputs, gates, and revision metadata for `yunta show`, each input in
+/// the words a preflight report gives it.
 #[must_use]
 pub fn render_workflow_show(wf: &WorkflowSourceView) -> Document {
     let mut rows = vec![
         kv_code("workflow", &wf.name),
         kv_code("revision", &wf.revision),
-        kv(
-            "inputs",
-            if wf.inputs.is_empty() {
-                "none".to_string()
-            } else {
-                wf.inputs.join(", ")
-            },
-        ),
     ];
+    if wf.inputs.is_empty() {
+        rows.push(kv("inputs", "none"));
+    }
     for (gate, opts) in &wf.gates {
         rows.push(kv(format!("gate {gate}"), opts.join(" | ")));
     }
-    titled_doc(format!("Workflow {}", wf.name)).with(kv_block(rows))
+    let mut doc = titled_doc(format!("Workflow {}", wf.name)).with(kv_block(rows));
+    if !wf.inputs.is_empty() {
+        let items = wf.inputs.iter().map(format_workflow_input_line).collect();
+        doc = doc.with(section("Inputs", vec![list_block(false, items)]));
+    }
+    doc
 }
 
 /// Renders static workflow check diagnostics for `yunta check`.
@@ -867,17 +868,11 @@ fn format_workflow_input_line(input: &WorkflowInputView) -> String {
 #[must_use]
 pub fn render_preflight(report: &PreflightReport) -> Document {
     let mut doc = titled_doc(format!("Preflight: {}", report.workflow)).with(kv_block(vec![
-        kv("status", if report.ok { "ready" } else { "blocked" }),
+        kv("status", report.status()),
         kv_code("base", &report.base_sha),
     ]));
-    if !report.issues.is_empty() {
-        for issue in &report.issues {
-            doc = doc.with(problem_callout(&issue.message, Some(&issue.fix)));
-        }
-    } else {
-        for err in &report.errors {
-            doc = doc.with(problem_callout(err, None));
-        }
+    for issue in &report.issues {
+        doc = doc.with(problem_callout(&issue.message, Some(&issue.fix)));
     }
     for warn in &report.warnings {
         doc = doc.with(note(format!("warning: {warn}")));
@@ -897,7 +892,7 @@ pub fn render_preflight(report: &PreflightReport) -> Document {
 #[must_use]
 pub fn render_preflight_warnings(report: &PreflightReport) -> Document {
     let mut doc = titled_doc(format!("Preflight: {}", report.workflow)).with(kv_block(vec![
-        kv("status", if report.ok { "ready" } else { "blocked" }),
+        kv("status", report.status()),
         kv_code("base", &report.base_sha),
     ]));
     for warn in &report.warnings {
@@ -1236,26 +1231,24 @@ pub fn render_receipt_pr_document(
     }
 
     if !receipt.sessions.is_empty() {
-        let has_gateway = receipt.sessions.iter().any(|s| s.gateway.is_some());
         let rows: Vec<TableRow> = receipt
             .sessions
             .iter()
             .map(|s| {
-                let mut cells = vec![
+                TableRow::new(vec![
                     cell_strong(s.provider.as_str()),
                     cell_plain(&s.model),
                     cell_plain(&s.sandbox),
-                ];
-                if has_gateway {
-                    cells.push(cell_plain(s.gateway.as_deref().unwrap_or("direct")));
-                }
-                TableRow::new(cells)
+                    cell_plain(s.launch.summary()),
+                ])
             })
             .collect();
-        let mut cols = vec![col_left("Provider"), col_left("Model"), col_left("Sandbox")];
-        if has_gateway {
-            cols.push(col_left("Gateway"));
-        }
+        let cols = vec![
+            col_left("Provider"),
+            col_left("Model"),
+            col_left("Sandbox"),
+            col_left("Launch"),
+        ];
         doc = doc.with(section("Sessions", vec![table_block(cols, rows)]));
     }
 
@@ -1326,7 +1319,24 @@ pub fn render_stats(stats: &StatsView) -> Document {
 /// Renders local daemon health and confinement probe status (`yunta daemon status`).
 #[must_use]
 pub fn render_daemon_status(status: &DaemonStatusView) -> Document {
-    titled_doc("Daemon status").with(kv_block(daemon_status_rows(status)))
+    let mut doc = titled_doc("Daemon status").with(kv_block(daemon_status_rows(status)));
+    for block in daemon_notice_blocks(status) {
+        doc = doc.with(block);
+    }
+    doc
+}
+
+/// What the daemon says beside its rows: each warning, then its trust store's state, a problem
+/// with its fix when its own clients are refused.
+pub(crate) fn daemon_notice_blocks(daemon: &DaemonStatusView) -> Vec<Block> {
+    daemon
+        .notices
+        .iter()
+        .map(|notice| match notice.tone {
+            DaemonNoticeTone::Problem => problem_callout(&notice.text, notice.fix.as_deref()),
+            DaemonNoticeTone::Warning | DaemonNoticeTone::Note => note(&notice.text),
+        })
+        .collect()
 }
 
 pub(crate) fn daemon_status_rows(status: &DaemonStatusView) -> Vec<KeyValueRow> {
@@ -1550,22 +1560,28 @@ pub fn render_provider_list(providers: &[ProviderStatusView]) -> Document {
     if providers.is_empty() {
         return titled_doc("Providers").with(prose("No providers configured."));
     }
-    provider_status_blocks(providers)
+    let doc = provider_status_blocks(providers)
         .into_iter()
-        .fold(titled_doc("Providers"), Document::with)
+        .fold(titled_doc("Providers"), Document::with);
+    if providers.iter().any(|p| !p.issues.is_empty()) {
+        doc.with(note(
+            "`yunta provider probe <id>` shows how a provider would launch on this machine and proves each step.",
+        ))
+    } else {
+        doc
+    }
 }
 
-pub(crate) fn provider_status_blocks(providers: &[ProviderStatusView]) -> Vec<Block> {
+fn provider_status_blocks(providers: &[ProviderStatusView]) -> Vec<Block> {
     use yunta_domain::config::ModelSelection;
     let mut blocks = vec![provider_status_table(providers)];
     for provider in providers {
-        if let Some(ref gw) = provider.gateway {
-            if let Some(ref detail) = gw.detail {
-                blocks.push(problem_callout(
-                    format!("{} gateway `{}`", provider.id, gw.id),
-                    Some(detail),
-                ));
-            }
+        // What stops a session of the provider, in the launch value's own words.
+        for issue in &provider.issues {
+            blocks.push(problem_callout(
+                format!("{}: {} ({})", provider.id, issue.message, issue.code),
+                Some(&issue.fix),
+            ));
         }
         for (runner, selection) in &provider.runner_models {
             let description = match selection {
@@ -1581,6 +1597,16 @@ pub(crate) fn provider_status_blocks(providers: &[ProviderStatusView]) -> Vec<Bl
         }
     }
     blocks
+}
+
+/// Names which gateway a provider's traffic goes through: the server's built-in one, or the one
+/// the provider declares.
+fn gateway_kind(gw: &yunta_protocol::views::ProviderGatewayStatusView) -> &'static str {
+    if gw.builtin {
+        "yunta-server"
+    } else {
+        "declared"
+    }
 }
 
 fn provider_status_table(providers: &[ProviderStatusView]) -> Block {
@@ -1621,7 +1647,7 @@ fn provider_status_table(providers: &[ProviderStatusView]) -> Block {
                     };
                     cells.push(cell_toned(
                         gw_tone,
-                        format!("{} ({origin}, {access}, {gw_state})", gw.id),
+                        format!("{} ({origin}, {access}, {gw_state})", gateway_kind(gw)),
                     ));
                 } else {
                     cells.push(cell_plain("direct"));
@@ -1642,9 +1668,13 @@ fn provider_status_table(providers: &[ProviderStatusView]) -> Block {
     table_block(cols, rows)
 }
 
-/// Renders a structured [`ProtocolError`] with its rule and actionable fix.
+/// Renders a structured [`ProtocolError`] with its rule and actionable fix. A start refused by
+/// its preflight report renders as that report does.
 #[must_use]
 pub fn render_error(err: &ProtocolError) -> Document {
+    if let Some(report) = PreflightReport::of_refusal(err) {
+        return render_preflight(&report);
+    }
     let code_text = error_code_label(err.code);
     let title = match &err.rule {
         Some(rule) => format!("{code_text} [{rule}]"),
@@ -1711,8 +1741,6 @@ pub const fn stop_reason_label(reason: &StopReason) -> &'static str {
         StopReason::Person => "person",
         StopReason::Cap { .. } => "cap",
         StopReason::ProviderLimit { .. } => "provider limit",
-        StopReason::QuotaExhausted => "quota exhausted",
-        StopReason::Authentication => "authentication",
         StopReason::EngineFault { .. } => "engine fault",
     }
 }

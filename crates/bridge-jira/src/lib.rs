@@ -2216,9 +2216,11 @@ mod tests {
         }
         assert!(!review.contains("private command output"));
         run.status = RunStatus::Stopped;
-        run.stop_reason = Some(StopReason::Authentication);
+        run.stop_reason = Some(StopReason::EngineFault {
+            fault_id: "f1".into(),
+        });
         let stopped = jira_status(&run, "run_stopped").unwrap();
-        assert!(stopped.contains("authentication") && stopped.contains("exit 7"));
+        assert!(stopped.contains("engine fault") && stopped.contains("exit 7"));
         run.stop_reason = Some(StopReason::Person);
         assert_eq!(jira_status(&run, "run_stopped"), None);
         run.status = RunStatus::Running;
@@ -2243,11 +2245,14 @@ mod tests {
                 StatusCode::NO_CONTENT
             });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let api = JiraApiClient::new(JiraApiConfig {
-            base_url: format!("http://{}", listener.local_addr().unwrap()),
-            email: None,
-            api_token: String::new(),
-        })
+        let api = JiraApiClient::new(
+            JiraApiConfig {
+                base_url: format!("http://{}", listener.local_addr().unwrap()),
+                email: None,
+                api_token: String::new(),
+            },
+            &yunta_client::http::ClientCaBundle::default(),
+        )
         .unwrap();
         let task = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
@@ -2553,7 +2558,7 @@ mod tests {
                                 "jsonrpc": "2.0",
                                 "id": id,
                                 "result": {
-                                    "protocol_version": 1,
+                                    "protocol_version": yunta_protocol::methods::PROTOCOL_VERSION,
                                     "server_version": "0.1.0",
                                     "capabilities": [],
                                     "actor_id": "jira-test",

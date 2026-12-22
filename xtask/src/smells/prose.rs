@@ -95,6 +95,11 @@ const VERSION_WORD_EXEMPTIONS: &[(&str, &str, &str)] = &[
         "OpenAI SDK external provider base URL suffix",
     ),
     (
+        "crates/providers/catalog/src/codex.rs",
+        "api_base_url:",
+        "OpenAI public API base URL",
+    ),
+    (
         "crates/engine/src/exec_loop/session.rs",
         "{gw_base}/v1",
         "OpenAI SDK external provider base URL suffix",
@@ -111,6 +116,11 @@ const VERSION_WORD_EXEMPTIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "crates/server/src/gateway.rs",
+        "/v1/",
+        "Anthropic and OpenAI external provider API route path",
+    ),
+    (
+        "crates/providers/catalog/src/lib.rs",
         "/v1/",
         "Anthropic and OpenAI external provider API route path",
     ),

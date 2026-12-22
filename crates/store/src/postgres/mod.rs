@@ -89,6 +89,10 @@ pub struct PostgresConfig {
     pub schema: String,
     #[serde(default = "default_max_pool_size")]
     pub max_pool_size: usize,
+    /// Root certificates, as DER, a TLS connection trusts besides the system's roots: the
+    /// daemon's `network.ca_bundle`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_roots: Vec<Vec<u8>>,
 }
 
 fn default_max_pool_size() -> usize {
@@ -101,6 +105,7 @@ impl Default for PostgresConfig {
             dsn: "postgres://yunta@localhost:5432/yunta".to_string(),
             schema: "public".to_string(),
             max_pool_size: DEFAULT_POSTGRES_MAX_POOL_SIZE,
+            extra_roots: Vec::new(),
         }
     }
 }
@@ -309,17 +314,41 @@ pub(crate) fn build_pg_config(
     Ok(pg_cfg)
 }
 
-/// Builds a `rustls` TLS connector backed by `aws-lc-rs` and Mozilla WebPKI root certificates.
-pub(crate) fn build_rustls_connector() -> Result<MakeRustlsConnect, StoreError> {
+/// Builds a `rustls` TLS connector backed by `aws-lc-rs` that trusts the system's roots plus
+/// `config.extra_roots`, the same roots every HTTP client of the daemon trusts.
+pub(crate) fn build_rustls_connector(
+    config: &PostgresConfig,
+) -> Result<MakeRustlsConnect, StoreError> {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let mut roots = rustls::RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let extra_roots = config
+        .extra_roots
+        .iter()
+        .map(|der| rustls_pki_types::CertificateDer::from(der.clone()));
+    let verifier = rustls_platform_verifier::Verifier::new_with_extra_roots(
+        extra_roots,
+        Arc::clone(&provider),
+    )
+    .map_err(|e| StoreError::Postgres(format!("failed to load the platform's TLS roots: {e}")))?;
     let tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| StoreError::Postgres(format!("failed to configure TLS versions: {e}")))?
-        .with_root_certificates(roots)
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(verifier))
         .with_no_client_auth();
     Ok(MakeRustlsConnect::new(tls_cfg))
+}
+
+/// `err` followed by each cause under it. A connection error names its reason only there: the
+/// driver prints "error performing TLS handshake" and keeps the refused certificate in its source.
+pub(crate) fn with_causes(err: &(dyn std::error::Error + 'static)) -> String {
+    let mut text = err.to_string();
+    let mut cause = err.source();
+    while let Some(inner) = cause {
+        text.push_str(": ");
+        text.push_str(&inner.to_string());
+        cause = inner.source();
+    }
+    text
 }
 
 /// Opens a dedicated non-pooled PostgreSQL client and spawns its connection driver task.
@@ -327,11 +356,10 @@ pub(crate) async fn connect_dedicated_client(
     config: &PostgresConfig,
 ) -> Result<(Client, JoinHandle<()>), StoreError> {
     let pg_cfg = build_pg_config(config)?;
-    let tls = build_rustls_connector()?;
-    let (client, connection) = pg_cfg
-        .connect(tls)
-        .await
-        .map_err(|e| StoreError::Postgres(format!("postgres connect failed: {e}")))?;
+    let tls = build_rustls_connector(config)?;
+    let (client, connection) = pg_cfg.connect(tls).await.map_err(|e| {
+        StoreError::Postgres(format!("postgres connect failed: {}", with_causes(&e)))
+    })?;
     let driver = tokio::spawn(async move {
         if let Err(err) = connection.await {
             warn!(error = %err, "dedicated postgres connection terminated");
@@ -815,7 +843,7 @@ impl PostgresStore {
         let io_rt = Arc::new(OwnedIoRuntime::new()?);
         io_rt.block_on_io(async move {
             let pg_cfg = build_pg_config(&config)?;
-            let tls = build_rustls_connector()?;
+            let tls = build_rustls_connector(&config)?;
             let manager = Manager::from_config(
                 pg_cfg,
                 tls,
@@ -853,7 +881,7 @@ impl PostgresStore {
         let io_rt = Arc::new(OwnedIoRuntime::new()?);
         io_rt.block_on_io(async move {
             let pg_cfg = build_pg_config(&config)?;
-            let tls = build_rustls_connector()?;
+            let tls = build_rustls_connector(&config)?;
             let manager = Manager::from_config(
                 pg_cfg,
                 tls,
@@ -2502,7 +2530,7 @@ async fn connect_and_migrate_pool(
     config: &PostgresConfig,
 ) -> Result<(Pool, (usize, usize), u64), StoreError> {
     let pg_cfg = build_pg_config(config)?;
-    let tls = build_rustls_connector()?;
+    let tls = build_rustls_connector(config)?;
     let mgr_cfg = ManagerConfig {
         recycling_method: RecyclingMethod::Fast,
     };
@@ -2520,9 +2548,12 @@ async fn connect_and_migrate_pool(
 }
 
 pub(crate) async fn get_client(pool: &Pool) -> Result<deadpool_postgres::Client, StoreError> {
-    pool.get()
-        .await
-        .map_err(|e| StoreError::Postgres(format!("postgres pool checkout failed: {e}")))
+    pool.get().await.map_err(|e| {
+        StoreError::Postgres(format!(
+            "postgres pool checkout failed: {}",
+            with_causes(&e)
+        ))
+    })
 }
 
 pub(crate) fn pg_err(err: tokio_postgres::Error) -> StoreError {
@@ -2539,6 +2570,9 @@ pub(crate) fn pg_err(err: tokio_postgres::Error) -> StoreError {
 }
 
 fn is_steady_state_projection(body: &EventBody) -> bool {
+    if let EventBody::SessionOpened { launch, .. } = body {
+        return launch.sandbox != yunta_domain::launch::SandboxBackend::External;
+    }
     !matches!(
         body,
         EventBody::RunCreated { .. }
@@ -2746,22 +2780,19 @@ async fn apply_event_projections_in_tx(
         EventBody::RunCreated {
             project,
             workflow,
-            config,
             spend_project,
             ..
         } => {
-            let confined = !config.sandbox_external;
             let stmt = tx
                 .prepare_cached(
                     "INSERT INTO runs
-                     (run_id, project_id, workflow, status, outcome, last_seq, created_at_ms, updated_at_ms, confined)
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                     (run_id, project_id, workflow, status, outcome, last_seq, created_at_ms, updated_at_ms)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
                      ON CONFLICT (run_id) DO UPDATE SET
                        status = EXCLUDED.status,
                        outcome = EXCLUDED.outcome,
                        last_seq = EXCLUDED.last_seq,
-                       updated_at_ms = EXCLUDED.updated_at_ms,
-                       confined = EXCLUDED.confined",
+                       updated_at_ms = EXCLUDED.updated_at_ms",
                 )
                 .await
                 .map_err(pg_err)?;
@@ -2776,7 +2807,6 @@ async fn apply_event_projections_in_tx(
                     &seq_i,
                     &at_ms,
                     &at_ms,
-                    &confined,
                 ],
             )
             .await
@@ -2976,6 +3006,21 @@ async fn apply_event_projections_in_tx(
             )
             .await
             .map_err(pg_err)?;
+        }
+        // A run is confined while every session it opens runs in the OS sandbox.
+        EventBody::SessionOpened { launch, .. }
+            if launch.sandbox == yunta_domain::launch::SandboxBackend::External =>
+        {
+            let stmt = tx
+                .prepare_cached(
+                    "UPDATE runs SET confined = FALSE, status = $2, outcome = $3, last_seq = $4, updated_at_ms = $5
+                     WHERE run_id = $1",
+                )
+                .await
+                .map_err(pg_err)?;
+            tx.execute(&stmt, &[&run_s, &status_s, &outcome_s, &seq_i, &at_ms])
+                .await
+                .map_err(pg_err)?;
         }
         EventBody::EngineFault { .. } => {
             let stmt = tx
@@ -3465,6 +3510,7 @@ mod tests {
             dsn: "postgres://yunta:supersecret@db.internal:5432/yunta".to_string(),
             schema: "yunta_prod".to_string(),
             max_pool_size: 16,
+            extra_roots: Vec::new(),
         };
         assert_eq!(cfg.extract_password().as_deref(), Some("supersecret"));
         let spec = cfg.pg_dump_spec(Path::new("/var/backups/yunta.dump"));
@@ -3484,6 +3530,7 @@ mod tests {
             dsn: "postgres://yunta:p%40ss%2Bword%251+raw@db.internal:5432/yunta".to_string(),
             schema: "public".to_string(),
             max_pool_size: 8,
+            extra_roots: Vec::new(),
         };
         assert_eq!(
             uri_cfg.extract_password().as_deref(),
@@ -3496,6 +3543,7 @@ mod tests {
                 .to_string(),
             schema: "public".to_string(),
             max_pool_size: 8,
+            extra_roots: Vec::new(),
         };
         assert_eq!(kv_cfg.extract_password().as_deref(), Some("s3cr3t 'pass'"));
         let stripped = kv_cfg.dsn_without_password();
@@ -3510,6 +3558,7 @@ mod tests {
                 .to_string(),
             schema: "public".to_string(),
             max_pool_size: 8,
+            extra_roots: Vec::new(),
         };
         assert_eq!(
             kv_trailing.extract_password().as_deref(),
@@ -3525,6 +3574,7 @@ mod tests {
                 .to_string(),
             schema: "public".to_string(),
             max_pool_size: 8,
+            extra_roots: Vec::new(),
         };
         assert_eq!(
             uri_query_pw.extract_password().as_deref(),

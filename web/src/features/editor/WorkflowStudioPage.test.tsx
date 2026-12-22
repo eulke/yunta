@@ -18,6 +18,7 @@ import { ActiveProjectProvider } from "../../lib/project";
 import { ThemeProvider } from "../../lib/theme";
 import { YuntaRpcError, yuntaClient } from "../../protocol/client";
 import type { Config, DaemonStatusView, InitializeResult } from "../../protocol/generated";
+import { PROTOCOL_VERSION } from "../../protocol/generated";
 import * as studioLayout from "./studioLayout";
 import { type EditorSearchParams, WorkflowStudioPage } from "./WorkflowStudioPage";
 
@@ -48,7 +49,7 @@ afterEach(() => {
 });
 
 const ADMIN_INIT: InitializeResult = {
-  protocol_version: 1,
+  protocol_version: PROTOCOL_VERSION,
   server_version: "0.1.0",
   capabilities: ["web"],
   role: "admin",
@@ -1321,11 +1322,13 @@ describe("WorkflowStudioPage", () => {
     failReload = true;
     fireEvent.click(screen.getByRole("button", { name: /^reload$/i }));
 
+    // The banner turns to rev absent in a render after the one that shows the error, so both are
+    // awaited together.
     await waitFor(() => {
       expect(screen.getByText(/workflow file is missing on disk/i)).toBeTruthy();
+      expect(screen.getByText(/rev absent/i)).toBeTruthy();
     });
-    // Conflict banner remains active (updated to rev absent), Save stays disabled, and local edit stays unsaved.
-    expect(screen.getByText(/rev absent/i)).toBeTruthy();
+    // The conflict stays active: Save stays disabled and the local edit stays unsaved.
     expect(screen.getByText("unsaved")).toBeTruthy();
     expect((screen.getByRole("button", { name: /^save$/i }) as HTMLButtonElement).disabled).toBe(
       true,

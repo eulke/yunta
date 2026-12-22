@@ -178,7 +178,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
             model: "opus".to_string(),
             active: false,
             parked: true,
-            backend: "seatbelt".to_string(),
+            backend: yunta_domain::launch::SandboxBackend::Seatbelt,
         }],
         usage: UsageView {
             tokens: TokenTotals {
@@ -261,7 +261,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
             model: "sonnet".to_string(),
             active: true,
             parked: false,
-            backend: "seatbelt".to_string(),
+            backend: yunta_domain::launch::SandboxBackend::Seatbelt,
         }],
         usage: UsageView {
             tokens: TokenTotals {
@@ -463,6 +463,8 @@ pub fn build_preview_dataset() -> PreviewDataset {
                 option: opt_approve.clone(),
                 offered: true,
                 not_offered_reason: None,
+                label: None,
+                grant: None,
                 to_node: Some(node_impl.clone()),
                 next_round: None,
                 max_rounds: None,
@@ -482,6 +484,8 @@ pub fn build_preview_dataset() -> PreviewDataset {
                 option: opt_adjust.clone(),
                 offered: true,
                 not_offered_reason: None,
+                label: None,
+                grant: None,
                 to_node: Some(node_plan),
                 next_round: Some(3),
                 max_rounds: Some(3),
@@ -548,6 +552,8 @@ pub fn build_preview_dataset() -> PreviewDataset {
         }),
         resolved_option: None,
         resolved_text: None,
+        launch_issues: Vec::new(),
+        config_drift: None,
     };
 
     let mut decisions = BTreeMap::new();
@@ -847,6 +853,7 @@ nodes:
             loopback_ipc: false,
             runner_models: Default::default(),
             gateway: None,
+            issues: Vec::new(),
         },
         ProviderStatusView {
             id: "codex".to_string(),
@@ -856,6 +863,7 @@ nodes:
             loopback_ipc: true,
             runner_models: Default::default(),
             gateway: None,
+            issues: Vec::new(),
         },
     ];
 
@@ -930,7 +938,7 @@ nodes:
             place: WorkflowPlace::Project,
             source: sample_workflow_yaml.to_string(),
             revision: "rev-fragua-preview".to_string(),
-            inputs: vec!["request".to_string()],
+            inputs: Vec::new(),
             gates: BTreeMap::from([(
                 "plan-gate".to_string(),
                 vec!["approve".to_string(), "adjust".to_string()],

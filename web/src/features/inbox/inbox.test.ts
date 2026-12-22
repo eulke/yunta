@@ -53,7 +53,7 @@ describe("Inbox", () => {
   it("separates inspection, unplanned stops, deliberate stops, retries and receipts", () => {
     const runs = [
       run("a", { decisions: [gate("1")] }),
-      run("b", { status: "stopped", stop_reason: { kind: "authentication" } }),
+      run("b", { status: "stopped", stop_reason: { kind: "engine_fault", fault_id: "f1" } }),
       run("c", { status: "stopped", stop_reason: { kind: "person" } }),
       run("d", { status: "running" }),
       run("e", { status: "finished", receipt: "abc" }),

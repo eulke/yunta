@@ -255,14 +255,8 @@ pub fn attempt_summary(failure: &yunta_protocol::views::NodeFailureView) -> Stri
 pub fn stop_summary(reason: Option<&StopReason>) -> String {
     match reason {
         Some(StopReason::Person) => "Stopped by request".into(),
-        Some(StopReason::Authentication) => {
-            "Authentication failed. Check credentials on the execution host before resuming.".into()
-        }
         Some(StopReason::ProviderLimit { .. }) => {
             "Provider limit reached. Wait for capacity before resuming.".into()
-        }
-        Some(StopReason::QuotaExhausted) => {
-            "Quota exhausted. Check the provider allowance before resuming.".into()
         }
         Some(StopReason::EngineFault { fault_id }) => {
             format!("Engine fault {fault_id}. Check the daemon before resuming.")
@@ -274,7 +268,6 @@ pub fn stop_summary(reason: Option<&StopReason>) -> String {
                 CapKind::SessionTokens => "session tokens",
                 CapKind::WallTime => "elapsed time",
                 CapKind::Visits => "node visits",
-                CapKind::Depth => "workflow depth",
                 CapKind::Memory => "memory",
                 CapKind::Processes => "processes",
                 CapKind::Disk => "disk space",

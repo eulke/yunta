@@ -32,14 +32,14 @@ mod unix_cross_surface_parity {
     use yunta::SocketRpcTransport;
     use yunta_client::socket::{connect_local_daemon_with_handoff, LocalDaemonConnectOptions};
     use yunta_domain::document::Part;
-    use yunta_domain::event::{Event, EventBody, Surface};
+    use yunta_domain::event::{Event, EventBody, RunStatus, Surface};
     use yunta_domain::id::{DecisionId, OptionId, RunId, Timestamp};
     use yunta_engine::engine::{Clock, Engine};
     use yunta_forge::port::{InMemoryForge, PullRequestState};
     use yunta_mcp::McpServer;
     use yunta_protocol::methods::{
-        DecisionNoteParams, DecisionResolveParams, ProjectInitParams, Role, RunActionParams,
-        RunRequest, TokenCreateParams, TokenPurpose,
+        DecisionNoteParams, DecisionResolveParams, DecisionResolveResult, ProjectInitParams, Role,
+        RunActionParams, RunRequest, TokenCreateParams, TokenPurpose,
     };
     use yunta_protocol::views::{
         ExpectedRevision, PreflightIssueKind, PreflightReport, ProjectInitView, RunView,
@@ -132,8 +132,18 @@ nodes:
         }
 
         let forge = Arc::new(InMemoryForge::new());
-        let engine =
-            Arc::new(Engine::open(proj, person, data, forge.clone(), fixed_clock(), true).unwrap());
+        let engine = Arc::new(
+            Engine::open(
+                proj,
+                person,
+                data,
+                forge.clone(),
+                fixed_clock(),
+                true,
+                yunta_testkit::host::host_paths(root.join("home")),
+            )
+            .unwrap(),
+        );
         engine.set_provider_factory(
             yunta_testkit::agent_double::ProtocolTestProvider::auto_fulfill_factory(),
         );
@@ -176,6 +186,31 @@ nodes:
         let step = app.handle_key(KeyEvent::plain(code), false);
         assert!(step.handled, "key {code:?} ignored on {:?}", app.screen);
         pump_tui_effects(app, tx, step.effects).await;
+    }
+
+    /// Reads the TUI's open run again, as a live TUI does on each push, until `settled` holds of
+    /// it. The TUI's start, like a decision's answer, answers before the daemon drives the run on.
+    async fn refresh_tui_run_until(
+        app: &mut TuiApp,
+        tx: &SocketRpcTransport,
+        what: &str,
+        settled: impl Fn(&RunView) -> bool,
+    ) {
+        let run_id = app.active_run.as_ref().expect("an open run").id.clone();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while app.active_run.as_ref().is_none_or(|run| !settled(run)) {
+                pump_tui_effects(
+                    app,
+                    tx,
+                    vec![Effect::GetRun {
+                        run_id: run_id.clone(),
+                    }],
+                )
+                .await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
     }
 
     async fn send_http(addr: SocketAddr, raw_req: &str) -> (u16, String, Vec<u8>) {
@@ -270,7 +305,7 @@ nodes:
         .await;
         assert_eq!(decide.exit_code, 0, "stderr: {}", decide.stderr);
         let after_go: Value = serde_json::from_str(&decide.stdout).unwrap();
-        let pr_num = after_go["pull_request"]["number"].as_u64().unwrap();
+        let pr_num = after_go["run"]["pull_request"]["number"].as_u64().unwrap();
         fix.forge
             .set_state(pr_num, PullRequestState::Approved)
             .unwrap();
@@ -420,7 +455,7 @@ nodes:
         )
         .await;
         assert_eq!(resolved["result"]["isError"], Value::Bool(false));
-        let pr_num = resolved["result"]["structuredContent"]["pull_request"]["number"]
+        let pr_num = resolved["result"]["structuredContent"]["run"]["pull_request"]["number"]
             .as_u64()
             .unwrap();
         fix.forge
@@ -483,6 +518,10 @@ nodes:
         send_tui_key(&mut app, &tx, KeyCode::Enter).await;
         assert_eq!(app.screen, ScreenId::RunMap);
         let run_id = app.active_run.as_ref().unwrap().id.clone();
+        refresh_tui_run_until(&mut app, &tx, "the plan gate to open", |run| {
+            run.decisions.iter().any(|decision| decision.open)
+        })
+        .await;
 
         send_tui_key(&mut app, &tx, KeyCode::Char('d')).await;
         assert_eq!(app.screen, ScreenId::PlanReview);
@@ -508,24 +547,13 @@ nodes:
 
         // The decision response acknowledges the durable answer. Delivery
         // follows on the driver, observed through the same refresh as a live TUI.
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            while app
-                .active_run
-                .as_ref()
-                .is_none_or(|run| run.pull_request.is_none())
-            {
-                pump_tui_effects(
-                    &mut app,
-                    &tx,
-                    vec![Effect::GetRun {
-                        run_id: run_id.clone(),
-                    }],
-                )
-                .await;
-            }
-        })
-        .await
-        .expect("delivery after decision acknowledgement");
+        refresh_tui_run_until(
+            &mut app,
+            &tx,
+            "delivery after decision acknowledgement",
+            |run| run.pull_request.is_some(),
+        )
+        .await;
         let pr_num = app
             .active_run
             .as_ref()
@@ -629,7 +657,7 @@ nodes:
             }),
         )
         .await;
-        let pr_num = after_go["pull_request"]["number"].as_u64().unwrap();
+        let pr_num = after_go["run"]["pull_request"]["number"].as_u64().unwrap();
         fix.forge
             .set_state(pr_num, PullRequestState::Approved)
             .unwrap();
@@ -702,7 +730,7 @@ nodes:
             .await
             .unwrap();
         let after_go: RunView = client
-            .call(
+            .call::<_, DecisionResolveResult>(
                 "decision.resolve",
                 &DecisionResolveParams {
                     run_id: run_id.clone(),
@@ -715,7 +743,8 @@ nodes:
                 },
             )
             .await
-            .unwrap();
+            .unwrap()
+            .run;
         let pr_num = after_go.pull_request.as_ref().unwrap().number;
         fix.forge
             .set_state(pr_num, PullRequestState::Approved)
@@ -862,10 +891,13 @@ nodes:
                 forge,
                 fixed_clock(),
                 true,
+                yunta_sandbox::host_paths::HostPaths {
+                    path_var: format!("{}:/usr/bin:/bin", fake_bin_dir.display()),
+                    ..yunta_testkit::host::host_paths(root.join("home"))
+                },
             )
             .unwrap(),
         );
-        engine.set_provider_search_path(fake_bin_dir.to_string_lossy().to_string());
         engine.set_provider_factory(
             yunta_testkit::agent_double::ProtocolTestProvider::auto_fulfill_with_resolved_model_factory(
                 RESOLVED_AUTO_MODEL,
@@ -885,7 +917,7 @@ nodes:
 
     fn assert_project_not_initialized_report(surface: &str, report: &PreflightReport) {
         assert!(
-            !report.ok && !report.project_initialized,
+            !report.ok() && !report.project_initialized,
             "{surface}: expected blocked uninitialized preflight report, got {report:?}"
         );
         assert!(
@@ -1008,7 +1040,7 @@ nodes:
             assert_eq!(
                 init_view.detected_providers,
                 vec!["claude".to_string()],
-                "init_project must probe engine.provider_search_path rather than ambient PATH"
+                "init_project must probe the PATH the engine was opened with rather than the test process's"
             );
 
             let started =
@@ -1132,7 +1164,7 @@ nodes:
             assert!(app.lifecycle_confirm.is_some());
             send_tui_key(&mut app, &tx, KeyCode::Enter).await;
             assert!(
-                app.start_form.preflight.as_ref().is_some_and(|p| p.ok),
+                app.start_form.preflight.as_ref().is_some_and(|p| p.ok()),
                 "TUI preflight must turn ok after InitProject"
             );
 
@@ -1144,6 +1176,10 @@ nodes:
             send_tui_key(&mut app, &tx, KeyCode::Enter).await;
             assert_eq!(app.screen, ScreenId::RunMap);
             let run_id = app.active_run.as_ref().unwrap().id.clone();
+            refresh_tui_run_until(&mut app, &tx, "the run to settle", |run| {
+                run.status != RunStatus::Running
+            })
+            .await;
             let events = tui_fix.engine.events_for_run(&run_id).unwrap();
             assert_auto_model_run_artifacts("tui", &tui_fix, &run_id, &events);
             events

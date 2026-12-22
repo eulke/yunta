@@ -105,8 +105,18 @@ nodes:
         }
 
         let forge = Arc::new(InMemoryForge::new());
-        let engine =
-            Arc::new(Engine::open(proj.clone(), person, data, forge, fixed_clock(), true).unwrap());
+        let engine = Arc::new(
+            Engine::open(
+                proj.clone(),
+                person,
+                data,
+                forge,
+                fixed_clock(),
+                true,
+                yunta_testkit::host::host_paths(root.join("home")),
+            )
+            .unwrap(),
+        );
         let dispatcher =
             Arc::new(Dispatcher::new(engine.clone(), sock.clone(), "alice".to_string()).unwrap());
         let daemon = LocalDaemon::bind(sock, dispatcher).await.unwrap();

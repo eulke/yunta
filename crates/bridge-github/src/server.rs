@@ -1475,10 +1475,12 @@ mod tests {
     fn stopped_and_resumed_events_only_notify_the_current_state() {
         use yunta_domain::event::StopReason;
         let mut run = make_github_run_view(&RunId::example(), RunStatus::Stopped, 42);
-        run.stop_reason = Some(StopReason::Authentication);
+        run.stop_reason = Some(StopReason::EngineFault {
+            fault_id: "f1".into(),
+        });
         run.request = Some("private request".into());
         let text = crate::status_message(&run, "run_stopped").unwrap();
-        assert!(text.contains("authentication") && !text.contains("private request"));
+        assert!(text.contains("engine fault") && !text.contains("private request"));
         run.stop_reason = Some(StopReason::Person);
         assert_eq!(crate::status_message(&run, "run_stopped"), None);
         run.status = RunStatus::Running;
@@ -1579,7 +1581,7 @@ mod tests {
                                 "jsonrpc": "2.0",
                                 "id": id,
                                 "result": {
-                                    "protocol_version": 1,
+                                    "protocol_version": yunta_protocol::methods::PROTOCOL_VERSION,
                                     "server_version": "0.1.0",
                                     "capabilities": [],
                                     "actor_id": "gh-test",

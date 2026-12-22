@@ -589,7 +589,7 @@ mod tests {
     fn checkpoint_roundtrip_preserves_commits_tracked_diffs_and_excludes_warm_paths() {
         let tmp = tempfile::tempdir().unwrap();
         let scratch = tmp.path().join("git-scratch");
-        let git = HermeticGit::new(scratch).unwrap();
+        let git = HermeticGit::new(scratch, &yunta_testkit::host::path_var()).unwrap();
 
         let src_repo = tmp.path().join("src");
         std::fs::create_dir_all(&src_repo).unwrap();

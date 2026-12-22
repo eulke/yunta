@@ -6,7 +6,14 @@ import { ErrorBanner, LoadingSkeleton, MaintenanceNotice } from "../../component
 import { Button, EvidenceDrawer, TonePill } from "../../components/ui";
 import { splitNumberedLines } from "../../lib/diff";
 import { decisionDraftStore, useDecisionDraft } from "../../lib/drafts";
-import { formatLinesParam, parseLinesParam, partKey, shortRunId } from "../../lib/format";
+import {
+  formatAppliedRunner,
+  formatLinesParam,
+  formatRecordedOption,
+  parseLinesParam,
+  partKey,
+  shortRunId,
+} from "../../lib/format";
 import { isTypingOrDialogOpen } from "../../lib/ui-helpers";
 import { hasMinimumRole, YuntaRpcError } from "../../protocol/client";
 import type { NoteView, Part, Passage } from "../../protocol/generated";
@@ -150,7 +157,17 @@ export function DecisionDeskPage({
   const [mobileShowPlaces, setMobileShowPlaces] = useState(false);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [showProof, setShowProof] = useState(false);
-  const handleConfirmOpenChange = setConfirmOpen;
+  const resetResolve = mutations.resolveDecision.reset;
+  const handleConfirmOpenChange = useCallback(
+    (open: boolean) => {
+      setConfirmOpen(open);
+      if (open) {
+        // A refusal belongs to the confirmation it answered, never to the next one opened.
+        resetResolve();
+      }
+    },
+    [resetResolve],
+  );
   const [selectedBlockKey, setSelectedBlockKey] = useState<string | null>(null);
   const [selectedRange, setSelectedRange] = useState<Passage | null>(() =>
     parseLinesParam(search.lines),
@@ -471,7 +488,8 @@ export function DecisionDeskPage({
     );
   }
 
-  if (decisionQuery.isError || !decision) {
+  // A failed read again (on focus, or after an answer) keeps the decision on screen with the error beside it.
+  if (!decision) {
     return (
       <main className="mx-auto w-full max-w-4xl px-4 py-8">
         <ErrorBanner error={decisionQuery.error} onRetry={() => void decisionQuery.refetch()} />
@@ -492,6 +510,16 @@ export function DecisionDeskPage({
           remainingTokens,
         )
       : null;
+  // What the engine applied when it recorded this page's answer: its rows, never the rows the
+  // decision showed, because `rebind` applies the configuration as it stands when the answer lands.
+  const answered =
+    mutations.resolveDecision.variables?.decision_id === decision.id
+      ? mutations.resolveDecision.data
+      : undefined;
+  const appliedLines = [
+    ...(answered?.rebound ?? []).map(formatAppliedRunner),
+    ...(answered?.granted ? [answered.granted] : []),
+  ];
   const canComment = canApprove && decision.open && decision.kind === "gate";
   const questions = decision.questions?.questions ?? [];
   const missingReq = missingRequiredQuestions(questions, draft.state.questionAnswers);
@@ -674,9 +702,18 @@ export function DecisionDeskPage({
         )}
         {!decision.open && decision.resolved_option && (
           <div role="status" className="mt-2 flex flex-wrap items-center gap-2 text-label">
-            <span className="text-tone-success-fg">
-              Recorded {decision.resolved_option} for {decision.kind} · {decision.id.slice(-6)}
-            </span>
+            {appliedLines.length > 0 ? (
+              appliedLines.map((line) => (
+                <span key={line} className="whitespace-pre-wrap text-tone-success-fg">
+                  {line}
+                </span>
+              ))
+            ) : (
+              <span className="text-tone-success-fg">
+                Recorded {formatRecordedOption(decision.menu, decision.resolved_option)} for{" "}
+                {decision.kind} · {decision.id.slice(-6)}
+              </span>
+            )}
             {nextDecision ? (
               <Link
                 to="/runs/$runId/decisions/$decisionId"
@@ -744,6 +781,12 @@ export function DecisionDeskPage({
             className="min-w-0 flex-1 overflow-y-auto px-4 py-5 md:px-8 md:py-6"
           >
             <div className="mx-auto w-full max-w-[76ch] space-y-5">
+              {decisionQuery.isError ? (
+                <ErrorBanner
+                  error={decisionQuery.error}
+                  onRetry={() => void decisionQuery.refetch()}
+                />
+              ) : null}
               {runQuery.isError ? (
                 <ErrorBanner error={runQuery.error} onRetry={() => void runQuery.refetch()} />
               ) : null}
@@ -876,6 +919,9 @@ export function DecisionDeskPage({
         onJumpToQuestions={() => selectPlace("questions")}
         onJumpToPlace={(id) => selectPlace(id)}
         onConfirmOpenChange={handleConfirmOpenChange}
+        onReadAgain={() =>
+          decisionQuery.refetch().then((read) => (read.isError ? undefined : read.data))
+        }
         onResolve={(option, text) => {
           if (run?.revision === undefined) {
             return;

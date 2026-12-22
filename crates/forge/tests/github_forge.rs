@@ -476,6 +476,7 @@ async fn github_forge_full_lifecycle_etag_retry_checks_and_strict_merge() {
         GitHubForgeConfig::new("eulke", "yunta", "ghp_test_secret")
             .with_api_base_url(&base_url)
             .with_retries(3, 5),
+        reqwest::Client::builder(),
     )
     .unwrap();
 
@@ -544,6 +545,7 @@ async fn github_forge_full_lifecycle_etag_retry_checks_and_strict_merge() {
         GitHubForgeConfig::new("eulke", "yunta", "wrong-token")
             .with_api_base_url(&base_url)
             .with_retries(0, 1),
+        reqwest::Client::builder(),
     )
     .unwrap();
     assert!(matches!(
@@ -575,6 +577,7 @@ async fn multipage_reviews_etag_secondary_403_http_date_and_non_retry_mutations(
         GitHubForgeConfig::new("eulke", "yunta", "ghp_multi")
             .with_api_base_url(&base_url)
             .with_retries(3, 5),
+        reqwest::Client::builder(),
     )
     .unwrap();
 
@@ -706,6 +709,7 @@ async fn github_forge_hardening_redirects_merge_method_cold_sync_draft_paginatio
         GitHubForgeConfig::new("eulke", "yunta", "ghp_hardened_secret")
             .with_api_base_url(&base_url)
             .with_retries(0, 5),
+        reqwest::Client::builder(),
     )
     .unwrap();
 
@@ -730,6 +734,7 @@ async fn github_forge_hardening_redirects_merge_method_cold_sync_draft_paginatio
         GitHubForgeConfig::new("eulke", "yunta", "ghp_hardened_secret")
             .with_api_base_url(&base_url)
             .with_retries(0, 5),
+        reqwest::Client::builder(),
     )
     .unwrap();
     // Base branch mismatch must fail closed before calling PUT /update-branch.

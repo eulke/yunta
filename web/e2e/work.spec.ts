@@ -87,21 +87,22 @@ test("Work confirms each action, checks grant units and preserves the run until 
   });
   await test.step("Reject invalid grants and clear the amount on unit changes", async () => {
     await open(/^Grant cap/);
-    const amount = dialog.getByRole("spinbutton");
-    const cap = dialog.getByRole("combobox");
+    const amount = dialog.getByLabel("Amount to add");
+    const cap = dialog.getByRole("combobox", { name: "Cap" });
     for (const invalid of ["0", "-1", "2.5", "9007199254740991"]) {
       await amount.fill(invalid);
       await expect(dialog.getByRole("button", { name: "Grant cap" })).toBeDisabled();
     }
-    for (const [unit, label] of [
-      ["visits", "visits"],
-      ["wall_time", "seconds"],
-      ["tokens", "weighted tokens"],
+    for (const [unit, value, label] of [
+      ["visits", "37", "37 visits"],
+      ["wall_time", "10m", "10m"],
+      ["memory", "512MiB", "512MiB"],
+      ["tokens", "37", "37 weighted tokens"],
     ] as const) {
       await cap.selectOption(unit);
       await expect(amount).toHaveValue("");
-      await amount.fill("37");
-      await expect(dialog.getByRole("button", { name: `Add 37 ${label}` })).toBeEnabled();
+      await amount.fill(value);
+      await expect(dialog.getByRole("button", { name: `Add ${label}` })).toBeEnabled();
     }
     const next = initial.usage.cap + 37;
     await expect(dialog.getByText(/→/)).toContainText(next.toLocaleString("en-US"));

@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::config::Config;
+use crate::config::{RunConfig, RunnerConfig};
 use crate::document::{
     DocumentKind, FindingLocation, FindingSeverity, PackManifest, PacksLock, Part, Passage,
     Receipt, RejudgmentReceipt, SpecDocument, TasksDocument, TokenTotals,
@@ -58,8 +58,6 @@ pub enum StopReason {
     Person,
     Cap { cap: CapKind },
     ProviderLimit { come_back_at: Timestamp },
-    QuotaExhausted,
-    Authentication,
     EngineFault { fault_id: String },
 }
 
@@ -153,7 +151,8 @@ pub struct Event {
 pub enum FailureRouteOwner {
     /// Workflow `on_failure` (node or `defaults`) must declare a route.
     Workflow,
-    /// Engine owns the transition (workflow does not declare it).
+    /// Engine owns the transition: `check` asks for no route, a route the workflow declares
+    /// still applies, and with none the failure decision opens.
     Engine,
     /// Engine applies built-in recovery/fallback first, then falls back to workflow route.
     EngineThenWorkflow,
@@ -182,6 +181,7 @@ pub enum FailureKind {
     Checkout,
     Interrupted,
     Infra,
+    LaunchRefused,
 }
 
 impl FailureKind {
@@ -205,6 +205,7 @@ impl FailureKind {
             Self::Checkout => "checkout",
             Self::Interrupted => "interrupted",
             Self::Infra => "infra",
+            Self::LaunchRefused => "launch_refused",
         }
     }
 
@@ -228,11 +229,14 @@ impl FailureKind {
             "checkout" => Some(Self::Checkout),
             "interrupted" => Some(Self::Interrupted),
             "infra" => Some(Self::Infra),
+            "launch_refused" => Some(Self::LaunchRefused),
             _ => None,
         }
     }
 
-    /// Declares who owns routing for this failure kind.
+    /// Declares who owns routing for this failure kind. Any step can have its launch refused, so
+    /// `check` asks no workflow to route `launch_refused`; with no route the failure decision
+    /// opens.
     pub fn routed_by(self) -> FailureRouteOwner {
         match self {
             Self::Criteria
@@ -246,9 +250,12 @@ impl FailureKind {
             | Self::Merge
             | Self::Forge => FailureRouteOwner::Workflow,
             Self::Session | Self::Infra => FailureRouteOwner::EngineThenWorkflow,
-            Self::Notes | Self::Contested | Self::Cap | Self::Checkout | Self::Interrupted => {
-                FailureRouteOwner::Engine
-            }
+            Self::Notes
+            | Self::Contested
+            | Self::Cap
+            | Self::Checkout
+            | Self::Interrupted
+            | Self::LaunchRefused => FailureRouteOwner::Engine,
         }
     }
 
@@ -261,7 +268,9 @@ impl FailureKind {
     }
 }
 
-/// Specific cause of a `session` failure.
+/// Specific cause of a `session` failure, from the source that knows it: the CLI's protocol, the
+/// egress proxy, a TLS handshake the daemon makes itself, or the login file. Each cause renders
+/// its message and fix once; the step's failure decision shows them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "cause", rename_all = "snake_case")]
 pub enum SessionFailureCause {
@@ -269,26 +278,161 @@ pub enum SessionFailureCause {
     Silent,
     RefusedAuthentication,
     RefusedModel,
-    RefusedFinal { detail: String },
+    /// The CLI's own words for why it stopped, as it said them, followed by what the egress
+    /// proxy recorded for the provider's hosts. Nothing in the words decides a cause.
+    RefusedFinal {
+        detail: String,
+    },
     Unreachable,
     QuotaExhausted,
     ContextExhausted,
-    Limit { come_back_at: Timestamp },
+    Limit {
+        come_back_at: Timestamp,
+    },
+    /// After the session failed with no cause from the proxy or the CLI's protocol, a TLS
+    /// handshake the daemon made to `host` through the session's exit, with the roots the session
+    /// was given, found its certificate's issuer unknown. `gateway` says how the host was named:
+    /// absent for one of the CLI's public hosts.
+    UntrustedCertificate {
+        host: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gateway: Option<crate::launch::GatewaySource>,
+    },
+    /// The account the person's login file names changed while the session ran: the session
+    /// may replace the file on a token refresh, and a refresh keeps the account. Holds no
+    /// account.
+    LoginAccountChanged {
+        provider: ProviderId,
+    },
 }
 
-/// Resource cap discriminant.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+impl SessionFailureCause {
+    /// What happened, as every screen shows it.
+    #[must_use]
+    pub fn message(&self) -> String {
+        match self {
+            Self::Died => "the provider process exited".to_string(),
+            Self::Silent => "the provider stopped responding".to_string(),
+            Self::RefusedAuthentication => "the provider refused the credential".to_string(),
+            Self::RefusedModel => "the provider refused the model".to_string(),
+            Self::RefusedFinal { detail } => detail.clone(),
+            Self::Unreachable => "the provider could not be reached".to_string(),
+            Self::QuotaExhausted => "the provider account's quota is exhausted".to_string(),
+            Self::ContextExhausted => "the session's context window is exhausted".to_string(),
+            Self::Limit { .. } => "the provider's rate limit was reached".to_string(),
+            Self::UntrustedCertificate { host, .. } => format!(
+                "`{host}` presents a certificate whose issuer the roots the session was given do not hold"
+            ),
+            Self::LoginAccountChanged { provider } => {
+                format!("the account of the `{provider}` login changed while the session ran")
+            }
+        }
+    }
+
+    /// What the person does about it, when the source knows; `None` when only the CLI's words
+    /// say what happened.
+    #[must_use]
+    pub fn fix(&self) -> Option<String> {
+        match self {
+            Self::UntrustedCertificate { .. } => Some(
+                "point `network.ca_bundle` in machine, organization, or person config at a PEM file holding that issuer, then retry"
+                    .to_string(),
+            ),
+            Self::LoginAccountChanged { provider } => Some(format!(
+                "log the `{provider}` CLI in as the account the run should use, then retry; `providers.{provider}.secrets` keeps a session off the login"
+            )),
+            Self::Died
+            | Self::Silent
+            | Self::RefusedAuthentication
+            | Self::RefusedModel
+            | Self::RefusedFinal { .. }
+            | Self::Unreachable
+            | Self::QuotaExhausted
+            | Self::ContextExhausted
+            | Self::Limit { .. } => None,
+        }
+    }
+}
+
+/// A limit that stops a node when the node reaches it. Each variant's amount, in a failure and
+/// in a grant, is in the unit named here; a person writes and reads it in the cap's
+/// `grant::Notation` instead.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum CapKind {
+    /// The run's weighted token budget.
     Tokens,
-    /// A per-session allowance, including a tighter ceiling supplied by the node.
+    /// A per-session allowance of weighted tokens, including a tighter ceiling supplied by the
+    /// node.
     SessionTokens,
+    /// Milliseconds a node's turns or its session's process may run.
     WallTime,
+    /// Node visits the run makes.
     Visits,
-    Depth,
+    /// Bytes of memory a session's process may hold.
     Memory,
+    /// Processes a session's process tree may hold.
     Processes,
+    /// Bytes the working tree may hold when a session closes.
     Disk,
+}
+
+impl CapKind {
+    /// Whether the cap is the run's alone, so a grant of it never names a node: the token
+    /// budget is shared by every node, and a node's own allowance is `session_tokens`.
+    #[must_use]
+    pub const fn belongs_to_run(self) -> bool {
+        matches!(self, Self::Tokens)
+    }
+
+    /// Every cap, in declaration order.
+    pub const ALL: [Self; 7] = [
+        Self::Tokens,
+        Self::SessionTokens,
+        Self::WallTime,
+        Self::Visits,
+        Self::Memory,
+        Self::Processes,
+        Self::Disk,
+    ];
+
+    /// The cap's name as events, parameters and the command line spell it.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Tokens => "tokens",
+            Self::SessionTokens => "session_tokens",
+            Self::WallTime => "wall_time",
+            Self::Visits => "visits",
+            Self::Memory => "memory",
+            Self::Processes => "processes",
+            Self::Disk => "disk",
+        }
+    }
+}
+
+impl std::fmt::Display for CapKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for CapKind {
+    type Err = String;
+
+    /// Reads a cap by its name, taking `-` for `_` (`wall-time` is `wall_time`).
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let name = raw.trim().to_ascii_lowercase().replace('-', "_");
+        Self::ALL
+            .into_iter()
+            .find(|cap| cap.as_str() == name)
+            .ok_or_else(|| {
+                let names: Vec<&str> = Self::ALL.iter().map(|cap| cap.as_str()).collect();
+                format!("unknown cap `{raw}`; expected one of {}", names.join(", "))
+            })
+    }
 }
 
 /// Structured note identity referenced by `notes` failures and `note_answered`.
@@ -335,7 +479,6 @@ pub enum Failure {
     },
     Command {
         exit_code: Option<i32>,
-        rule: Option<String>,
         output: Option<Digest>,
     },
     Merge {
@@ -372,6 +515,14 @@ pub enum Failure {
         detail: String,
         retries: u32,
     },
+    /// A launch of the step was refused before any process started: a configuration layer,
+    /// the trust store, a secret or the provider stopped it. The same for every launch kind (a
+    /// session, a command, a check, a proof, an environment seed), and not something the step
+    /// did, so a route for `session` or `command` never takes it. A person repairs each issue
+    /// and retries; the fallback runners are not tried, because the cause is this machine's.
+    LaunchRefused {
+        issues: Vec<crate::launch::LaunchIssue>,
+    },
 }
 
 impl Failure {
@@ -395,7 +546,30 @@ impl Failure {
             Self::Checkout { .. } => FailureKind::Checkout,
             Self::Interrupted { .. } => FailureKind::Interrupted,
             Self::Infra { .. } => FailureKind::Infra,
+            Self::LaunchRefused { .. } => FailureKind::LaunchRefused,
         }
+    }
+
+    /// Whether a workflow's `on_failure` may take this failure, under its own key or `*`. A
+    /// session the provider account refused, its quota exhausted or its credential refused,
+    /// once every runner of the chain was tried, never takes a route or an automatic retry: the
+    /// cause is the account's, not the step's, and a retry meets the same refusal. Its failure
+    /// decision opens, where a person can apply another runner.
+    ///
+    /// A refused launch does take a route, because a workflow may send it to another node. An
+    /// automatic retry of one is bounded by the route's count. When the refusal came before the
+    /// step's own process, a session or a command, started, the retry starts none and meets the
+    /// same refusal; when a check that closes a session was refused, the retry runs that
+    /// session again before it meets the refusal.
+    #[must_use]
+    pub fn takes_workflow_route(&self) -> bool {
+        !matches!(
+            self,
+            Self::Session {
+                cause: SessionFailureCause::QuotaExhausted
+                    | SessionFailureCause::RefusedAuthentication
+            }
+        )
     }
 }
 
@@ -636,7 +810,7 @@ pub enum EventBody {
         project: ProjectId,
         workflow: WorkflowName,
         workflow_digest: Digest,
-        config: Box<Config>,
+        config: Box<RunConfig>,
         base_sha: String,
         #[serde(default)]
         inputs: BTreeMap<String, String>,
@@ -665,6 +839,15 @@ pub enum EventBody {
         /// Content digest of the originating pack directory captured at run creation.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         workflow_pack_digest: Option<Digest>,
+        /// Content digest of the project `.yunta/config.yaml` bytes the run started with (empty
+        /// when absent or skipped on an unsafe implicit root). Each launch resolves its host
+        /// config from this file and the live trusted layers, never from the live project file.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_config_blob: Option<Digest>,
+        /// Whether a remote caller started the run. Such a run never reads the person
+        /// configuration layer, neither at start nor at any later launch.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        remote_caller: bool,
     },
     /// The new run checks a correction to a stopped run in this project.
     RunCorrectionLinked {
@@ -685,6 +868,16 @@ pub enum EventBody {
     GrantRecorded {
         cap: CapKind,
         amount: u64,
+        /// The node whose cap rises. Absent for a grant to the whole run.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        node: Option<NodePath>,
+    },
+    /// A person applied, from a failure decision, the definition their configuration now gives
+    /// a runner. Later sessions of that runner launch with `config`. Not a refresh of the run's
+    /// configuration: nothing else of the run changes.
+    RunnerRebound {
+        runner: RunnerName,
+        config: RunnerConfig,
     },
     NodeStarted {
         node: NodePath,
@@ -764,9 +957,8 @@ pub enum EventBody {
         /// Runner name that opened this session when known.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         runner_name: Option<crate::id::RunnerName>,
-        /// Active provider gateway label (`"<id> (<origin>, <access>)"`) when routed through a gateway.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        gateway: Option<String>,
+        /// How the CLI was launched: the host config in force, which a run never freezes.
+        launch: crate::launch::SessionLaunch,
     },
     /// Concrete model identifier resolved asynchronously by a provider after session open.
     SessionModelResolved {
@@ -1159,6 +1351,7 @@ impl EventBody {
             Self::RunFinished { .. } => "run_finished",
             Self::RunClosed => "run_closed",
             Self::GrantRecorded { .. } => "grant_recorded",
+            Self::RunnerRebound { .. } => "runner_rebound",
             Self::NodeStarted { .. } => "node_started",
             Self::NodeFinished { .. } => "node_finished",
             Self::NodeFailed { .. } => "node_failed",
@@ -1288,6 +1481,36 @@ impl EventBody {
                 title: title.clone(),
             }),
             _ => None,
+        }
+    }
+
+    /// Takes out of this event what a remote reader may not see of a launch: an origin a host
+    /// command printed, the paths, command output and source detail of an issue that stopped
+    /// it, and the gateway host a host command printed that a session's certificate cause names.
+    /// The issue keeps the code, message and fix written for a remote reader.
+    pub fn redact_launch_for_remote(&mut self) {
+        match self {
+            Self::SessionOpened { launch, .. } => *launch = launch.redacted_for_remote(),
+            Self::NodeFailed {
+                failure: Failure::LaunchRefused { issues },
+                ..
+            } => {
+                for issue in issues {
+                    *issue = issue.redacted_for_remote();
+                }
+            }
+            Self::NodeFailed {
+                failure:
+                    Failure::Session {
+                        cause:
+                            SessionFailureCause::UntrustedCertificate {
+                                host,
+                                gateway: Some(crate::launch::GatewaySource::Dynamic),
+                            },
+                    },
+                ..
+            } => *host = crate::launch::REDACTED_ORIGIN.to_string(),
+            _ => {}
         }
     }
 }
@@ -1425,6 +1648,47 @@ pub fn public_schemas() -> Vec<(&'static str, serde_json::Value)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A session's certificate cause names the host to this machine's readers; a remote reader
+    /// sees the host only when the configuration shows it (a literal or built-in gateway, or a
+    /// CLI's public host), never one a host command printed.
+    #[test]
+    fn a_remote_reader_sees_no_certificate_host_a_host_command_printed() {
+        use crate::launch::GatewaySource;
+
+        for (gateway, visible) in [
+            (None, true),
+            (Some(GatewaySource::Literal), true),
+            (Some(GatewaySource::Builtin), true),
+            (Some(GatewaySource::Dynamic), false),
+        ] {
+            let mut body = EventBody::NodeFailed {
+                node: NodePath::parse("work").unwrap(),
+                visit: 1,
+                failure: Failure::Session {
+                    cause: SessionFailureCause::UntrustedCertificate {
+                        host: "gw.corp.internal".to_string(),
+                        gateway,
+                    },
+                },
+                retry_at: None,
+            };
+            body.redact_launch_for_remote();
+            let EventBody::NodeFailed {
+                failure: Failure::Session { cause },
+                ..
+            } = body
+            else {
+                panic!("the event keeps its kind");
+            };
+            assert_eq!(
+                cause.message().contains("gw.corp.internal"),
+                visible,
+                "{gateway:?}"
+            );
+            assert!(cause.fix().unwrap().contains("network.ca_bundle"));
+        }
+    }
 
     #[test]
     fn failure_kind_routing_ownership_covers_all_variants() {

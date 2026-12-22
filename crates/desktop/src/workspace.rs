@@ -24,15 +24,18 @@ use yunta_domain::knowledge::KnowledgeSourceSpec;
 use yunta_domain::learning::LearningProposal;
 use yunta_domain::metrics::MetricsSummaryView;
 use yunta_protocol::error::ProtocolError;
-use yunta_protocol::methods::{KnowledgeSearchHit, MergeQueueStatusView, Method, Role};
-use yunta_protocol::views::{
-    ConfigSourceView, DaemonStatusView, DecisionSummaryView, DecisionView, InputCheckError,
-    MigrationDomain, MigrationPlanView, MigrationRisk, MigrationSeverity, NoteDestination,
-    PackSummary, PendingMigrationView, PreflightIssueKind, PreflightReport, ProjectInitView,
-    ProviderModelCatalogView, ProviderStatusView, RunView, SubscriptionEvent, VoiceCursor,
-    VoiceMessage, WorkflowCheckView, WorkflowDiagnosticView, WorkflowInputView, WorkflowPlace,
-    WorkflowSourceView, WorkflowSummaryView,
+use yunta_protocol::methods::{
+    KnowledgeSearchHit, MergeQueueStatusView, Method, ProviderProbeResult, Role, RunRequest,
 };
+use yunta_protocol::views::{
+    ConfigSourceView, DaemonStatusView, DecisionSummaryView, DecisionView, GrantProposalView,
+    MigrationDomain, MigrationPlanView, MigrationRisk, MigrationSeverity, NoteDestination,
+    PackSummary, PendingMigrationView, PreflightIssue, PreflightIssueKind, PreflightReport,
+    ProjectInitView, ProviderModelCatalogView, ProviderStatusView, RemediationAction, RunView,
+    SubscriptionEvent, VoiceCursor, VoiceMessage, WorkflowCheckView, WorkflowDiagnosticView,
+    WorkflowInputView, WorkflowPlace, WorkflowSourceView, WorkflowSummaryView,
+};
+use yunta_render::plan::option_label;
 
 use crate::actions::PRIMARY_MOD_LABEL;
 use crate::geometry::{
@@ -1010,6 +1013,13 @@ pub struct ArmedConfirmation {
     pub run_id: RunId,
     pub decision_id: DecisionId,
     pub option: OptionId,
+    /// The engine's words for the option, which the sheet says in place of its id.
+    pub label: Option<String>,
+    /// What a `grant` option proposes; the amount field starts with its amount.
+    pub grant: Option<GrantProposalView>,
+    /// The engine's words when it refused this confirmation once sent. Not a gate of this
+    /// screen: those are [`ConfirmationBlockReason`].
+    pub refusal: Option<String>,
     pub source_window: WindowOrigin,
     pub review_rev: u64,
     pub expected_run_revision: Option<u64>,
@@ -1030,6 +1040,16 @@ pub struct ArmedConfirmation {
     pub total_questions: usize,
     pub adjustment_text: String,
     pub submitting: bool,
+}
+
+/// An option a person pressed while the decision withheld it, waiting for the decision to be
+/// read again: the fresh decision opens its confirmation in `source_window` if it offers it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AskedOption {
+    pub run_id: RunId,
+    pub decision_id: DecisionId,
+    pub option: OptionId,
+    pub source_window: WindowOrigin,
 }
 
 /// Armed Layer 2 confirmation waiting for explicit signed submission before `migration.apply`.
@@ -1077,7 +1097,6 @@ pub(crate) fn role_label(role: Role) -> &'static str {
 /// Exact reason why a Layer 2 confirmation submission was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfirmationBlockReason {
-    InvalidGrantAmount,
     NotArmed,
     ReadOnlyAccess,
     DecisionClosed,
@@ -1101,7 +1120,6 @@ impl ConfirmationBlockReason {
             Self::NotArmed => "No decision option is armed.",
             Self::ReadOnlyAccess => "Read-only role: signing decisions is disabled.",
             Self::DecisionClosed => "Decision has already been resolved or closed.",
-            Self::InvalidGrantAmount => "Enter a positive whole amount to add to this run.",
             Self::OptionNotOffered => "Selected option is not offered on this decision menu.",
             Self::FocusOutsideDialog => {
                 "Click inside the confirmation dialog before pressing Cmd/Ctrl+Enter."
@@ -1122,11 +1140,65 @@ impl ConfirmationBlockReason {
     }
 }
 
+/// A field of the Start Run form: the one an input issue names, and the one the focus goes to
+/// when a refused start names it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum StartField {
+    /// The request text, which a request-bound input reads.
+    Request,
+    Input(String),
+}
+
+/// What the Start Run form holds on one daemon while the app runs: closing the form,
+/// switching workflow, or switching daemon and back shows it again. Not the form's report,
+/// which answers the active daemon's draft only.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StartDraft {
+    /// The workflow name as the person typed or picked it; empty means the first workflow.
+    pub workflow: String,
+    /// The request text, one text across workflows: as typed while the person is on its field,
+    /// trimmed once they leave it.
+    pub request: String,
+    /// The text of each input, by workflow, then by input: as typed while the person is on its
+    /// field, and once they leave it what [`WorkflowInputView::held`] makes of it, so an input
+    /// emptied or set to its default holds nothing and shows its default.
+    pub inputs: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+/// The draft of a daemon the form has held nothing for.
+static EMPTY_START_DRAFT: StartDraft = StartDraft {
+    workflow: String::new(),
+    request: String::new(),
+    inputs: BTreeMap::new(),
+};
+
 /// Subtle transient banner shown inside the status strip without stealing focus.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusNotice {
     pub message: String,
     pub is_error: bool,
+}
+
+/// What the place of one decision says about it, above its buttons in whichever window holds
+/// the decision, the main one or a torn-off one. Not [`StatusNotice`]: a notice is about no
+/// decision and shows in the main window's status bar, out of sight of a person reading a
+/// torn-off decision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecisionMessage {
+    pub decision_id: DecisionId,
+    pub words: DecisionWords,
+}
+
+/// The words of a [`DecisionMessage`]. Each line shows whole on its own row: a `rebind` that
+/// applies a chain of runners says every one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DecisionWords {
+    /// What the engine did with an answer: each runner it applied and what it granted, or that
+    /// it signed the answer when it applied neither.
+    Said(Vec<String>),
+    /// Why what the person asked for did not happen: the reason a withheld option gives, or the
+    /// engine's words when it refused an answer whose confirmation is no longer open.
+    Refused(String),
 }
 
 /// Group classification inside the `Cmd+K` Raycast-style palette.
@@ -1225,14 +1297,22 @@ pub struct DesktopStore {
     pub maintenance_reason: Option<String>,
     pub migration_plan: Option<MigrationPlanView>,
     pub migration_plan_error: Option<String>,
+    /// The Start Run form's last report: a preflight's, or the one a refused start carried.
     pub start_preflight: Option<PreflightReport>,
-    pub start_run_workflow: String,
-    pub start_run_request: String,
-    pub start_run_inputs: BTreeMap<String, String>,
-    pub start_run_inputs_workflow: String,
+    /// What the Start Run form holds, by daemon id; [`Self::start_draft`] reads the active
+    /// daemon's.
+    pub start_drafts: BTreeMap<String, StartDraft>,
+    /// What the last `run.preflight` carried, which [`Self::start_preflight`] answers.
+    pub start_run_asked: Option<RunRequest>,
+    /// The field the focus goes to, with a count that grows each time one is asked for, so a
+    /// window moves the focus once per ask. A daemon switch keeps it: a count that started
+    /// again could equal the one a window last applied, and that window would move nothing.
+    pub start_run_focus: Option<(u64, StartField)>,
     pub start_run_optional_inputs_expanded: bool,
     pub start_run_preflight_loading: bool,
-    pub start_run_submitting: bool,
+    /// The daemons, by id, a `run.start` of the form waits on. Kept across daemon switches: the
+    /// form of each holds still until its answer lands, wherever the person is when it does.
+    pub start_runs_in_flight: BTreeSet<String>,
     pub start_run_error: Option<ProtocolError>,
     pub init_preview: Option<ProjectInitView>,
     pub init_preview_loading: bool,
@@ -1277,6 +1357,8 @@ pub struct DesktopStore {
     pub torn_off_tabs: BTreeMap<u64, TornOffTab>,
     pub review_rev: u64,
     pub armed_confirmation: Option<ArmedConfirmation>,
+    pub asked_withheld: Option<AskedOption>,
+    pub decision_message: Option<DecisionMessage>,
     pub armed_migration_confirmation: Option<ArmedMigrationConfirmation>,
 
     pub plan_review_ui: PlanReviewUiState,
@@ -1304,8 +1386,20 @@ pub struct DesktopStore {
     pub global_packs: Vec<PackSummary>,
     pub providers: Vec<ProviderStatusView>,
     pub provider_models: Vec<ProviderModelCatalogView>,
+    /// The last probe asked for each provider, painted on its card in the Providers view.
+    pub provider_probes: BTreeMap<String, ProviderProbe>,
     pub work_subtab: WorkSubtab,
     pub work_status_filter: Option<RunStatus>,
+}
+
+/// Where the probe of one provider stands in the Providers view.
+///
+/// Not the provider's status: the status lists what stops a launch; the probe also proves each step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProviderProbe {
+    Running,
+    Answered(Box<ProviderProbeResult>),
+    Failed(String),
 }
 
 impl DesktopStore {
@@ -1350,13 +1444,12 @@ impl DesktopStore {
             migration_plan: None,
             migration_plan_error: None,
             start_preflight: None,
-            start_run_workflow: String::new(),
-            start_run_request: String::new(),
-            start_run_inputs: BTreeMap::new(),
-            start_run_inputs_workflow: String::new(),
+            start_drafts: BTreeMap::new(),
+            start_run_asked: None,
+            start_run_focus: None,
             start_run_optional_inputs_expanded: false,
             start_run_preflight_loading: false,
-            start_run_submitting: false,
+            start_runs_in_flight: BTreeSet::new(),
             start_run_error: None,
             init_preview: None,
             init_preview_loading: false,
@@ -1400,6 +1493,8 @@ impl DesktopStore {
             torn_off_tabs: BTreeMap::new(),
             review_rev: 1,
             armed_confirmation: None,
+            asked_withheld: None,
+            decision_message: None,
             armed_migration_confirmation: None,
             plan_review_ui: PlanReviewUiState::default(),
             pending_plan_jump: None,
@@ -1426,6 +1521,7 @@ impl DesktopStore {
             global_packs: Vec::new(),
             providers: Vec::new(),
             provider_models: Vec::new(),
+            provider_probes: BTreeMap::new(),
             work_subtab: WorkSubtab::Runs,
             work_status_filter: None,
         };
@@ -1499,7 +1595,7 @@ impl DesktopStore {
         self.maintenance_reason = None;
         self.migration_plan = Some(data.migration_plan);
         self.migration_plan_error = None;
-        self.start_run_workflow = self
+        self.start_draft_mut().workflow = self
             .workflows
             .first()
             .map(|w| w.name.clone())
@@ -1578,7 +1674,7 @@ impl DesktopStore {
     /// Resolves the workflow name targeted by the Start Run preflight and launch form.
     #[must_use]
     pub fn effective_start_workflow(&self) -> String {
-        let trimmed = self.start_run_workflow.trim();
+        let trimmed = self.start_draft().workflow.trim();
         if !trimmed.is_empty() {
             return trimmed.to_string();
         }
@@ -1588,66 +1684,270 @@ impl DesktopStore {
             .unwrap_or_default()
     }
 
-    /// Centralizes every `start_preflight = Some(report)` update, resetting workflow-scoped
-    /// custom inputs only when the workflow changes and seeding declared defaults without
-    /// overwriting or pruning existing same-workflow drafts.
-    pub fn apply_start_preflight(&mut self, report: PreflightReport) {
-        if self.start_run_inputs_workflow != report.workflow {
-            self.start_run_inputs.clear();
-            self.start_run_inputs_workflow = report.workflow.clone();
-            self.start_run_optional_inputs_expanded = false;
+    /// The inputs `workflow` declares, as its last report gives them.
+    #[must_use]
+    pub fn start_declared_inputs(&self, workflow: &str) -> &[WorkflowInputView] {
+        self.start_preflight
+            .as_ref()
+            .filter(|report| report.workflow == workflow)
+            .map_or(&[], |report| report.inputs.as_slice())
+    }
+
+    /// What the Start Run form holds on the active daemon.
+    #[must_use]
+    pub fn start_draft(&self) -> &StartDraft {
+        self.start_drafts
+            .get(&self.active_daemon.id)
+            .unwrap_or(&EMPTY_START_DRAFT)
+    }
+
+    pub fn start_draft_mut(&mut self) -> &mut StartDraft {
+        self.start_drafts
+            .entry(self.active_daemon.id.clone())
+            .or_default()
+    }
+
+    /// Whether a `run.start` the form sent on the active daemon waits for its answer. The form
+    /// then holds still: it takes no text, no choice and no workflow switch, and sends no check,
+    /// so the answer that lands is for what the form holds.
+    #[must_use]
+    pub fn start_in_flight(&self) -> bool {
+        self.start_runs_in_flight.contains(&self.active_daemon.id)
+    }
+
+    /// Whether the form takes an edit: the role may start a run, and no start of the form is in
+    /// flight on the active daemon.
+    #[must_use]
+    pub fn start_form_takes_edits(&self) -> bool {
+        self.can_start_run() && !self.start_in_flight()
+    }
+
+    /// The text `input` of `workflow` shows: what the person typed, while they are on the
+    /// field, and once they leave it the text the form holds; else the workflow's default. Not
+    /// read through [`WorkflowInputView::held`]: a field showing that while the person types
+    /// would rewrite itself under their keys.
+    #[must_use]
+    pub fn start_shown<'a>(&'a self, workflow: &str, input: &'a WorkflowInputView) -> &'a str {
+        self.start_draft()
+            .inputs
+            .get(workflow)
+            .and_then(|texts| texts.get(&input.name))
+            .or(input.default.as_ref())
+            .map_or("", String::as_str)
+    }
+
+    /// What the form holds for `text` in `field` of `workflow` once the person leaves it: what
+    /// [`WorkflowInputView::held`] makes of it, and the trimmed text for the request, which has
+    /// no default, or for an input whose default the form does not know.
+    fn start_held_text<'a>(
+        &self,
+        workflow: &str,
+        field: &StartField,
+        text: &'a str,
+    ) -> Option<&'a str> {
+        let declared = match field {
+            StartField::Request => None,
+            StartField::Input(name) => self
+                .start_declared_inputs(workflow)
+                .iter()
+                .find(|inp| &inp.name == name),
+        };
+        match declared {
+            Some(input) => input.held(text),
+            None => Some(text.trim()).filter(|trimmed| !trimmed.is_empty()),
         }
-        if !report.inputs.is_empty() {
-            for inp in &report.inputs {
-                if !inp.is_request {
-                    if let Some(def) = &inp.default {
-                        if !self.start_run_inputs.contains_key(&inp.name) {
-                            self.start_run_inputs.insert(inp.name.clone(), def.clone());
-                        }
-                    }
+    }
+
+    /// The person types into `field` of `workflow`: the draft keeps the text as it stands,
+    /// spaces and all, until the person leaves the field. Nothing while a start is in flight.
+    pub fn type_start_text(&mut self, workflow: &str, field: &StartField, text: String) {
+        if self.start_in_flight() {
+            return;
+        }
+        let draft = self.start_draft_mut();
+        match field {
+            StartField::Request => draft.request = text,
+            StartField::Input(name) => {
+                draft
+                    .inputs
+                    .entry(workflow.to_string())
+                    .or_default()
+                    .insert(name.clone(), text);
+            }
+        }
+    }
+
+    /// The person leaves `field` of `workflow`: the draft keeps what the form holds for its
+    /// text, so a text empty after trimming, or equal to the input's default, holds nothing
+    /// and the field shows its default again. Nothing while a start is in flight.
+    pub fn leave_start_field(&mut self, workflow: &str, field: &StartField) {
+        if self.start_in_flight() {
+            return;
+        }
+        let draft = self.start_draft();
+        let text = match field {
+            StartField::Request => Some(draft.request.as_str()),
+            StartField::Input(name) => draft
+                .inputs
+                .get(workflow)
+                .and_then(|texts| texts.get(name))
+                .map(String::as_str),
+        };
+        let Some(text) = text else {
+            return;
+        };
+        let held = self
+            .start_held_text(workflow, field, text)
+            .map(str::to_string);
+        let draft = self.start_draft_mut();
+        match field {
+            StartField::Request => draft.request = held.unwrap_or_default(),
+            StartField::Input(name) => {
+                let texts = draft.inputs.entry(workflow.to_string()).or_default();
+                match held {
+                    Some(held) => texts.insert(name.clone(), held),
+                    None => texts.remove(name),
+                };
+                if texts.is_empty() {
+                    draft.inputs.remove(workflow);
                 }
             }
         }
-        self.start_preflight = Some(report);
     }
 
-    /// Returns the effective string value for one custom workflow input, falling back to its
-    /// declared default when no user override is stored.
-    #[must_use]
-    pub fn effective_start_input_value<'a>(
-        &'a self,
-        inp: &'a WorkflowInputView,
-    ) -> Option<&'a str> {
-        self.start_run_inputs
-            .get(&inp.name)
-            .map(String::as_str)
-            .or(inp.default.as_deref())
-    }
-
-    /// Validates all declared inputs on the active workflow's preflight report using
-    /// [`WorkflowInputView::check_form_value`].
-    #[must_use]
-    pub fn start_run_input_errors(&self) -> Vec<(String, InputCheckError)> {
-        let active_wf = self.effective_start_workflow();
-        let Some(report) = self
-            .start_preflight
-            .as_ref()
-            .filter(|p| p.workflow == active_wf)
-        else {
-            return Vec::new();
-        };
-        let mut errs = Vec::new();
-        for inp in &report.inputs {
-            let raw = if inp.is_request {
-                Some(self.start_run_request.as_str())
-            } else {
-                self.effective_start_input_value(inp)
-            };
-            if let Err(err) = inp.check_form_value(raw) {
-                errs.push((inp.name.clone(), err));
-            }
+    /// The person leaves every field of the form at once: each text the draft keeps for the
+    /// workflow the form shows becomes what the form holds for it. Not the blur of one field,
+    /// which reaches the daemon the window is on when it lands, so a field left by switching
+    /// daemon gets its blur on the daemon switched to.
+    pub fn leave_start_fields(&mut self) {
+        let workflow = self.effective_start_workflow();
+        let inputs: Vec<String> = self
+            .start_draft()
+            .inputs
+            .get(&workflow)
+            .map(|texts| texts.keys().cloned().collect())
+            .unwrap_or_default();
+        self.leave_start_field(&workflow, &StartField::Request);
+        for input in inputs {
+            self.leave_start_field(&workflow, &StartField::Input(input));
         }
-        errs
+    }
+
+    /// The person picks `value` of the choice `input`: typing it and leaving the field at once.
+    pub fn choose_start_value(&mut self, workflow: &str, input: &str, value: String) {
+        let field = StartField::Input(input.to_string());
+        self.type_start_text(workflow, &field, value);
+        self.leave_start_field(workflow, &field);
+    }
+
+    /// A run of `workflow` started on `daemon`: the request and the inputs of that workflow on
+    /// that daemon are cleared, wherever the person is now; every other draft stays.
+    pub fn clear_started_start_draft(&mut self, daemon: &str, workflow: &str) {
+        if let Some(draft) = self.start_drafts.get_mut(daemon) {
+            draft.request.clear();
+            draft.inputs.remove(workflow);
+        }
+    }
+
+    /// What the form sends for `workflow`, the same in `run.preflight` and `run.start`: the
+    /// request text and each input text, as the form holds them once their fields are left,
+    /// so an edit still being typed reads as leaving its field holds it. An untouched default,
+    /// or a text equal to it, is never in it: the engine applies the default as the workflow
+    /// wrote it.
+    #[must_use]
+    pub fn start_run_request_for(&self, workflow: &str) -> RunRequest {
+        let draft = self.start_draft();
+        RunRequest {
+            workflow: workflow.to_string(),
+            request: self
+                .start_held_text(workflow, &StartField::Request, &draft.request)
+                .map(str::to_string),
+            inputs: draft
+                .inputs
+                .get(workflow)
+                .into_iter()
+                .flatten()
+                .filter_map(|(name, text)| {
+                    let field = StartField::Input(name.clone());
+                    let held = self.start_held_text(workflow, &field, text)?;
+                    Some((name.clone(), held.to_string()))
+                })
+                .collect(),
+            ..RunRequest::default()
+        }
+    }
+
+    /// The report the form paints: its last one, while no `run.preflight` is in flight, for the
+    /// workflow the form shows.
+    #[must_use]
+    pub fn start_settled_report(&self) -> Option<&PreflightReport> {
+        let workflow = self.effective_start_workflow();
+        self.start_preflight
+            .as_ref()
+            .filter(|report| !self.start_run_preflight_loading && report.workflow == workflow)
+    }
+
+    /// The field `issue` names, when it is an input issue for a field of the form: the request
+    /// text for a request-bound input.
+    #[must_use]
+    pub fn start_issue_field(&self, workflow: &str, issue: &PreflightIssue) -> Option<StartField> {
+        let (PreflightIssueKind::InputMissing { input }
+        | PreflightIssueKind::InputInvalid { input, .. }) = &issue.kind
+        else {
+            return None;
+        };
+        let declared = self
+            .start_declared_inputs(workflow)
+            .iter()
+            .find(|inp| &inp.name == input);
+        match declared {
+            Some(inp) if inp.is_request => Some(StartField::Request),
+            Some(_) => Some(StartField::Input(input.clone())),
+            None => (input == "request").then_some(StartField::Request),
+        }
+    }
+
+    /// Whether Start is offered: the form may start a run, nothing is in flight, and the last
+    /// report, which answers what the form holds now, has no issue.
+    #[must_use]
+    pub fn start_offered(&self) -> bool {
+        let workflow = self.effective_start_workflow();
+        self.can_start_run()
+            && !workflow.is_empty()
+            && !self.start_in_flight()
+            && self.start_settled_report().is_some_and(PreflightReport::ok)
+            && self.start_run_asked.as_ref() == Some(&self.start_run_request_for(&workflow))
+    }
+
+    /// Takes `report` as the form's report, a preflight's or a refused start's, so each issue
+    /// paints where it belongs. Returns whether the report asks for the project's
+    /// initialization preview, which an Admin sees beside the issue.
+    pub fn take_start_report(&mut self, report: PreflightReport) -> bool {
+        let needs_init = report.issues.iter().any(|issue| {
+            matches!(issue.kind, PreflightIssueKind::ProjectNotInitialized)
+                || matches!(issue.remediation, Some(RemediationAction::InitProject))
+        });
+        if report.ok() {
+            self.start_run_error = None;
+        }
+        self.start_preflight = Some(report);
+        needs_init && self.is_admin() && self.init_preview.is_none()
+    }
+
+    /// Asks the window to move the focus to the first field an issue of the form's report
+    /// names, as a refused start does.
+    pub fn focus_first_start_issue(&mut self) {
+        let workflow = self.effective_start_workflow();
+        let field = self.start_preflight.as_ref().and_then(|report| {
+            report
+                .issues
+                .iter()
+                .find_map(|issue| self.start_issue_field(&workflow, issue))
+        });
+        if let Some(field) = field {
+            let count = self.start_run_focus.as_ref().map_or(0, |(count, _)| *count);
+            self.start_run_focus = Some((count.wrapping_add(1), field));
+        }
     }
 
     /// Returns any pending advisory `ConfigYaml` migration items targeting `scope`.
@@ -1697,18 +1997,9 @@ impl DesktopStore {
         self.migration_plan = plan;
     }
 
-    /// Clears synthetic maintenance-mode preflight blockers and `migration_required`
-    /// start errors once the daemon returns to Ready mode so open background `Start Run`
-    /// tabs re-validate cleanly instead of displaying stale maintenance prompts.
+    /// Clears a `migration_required` start error once the daemon returns to Ready mode, so an
+    /// open background `Start Run` tab asks again instead of showing a stale maintenance prompt.
     pub fn clear_stale_maintenance_start_state(&mut self) {
-        if self.start_preflight.as_ref().is_some_and(|report| {
-            report
-                .issues
-                .iter()
-                .any(|issue| matches!(issue.kind, PreflightIssueKind::MaintenanceRequired))
-        }) {
-            self.start_preflight = None;
-        }
         if self
             .start_run_error
             .as_ref()
@@ -2153,7 +2444,7 @@ impl DesktopStore {
                     Some(entry) if entry.offered => {}
                     Some(entry) => {
                         return Err(entry.not_offered_reason.clone().unwrap_or_else(|| {
-                            format!("Option `{option}` is not currently offered.")
+                            format!("Option `{}` is not currently offered.", option_label(entry))
                         }));
                     }
                     None => {
@@ -2333,12 +2624,20 @@ impl DesktopStore {
             .unwrap_or(0)
     }
 
-    pub(crate) fn mark_decision_stale(&mut self, decision_id: DecisionId) {
-        let entry = self
+    /// Records that `decision_id` was asked for while its read is in flight: the read that lands
+    /// sees a newer sequence than it started with and reads once more, because what it carries
+    /// may predate the ask. Not a stale mark: the view on display is not known to be old, so
+    /// nothing disarms.
+    pub fn owe_decision_read(&mut self, decision_id: &DecisionId) {
+        let seq = self
             .decision_invalidation_seq
             .entry(decision_id.clone())
             .or_insert(0);
-        *entry = entry.saturating_add(1);
+        *seq = seq.saturating_add(1);
+    }
+
+    pub(crate) fn mark_decision_stale(&mut self, decision_id: DecisionId) {
+        self.owe_decision_read(&decision_id);
         if self.stale_decisions.insert(decision_id.clone()) {
             for session in self.sessions.values_mut() {
                 session.opened_places.remove(&decision_id);
@@ -2725,12 +3024,28 @@ impl DesktopStore {
         }
     }
 
-    /// Applies a loaded full [`DecisionView`].
+    /// Applies a loaded full [`DecisionView`]. A view that changed closes the armed
+    /// confirmation, and the engine's words that refused it outlive it on the decision's place.
+    /// An option the person pressed while the decision withheld it opens its confirmation when
+    /// this view offers it and no other confirmation was open, and says again why when it still
+    /// withholds it.
     pub fn apply_decision_loaded(&mut self, decision: DecisionView) {
+        let asked = self
+            .asked_withheld
+            .take_if(|asked| asked.decision_id == decision.id);
+        let armed_before = self.armed_confirmation.is_some();
         self.stale_decisions.remove(&decision.id);
         if let Some(prev) = self.loaded_decisions.get(&decision.id) {
             if prev != &decision {
+                let refusal = self
+                    .armed_confirmation
+                    .as_ref()
+                    .filter(|arm| arm.decision_id == decision.id)
+                    .and_then(|arm| arm.refusal.clone());
                 self.invalidate_review_arm();
+                if let Some(words) = refusal {
+                    self.say_about_decision(decision.id.clone(), DecisionWords::Refused(words));
+                }
             }
         }
         let is_round_3 = decision.open
@@ -2747,6 +3062,15 @@ impl DesktopStore {
             self.operational_state = OperationalState::Normal;
         }
         self.loaded_decisions.insert(decision.id.clone(), decision);
+        if let Some(asked) = asked.filter(|_| !armed_before) {
+            self.arm_confirmation(
+                asked.run_id,
+                asked.decision_id,
+                asked.option,
+                asked.source_window,
+                Instant::now(),
+            );
+        }
     }
 
     /// Removes a permanently deleted run from all local caches, session tabs, and tear-offs,
@@ -2996,13 +3320,8 @@ impl DesktopStore {
         self.migration_plan = None;
         self.migration_plan_error = None;
         self.start_preflight = None;
-        self.start_run_workflow.clear();
-        self.start_run_request.clear();
-        self.start_run_inputs.clear();
-        self.start_run_inputs_workflow.clear();
-        self.start_run_optional_inputs_expanded = false;
+        self.start_run_asked = None;
         self.start_run_preflight_loading = false;
-        self.start_run_submitting = false;
         self.start_run_error = None;
         self.init_preview = None;
         self.init_preview_loading = false;
@@ -3047,6 +3366,7 @@ impl DesktopStore {
         self.global_packs.clear();
         self.providers.clear();
         self.provider_models.clear();
+        self.provider_probes.clear();
         self.work_status_filter = None;
         self.needs_project_picker = false;
         self.focused_pane = FocusedPane::Center;
@@ -3249,13 +3569,19 @@ impl DesktopStore {
         now: Instant,
     ) {
         if let Err(reason) = self.can_arm_confirmation(&decision_id, &option) {
-            self.status_notice = Some(StatusNotice {
-                message: reason,
-                is_error: true,
-            });
+            self.say_about_decision(decision_id, DecisionWords::Refused(reason));
             return;
         }
+        // What the place said before (a withheld option's reason, a refusal) is answered by the
+        // confirmation the person opens now.
+        self.decision_message
+            .take_if(|message| message.decision_id == decision_id);
         let opened = self.opened_places_for_decision(&run_id, &decision_id);
+        let (label, grant) = self
+            .loaded_decisions
+            .get(&decision_id)
+            .and_then(|dec| dec.menu.iter().find(|m| m.option == option))
+            .map_or((None, None), |m| (m.label.clone(), m.grant.clone()));
 
         let (
             unopened_places,
@@ -3390,6 +3716,7 @@ impl DesktopStore {
             .iter()
             .find(|r| r.id == run_id)
             .map(|r| r.revision);
+        let consequence = label.clone().unwrap_or(consequence);
         let adjustment_text = self
             .sessions
             .get(run_id.as_str())
@@ -3399,12 +3726,16 @@ impl DesktopStore {
                     .get(&(decision_id.clone(), option.clone()))
             })
             .cloned()
+            .or_else(|| grant.as_ref().map(|proposal| proposal.amount.clone()))
             .unwrap_or_default();
         self.armed_migration_confirmation = None;
         self.armed_confirmation = Some(ArmedConfirmation {
             run_id,
             decision_id,
             option,
+            label,
+            grant,
+            refusal: None,
             source_window,
             review_rev: self.review_rev,
             expected_run_revision,
@@ -3428,10 +3759,114 @@ impl DesktopStore {
         });
     }
 
+    /// Records that a person pressed `option`, which `decision_id` withholds, and says why. What
+    /// withholds an option (the configuration `rebind` applies) can change while the decision
+    /// waits and no event says so, so the caller reads the decision again; the fresh decision
+    /// opens the confirmation if it offers the option. Returns whether to read it again.
+    pub fn ask_withheld_option(
+        &mut self,
+        run_id: RunId,
+        decision_id: DecisionId,
+        option: OptionId,
+        source_window: WindowOrigin,
+    ) -> bool {
+        if let Err(reason) = self.can_arm_confirmation(&decision_id, &option) {
+            self.say_about_decision(decision_id.clone(), DecisionWords::Refused(reason));
+        }
+        let withheld = self.loaded_decisions.get(&decision_id).is_some_and(|dec| {
+            dec.open && dec.menu.iter().any(|m| m.option == option && !m.offered)
+        });
+        if !withheld || self.is_read_only() || self.active_daemon.is_preview {
+            return false;
+        }
+        self.asked_withheld = Some(AskedOption {
+            run_id,
+            decision_id,
+            option,
+            source_window,
+        });
+        true
+    }
+
+    /// Drops the press on a withheld option of `decision_id` when reading the decision again
+    /// failed, so a later read opens nothing the person no longer waits for.
+    pub fn forget_withheld_ask(&mut self, decision_id: &DecisionId) {
+        if self
+            .asked_withheld
+            .as_ref()
+            .is_some_and(|asked| &asked.decision_id == decision_id)
+        {
+            self.asked_withheld = None;
+        }
+    }
+
+    /// Says `words` on the place of `decision_id`, in whichever window holds it, in place of
+    /// what it said before.
+    pub fn say_about_decision(&mut self, decision_id: DecisionId, words: DecisionWords) {
+        self.decision_message = Some(DecisionMessage { decision_id, words });
+    }
+
+    /// What the place of `decision_id` says, if anything.
+    #[must_use]
+    pub fn decision_words(&self, decision_id: &DecisionId) -> Option<&DecisionWords> {
+        self.decision_message
+            .as_ref()
+            .filter(|message| &message.decision_id == decision_id)
+            .map(|message| &message.words)
+    }
+
+    /// The open decisions `origin` shows, which it reads again when it regains focus: the active
+    /// tab and the split tab of the main window, or a tear-off's own tab. Empty unless the
+    /// daemon is connected.
+    #[must_use]
+    pub fn open_decisions_shown_in(&self, origin: WindowOrigin) -> Vec<(RunId, DecisionId)> {
+        if self.connection_state != ConnectionState::Connected {
+            return Vec::new();
+        }
+        let tabs: Vec<&EditorTab> = match origin {
+            WindowOrigin::Main => self
+                .active_session()
+                .map(|session| {
+                    session
+                        .active_tab()
+                        .into_iter()
+                        .chain(session.split_right_tab.as_ref())
+                        .collect()
+                })
+                .unwrap_or_default(),
+            WindowOrigin::TearOff(id) => self
+                .torn_off_tabs
+                .get(&id)
+                .map(|torn| &torn.tab)
+                .into_iter()
+                .collect(),
+        };
+        let mut shown: Vec<(RunId, DecisionId)> = Vec::new();
+        for tab in tabs {
+            if let TabKind::PlanReview {
+                run_id,
+                decision_id,
+            } = &tab.kind
+            {
+                let open = self
+                    .loaded_decisions
+                    .get(decision_id)
+                    .is_some_and(|dec| dec.open);
+                let pair = (run_id.clone(), decision_id.clone());
+                if open && !shown.contains(&pair) {
+                    shown.push(pair);
+                }
+            }
+        }
+        shown
+    }
+
     /// Updates optional adjustment instructions attached to an armed confirmation.
     pub fn set_confirmation_adjustment_text(&mut self, text: String) {
         if let Some(ref mut arm) = self.armed_confirmation {
-            if let Some(session) = self.sessions.get_mut(arm.run_id.as_str()) {
+            // Keep a refused grant on the open form. A fresh grant starts at its own proposal.
+            if let (None, Some(session)) = (&arm.grant, self.sessions.get_mut(arm.run_id.as_str()))
+            {
                 session
                     .adjustments
                     .insert((arm.decision_id.clone(), arm.option.clone()), text.clone());
@@ -3447,6 +3882,7 @@ impl DesktopStore {
                 return false;
             }
             arm.submitting = true;
+            arm.refusal = None;
             return true;
         }
         false
@@ -3456,6 +3892,25 @@ impl DesktopStore {
     pub fn cancel_submit_confirmation(&mut self) {
         if let Some(ref mut arm) = self.armed_confirmation {
             arm.submitting = false;
+        }
+    }
+
+    /// The engine refused the confirmation sent for `decision_id`: it stays armed as the person
+    /// left it, with the engine's `words` at its field, and the decision stays open until the
+    /// caller reads it again. Returns `false` when no confirmation of that decision is armed, so
+    /// the caller says the words on the decision's place.
+    pub fn refuse_submitted_confirmation(
+        &mut self,
+        decision_id: &DecisionId,
+        words: String,
+    ) -> bool {
+        match self.armed_confirmation.as_mut() {
+            Some(arm) if &arm.decision_id == decision_id => {
+                arm.submitting = false;
+                arm.refusal = Some(words);
+                true
+            }
+            Some(_) | None => false,
         }
     }
 
@@ -3596,16 +4051,6 @@ impl DesktopStore {
         if let Some(dec) = self.loaded_decisions.get(&arm.decision_id) {
             if !dec.open {
                 return Err(ConfirmationBlockReason::DecisionClosed);
-            }
-            if dec.kind == yunta_domain::event::DecisionKind::Cap
-                && arm.option.as_str() == "grant"
-                && !arm
-                    .adjustment_text
-                    .trim()
-                    .parse::<u64>()
-                    .is_ok_and(|amount| amount > 0)
-            {
-                return Err(ConfirmationBlockReason::InvalidGrantAmount);
             }
             if !dec.menu.is_empty() && !dec.menu.iter().any(|m| m.option == arm.option && m.offered)
             {

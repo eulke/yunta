@@ -50,12 +50,12 @@ use yunta_forge::port::{ForgePort, InMemoryForge};
 use yunta_protocol::error::ErrorCode;
 use yunta_protocol::methods::{
     BoxRunParams, ConfigSaveParams, DecisionListParams, DecisionMarkOpenedParams,
-    DecisionNoteParams, DecisionResolveParams, MergeQueueEnqueueParams, MetricsSummaryParams,
-    PackParams, ProjectParams, Role, RunListParams, RunPruneResult, RunRequest, RunResumeParams,
-    ScheduleCatchup, ScheduleEntry, ScheduleListParams, ScheduleOverlap, ScheduleSetParams,
-    TokenCreateParams, TokenPurpose, WorkerClaimParams, WorkerRegisterParams, WorkerReleaseParams,
-    WorkflowCheckParams, WorkflowGetParams, WorkflowListParams, WorkflowSaveParams,
-    WorkflowSaveResult, WorkspacePreviewParams,
+    DecisionNoteParams, DecisionResolveParams, DecisionResolveResult, MergeQueueEnqueueParams,
+    MetricsSummaryParams, PackParams, ProjectParams, Role, RunListParams, RunPruneResult,
+    RunRequest, RunResumeParams, ScheduleCatchup, ScheduleEntry, ScheduleListParams,
+    ScheduleOverlap, ScheduleSetParams, TokenCreateParams, TokenPurpose, WorkerClaimParams,
+    WorkerRegisterParams, WorkerReleaseParams, WorkflowCheckParams, WorkflowGetParams,
+    WorkflowListParams, WorkflowSaveParams, WorkflowSaveResult, WorkspacePreviewParams,
 };
 use yunta_protocol::rpc::{RpcId, RpcRequest};
 use yunta_protocol::views::{
@@ -117,7 +117,11 @@ fn init_git_repo(dir: &Path, config_yaml: &str, workflows: &[(&str, &str)]) {
         .unwrap();
     }
     let scratch = TempDir::new().unwrap();
-    let git = HermeticGit::new(scratch.path().to_path_buf()).unwrap();
+    let git = HermeticGit::new(
+        scratch.path().to_path_buf(),
+        &yunta_testkit::host::path_var(),
+    )
+    .unwrap();
     git.run(dir, &["init", "-b", "main"]).unwrap();
     git.commit_all(dir, "init").unwrap();
 }
@@ -338,7 +342,11 @@ nodes:
     )
     .unwrap();
     let scratch = TempDir::new().unwrap();
-    let git = HermeticGit::new(scratch.path().to_path_buf()).unwrap();
+    let git = HermeticGit::new(
+        scratch.path().to_path_buf(),
+        &yunta_testkit::host::path_var(),
+    )
+    .unwrap();
     git.commit_all(&repo, "add prompt files").unwrap();
 
     // 1. Unwired configuration features fail closed in `parse_config`.
@@ -389,6 +397,7 @@ nodes:
             forge,
             fixed_clock_at(FIXED_NOW_MS),
             true,
+            yunta_testkit::host::host_paths(scratch.path().join("home")),
         )
         .unwrap(),
     );
@@ -559,6 +568,7 @@ async fn voice_isolation_resync_run_deleted_and_topics_contract() {
             forge,
             fixed_clock_at(FIXED_NOW_MS),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap(),
     );
@@ -742,7 +752,7 @@ async fn voice_isolation_resync_run_deleted_and_topics_contract() {
         "id": 1,
         "method": "initialize",
         "params": {
-            "protocol_version": 1,
+            "protocol_version": yunta_protocol::methods::PROTOCOL_VERSION,
             "client_name": "lag-probe",
             "client_version": "0.1.0",
             "surface": "cli",
@@ -832,6 +842,7 @@ async fn migration_9_durable_opened_places_web_sessions_and_storage_hardening_co
                 forge,
                 fixed_clock_at(FIXED_NOW_MS),
                 true,
+                yunta_testkit::host::host_paths(tmp.path().join("home")),
             )
             .unwrap(),
         );
@@ -920,6 +931,7 @@ async fn migration_9_durable_opened_places_web_sessions_and_storage_hardening_co
             forge2,
             fixed_clock_at(FIXED_NOW_MS),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap(),
     );
@@ -1430,7 +1442,9 @@ async fn multi_repo_rpc_params_oidc_browser_login_and_rest_rate_limit_contract()
     oidc_cfg
         .role_map
         .insert("eng-approvers".into(), Role::Approver);
-    let verifier = Arc::new(OidcVerifier::new(oidc_cfg).unwrap());
+    let verifier = Arc::new(
+        OidcVerifier::new(oidc_cfg, &yunta_sandbox::ca_bundle::CaBundle::default()).unwrap(),
+    );
     // Distinct `client_id` vs API `audience`: the browser `id_token` (aud = `yunta-web-client`)
     // must be rejected as an API bearer token while succeeding in the `/auth/callback` flow below.
     let id_token_as_bearer_err = verifier
@@ -1451,6 +1465,7 @@ async fn multi_repo_rpc_params_oidc_browser_login_and_rest_rate_limit_contract()
             Arc::clone(&forge) as Arc<dyn ForgePort>,
             fixed_clock_at(FIXED_NOW_MS),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap(),
     );
@@ -1770,7 +1785,11 @@ async fn multi_repo_rpc_params_oidc_browser_login_and_rest_rate_limit_contract()
 
     // Remote `workflow.save` must have committed `.yunta/workflows/wf-a.yaml` to the draft branch
     // and remote `workflow.get` must reload the active draft source and `draft-pr#...` revision.
-    let git = HermeticGit::new(tmp.path().join("wf-draft-git")).unwrap();
+    let git = HermeticGit::new(
+        tmp.path().join("wf-draft-git"),
+        &yunta_testkit::host::path_var(),
+    )
+    .unwrap();
     let draft_branch_sha = git
         .rev_parse(&repo_a, "refs/heads/yunta/workflow/wf-a")
         .expect("remote workflow.save must publish a real git commit on draft branch");
@@ -1971,7 +1990,7 @@ async fn multi_repo_rpc_params_oidc_browser_login_and_rest_rate_limit_contract()
                 "id": 1,
                 "method": "initialize",
                 "params": {
-                    "protocol_version": 1,
+                    "protocol_version": yunta_protocol::methods::PROTOCOL_VERSION,
                     "client_name": "browser-test",
                     "client_version": "0.1.0",
                     "surface": "web"
@@ -2250,6 +2269,7 @@ nodes:
             Arc::clone(&forge) as Arc<dyn ForgePort>,
             fixed_clock_at(FIXED_NOW_MS),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap(),
     );
@@ -2267,14 +2287,15 @@ nodes:
     let loaded = engine.load_config();
     assert!(
         loaded
+            .run
             .available_skills
             .iter()
             .any(|s| s.as_str() == "audit-check"),
         "available_skills must auto-discover .yunta/skills/audit-check"
     );
-    assert_eq!(loaded.merge_queue.max_repairs, 2);
+    assert_eq!(loaded.run.merge_queue.max_repairs, 2);
     assert_eq!(
-        loaded.merge_queue.on_stale_approval,
+        loaded.run.merge_queue.on_stale_approval,
         yunta_domain::merge_queue::StaleApprovalPolicy::RequireReapproval
     );
     let skill_check: yunta_protocol::views::WorkflowCheckView = rpc_ok(
@@ -2302,8 +2323,12 @@ nodes:
     )
     .unwrap();
     let merged = resolve_layers(&[upper, lower]);
-    assert!(merged.network_hosts.iter().any(|h| h == "index.crates.io"));
-    assert!(!merged.network_hosts.iter().any(|h| h == "evil.example"));
+    assert!(merged
+        .run
+        .network_hosts
+        .iter()
+        .any(|h| h == "index.crates.io"));
+    assert!(!merged.run.network_hosts.iter().any(|h| h == "evil.example"));
 
     // 2. Bundled official packs install by name, `--yes` required on update, `pack.audit --run` wired.
     for pack_name in [
@@ -2560,7 +2585,7 @@ nodes:
         }),
     )
     .await;
-    let after_loop: RunView = rpc_ok(
+    let after_loop: RunView = rpc_ok::<DecisionResolveResult>(
         &disp,
         &admin,
         "decision.resolve",
@@ -2574,7 +2599,8 @@ nodes:
             expected_revision: None,
         }),
     )
-    .await;
+    .await
+    .run;
     assert_ne!(
         after_loop.status,
         RunStatus::Finished,
@@ -2592,7 +2618,7 @@ nodes:
         }),
     )
     .await;
-    let after_loop2: RunView = rpc_ok(
+    let after_loop2: RunView = rpc_ok::<DecisionResolveResult>(
         &disp,
         &admin,
         "decision.resolve",
@@ -2606,7 +2632,8 @@ nodes:
             expected_revision: None,
         }),
     )
-    .await;
+    .await
+    .run;
     assert_ne!(
         after_loop2.status,
         RunStatus::Finished,
@@ -2962,7 +2989,7 @@ nodes:
         &disp,
         &admin,
         "run.grant",
-        json!({ "run_id": visits_run.id, "cap": "tokens", "amount": 1000 }),
+        json!({ "run_id": visits_run.id, "cap": "tokens", "amount": "1000" }),
     )
     .await
     .expect_err("policy.no_self_approval must reject self-grant on run.grant");
@@ -3047,7 +3074,7 @@ nodes:
                 project: yunta_domain::id::ProjectId::example(),
                 workflow: yunta_domain::id::WorkflowName::parse("two-node").unwrap(),
                 workflow_digest: wf_blob,
-                config: Box::new(engine.load_config().redacted_for_wire()),
+                config: Box::new(engine.load_config().run),
                 base_sha: engine.workspace().resolve_base(None).unwrap(),
                 inputs: BTreeMap::new(),
                 given_gates: BTreeMap::new(),
@@ -3059,6 +3086,8 @@ nodes:
                 merge_repair_item_id: None,
                 workflow_pack: None,
                 workflow_pack_digest: None,
+                project_config_blob: None,
+                remote_caller: false,
             },
         },
     )
@@ -3188,7 +3217,11 @@ nodes:
 
     // 11. Merge queue `on_stale_approval: require_reapproval` moves synced items into AwaitingReapproval.
     let mq_git_scratch = TempDir::new().unwrap();
-    let mq_git = HermeticGit::new(mq_git_scratch.path().to_path_buf()).unwrap();
+    let mq_git = HermeticGit::new(
+        mq_git_scratch.path().to_path_buf(),
+        &yunta_testkit::host::path_var(),
+    )
+    .unwrap();
     mq_git.run(&repo, &["branch", "team/core/mq-1"]).unwrap();
     let pr = forge
         .open_pull_request(
@@ -3305,6 +3338,7 @@ async fn merge_queue_round_robin_prevents_waiting_project_starvation_contract() 
             Arc::clone(&forge_a) as Arc<dyn ForgePort>,
             fixed_clock_at(FIXED_NOW_MS),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap(),
     );
@@ -3514,6 +3548,7 @@ nodes:
             Arc::clone(&forge) as Arc<dyn ForgePort>,
             fixed_clock_at(FIXED_NOW_MS),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap(),
     );
@@ -3645,7 +3680,11 @@ nodes:
         }),
     )
     .await;
-    let git = HermeticGit::new(tmp.path().join("mq-repair-git")).unwrap();
+    let git = HermeticGit::new(
+        tmp.path().join("mq-repair-git"),
+        &yunta_testkit::host::path_var(),
+    )
+    .unwrap();
     let base_sha = git.rev_parse(&repo, "HEAD").unwrap();
     git.run(&repo, &["branch", "feat/mq-repair"]).unwrap();
 
@@ -3727,7 +3766,7 @@ nodes:
                 project: yunta_domain::id::ProjectId::from_origin("default"),
                 workflow: yunta_domain::id::WorkflowName::parse("wf-cmd").unwrap(),
                 workflow_digest: wf_digest,
-                config: Box::new(engine.load_config().redacted_for_wire()),
+                config: Box::new(engine.load_config().run),
                 base_sha: base_sha.clone(),
                 inputs: BTreeMap::from([
                     ("parent-run-id".to_string(), parent_run.id.to_string()),
@@ -3743,6 +3782,8 @@ nodes:
                 merge_repair_item_id: Some(enq.item_id.clone()),
                 workflow_pack: None,
                 workflow_pack_digest: None,
+                project_config_blob: None,
+                remote_caller: false,
             },
         },
         Event {
@@ -4015,7 +4056,7 @@ contents:
                 project: yunta_domain::id::ProjectId::from_origin("default"),
                 workflow: yunta_domain::id::WorkflowName::parse("wf-gate").unwrap(),
                 workflow_digest: gate_digest,
-                config: Box::new(engine.load_config().redacted_for_wire()),
+                config: Box::new(engine.load_config().run),
                 base_sha: base_sha.clone(),
                 inputs: BTreeMap::new(),
                 given_gates,
@@ -4027,6 +4068,8 @@ contents:
                 merge_repair_item_id: None,
                 workflow_pack: None,
                 workflow_pack_digest: None,
+                project_config_blob: None,
+                remote_caller: false,
             },
         })
         .unwrap();
@@ -4202,6 +4245,7 @@ async fn distributed_isolation_and_state_hardening_contract() {
             forge.clone(),
             fixed_clock_at(FIXED_NOW_MS),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap(),
     );
@@ -4578,6 +4622,7 @@ async fn distributed_isolation_and_state_hardening_contract() {
             forge.clone(),
             fixed_clock_at(FIXED_NOW_MS),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap(),
     );
@@ -5231,6 +5276,7 @@ nodes:
             forge.clone(),
             fixed_clock_at(FIXED_NOW_MS),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap(),
     );
@@ -6361,6 +6407,7 @@ nodes:
             forge.clone(),
             fixed_clock_at(FIXED_NOW_MS),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap(),
     );
@@ -7856,6 +7903,7 @@ nodes:
             forge.clone(),
             fixed_clock_at(FIXED_NOW_MS),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap(),
     );
@@ -9323,7 +9371,7 @@ impl yunta_providers::port::ProviderRuntime for MidBatchPolicyTighteningDriver {
                 control: Arc::new(MidBatchPolicyTighteningControl { tx: turn_tx }),
                 events: ev_rx,
                 capabilities: yunta_providers::declaration::CapabilitySet::default(),
-                backend: yunta_sandbox::confinement::SandboxBackend::External,
+                backend: yunta_domain::launch::SandboxBackend::External,
             })
         })
     }
@@ -9497,6 +9545,7 @@ nodes:
             forge.clone(),
             fixed_clock_at(FIXED_NOW_MS),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap(),
     );
@@ -10729,7 +10778,7 @@ nodes:
             .await
             .unwrap();
         let git_scratch = tmp.path().join("worker-git-scratch");
-        let git = HermeticGit::new(git_scratch).unwrap();
+        let git = HermeticGit::new(git_scratch, &yunta_testkit::host::path_var()).unwrap();
         let base_sha = git.rev_parse(&project, "HEAD").unwrap();
         let src_bundle_path = tmp.path().join("source.bundle");
         git.create_bundle(&project, "HEAD", &src_bundle_path)
@@ -10899,6 +10948,7 @@ nodes:
             &stripped_claim,
             Some(tmp.path()),
             true,
+            &yunta_testkit::host::host_paths(tmp.path().join("home")),
             CancellationToken::new(),
         )
         .await
@@ -10920,6 +10970,7 @@ nodes:
             &wrong_epoch_claim,
             Some(tmp.path()),
             true,
+            &yunta_testkit::host::host_paths(tmp.path().join("home")),
             CancellationToken::new(),
         )
         .await
@@ -10936,6 +10987,7 @@ nodes:
             &claim_2,
             Some(tmp.path()),
             true,
+            &yunta_testkit::host::host_paths(tmp.path().join("home")),
             CancellationToken::new(),
         )
         .await
@@ -10951,6 +11003,7 @@ nodes:
             &claim_2,
             Some(tmp.path()),
             true,
+            &yunta_testkit::host::host_paths(tmp.path().join("home")),
             CancellationToken::new(),
         )
         .await
@@ -11124,6 +11177,7 @@ nodes:
             &no_cp_stripped,
             Some(tmp.path()),
             true,
+            &yunta_testkit::host::host_paths(tmp.path().join("home")),
             CancellationToken::new(),
         )
         .await
@@ -11138,6 +11192,7 @@ nodes:
             &no_cp_claim_2,
             Some(tmp.path()),
             true,
+            &yunta_testkit::host::host_paths(tmp.path().join("home")),
             CancellationToken::new(),
         )
         .await
@@ -11148,6 +11203,7 @@ nodes:
             &no_cp_claim_2,
             Some(tmp.path()),
             true,
+            &yunta_testkit::host::host_paths(tmp.path().join("home")),
             CancellationToken::new(),
         )
         .await
@@ -11341,6 +11397,7 @@ nodes:
             &older_claim_2,
             Some(tmp.path()),
             true,
+            &yunta_testkit::host::host_paths(tmp.path().join("home")),
             CancellationToken::new(),
         )
         .await
@@ -11487,6 +11544,7 @@ nodes:
                 &claim,
                 Some(tmp.path()),
                 true,
+                &yunta_testkit::host::host_paths(tmp.path().join("home")),
                 CancellationToken::new(),
             )
             .await
@@ -12089,6 +12147,7 @@ nodes:
             &next_step,
             Some(tmp.path()),
             true,
+            &yunta_testkit::host::host_paths(tmp.path().join("home")),
             CancellationToken::new(),
         )
         .await

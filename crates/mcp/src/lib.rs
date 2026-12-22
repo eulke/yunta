@@ -1590,6 +1590,10 @@ mod tests {
         assert!(run_start["inputSchema"]["properties"]
             .get("workflow")
             .is_some());
+        assert_eq!(
+            run_start["inputSchema"]["properties"]["return_after_commit"]["type"],
+            "boolean"
+        );
         let decision_note = tools
             .iter()
             .find(|t| t["name"] == "decision_note")
@@ -1642,13 +1646,18 @@ mod tests {
                 "jsonrpc": "2.0",
                 "id": 3,
                 "method": "tools/call",
-                "params": {"name": "run_start", "arguments": {"workflow": "fragua"}}
+                "params": {"name": "run_start", "arguments": {"workflow": "fragua", "return_after_commit": true}}
             }),
         )
         .await;
         let parsed = read_json_line(&mut reader).await;
         assert_eq!(parsed["result"]["isError"], Value::Bool(false));
         assert_eq!(parsed["result"]["structuredContent"]["method"], "run.start");
+        assert_eq!(
+            parsed["result"]["structuredContent"]["params"]["return_after_commit"],
+            Value::Bool(true),
+            "{parsed}"
+        );
 
         client_wr.shutdown().await.unwrap();
         drop(client_wr);
@@ -1759,8 +1768,51 @@ mod tests {
         srv_task.await.unwrap().unwrap();
     }
 
+    /// A refused `run_start` returns the launch report in its error data, as invalid params when
+    /// the request is what to change and as a refusal otherwise.
     #[test]
-    fn decision_resolve_renders_run_view_markdown_not_json_fence() {
+    fn a_refused_run_start_carries_its_launch_report() {
+        use yunta_protocol::methods::PreflightMode;
+        use yunta_protocol::views::{PreflightIssue, PreflightIssueKind, PreflightReport};
+        for (kind, code) in [
+            (
+                PreflightIssueKind::InputMissing {
+                    input: "request".into(),
+                },
+                -32_602,
+            ),
+            (
+                PreflightIssueKind::BaseRefInvalid,
+                JSONRPC_POLICY_OR_AUTH_REFUSED,
+            ),
+        ] {
+            let report = PreflightReport {
+                mode: PreflightMode::Launch,
+                workflow: "fix".into(),
+                base_sha: String::new(),
+                warnings: Vec::new(),
+                issues: vec![PreflightIssue {
+                    kind,
+                    message: "the start is blocked".into(),
+                    fix: "unblock it".into(),
+                    remediation: None,
+                }],
+                project_initialized: true,
+                inputs: Vec::new(),
+            };
+            let refusal = report.refusal().expect("a report with an issue refuses");
+            let mapped = map_protocol_error(Method::RunStart, &refusal);
+            assert_eq!(mapped.code.0, code, "{mapped:?}");
+            let carried: ProtocolError =
+                serde_json::from_value(mapped.data.expect("the error carries its data")).unwrap();
+            assert_eq!(PreflightReport::of_refusal(&carried), Some(report));
+        }
+    }
+
+    /// The markdown an answer returns says what the engine applied, each runner `rebind` applied
+    /// and the sentence of a `grant`, then the run, never a JSON fence.
+    #[test]
+    fn decision_resolve_renders_what_it_applied_and_the_run_as_markdown() {
         let run = yunta_protocol::views::RunView {
             id: yunta_domain::id::RunId::example(),
             revision: 3,
@@ -1788,14 +1840,37 @@ mod tests {
             worker_recovery: None,
             work_item_fingerprint: None,
         };
-        let val = serde_json::to_value(&run).unwrap();
-        let md = render_result_markdown(Method::DecisionResolve, &val);
-        assert!(
-            !md.trim_start().starts_with("```json"),
-            "decision.resolve must render RunView Markdown via yunta-render, got:\n{md}"
-        );
-        assert!(md.contains(run.id.as_str()));
-        assert!(md.contains(&run.workflow));
+        let rebound = yunta_protocol::methods::DecisionResolveResult {
+            run: run.clone(),
+            rebound: vec![yunta_protocol::views::RunnerChangeView {
+                runner: yunta_domain::id::RunnerName::parse("builder").unwrap(),
+                from: Some("claude / opus".into()),
+                to: "codex / gpt-5.3-codex".into(),
+            }],
+            granted: None,
+        };
+        let granted = yunta_protocol::methods::DecisionResolveResult {
+            run: run.clone(),
+            rebound: Vec::new(),
+            granted: Some("granted node sort 7m 30s more of wall time".into()),
+        };
+        for (result, applied) in [
+            (
+                rebound,
+                "applied runners.builder  claude / opus -> codex / gpt-5.3-codex",
+            ),
+            (granted, "granted node sort 7m 30s more of wall time"),
+        ] {
+            let val = serde_json::to_value(&result).unwrap();
+            let md = render_result_markdown(Method::DecisionResolve, &val);
+            assert!(
+                !md.trim_start().starts_with("```json"),
+                "decision.resolve must render through yunta-render, got:\n{md}"
+            );
+            assert!(md.contains(applied), "missing {applied:?} in:\n{md}");
+            assert!(md.contains(run.id.as_str()));
+            assert!(md.contains(&run.workflow));
+        }
     }
 
     #[test]

@@ -125,14 +125,16 @@ test.describe("Guided Onboarding & Maintenance Migrations", () => {
       expect(writtenConfig).not.toMatch(/^\s*model:/m);
       expect(writtenConfig).not.toMatch(/claude-|gpt-|gemini-/i);
 
-      // Preflight turns green with zero provider-availability blockers.
-      await expect(dialog.getByText(/preflight checks passed/i)).toBeVisible({ timeout: 10_000 });
+      await expect(dialog.getByText("Status: ready for inputs")).toBeVisible({ timeout: 10_000 });
       await expect(dialog.getByText(/no providers available/i)).toHaveCount(0);
       await expect(submitBtn).toBeEnabled({ timeout: 10_000 });
 
       await submitBtn.click();
       await expect(page).toHaveURL(/\/runs\/[0-9A-Z]+/, { timeout: 15_000 });
       await expect(page.getByText("onboarding-flow").first()).toBeVisible({ timeout: 10_000 });
+      await expect(page.getByRole("link", { name: "Open waiting decision" })).toBeVisible({
+        timeout: 10_000,
+      });
 
       const overflowRun = await page.evaluate(
         () => document.documentElement.scrollWidth - window.innerWidth,

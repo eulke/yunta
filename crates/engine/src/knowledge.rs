@@ -895,7 +895,9 @@ pub fn validate_git_knowledge_url(location: &str) -> Result<(), ProtocolError> {
 }
 
 fn validate_git_ip(trimmed: &str, ip: std::net::IpAddr) -> Result<(), ProtocolError> {
-    if yunta_domain::rag::is_cloud_metadata_ip(ip) || yunta_domain::rag::is_non_global_ip(ip) {
+    if yunta_domain::network_address::is_cloud_metadata_ip(ip)
+        || yunta_domain::network_address::is_non_global_ip(ip)
+    {
         return Err(ProtocolError::new(
             ErrorCode::Forbidden,
             Some("knowledge_ssrf_blocked"),

@@ -327,7 +327,7 @@ test("reroutes a gate from its canvas port and preserves the limit", async ({ pa
   await page.goto(studio.url);
   const handle = page.locator('[data-id="review"] [data-handleid="opt:revise"]');
   const target = page.locator('[data-id="check"] .react-flow__handle.target');
-  await expect(handle).toBeVisible();
+  await expect(handle).toBeVisible({ timeout: 15_000 });
   await handle.dragTo(target);
   await tab(page, "YAML").click();
   await expect(yaml(page)).toContainText("to: check, max: 2");

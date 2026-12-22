@@ -44,6 +44,7 @@ pub fn prepare_practice(
     args: PracticeArgs,
     flags: &GlobalFlags,
     stream: StreamContext,
+    path_var: &str,
 ) -> Result<(PathBuf, RunArgs), CliOutput> {
     let directory = args.directory.unwrap_or_else(|| {
         std::env::temp_dir().join(format!(
@@ -103,7 +104,7 @@ pub fn prepare_practice(
             return Err(CliOutput::ok("Cancelled. No files created.\n".into()));
         }
     }
-    create_repository(&root, workflow, source).map_err(|e| {
+    create_repository(&root, workflow, source, path_var).map_err(|e| {
         if e.kind() == io::ErrorKind::AlreadyExists {
             render_error_output(
                 &ProtocolError::invalid(
@@ -129,7 +130,7 @@ pub fn prepare_practice(
     ))
 }
 
-fn create_repository(root: &Path, workflow: &str, source: &str) -> io::Result<()> {
+fn create_repository(root: &Path, workflow: &str, source: &str, path_var: &str) -> io::Result<()> {
     std::fs::DirBuilder::new().mode(0o700).create(root)?;
     std::fs::create_dir_all(root.join(".yunta/workflows"))?;
     std::fs::write(root.join("README.md"), "# My shop\n")?;
@@ -142,7 +143,7 @@ fn create_repository(root: &Path, workflow: &str, source: &str) -> io::Result<()
         source,
     )?;
     let scratch = tempfile::tempdir_in(root)?;
-    let git = HermeticGit::new(scratch.path().to_path_buf()).map_err(io::Error::other)?;
+    let git = HermeticGit::new(scratch.path().to_path_buf(), path_var).map_err(io::Error::other)?;
     for args in [
         &["init", "-q", "-b", "main"][..],
         &["add", "README.md", ".yunta"][..],

@@ -183,6 +183,7 @@ async fn initialize_project_root_is_local_unix_only_and_backwards_compatible() {
             Arc::new(InMemoryForge::new()),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap(),
     );
@@ -284,6 +285,7 @@ async fn initialize_project_root_is_local_unix_only_and_backwards_compatible() {
         socket_path: sock.clone(),
         actor_id: "alice".into(),
         external_sandbox: true,
+        host_paths: yunta_testkit::host::host_paths(tmp.path().join("home")),
         forge: Arc::new(InMemoryForge::new()),
         forge_factory: None,
         clock: fixed_clock(),
@@ -387,7 +389,7 @@ async fn per_project_forge_factory_trusted_token_scope_and_per_project_resume() 
 
     let trusted = load_trusted_machine_person_config(&machine_cfg, &person);
     assert_eq!(
-        trusted.forge.token,
+        trusted.run.forge.token,
         Some(yunta_domain::config::SecretSource::Env(
             "PERSON_FORGE_TOKEN".into()
         )),
@@ -396,7 +398,7 @@ async fn per_project_forge_factory_trusted_token_scope_and_per_project_resume() 
     std::fs::remove_file(person.join("config.yaml")).unwrap();
     let trusted_machine_only = load_trusted_machine_person_config(&machine_cfg, &person);
     assert_eq!(
-        trusted_machine_only.forge.token,
+        trusted_machine_only.run.forge.token,
         Some(yunta_domain::config::SecretSource::Env(
             "MACHINE_FORGE_TOKEN".into()
         )),
@@ -405,7 +407,7 @@ async fn per_project_forge_factory_trusted_token_scope_and_per_project_resume() 
     std::fs::remove_file(&machine_cfg).unwrap();
     let trusted_none = load_trusted_machine_person_config(&machine_cfg, &person);
     assert_eq!(
-        trusted_none.forge.token, None,
+        trusted_none.run.forge.token, None,
         "Project `.yunta/config.yaml` forge.token must NEVER be loaded by trusted config"
     );
 
@@ -419,6 +421,7 @@ async fn per_project_forge_factory_trusted_token_scope_and_per_project_resume() 
             factory.build_for_project(&repo_a),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap(),
     );
@@ -513,7 +516,7 @@ async fn per_project_forge_factory_trusted_token_scope_and_per_project_resume() 
                 project: ProjectId::from_origin("proj-b"),
                 workflow: WorkflowName::parse("gate-b").unwrap(),
                 workflow_digest: wf_digest_b,
-                config: Box::new(engine_b.load_config()),
+                config: Box::new(engine_b.load_config().run),
                 base_sha: head_b.clone(),
                 inputs: BTreeMap::new(),
                 given_gates: BTreeMap::new(),
@@ -525,6 +528,8 @@ async fn per_project_forge_factory_trusted_token_scope_and_per_project_resume() 
                 merge_repair_item_id: None,
                 workflow_pack: None,
                 workflow_pack_digest: None,
+                project_config_blob: None,
+                remote_caller: false,
             },
         })
         .unwrap();
@@ -560,6 +565,7 @@ async fn per_project_forge_factory_trusted_token_scope_and_per_project_resume() 
             factory.build_for_project(&repo_a),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap(),
     );
@@ -611,6 +617,7 @@ async fn fail_closed_project_and_run_routing_preserves_deleted_repo_history_and_
             Arc::new(InMemoryForge::new()),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap(),
     );
@@ -931,6 +938,7 @@ async fn multi_repo_isolation_guards_idempotency_branches_draft_prs_unregistered
             factory.build_for_project(&repo_a),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap(),
     );
@@ -1152,7 +1160,7 @@ async fn multi_repo_isolation_guards_idempotency_branches_draft_prs_unregistered
                     project: ProjectId::from_origin("proj-b"),
                     workflow: WorkflowName::parse("wf-b").unwrap(),
                     workflow_digest: wf_digest_b.clone(),
-                    config: Box::new(engine.load_config()),
+                    config: Box::new(engine.load_config().run),
                     base_sha: head_b.clone(),
                     inputs: BTreeMap::new(),
                     given_gates: BTreeMap::new(),
@@ -1164,6 +1172,8 @@ async fn multi_repo_isolation_guards_idempotency_branches_draft_prs_unregistered
                     merge_repair_item_id: None,
                     workflow_pack: None,
                     workflow_pack_digest: None,
+                    project_config_blob: None,
+                    remote_caller: false,
                 },
             })
             .unwrap();
@@ -1337,6 +1347,7 @@ async fn multi_repo_isolation_guards_idempotency_branches_draft_prs_unregistered
             Arc::new(InMemoryForge::new()),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap(),
     );
@@ -1421,6 +1432,7 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
                 factory.build_for_project(&repo_a),
                 fixed_clock(),
                 true,
+                yunta_testkit::host::host_paths(tmp.path().join("home")),
             )
             .unwrap(),
         );
@@ -1491,7 +1503,7 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
                     project: ProjectId::from_origin("alpha-repo"),
                     workflow: WorkflowName::parse("wf-a").unwrap(),
                     workflow_digest: snap.clone(),
-                    config: Box::new(eng1.load_config()),
+                    config: Box::new(eng1.load_config().run),
                     base_sha: head_a.clone(),
                     inputs: BTreeMap::new(),
                     given_gates: BTreeMap::new(),
@@ -1503,6 +1515,8 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
                     merge_repair_item_id: None,
                     workflow_pack: None,
                     workflow_pack_digest: None,
+                    project_config_blob: None,
+                    remote_caller: false,
                 },
             })
             .unwrap();
@@ -1545,6 +1559,7 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
                 factory.build_for_project(&repo_b),
                 fixed_clock(),
                 true,
+                yunta_testkit::host::host_paths(tmp.path().join("home")),
             )
             .unwrap(),
         );
@@ -1584,7 +1599,7 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
                     project: ProjectId::from_origin("alpha-repo"),
                     workflow: WorkflowName::parse("wf-a").unwrap(),
                     workflow_digest: snap2,
-                    config: Box::new(eng2.load_config()),
+                    config: Box::new(eng2.load_config().run),
                     base_sha: head_a.clone(),
                     inputs: BTreeMap::new(),
                     given_gates: BTreeMap::new(),
@@ -1596,6 +1611,8 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
                     merge_repair_item_id: None,
                     workflow_pack: None,
                     workflow_pack_digest: None,
+                    project_config_blob: None,
+                    remote_caller: false,
                 },
             })
             .unwrap();
@@ -1854,6 +1871,7 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
             Arc::new(InMemoryForge::new()),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap(),
     );
@@ -2016,6 +2034,7 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
     assert!(
@@ -2039,6 +2058,7 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
             Arc::new(InMemoryForge::new()),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap(),
     );
@@ -2226,6 +2246,7 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
             initial_forge,
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap(),
     );
@@ -2417,6 +2438,7 @@ server:
             evict_factory.build_for_project(&repo_a),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap(),
     );
@@ -3348,6 +3370,7 @@ server:
             Arc::new(InMemoryForge::new()),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap(),
     );

@@ -53,9 +53,23 @@ pub fn retry_delay_ms(attempt: u32) -> u64 {
     2u64.saturating_pow(attempt).min(30) * 1000
 }
 EOF
+# Three visits allow the full review path. A person who retries the cap
+# workflow's failing node three times reaches the cap.
 cat > "$REPO_DIR/.yunta/config.yaml" <<'EOF'
 project:
   base: main
+limits:
+  visits: 3
+EOF
+cat > "$REPO_DIR/.yunta/workflows/e2e-cap.yaml" <<'EOF'
+version: 1
+description: Live E2E cap decision workflow
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  sort:
+    kind: command
+    script: "false"
 EOF
 cat > "$REPO_DIR/.yunta/workflows/e2e-flow.yaml" <<'EOF'
 # e2e-preserve-comment
@@ -99,8 +113,23 @@ nodes:
     options:
       - { id: ready, label: Ready }
 EOF
-# Studio saves a new independent gate. Keep the decision parity fixture immutable.
-cp "$REPO_DIR/.yunta/workflows/e2e-flow.yaml" "$REPO_DIR/.yunta/workflows/e2e-studio.yaml"
+# Leave one of the three visits available for the gate the Studio test inserts.
+cat > "$REPO_DIR/.yunta/workflows/e2e-studio.yaml" <<'EOF'
+# e2e-preserve-comment
+version: 1
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  prepare:
+    kind: command
+    script: echo ready
+  ship:
+    kind: gate
+    after: [prepare]
+    ask: always
+    message: Confirm release handoff.
+    options: [{ id: done, label: Done }]
+EOF
 git -C "$REPO_DIR" add -A
 git -C "$REPO_DIR" commit -q -m "initial commit"
 
@@ -187,6 +216,7 @@ export YUNTA_E2E_PLACE="$SEEDED_PLACE"
 export YUNTA_E2E_LINES="$SEEDED_LINES"
 export YUNTA_E2E_WORKFLOW="e2e-flow"
 export YUNTA_E2E_STUDIO_WORKFLOW="e2e-studio"
+export YUNTA_E2E_CAP_WORKFLOW="e2e-cap"
 export YUNTA_E2E_BIN="$YUNTA_BIN"
 export YUNTA_E2E_SOCK="$SOCK_PATH"
 export YUNTA_E2E_HOME="$HOME_DIR"

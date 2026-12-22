@@ -1,4 +1,11 @@
-import { onlineManager, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  focusManager,
+  keepPreviousData,
+  onlineManager,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import {
   createContext,
   useCallback,
@@ -39,12 +46,14 @@ import type {
   PackParams,
   PolicySaveParams,
   ProjectInitParams,
+  ProviderProbeParams,
   RunActionParams,
   RunDeleteParams,
   RunGrantParams,
   RunPruneParams,
   RunRequest,
   RunResumeParams,
+  RunStartParams,
   RunView,
   SessionMessageParams,
   SubscriptionEvent,
@@ -92,8 +101,7 @@ export const queryKeys = {
     project && scope !== "person"
       ? (["config", scope ?? "effective", { project }] as const)
       : (["config", scope ?? "effective"] as const),
-  preflight: (workflow: string, project?: string | null) =>
-    project ? (["preflight", workflow, { project }] as const) : (["preflight", workflow] as const),
+  preflight: (run: RunRequest) => ["preflight", run] as const,
   projectInitPreview: ["projectInitPreview"] as const,
   projectInitPreviewFor: (project?: string | null) =>
     project ? (["projectInitPreview", { project }] as const) : (["projectInitPreview"] as const),
@@ -132,6 +140,11 @@ export const queryKeys = {
       : (["knowledgeDoc", sourceId, path, startLine ?? 1, maxLines ?? null] as const),
   learningProposals: ["learningProposals"] as const,
   learningSignals: ["learningSignals"] as const,
+};
+
+/** The keys of mutations a screen reads while they are in flight, wherever they were sent. */
+export const mutationKeys = {
+  startRun: ["run.start"] as const,
 };
 
 const MAX_VOICE_MESSAGES_PER_RUN = 1_000;
@@ -676,6 +689,26 @@ export function useDecision(params: DecisionGetParams, enabled = true) {
     queryFn: () => yuntaClient.call("decision.get", params),
     enabled: enabled && params.run_id.length > 0 && params.decision_id.length > 0,
     staleTime: 5_000,
+    // The daemon words an open decision from the configuration as it stands when it is read, and
+    // no event says that a person edited a file, so an open decision is read again on focus.
+    refetchOnWindowFocus: (query) => (query.state.data?.open ? "always" : false),
+  });
+}
+
+/**
+ * Makes the browser window gaining focus count as regaining focus for the queries that read
+ * again on it, beside the tab turning visible: a person who edits a file in another window and
+ * comes back to a tab that stayed visible fires no `visibilitychange`.
+ */
+export function watchWindowFocus(): void {
+  focusManager.setEventListener((onFocus) => {
+    const listener = () => onFocus();
+    window.addEventListener("visibilitychange", listener);
+    window.addEventListener("focus", listener);
+    return () => {
+      window.removeEventListener("visibilitychange", listener);
+      window.removeEventListener("focus", listener);
+    };
   });
 }
 
@@ -791,6 +824,13 @@ export function useProviderModels(enabled = true) {
   });
 }
 
+/** Proves how one provider would launch on the daemon's machine; sends a turn only when asked. */
+export function useProviderProbeMutation() {
+  return useMutation({
+    mutationFn: (params: ProviderProbeParams) => yuntaClient.call("provider.probe", params),
+  });
+}
+
 export function useDaemonStatus(enabled = true, pollMaintenance = true) {
   return useQuery({
     queryKey: queryKeys.daemonStatus,
@@ -826,16 +866,20 @@ export function useConfig(scope?: "project" | "person", enabled = true, project?
   });
 }
 
-export function useRunPreflight(workflow: string, enabled = true, project?: string | null) {
+/**
+ * Asks whether a person can go on filling `run` in (`readiness` mode): when the asking component
+ * mounts and whenever `run` changes, even to a request it asked before, since an answer is never
+ * fresh. While the next answer loads, the last one stays as placeholder data, so a form keeps the
+ * fields it declares. With `askOnOpen` false, mounting asks only when no answer for `run` is kept.
+ */
+export function useRunPreflight(run: RunRequest, enabled = true, askOnOpen = true) {
   return useQuery({
-    queryKey: queryKeys.preflight(workflow, project),
-    queryFn: () =>
-      yuntaClient.call(
-        "run.preflight",
-        project ? { workflow, project, mode: "readiness" } : { workflow, mode: "readiness" },
-      ),
-    enabled: enabled && workflow.length > 0,
-    staleTime: 5_000,
+    queryKey: queryKeys.preflight(run),
+    queryFn: () => yuntaClient.call("run.preflight", { ...run, mode: "readiness" }),
+    enabled: enabled && run.workflow.length > 0,
+    refetchOnMount: askOnOpen,
+    staleTime: 0,
+    placeholderData: keepPreviousData,
     retry: false,
   });
 }
@@ -1182,7 +1226,9 @@ export function useRunMutations() {
 
   return {
     startRun: useMutation({
-      mutationFn: (params: RunRequest) => yuntaClient.call("run.start", params),
+      mutationKey: mutationKeys.startRun,
+      mutationFn: (params: RunStartParams) =>
+        yuntaClient.call("run.start", { ...params, return_after_commit: true }),
       onSuccess: (run) => invalidateRuns(run.id),
     }),
     stopRun: useMutation({
@@ -1195,7 +1241,7 @@ export function useRunMutations() {
     }),
     grantRun: useMutation({
       mutationFn: (params: RunGrantParams) => yuntaClient.call("run.grant", params),
-      onSuccess: (run) => invalidateRuns(run.id),
+      onSuccess: (granted) => invalidateRuns(granted.run.id),
     }),
     syncRun: useMutation({
       mutationFn: (runId: string) => yuntaClient.call("run.sync", { run_id: runId }),
@@ -1243,7 +1289,7 @@ export function useDecisionMutations() {
           return_after_commit: true,
           supports_criterion_scopes: true,
         }),
-      onSuccess: (run, vars) => {
+      onSuccess: ({ run }, vars) => {
         qc.setQueryData<RunView>(queryKeys.run(run.id), (old) =>
           old && old.revision > run.revision ? old : run,
         );

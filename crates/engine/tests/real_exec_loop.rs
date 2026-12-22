@@ -53,7 +53,8 @@ fn fixed_clock() -> Clock {
 }
 
 fn init_git_repo(dir: &Path, scratch: &Path) {
-    let git = HermeticGit::new(scratch.to_path_buf()).expect("hermetic git");
+    let git = HermeticGit::new(scratch.to_path_buf(), &yunta_testkit::host::path_var())
+        .expect("hermetic git");
     git.run(dir, &["init", "-b", "main"]).expect("git init");
     git.run(dir, &["add", "."]).expect("git add");
     git.run(dir, &["commit", "-m", "initial"])
@@ -176,11 +177,11 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
     ));
 
     let mut cfg = Config::default();
-    cfg.permissions.scope_requests_mode = ScopeRequestMode::Rules;
-    cfg.permissions.scope_requests_allow = vec!["tests/**".to_string()];
-    cfg.permissions.scope_requests_max_files = 4;
-    cfg.permissions.paths_deny = vec!["*.lock".to_string()];
-    cfg.judges = vec![".github/**".to_string()];
+    cfg.run.permissions.scope_requests_mode = ScopeRequestMode::Rules;
+    cfg.run.permissions.scope_requests_allow = vec!["tests/**".to_string()];
+    cfg.run.permissions.scope_requests_max_files = 4;
+    cfg.run.permissions.paths_deny = vec!["*.lock".to_string()];
+    cfg.run.judges = vec![".github/**".to_string()];
 
     let events_log: Arc<Mutex<Vec<EventBody>>> = Arc::new(Mutex::new(Vec::new()));
     let events_sink = Arc::clone(&events_log);
@@ -1088,6 +1089,7 @@ done
         forge,
         fixed_clock(),
         external,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
     // Deliberately do NOT call `set_provider_factory`: uses real `yunta_providers::driver_for_kind`!
@@ -1242,6 +1244,7 @@ async fn judgment_deadline_routes_to_infra_without_an_agent_repair_turn() {
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
     let trace = TestProviderTrace::new();
@@ -1305,8 +1308,14 @@ nodes:
         if detail.contains("draft:c1") && detail.contains("limits.judgment_timeout"))));
 }
 
+/// A spent quota hands the visit to the next runner of the chain; once the chain is spent the node
+/// fails with the account's cause and asks the person, a `rebind` with nothing to apply is
+/// refused with the decision left open, and an edited workflow is named among what a live run
+/// keeps.
+///
+/// Reached by: `crates/engine/src/exec_loop/session.rs`, `crates/domain/src/drift.rs`, `crates/domain/src/scheduler.rs`
 #[tokio::test]
-async fn quota_exhausted_fallback_handover_and_exhausted_stop_resume_with_runner() {
+async fn quota_exhausted_hands_over_and_a_spent_chain_asks_the_person() {
     let tmp = TempDir::new().unwrap();
     let proj = tmp.path().join("proj");
     std::fs::create_dir_all(proj.join(".yunta")).unwrap();
@@ -1349,6 +1358,7 @@ nodes:
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
     let trace1 = TestProviderTrace::new();
@@ -1392,7 +1402,9 @@ nodes:
         .iter()
         .any(|e| matches!(e.body, EventBody::SessionLost { .. })));
 
-    // Case 2: both primary and backup exhaust -> RunStopped { QuotaExhausted } -> resume --runner backup succeeds.
+    // Case 2: both primary and backup exhaust -> the node fails with the account's cause and its
+    // failure decision asks the person; the run is not stopped.
+    let proj_for_drift = proj.clone();
     let engine2 = Engine::open(
         proj,
         tmp.path().join("person2"),
@@ -1400,6 +1412,7 @@ nodes:
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
     let trace2 = TestProviderTrace::new();
@@ -1408,7 +1421,7 @@ nodes:
         Arc::clone(&trace2),
     ));
 
-    let stopped = engine2
+    let waiting = engine2
         .start_run(
             &RunRequest {
                 workflow: "handover".into(),
@@ -1419,37 +1432,99 @@ nodes:
         )
         .await
         .unwrap();
-    assert_eq!(stopped.status, RunStatus::Stopped);
-    let ev2 = engine2.events_for_run(&stopped.id).unwrap();
+    assert_eq!(waiting.status, RunStatus::Waiting);
+    let ev2 = engine2.events_for_run(&waiting.id).unwrap();
+    assert!(!ev2
+        .iter()
+        .any(|e| matches!(e.body, EventBody::RunStopped { .. })));
     assert!(ev2.iter().any(|e| matches!(
-        e.body,
-        EventBody::RunStopped {
-            reason: StopReason::QuotaExhausted
+        &e.body,
+        EventBody::NodeFailed {
+            failure: yunta_domain::event::Failure::Session {
+                cause: yunta_domain::event::SessionFailureCause::QuotaExhausted
+            },
+            ..
         }
     )));
+    let (decision, menu) = ev2
+        .iter()
+        .find_map(|e| match &e.body {
+            EventBody::DecisionOpened { decision, menu, .. } => {
+                Some((decision.clone(), menu.clone()))
+            }
+            _ => None,
+        })
+        .expect("a failure decision opens");
+    let options: Vec<&str> = menu.iter().map(|o| o.id.as_str()).collect();
+    assert_eq!(options, ["retry", "rebind", "stop"]);
 
-    // Restore provider availability and resume targeting `backup` runner.
-    let trace_resume = TestProviderTrace::new();
+    // The engine refuses a `rebind` that would apply nothing, whatever surface sent it, and the
+    // decision stays open.
+    let rebind = |decision: &DecisionId| DecisionResolveParams {
+        run_id: waiting.id.clone(),
+        decision_id: decision.clone(),
+        option: OptionId::parse("rebind").unwrap(),
+        text: None,
+        answers: BTreeMap::new(),
+        delegated_actor: None,
+        expected_revision: None,
+    };
+    let unchanged = engine2
+        .resolve_decision(&rebind(&decision), Actor::person("alice", Surface::Cli))
+        .await
+        .unwrap_err();
+    assert_eq!(unchanged.rule.as_deref(), Some("rebind_unchanged"));
+    assert!(engine2.get_decision(&waiting.id, &decision).unwrap().open);
+
+    // A workflow edited since the start is named among what a live run keeps.
+    let wf_path = proj_for_drift.join(".yunta/workflows/handover.yaml");
+    let wf_source = std::fs::read_to_string(&wf_path).unwrap();
+    std::fs::write(
+        &wf_path,
+        wf_source.replace("Draft analysis.", "Draft it again."),
+    )
+    .unwrap();
+    let drift = engine2
+        .get_decision(&waiting.id, &decision)
+        .unwrap()
+        .config_drift
+        .expect("the view names what changed");
+    assert!(drift.runners.is_empty());
+    assert_eq!(
+        drift.heading,
+        "Your configuration changed since this run started:"
+    );
+    assert_eq!(
+        drift.kept.as_deref(),
+        Some("It changed workflow: a live run keeps what it started with. Start a new run to take them.")
+    );
+    std::fs::write(&wf_path, wf_source).unwrap();
+
+    // With the account back, `retry` runs the node again from the start of its chain.
+    let trace_retry = TestProviderTrace::new();
     engine2.set_provider_factory(ProtocolTestProvider::factory(
         ProtocolTestMode::AutoFulfill,
-        Arc::clone(&trace_resume),
+        Arc::clone(&trace_retry),
     ));
-    let resumed = engine2
-        .resume_run(
-            &RunResumeParams {
-                run_id: stopped.id.clone(),
-                grant_tokens: None,
-                runner_override: Some(RunnerName::parse("backup").unwrap()),
+    let retried = engine2
+        .resolve_decision(
+            &DecisionResolveParams {
+                run_id: waiting.id.clone(),
+                decision_id: decision,
+                option: OptionId::parse("retry").unwrap(),
+                text: None,
+                answers: BTreeMap::new(),
                 delegated_actor: None,
+                expected_revision: None,
             },
             Actor::person("alice", Surface::Cli),
         )
         .await
         .unwrap();
-    assert_eq!(resumed.status, RunStatus::Finished);
+    assert_eq!(retried.status, RunStatus::Finished);
     assert_eq!(
-        trace_resume.opened_providers.lock().unwrap().as_slice(),
-        &["codex".to_string()]
+        trace_retry.opened_providers.lock().unwrap().as_slice(),
+        &["claude".to_string()]
     );
 }
 
@@ -1474,6 +1549,7 @@ async fn live_steer_session_delivers_message_to_active_running_session() {
             Arc::new(InMemoryForge::new()),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap(),
     );
@@ -1593,6 +1669,7 @@ async fn decision_notes_validate_proof_files_and_diff_hunk_lines() {
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
 
@@ -1873,6 +1950,7 @@ async fn run_tasks_parallel_wave_proof_phase_and_regression_rollback() {
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
 
@@ -2195,7 +2273,7 @@ async fn run_tasks_parallel_wave_proof_phase_and_regression_rollback() {
                 Ok(yunta_providers::port::Session {
                     control: Arc::new(Ctrl(turns_tx)),
                     events: events_rx,
-                    backend: yunta_sandbox::confinement::SandboxBackend::External,
+                    backend: yunta_domain::launch::SandboxBackend::External,
                     capabilities: yunta_providers::declaration::CapabilitySet::default(),
                 })
             })
@@ -2591,7 +2669,9 @@ nodes:
     // never becomes a code regression or an automatic repair request.
     let cfg_path = proj.join(".yunta/config.yaml");
     let original = std::fs::read_to_string(&cfg_path).unwrap();
-    for pattern in ["int-*", "judge-*-s1"] {
+    // A process mark is the data directory's hex digest followed by the
+    // launch's name, so each pattern skips the digest.
+    for pattern in ["*-int-*", "*-judge-*-s1"] {
         let config = format!("{original}commands:\n  verify-a:\n    flake_sensitive: true\n    cmd: |\n      case \"$YUNTA_SESSION\" in {pattern}) kill -TERM $$ ;; esac\n      sh tests/test_a.sh\n");
         std::fs::write(&cfg_path, config).unwrap();
         let mut plan = plan_doc.clone();
@@ -2624,7 +2704,7 @@ nodes:
         assert!(!log
             .iter()
             .any(|e| matches!(e.body, EventBody::FlakeDiagnosed { .. })));
-        if pattern == "int-*" {
+        if pattern == "*-int-*" {
             assert!(log.iter().any(|e| matches!(
                 e.body,
                 EventBody::NodeFailed {
@@ -2662,6 +2742,7 @@ nodes:
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
     let refused_plan = plan_reg.clone();
@@ -2801,12 +2882,22 @@ nodes:
         )
         .await
         .unwrap();
-    assert_eq!(refused.stop_reason, Some(StopReason::QuotaExhausted));
-    assert!(!engine2
+    // A repair the account refuses fails the node with the account's cause and asks the person.
+    assert_eq!(refused.status, RunStatus::Waiting);
+    assert_eq!(refused.stop_reason, None);
+    assert!(engine2
         .events_for_run(&refused.id)
         .unwrap()
         .iter()
-        .any(|event| matches!(event.body, EventBody::NodeFailed { .. })));
+        .any(|event| matches!(
+            &event.body,
+            EventBody::NodeFailed {
+                failure: yunta_domain::event::Failure::Session {
+                    cause: yunta_domain::event::SessionFailureCause::QuotaExhausted
+                },
+                ..
+            }
+        )));
 }
 
 #[tokio::test]
@@ -2822,7 +2913,11 @@ async fn open_pull_request_pushes_to_bare_remote_renders_receipt_and_refuses_no_
         "version: 1\nrunners:\n  builder:\n    provider: claude\n    model: sonnet\nsilencers:\n  - '#\\[allow\\('\n",
     )
     .unwrap();
-    let git = HermeticGit::new(tmp.path().join("git-scratch")).unwrap();
+    let git = HermeticGit::new(
+        tmp.path().join("git-scratch"),
+        &yunta_testkit::host::path_var(),
+    )
+    .unwrap();
     git.run(&bare, &["init", "--bare"]).unwrap();
     init_git_repo(&proj, &tmp.path().join("git-init"));
     git.run(&proj, &["remote", "add", "origin", bare.to_str().unwrap()])
@@ -2839,6 +2934,7 @@ async fn open_pull_request_pushes_to_bare_remote_renders_receipt_and_refuses_no_
         forge_a,
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
     let wf_no_changes = r#"
@@ -2893,6 +2989,7 @@ nodes:
         Arc::clone(&forge_b) as Arc<dyn yunta_forge::port::ForgePort>,
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
     let wf_ship = r#"
@@ -2974,6 +3071,7 @@ async fn on_failure_retry_stop_lease_upgrade_and_reopen_gate_auto_by_fit() {
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
 
@@ -3171,6 +3269,7 @@ async fn exercise_proof_revision(revise: bool) {
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
 
@@ -3555,7 +3654,7 @@ nodes:
                     control: Arc::new(Ctrl(turns_tx)),
                     events: events_rx,
                     capabilities: yunta_providers::declaration::CapabilitySet::default(),
-                    backend: yunta_sandbox::confinement::SandboxBackend::External,
+                    backend: yunta_domain::launch::SandboxBackend::External,
                 })
             })
         }
@@ -3760,6 +3859,7 @@ async fn parallel_wave_in_session_integration_repair_and_new_task_regression() {
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
 
@@ -3977,7 +4077,7 @@ nodes:
                     control: Arc::new(Ctrl(turns_tx)),
                     events: events_rx,
                     capabilities: yunta_providers::declaration::CapabilitySet::default(),
-                    backend: yunta_sandbox::confinement::SandboxBackend::External,
+                    backend: yunta_domain::launch::SandboxBackend::External,
                 })
             })
         }
@@ -4181,6 +4281,7 @@ async fn scope_run_restricts_to_run_changed_and_denied_scope_is_never_granted() 
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
 
@@ -4405,7 +4506,7 @@ nodes:
                     control: Arc::new(Ctrl(turns_tx)),
                     events: events_rx,
                     capabilities: yunta_providers::declaration::CapabilitySet::default(),
-                    backend: yunta_sandbox::confinement::SandboxBackend::External,
+                    backend: yunta_domain::launch::SandboxBackend::External,
                 })
             })
         }
@@ -4498,6 +4599,7 @@ async fn fits_reopen_counts_submitted_tasks_and_context_delivers_full_document()
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
 
@@ -4694,7 +4796,7 @@ nodes:
                     control: Arc::new(Ctrl(turns_tx)),
                     events: events_rx,
                     capabilities: yunta_providers::declaration::CapabilitySet::default(),
-                    backend: yunta_sandbox::confinement::SandboxBackend::External,
+                    backend: yunta_domain::launch::SandboxBackend::External,
                 })
             })
         }
@@ -4798,6 +4900,7 @@ async fn sync_run_routes_changes_requested_back_to_fix_node() {
         forge.clone(),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
 
@@ -4917,7 +5020,7 @@ nodes:
                     control: Arc::new(Ctrl(turns_tx)),
                     events: events_rx,
                     capabilities: yunta_providers::declaration::CapabilitySet::default(),
-                    backend: yunta_sandbox::confinement::SandboxBackend::External,
+                    backend: yunta_domain::launch::SandboxBackend::External,
                 })
             })
         }
@@ -4988,6 +5091,7 @@ async fn judge_change_deny_blocks_document_and_approve_allows_judge_edit() {
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
 
@@ -5214,7 +5318,7 @@ nodes:
                     control: Arc::new(Ctrl(turns_tx)),
                     events: events_rx,
                     capabilities: yunta_providers::declaration::CapabilitySet::default(),
-                    backend: yunta_sandbox::confinement::SandboxBackend::External,
+                    backend: yunta_domain::launch::SandboxBackend::External,
                 })
             })
         }
@@ -5330,6 +5434,7 @@ async fn sync_run_refuses_non_external_human_gate_and_honors_strict_object_size(
         forge.clone(),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
 
@@ -5479,7 +5584,7 @@ nodes:
                     control: Arc::new(Ctrl(turns_tx)),
                     events: events_rx,
                     capabilities: yunta_providers::declaration::CapabilitySet::default(),
-                    backend: yunta_sandbox::confinement::SandboxBackend::External,
+                    backend: yunta_domain::launch::SandboxBackend::External,
                 })
             })
         }
@@ -5607,7 +5712,7 @@ nodes:
     .unwrap();
 
     init_git_repo(&proj, tmp.path());
-    let git = HermeticGit::new(tmp.path().to_path_buf()).unwrap();
+    let git = HermeticGit::new(tmp.path().to_path_buf(), &yunta_testkit::host::path_var()).unwrap();
     std::fs::create_dir_all(&bare_remote).unwrap();
     git.run(&bare_remote, &["init", "--bare"]).unwrap();
     git.run(
@@ -5735,7 +5840,7 @@ nodes:
                     control: Arc::new(Ctrl(turns_tx)),
                     events: events_rx,
                     capabilities: yunta_providers::declaration::CapabilitySet::default(),
-                    backend: yunta_sandbox::confinement::SandboxBackend::External,
+                    backend: yunta_domain::launch::SandboxBackend::External,
                 })
             })
         }
@@ -5754,7 +5859,8 @@ nodes:
         })
     };
 
-    // 1. Engine #1: starts pack workflow `acme/restart`, writes WIP file, stops on QuotaExhausted.
+    // 1. Engine #1: starts pack workflow `acme/restart`, writes WIP file, its account refuses the
+    //    session, and the person stops the run from the failure decision.
     let run_id = {
         let engine1 = Engine::open(
             proj.clone(),
@@ -5763,6 +5869,7 @@ nodes:
             forge.clone(),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap();
         engine1.set_provider_factory(make_factory());
@@ -5771,6 +5878,27 @@ nodes:
                 &RunRequest {
                     workflow: "acme/restart".into(),
                     ..Default::default()
+                },
+                Actor::person("alice", Surface::Cli),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stopped.status, RunStatus::Waiting);
+        let refusal = stopped
+            .decisions
+            .iter()
+            .find(|d| d.open)
+            .expect("the refusal opens a failure decision");
+        let stopped = engine1
+            .resolve_decision(
+                &yunta_protocol::methods::DecisionResolveParams {
+                    run_id: stopped.id.clone(),
+                    decision_id: refusal.id.clone(),
+                    option: OptionId::parse("stop").unwrap(),
+                    text: None,
+                    answers: BTreeMap::new(),
+                    delegated_actor: None,
+                    expected_revision: None,
                 },
                 Actor::person("alice", Surface::Cli),
             )
@@ -5790,6 +5918,7 @@ nodes:
             forge.clone(),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap();
         engine2.set_provider_factory(make_factory());
@@ -5842,6 +5971,7 @@ nodes:
             forge.clone(),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap();
         engine3.set_provider_factory(make_factory());
@@ -5883,6 +6013,7 @@ nodes:
             forge.clone(),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap();
         engine4.set_provider_factory(make_factory());
@@ -6008,6 +6139,7 @@ runners:
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
 
@@ -6221,7 +6353,7 @@ nodes:
                     control: Arc::new(Ctrl(turns_tx)),
                     events: events_rx,
                     capabilities: yunta_providers::declaration::CapabilitySet::default(),
-                    backend: yunta_sandbox::confinement::SandboxBackend::External,
+                    backend: yunta_domain::launch::SandboxBackend::External,
                 })
             })
         }
@@ -6310,6 +6442,7 @@ runners:
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp_a.path().join("home")),
     )
     .unwrap();
     engine_a
@@ -6409,6 +6542,7 @@ runners:
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp_b.path().join("home")),
     )
     .unwrap();
     engine_b
@@ -6503,6 +6637,7 @@ runners:
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
 
@@ -6727,7 +6862,9 @@ nodes:
                     }
                 }
                 let step_id = spec.step_id.clone().unwrap_or_default();
-                if step_id.starts_with("implement@") && spec.load_person_config {
+                if step_id.starts_with("implement@")
+                    && spec.provider.loads == yunta_domain::config::LoadsPolicy::Person
+                {
                     saw_person_loads.store(true, Ordering::SeqCst);
                 }
                 let sock = spec.mcp_socket.clone().unwrap();
@@ -6820,7 +6957,7 @@ nodes:
                     control: Arc::new(Ctrl(turns_tx)),
                     events: events_rx,
                     capabilities: yunta_providers::declaration::CapabilitySet::default(),
-                    backend: yunta_sandbox::confinement::SandboxBackend::External,
+                    backend: yunta_domain::launch::SandboxBackend::External,
                 })
             })
         }
@@ -6858,7 +6995,7 @@ nodes:
     assert_eq!(run1.status, RunStatus::Finished, "events: {evs1:#?}");
     assert!(
         saw_person_loads.load(Ordering::SeqCst),
-        "`loads: person` on `implement` must set `SessionSpec.load_person_config = true`"
+        "`loads: person` on `implement` must resolve the provider with `LoadsPolicy::Person`"
     );
     let rendered = captured_task_prompt.lock().unwrap().clone();
     assert!(
@@ -6928,6 +7065,7 @@ async fn token_caps_enforce_session_node_run_budgets_and_turn_end_usage() {
                 Arc::new(InMemoryForge::new()),
                 fixed_clock(),
                 true,
+                yunta_testkit::host::host_paths(tmp.path().join("home")),
             )
             .unwrap();
             engine
@@ -7089,6 +7227,892 @@ nodes:
     );
 }
 
+/// A node over its session-token cap asks the person with a grant to that node. The grant from
+/// the decision records the node and the retry runs under the raised ceiling; a grant to another
+/// node raises that node's ceiling and never the stopped one's.
+///
+/// Reached by: `crates/engine/src/exec_loop/budget.rs`, `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/projection.rs`, `crates/domain/src/grant.rs`, `crates/domain/src/scheduler.rs`
+#[tokio::test]
+async fn a_session_token_grant_raises_the_ceiling_of_the_node_it_names() {
+    use yunta_domain::event::{CapKind, Failure};
+    use yunta_protocol::methods::RunGrantParams;
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(repo.join(".yunta")).unwrap();
+    std::fs::write(repo.join("lib.rs"), "pub fn x() {}\n").unwrap();
+    std::fs::write(
+        repo.join(".yunta/config.yaml"),
+        "version: 1\nlimits:\n  weighted_tokens_per_run: 10000\n  weighted_tokens_per_session: 500\nrunners:\n  w: { provider: claude, model: sonnet }\n",
+    )
+    .unwrap();
+    init_git_repo(&repo, tmp.path());
+    let engine = Engine::open(
+        repo,
+        tmp.path().join("person"),
+        tmp.path().join("data"),
+        Arc::new(InMemoryForge::new()),
+        fixed_clock(),
+        true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
+    )
+    .unwrap();
+    engine
+        .workflows()
+        .save(
+            "cap-test",
+            &WorkflowPlace::Project,
+            r#"version: 1
+defaults:
+  runner: w
+  on_failure: { "*": ask }
+nodes:
+  sort:
+    kind: agent
+    permissions: read
+    prompt: "Sort"
+    criteria:
+      - expect: 'open("major") == 0'
+        proves: no major findings
+  report:
+    kind: agent
+    after: [sort]
+    permissions: read
+    prompt: "Report"
+    criteria:
+      - expect: 'open("major") == 0'
+        proves: no major findings
+"#,
+            &ExpectedRevision::Absent,
+        )
+        .unwrap();
+    // Every session spends 300 + 5 * 100 = 800 weighted tokens.
+    engine.set_provider_factory(ProtocolTestProvider::factory(
+        ProtocolTestMode::TurnEndedUsageOnly {
+            input: 300,
+            output: 100,
+        },
+        TestProviderTrace::new(),
+    ));
+    let actor = Actor::person("alice", Surface::Cli);
+    let sort = NodePath::parse("sort").unwrap();
+    let report = NodePath::parse("report").unwrap();
+    let run = engine
+        .start_run(
+            &RunRequest {
+                workflow: "cap-test".into(),
+                ..Default::default()
+            },
+            actor.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(run.status, RunStatus::Waiting, "{run:?}");
+    let decision = run.decisions.iter().find(|d| d.open).unwrap().id.clone();
+    let view = engine.get_decision(&run.id, &decision).unwrap();
+    assert_eq!(
+        view.question,
+        "sort stopped: 800 weighted tokens, over its cap of 500"
+    );
+    let menu: Vec<(&str, Option<&str>)> = view
+        .menu
+        .iter()
+        .map(|e| (e.option.as_str(), e.label.as_deref()))
+        .collect();
+    assert_eq!(
+        menu,
+        [("grant", Some("grant this node 300 more")), ("stop", None)]
+    );
+    let proposal = view.menu[0].grant.as_ref().unwrap();
+    assert_eq!(
+        (
+            proposal.cap,
+            proposal.amount.as_str(),
+            proposal.node.as_ref()
+        ),
+        (CapKind::SessionTokens, "300", Some(&sort))
+    );
+
+    engine
+        .grant_run(
+            &RunGrantParams {
+                run_id: run.id.clone(),
+                cap: CapKind::SessionTokens,
+                amount: "10000".into(),
+                node: Some(report.clone()),
+                delegated_actor: None,
+            },
+            actor.clone(),
+        )
+        .unwrap();
+    let grant = |decision: DecisionId, text: Option<&str>| DecisionResolveParams {
+        run_id: run.id.clone(),
+        decision_id: decision,
+        option: OptionId::parse("grant").unwrap(),
+        text: text.map(str::to_string),
+        answers: BTreeMap::new(),
+        delegated_actor: None,
+        expected_revision: None,
+    };
+    let short = engine
+        .resolve_decision(&grant(decision, Some("100")), actor.clone())
+        .await
+        .unwrap();
+    assert_eq!(short.status, RunStatus::Waiting, "{short:?}");
+    let failures: Vec<(String, u64)> = engine
+        .events_for_run(&run.id)
+        .unwrap()
+        .iter()
+        .filter_map(|e| match &e.body {
+            EventBody::NodeFailed {
+                node,
+                failure:
+                    Failure::Cap {
+                        cap: CapKind::SessionTokens,
+                        allowed,
+                        ..
+                    },
+                ..
+            } => Some((node.to_string(), *allowed)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        failures,
+        [("sort".to_string(), 500), ("sort".to_string(), 600)],
+        "the grant to `report` leaves `sort` at its own ceiling plus its own grant"
+    );
+
+    let next = short.decisions.iter().find(|d| d.open).unwrap().id.clone();
+    let done = engine
+        .resolve_decision(&grant(next, None), actor.clone())
+        .await
+        .unwrap();
+    assert_eq!(done.status, RunStatus::Finished, "{done:?}");
+    let grants: Vec<(CapKind, u64, Option<NodePath>, String)> = engine
+        .events_for_run(&run.id)
+        .unwrap()
+        .iter()
+        .filter_map(|e| match &e.body {
+            EventBody::GrantRecorded { cap, amount, node } => {
+                Some((*cap, *amount, node.clone(), e.actor.id.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        grants,
+        [
+            (CapKind::SessionTokens, 10_000, Some(report), "alice".into()),
+            (
+                CapKind::SessionTokens,
+                100,
+                Some(sort.clone()),
+                "alice".into()
+            ),
+            (CapKind::SessionTokens, 200, Some(sort), "alice".into()),
+        ]
+    );
+}
+
+/// A node over its memory cap reads the stop and the proposal in the notation the configuration
+/// takes for memory. A grant typed as a size applies that size in bytes, a text that is not a
+/// size is refused in the notation's words with the decision left open, and a grant with no text
+/// applies the proposal.
+///
+/// Reached by: `crates/domain/src/grant.rs`, `crates/engine/src/projection.rs`, `crates/protocol/src/views.rs`
+#[tokio::test]
+async fn a_memory_grant_typed_as_a_size_applies_its_bytes_and_none_applies_the_proposal() {
+    use yunta_domain::event::CapKind;
+    use yunta_providers::port::SessionFailureCause;
+
+    /// Bytes in a gibibyte, the unit the double's memory cap is configured in.
+    const GIB: u64 = 1 << 30;
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(repo.join(".yunta")).unwrap();
+    std::fs::write(repo.join("lib.rs"), "pub fn x() {}\n").unwrap();
+    std::fs::write(
+        repo.join(".yunta/config.yaml"),
+        "version: 1\nlimits:\n  session_memory: 2GiB\nrunners:\n  w: { provider: claude, model: sonnet }\n",
+    )
+    .unwrap();
+    init_git_repo(&repo, tmp.path());
+    let engine = Engine::open(
+        repo,
+        tmp.path().join("person"),
+        tmp.path().join("data"),
+        Arc::new(InMemoryForge::new()),
+        fixed_clock(),
+        true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
+    )
+    .unwrap();
+    engine
+        .workflows()
+        .save(
+            "memory-cap",
+            &WorkflowPlace::Project,
+            "version: 1\ndefaults:\n  runner: w\n  on_failure: { \"*\": ask }\nnodes:\n  draft:\n    kind: agent\n    prompt: Draft\n    outputs:\n      summary: text\n",
+            &ExpectedRevision::Absent,
+        )
+        .unwrap();
+    engine.set_provider_factory(ProtocolTestProvider::factory(
+        ProtocolTestMode::RefusedBy {
+            provider: "claude".into(),
+            cause: SessionFailureCause::CapExceeded {
+                cap: CapKind::Memory,
+                used: 2 * GIB + 1,
+                limit: 2 * GIB,
+            },
+        },
+        TestProviderTrace::new(),
+    ));
+    let actor = Actor::person("alice", Surface::Cli);
+    let run = engine
+        .start_run(
+            &RunRequest {
+                workflow: "memory-cap".into(),
+                ..Default::default()
+            },
+            actor.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(run.status, RunStatus::Waiting, "{run:?}");
+    let first = run.decisions.iter().find(|d| d.open).unwrap().id.clone();
+    let view = engine.get_decision(&run.id, &first).unwrap();
+    assert_eq!(
+        view.question,
+        "draft stopped: 2049MiB of memory, over its cap of 2GiB"
+    );
+    let entry = &view.menu[0];
+    assert_eq!(entry.label.as_deref(), Some("grant this node 512MiB more"));
+    assert_eq!(entry.grant.as_ref().unwrap().amount, "512MiB");
+
+    let grant = |decision: DecisionId, text: Option<&str>| DecisionResolveParams {
+        run_id: run.id.clone(),
+        decision_id: decision,
+        option: OptionId::parse("grant").unwrap(),
+        text: text.map(str::to_string),
+        answers: BTreeMap::new(),
+        delegated_actor: None,
+        expected_revision: None,
+    };
+    let refused = engine
+        .resolve_decision(&grant(first.clone(), Some("lots")), actor.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(refused.rule.as_deref(), Some("grant_amount"));
+    assert_eq!(
+        refused.fix,
+        "`lots` is not a size; give a size such as 512MiB, or none to grant the proposed 512MiB"
+    );
+    assert_eq!(
+        engine.get_run(&run.id).unwrap().revision,
+        run.revision,
+        "a refused amount leaves the decision open"
+    );
+
+    let retried = engine
+        .resolve_decision(&grant(first, Some("1GiB")), actor.clone())
+        .await
+        .unwrap();
+    assert_eq!(retried.status, RunStatus::Waiting, "{retried:?}");
+    let second = retried
+        .decisions
+        .iter()
+        .find(|d| d.open)
+        .unwrap()
+        .id
+        .clone();
+    engine
+        .resolve_decision(&grant(second, None), actor.clone())
+        .await
+        .unwrap();
+    let grants: Vec<(CapKind, u64, Option<String>)> = engine
+        .events_for_run(&run.id)
+        .unwrap()
+        .iter()
+        .filter_map(|e| match &e.body {
+            EventBody::GrantRecorded { cap, amount, node } => {
+                Some((*cap, *amount, node.as_ref().map(ToString::to_string)))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        grants,
+        [
+            (CapKind::Memory, GIB, Some("draft".into())),
+            (CapKind::Memory, 512 << 20, Some("draft".into())),
+        ]
+    );
+}
+
+/// An engine over a fresh repository whose `.yunta/config.yaml` holds `config` and whose project
+/// workflows are `workflows`, by name and source.
+fn engine_with(tmp: &TempDir, config: &str, workflows: &[(&str, &str)]) -> Engine {
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(repo.join(".yunta")).unwrap();
+    std::fs::write(repo.join("lib.rs"), "pub fn x() {}\n").unwrap();
+    std::fs::write(repo.join(".yunta/config.yaml"), config).unwrap();
+    init_git_repo(&repo, tmp.path());
+    let engine = Engine::open(
+        repo,
+        tmp.path().join("person"),
+        tmp.path().join("data"),
+        Arc::new(InMemoryForge::new()),
+        fixed_clock(),
+        true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
+    )
+    .unwrap();
+    for (name, source) in workflows {
+        engine
+            .workflows()
+            .save(
+                name,
+                &WorkflowPlace::Project,
+                source,
+                &ExpectedRevision::Absent,
+            )
+            .unwrap();
+    }
+    engine
+}
+
+/// The answer `option` to `decision` of `run`, with `text` when given.
+fn answer(
+    run: &yunta_domain::id::RunId,
+    decision: &DecisionId,
+    option: &str,
+    text: Option<&str>,
+) -> DecisionResolveParams {
+    DecisionResolveParams {
+        run_id: run.clone(),
+        decision_id: decision.clone(),
+        option: OptionId::parse(option).unwrap(),
+        text: text.map(str::to_string),
+        answers: BTreeMap::new(),
+        delegated_actor: None,
+        expected_revision: None,
+    }
+}
+
+/// The `grant` entry of a decision's menu.
+fn grant_entry(
+    view: yunta_protocol::views::DecisionView,
+) -> yunta_protocol::views::DecisionMenuEntry {
+    view.menu
+        .into_iter()
+        .find(|e| e.option.as_str() == "grant")
+        .expect("the cap decision lists grant")
+}
+
+/// A called workflow whose one node is `node_yaml`, and a workflow `outer` that calls it.
+fn called_workflows(node_yaml: &str) -> [(&'static str, String); 2] {
+    [
+        (
+            "child",
+            format!("version: 1\ndefaults:\n  runner: w\n  on_failure: {{ \"*\": ask }}\nnodes:\n{node_yaml}"),
+        ),
+        (
+            "outer",
+            "version: 1\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  sub:\n    kind: call\n    workflow: child\n"
+                .to_string(),
+        ),
+    ]
+}
+
+/// A cap decision on a node inside a called workflow grants that node: once the grant is
+/// recorded the node runs, and the decision does not open again.
+///
+/// Reached by: `crates/domain/src/scheduler.rs`, `crates/engine/src/engine.rs`
+#[tokio::test]
+async fn a_grant_from_a_cap_decision_inside_a_called_workflow_lets_its_node_run() {
+    use yunta_domain::event::{CapKind, DecisionKind};
+    let tmp = TempDir::new().unwrap();
+    let workflows = called_workflows("  x:\n    kind: command\n    script: \"true\"\n");
+    let engine = engine_with(
+        &tmp,
+        "version: 1\nlimits:\n  visits: 1\nrunners:\n  w: { provider: claude, model: sonnet }\n",
+        &workflows
+            .each_ref()
+            .map(|(name, source)| (*name, source.as_str())),
+    );
+    let actor = Actor::person("alice", Surface::Cli);
+    let run = engine
+        .start_run(
+            &RunRequest {
+                workflow: "outer".into(),
+                ..Default::default()
+            },
+            actor.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(run.status, RunStatus::Waiting, "{run:?}");
+    let decision = run.decisions.iter().find(|d| d.open).unwrap().id.clone();
+    let view = engine.get_decision(&run.id, &decision).unwrap();
+    assert_eq!(
+        (view.kind, view.node.as_str()),
+        (DecisionKind::Cap, "sub/x")
+    );
+    let proposal = grant_entry(view).grant.unwrap();
+    assert_eq!(
+        (proposal.cap, proposal.node.as_ref().map(NodePath::as_str)),
+        (CapKind::Visits, Some("sub/x"))
+    );
+
+    let done = engine
+        .resolve_decision(&answer(&run.id, &decision, "grant", None), actor)
+        .await
+        .unwrap();
+    assert_eq!(done.status, RunStatus::Finished, "{done:?}");
+    let events = engine.events_for_run(&run.id).unwrap();
+    let cap_decisions = events
+        .iter()
+        .filter(|e| {
+            matches!(
+                &e.body,
+                EventBody::DecisionOpened {
+                    decision_kind: DecisionKind::Cap,
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(cap_decisions, 1, "{events:#?}");
+    assert!(events.iter().any(
+        |e| matches!(&e.body, EventBody::NodeFinished { node, .. } if node.as_str() == "sub/x")
+    ));
+}
+
+/// A session-token grant to a node inside a called workflow raises that node's ceiling both
+/// where the run admits its session and where the session enforces it, so the retry finishes.
+///
+/// Reached by: `crates/engine/src/exec_loop/budget.rs`, `crates/engine/src/exec_loop/session.rs`, `crates/domain/src/scheduler.rs`
+#[tokio::test]
+async fn a_session_token_grant_raises_the_ceiling_of_a_node_inside_a_call() {
+    use yunta_domain::event::{CapKind, Failure};
+    let tmp = TempDir::new().unwrap();
+    let workflows = called_workflows(
+        "  sort:\n    kind: agent\n    permissions: read\n    prompt: \"Sort\"\n    criteria:\n      - expect: 'open(\"major\") == 0'\n        proves: no major findings\n",
+    );
+    let engine = engine_with(
+        &tmp,
+        "version: 1\nlimits:\n  weighted_tokens_per_run: 10000\n  weighted_tokens_per_session: 500\nrunners:\n  w: { provider: claude, model: sonnet }\n",
+        &workflows.each_ref().map(|(name, source)| (*name, source.as_str())),
+    );
+    // Every session spends 300 + 5 * 100 = 800 weighted tokens.
+    engine.set_provider_factory(ProtocolTestProvider::factory(
+        ProtocolTestMode::TurnEndedUsageOnly {
+            input: 300,
+            output: 100,
+        },
+        TestProviderTrace::new(),
+    ));
+    let actor = Actor::person("alice", Surface::Cli);
+    let run = engine
+        .start_run(
+            &RunRequest {
+                workflow: "outer".into(),
+                ..Default::default()
+            },
+            actor.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(run.status, RunStatus::Waiting, "{run:?}");
+    let decision = run.decisions.iter().find(|d| d.open).unwrap().id.clone();
+    let done = engine
+        .resolve_decision(&answer(&run.id, &decision, "grant", None), actor)
+        .await
+        .unwrap();
+    assert_eq!(done.status, RunStatus::Finished, "{done:?}");
+    let events = engine.events_for_run(&run.id).unwrap();
+    let stops: Vec<(&str, u64)> = events
+        .iter()
+        .filter_map(|e| match &e.body {
+            EventBody::NodeFailed {
+                node,
+                failure:
+                    Failure::Cap {
+                        cap: CapKind::SessionTokens,
+                        allowed,
+                        ..
+                    },
+                ..
+            } => Some((node.as_str(), *allowed)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(stops, [("sub/sort", 500)], "{events:#?}");
+    assert!(events.iter().any(|e| matches!(
+        &e.body,
+        EventBody::GrantRecorded { cap: CapKind::SessionTokens, amount: 300, node: Some(node) }
+            if node.as_str() == "sub/sort"
+    )));
+}
+
+/// The grant a `tokens` cap decision proposes is one the engine accepts: a quarter of the run's
+/// cap with no organization ceiling, the room the ceiling leaves when that is less, and none
+/// once the run is at the ceiling, where `grant` is withheld. A grant with no amount applies what
+/// the decision showed.
+///
+/// Reached by: `crates/domain/src/policy.rs`, `crates/domain/src/fold.rs`, `crates/domain/src/grant.rs`
+#[tokio::test]
+async fn a_tokens_grant_proposes_only_what_the_organization_ceiling_leaves() {
+    use yunta_domain::event::CapKind;
+    let tmp = TempDir::new().unwrap();
+    let engine = engine_with(
+        &tmp,
+        "version: 1\nlimits:\n  weighted_tokens_per_run: 80000\n  weighted_tokens_per_session: 1000000\nrunners:\n  w: { provider: claude, model: sonnet }\n",
+        &[(
+            "cap-test",
+            "version: 1\ndefaults:\n  runner: w\n  on_failure: { \"*\": ask }\nnodes:\n  step:\n    kind: agent\n    permissions: read\n    prompt: \"Exceed run cap\"\n    criteria:\n      - expect: 'open(\"major\") == 0'\n        proves: no major findings\n",
+        )],
+    );
+    // Every session spends 80,000 + 5 * 400 = 82,000 weighted tokens.
+    engine.set_provider_factory(ProtocolTestProvider::factory(
+        ProtocolTestMode::TurnEndedUsageOnly {
+            input: 80_000,
+            output: 400,
+        },
+        TestProviderTrace::new(),
+    ));
+    let actor = Actor::person("alice", Surface::Cli);
+    let start = || async {
+        let run = engine
+            .start_run(
+                &RunRequest {
+                    workflow: "cap-test".into(),
+                    ..Default::default()
+                },
+                actor.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(run.status, RunStatus::Waiting, "{run:?}");
+        let decision = run.decisions.iter().find(|d| d.open).unwrap().id.clone();
+        (run.id, decision)
+    };
+    let offer = |entry: &yunta_protocol::views::DecisionMenuEntry| {
+        (
+            entry.offered,
+            entry.label.clone(),
+            entry.grant.as_ref().map(|g| (g.cap, g.amount.clone())),
+        )
+    };
+
+    let (unbounded, decision) = start().await;
+    let entry = grant_entry(engine.get_decision(&unbounded, &decision).unwrap());
+    assert_eq!(
+        offer(&entry),
+        (
+            true,
+            Some("grant the run 20,000 more".to_string()),
+            Some((CapKind::Tokens, "20000".to_string()))
+        )
+    );
+
+    engine.set_active_policy(Some(yunta_domain::policy::OrgPolicy {
+        max_tokens_per_run: Some(90_000),
+        ..yunta_domain::policy::OrgPolicy::default()
+    }));
+    let (bounded, decision) = start().await;
+    let entry = grant_entry(engine.get_decision(&bounded, &decision).unwrap());
+    assert_eq!(
+        offer(&entry),
+        (
+            true,
+            Some("grant the run 10,000 more".to_string()),
+            Some((CapKind::Tokens, "10000".to_string()))
+        )
+    );
+    let after = engine
+        .resolve_decision(&answer(&bounded, &decision, "grant", None), actor.clone())
+        .await
+        .unwrap();
+    let grants: Vec<(CapKind, u64)> = engine
+        .events_for_run(&bounded)
+        .unwrap()
+        .iter()
+        .filter_map(|e| match &e.body {
+            EventBody::GrantRecorded { cap, amount, .. } => Some((*cap, *amount)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(grants, [(CapKind::Tokens, 10_000)]);
+
+    let at_ceiling = after.decisions.iter().find(|d| d.open).unwrap().id.clone();
+    let entry = grant_entry(engine.get_decision(&bounded, &at_ceiling).unwrap());
+    assert!(!entry.offered);
+    assert_eq!(
+        entry.not_offered_reason.as_deref(),
+        Some("the organization caps a run at 90,000 weighted tokens and the run is at that ceiling, so a grant changes nothing")
+    );
+    let refused = engine
+        .resolve_decision(&answer(&bounded, &at_ceiling, "grant", None), actor)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.rule.as_deref(), Some("option_not_offered"));
+}
+
+/// A run whose account refused every runner, at a failure decision that lists `rebind`.
+async fn account_refused_run(tmp: &TempDir) -> (Engine, yunta_domain::id::RunId, DecisionId) {
+    let engine = engine_with(
+        tmp,
+        "version: 1\nrunners:\n  primary:\n    provider: claude\n    model: sonnet\n",
+        &[(
+            "handover",
+            "version: 1\ndefaults:\n  runner: primary\n  on_failure: { \"*\": ask }\nnodes:\n  draft:\n    kind: agent\n    prompt: Draft analysis.\n    outputs:\n      summary: text\n",
+        )],
+    );
+    engine.set_provider_factory(ProtocolTestProvider::factory(
+        ProtocolTestMode::AlwaysQuotaExhausted,
+        TestProviderTrace::new(),
+    ));
+    let run = engine
+        .start_run(
+            &RunRequest {
+                workflow: "handover".into(),
+                ..Default::default()
+            },
+            Actor::person("alice", Surface::Cli),
+        )
+        .await
+        .unwrap();
+    assert_eq!(run.status, RunStatus::Waiting, "{run:?}");
+    let decision = run.decisions.iter().find(|d| d.open).unwrap().id.clone();
+    (engine, run.id, decision)
+}
+
+/// The `rebind` entry of a decision as `remote` reads it: whether it is offered and why not.
+fn rebind_entry(
+    engine: &Engine,
+    run: &yunta_domain::id::RunId,
+    decision: &DecisionId,
+    remote: bool,
+) -> (bool, Option<String>) {
+    let view = engine
+        .get_decision_for_reader(run, decision, remote)
+        .unwrap();
+    let entry = view
+        .menu
+        .into_iter()
+        .find(|e| e.option.as_str() == "rebind")
+        .expect("the failure decision lists rebind");
+    (entry.offered, entry.not_offered_reason)
+}
+
+/// Why `rebind` is withheld reads as its reader may read it: a remote reader of a run started on
+/// this machine reads the project's file as the project names it and no path of the daemon's
+/// machine, and a local reader reads the file's path.
+///
+/// Reached by: `crates/engine/src/engine.rs`
+#[tokio::test]
+async fn why_rebind_is_withheld_names_no_daemon_path_to_a_remote_reader() {
+    let tmp = TempDir::new().unwrap();
+    let (engine, run, decision) = account_refused_run(&tmp).await;
+    std::fs::write(
+        tmp.path().join("repo/.yunta/config.yaml"),
+        "version: 1\nrunners: [\n",
+    )
+    .unwrap();
+    let daemon_dir = tmp
+        .path()
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    let (offered, remote) = rebind_entry(&engine, &run, &decision, true);
+    let remote = remote.expect("the remote reader reads why rebind is withheld");
+    assert!(!offered);
+    assert!(
+        remote.contains(".yunta/config.yaml") && !remote.contains(&daemon_dir),
+        "{remote}"
+    );
+
+    let (offered, local) = rebind_entry(&engine, &run, &decision, false);
+    let local = local.expect("the local reader reads why rebind is withheld");
+    assert!(!offered);
+    assert!(local.contains(&daemon_dir), "{local}");
+}
+
+/// `rebind` to a definition whose provider does not resolve under the run's host configuration is
+/// withheld with the reason, refused when resolved, and records nothing.
+///
+/// Reached by: `crates/engine/src/engine.rs`
+#[tokio::test]
+async fn rebind_to_a_provider_that_does_not_resolve_is_withheld_and_refused() {
+    let tmp = TempDir::new().unwrap();
+    let (engine, run, decision) = account_refused_run(&tmp).await;
+    std::fs::write(
+        tmp.path().join("repo/.yunta/config.yaml"),
+        "version: 1\nrunners:\n  primary:\n    provider: ghost\n    model: sonnet\n",
+    )
+    .unwrap();
+
+    let (offered, reason) = rebind_entry(&engine, &run, &decision, false);
+    let reason = reason.expect("the view says why rebind is withheld");
+    assert!(!offered);
+    assert!(reason.contains("`ghost`"), "{reason}");
+
+    let recorded = engine.events_for_run(&run).unwrap().len();
+    let refused = engine
+        .resolve_decision(
+            &answer(&run, &decision, "rebind", None),
+            Actor::person("alice", Surface::Cli),
+        )
+        .await
+        .unwrap_err();
+    assert!(refused.fix.contains("`ghost`"), "{refused:?}");
+    assert_eq!(engine.events_for_run(&run).unwrap().len(), recorded);
+    assert!(engine.get_decision(&run, &decision).unwrap().open);
+}
+
+/// An answer is checked against the run as that answer leaves it. A waiting run whose runner's
+/// model the organization's policy forbids once it waits is repaired by `rebind` to an allowed
+/// model: `retry`, which keeps the forbidden model, is refused and records nothing, and `rebind`
+/// is accepted, records one `runner_rebound`, and the run goes on to finish on the new model.
+///
+/// Reached by: `crates/engine/src/engine.rs`, `crates/domain/src/fold.rs`
+#[tokio::test]
+async fn rebind_to_a_model_the_policy_allows_repairs_a_run_whose_model_it_forbids() {
+    let tmp = TempDir::new().unwrap();
+    let (engine, run, decision) = account_refused_run(&tmp).await;
+    engine.set_active_policy(Some(yunta_domain::policy::OrgPolicy {
+        models_allow: vec!["opus".into()],
+        ..yunta_domain::policy::OrgPolicy::default()
+    }));
+    std::fs::write(
+        tmp.path().join("repo/.yunta/config.yaml"),
+        "version: 1\nrunners:\n  primary:\n    provider: claude\n    model: opus\n",
+    )
+    .unwrap();
+    let (offered, reason) = rebind_entry(&engine, &run, &decision, false);
+    assert!(offered, "{reason:?}");
+
+    let actor = Actor::person("alice", Surface::Cli);
+    let recorded = engine.events_for_run(&run).unwrap().len();
+    let refused = engine
+        .resolve_decision(&answer(&run, &decision, "retry", None), actor.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(refused.rule.as_deref(), Some("policy_model_denied"));
+    assert!(refused.fix.contains("`sonnet`"), "{refused:?}");
+    assert_eq!(engine.events_for_run(&run).unwrap().len(), recorded);
+    assert!(engine.get_decision(&run, &decision).unwrap().open);
+
+    let trace = TestProviderTrace::new();
+    engine.set_provider_factory(ProtocolTestProvider::factory(
+        ProtocolTestMode::AutoFulfill,
+        Arc::clone(&trace),
+    ));
+    let view = engine
+        .resolve_decision(&answer(&run, &decision, "rebind", None), actor)
+        .await
+        .unwrap();
+    let rebound: Vec<String> = engine
+        .events_for_run(&run)
+        .unwrap()
+        .iter()
+        .filter_map(|event| match &event.body {
+            EventBody::RunnerRebound { config, .. } => Some(config.label()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rebound, ["claude / opus"]);
+    assert_eq!(view.status, RunStatus::Finished, "{view:?}");
+    assert_eq!(
+        trace.opened_providers.lock().unwrap().as_slice(),
+        &["claude".to_string()]
+    );
+}
+
+/// A grant raises a limit and never sets one: `run.grant` refuses a grant of a cap the run does
+/// not limit, whether its configuration says so with zero, as an unlimited token budget does, or
+/// by leaving the limit unset, as an unset session memory or a node with no timeout does, and
+/// records nothing.
+///
+/// Reached by: `crates/engine/src/engine.rs`, `crates/domain/src/grant.rs`
+#[tokio::test]
+async fn a_grant_of_a_cap_the_run_does_not_limit_is_refused() {
+    use yunta_domain::event::CapKind;
+    use yunta_protocol::methods::RunGrantParams;
+    let tmp = TempDir::new().unwrap();
+    // A project layer cannot lift the built-in token budget; the person's own layer can.
+    std::fs::create_dir_all(tmp.path().join("person")).unwrap();
+    std::fs::write(
+        tmp.path().join("person/config.yaml"),
+        "version: 1\nlimits:\n  weighted_tokens_per_run: 0\n",
+    )
+    .unwrap();
+    let engine = engine_with(
+        &tmp,
+        "version: 1\nrunners:\n  w: { provider: claude, model: sonnet }\n",
+        &[(
+            "gated",
+            "version: 1\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  ask:\n    kind: gate\n    options:\n      - id: go\n        label: Go\n  step:\n    kind: command\n    after: [ask]\n    script: \"true\"\n",
+        )],
+    );
+    let actor = Actor::person("alice", Surface::Cli);
+    let run = engine
+        .start_run(
+            &RunRequest {
+                workflow: "gated".into(),
+                ..Default::default()
+            },
+            actor.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(run.status, RunStatus::Waiting, "{run:?}");
+    for (cap, amount, node, words) in [
+        (
+            CapKind::Tokens,
+            "5000",
+            None,
+            "has no `tokens` limit, so a grant has nothing to raise",
+        ),
+        (
+            CapKind::Memory,
+            "512MiB",
+            Some("step"),
+            "has no `memory` limit at `step`, so a grant has nothing to raise",
+        ),
+        (
+            CapKind::WallTime,
+            "10m",
+            Some("step"),
+            "has no `wall_time` limit at `step`, so a grant has nothing to raise",
+        ),
+    ] {
+        let refused = engine
+            .grant_run(
+                &RunGrantParams {
+                    run_id: run.id.clone(),
+                    cap,
+                    amount: amount.into(),
+                    node: node.map(|n| NodePath::parse(n).unwrap()),
+                    delegated_actor: None,
+                },
+                actor.clone(),
+            )
+            .unwrap_err();
+        assert_eq!(refused.rule.as_deref(), Some("grant_no_limit"), "{cap}");
+        assert!(refused.fix.contains(words), "{cap}: {}", refused.fix);
+    }
+    assert!(!engine
+        .events_for_run(&run.id)
+        .unwrap()
+        .iter()
+        .any(|e| matches!(e.body, EventBody::GrantRecorded { .. })));
+}
+
 #[tokio::test]
 async fn premature_clean_exit_and_max_tokens_never_silently_pass_review_and_yaml_config_loads() {
     let tmp = TempDir::new().unwrap();
@@ -7140,6 +8164,7 @@ permissions:
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
     engine
@@ -7203,7 +8228,7 @@ nodes:
         "premature clean exit must emit NodeFailed(Failure::Session): {evs_eof:#?}"
     );
 
-    // Also verify `RunCreated.config` preserved YAML-layered forge/env/loads/scope_requests!
+    // Also verify `RunCreated.config` preserved YAML-layered forge/loads/scope_requests!
     let created_cfg = evs_eof
         .iter()
         .find_map(|e| match &e.body {
@@ -7214,7 +8239,6 @@ nodes:
     assert_eq!(created_cfg.forge.remote, "upstream");
     assert_eq!(created_cfg.forge.repo.as_deref(), Some("acme/demo"));
     assert!(created_cfg.forge.token.is_some());
-    assert_eq!(created_cfg.env_pass, vec!["CARGO_HOME"]);
     assert_eq!(
         created_cfg.default_loads,
         yunta_domain::config::LoadsPolicy::Person
@@ -7301,6 +8325,7 @@ nodes:
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
     for (inputs, field) in [
@@ -7319,7 +8344,7 @@ nodes:
             inputs,
             ..Default::default()
         };
-        assert!(!engine.preflight(&request).unwrap().ok);
+        assert!(!engine.preflight(&request).unwrap().ok());
         let err = engine
             .start_run(&request, Actor::person("alice", Surface::Cli))
             .await
@@ -7356,6 +8381,7 @@ async fn readiness_preflight_passes_on_all_native_pack_workflows_and_returns_inp
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
     engine.set_provider_factory(ProtocolTestProvider::factory(
@@ -7389,9 +8415,9 @@ async fn readiness_preflight_passes_on_all_native_pack_workflows_and_returns_inp
             )
             .unwrap_or_else(|e| panic!("readiness preflight failed for `{wf}`: {e:?}"));
         assert!(
-            report.ok,
-            "readiness preflight must pass on `{wf}`: errors={:?}, issues={:?}",
-            report.errors, report.issues
+            report.ok(),
+            "readiness preflight must pass on `{wf}`: issues={:?}",
+            report.issues
         );
         assert!(
             report.issues.is_empty(),
@@ -7466,7 +8492,7 @@ async fn readiness_preflight_passes_on_all_native_pack_workflows_and_returns_inp
 
 /// Reached by: `crates/domain/src/scheduler.rs`, `crates/engine/src/engine.rs`
 #[tokio::test]
-async fn launch_preflight_classifies_missing_and_supplied_inputs_as_input_invalid_not_workflow_invalid(
+async fn launch_preflight_names_each_missing_or_malformed_input_and_leaves_bad_defaults_to_the_workflow(
 ) {
     use yunta_engine::packs::PackManager;
     use yunta_protocol::methods::PreflightMode;
@@ -7506,6 +8532,7 @@ nodes:
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
     engine.set_provider_factory(ProtocolTestProvider::factory(
@@ -7519,7 +8546,7 @@ nodes:
             .unwrap();
     }
 
-    // 1. Launch mode on `yunta/fix` with no request -> InputInvalid, remediation: None.
+    // 1. Launch mode on `yunta/fix` with no request -> InputMissing, remediation: None.
     let fix_launch = engine
         .preflight_with_mode(
             &RunRequest {
@@ -7529,14 +8556,17 @@ nodes:
             PreflightMode::Launch,
         )
         .unwrap();
-    assert!(!fix_launch.ok);
+    assert!(!fix_launch.ok());
     assert_eq!(fix_launch.issues.len(), 1);
     assert_eq!(
         fix_launch.issues[0].kind,
-        PreflightIssueKind::InputInvalid {
+        PreflightIssueKind::InputMissing {
             input: "request".into(),
-            rule: "missing_required_input".into(),
         }
+    );
+    assert_eq!(
+        fix_launch.issues[0].message,
+        "workflow requires input `request`"
     );
     assert_eq!(fix_launch.issues[0].remediation, None);
 
@@ -7550,24 +8580,16 @@ nodes:
             PreflightMode::Launch,
         )
         .unwrap();
-    assert!(!merge_launch.ok);
-    let missing_inputs: Vec<(&str, &str)> = merge_launch
+    assert!(!merge_launch.ok());
+    let missing_inputs: Vec<&str> = merge_launch
         .issues
         .iter()
         .filter_map(|i| match &i.kind {
-            PreflightIssueKind::InputInvalid { input, rule } => {
-                Some((input.as_str(), rule.as_str()))
-            }
+            PreflightIssueKind::InputMissing { input } => Some(input.as_str()),
             _ => None,
         })
         .collect();
-    assert_eq!(
-        missing_inputs,
-        vec![
-            ("guard-baseline-sha", "missing_required_input"),
-            ("branch-name", "missing_required_input"),
-        ]
-    );
+    assert_eq!(missing_inputs, vec!["guard-baseline-sha", "branch-name"]);
     assert!(merge_launch.issues.iter().all(|i| i.remediation.is_none()));
 
     // 3. Readiness mode with a malformed supplied input -> InputInvalid, remediation: None.
@@ -7581,14 +8603,13 @@ nodes:
             PreflightMode::Readiness,
         )
         .unwrap();
-    assert!(!guided_bad.ok);
+    assert!(!guided_bad.ok());
     assert!(guided_bad.issues.iter().any(|i| {
-        i.kind
-            == PreflightIssueKind::InputInvalid {
-                input: "consult".into(),
-                rule: "invalid_input".into(),
-            }
-            && i.remediation.is_none()
+        matches!(
+            &i.kind,
+            PreflightIssueKind::InputInvalid { input, expected }
+                if input == "consult" && i.message == format!("input `consult` expects {expected}")
+        ) && i.remediation.is_none()
     }));
 
     // 4. Both Readiness and Launch modes catch invalid YAML defaults (enum mismatch AND blank
@@ -7603,7 +8624,7 @@ nodes:
                 mode,
             )
             .unwrap();
-        assert!(!bad_def.ok);
+        assert!(!bad_def.ok());
         let wf_invalid: Vec<_> = bad_def
             .issues
             .iter()
@@ -7676,6 +8697,7 @@ nodes:
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
     let actor = Actor::person("alice", Surface::Cli);
@@ -7785,6 +8807,7 @@ nodes:
             Arc::new(InMemoryForge::new()),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap();
         let mut req = RunRequest {
@@ -7870,6 +8893,7 @@ runners:
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp1.path().join("home")),
     )
     .unwrap();
     engine1
@@ -7914,7 +8938,7 @@ nodes:
             Result<yunta_providers::port::Session, yunta_providers::port::ProviderError>,
         > {
             Box::pin(async move {
-                let proxy_url = &spec.confinement.env["HTTPS_PROXY"];
+                let proxy_url = &spec.launch.confinement.env["HTTPS_PROXY"];
                 let (mut reader, mut writer) =
                     connect_mcp_socket(spec.mcp_socket.as_ref().unwrap()).await;
                 for to in ["full", "keep", "unknown", "small"] {
@@ -7997,7 +9021,7 @@ nodes:
                     control: Arc::new(Ctrl(turns_tx)),
                     events: events_rx,
                     capabilities: yunta_providers::declaration::CapabilitySet::default(),
-                    backend: yunta_sandbox::confinement::SandboxBackend::External,
+                    backend: yunta_domain::launch::SandboxBackend::External,
                 })
             })
         }
@@ -8059,6 +9083,7 @@ runners:
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp2.path().join("home")),
     )
     .unwrap();
     engine2
@@ -8279,7 +9304,7 @@ nodes:
                     control: Arc::new(Ctrl(turns_tx)),
                     events: events_rx,
                     capabilities: yunta_providers::declaration::CapabilitySet::default(),
-                    backend: yunta_sandbox::confinement::SandboxBackend::External,
+                    backend: yunta_domain::launch::SandboxBackend::External,
                 })
             })
         }
@@ -8508,6 +9533,7 @@ commands:
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp3.path().join("home")),
     )
     .unwrap();
     engine3
@@ -8575,6 +9601,7 @@ nodes:
             Arc::new(InMemoryForge::new()),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap();
         let run = engine
@@ -8654,6 +9681,7 @@ nodes:
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
     for workflow in ["logged", "structured"] {
@@ -8763,6 +9791,7 @@ nodes:
             Arc::new(InMemoryForge::new()),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap()
     }
@@ -8773,6 +9802,33 @@ nodes:
                 &RunRequest {
                     workflow: "review".into(),
                     ..Default::default()
+                },
+                Actor::person("alice", Surface::Cli),
+            )
+            .await
+            .unwrap()
+    }
+
+    /// Stops a run that waits on the failure decision an account refusal opened, as a person
+    /// does from the decision, so a test can resume it.
+    async fn stop_at_decision(engine: &Engine, run: &RunView) -> RunView {
+        assert_eq!(run.status, RunStatus::Waiting, "{run:?}");
+        let decision = run
+            .decisions
+            .iter()
+            .find(|d| d.open)
+            .expect("an open failure decision");
+        assert_eq!(decision.kind, yunta_domain::event::DecisionKind::Failure);
+        engine
+            .resolve_decision(
+                &yunta_protocol::methods::DecisionResolveParams {
+                    run_id: run.id.clone(),
+                    decision_id: decision.id.clone(),
+                    option: yunta_domain::id::OptionId::parse("stop").unwrap(),
+                    text: None,
+                    answers: BTreeMap::new(),
+                    delegated_actor: None,
+                    expected_revision: None,
                 },
                 Actor::person("alice", Surface::Cli),
             )
@@ -8813,7 +9869,7 @@ nodes:
                     .opened_providers
                     .lock()
                     .unwrap()
-                    .push(spec.provider.id);
+                    .push(spec.provider.declaration.id);
                 // Delivery can include a turn error and its terminal cause together.
                 let (tx, events) = mpsc::channel(2);
                 Ok(Session {
@@ -8832,7 +9888,7 @@ nodes:
                     }),
                     events,
                     capabilities: Default::default(),
-                    backend: yunta_sandbox::confinement::SandboxBackend::External,
+                    backend: yunta_domain::launch::SandboxBackend::External,
                 })
             })
         }
@@ -9095,7 +10151,18 @@ nodes:
             let trace = reviewers(&engine, None);
             let blocked = start(&engine).await;
             assert_eq!(trace.opened_providers.lock().unwrap().len(), 1);
-            assert_eq!(blocked.status, RunStatus::Stopped, "{message}");
+            // A rate limit stops the run until its time; an account's refusal of the runner, a
+            // spent quota or a refused credential, waits on the person's failure decision.
+            let refused_by_account = !message.starts_with("429");
+            assert_eq!(
+                blocked.status,
+                if refused_by_account {
+                    RunStatus::Waiting
+                } else {
+                    RunStatus::Stopped
+                },
+                "{message}"
+            );
             drop(engine);
             let run = open(&tmp).get_run(&blocked.id).unwrap();
             if message.ends_with("-partial") {
@@ -9204,7 +10271,11 @@ nodes:
         );
         let preview = engine.preflight(&request).unwrap();
         assert!(
-            preview.errors.iter().any(|e| e.contains("depth")),
+            preview.issues.iter().any(|issue| issue.kind
+                == yunta_protocol::views::PreflightIssueKind::OverrideInvalid {
+                    rule: "unknown_gate".into()
+                }
+                && issue.message.contains("depth")),
             "{preview:?}"
         );
         assert_eq!(
@@ -9241,8 +10312,10 @@ nodes:
         );
     }
 
+    /// A session over its own cap, while the run's budget still fits the next session, asks for
+    /// a grant to its node and not to the run.
     #[tokio::test]
-    async fn a_session_overrun_does_not_request_a_run_grant_when_the_next_slot_fits() {
+    async fn a_session_overrun_asks_for_a_grant_to_its_node_when_the_next_slot_fits() {
         let tmp = project(false);
         let config = tmp.path().join("repo/.yunta/config.yaml");
         let mut source = std::fs::read_to_string(&config).unwrap();
@@ -9255,20 +10328,20 @@ nodes:
         let run = start(&engine).await;
         let id = &run.decisions.iter().find(|d| d.open).unwrap().id;
         let decision = engine.get_decision(&run.id, id).unwrap();
-        assert!(
-            decision.question.contains("session"),
-            "{}",
-            decision.question
+        assert_eq!(
+            decision.question,
+            "review stopped: 100 weighted tokens, over its cap of 90"
         );
-        assert!(!decision.question.contains("Shortfall"));
-        assert!(decision
+        let grant = decision
             .menu
             .iter()
-            .any(|e| e.option.as_str() == "retry" && e.offered));
-        assert!(!decision
-            .menu
-            .iter()
-            .any(|e| e.option.as_str() == "grant" && e.offered));
+            .find(|e| e.option.as_str() == "grant" && e.offered)
+            .and_then(|e| e.grant.as_ref())
+            .expect("the decision offers a grant");
+        assert_eq!(
+            (grant.cap, grant.node.as_ref().map(NodePath::as_str)),
+            (yunta_domain::event::CapKind::SessionTokens, Some("review"))
+        );
     }
 
     /// Reached by: `crates/engine/src/exec_loop/budget.rs`, `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/projection.rs`
@@ -9325,7 +10398,7 @@ nodes:
         assert_eq!(decision.node.as_str(), "review");
         let view = engine.get_decision(&run.id, &decision.id).unwrap();
         assert!(
-            view.question.contains("Shortfall is 105222."),
+            view.question.contains("Shortfall is 105,222."),
             "{}",
             view.question
         );
@@ -9384,15 +10457,16 @@ nodes:
             decision_id: decision.id.clone(),
             option: yunta_domain::id::OptionId::parse("grant").unwrap(),
             expected_revision: Some(run.revision),
-            text: None,
+            text: Some("fifty".into()),
             delegated_actor: None,
             answers: BTreeMap::new(),
         };
         let actor = Actor::person("owner", Surface::Cli);
-        assert!(engine
+        let not_an_amount = engine
             .resolve_decision(&reply, actor.clone())
             .await
-            .is_err());
+            .unwrap_err();
+        assert_eq!(not_an_amount.rule.as_deref(), Some("grant_amount"));
         assert_eq!(engine.get_run(&run.id).unwrap().revision, run.revision);
         reply.text = Some("50".into());
         let done = engine
@@ -9432,7 +10506,7 @@ nodes:
             runners: BTreeMap::from([("review".into(), RunnerName::parse("logic").unwrap())]),
             ..Default::default()
         };
-        assert!(!engine.preflight(&request).unwrap().ok);
+        assert!(!engine.preflight(&request).unwrap().ok());
         let err = engine
             .start_run(&request, Actor::person("alice", Surface::Cli))
             .await
@@ -9472,9 +10546,9 @@ nodes:
         std::fs::write(workflow, source).unwrap();
         let engine = open(&tmp);
         let initial = reviewers(&engine, Some(quota));
-        let stopped = start(&engine).await;
+        let stopped = stop_at_decision(&engine, &start(&engine).await).await;
         assert_eq!(stopped.status, RunStatus::Stopped, "{stopped:?}");
-        assert_eq!(stopped.stop_reason, Some(StopReason::QuotaExhausted));
+        assert_eq!(stopped.stop_reason, Some(StopReason::Person));
         assert_eq!(stopped.usage.weighted_tokens, 117);
         assert_eq!(initial.opened_providers.lock().unwrap().len(), 2);
         let first = stopped
@@ -9549,9 +10623,18 @@ nodes:
         let tmp = project(false);
         let engine = open(&tmp);
         let _trace = reviewers(&engine, Some(ProviderKind::Codex));
-        let stopped = start(&engine).await;
+        let stopped = stop_at_decision(&engine, &start(&engine).await).await;
         assert_eq!(stopped.status, RunStatus::Stopped);
-        let path = &stopped.trees.last().expect("review checkout").path;
+        let path = &engine
+            .events_for_run(&stopped.id)
+            .unwrap()
+            .iter()
+            .rev()
+            .find_map(|e| match &e.body {
+                EventBody::TreeLeased { tree, .. } => Some(tree.clone()),
+                _ => None,
+            })
+            .expect("review checkout");
         std::fs::write(std::path::Path::new(path).join("unreviewed"), "new text").unwrap();
         drop(engine);
         let engine = open(&tmp);
@@ -9578,8 +10661,8 @@ nodes:
         std::fs::write(&skill, "Check names").unwrap();
         let engine = open(&tmp);
         let _initial = reviewers(&engine, Some(ProviderKind::Codex));
-        let stopped = start(&engine).await;
-        assert_eq!(stopped.stop_reason, Some(StopReason::QuotaExhausted));
+        let stopped = stop_at_decision(&engine, &start(&engine).await).await;
+        assert_eq!(stopped.stop_reason, Some(StopReason::Person));
         drop(engine);
 
         std::fs::write(&skill, "Check names and types").unwrap();
@@ -9598,8 +10681,8 @@ nodes:
         let tmp = project(false);
         let engine = open(&tmp);
         let _initial = reviewers(&engine, Some(ProviderKind::Codex));
-        let stopped = start(&engine).await;
-        assert_eq!(stopped.stop_reason, Some(StopReason::QuotaExhausted));
+        let stopped = stop_at_decision(&engine, &start(&engine).await).await;
+        assert_eq!(stopped.stop_reason, Some(StopReason::Person));
         drop(engine);
         let guide = tmp.path().join("repo/guidance");
         std::fs::create_dir_all(&guide).unwrap();
@@ -9645,7 +10728,7 @@ nodes:
             ProtocolTestMode::AlwaysQuotaExhausted,
             TestProviderTrace::new(),
         ));
-        let stopped = start(&engine).await;
+        let stopped = stop_at_decision(&engine, &start(&engine).await).await;
         assert_eq!(stopped.status, RunStatus::Stopped, "{stopped:?}");
         engine.set_provider_factory(ProtocolTestProvider::auto_fulfill_factory());
         let done = resume(&engine, &stopped, Some("substitute")).await;
@@ -9673,11 +10756,12 @@ nodes:
             ProtocolTestMode::AlwaysQuotaExhausted,
             TestProviderTrace::new(),
         ));
-        let stopped = start(&engine).await;
+        let stopped = stop_at_decision(&engine, &start(&engine).await).await;
         assert_eq!(stopped.status, RunStatus::Stopped);
-        let again = resume(&engine, &stopped, Some("substitute")).await;
+        let refused = resume(&engine, &stopped, Some("substitute")).await;
+        assert!(refused.sessions.iter().any(|s| s.runner == "substitute"));
+        let again = stop_at_decision(&engine, &refused).await;
         assert_eq!(again.status, RunStatus::Stopped);
-        assert!(again.sessions.iter().any(|s| s.runner == "substitute"));
 
         engine.set_provider_factory(ProtocolTestProvider::auto_fulfill_factory());
         let done = resume(&engine, &again, None).await;

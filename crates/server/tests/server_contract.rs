@@ -31,7 +31,10 @@ use yunta_protocol::methods::{
     ScheduleFireResult, ScheduleOverlap, ScheduleSetParams, TokenCreateParams, TokenPurpose,
     WebhookSetParams, WorkflowGetParams, WorkflowSaveParams, WorkflowSaveResult,
 };
-use yunta_protocol::views::{ExpectedRevision, RunView, WorkflowPlace, WorkflowSourceView};
+use yunta_protocol::views::{
+    ExpectedRevision, PreflightIssueKind, PreflightReport, RunView, WorkflowPlace,
+    WorkflowSourceView,
+};
 use yunta_server::dispatch::Dispatcher;
 use yunta_server::http::RemoteServer;
 use yunta_server::outbox::{sign_webhook_payload, MAX_WEBHOOK_ATTEMPTS};
@@ -52,11 +55,30 @@ nodes:
     run: ok
 "#;
 
+/// Whether a refused `run.start` carries a launch report that finds no workflow `name`.
+fn refused_as_not_found(err: &yunta_protocol::error::ProtocolError, name: &str) -> bool {
+    PreflightReport::of_refusal(err).is_some_and(|report| {
+        report.issues.iter().any(|issue| {
+            matches!(&issue.kind, PreflightIssueKind::WorkflowNotFound { workflow } if workflow == name)
+        })
+    })
+}
+
 fn fixed_clock() -> Clock {
     Arc::new(|| Timestamp::from_millis(1_700_000_000_000))
 }
 
 fn setup_server_fixture() -> (TempDir, Arc<InMemoryForge>, Arc<Dispatcher>) {
+    server_fixture(SIMPLE_CONFIG, "quick", SIMPLE_WORKFLOW)
+}
+
+/// A dispatcher over a committed project under `<tmp>/project` whose configuration is `config`
+/// and whose one workflow `name` is `workflow`, with every session fulfilled.
+fn server_fixture(
+    config: &str,
+    name: &str,
+    workflow: &str,
+) -> (TempDir, Arc<InMemoryForge>, Arc<Dispatcher>) {
     let tmp = TempDir::new().expect("tempdir");
     let project = tmp.path().join("project");
     let person = tmp.path().join("person");
@@ -80,8 +102,12 @@ fn setup_server_fixture() -> (TempDir, Arc<InMemoryForge>, Arc<Dispatcher>) {
         .args(["config", "user.name", "Test"])
         .status();
     std::fs::write(project.join("README.md"), "hello\n").expect("write readme");
-    std::fs::write(project.join(".yunta/config.yaml"), SIMPLE_CONFIG).expect("write config");
-    std::fs::write(project.join(".yunta/workflows/quick.yaml"), SIMPLE_WORKFLOW).expect("write wf");
+    std::fs::write(project.join(".yunta/config.yaml"), config).expect("write config");
+    std::fs::write(
+        project.join(format!(".yunta/workflows/{name}.yaml")),
+        workflow,
+    )
+    .expect("write wf");
     let add = std::process::Command::new("git")
         .current_dir(&project)
         .args(["add", "."])
@@ -104,6 +130,7 @@ fn setup_server_fixture() -> (TempDir, Arc<InMemoryForge>, Arc<Dispatcher>) {
             forge.clone(),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .expect("engine open"),
     );
@@ -129,14 +156,14 @@ fn seed_waiting_turn(dispatcher: &Dispatcher, kind: yunta_domain::event::Decisio
     let session = SessionId::example();
     let decision = DecisionId::example();
     let mut config = engine.load_config();
-    config.limits.weighted_tokens_per_run = 1_000;
-    config.limits.weighted_tokens_per_session = 600;
+    config.run.limits.weighted_tokens_per_run = 1_000;
+    config.run.limits.weighted_tokens_per_session = 600;
     let mut bodies = vec![
         EventBody::RunCreated {
             project: ProjectId::example(),
             workflow: WorkflowName::parse("quick").unwrap(),
             workflow_digest: Digest::of_bytes(SIMPLE_WORKFLOW.as_bytes()),
-            config: Box::new(config),
+            config: Box::new(config.run),
             base_sha: "a".repeat(40),
             inputs: BTreeMap::new(),
             given_gates: BTreeMap::new(),
@@ -148,6 +175,8 @@ fn seed_waiting_turn(dispatcher: &Dispatcher, kind: yunta_domain::event::Decisio
             merge_repair_item_id: None,
             workflow_pack: None,
             workflow_pack_digest: None,
+            project_config_blob: None,
+            remote_caller: false,
         },
         EventBody::NodeStarted {
             node: node.clone(),
@@ -168,7 +197,7 @@ fn seed_waiting_turn(dispatcher: &Dispatcher, kind: yunta_domain::event::Decisio
             resume_handle: None,
             requested_model: None,
             runner_name: None,
-            gateway: None,
+            launch: yunta_domain::launch::SessionLaunch::example(),
         },
         EventBody::TurnStarted {
             session: session.clone(),
@@ -301,6 +330,248 @@ async fn restart_releases_a_dead_process_without_answering_its_question_or_waivi
     assert!(view.sessions.iter().any(|s| s.parked && !s.active));
     dispatcher.resume_interrupted_runs().await;
     assert_eq!(engine.get_run(&id).unwrap().revision, state.last_seq);
+}
+
+/// One agent node on the `builder` runner, whose failure asks the person.
+const BUILDER_WORKFLOW: &str = "version: 1
+description: One agent node whose failure the person answers
+defaults:
+  runner: builder
+  on_failure:
+    \"*\": ask
+nodes:
+  draft:
+    kind: agent
+    prompt: Draft the change.
+    outputs:
+      summary: text
+";
+
+/// A project configuration whose `builder` runner is `provider / model`.
+fn builder_config(provider: &str, model: &str) -> String {
+    format!(
+        "version: 1\nproject:\n  base: main\nrunners:\n  builder:\n    provider: {provider}\n    model: {model}\n"
+    )
+}
+
+/// Calls `method` through the dispatcher as the local person and returns its result.
+async fn rpc_ok(
+    dispatcher: &Dispatcher,
+    method: &str,
+    params: serde_json::Value,
+) -> serde_json::Value {
+    use yunta_protocol::rpc::{RpcId, RpcRequest};
+    let reply = dispatcher
+        .handle(
+            RpcRequest::new(RpcId::Number(1), method, params),
+            Surface::Cli,
+        )
+        .await;
+    assert!(reply.error.is_none(), "{method}: {:?}", reply.error);
+    reply.result.expect("a result")
+}
+
+/// The run `BUILDER_WORKFLOW` started on `dispatcher` and its open decision, once the runner's
+/// sessions fail as `cause` says.
+async fn waiting_on_a_decision(
+    dispatcher: &Dispatcher,
+    cause: yunta_providers::port::SessionFailureCause,
+) -> (RunView, yunta_domain::id::DecisionId) {
+    use yunta_testkit::agent_double::{ProtocolTestMode, ProtocolTestProvider, TestProviderTrace};
+    dispatcher
+        .engine()
+        .set_provider_factory(ProtocolTestProvider::factory(
+            ProtocolTestMode::RefusedBy {
+                provider: "claude".into(),
+                cause,
+            },
+            TestProviderTrace::new(),
+        ));
+    let run: RunView = serde_json::from_value(
+        rpc_ok(
+            dispatcher,
+            "run.start",
+            json!(RunRequest {
+                workflow: "build".into(),
+                ..Default::default()
+            }),
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(
+        run.status,
+        yunta_domain::event::RunStatus::Waiting,
+        "{run:?}"
+    );
+    let decision = run
+        .decisions
+        .iter()
+        .find(|d| d.open)
+        .expect("an open decision")
+        .id
+        .clone();
+    (run, decision)
+}
+
+/// `rebind` applies the runner the configuration gives when the answer is recorded, and the
+/// answer says so: the decision was read with one change, the file was edited again, and the
+/// result names the later definition, as the log's `runner_rebound` does. The same answer sent
+/// again reads the same.
+///
+/// Reached by: `crates/domain/src/resolution.rs`, `crates/engine/src/engine.rs`, `crates/server/src/dispatch.rs`
+#[tokio::test]
+async fn rebind_answers_the_runner_the_configuration_gives_when_the_answer_is_recorded() {
+    use yunta_domain::event::EventBody;
+    use yunta_protocol::methods::DecisionResolveResult;
+    use yunta_protocol::views::{DecisionView, RunnerChangeView};
+
+    let (tmp, _forge, dispatcher) =
+        server_fixture(&builder_config("claude", "opus"), "build", BUILDER_WORKFLOW);
+    let (run, decision) = waiting_on_a_decision(
+        &dispatcher,
+        yunta_providers::port::SessionFailureCause::QuotaExhausted {
+            message: "account quota exhausted".into(),
+        },
+    )
+    .await;
+    let config = tmp.path().join("project/.yunta/config.yaml");
+    let row = |to: &str| RunnerChangeView {
+        runner: yunta_domain::id::RunnerName::parse("builder").unwrap(),
+        from: Some("claude / opus".into()),
+        to: to.into(),
+    };
+
+    std::fs::write(&config, builder_config("codex", "gpt-5.3-codex")).unwrap();
+    let shown: DecisionView = serde_json::from_value(
+        rpc_ok(
+            &dispatcher,
+            "decision.get",
+            json!({ "run_id": run.id, "decision_id": decision }),
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(
+        shown
+            .config_drift
+            .expect("the decision shows the change")
+            .runners,
+        [row("codex / gpt-5.3-codex")]
+    );
+
+    std::fs::write(&config, builder_config("codex", "gpt-5.4")).unwrap();
+    let answer = json!({ "run_id": run.id, "decision_id": decision, "option": "rebind" });
+    for _ in 0..2 {
+        let resolved: DecisionResolveResult =
+            serde_json::from_value(rpc_ok(&dispatcher, "decision.resolve", answer.clone()).await)
+                .unwrap();
+        assert_eq!(resolved.rebound, [row("codex / gpt-5.4")]);
+        assert_eq!(resolved.granted, None);
+    }
+    let recorded: Vec<String> = dispatcher
+        .engine()
+        .events_for_run(&run.id)
+        .unwrap()
+        .iter()
+        .filter_map(|event| match &event.body {
+            EventBody::RunnerRebound { config, .. } => Some(config.label()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(recorded, ["codex / gpt-5.4"]);
+}
+
+/// A cap decision answered `grant` says what the engine raised in the sentence `run.grant`
+/// answers with: the typed amount as the engine read it, the same again when the answer is sent
+/// again, and the proposal when no amount is typed.
+///
+/// Reached by: `crates/domain/src/resolution.rs`, `crates/domain/src/grant.rs`, `crates/engine/src/engine.rs`, `crates/server/src/dispatch.rs`
+#[tokio::test]
+async fn a_grant_answers_what_the_engine_raised() {
+    use yunta_domain::event::CapKind;
+    use yunta_protocol::methods::DecisionResolveResult;
+
+    let config = format!(
+        "{}limits:\n  session_wall: 30m\n",
+        builder_config("claude", "opus")
+    );
+    let (_tmp, _forge, dispatcher) = server_fixture(&config, "build", BUILDER_WORKFLOW);
+    let (run, first) = waiting_on_a_decision(
+        &dispatcher,
+        yunta_providers::port::SessionFailureCause::CapExceeded {
+            cap: CapKind::WallTime,
+            used: 1_800_400,
+            limit: 1_800_000,
+        },
+    )
+    .await;
+    let grant = |decision: &yunta_domain::id::DecisionId, text: Option<&str>| json!({ "run_id": run.id, "decision_id": decision, "option": "grant", "text": text });
+
+    let mut next = None;
+    for _ in 0..2 {
+        let resolved: DecisionResolveResult = serde_json::from_value(
+            rpc_ok(
+                &dispatcher,
+                "decision.resolve",
+                grant(&first, Some(" 10m ")),
+            )
+            .await,
+        )
+        .unwrap();
+        assert_eq!(
+            resolved.granted.as_deref(),
+            Some("granted node draft 10m more of wall time")
+        );
+        assert!(resolved.rebound.is_empty());
+        next = resolved
+            .run
+            .decisions
+            .iter()
+            .find(|d| d.open)
+            .map(|d| d.id.clone());
+    }
+    let second = next.expect("the node stops at its cap again");
+    let resolved: DecisionResolveResult =
+        serde_json::from_value(rpc_ok(&dispatcher, "decision.resolve", grant(&second, None)).await)
+            .unwrap();
+    assert_eq!(
+        resolved.granted.as_deref(),
+        Some("granted node draft 7m 30s more of wall time")
+    );
+}
+
+/// A client of protocol 1 reads and writes `run.grant`, `decision.resolve` and the preflight
+/// report in shapes this daemon does not speak, so `initialize` refuses it as `incompatible`
+/// before any call it could not decode; a client of the current version is accepted.
+///
+/// Reached by: `crates/protocol/src/methods.rs`, `crates/server/src/dispatch.rs`
+#[tokio::test]
+async fn a_client_of_protocol_1_is_refused_at_initialize() {
+    use yunta_protocol::methods::PROTOCOL_VERSION;
+    use yunta_protocol::rpc::{RpcId, RpcRequest};
+
+    let (_tmp, _forge, disp) = setup_server_fixture();
+    let initialize = |version: u32| {
+        RpcRequest::new(
+            RpcId::Number(1),
+            "initialize",
+            json!({
+                "protocol_version": version,
+                "client_name": "older-client",
+                "client_version": "0.1.0",
+                "surface": "cli",
+            }),
+        )
+    };
+    let older = disp.handle(initialize(1), Surface::Cli).await;
+    let refused = older.error.expect("a client of protocol 1 is refused");
+    assert_eq!(refused.data.code, ErrorCode::Incompatible, "{refused:?}");
+    assert_eq!(refused.data.rule.as_deref(), Some("protocol_version"));
+    let current = disp
+        .handle(initialize(PROTOCOL_VERSION), Surface::Cli)
+        .await;
+    assert!(current.error.is_none(), "{:?}", current.error);
 }
 
 #[tokio::test]
@@ -751,10 +1022,10 @@ async fn webhooks_sign_hmac_retry_dead_letter_and_surface_in_healthz() {
         poll_interval: std::time::Duration::from_millis(50),
         request_timeout: std::time::Duration::from_secs(5),
         max_attempts: MAX_WEBHOOK_ATTEMPTS as u32,
-        ca_pem: None,
         allow_private_ips: true,
     };
-    let wh_client = build_webhook_http_client(&wh_cfg).unwrap();
+    let wh_client =
+        build_webhook_http_client(&wh_cfg, &yunta_sandbox::ca_bundle::CaBundle::default()).unwrap();
     let mut now = jiff::Timestamp::now()
         .as_millisecond()
         .saturating_add(1_000);
@@ -1167,10 +1438,11 @@ async fn remote_viewer_cannot_probe_host_paths_or_person_config_and_gateway_v1_r
     let loaded_remote_cfg = disp.engine().load_config();
     assert!(
         !loaded_remote_cfg
+            .run
             .commands
             .keys()
             .any(|k| k.as_str() == "host-secret-cmd")
-            && loaded_remote_cfg.skills_paths.is_empty(),
+            && loaded_remote_cfg.run.skills_paths.is_empty(),
         "remote engine load_config must skip host person config.yaml"
     );
 
@@ -1377,7 +1649,11 @@ async fn remote_viewer_cannot_probe_host_paths_or_person_config_and_gateway_v1_r
         .call::<_, serde_json::Value>("run.start", &json!({ "workflow": "host-only-secret" }))
         .await
         .expect_err("remote run.start must never execute host person workflows");
-    assert_eq!(start_person_err.code, ErrorCode::NotFound);
+    assert_eq!(start_person_err.code, ErrorCode::Invalid);
+    assert!(
+        refused_as_not_found(&start_person_err, "host-only-secret"),
+        "{start_person_err:?}"
+    );
     let start_pack_err = runner_client
         .call::<_, serde_json::Value>(
             "run.start",
@@ -1385,7 +1661,11 @@ async fn remote_viewer_cannot_probe_host_paths_or_person_config_and_gateway_v1_r
         )
         .await
         .expect_err("remote run.start must never execute host person pack workflows");
-    assert_eq!(start_pack_err.code, ErrorCode::NotFound);
+    assert_eq!(start_pack_err.code, ErrorCode::Invalid);
+    assert!(
+        refused_as_not_found(&start_pack_err, "personal-pack/secret-pack-wf"),
+        "{start_pack_err:?}"
+    );
     // Remote `ingestion.submit` (even on the fast path with no active OrgPolicy) must reject
     // host person workflows.
     let ingest_person_err = runner_client
@@ -1608,7 +1888,7 @@ async fn remote_viewer_cannot_probe_host_paths_or_person_config_and_gateway_v1_r
                 project: yunta_domain::id::ProjectId::example(),
                 workflow: yunta_domain::id::WorkflowName::parse("quick").unwrap(),
                 workflow_digest: yunta_domain::id::Digest::of_bytes(b"quick"),
-                config: Box::new(yunta_domain::config::Config::default()),
+                config: Box::default(),
                 base_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
                 inputs: std::collections::BTreeMap::new(),
                 given_gates: std::collections::BTreeMap::new(),
@@ -1620,6 +1900,8 @@ async fn remote_viewer_cannot_probe_host_paths_or_person_config_and_gateway_v1_r
                 merge_repair_item_id: None,
                 workflow_pack: None,
                 workflow_pack_digest: None,
+                project_config_blob: None,
+                remote_caller: false,
             },
         })
         .unwrap();
@@ -1670,13 +1952,17 @@ async fn remote_viewer_cannot_probe_host_paths_or_person_config_and_gateway_v1_r
     };
     append(3, receipt(450, true));
     disp.gateway()
-        .configure(yunta_server::gateway::GatewayConfig {
-            enabled: true,
-            upstream_endpoint: "127.0.0.1:1".into(),
-            upstream_path: "/messages".into(),
-            provider_api_key: "sk-test".into(),
-            provider_header: "x-api-key".into(),
-        });
+        .configure(
+            yunta_server::gateway::GatewayConfig {
+                enabled: true,
+                upstream_endpoint: "127.0.0.1:1".into(),
+                upstream_path: "/messages".into(),
+                provider_api_key: "sk-test".into(),
+                provider_header: "x-api-key".into(),
+            },
+            &yunta_sandbox::ca_bundle::CaBundle::default(),
+        )
+        .unwrap();
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()

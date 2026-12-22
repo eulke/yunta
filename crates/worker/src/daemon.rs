@@ -11,6 +11,7 @@ use tracing::{info, warn};
 use yunta_domain::cluster::WorkerControlSignal;
 use yunta_domain::id::RunId;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
+use yunta_sandbox::host_paths::HostPaths;
 
 use crate::executor::execute_claimed_run_with_steering;
 use crate::{WorkerConfig, WorkerRunner};
@@ -59,6 +60,8 @@ pub struct WorkerDaemonConfig {
     pub poll_interval: Duration,
     pub work_dir: Option<PathBuf>,
     pub external_sandbox: bool,
+    /// The account the worker runs as, read once by its entry point.
+    pub host_paths: HostPaths,
     /// When `true`, exit cleanly after claiming and finishing one run.
     pub once: bool,
 }
@@ -66,13 +69,14 @@ pub struct WorkerDaemonConfig {
 impl WorkerDaemonConfig {
     /// Builds a continuous daemon configuration with production heartbeat and poll defaults.
     #[must_use]
-    pub fn new(worker: WorkerConfig) -> Self {
+    pub fn new(worker: WorkerConfig, host_paths: HostPaths) -> Self {
         Self {
             worker,
             heartbeat_interval: Duration::from_secs(DEFAULT_WORKER_HEARTBEAT_SECS),
             poll_interval: Duration::from_millis(DEFAULT_WORKER_POLL_MS),
             work_dir: None,
             external_sandbox: false,
+            host_paths,
             once: false,
         }
     }
@@ -155,6 +159,7 @@ impl WorkerDaemon {
                         &claim,
                         config.work_dir.as_deref(),
                         config.external_sandbox,
+                        &config.host_paths,
                         lease_cancel,
                         Some(steer_rx),
                     )

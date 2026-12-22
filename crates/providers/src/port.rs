@@ -1,7 +1,6 @@
 //! Provider runtime port, session control handle, event stream, policy broker,
 //! and error classification shared by all protocol drivers.
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -11,11 +10,13 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::mpsc;
 use yunta_domain::document::TokenTotals;
-use yunta_sandbox::confinement::{Confinement, SandboxBackend, SandboxError};
+use yunta_domain::launch::SandboxBackend;
+use yunta_sandbox::confinement::SandboxError;
 use yunta_sandbox::env::SecretRedactor;
-use yunta_sandbox::process::WatchdogViolation;
+use yunta_sandbox::process::{ProcessMark, WatchdogViolation};
 
-use crate::declaration::{CapabilitySet, DegradedCapability, ProviderDeclaration, ProviderKind};
+use crate::declaration::{CapabilitySet, DegradedCapability, ProviderKind};
+use crate::launch::{ProviderLaunch, ResolvedProvider};
 use crate::skills::{
     compile_protected_globs, compile_writable_globs, verify_write_target_full, SkillSpec,
 };
@@ -217,8 +218,12 @@ pub enum SessionFailureCause {
     },
     /// Child produced no output until watchdog idle timeout.
     Silent,
-    /// Child exceeded a watchdog resource limit (`wall_time`, `memory`, or `processes`).
-    CapExceeded { cap: String, used: u64, limit: u64 },
+    /// The session went over one of its limits; `used` and `limit` are in that cap's unit.
+    CapExceeded {
+        cap: yunta_domain::event::CapKind,
+        used: u64,
+        limit: u64,
+    },
 }
 
 /// Terminal outcome of a closed session.
@@ -410,24 +415,10 @@ impl PolicyBroker for DefaultPolicyBroker {
     }
 }
 
-/// Driver-level Claude Code gateway isolation settings applied by `open_claude`.
+/// A Codex CLI `-c model_provider=...` override: the table key, the base URL and the variable
+/// the credential travels in.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClaudeGatewaySettings {
-    /// Environment overrides written into the session `--settings` JSON file when enabled.
-    pub env: BTreeMap<String, String>,
-    /// When `true` (active gateway `auth` or built-in gateway), emit top-level `"apiKeyHelper": ""`
-    /// and set `CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST=1`.
-    pub blank_api_key_helper: bool,
-    /// When `true`, `env` carries an authentication secret so `--settings` is omitted under `loads: run`.
-    pub contains_secret: bool,
-    /// Exact environment variable receiving the gateway credential (preserved when stripping competing vars).
-    pub injected_auth_env: Option<String>,
-}
-
-/// Driver-level Codex CLI `-c model_provider=...` gateway override applied by `open_codex`
-/// and confined Codex model discovery.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CodexGatewayOverride {
+pub(crate) struct CodexGatewayOverride {
     /// Deterministic TOML bare key (`yunta_gw_<12hex>` or `yunta_gw_builtin`).
     pub provider_key: String,
     pub base_url: String,
@@ -436,30 +427,27 @@ pub struct CodexGatewayOverride {
 
 /// Complete specification passed to [`ProviderRuntime::open`].
 pub struct SessionSpec {
-    pub session_id: String,
+    /// What every process of the session carries, so its end sweeps them all.
+    pub process_mark: ProcessMark,
     pub step_id: Option<String>,
-    pub provider: ProviderDeclaration,
-    /// Optional binary override (used by `DriverContract` to run compiled Rust doubles inside the real OS box).
-    pub program_override: Option<PathBuf>,
-    /// Extra arguments appended after protocol flags (used by tests or provider options).
-    pub extra_args: Vec<String>,
+    /// The provider as this machine launches it. A driver reads from it only what its protocol
+    /// needs at runtime: how the CLI takes skills, whether the agent is a known CLI, and the
+    /// model provider a resumed Codex thread must report.
+    pub provider: ResolvedProvider,
+    /// How the process starts: the program, the arguments around the driver's own flags, the
+    /// confinement, and the files written first. [`crate::launch::derive_launch`] derives it
+    /// from `provider`; the driver applies it and decides nothing of it.
+    pub launch: ProviderLaunch,
     pub model: Option<String>,
     pub effort: Option<String>,
     pub system_prompt: Option<String>,
     pub tree: PathBuf,
     pub session_dir: PathBuf,
-    pub confinement: Confinement,
     /// Unix domain socket exposed to the session via `yunta session-bridge --socket <path>`.
     pub mcp_socket: Option<PathBuf>,
     /// Path to the `yunta` executable invoked by provider MCP config for `session-bridge`.
     pub yunta_binary: Option<PathBuf>,
     pub skills: Vec<SkillSpec>,
-    /// When `true` (`loads: person`), allow the provider CLI to load personal settings alongside run skills.
-    pub load_person_config: bool,
-    /// Optional Claude Code gateway isolation overrides applied when routing through a gateway.
-    pub claude_gateway: Option<ClaudeGatewaySettings>,
-    /// Optional Codex CLI `-c model_provider=...` gateway overrides applied when routing through a gateway.
-    pub codex_gateway: Option<CodexGatewayOverride>,
     pub resume_handle: Option<String>,
     pub policy: Arc<dyn PolicyBroker>,
     pub redactor: SecretRedactor,
@@ -569,7 +557,7 @@ pub fn watchdog_violation_to_cause(violation: WatchdogViolation) -> SessionFailu
             elapsed_ms,
             limit_ms,
         } => SessionFailureCause::CapExceeded {
-            cap: "wall_time".to_string(),
+            cap: yunta_domain::event::CapKind::WallTime,
             used: elapsed_ms,
             limit: limit_ms,
         },
@@ -577,12 +565,12 @@ pub fn watchdog_violation_to_cause(violation: WatchdogViolation) -> SessionFailu
             rss_bytes,
             limit_bytes,
         } => SessionFailureCause::CapExceeded {
-            cap: "memory".to_string(),
+            cap: yunta_domain::event::CapKind::Memory,
             used: rss_bytes,
             limit: limit_bytes,
         },
         WatchdogViolation::ProcessesExceeded { count, limit } => SessionFailureCause::CapExceeded {
-            cap: "processes".to_string(),
+            cap: yunta_domain::event::CapKind::Processes,
             used: u64::from(count),
             limit: u64::from(limit),
         },

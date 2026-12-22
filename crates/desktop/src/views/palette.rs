@@ -86,6 +86,7 @@ impl PaletteOverlay {
             TextInputEvent::Submitted(_) => {
                 this.activate_selected(None, cx);
             }
+            TextInputEvent::Left(_) => {}
             TextInputEvent::Cancelled => {
                 store_for_input.update(cx, |s, cx| {
                     if s.palette_actions_open {

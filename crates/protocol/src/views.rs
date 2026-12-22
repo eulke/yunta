@@ -14,6 +14,9 @@ use yunta_domain::document::{
 use yunta_domain::event::{DecisionKind, FailureKind, RunOutcome, RunStatus, StopReason};
 use yunta_domain::id::{DecisionId, Digest, NodePath, OptionId, RunId, SessionId, Timestamp};
 
+use crate::error::{ErrorCode, ProtocolError};
+use crate::methods::PreflightMode;
+
 pub use yunta_domain::event::Surface as RunViewSurface;
 
 /// Paged list response carrying an opaque continuation cursor.
@@ -214,6 +217,96 @@ pub struct DecisionView {
     pub resolved_option: Option<OptionId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_text: Option<String>,
+    /// What stopped the launch of the node's last visit, each with its fix, written for the
+    /// reader of this view. Empty unless the visit failed before its CLI started.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub launch_issues: Vec<LaunchIssueView>,
+    /// What the configuration says now that differs from what the run froze, for a decision
+    /// that lists `rebind`. Absent when nothing differs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_drift: Option<ConfigDriftView>,
+}
+
+/// What a person's configuration says now that differs from what the run froze at its start,
+/// worded by the engine so every screen paints the same lines. Read each time the decision is
+/// shown. Nothing here changes the run until `rebind`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ConfigDriftView {
+    /// The first line: the file that defines the changed runners now, as the project names it,
+    /// or the configuration (`Your .yunta/config.yaml changed since this run started:`). Never a
+    /// path of this machine.
+    pub heading: String,
+    /// The runner definitions `rebind` would apply.
+    #[serde(default)]
+    pub runners: Vec<RunnerChangeView>,
+    /// The sentence that names what else the configuration changed, which a live run keeps
+    /// until a new run takes it. Absent when nothing else changed. Not a runner change: `rebind`
+    /// applies those.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept: Option<String>,
+}
+
+/// One runner `rebind` would apply, or applied: the definition the run has, or had, and the one
+/// it gets, each named the way screens name a runner (`claude / opus`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RunnerChangeView {
+    pub runner: yunta_domain::id::RunnerName,
+    /// Absent when the run has no definition of the runner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    pub to: String,
+}
+
+/// What a `grant` option proposes, so a screen can prefill the amount and a caller can read it
+/// without parsing words. Resolving `grant` with no amount applies it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GrantProposalView {
+    pub cap: yunta_domain::event::CapKind,
+    /// The proposal in the notation the configuration takes for the cap's limit (`20000`,
+    /// `7m 30s`, `512MiB`): the text a screen prefills and sends back, which grants exactly
+    /// what was offered.
+    pub amount: String,
+    /// The node whose cap rises. Absent for a grant to the whole run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<NodePath>,
+}
+
+impl From<&yunta_domain::grant::GrantProposal> for GrantProposalView {
+    fn from(proposal: &yunta_domain::grant::GrantProposal) -> Self {
+        Self {
+            cap: proposal.cap,
+            amount: proposal.cap.notation().write(proposal.amount),
+            node: proposal.node.clone(),
+        }
+    }
+}
+
+/// One issue that stopped a launch, as a reader sees it. Not the recorded issue: a remote
+/// reader receives only the code, message and fix written for a remote reader.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LaunchIssueView {
+    pub code: String,
+    pub message: String,
+    pub fix: String,
+}
+
+impl LaunchIssueView {
+    /// The issue written for its reader: `remote` hides what only this machine may see.
+    #[must_use]
+    pub fn for_reader(issue: &yunta_domain::launch::LaunchIssue, remote: bool) -> Self {
+        Self {
+            code: issue.code().to_string(),
+            message: issue.message(remote),
+            fix: issue.fix(remote),
+        }
+    }
+}
+
+impl From<&yunta_domain::launch::LaunchIssue> for LaunchIssueView {
+    /// The issue as recorded: a remote reader's events are redacted before they are projected.
+    fn from(issue: &yunta_domain::launch::LaunchIssue) -> Self {
+        Self::for_reader(issue, false)
+    }
 }
 
 /// Recommendation banner on a decision.
@@ -272,6 +365,14 @@ pub struct DecisionMenuEntry {
     #[serde(default)]
     pub note_routing: Vec<NoteDestination>,
     pub recommended: bool,
+    /// The engine's words for an option whose words say more than its name: the amount and
+    /// scope a grant proposes, that a retry keeps the runner the run has. Absent for an option
+    /// every screen names by its id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// What a `grant` option proposes. Absent on every other option.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant: Option<GrantProposalView>,
 }
 
 /// Where one person note goes if a given menu option is picked.
@@ -409,7 +510,8 @@ pub struct SessionView {
     pub model: String,
     pub active: bool,
     pub parked: bool,
-    pub backend: String,
+    /// The box the session ran in, as its launch recorded it: never the reader's machine.
+    pub backend: yunta_domain::launch::SandboxBackend,
 }
 
 /// Token and cost usage summary including cost-weighted normalized total and KV hit rate.
@@ -634,7 +736,9 @@ pub struct WorkflowSourceView {
     pub place: WorkflowPlace,
     pub source: String,
     pub revision: String,
-    pub inputs: Vec<String>,
+    /// The inputs the workflow declares, as [`WorkflowInputView::declared`] gives them, so
+    /// `workflow.get` and a preflight report name the same inputs and types.
+    pub inputs: Vec<WorkflowInputView>,
     pub gates: BTreeMap<String, Vec<String>>,
 }
 
@@ -727,6 +831,82 @@ pub struct DaemonStatusView {
     pub failed_deliveries: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub maintenance_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    /// The trust store the daemon's own HTTP clients use.
+    #[serde(default)]
+    pub trust: DaemonTrustView,
+    /// What a daemon screen says beside its rows, from [`daemon_notices`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<DaemonNotice>,
+}
+
+/// The state of the daemon's trust store, as `yunta doctor` reports it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DaemonTrustView {
+    /// Why the daemon started with no trust store for its own HTTP clients; `None` when it has
+    /// one. Its clients refuse to connect until the cause is repaired and the daemon restarts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing: Option<LaunchIssueView>,
+    /// `network.ca_bundle` is set and this machine has no system roots file, so the file a
+    /// launched tool that replaces its own roots reads holds the bundle alone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bundle_without_system_roots: bool,
+}
+
+/// What a daemon screen says beside its rows, in order: each of `warnings`, then the state of
+/// `trust`. The daemon words them once on [`DaemonStatusView::notices`], so the CLI, the TUI, the
+/// desktop and the web say the same sentence.
+#[must_use]
+pub fn daemon_notices(warnings: &[String], trust: &DaemonTrustView) -> Vec<DaemonNotice> {
+    let mut notices: Vec<DaemonNotice> = warnings
+        .iter()
+        .map(|warning| DaemonNotice {
+            tone: DaemonNoticeTone::Warning,
+            text: format!("Warning: {warning}"),
+            fix: None,
+        })
+        .collect();
+    if let Some(missing) = &trust.missing {
+        notices.push(DaemonNotice {
+            tone: DaemonNoticeTone::Problem,
+            text: format!(
+                "The daemon has no trust store for its own HTTP clients: {}",
+                missing.message
+            ),
+            fix: Some(missing.fix.clone()),
+        });
+    }
+    if trust.bundle_without_system_roots {
+        notices.push(DaemonNotice {
+                tone: DaemonNoticeTone::Note,
+                text: "`network.ca_bundle` is set and this machine has no system roots file: a launched tool that replaces its own roots trusts the bundle alone.".to_string(),
+                fix: None,
+            });
+    }
+    notices
+}
+
+/// One thing a daemon screen says beside its rows, worded by [`daemon_notices`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DaemonNotice {
+    pub tone: DaemonNoticeTone,
+    pub text: String,
+    /// What repairs it, when the notice is a problem.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix: Option<String>,
+}
+
+/// How much a [`DaemonNotice`] matters to its reader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DaemonNoticeTone {
+    /// The daemon's own HTTP clients refuse to connect until it is repaired.
+    Problem,
+    /// A condition the daemon reports about itself.
+    Warning,
+    /// A fact about how launches trust certificates.
+    Note,
 }
 
 /// Evolution domain owning one pending or applied migration item.
@@ -853,20 +1033,17 @@ pub enum GatewayStatusState {
 /// Static gateway summary attached to one [`ProviderStatusView`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ProviderGatewayStatusView {
-    /// Gateway identifier (`"yunta-server"` for the built-in key-through-gateway).
-    pub id: String,
+    /// `true` for Yunta's built-in key-through-gateway; `false` for the provider's own
+    /// `providers.<id>.gateway`.
+    pub builtin: bool,
     /// Static scheme, host, and port origin when known (`None` for dynamic or invalid URLs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
     /// Network access class (`public` or `private`).
     pub access: yunta_domain::config::GatewayAccess,
-    /// Whether direct vendor egress remains enabled alongside the gateway.
-    pub direct_egress: bool,
-    /// Static configuration or policy readiness state.
+    /// The state the launch value's issues give the gateway; what is wrong is in
+    /// [`ProviderStatusView::issues`].
     pub state: GatewayStatusState,
-    /// Operator diagnostic when `state` is `invalid` or `policy_denied` (sanitized remotely).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub detail: Option<String>,
 }
 
 /// Status of one configured provider CLI returned by `provider.status`.
@@ -883,6 +1060,11 @@ pub struct ProviderStatusView {
     /// Static gateway binding summary when this provider routes through a gateway.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gateway: Option<ProviderGatewayStatusView>,
+    /// What stops a session of this provider from launching on this machine under the run's
+    /// default `loads:`, each with its fix, from the launch value a session builds. Empty when a
+    /// session would launch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub issues: Vec<LaunchIssueView>,
 }
 
 /// How a provider's model catalog was obtained.
@@ -938,17 +1120,46 @@ pub enum PreflightIssueKind {
     MissingCommands {
         commands: Vec<String>,
     },
-    NoProvidersAvailable,
+    /// A provider a session of this run may start cannot launch on this machine: `issue` is the
+    /// launch issue's code, and the [`PreflightIssue`]'s message and fix are the issue's own.
+    /// Also a provider whose gateway the configuration gets wrong for a runner that only a node
+    /// the request's inputs rule out names: `issue` is then the rule the start's gateway check
+    /// refuses with. Not a launch issue the organization's policy states, which is a
+    /// `PolicyDenied`.
+    Provider {
+        provider: String,
+        issue: String,
+    },
+    /// The request names no workflow a run can start: none is found under that name, or the
+    /// name is not a workflow name, such as `Ship` where a file system that ignores case finds
+    /// `ship.yaml`.
     WorkflowNotFound {
         workflow: String,
     },
+    /// The workflow's own definition is wrong, its defaults included: the request did not
+    /// cause it.
     WorkflowInvalid {
         rule: String,
     },
+    /// A required input with no default has no value in the request, or a blank text.
+    InputMissing {
+        input: String,
+    },
+    /// The request's value for `input` is not of the declared type. `expected` says what the
+    /// type takes, in the words of the engine's own check.
     InputInvalid {
         input: String,
+        expected: String,
+    },
+    /// The request's own choices are wrong: a gate it answers, an option it picks, a runner it
+    /// overrides, a runner it overrides with that no node uses and whose provider's gateway a
+    /// start refuses, or an input or idempotency key the engine keeps for the runs it starts
+    /// itself. `rule` is the rule the request breaks.
+    OverrideInvalid {
         rule: String,
     },
+    /// The organization's policy, or the adoption level in force, refuses the run: `rule` is the
+    /// refusal's rule, or the code of a launch issue the policy states.
     PolicyDenied {
         rule: String,
     },
@@ -957,11 +1168,56 @@ pub enum PreflightIssueKind {
         limit: u32,
     },
     BaseRefInvalid,
-    MaintenanceRequired,
     GatewayUnavailable {
         provider: String,
-        gateway: String,
     },
+}
+
+impl PreflightIssueKind {
+    /// Whether the caller fixes the issue by changing the request. `false` for what the
+    /// machine, the configuration, the policy or the workflow's own definition must change.
+    #[must_use]
+    pub const fn caller_error(&self) -> bool {
+        match self {
+            Self::WorkflowNotFound { .. }
+            | Self::InputMissing { .. }
+            | Self::InputInvalid { .. }
+            | Self::OverrideInvalid { .. } => true,
+            Self::ProjectNotInitialized
+            | Self::ConfigInvalid { .. }
+            | Self::MissingRunners { .. }
+            | Self::MissingCommands { .. }
+            | Self::Provider { .. }
+            | Self::WorkflowInvalid { .. }
+            | Self::PolicyDenied { .. }
+            | Self::ParallelRunsCap { .. }
+            | Self::BaseRefInvalid
+            | Self::GatewayUnavailable { .. } => false,
+        }
+    }
+
+    /// The rule this issue states: the rule a policy, workflow or override issue carries, the
+    /// issue a provider's launch has, or the kind's own code otherwise. Not the rule of a
+    /// refused start, which is `preflight_blocked` whatever its issues are.
+    #[must_use]
+    pub fn rule(&self) -> &str {
+        match self {
+            Self::WorkflowInvalid { rule }
+            | Self::OverrideInvalid { rule }
+            | Self::PolicyDenied { rule } => rule,
+            Self::Provider { issue, .. } => issue,
+            Self::ProjectNotInitialized => "project_not_initialized",
+            Self::ConfigInvalid { .. } => "config_invalid",
+            Self::MissingRunners { .. } => "missing_runners",
+            Self::MissingCommands { .. } => "missing_commands",
+            Self::WorkflowNotFound { .. } => "workflow_not_found",
+            Self::InputMissing { .. } => "input_missing",
+            Self::InputInvalid { .. } => "input_invalid",
+            Self::ParallelRunsCap { .. } => "parallel_runs_cap",
+            Self::BaseRefInvalid => "base_ref_invalid",
+            Self::GatewayUnavailable { .. } => "gateway_unavailable",
+        }
+    }
 }
 
 /// One structured preflight blocker surfaced by `run.preflight`.
@@ -1007,20 +1263,6 @@ pub enum WorkflowInputKind {
     },
 }
 
-impl WorkflowInputKind {
-    /// Converts this protocol input kind into its domain [`yunta_domain::workflow::InputType`].
-    #[must_use]
-    pub const fn to_domain(self) -> yunta_domain::workflow::InputType {
-        match self {
-            Self::Text => yunta_domain::workflow::InputType::Text,
-            Self::Bool => yunta_domain::workflow::InputType::Bool,
-            Self::Int => yunta_domain::workflow::InputType::Int,
-            Self::Enum => yunta_domain::workflow::InputType::Enum,
-            Self::Document { document } => yunta_domain::workflow::InputType::Document(document),
-        }
-    }
-}
-
 impl From<yunta_domain::workflow::InputType> for WorkflowInputKind {
     fn from(kind: yunta_domain::workflow::InputType) -> Self {
         match kind {
@@ -1031,13 +1273,6 @@ impl From<yunta_domain::workflow::InputType> for WorkflowInputKind {
             yunta_domain::workflow::InputType::Document(document) => Self::Document { document },
         }
     }
-}
-
-/// Validation failure for one form input checked against [`WorkflowInputView`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InputCheckError {
-    MissingRequired,
-    InvalidValue(&'static str),
 }
 
 /// Declared workflow input metadata returned by `run.preflight`.
@@ -1059,37 +1294,155 @@ pub struct WorkflowInputView {
 }
 
 impl WorkflowInputView {
-    /// Validates a trimmed interactive form input string (matching the trimmed values
-    /// submitted by interactive forms; `None` or whitespace-only is omitted from
-    /// the submitted `run.start` payload) using the canonical domain parser.
-    pub fn check_form_value(&self, raw: Option<&str>) -> Result<(), InputCheckError> {
-        let trimmed = raw.map(str::trim).unwrap_or("");
-        if trimmed.is_empty() {
-            if self.required && self.default.is_none() {
-                return Err(InputCheckError::MissingRequired);
-            }
-            return Ok(());
-        }
-        yunta_domain::scheduler::input_value_for_parts(self.kind.to_domain(), &self.values, trimmed)
-            .map(|_| ())
-            .map_err(InputCheckError::InvalidValue)
+    /// The inputs `workflow` declares, in declaration order.
+    #[must_use]
+    pub fn declared(workflow: &yunta_domain::workflow::Workflow) -> Vec<Self> {
+        workflow
+            .inputs
+            .iter()
+            .map(|(name, decl)| Self {
+                name: name.as_str().to_string(),
+                kind: WorkflowInputKind::from(decl.kind),
+                required: decl.required,
+                default: decl.default.clone(),
+                description: decl.description.clone(),
+                values: decl.values.clone(),
+                is_request: name.as_str() == "request" || decl.request == Some(true),
+            })
+            .collect()
+    }
+
+    /// Whether a person must give a value: required, and the workflow gives no default.
+    #[must_use]
+    pub const fn needs_value(&self) -> bool {
+        self.required && self.default.is_none()
+    }
+
+    /// The text a start form holds for this input once a person leaves it as `text`: the
+    /// trimmed text, or `None` when that is empty or the declared default, which the engine
+    /// applies itself.
+    #[must_use]
+    pub fn held<'a>(&self, text: &'a str) -> Option<&'a str> {
+        let trimmed = text.trim();
+        (!trimmed.is_empty() && self.default.as_deref() != Some(trimmed)).then_some(trimmed)
     }
 }
 
-/// Result of `run.preflight` validating workflow, inputs, config, and disk/slot budgets.
+/// Whether a run request can start, as `run.preflight` answers it and as `run.start` is
+/// refused by it: every blocker is one issue, and the report is `ok` when it has none.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(into = "PreflightReportJson", from = "PreflightReportJson")]
 pub struct PreflightReport {
-    pub ok: bool,
+    pub mode: PreflightMode,
     pub workflow: String,
     pub base_sha: String,
-    pub errors: Vec<String>,
     pub warnings: Vec<String>,
-    #[serde(default)]
     pub issues: Vec<PreflightIssue>,
-    #[serde(default)]
     pub project_initialized: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inputs: Vec<WorkflowInputView>,
+}
+
+/// A [`PreflightReport`] as its JSON carries it: with `ok`, written from the issues, so a reader
+/// of the JSON needs no rule to tell a blocked report. On read that `ok` is dropped and the
+/// issues decide. Its schema is the report's, under the report's name and description.
+#[derive(Serialize, Deserialize, JsonSchema)]
+struct PreflightReportJson {
+    /// The question this report answers: whether the request can launch, or whether a person
+    /// can start filling it in.
+    mode: PreflightMode,
+    ok: bool,
+    workflow: String,
+    base_sha: String,
+    warnings: Vec<String>,
+    issues: Vec<PreflightIssue>,
+    #[serde(default)]
+    project_initialized: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    inputs: Vec<WorkflowInputView>,
+}
+
+impl From<PreflightReport> for PreflightReportJson {
+    fn from(report: PreflightReport) -> Self {
+        Self {
+            ok: report.ok(),
+            mode: report.mode,
+            workflow: report.workflow,
+            base_sha: report.base_sha,
+            warnings: report.warnings,
+            issues: report.issues,
+            project_initialized: report.project_initialized,
+            inputs: report.inputs,
+        }
+    }
+}
+
+impl From<PreflightReportJson> for PreflightReport {
+    fn from(json: PreflightReportJson) -> Self {
+        Self {
+            mode: json.mode,
+            workflow: json.workflow,
+            base_sha: json.base_sha,
+            warnings: json.warnings,
+            issues: json.issues,
+            project_initialized: json.project_initialized,
+            inputs: json.inputs,
+        }
+    }
+}
+
+impl PreflightReport {
+    /// The rule of the error a start is refused with, whose data is the report.
+    pub const REFUSAL_RULE: &'static str = "preflight_blocked";
+
+    /// Whether nothing blocks: the report has no issue.
+    #[must_use]
+    pub const fn ok(&self) -> bool {
+        self.issues.is_empty()
+    }
+
+    /// What a person reads as the report's status.
+    #[must_use]
+    pub const fn status(&self) -> &'static str {
+        self.mode.status(self.ok())
+    }
+
+    /// The issue a refused start is explained and audited by: the first `PolicyDenied`, a
+    /// refusal of the organization's policy or of the adoption level in force, since nothing the
+    /// caller changes in the request starts the run while it stands, else the first issue.
+    #[must_use]
+    pub fn leading_issue(&self) -> Option<&PreflightIssue> {
+        self.issues
+            .iter()
+            .find(|issue| matches!(issue.kind, PreflightIssueKind::PolicyDenied { .. }))
+            .or_else(|| self.issues.first())
+    }
+
+    /// The error a start is refused with: `None` when the report has no issue. Its code is
+    /// `Invalid` when the caller fixes an issue by changing the request and `Refused`
+    /// otherwise, its rule is [`Self::REFUSAL_RULE`], its fix is the
+    /// [`leading issue`](Self::leading_issue)'s fix, and its data is this report.
+    #[must_use]
+    pub fn refusal(&self) -> Option<ProtocolError> {
+        let leading = self.leading_issue()?;
+        let code = if self.issues.iter().any(|issue| issue.kind.caller_error()) {
+            ErrorCode::Invalid
+        } else {
+            ErrorCode::Refused
+        };
+        Some(
+            ProtocolError::new(code, Some(Self::REFUSAL_RULE), leading.fix.clone())
+                .with_data(serde_json::to_value(self).unwrap_or_default()),
+        )
+    }
+
+    /// The report a start was refused with, when `error` is that refusal.
+    #[must_use]
+    pub fn of_refusal(error: &ProtocolError) -> Option<Self> {
+        if error.rule.as_deref() != Some(Self::REFUSAL_RULE) {
+            return None;
+        }
+        serde_json::from_value(error.data.as_ref().clone()).ok()
+    }
 }
 
 /// Result of `run.verify` validating receipt integrity and delivery verdicts.
@@ -1182,144 +1535,275 @@ mod tests {
         );
     }
 
+    fn report(mode: PreflightMode, kinds: &[PreflightIssueKind]) -> PreflightReport {
+        let issues: Vec<PreflightIssue> = kinds
+            .iter()
+            .enumerate()
+            .map(|(at, kind)| PreflightIssue {
+                kind: kind.clone(),
+                message: format!("issue {at}"),
+                fix: format!("fix {at}"),
+                remediation: None,
+            })
+            .collect();
+        PreflightReport {
+            mode,
+            workflow: "fix".into(),
+            base_sha: "abc".into(),
+            warnings: vec!["pinned starter model".into()],
+            issues,
+            project_initialized: true,
+            inputs: vec![WorkflowInputView {
+                name: "request".into(),
+                kind: WorkflowInputKind::Text,
+                required: true,
+                default: None,
+                description: None,
+                values: Vec::new(),
+                is_request: true,
+            }],
+        }
+    }
+
+    /// A start form holds a text only when it says something the workflow does not already
+    /// say: blank space around it is dropped, and an empty text or the declared default holds
+    /// nothing, so the three screens send the same request for the same steps.
     #[test]
-    fn workflow_input_view_check_form_value_covers_all_kinds_and_defaults() {
-        let req_text = WorkflowInputView {
-            name: "request".into(),
+    fn a_form_holds_a_text_only_when_it_differs_from_the_default() {
+        let input = |default: Option<&str>| WorkflowInputView {
+            name: "branch".to_string(),
             kind: WorkflowInputKind::Text,
-            required: true,
-            default: None,
-            description: Some("What needs to be fixed".into()),
-            values: Vec::new(),
-            is_request: true,
-        };
-        assert_eq!(
-            req_text.check_form_value(None),
-            Err(InputCheckError::MissingRequired)
-        );
-        assert_eq!(
-            req_text.check_form_value(Some("   \t\n")),
-            Err(InputCheckError::MissingRequired)
-        );
-        assert_eq!(req_text.check_form_value(Some("  Fix crash  ")), Ok(()));
-
-        let opt_text = WorkflowInputView {
             required: false,
-            ..req_text.clone()
-        };
-        assert_eq!(opt_text.check_form_value(None), Ok(()));
-        assert_eq!(opt_text.check_form_value(Some("   ")), Ok(()));
-
-        let req_with_default = WorkflowInputView {
-            default: Some("fallback".into()),
-            ..req_text
-        };
-        assert_eq!(req_with_default.check_form_value(None), Ok(()));
-        assert_eq!(req_with_default.check_form_value(Some("  ")), Ok(()));
-
-        let bool_inp = WorkflowInputView {
-            name: "proof".into(),
-            kind: WorkflowInputKind::Bool,
-            required: false,
-            default: Some("true".into()),
+            default: default.map(str::to_string),
             description: None,
             values: Vec::new(),
             is_request: false,
         };
-        assert_eq!(bool_inp.check_form_value(Some(" true ")), Ok(()));
-        assert_eq!(bool_inp.check_form_value(Some("false")), Ok(()));
-        assert_eq!(
-            bool_inp.check_form_value(Some("maybe")),
-            Err(InputCheckError::InvalidValue("true or false"))
+        let defaulted = input(Some("main"));
+        assert_eq!(defaulted.held("  dev "), Some("dev"));
+        assert_eq!(defaulted.held("main"), None);
+        assert_eq!(defaulted.held(" main "), None);
+        assert_eq!(defaulted.held("   "), None);
+        assert_eq!(defaulted.held(""), None);
+        assert_eq!(defaulted.held("Main"), Some("Main"));
+
+        let undefaulted = input(None);
+        assert_eq!(undefaulted.held(" main "), Some("main"));
+        assert_eq!(undefaulted.held("\t"), None);
+    }
+
+    #[test]
+    fn a_report_says_its_mode_and_never_reads_without_one() {
+        for mode in PreflightMode::ALL {
+            let sent = report(*mode, &[PreflightIssueKind::BaseRefInvalid]);
+            let wire = serde_json::to_value(&sent).unwrap();
+            assert!(wire["mode"].is_string(), "{wire}");
+            let read: PreflightReport = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(read, sent);
+
+            let mut unmoded = wire;
+            unmoded.as_object_mut().unwrap().remove("mode");
+            assert!(
+                serde_json::from_value::<PreflightReport>(unmoded).is_err(),
+                "a report without a mode is not a report"
+            );
+        }
+    }
+
+    /// The JSON says `ok` from the issues, and a JSON whose `ok` contradicts them reads as the
+    /// issues say: a reader of the JSON needs no rule, and no writer keeps the two in step.
+    #[test]
+    fn a_report_is_ok_exactly_when_it_has_no_issue() {
+        let blocked = report(PreflightMode::Launch, &[PreflightIssueKind::BaseRefInvalid]);
+        let passed = report(PreflightMode::Launch, &[]);
+        assert!(!blocked.ok());
+        assert!(passed.ok());
+        assert_eq!(serde_json::to_value(&blocked).unwrap()["ok"], false);
+        assert_eq!(serde_json::to_value(&passed).unwrap()["ok"], true);
+
+        let mut lying = serde_json::to_value(&blocked).unwrap();
+        lying["ok"] = true.into();
+        let read: PreflightReport = serde_json::from_value(lying).unwrap();
+        assert!(!read.ok());
+        assert_eq!(read, blocked);
+
+        let mut unsaid = serde_json::to_value(&passed).unwrap();
+        unsaid.as_object_mut().unwrap().remove("ok");
+        assert!(
+            serde_json::from_value::<PreflightReport>(unsaid).is_err(),
+            "the JSON always says whether the report is ok"
         );
 
-        let int_inp = WorkflowInputView {
-            name: "limit".into(),
-            kind: WorkflowInputKind::Int,
-            required: true,
-            default: None,
-            description: None,
-            values: Vec::new(),
-            is_request: false,
-        };
-        assert_eq!(
-            int_inp.check_form_value(Some("")),
-            Err(InputCheckError::MissingRequired)
+        let mut issueless = serde_json::to_value(&blocked).unwrap();
+        issueless.as_object_mut().unwrap().remove("issues");
+        assert!(
+            serde_json::from_value::<PreflightReport>(issueless).is_err(),
+            "a JSON without its issues does not read as a report that passed"
         );
-        assert_eq!(int_inp.check_form_value(Some(" -42 ")), Ok(()));
-        assert_eq!(
-            int_inp.check_form_value(Some("abc")),
-            Err(InputCheckError::InvalidValue("an integer"))
-        );
+    }
 
-        let enum_inp = WorkflowInputView {
-            name: "mode".into(),
-            kind: WorkflowInputKind::Enum,
-            required: true,
-            default: None,
-            description: None,
-            values: vec!["hold".into(), "publish".into()],
-            is_request: false,
-        };
-        assert_eq!(enum_inp.check_form_value(Some(" hold ")), Ok(()));
+    #[test]
+    fn the_status_says_which_question_an_ok_report_answered() {
         assert_eq!(
-            enum_inp.check_form_value(Some("other")),
-            Err(InputCheckError::InvalidValue(
-                "one of the declared enum values"
-            ))
+            report(PreflightMode::Launch, &[]).status(),
+            "ready to launch"
         );
+        assert_eq!(
+            report(PreflightMode::Readiness, &[]).status(),
+            "ready for inputs"
+        );
+        for mode in PreflightMode::ALL {
+            assert_eq!(
+                report(*mode, &[PreflightIssueKind::BaseRefInvalid]).status(),
+                "blocked"
+            );
+        }
+    }
 
-        let tasks_inp = WorkflowInputView {
-            name: "plan".into(),
-            kind: WorkflowInputKind::Document {
-                document: yunta_domain::document::DocumentKind::Tasks,
+    #[test]
+    fn a_start_is_refused_by_the_report_whose_issue_says_whose_fix_it_is() {
+        assert_eq!(report(PreflightMode::Launch, &[]).refusal(), None);
+
+        let caller = report(
+            PreflightMode::Launch,
+            &[
+                PreflightIssueKind::BaseRefInvalid,
+                PreflightIssueKind::InputMissing {
+                    input: "request".into(),
+                },
+            ],
+        );
+        let refused = caller.refusal().unwrap();
+        assert_eq!(refused.code, ErrorCode::Invalid);
+        assert_eq!(refused.rule.as_deref(), Some(PreflightReport::REFUSAL_RULE));
+        assert_eq!(refused.fix, "fix 0");
+        assert_eq!(PreflightReport::of_refusal(&refused), Some(caller));
+
+        let machine = report(
+            PreflightMode::Launch,
+            &[PreflightIssueKind::Provider {
+                provider: "codex".into(),
+                issue: "provider_binary_not_found".into(),
+            }],
+        );
+        let refused = machine.refusal().unwrap();
+        assert_eq!(refused.code, ErrorCode::Refused);
+        assert_eq!(PreflightReport::of_refusal(&refused), Some(machine));
+
+        let other = ProtocolError::refused("policy_expired", "refresh the policy")
+            .with_data(serde_json::to_value(report(PreflightMode::Launch, &[])).unwrap());
+        assert_eq!(PreflightReport::of_refusal(&other), None);
+    }
+
+    /// A policy issue speaks for a refused start wherever it stands among the issues, since no
+    /// change to the request starts the run while it does; without one the first issue speaks.
+    #[test]
+    fn a_refusal_speaks_for_the_policy_before_any_other_issue() {
+        let denied = report(
+            PreflightMode::Launch,
+            &[
+                PreflightIssueKind::InputMissing {
+                    input: "request".into(),
+                },
+                PreflightIssueKind::Provider {
+                    provider: "codex".into(),
+                    issue: "provider_binary_not_found".into(),
+                },
+                PreflightIssueKind::PolicyDenied {
+                    rule: "policy_provider_denied".into(),
+                },
+            ],
+        );
+        let leading = denied.leading_issue().unwrap();
+        assert_eq!(leading.kind.rule(), "policy_provider_denied");
+        assert_eq!(denied.refusal().unwrap().fix, "fix 2");
+
+        let undenied = report(
+            PreflightMode::Launch,
+            &[
+                PreflightIssueKind::BaseRefInvalid,
+                PreflightIssueKind::InputMissing {
+                    input: "request".into(),
+                },
+            ],
+        );
+        assert_eq!(undenied.leading_issue(), undenied.issues.first());
+        assert_eq!(report(PreflightMode::Launch, &[]).leading_issue(), None);
+    }
+
+    #[test]
+    fn the_caller_fixes_only_what_the_request_chose() {
+        for kind in &caller_kinds() {
+            assert!(kind.caller_error(), "{kind:?}");
+        }
+        for kind in &other_kinds() {
+            assert!(!kind.caller_error(), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn an_issue_states_the_rule_it_carries_or_its_own_code() {
+        for kind in caller_kinds().into_iter().chain(other_kinds()) {
+            let wire = serde_json::to_value(&kind).unwrap();
+            let carried = ["rule", "issue"]
+                .into_iter()
+                .find_map(|field| wire.get(field))
+                .unwrap_or(&wire["code"]);
+            assert_eq!(Some(kind.rule()), carried.as_str(), "{kind:?}");
+        }
+    }
+
+    fn caller_kinds() -> Vec<PreflightIssueKind> {
+        vec![
+            PreflightIssueKind::WorkflowNotFound {
+                workflow: "fix".into(),
             },
-            required: false,
-            default: None,
-            description: None,
-            values: Vec::new(),
-            is_request: false,
-        };
-        assert_eq!(
-            tasks_inp.check_form_value(Some(r#"{"summary":"ok","tasks":[]}"#)),
-            Ok(())
-        );
-        assert_eq!(
-            tasks_inp.check_form_value(Some("not-json")),
-            Err(InputCheckError::InvalidValue("a tasks document in JSON"))
-        );
-
-        let findings_inp = WorkflowInputView {
-            name: "review".into(),
-            kind: WorkflowInputKind::Document {
-                document: yunta_domain::document::DocumentKind::Findings,
+            PreflightIssueKind::InputMissing {
+                input: "request".into(),
             },
-            required: false,
-            default: None,
-            description: None,
-            values: Vec::new(),
-            is_request: false,
-        };
-        assert_eq!(
-            findings_inp.check_form_value(Some(r#"{"findings":[]}"#)),
-            Ok(())
-        );
-        assert_eq!(
-            findings_inp.check_form_value(Some("{}")),
-            Err(InputCheckError::InvalidValue("a findings document in JSON"))
-        );
-
-        let spec_inp = WorkflowInputView {
-            name: "spec".into(),
-            kind: WorkflowInputKind::Document {
-                document: yunta_domain::document::DocumentKind::Spec,
+            PreflightIssueKind::InputInvalid {
+                input: "count".into(),
+                expected: "an integer".into(),
             },
-            required: false,
-            default: None,
-            description: None,
-            values: Vec::new(),
-            is_request: false,
-        };
-        assert_eq!(spec_inp.check_form_value(Some("plain prose spec")), Ok(()));
+            PreflightIssueKind::OverrideInvalid {
+                rule: "unknown_gate".into(),
+            },
+        ]
+    }
+
+    fn other_kinds() -> Vec<PreflightIssueKind> {
+        vec![
+            PreflightIssueKind::ProjectNotInitialized,
+            PreflightIssueKind::ConfigInvalid {
+                scope: "project".into(),
+                path: ".yunta/config.yaml".into(),
+                line: None,
+                column: None,
+            },
+            PreflightIssueKind::MissingRunners {
+                runners: vec!["builder".into()],
+            },
+            PreflightIssueKind::MissingCommands {
+                commands: vec!["test".into()],
+            },
+            PreflightIssueKind::Provider {
+                provider: "codex".into(),
+                issue: "provider_binary_not_found".into(),
+            },
+            PreflightIssueKind::WorkflowInvalid {
+                rule: "invalid_input".into(),
+            },
+            PreflightIssueKind::PolicyDenied {
+                rule: "policy_provider_denied".into(),
+            },
+            PreflightIssueKind::ParallelRunsCap {
+                active: 1,
+                limit: 1,
+            },
+            PreflightIssueKind::BaseRefInvalid,
+            PreflightIssueKind::GatewayUnavailable {
+                provider: "codex".into(),
+            },
+        ]
     }
 }

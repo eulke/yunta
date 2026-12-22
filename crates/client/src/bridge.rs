@@ -17,13 +17,14 @@ use subtle::ConstantTimeEq;
 use tokio::sync::watch;
 use url::Url;
 use yunta_domain::document::{Part, Passage};
-use yunta_domain::id::{DecisionId, OptionId, RunId, RunnerName, SessionId};
+use yunta_domain::event::CapKind;
+use yunta_domain::id::{DecisionId, NodePath, OptionId, RunId, RunnerName, SessionId};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
-    AckResult, DecisionNoteParams, DecisionResolveParams, DelegatedActor, EventsAckParams,
-    EventsSincePage, EventsSinceParams, PublicEventRecord, Role, RunActionParams, RunGrantParams,
-    RunIdParams, RunResumeParams, SessionMessageParams, TokenCreateParams, TokenCreatedView,
-    TokenPurpose,
+    AckResult, DecisionNoteParams, DecisionResolveParams, DecisionResolveResult, DelegatedActor,
+    EventsAckParams, EventsSincePage, EventsSinceParams, PublicEventRecord, Role, RunActionParams,
+    RunGrantParams, RunGrantResult, RunIdParams, RunResumeParams, SessionMessageParams,
+    TokenCreateParams, TokenCreatedView, TokenPurpose,
 };
 use yunta_protocol::views::{DecisionView, RunView};
 
@@ -172,8 +173,13 @@ pub enum BridgeCommand {
     Resume { runner: Option<RunnerName> },
     /// `/yunta close`
     Close,
-    /// `/yunta grant <amount> [--cap <tokens|visits|wall_time>]`
-    Grant { amount: u64, cap: String },
+    /// `/yunta grant <amount> [--cap <cap>] [--node <path>]`
+    Grant {
+        /// As the person wrote it, in the cap's notation; the engine reads it.
+        amount: String,
+        cap: CapKind,
+        node: Option<NodePath>,
+    },
 }
 
 #[derive(Debug, Parser)]
@@ -228,9 +234,11 @@ enum RawBridgeSubcommand {
     },
     Close,
     Grant {
-        amount: u64,
+        amount: String,
         #[arg(long, default_value = "tokens")]
         cap: String,
+        #[arg(long)]
+        node: Option<String>,
     },
 }
 
@@ -453,43 +461,39 @@ pub fn parse_bridge_command_args_with_run(
             })
         }
         RawBridgeSubcommand::Close => Ok(BridgeCommand::Close),
-        RawBridgeSubcommand::Grant { amount, cap } => {
-            if amount == 0 {
-                return Err(ProtocolError::invalid(
-                    "invalid_grant",
-                    "`/yunta grant` amount must be greater than zero",
-                ));
-            }
-            let cap_norm = match cap.trim().to_ascii_lowercase().as_str() {
-                "tokens" => "tokens".to_string(),
-                "visits" => "visits".to_string(),
-                "wall_time" | "wall-time" => "wall_time".to_string(),
-                _ => {
-                    return Err(ProtocolError::invalid(
-                        "invalid_cap",
-                        format!("unsupported cap `{cap}` (expected tokens, visits, or wall_time)"),
-                    ));
-                }
-            };
-            Ok(BridgeCommand::Grant {
-                amount,
-                cap: cap_norm,
-            })
+        RawBridgeSubcommand::Grant { amount, cap, node } => {
+            let cap = cap
+                .parse::<CapKind>()
+                .map_err(|message| ProtocolError::invalid("invalid_cap", message))?;
+            let node = node
+                .map(|raw| {
+                    NodePath::parse(&raw).map_err(|err| {
+                        ProtocolError::invalid("invalid_node", format!("`{raw}`: {err}"))
+                    })
+                })
+                .transpose()?;
+            Ok(BridgeCommand::Grant { amount, cap, node })
         }
     }?;
     Ok((explicit_run, cmd))
 }
 
-/// Outcome returned after executing a live-run [`BridgeCommand`] against a Yunta server.
+/// Outcome returned after executing a live-run [`BridgeCommand`] against a Yunta server. It
+/// carries what a bridge says back to the person and nothing else: Slack's slash command is
+/// the one reply a person reads, and a resolution never goes through it (Slack resolves in its
+/// confirmation modal, Jira and GitHub answer only the webhook).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BridgeCommandOutcome {
-    DecisionResolved { decision_id: DecisionId },
-    NoteAdded { decision_id: DecisionId },
-    SessionSteered { interrupted: bool },
+    DecisionResolved,
+    NoteAdded,
+    SessionSteered,
     RunStopped,
     RunResumed,
     RunClosed,
-    CapGranted { cap: String, amount: u64 },
+    /// What the grant raised, in the words the engine wrote for it.
+    CapGranted {
+        granted: String,
+    },
 }
 
 /// Resolves the target open decision on `run_id`, refusing with a clear listing
@@ -632,12 +636,12 @@ pub async fn execute_bridge_command(
         } => {
             let decision_id =
                 resolve_open_decision(client, run_id, decision.or(explicit_decision_id)).await?;
-            let _: RunView = client
+            let _: DecisionResolveResult = client
                 .call(
                     "decision.resolve",
                     &yunta_protocol::methods::DecisionSubmission::scoped(DecisionResolveParams {
                         run_id: run_id.clone(),
-                        decision_id: decision_id.clone(),
+                        decision_id,
                         option,
                         text,
                         answers: BTreeMap::new(),
@@ -646,7 +650,7 @@ pub async fn execute_bridge_command(
                     }),
                 )
                 .await?;
-            Ok(BridgeCommandOutcome::DecisionResolved { decision_id })
+            Ok(BridgeCommandOutcome::DecisionResolved)
         }
         BridgeCommand::Note {
             part,
@@ -661,7 +665,7 @@ pub async fn execute_bridge_command(
                     "decision.note",
                     &DecisionNoteParams {
                         run_id: run_id.clone(),
-                        decision_id: decision_id.clone(),
+                        decision_id,
                         part,
                         passage,
                         text,
@@ -669,7 +673,7 @@ pub async fn execute_bridge_command(
                     },
                 )
                 .await?;
-            Ok(BridgeCommandOutcome::NoteAdded { decision_id })
+            Ok(BridgeCommandOutcome::NoteAdded)
         }
         BridgeCommand::Say {
             message,
@@ -693,9 +697,7 @@ pub async fn execute_bridge_command(
                     },
                 )
                 .await?;
-            Ok(BridgeCommandOutcome::SessionSteered {
-                interrupted: interrupt,
-            })
+            Ok(BridgeCommandOutcome::SessionSteered)
         }
         BridgeCommand::Stop => {
             let _: RunView = client
@@ -735,19 +737,22 @@ pub async fn execute_bridge_command(
                 .await?;
             Ok(BridgeCommandOutcome::RunClosed)
         }
-        BridgeCommand::Grant { amount, cap } => {
-            let _: RunView = client
+        BridgeCommand::Grant { amount, cap, node } => {
+            let result: RunGrantResult = client
                 .call(
                     "run.grant",
                     &RunGrantParams {
                         run_id: run_id.clone(),
-                        cap: cap.clone(),
+                        cap,
                         amount,
+                        node,
                         delegated_actor,
                     },
                 )
                 .await?;
-            Ok(BridgeCommandOutcome::CapGranted { cap, amount })
+            Ok(BridgeCommandOutcome::CapGranted {
+                granted: result.granted,
+            })
         }
     }
 }
@@ -1215,23 +1220,35 @@ mod tests {
         assert_eq!(
             parse_bridge_command("/yunta grant 50000 --cap visits").unwrap(),
             Some(BridgeCommand::Grant {
-                amount: 50_000,
-                cap: "visits".into(),
+                amount: "50000".into(),
+                cap: CapKind::Visits,
+                node: None,
             })
         );
         assert_eq!(
-            parse_bridge_command("/yunta grant 120 --cap wall_time").unwrap(),
+            parse_bridge_command("/yunta grant 10m --cap wall_time --node build").unwrap(),
             Some(BridgeCommand::Grant {
-                amount: 120,
-                cap: "wall_time".into(),
+                amount: "10m".into(),
+                cap: CapKind::WallTime,
+                node: Some(NodePath::parse("build").unwrap()),
             })
         );
         assert_eq!(
-            parse_bridge_command("/yunta grant 90 --cap wall-time").unwrap(),
+            parse_bridge_command("/yunta grant '1h 30m' --cap wall-time").unwrap(),
             Some(BridgeCommand::Grant {
-                amount: 90,
-                cap: "wall_time".into(),
+                amount: "1h 30m".into(),
+                cap: CapKind::WallTime,
+                node: None,
             })
+        );
+        assert_eq!(
+            parse_bridge_command("/yunta grant 0").unwrap(),
+            Some(BridgeCommand::Grant {
+                amount: "0".into(),
+                cap: CapKind::Tokens,
+                node: None,
+            }),
+            "the engine reads the amount with its cap, so the bridge forwards what was written"
         );
         assert_eq!(
             parse_bridge_command("/yunta say fix --strict mode").unwrap(),
@@ -1268,7 +1285,6 @@ mod tests {
         let fenced = "Example:\n```\n/yunta stop\n```\nNormal discussion.";
         assert_eq!(parse_bridge_command(fenced).unwrap(), None);
         assert!(parse_bridge_command("/yunta say \"unclosed quote").is_err());
-        assert!(parse_bridge_command("/yunta grant 0").is_err());
         assert!(parse_bridge_command("/yunta grant 10 --cap cost").is_err());
         assert!(parse_bridge_command("/yunta grant 10 --cap time").is_err());
         assert!(parse_bridge_command("/yunta grant 10 --cap bananas").is_err());

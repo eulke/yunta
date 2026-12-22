@@ -3,6 +3,7 @@ import { lazy, Suspense, useState } from "react";
 import { Button } from "../../components/ui";
 import type { RunView } from "../../protocol/generated";
 import { queryKeys } from "../../protocol/queries";
+import { requestFor, type StartDraft } from "./startRunForm";
 
 const StartRunDialog = lazy(async () => ({
   default: (await import("./StartRunDialog")).StartRunDialog,
@@ -10,11 +11,9 @@ const StartRunDialog = lazy(async () => ({
 
 export type SetupDraft = {
   workflow: string;
-  request: string;
+  draft: StartDraft;
   askAlways: boolean;
   correction: RunView | undefined;
-  inputs: Record<string, Record<string, string>>;
-  touched: Record<string, Record<string, boolean>>;
   optional: Record<string, boolean>;
 };
 export function setupKey(actor: string | undefined, project: string | null | undefined) {
@@ -34,7 +33,9 @@ export function SetupReturn({ actor, project }: { actor: string; project: string
   if (!data) return null;
   const resume = () => {
     void client.invalidateQueries({
-      queryKey: queryKeys.preflight(data.workflow, data.correction?.project ?? project),
+      queryKey: queryKeys.preflight(
+        requestFor(data.draft, data.workflow, data.correction?.project ?? project),
+      ),
       refetchType: "none",
     });
     setOpen(true);

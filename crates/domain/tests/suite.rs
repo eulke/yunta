@@ -156,7 +156,7 @@ nodes:
         .unwrap();
         for also in [false, true] {
             let mut state = RunState {
-                config: config.clone(),
+                config: config.run.clone(),
                 status: RunStatus::Running,
                 inputs: BTreeMap::from([("also".into(), also.to_string())]),
                 ..Default::default()
@@ -813,7 +813,7 @@ nodes:
 #[test]
 fn networked_command_without_repeatable_parses_as_non_repeatable() {
     let mut cfg = fixture_config();
-    cfg.commands.insert(
+    cfg.run.commands.insert(
         yunta_domain::id::CommandName::parse("publish-archive").unwrap(),
         yunta_domain::config::CommandSpec {
             cmd: "curl https://archive.example".to_string(),
@@ -1027,7 +1027,7 @@ nodes:
                 project: yunta_domain::id::ProjectId::example(),
                 workflow: yunta_domain::id::WorkflowName::example(),
                 workflow_digest: Digest::example(),
-                config: Box::new(cfg),
+                config: Box::new(cfg.run),
                 base_sha: "base".to_string(),
                 inputs: BTreeMap::new(),
                 given_gates: BTreeMap::new(),
@@ -1039,6 +1039,8 @@ nodes:
                 merge_repair_item_id: None,
                 workflow_pack: None,
                 workflow_pack_digest: None,
+                project_config_blob: None,
+                remote_caller: false,
             },
         ),
         (
@@ -1121,7 +1123,7 @@ nodes:
                 project: yunta_domain::id::ProjectId::example(),
                 workflow: yunta_domain::id::WorkflowName::example(),
                 workflow_digest: Digest::example(),
-                config: Box::new(cfg),
+                config: Box::new(cfg.run),
                 base_sha: "base".to_string(),
                 inputs: BTreeMap::new(),
                 given_gates: BTreeMap::new(),
@@ -1133,6 +1135,8 @@ nodes:
                 merge_repair_item_id: None,
                 workflow_pack: None,
                 workflow_pack_digest: None,
+                project_config_blob: None,
+                remote_caller: false,
             },
         ),
         (
@@ -1390,7 +1394,7 @@ proptest! {
                 project: yunta_domain::id::ProjectId::example(),
                 workflow: yunta_domain::id::WorkflowName::example(),
                 workflow_digest: Digest::example(),
-                config: Box::new(cfg),
+                config: Box::new(cfg.run),
                 base_sha: "base".to_string(),
                 inputs: BTreeMap::new(),
                 given_gates: BTreeMap::new(),
@@ -1402,6 +1406,8 @@ proptest! {
                 merge_repair_item_id: None,
                 workflow_pack: None,
                 workflow_pack_digest: None,
+                project_config_blob: None,
+                remote_caller: false,
             },
         }];
 
@@ -1472,8 +1478,8 @@ proptest! {
 #[test]
 fn persisted_events_config_and_receipts_ignore_unknown_json_fields() {
     use yunta_domain::config::{
-        CommandSpec, Config, ForgeConfig, HookStep, HooksConfig, KnownCli, LimitsConfig,
-        McpServerConfig, PermissionsConfig, ProviderConfig, RunnerConfig, WorkspaceConfig,
+        CommandSpec, ForgeConfig, HookStep, HooksConfig, LimitsConfig, McpServerConfig,
+        PermissionsConfig, RunConfig, RunnerConfig, WorkspaceConfig,
     };
     use yunta_domain::document::{
         AcceptedDeviation, KnowledgePin, Part, Receipt, ReceiptSession, RejudgmentReceipt,
@@ -1503,7 +1509,7 @@ fn persisted_events_config_and_receipts_ignore_unknown_json_fields() {
         inject_extra(cur);
     }
 
-    let mut cfg = Config::default();
+    let mut cfg = RunConfig::default();
     cfg.commands.insert(
         CommandName::parse("test").unwrap(),
         CommandSpec {
@@ -1514,19 +1520,6 @@ fn persisted_events_config_and_receipts_ignore_unknown_json_fields() {
             flake_sensitive: false,
             report: yunta_domain::config::CommandReportFormat::None,
             environment: None,
-        },
-    );
-    cfg.providers.insert(
-        ProviderId::parse("claude").unwrap(),
-        ProviderConfig {
-            cli: Some(KnownCli::Claude),
-            acp: vec![],
-            command: vec![],
-            hosts: vec![],
-            env: BTreeMap::new(),
-            secrets: vec![],
-            gateway: None,
-            source_scope: None,
         },
     );
     cfg.runners.insert(
@@ -1582,6 +1575,8 @@ fn persisted_events_config_and_receipts_ignore_unknown_json_fields() {
                 merge_repair_item_id: None,
                 workflow_pack: None,
                 workflow_pack_digest: None,
+                project_config_blob: None,
+                remote_caller: false,
             },
         },
         Event {
@@ -1695,7 +1690,6 @@ fn persisted_events_config_and_receipts_ignore_unknown_json_fields() {
                 // All 11 Config structs inside RunCreated:
                 inject_extra_at(&mut val, &["body", "config"]);
                 inject_extra_at(&mut val, &["body", "config", "commands", "test"]);
-                inject_extra_at(&mut val, &["body", "config", "providers", "claude"]);
                 inject_extra_at(&mut val, &["body", "config", "runners", "builder"]);
                 inject_extra_at(&mut val, &["body", "config", "mcp", "docs"]);
                 inject_extra_at(&mut val, &["body", "config", "hooks"]);
@@ -1751,7 +1745,7 @@ fn persisted_events_config_and_receipts_ignore_unknown_json_fields() {
             provider: ProviderId::parse("claude").unwrap(),
             model: "sonnet".to_string(),
             sandbox: "seatbelt".to_string(),
-            gateway: None,
+            launch: yunta_domain::launch::SessionLaunch::example(),
         }],
         tokens: TokenTotals {
             uncached_input: 100,
@@ -1825,4 +1819,81 @@ fn a_plan_edit_invalidates_only_the_changed_contract_and_transitive_dependents()
     assert!(old.impacted_tasks(&old).is_empty());
     changed.design = None;
     assert_eq!(changed.impacted_tasks(&old).len(), 8);
+}
+
+#[test]
+fn run_created_freezes_the_work_and_the_start_scope_but_no_host_value() {
+    use yunta_domain::{
+        config::RunConfig,
+        event::{Actor, Event, EventBody, Surface},
+        fold::{fold, RunState},
+        id::{Digest, ProjectId, RunId, Seq, Timestamp, WorkflowName},
+    };
+
+    let run = RunId::from_parts(1_760_000_000_000, 1);
+    let at = Timestamp::from_millis(1_760_000_000_000);
+    let proj_blob = Digest::of_bytes(b"version: 1\n");
+    let created = |remote_caller: bool| Event {
+        run: run.clone(),
+        seq: Seq::FIRST,
+        at,
+        actor: Actor::person("alice", Surface::Cli),
+        body: EventBody::RunCreated {
+            project: ProjectId::example(),
+            workflow: WorkflowName::parse("demo").unwrap(),
+            workflow_digest: Digest::of_bytes(b"wf"),
+            config: Box::new(RunConfig::default()),
+            base_sha: "abc123".to_string(),
+            inputs: BTreeMap::new(),
+            given_gates: BTreeMap::new(),
+            work_item_fingerprint: None,
+            effective_level: None,
+            spend_project: None,
+            ask_always: false,
+            runner_overrides: BTreeMap::new(),
+            merge_repair_item_id: None,
+            workflow_pack: None,
+            workflow_pack_digest: None,
+            project_config_blob: Some(proj_blob.clone()),
+            remote_caller,
+        },
+    };
+
+    let local = created(false);
+    let local_json = serde_json::to_value(&local).unwrap();
+    let config_keys: Vec<&str> = local_json["body"]["config"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    for host_key in [
+        "gateways",
+        "providers",
+        "cli_gateway_bindings",
+        "gateway_violations",
+        "secrets",
+        "upstream_proxy",
+        "network_ca_bundle",
+        "env_pass",
+        "read",
+        "sandbox_external",
+    ] {
+        assert!(
+            !config_keys.contains(&host_key),
+            "run_created must not freeze host key `{host_key}`: {config_keys:?}"
+        );
+    }
+    assert!(local_json["body"].get("remote_caller").is_none());
+    let local_rt: Event = serde_json::from_value(local_json).unwrap();
+    assert_eq!(local_rt, local);
+
+    let state = fold(RunState::default(), &local);
+    assert_eq!(state.project_config_blob, Some(proj_blob.clone()));
+    assert!(!state.remote_caller);
+
+    let remote = created(true);
+    let remote_rt: Event = serde_json::from_str(&serde_json::to_string(&remote).unwrap()).unwrap();
+    assert_eq!(remote_rt, remote);
+    assert!(fold(RunState::default(), &remote).remote_caller);
 }

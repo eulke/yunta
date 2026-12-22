@@ -8,23 +8,25 @@ Every compatibility promise is enforced by an automated test suite in CI:
 
 | Promise | Automated check |
 |---|---|
-| An append-only event log written by a published release can always be read and replayed deterministically. | `crates/engine/tests/replay_corpus.rs` (canonical JSONL event-log corpus and SQLite projection rebuilds) |
-| A client and a daemon using the same integer protocol version (`protocol_version = 1`) interoperate cleanly, ignoring unknown additive fields and surfacing explicit `incompatible` errors when versions differ. | `TransportContract` across Unix socket, HTTP, and browser client framing (`crates/client`, `crates/server`) |
+| An append-only event log is read by every later release, each event kept as written, and replays deterministically in a release that reads every event shape it holds. A release that stops reading a shape names it under **What you change** in [CHANGELOG.md](../CHANGELOG.md), and a run that holds such an event opens for inspection and is never driven. | `crates/engine/tests/replay_corpus.rs` (canonical JSONL event-log corpus and SQLite projection rebuilds) and `crates/store/tests/postgres_s3_contract.rs` (an event the binary does not decode is kept as written, and its run is never driven) |
+| A client and a daemon using the same integer protocol version (`protocol_version = 2`) interoperate cleanly, ignoring unknown additive fields and surfacing explicit `incompatible` errors when versions differ. | `TransportContract` across Unix socket, HTTP, and browser client framing (`crates/client`, `crates/server`) |
 | Workflow and configuration YAML documents declaring `version: 1` remain valid and statically checkable. | Bundled pack and `version: 1` workflow corpus (`crates/engine/tests/replay_corpus.rs`, `cargo xtask packs`) |
 | SQLite and PostgreSQL stores migrate forward cleanly without losing events or projections. | Forward migration suites in `crates/store` |
-| Every provider CLI has an explicit supported version range checked at preflight. | `ProviderDeclaration` version ranges (`crates/providers`) and `cargo xtask canary` |
+| Every provider CLI has an explicit supported version range checked at preflight. | `ProviderDeclaration` version ranges (`crates/providers`) |
 | Command-line flags and subcommands preserve their meaning across minor and patch releases. | CLI `--help` stability checks (`crates/cli`) |
 
 ## Protocol and schema versioning
 
-- **JSON-RPC protocol:** `protocol_version` is an unsigned integer (currently `1`) checked by strict equality during `initialize`; any mismatch fails immediately with `incompatible`. Additive methods and optional JSON fields preserve compatibility within `protocol_version = 1`, while breaking wire changes increment the integer version.
+- **JSON-RPC protocol:** `protocol_version` is an unsigned integer (currently `2`) checked by strict equality during `initialize`; any mismatch fails immediately with `incompatible`. Additive methods and optional JSON fields preserve compatibility within `protocol_version = 2`, while breaking wire changes increment the integer version.
 - **Public schemas:** Document schemas live under `schemas/` and the complete JSON-RPC method catalog lives at `crates/protocol/schemas/methods.json`. Both are generated directly from Rust domain and protocol types and checked in CI via `cargo xtask schema --check`.
-- **Event log forward compatibility:** Event records, snapshots, receipts, and persisted configuration layers ignore unknown additive JSON fields during deserialization while YAML parsers continue rejecting unknown keys in authored files. `fold` processes every known variant explicitly and preserves `has_unknown_event` if a newer event kind is encountered during read-only inspection so older binaries never silently corrupt state. Stale or unreadable `run_snapshots` rows automatically fall back to replaying `events_for_run` from sequence 1.
+- **Event log forward compatibility:** Event records, snapshots, receipts, and persisted configuration layers ignore unknown additive JSON fields during deserialization while YAML parsers continue rejecting unknown keys in authored files. `fold` processes every known variant explicitly and preserves `has_unknown_event` if an event kind or shape this binary does not read is encountered during read-only inspection, whether a newer release wrote it or an earlier one, so a binary never silently corrupts state and never drives that run. Stale or unreadable `run_snapshots` rows automatically fall back to replaying `events_for_run` from sequence 1.
 - **Database migrations:** Both `SqliteStore` (WAL mode, locked by `<data_dir>/yunta.db.lock`) and `PostgresStore` execute checksummed forward-only migrations, verify physical schema contracts and `meta.projection_version` before sealing checksums, and fail closed on tampered checksums or newer database versions. Local SQLite daemons can boot into Maintenance Mode for explicit operator recovery via `yunta migrate --apply`, while PostgreSQL deployments run explicit operator migrations via `yunta migrate --apply --postgres-url <DSN>`.
 
 ## Provider CLI version matrix
 
 Preflight checks verify the installed provider CLI version before opening a confined session. Versions below the supported floor fail preflight with an actionable upgrade message; versions above the tested range log a warning while continuing.
+
+The [canary workflow](../.github/workflows/canary.yml) installs the newest Claude Code and Codex from their authors' own installers, nightly and before every release, and launches each through the built `yunta` on Linux and macOS with one turn (`yunta provider probe <id> --turn`). A release publishes only when every provider whose API key the repository holds answers ready; [CONTRIBUTING](../CONTRIBUTING.md#ci-and-releases) says when it runs and which secrets it needs.
 
 | Provider | Binary | Supported range | Transport | Confinement |
 |---|---|---|---|---|

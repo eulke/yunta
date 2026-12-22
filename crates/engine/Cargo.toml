@@ -12,8 +12,8 @@ default = []
 k8s = ["dep:k8s-openapi", "dep:kube"]
 
 [dependencies]
+base64.workspace = true
 const-hex.workspace = true
-directories.workspace = true
 flate2.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true
@@ -34,7 +34,6 @@ serde.workspace = true
 serde-saphyr.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-shellexpand.workspace = true
 tar.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
@@ -57,6 +56,8 @@ yunta-workspace.workspace = true
 nix = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
+rcgen.workspace = true
+tokio-rustls.workspace = true
 yunta-testkit.workspace = true
 
 [lints]

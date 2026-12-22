@@ -399,6 +399,15 @@ impl MainWindow {
         })
         .detach();
 
+        cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.connection.update(cx, |conn, cx| {
+                    conn.read_shown_decisions_again(WindowOrigin::Main, cx);
+                });
+            }
+        })
+        .detach();
+
         let store_appearance = store.clone();
         cx.observe_window_appearance(window, move |_, window, cx| {
             let app = window.appearance();

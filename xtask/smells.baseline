@@ -2,6 +2,8 @@ command_new_outside_owner 0
 dash_in_prod_strings 0
 debug_format_reaching_reader 0
 doc_reference 0
+home_lookup_outside_owner 0
+http_client_outside_owner 0
 let_underscore_in_prod 0
 numeric_const_without_reason 0
 parenthesized_plural_in_prod_strings 0

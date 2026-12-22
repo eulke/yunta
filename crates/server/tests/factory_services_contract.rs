@@ -38,7 +38,7 @@ use yunta_workspace::git::HermeticGit;
 fn init_sample_git_repo(dir: &Path) {
     std::fs::create_dir_all(dir).unwrap();
     let scratch = dir.join(".git-scratch");
-    let git = HermeticGit::new(scratch).unwrap();
+    let git = HermeticGit::new(scratch, &yunta_testkit::host::path_var()).unwrap();
     git.run(dir, &["init", "-b", "main"]).unwrap();
     std::fs::create_dir_all(dir.join(".yunta/workflows")).unwrap();
     std::fs::write(dir.join("tracked.txt"), "initial-content\n").unwrap();
@@ -96,6 +96,7 @@ async fn continuous_worker_daemon_local_blobs_wfq_checkpoint_and_fencing_e2e() {
             forge,
             live_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .expect("open engine"),
     );
@@ -196,6 +197,7 @@ async fn continuous_worker_daemon_local_blobs_wfq_checkpoint_and_fencing_e2e() {
         poll_interval: Duration::from_millis(50),
         work_dir: Some(tmp.path().join("w1-work")),
         external_sandbox: true,
+        host_paths: yunta_testkit::host::host_paths(tmp.path().join("worker-home")),
         once: true,
     };
     let w1_summary = WorkerDaemon::run(w1_cfg, CancellationToken::new())
@@ -256,6 +258,7 @@ async fn continuous_worker_daemon_local_blobs_wfq_checkpoint_and_fencing_e2e() {
             vec![EventBody::GrantRecorded {
                 cap: CapKind::Tokens,
                 amount: 999_999,
+                node: None,
             }],
         )
         .await
@@ -500,6 +503,7 @@ async fn continuous_worker_daemon_local_blobs_wfq_checkpoint_and_fencing_e2e() {
         poll_interval: Duration::from_millis(50),
         work_dir: Some(tmp.path().join("w2-work")),
         external_sandbox: true,
+        host_paths: yunta_testkit::host::host_paths(tmp.path().join("worker-home")),
         once: true,
     };
     let w2_summary = WorkerDaemon::run(w2_cfg, CancellationToken::new())
@@ -585,7 +589,7 @@ async fn postgres_minio_multi_pod_failover_notify_backup_and_worker_recovery_e2e
     };
 
     // Ensure MinIO bucket exists before starting Control Planes.
-    let s3_setup = S3BlobStore::new(s3_cfg.clone()).expect("s3 setup");
+    let s3_setup = S3BlobStore::new(s3_cfg.clone(), reqwest::Client::builder()).expect("s3 setup");
     s3_setup
         .ensure_bucket_exists_async()
         .await
@@ -599,7 +603,9 @@ async fn postgres_minio_multi_pod_failover_notify_backup_and_worker_recovery_e2e
     let p1_data = tmp.path().join("pod1");
     std::fs::create_dir_all(&p1_data).unwrap();
     let store1 = ControlStore::connect_postgres(pg_cfg.clone()).expect("pod1 postgres");
-    let blobs1 = BlobBackend::S3(S3BlobStore::new(s3_cfg.clone()).expect("pod1 s3"));
+    let blobs1 = BlobBackend::S3(
+        S3BlobStore::new(s3_cfg.clone(), reqwest::Client::builder()).expect("pod1 s3"),
+    );
     let eng1 = Arc::new(
         Engine::open_with_backends(
             project.clone(),
@@ -610,6 +616,7 @@ async fn postgres_minio_multi_pod_failover_notify_backup_and_worker_recovery_e2e
             Arc::new(InMemoryForge::new()),
             live_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .expect("pod1 engine"),
     );
@@ -637,7 +644,8 @@ async fn postgres_minio_multi_pod_failover_notify_backup_and_worker_recovery_e2e
     let p2_data = tmp.path().join("pod2");
     std::fs::create_dir_all(&p2_data).unwrap();
     let store2 = ControlStore::connect_postgres(pg_cfg.clone()).expect("pod2 postgres");
-    let blobs2 = BlobBackend::S3(S3BlobStore::new(s3_cfg).expect("pod2 s3"));
+    let blobs2 =
+        BlobBackend::S3(S3BlobStore::new(s3_cfg, reqwest::Client::builder()).expect("pod2 s3"));
     let eng2 = Arc::new(
         Engine::open_with_backends(
             project.clone(),
@@ -648,6 +656,7 @@ async fn postgres_minio_multi_pod_failover_notify_backup_and_worker_recovery_e2e
             Arc::new(InMemoryForge::new()),
             live_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .expect("pod2 engine"),
     );
@@ -837,6 +846,7 @@ async fn postgres_minio_multi_pod_failover_notify_backup_and_worker_recovery_e2e
         poll_interval: Duration::from_millis(50),
         work_dir: Some(tmp.path().join("s3-w1")),
         external_sandbox: true,
+        host_paths: yunta_testkit::host::host_paths(tmp.path().join("worker-home")),
         once: true,
     };
     let w1_summary = WorkerDaemon::run(w1_cfg, CancellationToken::new())
@@ -919,6 +929,7 @@ async fn postgres_minio_multi_pod_failover_notify_backup_and_worker_recovery_e2e
         poll_interval: Duration::from_millis(50),
         work_dir: Some(tmp.path().join("s3-w2")),
         external_sandbox: true,
+        host_paths: yunta_testkit::host::host_paths(tmp.path().join("worker-home")),
         once: true,
     };
     let w2_summary = WorkerDaemon::run(w2_cfg, CancellationToken::new())

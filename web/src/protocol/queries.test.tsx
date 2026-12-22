@@ -4,6 +4,7 @@ import { act, cleanup, render, renderHook, waitFor } from "@testing-library/reac
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { yuntaClient } from "./client";
 import type { InitializeResult } from "./generated";
+import { PROTOCOL_VERSION } from "./generated";
 import {
   queryKeys,
   RealtimeProvider,
@@ -51,7 +52,7 @@ afterEach(() => {
 });
 
 const INIT_OK: InitializeResult = {
-  protocol_version: 1,
+  protocol_version: PROTOCOL_VERSION,
   server_version: "0.1.0",
   capabilities: [],
   role: "admin",
@@ -122,7 +123,11 @@ describe("RealtimeProvider & useRunTopicSubscription", () => {
     expect(initFrame.method).toBe("initialize");
 
     act(() => {
-      sock?.receive({ jsonrpc: "2.0", id: initFrame.id, result: { protocol_version: 1 } });
+      sock?.receive({
+        jsonrpc: "2.0",
+        id: initFrame.id,
+        result: { protocol_version: PROTOCOL_VERSION },
+      });
     });
 
     const subscribedTopics = (sock?.sent ?? [])
@@ -267,7 +272,11 @@ describe("RealtimeProvider & useRunTopicSubscription", () => {
     act(() => {
       sock?.open();
       const initFrame = JSON.parse(sock?.sent[0] ?? "{}") as { id: number };
-      sock?.receive({ jsonrpc: "2.0", id: initFrame.id, result: { protocol_version: 1 } });
+      sock?.receive({
+        jsonrpc: "2.0",
+        id: initFrame.id,
+        result: { protocol_version: PROTOCOL_VERSION },
+      });
     });
 
     // Project-scoped merge_queue_changed must preserve proj-b items in global cache.

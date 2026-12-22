@@ -2,26 +2,31 @@
 //! decisions, providers, configuration, and combined doctor reports.
 
 use serde_json::Value;
-use surco_core::{Document, IconKind, TableRow};
+use surco_core::{Block, Document, IconKind, KeyValueRow, RichText, TableRow};
 use surco_tokens::Tone;
 use yunta_domain::config::Config;
 use yunta_domain::event::Event;
-use yunta_protocol::methods::{RunDeleteResult, RunPruneResult, WorkflowSaveResult};
+use yunta_protocol::methods::{
+    readiness_verdict, DecisionResolveResult, RunDeleteResult, RunGrantResult, RunPruneResult,
+    WorkflowSaveResult,
+};
 use yunta_protocol::views::{
     ConfigSourceView, DaemonStatusView, DecisionSummaryView, MigrationPlanView,
     ModelDiscoverySource, NodeRouteView, ProjectInitView, ProviderModelCatalogView,
     ProviderStatusView, RunView, WorkflowCheckView,
 };
 
-use super::labels::{ask_policy_label, loads_policy_label, read_mode_label, workflow_place_label};
+use super::labels::{ask_policy_label, read_mode_label, workflow_place_label};
 use super::render_generic_value;
 use crate::blocks::{
     cell_plain, cell_strong, cell_toned, code_block, col_left, col_right, headline_doc, kv,
     kv_block, kv_code, note, problem_callout, prose, ribbon_doc, section, section_toned,
     table_block, titled_doc,
 };
+use crate::plan::applied_lines;
 use crate::views::{
-    daemon_status_rows, decision_kind_label, node_status_tone, provider_status_blocks,
+    daemon_notice_blocks, daemon_status_rows, decision_kind_label, node_status_tone,
+    render_run_status,
 };
 
 /// Renders registered projects (`yunta project list`).
@@ -57,6 +62,35 @@ pub fn render_workflow_save(res: &WorkflowSaveResult) -> Document {
         kv("layer", workflow_place_label(&res.place)),
         kv_code("revision", &res.revision),
     ]))
+}
+
+/// Renders `run.grant` result (`yunta grant`): what the grant raised, in the words the engine
+/// wrote for it.
+#[must_use]
+pub fn render_run_grant(res: &RunGrantResult) -> Document {
+    headline_doc(
+        Tone::Success,
+        Some(IconKind::Check),
+        "Cap granted",
+        res.run.id.short_id(),
+    )
+    .with(prose(&res.granted))
+}
+
+/// Renders `decision.resolve` result (`yunta decide`): the run, with what the answer applied
+/// right under its header and before its details, each runner `rebind` applied
+/// (`applied runners.builder  claude / opus -> codex / gpt-5.3-codex`) and what `grant` raised.
+#[must_use]
+pub fn render_decision_resolve(res: &DecisionResolveResult) -> Document {
+    let mut doc = render_run_status(&res.run);
+    let applied = applied_lines(res).into_iter().map(prose);
+    let header = doc
+        .blocks
+        .iter()
+        .take_while(|block| matches!(block, Block::BadgeRow { .. }))
+        .count();
+    doc.blocks.splice(header..header, applied);
+    doc
 }
 
 /// Renders `run.delete` result (`yunta delete`).
@@ -521,27 +555,28 @@ pub fn render_config_value(val: &Value) -> Document {
         return render_generic_value("Configuration", val);
     };
     let mut doc = titled_doc("Configuration").with(kv_block(vec![
-        kv("base", &cfg.project_base),
-        kv("ask", ask_policy_label(cfg.default_ask)),
-        kv("loads", loads_policy_label(cfg.default_loads)),
-        kv("read mode", read_mode_label(cfg.permissions.read_mode)),
+        kv("base", &cfg.run.project_base),
+        kv("ask", ask_policy_label(cfg.run.default_ask)),
+        kv("loads", cfg.run.default_loads.as_str()),
+        kv("read mode", read_mode_label(cfg.host.read.mode)),
         kv(
             "run token cap",
-            cfg.limits.weighted_tokens_per_run.to_string(),
+            cfg.run.limits.weighted_tokens_per_run.to_string(),
         ),
         kv(
             "session token cap",
-            cfg.limits.weighted_tokens_per_session.to_string(),
+            cfg.run.limits.weighted_tokens_per_session.to_string(),
         ),
-        kv("parallel runs", cfg.limits.parallel_runs.to_string()),
+        kv("parallel runs", cfg.run.limits.parallel_runs.to_string()),
         kv(
             "parallel sessions",
-            cfg.limits.parallel_sessions.to_string(),
+            cfg.run.limits.parallel_sessions.to_string(),
         ),
     ]));
 
-    if !cfg.runners.is_empty() {
+    if !cfg.run.runners.is_empty() {
         let rows = cfg
+            .run
             .runners
             .iter()
             .map(|(name, runner)| {
@@ -567,8 +602,9 @@ pub fn render_config_value(val: &Value) -> Document {
         ));
     }
 
-    if !cfg.commands.is_empty() {
+    if !cfg.run.commands.is_empty() {
         let rows = cfg
+            .run
             .commands
             .iter()
             .map(|(name, spec)| {
@@ -584,10 +620,10 @@ pub fn render_config_value(val: &Value) -> Document {
         ));
     }
 
-    if !cfg.network_hosts.is_empty() {
+    if !cfg.run.network_hosts.is_empty() {
         doc = doc.with(kv_block(vec![kv(
             "network hosts",
-            cfg.network_hosts.join(", "),
+            cfg.run.network_hosts.join(", "),
         )]));
     }
 
@@ -605,8 +641,11 @@ pub fn render_doctor_report(
 ) -> Document {
     let available = providers.iter().filter(|p| p.available).count();
     let sandbox_available = daemon.sandbox_backend != "unavailable";
-    let ready =
-        config.ok && sandbox_available && available > 0 && daemon.maintenance_reason.is_none();
+    let ready = config.ok
+        && sandbox_available
+        && available > 0
+        && daemon.maintenance_reason.is_none()
+        && daemon.trust.missing.is_none();
     let (tone, icon, state) = if ready {
         (Tone::Success, Some(IconKind::Check), "ready")
     } else {
@@ -620,6 +659,7 @@ pub fn render_doctor_report(
             Some("install bubblewrap (`bwrap`) on Linux or verify Seatbelt/AppContainer support"),
         ));
     }
+    daemon_blocks.extend(daemon_notice_blocks(daemon));
     let mut doc =
         headline_doc(tone, icon, "Doctor check", state).with(section("Daemon", daemon_blocks));
 
@@ -649,7 +689,7 @@ pub fn render_doctor_report(
     let mut provider_blocks = if providers.is_empty() {
         vec![prose("No providers configured.")]
     } else {
-        provider_status_blocks(providers)
+        provider_verdict_blocks(providers)
     };
     if available == 0 {
         provider_blocks.push(problem_callout(
@@ -669,6 +709,28 @@ pub fn render_doctor_report(
             .collect()
     };
     doc.with(section("Configuration", cfg_blocks))
+}
+
+/// One line per provider: its verdict and its first problem, from the issues the launch value
+/// names, then where the whole proof is.
+fn provider_verdict_blocks(providers: &[ProviderStatusView]) -> Vec<Block> {
+    let rows = providers
+        .iter()
+        .map(|provider| {
+            let verdict = readiness_verdict(provider.issues.len());
+            match provider.issues.first() {
+                None => kv(&provider.id, verdict),
+                Some(first) => KeyValueRow::new(
+                    &provider.id,
+                    RichText::toned(Tone::Danger, format!("{verdict} {}", first.message)),
+                ),
+            }
+        })
+        .collect();
+    vec![
+        kv_block(rows),
+        note("`yunta provider probe <id>` shows how a provider would launch on this machine and proves each step."),
+    ]
 }
 
 /// Renders the `yunta doctor` report when the local daemon is operating in Maintenance Mode,

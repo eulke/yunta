@@ -11,9 +11,10 @@ use std::path::PathBuf;
 use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::Shell;
 use surco_cli::ColorWhen;
+use yunta_domain::event::CapKind;
 
 pub use self::args::{
-    parse_key_value, AskArg, CapArg, CheckProfileArg, ColorArg, CompletionShell, ConfigScopeArg,
+    parse_key_value, AskArg, CapParser, CheckProfileArg, ColorArg, CompletionShell, ConfigScopeArg,
     DeploymentOutcomeArg, GlyphsArg, GraphFormat, KeyValue, RoleArg, ScheduleCatchupArg,
     ScheduleOverlapArg, TokenPurposeArg, WorkflowShape,
 };
@@ -224,12 +225,13 @@ pub enum Command {
     Resume {
         /// Run id or unique suffix.
         run: String,
-        /// Grant additional cap units before resuming.
+        /// Grant more of `--cap` to the whole run before resuming, in the notation the
+        /// configuration takes for that limit (`500000`, `10m`, `512MiB`).
         #[arg(long, value_name = "AMOUNT")]
-        grant: Option<u64>,
-        /// Cap kind for `--grant` (`tokens`, `visits`, `wall_time`).
-        #[arg(long, value_enum, default_value_t = CapArg::Tokens, requires = "grant")]
-        cap: CapArg,
+        grant: Option<String>,
+        /// The cap `--grant` raises for the whole run.
+        #[arg(long, default_value = "tokens", value_parser = CapParser, requires = "grant")]
+        cap: CapKind,
         /// Override runner name on resume.
         #[arg(long, value_name = "RUNNER")]
         runner: Option<String>,
@@ -239,11 +241,17 @@ pub enum Command {
     Grant {
         /// Run id or unique suffix.
         run: String,
-        /// Additional cap units to grant.
-        amount: u64,
-        /// Cap kind (`tokens`, `visits`, or `wall_time`).
-        #[arg(long, value_enum, default_value_t = CapArg::Tokens)]
-        cap: CapArg,
+        /// How much more, in the notation the configuration takes for the cap's limit: a whole
+        /// number of weighted tokens, visits or processes (`20000`), a duration of wall time
+        /// (`10m`, `1h 30m`), or a size of memory or disk (`512MiB`, `2GiB`).
+        amount: String,
+        /// The cap to raise.
+        #[arg(long, default_value = "tokens", value_parser = CapParser)]
+        cap: CapKind,
+        /// The node whose cap rises; without it the grant raises the cap at every node. The
+        /// run's `tokens` budget takes no node.
+        #[arg(long, value_name = "PATH")]
+        node: Option<String>,
     },
 
     /// Close a run without finishing.
@@ -364,8 +372,15 @@ pub enum Command {
         /// Run a command inside the project confinement box.
         #[arg(long = "box", conflicts_with = "rebuild")]
         box_mode: bool,
-        /// Apply one provider profile's network gateway confinement (without secrets) to `--box`.
-        #[arg(long, value_name = "PROVIDER", requires = "box_mode")]
+        /// Apply a provider's network gateway confinement to `--box`.
+        // `requires` alone lets `--rebuild --provider` through: clap waives a requirement that
+        // conflicts with an argument given.
+        #[arg(
+            long,
+            value_name = "PROVIDER",
+            requires = "box_mode",
+            conflicts_with = "rebuild"
+        )]
         provider: Option<String>,
         /// Command and arguments executed by `--box`.
         #[arg(last = true, value_name = "CMD", requires = "box_mode")]

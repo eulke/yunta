@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use yunta_domain::config::Config;
 use yunta_domain::document::TokenTotals;
 use yunta_domain::event::{Actor, Event, EventBody};
 use yunta_domain::id::{Digest, ProjectId, RunId, Seq, SessionId, Timestamp, WorkflowName};
@@ -34,7 +33,7 @@ fn main() -> ExitCode {
             project: ProjectId::example(),
             workflow: WorkflowName::example(),
             workflow_digest: Digest::example(),
-            config: Box::new(Config::default()),
+            config: Box::default(),
             base_sha: "abc123".to_string(),
             inputs: BTreeMap::new(),
             given_gates: BTreeMap::new(),
@@ -46,6 +45,8 @@ fn main() -> ExitCode {
             merge_repair_item_id: None,
             workflow_pack: None,
             workflow_pack_digest: None,
+            project_config_blob: None,
+            remote_caller: false,
         },
     };
     if store.append(&init).is_err() {

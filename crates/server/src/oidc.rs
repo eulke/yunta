@@ -20,9 +20,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as Sha2Digest, Sha256};
 use tokio::sync::RwLock;
 use url::{Host, Url};
-use yunta_domain::rag::{is_cloud_metadata_ip, is_non_global_ip};
+use yunta_domain::network_address::{is_cloud_metadata_ip, is_non_global_ip};
+use yunta_engine::trust::http_client_builder;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::Role;
+use yunta_sandbox::ca_bundle::CaBundle;
 
 use crate::auth::AuthContext;
 
@@ -62,8 +64,6 @@ pub struct OidcConfig {
     pub role_map: BTreeMap<String, Role>,
     /// Role assigned when an authenticated OIDC token matches no entry in `role_map`.
     pub default_role: Role,
-    /// Optional PEM root CA bundle trusted when fetching discovery/JWKS over HTTPS.
-    pub ca_cert_pem: Option<Vec<u8>>,
     /// Allowed clock skew in seconds for `exp` and `nbf` checks.
     pub clock_skew_secs: i64,
 }
@@ -79,7 +79,6 @@ impl OidcConfig {
             groups_claim: "groups".to_string(),
             role_map: BTreeMap::new(),
             default_role: Role::Viewer,
-            ca_cert_pem: None,
             clock_skew_secs: DEFAULT_CLOCK_SKEW_SECS,
         }
     }
@@ -118,23 +117,6 @@ impl OidcConfig {
             Ok(raw) if !raw.trim().is_empty() => parse_role_name(raw.trim())?,
             _ => Role::Viewer,
         };
-        let ca_path = std::env::var("YUNTA_OIDC_CA_CERT")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                std::env::var("YUNTA_CA_CERT")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-            });
-        let ca_cert_pem = match ca_path {
-            Some(path) => Some(std::fs::read(path.trim()).map_err(|err| {
-                ProtocolError::invalid(
-                    "invalid_oidc_ca_cert",
-                    format!("cannot read OIDC CA certificate `{}`: {err}", path.trim()),
-                )
-            })?),
-            None => None,
-        };
         Ok(Some(Self {
             issuer,
             audience,
@@ -142,7 +124,6 @@ impl OidcConfig {
             groups_claim,
             role_map,
             default_role,
-            ca_cert_pem,
             clock_skew_secs: DEFAULT_CLOCK_SKEW_SECS,
         }))
     }
@@ -217,7 +198,6 @@ struct CachedJwks {
     discovered_at_ms: i64,
     keys: Vec<Jwk>,
     fetched_at_ms: i64,
-    static_keys: bool,
 }
 
 /// External OIDC bearer JWT verifier backed by `jsonwebtoken` with cached JWKS fetching.
@@ -229,13 +209,14 @@ pub struct OidcVerifier {
 }
 
 impl OidcVerifier {
-    /// Creates an [`OidcVerifier`] that discovers and caches keys from `config.issuer`.
-    pub fn new(config: OidcConfig) -> Result<Self, ProtocolError> {
+    /// Creates an [`OidcVerifier`] that discovers and caches keys from `config.issuer`,
+    /// trusting the roots of `ca_bundle` when it fetches discovery and keys over HTTPS.
+    pub fn new(config: OidcConfig, ca_bundle: &CaBundle) -> Result<Self, ProtocolError> {
         let allow_loopback = issuer_is_loopback(&config.issuer);
         let allow_private_issuer = issuer_is_private_literal(&config.issuer);
         let issuer_host_name = issuer_host(&config.issuer);
         let http = build_oidc_http_client(
-            config.ca_cert_pem.as_deref(),
+            ca_bundle,
             allow_loopback,
             issuer_host_name,
             allow_private_issuer,
@@ -244,33 +225,6 @@ impl OidcVerifier {
             config,
             http,
             cache: RwLock::new(CachedJwks::default()),
-            refresh_lock: tokio::sync::Mutex::new(()),
-        })
-    }
-
-    /// Creates an [`OidcVerifier`] backed by a static in-memory JWK set (for deterministic tests).
-    pub fn with_static_jwks(config: OidcConfig, keys: Vec<Jwk>) -> Result<Self, ProtocolError> {
-        let allow_loopback = issuer_is_loopback(&config.issuer);
-        let allow_private_issuer = issuer_is_private_literal(&config.issuer);
-        let issuer_host_name = issuer_host(&config.issuer);
-        let http = build_oidc_http_client(
-            config.ca_cert_pem.as_deref(),
-            allow_loopback,
-            issuer_host_name,
-            allow_private_issuer,
-        )?;
-        Ok(Self {
-            config,
-            http,
-            cache: RwLock::new(CachedJwks {
-                jwks_uri: None,
-                authorization_endpoint: None,
-                token_endpoint: None,
-                discovered_at_ms: i64::MAX / 2,
-                keys,
-                fetched_at_ms: i64::MAX / 2,
-                static_keys: true,
-            }),
             refresh_lock: tokio::sync::Mutex::new(()),
         })
     }
@@ -304,8 +258,7 @@ impl OidcVerifier {
     ) -> Result<OidcBrowserEndpoints, ProtocolError> {
         {
             let guard = self.cache.read().await;
-            let fresh = guard.static_keys
-                || now_ms.saturating_sub(guard.discovered_at_ms) < JWKS_CACHE_TTL_MS;
+            let fresh = now_ms.saturating_sub(guard.discovered_at_ms) < JWKS_CACHE_TTL_MS;
             if fresh {
                 if let (Some(auth), Some(tok)) = (
                     guard.authorization_endpoint.as_ref(),
@@ -616,13 +569,12 @@ impl OidcVerifier {
     ) -> Result<Vec<Jwk>, ProtocolError> {
         let (cached_keys, needs_refresh, can_refresh) = {
             let guard = self.cache.read().await;
-            let expired = !guard.static_keys
-                && (guard.keys.is_empty()
-                    || now_ms.saturating_sub(guard.fetched_at_ms) >= JWKS_CACHE_TTL_MS);
+            let expired = guard.keys.is_empty()
+                || now_ms.saturating_sub(guard.fetched_at_ms) >= JWKS_CACHE_TTL_MS;
             let matched = filter_keys(&guard.keys, kid);
-            let unknown_kid = !guard.static_keys && kid.is_some() && matched.is_empty();
-            let cooldown_ok = !guard.static_keys
-                && now_ms.saturating_sub(guard.fetched_at_ms) >= JWKS_REFRESH_COOLDOWN_MS;
+            let unknown_kid = kid.is_some() && matched.is_empty();
+            let cooldown_ok =
+                now_ms.saturating_sub(guard.fetched_at_ms) >= JWKS_REFRESH_COOLDOWN_MS;
             (matched, expired || unknown_kid, expired || cooldown_ok)
         };
 
@@ -650,9 +602,6 @@ impl OidcVerifier {
         let _refresh_guard = self.refresh_lock.lock().await;
         let cached_jwks_uri = {
             let guard = self.cache.read().await;
-            if guard.static_keys {
-                return Ok(());
-            }
             let expired = guard.keys.is_empty()
                 || now_ms.saturating_sub(guard.fetched_at_ms) >= JWKS_CACHE_TTL_MS;
             let matched = filter_keys(&guard.keys, kid);
@@ -1128,46 +1077,33 @@ impl reqwest::dns::Resolve for OidcSsrfDnsResolver {
 }
 
 fn build_oidc_http_client(
-    ca_pem: Option<&[u8]>,
+    ca_bundle: &CaBundle,
     allow_loopback: bool,
     issuer_host: Option<String>,
     issuer_is_private_literal: bool,
 ) -> Result<reqwest::Client, ProtocolError> {
-    let mut builder = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(OIDC_HTTP_TIMEOUT_SECS))
-        .timeout(Duration::from_secs(OIDC_HTTP_TIMEOUT_SECS))
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .dns_resolver(Arc::new(OidcSsrfDnsResolver {
-            allow_loopback,
-            issuer_host,
-            issuer_is_private_literal,
-            allow_private_env: oidc_allow_private_env(),
-        }));
-    if let Some(pem) = ca_pem {
-        let certs = reqwest::Certificate::from_pem_bundle(pem).map_err(|err| {
-            ProtocolError::invalid(
-                "invalid_oidc_ca_cert",
-                format!("invalid OIDC CA PEM bundle: {err}"),
+    http_client_builder(ca_bundle)
+        .and_then(|builder| {
+            builder
+                .connect_timeout(Duration::from_secs(OIDC_HTTP_TIMEOUT_SECS))
+                .timeout(Duration::from_secs(OIDC_HTTP_TIMEOUT_SECS))
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .dns_resolver(Arc::new(OidcSsrfDnsResolver {
+                    allow_loopback,
+                    issuer_host,
+                    issuer_is_private_literal,
+                    allow_private_env: oidc_allow_private_env(),
+                }))
+                .build()
+        })
+        .map_err(|err| {
+            ProtocolError::new(
+                ErrorCode::Internal,
+                Some("oidc_http_init"),
+                format!("failed to initialize OIDC HTTP client: {err}"),
             )
-        })?;
-        if certs.is_empty() {
-            return Err(ProtocolError::invalid(
-                "invalid_oidc_ca_cert",
-                "OIDC CA PEM bundle contains no valid certificates",
-            ));
-        }
-        for cert in certs {
-            builder = builder.add_root_certificate(cert);
-        }
-    }
-    builder.build().map_err(|err| {
-        ProtocolError::new(
-            ErrorCode::Internal,
-            Some("oidc_http_init"),
-            format!("failed to initialize OIDC HTTP client: {err}"),
-        )
-    })
+        })
 }
 
 fn unauth(rule: &'static str, msg: impl Into<String>) -> ProtocolError {

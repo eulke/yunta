@@ -27,7 +27,9 @@ use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use yunta_domain::policy::PolicyKeyPair;
+use yunta_engine::trust::http_client_builder;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
+use yunta_sandbox::ca_bundle::CaBundle;
 use yunta_store::backend::ControlStore;
 use zeroize::Zeroizing;
 
@@ -100,23 +102,12 @@ impl Default for GatewayConfig {
 }
 
 impl GatewayConfig {
-    /// Returns `true` when this gateway's configured `upstream_path` speaks the API
-    /// protocol expected by `provider_kind` (`"claude"` for `/messages` or `/v1/messages`;
-    /// `"codex"` / `"acp"` for `/responses`, `/v1/responses`, `/chat/completions`, or
-    /// `/v1/chat/completions`).
+    /// The model API this gateway's `upstream_path` speaks (`/messages` or `/v1/messages`,
+    /// `/responses` or `/v1/responses`), which decides the CLIs it serves: the provider catalog
+    /// states the API each CLI speaks. `None` for a path that names neither.
     #[must_use]
-    pub fn serves_provider_kind(&self, provider_kind: &str) -> bool {
-        let p = self.upstream_path.trim().trim_end_matches('/');
-        let is_anthropic = p.ends_with("/messages") || p == "messages";
-        let is_openai = p.ends_with("/chat/completions")
-            || p == "chat/completions"
-            || p.ends_with("/responses")
-            || p == "responses";
-        match provider_kind {
-            "claude" => is_anthropic,
-            "codex" | "acp" => is_openai,
-            _ => false,
-        }
+    pub fn api(&self) -> Option<yunta_providers::launch::ModelApi> {
+        yunta_providers::launch::ModelApi::of_endpoint_path(&self.upstream_path)
     }
 
     /// Builds an enabled [`GatewayConfig`] from `YUNTA_GATEWAY_*` environment variables when
@@ -603,10 +594,17 @@ impl Stream for SseUsageStream {
 /// Holds gateway configuration, pooled HTTP/HTTPS client, token usage accounting,
 /// and signs/verifies short-lived RFC 7515 EdDSA JWT run tokens.
 pub struct GatewayState {
-    config: Mutex<GatewayConfig>,
-    http: Mutex<reqwest::Client>,
+    /// `None` until [`Self::configure`] runs.
+    configured: Mutex<Option<ConfiguredGateway>>,
     usage_by_run: Arc<Mutex<BTreeMap<String, RunTokenBudget>>>,
     store: RwLock<Option<Arc<ControlStore>>>,
+}
+
+/// The configuration the gateway forwards with and the upstream client built for it, set
+/// together so a request never reads one without the other.
+struct ConfiguredGateway {
+    config: GatewayConfig,
+    client: reqwest::Client,
 }
 
 impl Default for GatewayState {
@@ -619,10 +617,8 @@ impl GatewayState {
     /// Creates a disabled gateway state (default).
     #[must_use]
     pub fn new() -> Self {
-        let client = build_gateway_client(None).unwrap_or_else(|_| reqwest::Client::new());
         Self {
-            config: Mutex::new(GatewayConfig::default()),
-            http: Mutex::new(client),
+            configured: Mutex::new(None),
             usage_by_run: Arc::new(Mutex::new(BTreeMap::new())),
             store: RwLock::new(None),
         }
@@ -640,38 +636,41 @@ impl GatewayState {
         self.store.read().ok().and_then(|g| g.clone())
     }
 
-    /// Configures and enables (or disables) the included model gateway.
-    pub fn configure(&self, cfg: GatewayConfig) {
-        if let Ok(mut g) = self.config.lock() {
-            *g = cfg;
-        }
-    }
-
-    /// Configures the gateway and trusts an additional root CA PEM bundle for HTTPS upstreams.
-    pub fn configure_with_ca_pem(
-        &self,
-        cfg: GatewayConfig,
-        ca_pem: Option<&[u8]>,
-    ) -> Result<(), ProtocolError> {
+    /// Configures and enables (or disables) the included model gateway, whose upstream client
+    /// trusts the roots of `ca_bundle`.
+    pub fn configure(&self, cfg: GatewayConfig, ca_bundle: &CaBundle) -> Result<(), ProtocolError> {
         cfg.validate()?;
-        let client = build_gateway_client(ca_pem)?;
-        if let Ok(mut h) = self.http.lock() {
-            *h = client;
-        }
-        self.configure(cfg);
+        let client = build_gateway_client(ca_bundle)?;
+        let mut configured = self.configured.lock().map_err(|_| {
+            ProtocolError::new(
+                ErrorCode::Internal,
+                Some("lock"),
+                "gateway configuration mutex poisoned",
+            )
+        })?;
+        *configured = Some(ConfiguredGateway {
+            config: cfg,
+            client,
+        });
         Ok(())
     }
 
     /// Returns whether the included gateway is currently enabled.
     #[must_use]
     pub fn is_enabled(&self) -> bool {
-        self.config.lock().map(|g| g.enabled).unwrap_or(false)
+        self.configured
+            .lock()
+            .is_ok_and(|g| g.as_ref().is_some_and(|c| c.config.enabled))
     }
 
     /// Returns a snapshot of the gateway configuration.
     #[must_use]
     pub fn snapshot(&self) -> GatewayConfig {
-        self.config.lock().map(|g| g.clone()).unwrap_or_default()
+        self.configured
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|c| c.config.clone()))
+            .unwrap_or_default()
     }
 
     /// Returns cumulative upstream token usage settled by the gateway for `run_id`.
@@ -901,29 +900,29 @@ impl GatewayState {
         body: &[u8],
         passthrough_headers: &HeaderMap,
     ) -> Result<GatewayUpstreamResponse, ProtocolError> {
-        let cfg = self.snapshot();
-        if !cfg.enabled {
-            return Err(ProtocolError::new(
-                ErrorCode::Refused,
-                Some("gateway_disabled"),
-                "model gateway is disabled on this server",
-            ));
-        }
+        let (cfg, client) = match self.configured.lock() {
+            Ok(g) => match g.as_ref() {
+                Some(c) if c.config.enabled => (c.config.clone(), c.client.clone()),
+                _ => {
+                    return Err(ProtocolError::new(
+                        ErrorCode::Refused,
+                        Some("gateway_disabled"),
+                        "model gateway is disabled on this server",
+                    ));
+                }
+            },
+            Err(_) => {
+                return Err(ProtocolError::new(
+                    ErrorCode::Internal,
+                    Some("lock"),
+                    "gateway configuration mutex poisoned",
+                ));
+            }
+        };
         cfg.validate()?;
         let budget_guard = self.validate_and_reserve_budget(claims, body)?;
 
         let url = build_upstream_url(&cfg.upstream_endpoint, &cfg.upstream_path);
-        let client = match self.http.lock() {
-            Ok(h) => h.clone(),
-            Err(_) => {
-                budget_guard.cancel();
-                return Err(ProtocolError::new(
-                    ErrorCode::Internal,
-                    Some("lock"),
-                    "gateway HTTP client mutex poisoned",
-                ));
-            }
-        };
 
         let header_name = match HeaderName::from_bytes(cfg.provider_header.as_bytes()) {
             Ok(name) => name,
@@ -1158,36 +1157,23 @@ impl GatewayState {
     }
 }
 
-fn build_gateway_client(ca_pem: Option<&[u8]>) -> Result<reqwest::Client, ProtocolError> {
-    let mut builder = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(GATEWAY_CONNECT_TIMEOUT_SECS))
-        .tcp_nodelay(true)
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy();
-    if let Some(pem) = ca_pem {
-        let certs = reqwest::Certificate::from_pem_bundle(pem).map_err(|err| {
-            ProtocolError::invalid(
-                "invalid_gateway_ca",
-                format!("invalid gateway CA PEM bundle: {err}"),
+fn build_gateway_client(ca_bundle: &CaBundle) -> Result<reqwest::Client, ProtocolError> {
+    http_client_builder(ca_bundle)
+        .and_then(|builder| {
+            builder
+                .connect_timeout(Duration::from_secs(GATEWAY_CONNECT_TIMEOUT_SECS))
+                .tcp_nodelay(true)
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .build()
+        })
+        .map_err(|err| {
+            ProtocolError::new(
+                ErrorCode::Internal,
+                Some("gateway_client_init"),
+                format!("failed to initialize gateway HTTP client: {err}"),
             )
-        })?;
-        if certs.is_empty() {
-            return Err(ProtocolError::invalid(
-                "invalid_gateway_ca",
-                "gateway CA PEM bundle contains no valid certificates",
-            ));
-        }
-        for cert in certs {
-            builder = builder.add_root_certificate(cert);
-        }
-    }
-    builder.build().map_err(|err| {
-        ProtocolError::new(
-            ErrorCode::Internal,
-            Some("gateway_client_init"),
-            format!("failed to initialize gateway HTTP client: {err}"),
-        )
-    })
+        })
 }
 
 fn build_upstream_url(endpoint: &str, path: &str) -> String {
@@ -1398,6 +1384,7 @@ fn extract_usage_tokens(val: &Value) -> Option<u64> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use yunta_providers::launch::ModelApi;
 
     fn test_claims() -> RunTokenClaims {
         RunTokenClaims {
@@ -1511,25 +1498,22 @@ mod tests {
             Some("gateway_token_cap_required")
         );
 
-        // `serves_provider_kind` matches both slash-prefixed and relative upstream paths symmetrically.
-        for path in [
-            "/responses",
-            "responses",
-            "/v1/responses",
-            "/chat/completions",
-            "chat/completions",
-            "/v1/chat/completions",
+        // The API an upstream path speaks is read from its last segments, slash-prefixed or not;
+        // a chat-completions upstream speaks no API a catalog CLI speaks.
+        for (path, api) in [
+            ("/responses", Some(ModelApi::OpenAiResponses)),
+            ("responses", Some(ModelApi::OpenAiResponses)),
+            ("/v1/responses", Some(ModelApi::OpenAiResponses)),
+            ("/messages", Some(ModelApi::AnthropicMessages)),
+            ("api/v1/messages/", Some(ModelApi::AnthropicMessages)),
+            ("/chat/completions", None),
+            ("/v1/chat/completions", None),
         ] {
             let c = GatewayConfig {
                 upstream_path: path.to_string(),
                 ..GatewayConfig::default()
             };
-            assert!(c.serves_provider_kind("codex"), "codex must match {path}");
-            assert!(c.serves_provider_kind("acp"), "acp must match {path}");
-            assert!(
-                !c.serves_provider_kind("claude"),
-                "claude must not match {path}"
-            );
+            assert_eq!(c.api(), api, "{path}");
         }
 
         let forged_hdr = URL_SAFE_NO_PAD.encode(r#"{"alg":"none","typ":"JWT","kid":"kid-1"}"#);

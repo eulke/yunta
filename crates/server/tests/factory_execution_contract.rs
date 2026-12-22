@@ -26,7 +26,6 @@ use axum::{Json, Router};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use yunta_client::http::HttpClient;
-use yunta_domain::config::Config;
 use yunta_domain::environment::{
     EnvResetStrategy, EnvServiceReadiness, EnvServiceResources, EnvServiceSpec, EnvironmentSpec,
 };
@@ -53,6 +52,7 @@ use yunta_protocol::methods::{
     KnowledgeSearchResult, LearningTriggerParams, LearningTriggerResult, MergeQueueEnqueueParams,
     MergeQueueVerifyResult, MetricsFlakyResult, Role, RunRequest, TokenCreateParams, TokenPurpose,
 };
+use yunta_protocol::views::{PreflightIssueKind, PreflightReport};
 use yunta_sandbox::env::SecretRedactor;
 use yunta_server::dispatch::Dispatcher;
 use yunta_server::http::RemoteServer;
@@ -127,7 +127,16 @@ nodes:
     init_git_repo(&project);
 
     let forge = Arc::new(InMemoryForge::new());
-    let engine = Engine::open(project, person, data, forge, fixed_clock(), true).unwrap();
+    let engine = Engine::open(
+        project,
+        person,
+        data,
+        forge,
+        fixed_clock(),
+        true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
+    )
+    .unwrap();
     let run = engine
         .start_run(
             &RunRequest {
@@ -299,12 +308,17 @@ async fn https_rag_http_and_mcp_streamable_http_with_oidc_groups_and_offline_rep
             forge.clone(),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap(),
     );
     engine
         .rag()
-        .add_extra_root_cert_pem(ca_cert.pem().as_bytes())
+        .set_ca_bundle(
+            yunta_sandbox::ca_bundle::CaBundle::from_pem(ca_cert.pem().as_bytes())
+                .unwrap()
+                .into(),
+        )
         .unwrap();
 
     // 1. DNS/IP anti-SSRF MUST block `127.0.0.1` when `allowed_internal_cidrs` is empty!
@@ -382,6 +396,46 @@ async fn https_rag_http_and_mcp_streamable_http_with_oidc_groups_and_offline_rep
         })
         .unwrap();
 
+    // A daemon whose configuration gives no trust store refuses the search with that diagnostic
+    // instead of reaching the source with the system's roots alone.
+    let broken_layers = tempfile::tempdir().unwrap();
+    std::fs::write(
+        broken_layers.path().join("org-config.yaml"),
+        "version: 1\nnetwork: [\n",
+    )
+    .unwrap();
+    engine
+        .rag()
+        .set_ca_bundle(
+            yunta_engine::trust::DaemonCaBundle::load(
+                &yunta_testkit::host::host_paths(broken_layers.path().join("home")),
+                broken_layers.path(),
+                None,
+                broken_layers.path(),
+                false,
+            )
+            .await,
+        )
+        .unwrap();
+    let no_trust_store = engine
+        .query_rag_for_run("corp-http", "jwt", &base_ctx, &SecretRedactor::default())
+        .await
+        .unwrap_err();
+    assert_eq!(no_trust_store.rule.as_deref(), Some("config_invalid"));
+    assert!(
+        no_trust_store.fix.contains("org-config.yaml"),
+        "{}",
+        no_trust_store.fix
+    );
+    engine
+        .rag()
+        .set_ca_bundle(
+            yunta_sandbox::ca_bundle::CaBundle::from_pem(ca_cert.pem().as_bytes())
+                .unwrap()
+                .into(),
+        )
+        .unwrap();
+
     let http_res = engine
         .query_rag_for_run("corp-http", "jwt", &base_ctx, &SecretRedactor::default())
         .await
@@ -408,7 +462,16 @@ async fn https_rag_http_and_mcp_streamable_http_with_oidc_groups_and_offline_rep
     //    succeeds deterministically with ZERO network calls!
     handle.shutdown();
     let _ = tokio::time::timeout(Duration::from_secs(2), srv_task).await;
-    let restarted = Engine::open(project, person, data, forge, fixed_clock(), true).unwrap();
+    let restarted = Engine::open(
+        project,
+        person,
+        data,
+        forge,
+        fixed_clock(),
+        true,
+        yunta_testkit::host::host_paths(broken_layers.path().join("home")),
+    )
+    .unwrap();
     restarted
         .rag()
         .register_source(RagSourceConfig {
@@ -571,8 +634,18 @@ async fn real_sql_median_flaky_counts_project_metrics_opt_out_and_learning_git_c
     init_git_repo(&project);
 
     let forge = Arc::new(InMemoryForge::new());
-    let engine =
-        Arc::new(Engine::open(project.clone(), person, data, forge, fixed_clock(), true).unwrap());
+    let engine = Arc::new(
+        Engine::open(
+            project.clone(),
+            person,
+            data,
+            forge,
+            fixed_clock(),
+            true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
+        )
+        .unwrap(),
+    );
     let store = engine.store_arc();
 
     // Insert 3 finished runs with skewed durations: 100 ms, 200 ms, 100_000 ms.
@@ -588,7 +661,7 @@ async fn real_sql_median_flaky_counts_project_metrics_opt_out_and_learning_git_c
                 project: ProjectId::example(),
                 workflow: WorkflowName::parse("fragua").unwrap(),
                 workflow_digest: Digest::of_bytes(b"wf"),
-                config: Box::new(Config::default()),
+                config: Box::default(),
                 base_sha: "abc1234".into(),
                 inputs: BTreeMap::new(),
                 given_gates: BTreeMap::new(),
@@ -600,6 +673,8 @@ async fn real_sql_median_flaky_counts_project_metrics_opt_out_and_learning_git_c
                 merge_repair_item_id: None,
                 workflow_pack: None,
                 workflow_pack_digest: None,
+                project_config_blob: None,
+                remote_caller: false,
             },
         };
         let finished = Event {
@@ -837,6 +912,7 @@ commands:
             forge.clone(),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap(),
     );
@@ -965,7 +1041,11 @@ commands:
             "limits: {judgment_timeout: 1s}\nguards: [junit-guard]",
         )
         .replace("test -f ok.flag", "mkfifo blocked && cat blocked");
-    let git = yunta_workspace::git::HermeticGit::new(tmp.path().join("git-target")).unwrap();
+    let git = yunta_workspace::git::HermeticGit::new(
+        tmp.path().join("git-target"),
+        &yunta_testkit::host::path_var(),
+    )
+    .unwrap();
     let commit_guards = |contents: String| {
         std::fs::write(&config_path, contents).unwrap();
         git.run(&project, &["add", ".yunta/config.yaml"]).unwrap();
@@ -1168,6 +1248,7 @@ nodes:
             forge.clone(),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap(),
     );
@@ -1292,6 +1373,7 @@ nodes:
         forge.clone(),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
     let rehydrated = restarted_engine.get_run(&stripped_run.id).unwrap();
@@ -1443,6 +1525,7 @@ async fn security_and_runtime_hardening_invariants_hold_end_to_end() {
             forge,
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap(),
     );
@@ -1827,7 +1910,7 @@ async fn security_and_runtime_hardening_invariants_hold_end_to_end() {
         .await
         .unwrap();
     assert_eq!(
-        resolved["status"].as_str(),
+        resolved["run"]["status"].as_str(),
         Some("finished"),
         "decision.resolve must route to repo-b's Engine and finish the stage run"
     );
@@ -1906,10 +1989,17 @@ async fn security_and_runtime_hardening_invariants_hold_end_to_end() {
         ErrorCode::Refused,
         "secondary-project workflow using disallowed provider must be rejected on run.start"
     );
+    let refused = PreflightReport::of_refusal(&run_pol_err)
+        .expect("run.start is refused by its launch report");
     assert!(
-        run_pol_err.fix.contains("codex"),
-        "expected provider policy denial for codex, got: {}",
-        run_pol_err.fix
+        refused.issues.iter().any(|issue| {
+            matches!(
+                issue.kind,
+                PreflightIssueKind::PolicyDenied { .. } | PreflightIssueKind::Provider { .. }
+            ) && issue.message.contains("codex")
+        }),
+        "expected provider policy denial for codex, got: {:?}",
+        refused.issues
     );
     let init_pol_spec = json!({
         "id": "init-policy-blocked",
@@ -1947,12 +2037,12 @@ async fn security_and_runtime_hardening_invariants_hold_end_to_end() {
 async fn session_rag_enforces_network_none_and_declared_knowledge_rag_sources() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::sync::mpsc;
+    use yunta_domain::launch::SandboxBackend;
     use yunta_providers::declaration::{CapabilitySet, ProviderKind};
     use yunta_providers::port::{
         BoxFuture, ProviderError, ProviderRuntime, Session, SessionControl, SessionEnd,
         SessionEvent, SessionSpec, StopReason, Turn,
     };
-    use yunta_sandbox::confinement::SandboxBackend;
 
     struct RagProbeControl {
         tx: mpsc::Sender<Turn>,
@@ -2159,10 +2249,25 @@ nodes:
     init_git_repo(&project);
 
     let forge = Arc::new(InMemoryForge::new());
-    let engine = Arc::new(Engine::open(project, person, data, forge, fixed_clock(), true).unwrap());
+    let engine = Arc::new(
+        Engine::open(
+            project,
+            person,
+            data,
+            forge,
+            fixed_clock(),
+            true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
+        )
+        .unwrap(),
+    );
     engine
         .rag()
-        .add_extra_root_cert_pem(ca_cert.pem().as_bytes())
+        .set_ca_bundle(
+            yunta_sandbox::ca_bundle::CaBundle::from_pem(ca_cert.pem().as_bytes())
+                .unwrap()
+                .into(),
+        )
         .unwrap();
     for sid in ["corp-rag", "secret-rag"] {
         engine

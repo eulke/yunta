@@ -35,7 +35,13 @@ import {
 import { useActiveProject } from "../../lib/project";
 import { runStatusTone } from "../../lib/ui-helpers";
 import { hasMinimumRole } from "../../protocol/client";
-import type { RunPruneResult, RunView } from "../../protocol/generated";
+import {
+  CAP_KINDS,
+  type CapKind,
+  RUN_ONLY_CAP_KINDS,
+  type RunPruneResult,
+  type RunView,
+} from "../../protocol/generated";
 import {
   useMaintenanceState,
   useOptionalRealtimeConnectionState,
@@ -92,8 +98,9 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
   const [runnerTarget, setRunnerTarget] = useState<RunView | null>(null);
   const [selectedRunner, setSelectedRunner] = useState("");
   const [grantTarget, setGrantTarget] = useState<RunView | null>(null);
-  const [grantCap, setGrantCap] = useState("tokens");
-  const [grantAmount, setGrantAmount] = useState("250000");
+  const [grantCap, setGrantCap] = useState<CapKind>(CAP_KINDS[0]);
+  const [grantNode, setGrantNode] = useState("");
+  const [grantAmount, setGrantAmount] = useState("");
 
   // Clean up prune modal (2-step preview via run.prune { dry_run: true }).
   const [pruneOpen, setPruneOpen] = useState(false);
@@ -151,14 +158,21 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
     );
   };
 
-  const parsedGrantAmount = /^\d+$/.test(grantAmount.trim())
-    ? Number.parseInt(grantAmount.trim(), 10)
+  // A cap that is the run's alone rises for the whole run; the engine refuses a node for it.
+  const grantTakesNode = !(RUN_ONLY_CAP_KINDS as readonly CapKind[]).includes(grantCap);
+  const amount = grantAmount.trim();
+  const parsedGrantAmount = /^(?:\d+|\d{1,3}(?:,\d{3})+)$/.test(amount)
+    ? Number(amount.replaceAll(",", ""))
     : Number.NaN;
+  const isDuration = grantCap === "wall_time";
+  const isSize = grantCap === "disk" || grantCap === "memory";
   const grantAmountValid =
-    Number.isSafeInteger(parsedGrantAmount) &&
-    parsedGrantAmount > 0 &&
-    (grantCap !== "tokens" ||
-      Number.isSafeInteger((grantTarget?.usage.cap ?? 0) + parsedGrantAmount));
+    isDuration || isSize
+      ? amount.length > 0
+      : Number.isSafeInteger(parsedGrantAmount) &&
+        parsedGrantAmount > 0 &&
+        (grantCap !== "tokens" ||
+          Number.isSafeInteger((grantTarget?.usage.cap ?? 0) + parsedGrantAmount));
   const actionBlocker = (target: RunView | null) => {
     if (!target) return undefined;
     if (!connected || runsQuery.isPaused)
@@ -177,7 +191,13 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
   const runnerBlocker = actionBlocker(runnerTarget);
   const runnerReady = canRun && !runnerBlocker && !!selectedRunner.trim();
   const grantUnit =
-    grantCap === "tokens" ? "weighted tokens" : grantCap === "wall_time" ? "seconds" : "visits";
+    grantCap === "tokens"
+      ? "weighted tokens"
+      : grantCap === "session_tokens"
+        ? "session tokens"
+        : grantCap;
+  const grantLabel =
+    isDuration || isSize ? amount : `${parsedGrantAmount.toLocaleString()} ${grantUnit}`;
   const grantReady = canApprove && !grantBlocker && grantAmountValid;
   const actionMutation = pendingAction?.action === "stop" ? mutations.stopRun : mutations.resumeRun;
 
@@ -335,6 +355,18 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
               <ErrorBanner error={mutations.resumeRun.error} />
             ) : null}
             {mutations.syncRun.isError ? <ErrorBanner error={mutations.syncRun.error} /> : null}
+            {!grantTarget && mutations.grantRun.data ? (
+              <p role="status" className="flex flex-wrap items-center gap-2 text-label">
+                <Link
+                  to="/runs/$runId"
+                  params={{ runId: mutations.grantRun.data.run.id }}
+                  className="font-mono text-code font-medium text-ink-primary hover:text-tone-accent-fg hover:underline"
+                >
+                  {shortRunId(mutations.grantRun.data.run.id)}
+                </Link>
+                <span className="text-tone-success-fg">{mutations.grantRun.data.granted}</span>
+              </p>
+            ) : null}
             {!closeTarget && mutations.closeRun.isError ? (
               <ErrorBanner error={mutations.closeRun.error} />
             ) : null}
@@ -392,8 +424,9 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
                             onGrant={() => {
                               mutations.grantRun.reset();
                               setGrantTarget(run);
-                              setGrantCap("tokens");
-                              setGrantAmount("250000");
+                              setGrantCap(CAP_KINDS[0]);
+                              setGrantNode("");
+                              setGrantAmount("");
                             }}
                             onSync={() => mutations.syncRun.mutate(run.id)}
                             onClose={() => {
@@ -619,42 +652,60 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
                   {
                     run_id: grantTarget.id,
                     cap: grantCap,
-                    amount: parsedGrantAmount,
+                    amount: grantAmount.trim(),
+                    ...(grantTakesNode && grantNode ? { node: grantNode } : {}),
                   },
                   { onSuccess: () => setGrantTarget(null) },
                 );
               }}
             >
-              {grantAmountValid
-                ? `Add ${parsedGrantAmount.toLocaleString()} ${grantUnit}`
-                : "Grant cap"}
+              {grantAmountValid ? `Add ${grantLabel}` : "Grant cap"}
             </Button>
           </>
         }
       >
         <div className="space-y-3">
-          {mutations.grantRun.isError ? <ErrorBanner error={mutations.grantRun.error} /> : null}
           <label className="block">
             <span className="text-label text-ink-primary">Cap</span>
             <select
               value={grantCap}
               onChange={(e) => {
-                setGrantCap(e.target.value);
+                setGrantCap(e.target.value as CapKind);
+                setGrantNode("");
                 setGrantAmount("");
               }}
               className="mt-1 w-full rounded-sm border border-border-default bg-surface-base px-2.5 py-1.5 text-body text-ink-primary"
             >
-              <option value="tokens">tokens</option>
-              <option value="visits">visits</option>
-              <option value="wall_time">wall_time (seconds)</option>
+              {CAP_KINDS.map((cap) => (
+                <option key={cap} value={cap}>
+                  {cap}
+                </option>
+              ))}
             </select>
           </label>
+          {grantTakesNode ? (
+            <label className="block">
+              <span className="text-label text-ink-primary">Node</span>
+              <select
+                value={grantNode}
+                onChange={(e) => setGrantNode(e.target.value)}
+                className="mt-1 w-full rounded-sm border border-border-default bg-surface-base px-2.5 py-1.5 text-body text-ink-primary"
+              >
+                <option value="">the whole run</option>
+                {(grantTarget?.route.nodes ?? []).map((node) => (
+                  <option key={node.path} value={node.path}>
+                    {node.path}
+                  </option>
+                ))}
+              </select>
+            </label>
+          ) : null}
           <label className="block">
             <span className="text-label text-ink-primary">Amount to add</span>
             <input
-              type="number"
-              min={1}
-              aria-invalid={!grantAmountValid}
+              type="text"
+              placeholder={isDuration ? "10m or 1h 30m" : isSize ? "512MiB" : "1,000"}
+              aria-invalid={amount !== "" && !grantAmountValid}
               value={grantAmount}
               onChange={(e) => setGrantAmount(e.target.value)}
               className="mt-1 w-full rounded-sm border border-border-default bg-surface-base px-2.5 py-1.5 text-body text-ink-primary"
@@ -676,14 +727,12 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
                   This run has used {grantTarget.usage.weighted_tokens.toLocaleString()}.
                 </p>
               ) : (
-                <p>
-                  This adds {parsedGrantAmount.toLocaleString()} {grantUnit} to the current
-                  allowance.
-                </p>
+                <p>This adds {grantLabel} to the current allowance.</p>
               )}
               <p>After a grant the run stays stopped. Resume it separately.</p>
             </div>
           ) : null}
+          {mutations.grantRun.isError ? <ErrorBanner error={mutations.grantRun.error} /> : null}
         </div>
       </ModalDialog>
 

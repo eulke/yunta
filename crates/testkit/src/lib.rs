@@ -4,11 +4,17 @@
 //! Its map:
 //!
 //! - `agent_double`: In-process protocol-speaking [`agent_double::ProtocolTestProvider`] over `RunToolServer`.
+//! - `host`: The daemon account a test hands in ([`host::host_paths`]): a temporary home and the test's `PATH`.
 //! - `parity`: Canonical event-log normalizer and byte-equality assertions for cross-surface parity tests.
+//! - `personal`: What a compiled double loads of the person's own content, from where the real CLI loads it.
 //! - `script`: Scripted [`script::DoubleScript`] and [`script::TurnAction`] scenarios plus `session-bridge` invocation helper.
+//! - `start_form`: The [`start_form::StartFormScript`] every screen's start form runs, step by step.
 //! - `tool_server`: Minimal Unix-domain-socket MCP JSON-RPC [`tool_server::TestToolServer`].
 
 pub mod agent_double;
+pub mod host;
 pub mod parity;
+pub mod personal;
 pub mod script;
+pub mod start_form;
 pub mod tool_server;

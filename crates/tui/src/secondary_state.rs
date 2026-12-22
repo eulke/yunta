@@ -466,11 +466,12 @@ fn derive_run_buckets(runs: &[RunView]) -> RunBuckets {
             *slot = Some(slot.unwrap_or(0.0) + open_findings + reroutes);
         }
         if !run.sessions.is_empty() {
-            // Count distinct confined runs (not raw sessions) so bucket matches "Confined runs".
+            // A run is confined while every session it opened launched inside the OS sandbox,
+            // as its launch recorded it and the "Confined runs" headline counts it.
             let run_confined = if run
                 .sessions
                 .iter()
-                .any(|s| !s.backend.eq_ignore_ascii_case("host"))
+                .all(|s| s.backend != yunta_domain::launch::SandboxBackend::External)
             {
                 1.0
             } else {

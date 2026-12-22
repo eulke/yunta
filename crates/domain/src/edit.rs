@@ -1496,6 +1496,7 @@ permissions:
         assert_eq!(
             reparsed
                 .config
+                .run
                 .runners
                 .get(&crate::id::RunnerName::parse("builder").unwrap())
                 .unwrap()
@@ -1505,6 +1506,7 @@ permissions:
         assert_eq!(
             reparsed
                 .config
+                .run
                 .runners
                 .get(&crate::id::RunnerName::parse("custom").unwrap())
                 .unwrap()

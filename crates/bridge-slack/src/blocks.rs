@@ -456,6 +456,8 @@ mod tests {
                 settles_findings,
                 note_routing,
                 recommended: false,
+                label: None,
+                grant: None,
             }],
             recommendation: None,
             plan: None,
@@ -477,6 +479,8 @@ mod tests {
             previous_round: None,
             resolved_option: None,
             resolved_text: None,
+            launch_issues: Vec::new(),
+            config_drift: None,
         };
         let places = decision_review_places(&decision);
         assert_eq!(places.first().map(String::as_str), Some("overview"));
@@ -564,6 +568,8 @@ mod tests {
                 settles_findings,
                 note_routing,
                 recommended: false,
+                label: None,
+                grant: None,
             }],
             recommendation: None,
             plan: None,
@@ -585,6 +591,8 @@ mod tests {
             previous_round: None,
             resolved_option: None,
             resolved_text: None,
+            launch_issues: Vec::new(),
+            config_drift: None,
         };
 
         let modal = build_confirmation_modal(

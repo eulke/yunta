@@ -4,6 +4,10 @@
 //! (`< 102` cols), numbered task changes and folded proof files with `h`/`l`
 //! horizontal panning, hard-wrapped inline notes preserving unbroken tokens,
 //! structured questions, and the pinned `NOTE` / reflow-safe `CONFIRM` footer.
+//!
+//! Every sentence about a decision is the view's: the question, the configuration drift a
+//! failure decision carries, and each option's engine label. The screen adds only the digit a
+//! person presses and the layout.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -17,9 +21,10 @@ use yunta_domain::document::{FindingSeverity, Part, QuestionType, TaskCriterion,
 use yunta_protocol::views::DecisionView;
 use yunta_render::plan::{
     author_note_label, build_change_code_highlighted, build_proof_code_highlighted,
-    finding_relates_to_task, format_confirm_footer_status, format_confirm_footer_title,
-    format_confirm_note_prompt, format_menu_entry, CodeRow, ConfirmFooterStatus, InlineNote,
-    NoteHighlight, NumberedCode,
+    finding_relates_to_task, format_confirm_amount_prompt, format_confirm_footer_status,
+    format_confirm_footer_title, format_confirm_note_prompt, format_menu_entry, option_label,
+    runner_change_line, ChosenBy, CodeRow, ConfirmFooterStatus, InlineNote, NoteHighlight,
+    NumberedCode,
 };
 
 use crate::geometry::{
@@ -73,7 +78,7 @@ pub(crate) fn render_plan_review(
     } else {
         HEADER_ROWS_NARROW
     };
-    let footer_h = compute_footer_height(pr, area.height);
+    let footer_h = compute_footer_height(pr, area.width, area.height);
 
     let vertical = Layout::default()
         .direction(Direction::Vertical)
@@ -141,24 +146,33 @@ pub(crate) fn render_plan_review(
         pr.review_rev
     );
     let hints = if pr.note_draft.is_some() {
-        "Ctrl+E editor | Enter send | Esc keep draft | Up/Down target | Tab span"
-    } else if pr.confirm.is_some() {
-        "j/k scroll | Enter confirm | Esc back"
+        "Ctrl+E editor | Enter send | Esc keep draft | Up/Down target | Tab span".to_string()
+    } else if let Some(confirm) = &pr.confirm {
+        format!(
+            "{} scroll | Enter confirm | Esc back",
+            confirm.scroll_keys()
+        )
     } else if pr.active_place_kind() == PlanPlaceKind::Questions {
-        "j/k question | y/n/a/1-9 answer | [/] place | q back"
+        "j/k question | y/n/a/1-9 answer | [/] place | q back".to_string()
     } else {
-        "1-9 choose | ? keys | Tab place | n note | p proof | v range | j/k line"
+        "1-9 choose | ? keys | Tab place | n note | p proof | v range | j/k line".to_string()
     };
-    render_status_bar(frame, status_area, mode, &scope, hints, theme);
+    render_status_bar(frame, status_area, mode, &scope, &hints, theme);
 }
 
-fn compute_footer_height(pr: &PlanReviewState, total_height: u16) -> u16 {
+fn compute_footer_height(pr: &PlanReviewState, total_width: u16, total_height: u16) -> u16 {
     let max_footer = total_height.saturating_sub(10).max(DECISION_BAR_MIN_ROWS);
     if pr.note_draft.is_some() {
         return NOTE_COMPOSER_ROWS.min(max_footer);
     }
     if let Some(confirm) = &pr.confirm {
-        let rows = confirm.visible_rows.saturating_add(4);
+        let refusal_rows = confirm.refusal.as_deref().map_or(0, |refusal| {
+            hard_wrap_tokens(refusal, usize::from(total_width.saturating_sub(2)).max(1)).len()
+        });
+        let rows = confirm
+            .visible_rows
+            .saturating_add(4)
+            .saturating_add(refusal_rows);
         return u16::try_from(rows).unwrap_or(6).min(max_footer);
     }
     let extra_err = usize::from(pr.validation_error.is_some());
@@ -625,6 +639,37 @@ fn build_the_change_lines(
         }
     } else {
         push_wrapped(&mut lines, &dec.question, width, theme.body());
+        for issue in &dec.launch_issues {
+            lines.push(Line::default());
+            push_wrapped(
+                &mut lines,
+                &format!("{} ({})", issue.message, issue.code),
+                width,
+                theme.tone(Tone::Warning),
+            );
+            push_wrapped(
+                &mut lines,
+                &format!("fix: {}", issue.fix),
+                width,
+                theme.body(),
+            );
+        }
+    }
+
+    if let Some(drift) = &dec.config_drift {
+        lines.push(Line::default());
+        push_wrapped(&mut lines, &drift.heading, width, theme.tone(Tone::Warning));
+        for change in &drift.runners {
+            push_wrapped(
+                &mut lines,
+                &format!("  {}", runner_change_line(change)),
+                width,
+                theme.body(),
+            );
+        }
+        if let Some(kept) = &drift.kept {
+            push_wrapped(&mut lines, kept, width, theme.muted());
+        }
     }
 
     let plan_notes: Vec<_> = dec
@@ -1352,7 +1397,7 @@ fn render_pinned_footer(
         .menu
         .iter()
         .enumerate()
-        .map(|(i, e)| format_menu_entry(i + 1, e, &pr.decision))
+        .map(|(i, e)| format_menu_entry(i + 1, e, &pr.decision, ChosenBy::Digit))
         .collect::<Vec<_>>()
         .join(" | ");
     let mut chunks = hard_wrap_tokens(&menu_text, inner_w);
@@ -1436,7 +1481,7 @@ fn render_confirm_footer(
     confirm: &ConfirmState,
     theme: &TuiTheme,
 ) {
-    let title = format_confirm_footer_title(confirm.option_index + 1, confirm.option.as_str());
+    let title = format_confirm_footer_title(confirm.option_index + 1, option_label(&confirm.entry));
     let block = Block::default()
         .title(truncate_to_width(
             &title,
@@ -1464,20 +1509,23 @@ fn render_confirm_footer(
     }
 
     let (before, after) = confirm.answer_text.split_at_cursor();
-    let note_prompt = if confirm.option.as_str() == "grant"
-        && app
-            .plan_review
-            .as_ref()
-            .is_some_and(|pr| pr.decision.kind == yunta_domain::event::DecisionKind::Cap)
-    {
-        format!("Amount to add to this run: {before}▏{after}")
+    let field_prompt = if confirm.entry.grant.is_some() {
+        format_confirm_amount_prompt(&confirm.entry, before, after)
     } else {
         format_confirm_note_prompt(before, after)
     };
     lines.push(Line::from(Span::styled(
-        truncate_to_width(&note_prompt, inner_w, theme.ellipsis()),
+        truncate_to_width(&field_prompt, inner_w, theme.ellipsis()),
         theme.muted(),
     )));
+    for chunk in confirm
+        .refusal
+        .as_deref()
+        .map(|refusal| hard_wrap_tokens(refusal, inner_w))
+        .unwrap_or_default()
+    {
+        lines.push(Line::from(Span::styled(chunk, theme.tone(Tone::Danger))));
+    }
 
     let remaining = confirm.remaining_lines();
     let rev_verified = app
@@ -1497,6 +1545,7 @@ fn render_confirm_footer(
             ConfirmFooterStatus::ReadRemaining {
                 remaining,
                 sep: theme.sep(),
+                keys: confirm.scroll_keys(),
             },
             Tone::Warning,
         )

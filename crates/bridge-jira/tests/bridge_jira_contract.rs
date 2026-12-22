@@ -77,7 +77,16 @@ async fn setup_jira_server() -> (TempDir, Arc<Dispatcher>, RemoteServer, String,
 
     let forge = Arc::new(InMemoryForge::new());
     let engine = Arc::new(
-        Engine::open(project, person, data.clone(), forge, fixed_clock(), true).expect("engine"),
+        Engine::open(
+            project,
+            person,
+            data.clone(),
+            forge,
+            fixed_clock(),
+            true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
+        )
+        .expect("engine"),
     );
     engine.set_provider_factory(
         yunta_testkit::agent_double::ProtocolTestProvider::auto_fulfill_factory(),
@@ -206,11 +215,14 @@ async fn bridge_jira_contract_end_to_end_auth_dedup_delegated_approval_and_adf_s
     .await
     .unwrap();
     let secret = "jira-webhook-secret-123";
-    let api = JiraApiClient::new(JiraApiConfig {
-        base_url: format!("http://{jira_addr}"),
-        email: Some("bot@acme.test".into()),
-        api_token: "jira-api-tok".into(),
-    })
+    let api = JiraApiClient::new(
+        JiraApiConfig {
+            base_url: format!("http://{jira_addr}"),
+            email: Some("bot@acme.test".into()),
+            api_token: "jira-api-tok".into(),
+        },
+        &yunta_client::http::ClientCaBundle::default(),
+    )
     .unwrap();
     let bridge = JiraBridgeServer::bind(
         JiraBridgeConfig {
@@ -659,11 +671,14 @@ async fn jira_bridge_http_server_validates_jwt_qsh_delivers_adf_and_transitions_
     )
     .await
     .unwrap();
-    let api = JiraApiClient::new(JiraApiConfig {
-        base_url: format!("http://{jira_addr}"),
-        email: Some("bot@acme.test".into()),
-        api_token: "jira-api-tok".into(),
-    })
+    let api = JiraApiClient::new(
+        JiraApiConfig {
+            base_url: format!("http://{jira_addr}"),
+            email: Some("bot@acme.test".into()),
+            api_token: "jira-api-tok".into(),
+        },
+        &yunta_client::http::ClientCaBundle::default(),
+    )
     .unwrap();
     let bridge_srv = JiraBridgeServer::bind(
         JiraBridgeConfig {
@@ -940,11 +955,14 @@ async fn jira_bridge_http_server_validates_jwt_qsh_delivers_adf_and_transitions_
     );
 
     // 6. JiraApiClient remote link delivery hits `/rest/api/3/issue/<key>/remotelink`.
-    let link_api = JiraApiClient::new(JiraApiConfig {
-        base_url: format!("http://{jira_addr}"),
-        email: Some("bot@acme.test".into()),
-        api_token: "jira-api-tok".into(),
-    })
+    let link_api = JiraApiClient::new(
+        JiraApiConfig {
+            base_url: format!("http://{jira_addr}"),
+            email: Some("bot@acme.test".into()),
+            api_token: "jira-api-tok".into(),
+        },
+        &yunta_client::http::ClientCaBundle::default(),
+    )
     .unwrap();
     link_api
         .add_remote_link(
@@ -1031,6 +1049,8 @@ fn jira_truncation_closes_open_code_fence_so_adf_preserves_clickable_gatelink() 
             settles_findings: BTreeMap::new(),
             note_routing: Vec::new(),
             recommended: false,
+            label: None,
+            grant: None,
         }],
         recommendation: None,
         plan: None,
@@ -1044,6 +1064,8 @@ fn jira_truncation_closes_open_code_fence_so_adf_preserves_clickable_gatelink() 
         previous_round: None,
         resolved_option: None,
         resolved_text: None,
+        launch_issues: Vec::new(),
+        config_drift: None,
     };
     let gate_url = "https://yunta.example/runs/run-01/decisions/dec-01?t=secret123&place=overview";
     let md = format_jira_decision_markdown(&dec, Some(gate_url));
@@ -1242,11 +1264,14 @@ async fn jira_bridge_recovers_issue_mappings_including_finished_runs_across_rest
     let jira_task = tokio::spawn(async move {
         let _ = axum::serve(jira_listener, jira_api_app).await;
     });
-    let api3 = JiraApiClient::new(JiraApiConfig {
-        base_url: format!("http://{jira_addr}"),
-        email: Some("bot@acme.test".into()),
-        api_token: "jira-api-tok".into(),
-    })
+    let api3 = JiraApiClient::new(
+        JiraApiConfig {
+            base_url: format!("http://{jira_addr}"),
+            email: Some("bot@acme.test".into()),
+            api_token: "jira-api-tok".into(),
+        },
+        &yunta_client::http::ClientCaBundle::default(),
+    )
     .unwrap();
     let client3 = HttpClient::connect(&endpoint, &relay_tok, "jira-3", "0.1.0", Surface::Bridge)
         .await
@@ -1287,7 +1312,9 @@ async fn jira_bridge_delegated_note_and_decide_match_cli_canonical_event_log_and
 ) {
     use yunta_domain::document::Part;
     use yunta_domain::id::OptionId;
-    use yunta_protocol::methods::{DecisionNoteParams, DecisionResolveParams, RunRequest};
+    use yunta_protocol::methods::{
+        DecisionNoteParams, DecisionResolveParams, DecisionResolveResult, RunRequest,
+    };
     use yunta_protocol::views::{DecisionView, ExpectedRevision, RunView, WorkflowPlace};
     use yunta_testkit::parity::{assert_canonical_event_logs_match, CanonicalizeOptions};
 
@@ -1393,7 +1420,7 @@ nodes:
         )
         .await
         .unwrap();
-    let _: RunView = cli_a
+    let _: DecisionResolveResult = cli_a
         .call(
             "decision.resolve",
             &DecisionResolveParams {

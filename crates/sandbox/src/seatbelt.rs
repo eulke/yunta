@@ -3,15 +3,33 @@
 //! Seatbelt evaluates rules in order with last-match wins. Note that macOS
 //! `sandbox-exec` requires `"localhost:<port>"` (not `"127.0.0.1:<port>"`) for
 //! loopback port allowlist rules.
+//!
+//! Writable and readable entries are literal paths. A regex appears only for the
+//! temporary siblings of a replaceable file, written and read beside a literal grant
+//! on its target, and for leaf globs in `unreadable`. Opening the target's directory
+//! instead would let the process plant any file there. Both grants hold for regular
+//! files only: a symbolic link renamed over the target would send the next writer of
+//! that file, confined or not, to whatever the link names.
+//!
+//! Every path is granted by its canonical form, so a symbolic link standing at a writable
+//! root when the next launch canonicalizes it would hand that launch a grant on whatever
+//! the link names, the whole home included. Each writable root therefore carries a rule
+//! that refuses a symbolic link at the root itself, created there or renamed onto it.
+//! The rules follow every write allow, so a wider writable root that contains a narrower
+//! one cannot lift the narrower root's rule. Creating the root as a directory or a file,
+//! and writing beneath it, stay allowed; a link beneath a root is harmless, because the
+//! sandbox checks the path a write resolves to.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use crate::confinement::{
     canonicalize_best_effort, canonicalize_parent_preserving_leaf, intermediate_ancestors,
-    intermediate_ancestors_preserving_leaf, verify_no_protected_symlink_escapes, Confinement,
-    Network, ProxyEndpoint, SandboxBackend, SandboxError, WrappedCommand,
+    intermediate_ancestors_preserving_leaf, is_leaf_glob, verify_declared_paths,
+    verify_no_nested_writable_link, verify_no_protected_symlink_escapes, Confinement, Network,
+    ProxyEndpoint, SandboxError, WrappedCommand,
 };
+use yunta_domain::launch::SandboxBackend;
 
 /// Path to the macOS Seatbelt launcher binary.
 pub const SANDBOX_EXEC_BIN: &str = "/usr/bin/sandbox-exec";
@@ -121,22 +139,40 @@ pub fn render_profile_for(confinement: &Confinement, program: Option<&Path>) -> 
     lines.push("(allow file-write* (literal \"/dev/dtracehelper\"))".to_string());
     lines.push("(allow file-write* (regex #\"^/dev/fd/\"))".to_string());
 
-    let mut writable_globs: Vec<PathBuf> = Vec::new();
     let mut canon_writable: Vec<PathBuf> = Vec::new();
     for w in &confinement.writable {
-        if is_leaf_glob_pattern(w) {
-            writable_globs.push(w.clone());
-            if let Some(rx) = leaf_glob_seatbelt_regex(w) {
-                lines.push(format!("(allow file-write* (regex #\"{rx}\"))"));
-            }
-        } else {
-            let canon = canonicalize_best_effort(w);
+        let canon = canonicalize_best_effort(w);
+        lines.push(format!(
+            "(allow file-write* (subpath \"{}\"))",
+            escape_scheme(&canon)
+        ));
+        canon_writable.push(canon);
+    }
+
+    // A replaceable file opens its literal target and its sibling temporary names, never the
+    // directory: the rename lands only on the target, and no other name can be created there.
+    // `vnode-type` keeps both regular files, so neither a symbolic link nor a directory can be
+    // created at those names or renamed onto them from a writable path.
+    let mut canon_replaceable: Vec<PathBuf> = Vec::new();
+    for file in &confinement.replaceable {
+        let canon = canonicalize_best_effort(&file.target);
+        lines.push(format!(
+            "(allow file-write* (require-all (literal \"{}\") (vnode-type REGULAR-FILE)))",
+            escape_scheme(&canon)
+        ));
+        if let Some(rx) = leaf_glob_seatbelt_regex(&file.temporary) {
             lines.push(format!(
-                "(allow file-write* (subpath \"{}\"))",
-                escape_scheme(&canon)
+                "(allow file-write* (require-all (regex #\"{rx}\") (vnode-type REGULAR-FILE)))"
             ));
-            canon_writable.push(canon);
         }
+        canon_replaceable.push(canon);
+    }
+
+    for root in &canon_writable {
+        lines.push(format!(
+            "(deny file-write* (require-all (literal \"{}\") (vnode-type SYMLINK)))",
+            escape_scheme(root)
+        ));
     }
 
     for p in &confinement.protected {
@@ -176,17 +212,16 @@ pub fn render_profile_for(confinement: &Confinement, program: Option<&Path>) -> 
     // while deeper denies (`read.deny`, credential files, `loads: run`) still override enclosing
     // allowed directories.
     let canon_tree = canonicalize_best_effort(&confinement.tree);
-    let mut readable_globs: Vec<PathBuf> = writable_globs;
-    let mut canon_readable: Vec<PathBuf> = Vec::new();
-    for r in &confinement.readable {
-        if is_leaf_glob_pattern(r) {
-            if !readable_globs.contains(r) {
-                readable_globs.push(r.clone());
-            }
-        } else {
-            canon_readable.push(canonicalize_best_effort(r));
-        }
-    }
+    let temporary_globs: Vec<&Path> = confinement
+        .replaceable
+        .iter()
+        .map(|file| file.temporary.as_path())
+        .collect();
+    let canon_readable: Vec<PathBuf> = confinement
+        .readable
+        .iter()
+        .map(|r| canonicalize_best_effort(r))
+        .collect();
     let canon_session_dir = confinement
         .session_dir
         .as_deref()
@@ -194,7 +229,7 @@ pub fn render_profile_for(confinement: &Confinement, program: Option<&Path>) -> 
     let mut unreadable_globs: Vec<PathBuf> = Vec::new();
     let mut canon_unreadable: Vec<PathBuf> = Vec::new();
     for u in &confinement.unreadable {
-        if is_leaf_glob_pattern(u) {
+        if is_leaf_glob(u) {
             if !unreadable_globs.contains(u) {
                 unreadable_globs.push(u.clone());
             }
@@ -212,6 +247,7 @@ pub fn render_profile_for(confinement: &Confinement, program: Option<&Path>) -> 
     #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
     enum ReadRuleTarget {
         Subpath(PathBuf),
+        Literal(PathBuf),
         Regex(String),
     }
 
@@ -244,7 +280,15 @@ pub fn render_profile_for(confinement: &Confinement, program: Option<&Path>) -> 
     for w in &canon_writable {
         push_subpath(&mut read_rules, ReadRuleKind::Allow, w.clone());
     }
-    for glob in &readable_globs {
+    for target in &canon_replaceable {
+        let depth = target.components().count();
+        read_rules.push((
+            depth,
+            ReadRuleKind::Allow,
+            ReadRuleTarget::Literal(target.clone()),
+        ));
+    }
+    for glob in &temporary_globs {
         push_glob(&mut read_rules, ReadRuleKind::Allow, glob);
     }
     for u in &canon_unreadable {
@@ -267,6 +311,13 @@ pub fn render_profile_for(confinement: &Confinement, program: Option<&Path>) -> 
                 lines.push(format!("({verb} file-read-data (subpath \"{escaped}\"))"));
                 lines.push(format!(
                     "({verb} file-read-metadata (subpath \"{escaped}\"))"
+                ));
+            }
+            ReadRuleTarget::Literal(path) => {
+                let escaped = escape_scheme(path);
+                lines.push(format!("({verb} file-read-data (literal \"{escaped}\"))"));
+                lines.push(format!(
+                    "({verb} file-read-metadata (literal \"{escaped}\"))"
                 ));
             }
             ReadRuleTarget::Regex(rx) => {
@@ -327,10 +378,13 @@ pub fn render_profile_for(confinement: &Confinement, program: Option<&Path>) -> 
     for w in &canon_writable {
         collect_ancestors(w, &mut traversal_ancestors);
     }
+    for target in &canon_replaceable {
+        collect_ancestors(target, &mut traversal_ancestors);
+    }
     for lit in &literal_allows {
         collect_ancestors(lit, &mut traversal_ancestors);
     }
-    for glob in &readable_globs {
+    for glob in &temporary_globs {
         if let Some(parent) = glob.parent() {
             let canon_parent = canonicalize_best_effort(parent);
             traversal_ancestors.insert(canon_parent.clone());
@@ -371,6 +425,8 @@ pub(crate) fn wrap_with_alias(
     cache_alias: Option<&Path>,
 ) -> Result<WrappedCommand, SandboxError> {
     verify_no_protected_symlink_escapes(confinement)?;
+    verify_declared_paths(confinement)?;
+    verify_no_nested_writable_link(&confinement.writable)?;
     let bin = PathBuf::from(SANDBOX_EXEC_BIN);
     if !bin.is_file() {
         return Err(SandboxError::Unavailable {
@@ -421,17 +477,6 @@ fn escape_scheme(path: &Path) -> String {
     out
 }
 
-fn is_leaf_glob_pattern(path: &Path) -> bool {
-    let leaf_has_glob = path
-        .file_name()
-        .and_then(std::ffi::OsStr::to_str)
-        .is_some_and(|name| name.contains('*'));
-    let parent_has_glob = path
-        .parent()
-        .is_some_and(|p| p.to_string_lossy().contains('*'));
-    leaf_has_glob && !parent_has_glob
-}
-
 fn leaf_glob_seatbelt_regex(path: &Path) -> Option<String> {
     let parent = path.parent()?;
     let leaf = path.file_name()?.to_str()?;
@@ -477,6 +522,7 @@ fn push_scheme_regex_escaped(raw: &str, out: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::confinement::ReplaceableFile;
     use std::collections::BTreeMap;
 
     #[test]
@@ -499,6 +545,7 @@ mod tests {
             denied_loopback_ports: Vec::new(),
             pinned_loopback: Vec::new(),
             readonly_file_overlays: Vec::new(),
+            replaceable: Vec::new(),
             external: false,
             helper_binary: None,
             session_dir: None,
@@ -549,6 +596,7 @@ mod tests {
             denied_loopback_ports: Vec::new(),
             pinned_loopback: Vec::new(),
             readonly_file_overlays: Vec::new(),
+            replaceable: Vec::new(),
             external: false,
             helper_binary: None,
             session_dir: None,
@@ -602,11 +650,7 @@ mod tests {
         let sock = session.join("yunta.sock");
         let conf = Confinement {
             tree: tree.clone(),
-            writable: vec![
-                tree.clone(),
-                session.clone(),
-                home.join(".claude.json.tmp.*"),
-            ],
+            writable: vec![tree.clone(), session.clone()],
             protected: Vec::new(),
             unreadable: vec![yunta_dir.clone(), data_dir.clone(), ssh_dir.clone()],
             readable: vec![
@@ -624,6 +668,7 @@ mod tests {
             denied_loopback_ports: vec![19001, 54321],
             pinned_loopback: Vec::new(),
             readonly_file_overlays: Vec::new(),
+            replaceable: Vec::new(),
             external: false,
             helper_binary: None,
             session_dir: Some(session.clone()),
@@ -656,25 +701,28 @@ mod tests {
         assert!(profile.contains("(deny network-outbound (remote ip \"localhost:22\"))"));
         assert!(profile.contains("(deny network-outbound (remote ip \"localhost:19001\"))"));
         assert!(profile.contains("(deny network-outbound (remote ip \"localhost:54321\"))"));
-        assert!(profile.contains(
-            "(allow file-write* (regex #\"^/Users/alice/\\.claude\\.json\\.tmp\\.[^/]*$\"))"
-        ));
     }
 
     #[test]
-    fn leaf_glob_allow_never_overrides_equal_depth_or_deeper_credential_deny() {
+    fn replaceable_file_opens_only_its_target_and_temporaries_and_yields_to_read_denies() {
         let home = PathBuf::from("/Users/alice");
-        let cargo_glob = home.join(".cargo/*");
-        let cargo_creds = home.join(".cargo/credentials.toml");
+        let target = home.join(".claude.json");
         let key_glob = home.join(".config/*.key");
-        let claude_glob = home.join(".claude.json.tmp.*");
-        let claude_deny = home.join(".claude.json.tmp.secret");
         let conf = Confinement {
             tree: PathBuf::from("/tmp/tree"),
-            writable: vec![PathBuf::from("/tmp/tree"), claude_glob],
+            writable: vec![PathBuf::from("/tmp/tree")],
+            replaceable: vec![ReplaceableFile {
+                target: target.clone(),
+                temporary: home.join(".claude.json.tmp.*"),
+            }],
             protected: Vec::new(),
-            unreadable: vec![home.clone(), cargo_creds, key_glob, claude_deny],
-            readable: vec![cargo_glob, home.join(".config")],
+            unreadable: vec![
+                home.clone(),
+                target,
+                home.join(".claude.json.tmp.secret"),
+                key_glob,
+            ],
+            readable: vec![home.join(".config")],
             network: Network::None,
             sockets: Vec::new(),
             env_endpoints: Vec::new(),
@@ -691,27 +739,47 @@ mod tests {
             marker_dir: None,
         };
         let profile = render_profile(&conf);
-        let allow_cargo_glob = profile
-            .find("(allow file-read-data (regex #\"^/Users/alice/\\.cargo/[^/]*$\"))")
-            .expect("cargo glob allow");
-        let deny_cargo_creds = profile
-            .rfind("(deny file-read-data (subpath \"/Users/alice/.cargo/credentials.toml\"))")
-            .expect("cargo creds deny");
         assert!(
-            deny_cargo_creds > allow_cargo_glob,
-            "equal-depth credential deny must follow leaf-glob allow:\n{profile}"
+            profile.contains(
+                "(allow file-write* (require-all (literal \"/Users/alice/.claude.json\") (vnode-type REGULAR-FILE)))"
+            ),
+            "{profile}"
         );
-        let allow_claude_glob = profile
+        assert!(
+            profile.contains(
+                "(allow file-write* (require-all (regex #\"^/Users/alice/\\.claude\\.json\\.tmp\\.[^/]*$\") (vnode-type REGULAR-FILE)))"
+            ),
+            "{profile}"
+        );
+        assert!(
+            !profile.contains("(allow file-write* (subpath \"/Users/alice\"))"),
+            "the target's directory must stay closed to writes:\n{profile}"
+        );
+        assert!(
+            profile.contains("(allow file-read-metadata (literal \"/Users/alice\"))"),
+            "the target's directory must stay traversable:\n{profile}"
+        );
+        let allow_target = profile
+            .find("(allow file-read-data (literal \"/Users/alice/.claude.json\"))")
+            .expect("target read allow");
+        let deny_target = profile
+            .rfind("(deny file-read-data (subpath \"/Users/alice/.claude.json\"))")
+            .expect("target read deny");
+        assert!(
+            deny_target > allow_target,
+            "an equal-depth read deny must follow the target's read allow:\n{profile}"
+        );
+        let allow_temporary = profile
             .find(
                 "(allow file-read-data (regex #\"^/Users/alice/\\.claude\\.json\\.tmp\\.[^/]*$\"))",
             )
-            .expect("claude glob allow");
-        let deny_claude_file = profile
+            .expect("temporary read allow");
+        let deny_temporary = profile
             .rfind("(deny file-read-data (subpath \"/Users/alice/.claude.json.tmp.secret\"))")
-            .expect("claude explicit deny");
+            .expect("temporary read deny");
         assert!(
-            deny_claude_file > allow_claude_glob,
-            "explicit read.deny must follow equal-depth writable_glob read allow:\n{profile}"
+            deny_temporary > allow_temporary,
+            "an equal-depth read deny must follow the temporaries' read allow:\n{profile}"
         );
         assert!(
             profile.contains(
@@ -719,6 +787,70 @@ mod tests {
             ),
             "unreadable leaf glob must render as a Seatbelt regex deny:\n{profile}"
         );
+
+        let wildcard_writable = Confinement {
+            writable: vec![home.join(".claude.json.tmp.*")],
+            ..conf
+        };
+        assert!(matches!(
+            wrap(&wildcard_writable, Path::new("/bin/sh"), &[]),
+            Err(SandboxError::WildcardPath {
+                list: "writable",
+                ..
+            })
+        ));
+    }
+
+    /// Each writable root refuses a symbolic link at the root itself, and that rule follows every
+    /// write allow: a wider root holding a narrower one, and a replaceable file's grants, come
+    /// first, so neither lifts it.
+    #[test]
+    fn every_writable_root_refuses_a_link_at_itself_after_every_write_allow() {
+        let roots = [
+            PathBuf::from("/tmp/yunta-link-rule/work"),
+            PathBuf::from("/tmp/yunta-link-rule/work/nested"),
+            PathBuf::from("/tmp/yunta-link-rule/home/.codex/auth.lock"),
+        ];
+        let conf = Confinement {
+            tree: roots[0].clone(),
+            writable: roots.to_vec(),
+            replaceable: vec![ReplaceableFile {
+                target: PathBuf::from("/tmp/yunta-link-rule/home/.codex/auth.json"),
+                temporary: PathBuf::from("/tmp/yunta-link-rule/home/.codex/.auth-*"),
+            }],
+            protected: Vec::new(),
+            unreadable: Vec::new(),
+            readable: Vec::new(),
+            network: Network::None,
+            sockets: Vec::new(),
+            env_endpoints: Vec::new(),
+            env: BTreeMap::new(),
+            limits: Default::default(),
+            loopback_ipc: false,
+            denied_loopback_ports: Vec::new(),
+            pinned_loopback: Vec::new(),
+            readonly_file_overlays: Vec::new(),
+            external: false,
+            helper_binary: None,
+            session_dir: None,
+            cache_templates: None,
+            marker_dir: None,
+        };
+        let profile = render_profile(&conf);
+        let last_allow = profile.rfind("(allow file-write*").expect("a write allow");
+        for root in &roots {
+            let rule = format!(
+                "(deny file-write* (require-all (literal \"{}\") (vnode-type SYMLINK)))",
+                escape_scheme(&canonicalize_best_effort(root))
+            );
+            let at = profile
+                .find(&rule)
+                .unwrap_or_else(|| panic!("{rule} is missing:\n{profile}"));
+            assert!(
+                at > last_allow,
+                "{rule} must follow every write allow:\n{profile}"
+            );
+        }
     }
 
     #[test]
@@ -767,6 +899,7 @@ mod tests {
             denied_loopback_ports: Vec::new(),
             pinned_loopback: Vec::new(),
             readonly_file_overlays: Vec::new(),
+            replaceable: Vec::new(),
             external: false,
             helper_binary: None,
             session_dir: None,
@@ -957,6 +1090,7 @@ mod tests {
                 },
             ],
             readonly_file_overlays: Vec::new(),
+            replaceable: Vec::new(),
             external: false,
             helper_binary: None,
             session_dir: None,
