@@ -1293,9 +1293,20 @@
               "$ref": "#/$defs/GatewayAccess",
               "description": "The `access:` a gateway declaring it needs: private for loopback or a private\nnetwork."
             },
+            "builtin_gateway": {
+              "description": "Whether Yunta's built-in gateway serves the launch. It takes the place of a gateway\nthe provider declares, so declaring one opens nothing while it serves the CLI.",
+              "type": "boolean"
+            },
             "kind": {
               "const": "machine_base_url_undeclared",
               "type": "string"
+            },
+            "openable_host": {
+              "description": "The URL's host when naming it under the provider's `hosts` opens the URL: a public\nURL on the port the egress proxy lets its scheme reach a named host on. `None` when\nonly a gateway at its origin opens it.",
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "provider": {
               "type": "string"

@@ -2352,7 +2352,9 @@ export type ProviderIssue = {
   provider: string;
 } | {
   access: GatewayAccess;
+  builtin_gateway?: boolean | undefined;
   kind: "machine_base_url_undeclared";
+  openable_host?: string | null | undefined;
   provider: string;
   setting: string;
   url: string;

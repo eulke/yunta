@@ -912,6 +912,15 @@ pub enum ProviderIssue {
         /// The `access:` a gateway declaring it needs: private for loopback or a private
         /// network.
         access: GatewayAccess,
+        /// Whether Yunta's built-in gateway serves the launch. It takes the place of a gateway
+        /// the provider declares, so declaring one opens nothing while it serves the CLI.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        builtin_gateway: bool,
+        /// The URL's host when naming it under the provider's `hosts` opens the URL: a public
+        /// URL on the port the egress proxy lets its scheme reach a named host on. `None` when
+        /// only a gateway at its origin opens it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        openable_host: Option<String>,
     },
     /// The machine's managed settings send the CLI's model traffic to a base URL Yunta cannot
     /// open as a gateway URL. The CLI applies it whatever the launch passes, so the launch is
@@ -1184,18 +1193,22 @@ impl ProviderIssue {
                 provider,
                 setting,
                 url,
+                builtin_gateway,
                 ..
-            } => {
-                if remote {
-                    format!(
-                        "the server's managed settings send provider `{provider}` to a base URL its configuration does not declare"
-                    )
-                } else {
-                    format!(
-                        "{url} is not declared: this machine's managed settings send provider `{provider}` there (`{setting}`)"
-                    )
-                }
-            }
+            } => match (remote, builtin_gateway) {
+                (true, false) => format!(
+                    "the server's managed settings send provider `{provider}` to a base URL its configuration does not declare"
+                ),
+                (true, true) => format!(
+                    "the server's managed settings send provider `{provider}` to a base URL its built-in gateway is not at"
+                ),
+                (false, false) => format!(
+                    "{url} is not declared: this machine's managed settings send provider `{provider}` there (`{setting}`)"
+                ),
+                (false, true) => format!(
+                    "{url} is not where Yunta's built-in gateway serves provider `{provider}`: this machine's managed settings send it there (`{setting}`)"
+                ),
+            },
             Self::MachineBaseUrlUnusable {
                 provider,
                 setting,
@@ -1324,18 +1337,30 @@ impl ProviderIssue {
             ),
             Self::MachineBaseUrlUndeclared {
                 provider,
+                setting,
                 url,
                 access,
-                ..
+                builtin_gateway,
+                openable_host,
             } => {
-                if remote {
-                    "contact a server administrator to declare the base URL the server's managed settings impose".to_string()
-                } else {
-                    match access {
-                        GatewayAccess::Private => format!(
-                            "providers.{provider}.gateway: {{ url: {url}, access: private }}"
-                        ),
-                        GatewayAccess::Public => format!("providers.{provider}.gateway: {url}"),
+                let declared = match access {
+                    GatewayAccess::Private => {
+                        format!("providers.{provider}.gateway: {{ url: {url}, access: private }}")
+                    }
+                    GatewayAccess::Public => format!("providers.{provider}.gateway: {url}"),
+                };
+                match (remote, builtin_gateway) {
+                    (true, false) => "contact a server administrator to declare the base URL the server's managed settings impose".to_string(),
+                    (true, true) => "contact a server administrator: the server's managed settings and its built-in gateway send the provider to different places".to_string(),
+                    (false, false) => declared,
+                    (false, true) => {
+                        let named = openable_host
+                            .as_ref()
+                            .map(|host| format!("add `{host}` to `providers.{provider}.hosts`; or "))
+                            .unwrap_or_default();
+                        format!(
+                            "point `{setting}` at the built-in gateway or remove it; or {named}run the server without its built-in gateway and declare `{declared}`"
+                        )
                     }
                 }
             }
@@ -1368,8 +1393,14 @@ impl ProviderIssue {
             | Self::ExternalSandboxForbidden { .. }
             | Self::ReadDenyHides { .. }
             | Self::ReadAllowUnsafe { .. }
-            | Self::UpstreamProxyInvalid { .. }
-            | Self::MachineBaseUrlUndeclared { .. } => true,
+            | Self::UpstreamProxyInvalid { .. } => true,
+            // The built-in gateway takes the place of a gateway a layer declares, so under it
+            // a layer opens the URL only by naming its host.
+            Self::MachineBaseUrlUndeclared {
+                builtin_gateway,
+                openable_host,
+                ..
+            } => !*builtin_gateway || openable_host.is_some(),
             Self::BinaryNotFound { .. }
             | Self::CodexLoginInKeyring { .. }
             | Self::LoginFileNotShareable { .. }
@@ -1669,6 +1700,24 @@ mod tests {
                 setting: "env.ANTHROPIC_BASE_URL".to_string(),
                 url: "https://llm.corp.internal:8443/llm".to_string(),
                 access: GatewayAccess::Private,
+                builtin_gateway: false,
+                openable_host: None,
+            },
+            ProviderIssue::MachineBaseUrlUndeclared {
+                provider: "claude".to_string(),
+                setting: "env.ANTHROPIC_BASE_URL".to_string(),
+                url: "https://llm.corp.internal:8443/llm".to_string(),
+                access: GatewayAccess::Private,
+                builtin_gateway: true,
+                openable_host: None,
+            },
+            ProviderIssue::MachineBaseUrlUndeclared {
+                provider: "claude".to_string(),
+                setting: "env.ANTHROPIC_BASE_URL".to_string(),
+                url: "https://llm.corp.internal/llm".to_string(),
+                access: GatewayAccess::Public,
+                builtin_gateway: true,
+                openable_host: Some("llm.corp.internal".to_string()),
             },
             ProviderIssue::MachineBaseUrlUnusable {
                 provider: "claude".to_string(),
@@ -1687,6 +1736,55 @@ mod tests {
             let remote = serde_json::to_string(&issue.redacted_for_remote()).unwrap();
             assert!(!remote.contains("llm.corp.internal"), "{remote}");
             assert!(!remote.contains("8443"), "{remote}");
+        }
+    }
+
+    /// A gateway the provider declares opens a managed base URL, so the fix is that declaration
+    /// and a configuration check reports the issue. Yunta's built-in gateway takes the place of
+    /// a declared one: when it serves the launch the fix names the managed setting and running
+    /// the server without that gateway. A layer then repairs the issue only by naming the URL's
+    /// host, where a host can open it: the fix says so and a configuration check reports the
+    /// issue, and reports nothing no layer repairs.
+    #[test]
+    fn a_managed_url_past_the_builtin_gateway_is_not_fixed_by_a_declaration() {
+        let undeclared = |url: &str, builtin_gateway, openable_host: Option<&str>| {
+            ProviderIssue::MachineBaseUrlUndeclared {
+                provider: "claude".to_string(),
+                setting: "env.ANTHROPIC_BASE_URL".to_string(),
+                url: url.to_string(),
+                access: GatewayAccess::Public,
+                builtin_gateway,
+                openable_host: openable_host.map(str::to_string),
+            }
+        };
+        let named = "add `llm.corp.example` to `providers.claude.hosts`";
+
+        let unserved = undeclared("https://llm.corp.example", false, Some("llm.corp.example"));
+        assert_eq!(
+            unserved.fix(false),
+            "providers.claude.gateway: https://llm.corp.example"
+        );
+        assert!(unserved.fixed_in_configuration());
+
+        for (url, openable_host) in [
+            ("https://llm.corp.example:8443", None),
+            ("https://llm.corp.example", Some("llm.corp.example")),
+        ] {
+            let served = undeclared(url, true, openable_host);
+            let fix = served.fix(false);
+            for part in [
+                "`env.ANTHROPIC_BASE_URL`",
+                "without its built-in gateway",
+                &format!("declare `providers.claude.gateway: {url}`"),
+            ] {
+                assert!(fix.contains(part), "{fix}");
+            }
+            assert_eq!(fix.contains(named), openable_host.is_some(), "{fix}");
+            assert!(served.message(false).contains("built-in gateway"));
+            assert_eq!(served.fixed_in_configuration(), openable_host.is_some());
+            let remote = served.fix(true);
+            assert!(!remote.contains("declare"), "{remote}");
+            assert!(!remote.contains("llm.corp.example"), "{remote}");
         }
     }
 

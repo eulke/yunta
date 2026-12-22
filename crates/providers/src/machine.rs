@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 use yunta_domain::config::{parse_and_validate_gateway_url, GatewayAccess, KnownCli};
-use yunta_domain::launch::{ImposedUrlDefect, ProviderIssue};
+use yunta_domain::launch::{GatewaySource, ImposedUrlDefect, ProviderIssue};
 use yunta_provider_catalog::{ManagedFormat, ManagedKey};
 use yunta_sandbox::host_paths::HostPaths;
 use yunta_sandbox::proxy::validate_port_policy;
@@ -201,14 +201,16 @@ pub fn read_machine_settings(cli: KnownCli, host_paths: &HostPaths) -> Option<Ma
 /// raises when the launch does not open it, because the CLI sends its traffic there whatever the
 /// launch passes and the sandbox refuses what the configuration does not declare. A URL that
 /// cannot be a gateway URL refuses the launch with its defect, because no declaration could
-/// open it. `None` when the launch's gateway (`gateway_origin`) is at that origin, or a public
-/// URL's host is among the `hosts` the launch opens by name and its port is the one the egress
-/// proxy lets that scheme reach a named host on; on another port the proxy refuses the CLI's
-/// traffic inside the session, so the URL counts as one nothing opens.
+/// open it. `None` when the launch's `gateway`, given as its origin and how it was obtained, is
+/// at that origin, or a public URL's host is among the `hosts` the provider opens by name and
+/// its port is the one the egress proxy lets that scheme reach a named host on; on another port
+/// the proxy refuses the CLI's traffic inside the session, so the URL counts as one nothing
+/// opens. The issue says whether Yunta's built-in gateway serves the launch and which host, if
+/// any, opens the URL once the provider names it, which decide what repairs it.
 pub(crate) fn machine_route_issue(
     provider: &str,
     machine: &MachineSettings,
-    gateway_origin: Option<&str>,
+    gateway: Option<(&str, GatewaySource)>,
     hosts: &[String],
 ) -> Option<ProviderIssue> {
     let imposed = machine.base_url.as_ref()?;
@@ -234,9 +236,10 @@ pub(crate) fn machine_route_issue(
         Ok(checked) => checked,
         Err(detail) => return unusable(ImposedUrlDefect::Refused { detail }),
     };
-    let at_gateway = gateway_origin == Some(parsed.origin.as_str());
-    let opened_host = access == GatewayAccess::Public
-        && validate_port_policy(parsed.scheme == "https", parsed.port, false)
+    let at_gateway = gateway.is_some_and(|(origin, _)| origin == parsed.origin);
+    let openable_by_host = access == GatewayAccess::Public
+        && validate_port_policy(parsed.scheme == "https", parsed.port, false);
+    let opened_host = openable_by_host
         && hosts.iter().any(|host| {
             host.trim()
                 .trim_end_matches('.')
@@ -250,6 +253,8 @@ pub(crate) fn machine_route_issue(
         setting: imposed.key.clone(),
         url: url.clone(),
         access,
+        builtin_gateway: matches!(gateway, Some((_, GatewaySource::Builtin))),
+        openable_host: openable_by_host.then(|| parsed.host.clone()),
     })
 }
 

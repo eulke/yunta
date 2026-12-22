@@ -375,6 +375,9 @@ pub struct ConfigGatewayIssue {
     pub fix: String,
     /// The provider the issue is about.
     pub provider: String,
+    /// The runner whose check gave the issue. `None` for an issue no runner's check gives: a
+    /// project entry that rebinds a gateway-bound provider, and a provider checked on its own.
+    pub runner: Option<RunnerName>,
 }
 
 /// A named ACP command takes precedence even if its name matches a built-in.
@@ -4689,6 +4692,7 @@ pub fn validate_provider_gateway(
         message,
         fix: fix.to_string(),
         provider: pid.to_string(),
+        runner: None,
     };
     if let Some(ref env_var) = gw.base_url_env {
         if !is_safe_provider_env_var(env_var) {
@@ -4761,6 +4765,7 @@ pub fn validate_effective_config_gateways(
             fix: "remove the conflicting provider entry from project `.yunta/config.yaml`"
                 .to_string(),
             provider: v.provider.to_string(),
+            runner: None,
         });
     }
 
@@ -4772,14 +4777,12 @@ pub fn validate_effective_config_gateways(
                 fix: "select one of the explicit gateway-bound profiles instead of aliasing the bare CLI"
                         .to_string(),
                 provider: v.provider.to_string(),
+                runner: None,
             });
         }
         for (runner_name, runner_cfg) in &config.run.runners {
             if let Err(err) = config.host.resolve_provider_config(&runner_cfg.provider) {
-                return Err(provider_lookup_error_to_issue(
-                    Some(runner_name.as_str()),
-                    err,
-                ));
+                return Err(provider_lookup_error_to_issue(runner_name, err));
             }
             for fb in &runner_cfg.fallback {
                 if !config.run.runners.contains_key(fb) {
@@ -4791,12 +4794,10 @@ pub fn validate_effective_config_gateways(
                         fix: "declare the fallback runner under `runners:` or use a valid provider id"
                                 .to_string(),
                         provider: fb.to_string(),
+                        runner: Some(runner_name.clone()),
                     })?;
                     if let Err(err) = config.host.resolve_provider_config(&fb_pid) {
-                        return Err(provider_lookup_error_to_issue(
-                            Some(runner_name.as_str()),
-                            err,
-                        ));
+                        return Err(provider_lookup_error_to_issue(runner_name, err));
                     }
                 }
             }
@@ -4831,6 +4832,7 @@ pub fn validate_effective_config_gateways(
                 message: format!("runner `{runner_name}` is not a valid provider id: {e}"),
                 fix: "declare the runner under `runners:` or use a valid provider id".to_string(),
                 provider: runner_name.to_string(),
+                runner: Some(runner_name.clone()),
             })?,
         };
         if let Some(v) = config
@@ -4845,28 +4847,34 @@ pub fn validate_effective_config_gateways(
                 fix: "select one of the explicit gateway-bound profiles instead of aliasing the bare CLI"
                         .to_string(),
                 provider: v.provider.to_string(),
+                runner: Some(runner_name.clone()),
             });
         }
         let resolved = config
             .host
             .resolve_provider_config(&pid)
-            .map_err(|err| provider_lookup_error_to_issue(Some(runner_name.as_str()), err))?;
+            .map_err(|err| provider_lookup_error_to_issue(runner_name, err))?;
         if let Some((canonical_id, pcfg)) = resolved {
             if validated_providers.insert(canonical_id.clone()) {
-                validate_provider_gateway(config, canonical_id, pcfg)?;
+                validate_provider_gateway(config, canonical_id, pcfg).map_err(|issue| {
+                    ConfigGatewayIssue {
+                        runner: Some(runner_name.clone()),
+                        ..issue
+                    }
+                })?;
             }
         }
     }
     Ok(())
 }
 
+/// The issue of `runner_name` naming a provider that does not resolve.
 fn provider_lookup_error_to_issue(
-    runner_name: Option<&str>,
+    runner_name: &RunnerName,
     err: ProviderLookupError,
 ) -> ConfigGatewayIssue {
-    let prefix = runner_name
-        .map(|r| format!("runner `{r}`: "))
-        .unwrap_or_default();
+    let prefix = format!("runner `{runner_name}`: ");
+    let runner = Some(runner_name.clone());
     match err {
         ProviderLookupError::UnknownProvider(p) => ConfigGatewayIssue {
             rule: "unknown_provider",
@@ -4875,6 +4883,7 @@ fn provider_lookup_error_to_issue(
             ),
             fix: "configure the provider under `providers:` or select a built-in CLI".to_string(),
             provider: p,
+            runner,
         },
         ProviderLookupError::AmbiguousCliGateway { cli, profiles } => ConfigGatewayIssue {
             rule: "ambiguous_cli_gateway_binding",
@@ -4887,6 +4896,7 @@ fn provider_lookup_error_to_issue(
                 profiles.join(", ")
             ),
             provider: cli,
+            runner,
         },
     }
 }

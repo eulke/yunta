@@ -1195,6 +1195,94 @@ async fn a_gateway_url_a_host_file_prints_is_checked_against_the_managed_base_ur
     );
 }
 
+/// Under Yunta's built-in gateway a gateway a layer declares at a managed base URL opens
+/// nothing, and the provider naming the URL's host does, on the port the proxy lets a named host
+/// be reached on. So `config.check` reports `machine_base_url_undeclared`, in the words the
+/// launch report says it, while that edit repairs it; both pass once the layer names the host;
+/// and for a managed URL on another port, which no layer opens, the launch report still says the
+/// issue and `config.check` does not.
+///
+/// Reached by: `crates/domain/src/launch.rs`, `crates/providers/src/machine.rs`, `crates/providers/src/launch/resolve.rs`, `crates/engine/src/launch_check.rs`, `crates/server/src/dispatch.rs`
+#[tokio::test]
+async fn config_check_reports_a_managed_url_past_the_builtin_gateway_while_a_layer_opens_it() {
+    // Answers the dial the launch report makes of a loopback gateway.
+    let listening = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let builtin_gateway = format!("http://{}", listening.local_addr().unwrap());
+    let served_past = |managed_url: &str| {
+        let fx = launchable_fixture();
+        let url = builtin_gateway.clone();
+        fx.engine.set_builtin_gateway_info_hook(Arc::new(move || {
+            Some(yunta_providers::launch::BuiltinGateway {
+                url: url.clone(),
+                api: yunta_providers::launch::ModelApi::AnthropicMessages,
+            })
+        }));
+        let managed = fx
+            .engine
+            .host_paths()
+            .system_path(if cfg!(target_os = "macos") {
+                "/Library/Application Support/ClaudeCode/managed-settings.json"
+            } else {
+                "/etc/claude-code/managed-settings.json"
+            });
+        std::fs::create_dir_all(managed.parent().unwrap()).unwrap();
+        std::fs::write(
+            managed,
+            format!(r#"{{"env":{{"ANTHROPIC_BASE_URL":"{managed_url}"}}}}"#),
+        )
+        .unwrap();
+        fx
+    };
+    let undeclared = PreflightIssueKind::Provider {
+        provider: "claude".into(),
+        issue: "machine_base_url_undeclared".into(),
+    };
+    async fn config_check(fx: &Fixture) -> WorkflowCheckView {
+        serde_json::from_value(call_rpc(&fx.disp, "config.check", json!({})).await).unwrap()
+    }
+
+    let openable = served_past("https://llm.corp.example");
+    let report = preflight(&openable, &ship(&[]), PreflightMode::Launch).await;
+    assert_eq!(kinds(&report), vec![&undeclared], "{report:#?}");
+    let said = &report.issues[0];
+    assert!(
+        said.fix
+            .contains("add `llm.corp.example` to `providers.claude.hosts`"),
+        "{said:?}"
+    );
+    let check = config_check(&openable).await;
+    assert!(!check.ok, "{check:#?}");
+    assert_eq!(
+        check
+            .diagnostics
+            .iter()
+            .map(|d| (d.rule.clone(), d.message.clone(), d.fix.clone()))
+            .collect::<Vec<Said>>(),
+        vec![(
+            "machine_base_url_undeclared".to_string(),
+            said.message.clone(),
+            said.fix.clone()
+        )],
+        "{check:#?}"
+    );
+
+    write(
+        &openable,
+        ORG_CONFIG_PATH,
+        "version: 1\nproviders:\n  claude:\n    cli: claude\n    hosts: [llm.corp.example]\n",
+    );
+    let report = preflight(&openable, &ship(&[]), PreflightMode::Launch).await;
+    assert!(report.ok(), "{report:#?}");
+    let check = config_check(&openable).await;
+    assert!(check.ok, "{check:#?}");
+
+    let on_another_port = served_past("https://llm.corp.example:8443");
+    let report = preflight(&on_another_port, &ship(&[]), PreflightMode::Launch).await;
+    assert_eq!(kinds(&report), vec![&undeclared], "{report:#?}");
+    let check = config_check(&on_another_port).await;
+    assert!(check.ok, "{check:#?}");
+}
+
 /// The start's gateway check covers every runner the request overrides with, whether a session
 /// uses it or not, and the launch report says what it refuses once. A `*` override on a
 /// workflow whose node names its own runner sets a default no session uses; naming a runner on
@@ -1991,4 +2079,173 @@ async fn a_gateway_fault_of_a_runner_only_a_ruled_out_node_names_is_the_provider
     })
     .await;
     assert_eq!(kinds(&report), vec![&the_providers], "{report:#?}");
+}
+
+/// A gateway fault is never the request's own while the runners the nodes use fail the start's
+/// check. A runner a node's runner falls back to is checked for that node, so the request naming
+/// it in an override no node takes makes no fault of the configuration its own; and a provider a
+/// node's runner is on stays the configuration's when such an override names another runner on
+/// it. In both the report says the one provider issue the start refuses with, and `run.start` is
+/// refused as the configuration's fault.
+///
+/// Reached by: `crates/engine/src/engine.rs`, `crates/domain/src/config.rs`
+#[tokio::test]
+async fn a_gateway_fault_a_node_reaches_is_never_the_requests_override() {
+    let fx = launchable_fixture();
+    write(
+        &fx,
+        ORG_CONFIG_PATH,
+        "version: 1\nproviders:\n  claude:\n    cli: claude\n    gateway: \"https://gw.example.com\"\n    secrets:\n      - ANTHROPIC_AUTH_TOKEN: ORG_TOK\n",
+    );
+    // `builder` falls back to `spare`, on a provider nothing declares; `another` is on `claude`.
+    write(
+        &fx,
+        PROJECT_CONFIG_PATH,
+        &format!("{PROJECT_CONFIG}    fallback: [spare]\n  another:\n    provider: claude\n  spare:\n    provider: ghost\n"),
+    );
+    write(
+        &fx,
+        "repo/.yunta/workflows/pinned.yaml",
+        "version: 1\ndefaults:\n  on_failure: { \"*\": ask }\ninputs:\n  deep: { type: bool, default: false }\nnodes:\n  note:\n    kind: command\n    script: \"true\"\n  review:\n    kind: agent\n    runner: builder\n    when: 'inputs.deep'\n    prompt: Review the repository\n    outputs:\n      summary: text\n",
+    );
+    let the_providers = PreflightIssueKind::Provider {
+        provider: "claude".into(),
+        issue: "unknown_gateway_secret".into(),
+    };
+
+    for unused_default in ["spare", "another"] {
+        let req = RunRequest {
+            runners: BTreeMap::from([(
+                "*".to_string(),
+                RunnerName::parse(unused_default).unwrap(),
+            )]),
+            ..named("pinned")
+        };
+        let (_, report) = refused_alike(&fx, &req, "unknown_gateway_secret", |kind| {
+            *kind == the_providers
+        })
+        .await;
+        assert_eq!(
+            kinds(&report),
+            vec![&the_providers],
+            "`*: {unused_default}`: {report:#?}"
+        );
+        let err = rpc(&fx.disp, "run.start", json!(req))
+            .await
+            .expect_err("the launch report blocks the start");
+        assert_eq!(
+            err.code,
+            ErrorCode::Refused,
+            "`*: {unused_default}`: {err:?}"
+        );
+    }
+}
+
+/// A gateway fault is the request's own when the runners the nodes use pass the start's check
+/// and a runner only its override names does not, whatever the two providers share: a person's
+/// stale `providers.claude` entry leaves the bare CLI ambiguous, the node's runner is on the
+/// organization's profile of that CLI, and the request's `*` override, which no node takes,
+/// names a runner on the bare CLI. The report says that one issue as the request's, `run.start`
+/// is refused as the request's fault, and the same request without the override passes.
+///
+/// Reached by: `crates/engine/src/engine.rs`, `crates/domain/src/config.rs`
+#[tokio::test]
+async fn a_gateway_fault_of_a_bare_cli_only_the_override_names_is_the_requests() {
+    let fx = launchable_fixture();
+    write(
+        &fx,
+        ORG_CONFIG_PATH,
+        "version: 1\nproviders:\n  claude-corp:\n    cli: claude\n    gateway: \"https://claude.gw.example.com\"\n  codex-corp:\n    cli: codex\n    gateway: \"https://codex.gw.example.com\"\n",
+    );
+    // Dropped as the layers merge: it rebinds a CLI the organization binds to a gateway.
+    write(
+        &fx,
+        "person/config.yaml",
+        "version: 1\nproviders:\n  claude:\n    cli: codex\n",
+    );
+    write(
+        &fx,
+        PROJECT_CONFIG_PATH,
+        "version: 1\nlimits:\n  parallel_runs: 1\nrunners:\n  primary:\n    provider: claude-corp\n  spare:\n    provider: claude\n",
+    );
+    write(
+        &fx,
+        "repo/.yunta/workflows/pinned.yaml",
+        "version: 1\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  work:\n    kind: agent\n    runner: primary\n    prompt: Summarize the repository\n    outputs:\n      summary: text\n",
+    );
+    let unused_default = RunRequest {
+        runners: BTreeMap::from([("*".to_string(), RunnerName::parse("spare").unwrap())]),
+        ..named("pinned")
+    };
+    let the_requests = PreflightIssueKind::OverrideInvalid {
+        rule: "ambiguous_cli_gateway_binding".into(),
+    };
+
+    let (_, report) = refused_alike(
+        &fx,
+        &unused_default,
+        "ambiguous_cli_gateway_binding",
+        |kind| *kind == the_requests,
+    )
+    .await;
+    assert_eq!(kinds(&report), vec![&the_requests], "{report:#?}");
+    let err = rpc(&fx.disp, "run.start", json!(unused_default))
+        .await
+        .expect_err("the launch report blocks the start");
+    assert_eq!(err.code, ErrorCode::Invalid, "{err:?}");
+
+    let without = preflight(&fx, &named("pinned"), PreflightMode::Launch).await;
+    assert!(without.ok(), "{without:#?}");
+}
+
+/// A runner a node names that nothing declares is one fault, said once: the start's gateway
+/// check refuses that name too, read as a provider, and the report does not say it again. The
+/// request's `*` override, which no node takes, names a declared runner on a provider nothing
+/// declares; it answers for that only once the nodes' own runners pass the check, so declaring a
+/// runner under the missing name leaves the override as the one issue, the request's.
+///
+/// Reached by: `crates/engine/src/engine.rs`, `crates/domain/src/config.rs`
+#[tokio::test]
+async fn a_missing_runner_is_said_once_and_the_requests_unused_override_after_it() {
+    let fx = launchable_fixture();
+    let builder_on_ghost = PROJECT_CONFIG.replace("provider: claude", "provider: ghost");
+    write(&fx, PROJECT_CONFIG_PATH, &builder_on_ghost);
+    write(
+        &fx,
+        "repo/.yunta/workflows/ghosts.yaml",
+        "version: 1\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  review:\n    kind: agent\n    runner: ghost\n    prompt: Review the repository\n    outputs:\n      summary: text\n",
+    );
+    let unused_default = RunRequest {
+        runners: BTreeMap::from([("*".to_string(), RunnerName::parse("builder").unwrap())]),
+        ..named("ghosts")
+    };
+
+    let (err, report) = refused_start(&fx, &unused_default).await;
+    assert_eq!(
+        kinds(&report),
+        vec![&PreflightIssueKind::MissingRunners {
+            runners: vec!["ghost".into()],
+        }],
+        "{report:#?}"
+    );
+    assert_eq!(err.code, ErrorCode::Refused, "{err:?}");
+
+    write(
+        &fx,
+        PROJECT_CONFIG_PATH,
+        &format!("{builder_on_ghost}  ghost:\n    provider: claude\n"),
+    );
+    let (err, report) = refused_start(&fx, &unused_default).await;
+    assert_eq!(
+        kinds(&report),
+        vec![&PreflightIssueKind::OverrideInvalid {
+            rule: "unknown_provider".into(),
+        }],
+        "{report:#?}"
+    );
+    assert!(
+        report.issues[0].message.contains("`builder`"),
+        "{report:#?}"
+    );
+    assert_eq!(err.code, ErrorCode::Invalid, "{err:?}");
 }

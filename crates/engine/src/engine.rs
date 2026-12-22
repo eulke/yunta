@@ -4984,7 +4984,7 @@ impl Engine {
             apply_policy_to_config(&mut cfg, org);
         }
         validate_start_gateways(&wf, &cfg, &self.workflows, allow_person, &BTreeMap::new())
-            .map_err(gateway_issue_to_protocol_error)?;
+            .map_err(|refusal| gateway_issue_to_protocol_error(refusal.issue))?;
         if let Some(org) = effective_policy.as_ref() {
             self.enforce_workflow_pack_policy(
                 Some(&wf_path),
@@ -6892,61 +6892,51 @@ impl Engine {
                     });
                 }
                 // The start's gateway check, which a start makes once the request's overrides
-                // apply: of the runners the nodes name, then of those only the request's
-                // overrides name. Of what it refuses, the issues above say a provider a session
-                // may start, in the launch's own code, and a runner a node names that nothing
-                // declares. What is left is said here under the check's rule. A runner that only
-                // a node the inputs rule out names is the configuration's to fix. A runner the
-                // request overrides with that no node uses, as with `*` on a workflow whose nodes
-                // each name their runner, is the request's.
+                // apply. Of what it refuses, the issues above say a provider a session may
+                // start, in the launch's own code, and a runner a node names that nothing
+                // declares. What is left is said here under the check's rule: as the request's
+                // when the runners the nodes use pass the check and one only its overrides name
+                // does not, as `*` may on a workflow whose nodes each name their runner, and as
+                // the configuration's otherwise, a runner that only a node the inputs rule out
+                // names included.
                 if overrides_apply.is_ok() {
-                    let (named_by_nodes, only_overridden_with) = start_gateway_runners(
+                    if let Err(StartGatewayRefusal {
+                        issue: refusal,
+                        the_requests,
+                    }) = validate_start_gateways(
                         &wf,
                         &cfg,
                         &self.workflows,
                         allow_person,
                         &req.runners,
-                    );
-                    for (runners, the_requests) in
-                        [(&named_by_nodes, false), (&only_overridden_with, true)]
-                    {
-                        // The check refuses a project entry that rebinds a gateway whatever
-                        // the runners, so with none of its own the request answers for nothing.
-                        if the_requests && runners.is_empty() {
-                            continue;
-                        }
-                        let Err(refusal) = yunta_domain::config::validate_effective_config_gateways(
-                            &cfg,
-                            Some(runners),
-                        ) else {
-                            continue;
-                        };
+                    ) {
                         let said = issues.iter().any(|issue| match &issue.kind {
                             PreflightIssueKind::Provider { provider, .. } => {
                                 same_provider(&cfg, provider, &refusal.provider)
                             }
                             PreflightIssueKind::MissingRunners { runners } => {
-                                runners.contains(&refusal.provider)
+                                refusal.runner.as_ref().is_some_and(|refused| {
+                                    runners.iter().any(|missing| missing == refused.as_str())
+                                })
                             }
                             _ => false,
                         });
-                        if said {
-                            continue;
+                        if !said {
+                            let rule = refusal.rule.to_string();
+                            issues.push(PreflightIssue {
+                                kind: if the_requests {
+                                    PreflightIssueKind::OverrideInvalid { rule }
+                                } else {
+                                    PreflightIssueKind::Provider {
+                                        provider: refusal.provider,
+                                        issue: rule,
+                                    }
+                                },
+                                message: refusal.message,
+                                fix: refusal.fix,
+                                remediation: Some(RemediationAction::CheckProviders),
+                            });
                         }
-                        let rule = refusal.rule.to_string();
-                        issues.push(PreflightIssue {
-                            kind: if the_requests {
-                                PreflightIssueKind::OverrideInvalid { rule }
-                            } else {
-                                PreflightIssueKind::Provider {
-                                    provider: refusal.provider,
-                                    issue: rule,
-                                }
-                            },
-                            message: refusal.message,
-                            fix: refusal.fix,
-                            remediation: Some(RemediationAction::CheckProviders),
-                        });
                     }
                 }
 
@@ -7346,7 +7336,7 @@ impl Engine {
         let inputs =
             validate_and_resolve_workflow_inputs(&wf, &req.inputs, req.request.as_deref())?;
         validate_start_gateways(&wf, &cfg, &self.workflows, allow_person, &req.runners)
-            .map_err(gateway_issue_to_protocol_error)?;
+            .map_err(|refusal| gateway_issue_to_protocol_error(refusal.issue))?;
         if let Some(pol) = active_pol.as_ref() {
             self.enforce_packs_require_signature(Some(pol))?;
             self.enforce_workflow_pack_policy(
@@ -19408,41 +19398,40 @@ fn validate_runner_override_gateways(
     Ok(())
 }
 
-/// The gateway check a start of `wf` under `cfg` makes: the gateways of the runners
-/// [`start_gateway_runners`] gives, a node's and an override's alike. The start is refused with
-/// its issue, and the launch preflight reports that issue.
+/// What the start's gateway check refuses a start with, and whose it is to repair.
+struct StartGatewayRefusal {
+    issue: yunta_domain::config::ConfigGatewayIssue,
+    /// Whether the runners the nodes use pass the check, so the issue is of a runner only the
+    /// request's overrides name, one no node takes. Otherwise the configuration is what to
+    /// repair.
+    the_requests: bool,
+}
+
+/// The gateway check a start of `wf` under `cfg` makes: the gateways of the runners the nodes
+/// name in the workflows `wf` reaches with `overrides` applied, every node counted whatever the
+/// run's inputs, then of every runner `overrides` names, a node's or not. The start is refused
+/// with the first issue, and the launch preflight reports that issue.
 fn validate_start_gateways(
     wf: &Workflow,
     cfg: &Config,
     workflows: &WorkflowStore,
     allow_person: bool,
     overrides: &BTreeMap<String, RunnerName>,
-) -> Result<(), yunta_domain::config::ConfigGatewayIssue> {
-    let (mut referenced, only_overridden_with) =
-        start_gateway_runners(wf, cfg, workflows, allow_person, overrides);
-    referenced.extend(only_overridden_with);
-    yunta_domain::config::validate_effective_config_gateways(cfg, Some(&referenced))
-}
-
-/// The runners whose gateways a start of `wf` checks, apart by who names them: those the nodes
-/// name in the workflows `wf` reaches with `overrides` applied, every node counted whatever the
-/// run's inputs, and those only `overrides` names, which no node uses.
-fn start_gateway_runners(
-    wf: &Workflow,
-    cfg: &Config,
-    workflows: &WorkflowStore,
-    allow_person: bool,
-    overrides: &BTreeMap<String, RunnerName>,
-) -> (BTreeSet<RunnerName>, BTreeSet<RunnerName>) {
+) -> Result<(), StartGatewayRefusal> {
     let reachable =
         collect_reachable_workflows_for_gateways(wf, cfg, workflows, allow_person, overrides);
-    let named_by_nodes = collect_referenced_runners_for_workflows(&reachable, cfg);
-    let only_overridden_with = overrides
-        .values()
-        .filter(|runner| !named_by_nodes.contains(*runner))
-        .cloned()
-        .collect();
-    (named_by_nodes, only_overridden_with)
+    let mut runners = collect_referenced_runners_for_workflows(&reachable, cfg);
+    let check = |runners: &BTreeSet<RunnerName>, the_requests| {
+        yunta_domain::config::validate_effective_config_gateways(cfg, Some(runners)).map_err(
+            |issue| StartGatewayRefusal {
+                issue,
+                the_requests,
+            },
+        )
+    };
+    check(&runners, false)?;
+    runners.extend(overrides.values().cloned());
+    check(&runners, true)
 }
 
 /// Whether the provider names `a` and `b` are one provider under `cfg`: equal, or a bare CLI

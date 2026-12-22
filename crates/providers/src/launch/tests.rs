@@ -786,6 +786,114 @@ fn a_managed_base_url_at_an_opened_host_is_opened_only_on_the_port_the_proxy_all
     );
 }
 
+/// Yunta's built-in gateway takes the place of a gateway the provider declares, so under it a
+/// gateway declared at a managed base URL opens nothing: the URL is open at the built-in
+/// gateway's own origin, or at a host the provider names, on the port the proxy lets that host
+/// be reached on. The issue says the built-in gateway serves the launch and which host opens
+/// the URL, so its fix is not that declaration alone and a configuration check reports it only
+/// when naming the host repairs it.
+#[test]
+fn a_managed_base_url_under_the_builtin_gateway_is_not_opened_by_a_declared_gateway() {
+    let Some(files) = KnownCli::Claude
+        .profile()
+        .managed
+        .as_ref()
+        .and_then(|managed| managed.files_here())
+    else {
+        return;
+    };
+    let imposing = |url: &str| {
+        let machine = Machine::new();
+        let file = machine.host_paths.system_path(files.file);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(
+            &file,
+            format!(r#"{{"env":{{"ANTHROPIC_BASE_URL":"{url}"}}}}"#),
+        )
+        .unwrap();
+        machine
+    };
+    let claude = id("claude");
+    let served = |machine: &Machine, config: &Config| {
+        let mut request = machine.request(config, &claude);
+        request.builtin_gateway = Some(builtin_gateway(ModelApi::AnthropicMessages));
+        check_provider(&request)
+    };
+    let bare = config(Vec::new());
+    let declared = config(vec![(
+        "claude",
+        with_gateway(
+            provider(Some(KnownCli::Claude)),
+            literal("https://llm.corp.example"),
+            GatewayAccess::Public,
+        ),
+    )]);
+    let named = config(vec![(
+        "claude",
+        ProviderConfig {
+            hosts: vec!["llm.corp.example".to_string()],
+            ..provider(Some(KnownCli::Claude))
+        },
+    )]);
+
+    let elsewhere = imposing("https://llm.corp.example");
+    assert_eq!(
+        check_provider(&elsewhere.request(&declared, &claude)),
+        Ok(None)
+    );
+    let unserved = check_provider(&elsewhere.request(&bare, &claude)).unwrap_err();
+    assert!(
+        matches!(
+            unserved.as_slice(),
+            [ProviderIssue::MachineBaseUrlUndeclared {
+                builtin_gateway: false,
+                ..
+            }]
+        ),
+        "{unserved:?}"
+    );
+    for config in [&bare, &declared] {
+        let issues = served(&elsewhere, config).unwrap_err();
+        assert!(
+            matches!(
+                issues.as_slice(),
+                [ProviderIssue::MachineBaseUrlUndeclared {
+                    builtin_gateway: true,
+                    openable_host: Some(host),
+                    ..
+                }] if host == "llm.corp.example"
+            ),
+            "{issues:?}"
+        );
+        assert!(issues[0].fixed_in_configuration(), "{issues:?}");
+        assert!(
+            issues[0]
+                .fix(false)
+                .contains("add `llm.corp.example` to `providers.claude.hosts`"),
+            "{issues:?}"
+        );
+    }
+    assert_eq!(served(&elsewhere, &named), Ok(None));
+
+    let on_another_port = imposing("https://llm.corp.example:8443");
+    let issues = served(&on_another_port, &named).unwrap_err();
+    assert!(
+        matches!(
+            issues.as_slice(),
+            [ProviderIssue::MachineBaseUrlUndeclared {
+                builtin_gateway: true,
+                openable_host: None,
+                ..
+            }]
+        ),
+        "{issues:?}"
+    );
+    assert!(!issues[0].fixed_in_configuration(), "{issues:?}");
+
+    let at_the_builtin_gateway = imposing("http://127.0.0.1:7311");
+    assert_eq!(served(&at_the_builtin_gateway, &bare), Ok(None));
+}
+
 /// A managed base URL Yunta cannot open refuses the launch with an issue naming the key, in both
 /// `check_provider` and `resolve_provider`, and never falls through as no issue. A managed file
 /// that exists but cannot be read, or is larger than the bound, imposes nothing on a CLI the same

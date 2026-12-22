@@ -631,8 +631,10 @@ fn secret_file_value(path: &Path, content: std::io::Result<String>) -> Result<St
 ///
 /// A `file` is looked at before it is opened, because opening a named pipe releases the writer
 /// that waits for the launch's read. It is judged again on the opened handle, because the path
-/// can name another file by then, and that open never waits. A pipe put at the path between the
-/// look and the open is closed unread, so the writer that open released loses its value.
+/// can name another file by then, and that open does not wait for a pipe's writer. A pipe put at
+/// the path between the look and the open is closed unread, so the writer that open released
+/// loses its value. Not a bound on the file system: a regular file on a mount that stops
+/// answering holds the check as it holds the launch.
 #[must_use]
 pub fn secret_source_failure(source: &SecretSource, host_paths: &HostPaths) -> Option<String> {
     match source {

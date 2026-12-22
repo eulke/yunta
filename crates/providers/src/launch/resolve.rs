@@ -89,10 +89,13 @@ pub fn resolve_provider(
     let upstream_proxy = checked.network.upstream_proxy.clone();
     let network = finish_network(request, checked.network, gateway_url)?;
     if let (true, Some(machine)) = (printed_by_source, &checked.machine) {
-        let origin = network.gateway.as_ref().map(|gw| gw.url().origin.as_str());
+        let printed = network
+            .gateway
+            .as_ref()
+            .map(|gw| (gw.url().origin.as_str(), GatewaySource::Dynamic));
         let provider = network.provider.to_string();
         if let Some(issue) =
-            machine_route_issue(&provider, machine, origin, &network.declaration.hosts)
+            machine_route_issue(&provider, machine, printed, &network.declaration.hosts)
         {
             return Err(vec![issue]);
         }
@@ -431,19 +434,21 @@ fn check<'a>(request: &ProviderRequest<'a>) -> Result<Checked<'a>, Vec<ProviderI
     let machine = cli.and_then(|cli| read_machine_settings(cli, request.host_paths));
     let known_route = match &network.gateway {
         PendingGateway::None => Some(None),
-        PendingGateway::Builtin(url) => Some(Some(url.origin.clone())),
+        PendingGateway::Builtin(url) => Some(Some((url.origin.clone(), GatewaySource::Builtin))),
         PendingGateway::Literal { raw, gateway } => {
             parse_and_validate_gateway_url(raw, gateway.access)
                 .ok()
-                .map(|url| Some(url.origin))
+                .map(|url| Some((url.origin, GatewaySource::Literal)))
         }
         PendingGateway::Source { .. } => None,
     };
-    if let (Some(machine), Some(origin)) = (&machine, known_route) {
+    if let (Some(machine), Some(gateway)) = (&machine, known_route) {
         issues.extend(machine_route_issue(
             &name,
             machine,
-            origin.as_deref(),
+            gateway
+                .as_ref()
+                .map(|(origin, source)| (origin.as_str(), *source)),
             &network.declaration.hosts,
         ));
     }

@@ -754,13 +754,19 @@ pub(crate) fn verify_declared_paths(confinement: &Confinement) -> Result<(), San
 /// entry by the path it resolves to, would grant whatever the link names.
 ///
 /// An entry is resolved as the kernel resolves it, one component at a time ([`passes_link_inside`]),
-/// so each link is judged where it stands whatever spelling reaches it: a host ancestor that is
-/// a link, as `/var` is on macOS, stands inside no writable entry and is followed. Two paths are
-/// resolved for each entry: the entry as written, and the path a backend is given for it
+/// so each link is judged where it stands: a host ancestor that is a link, as `/var` is on
+/// macOS, stands inside no writable entry and is followed. Two paths are resolved for each
+/// entry: the entry as written, and the path a backend is given for it
 /// ([`canonicalize_best_effort`]). The second differs from what the first resolves to when the
 /// entry does not resolve, for a component that does not exist or more links than one lookup
-/// follows: it is then a resolved ancestor plus the rest, which the kernel resolves afresh. Both
-/// backends call it before building their rules.
+/// follows: it is then a resolved ancestor plus the rest, which the kernel resolves afresh.
+///
+/// A writable entry counts as the directory that second path leads to, and a directory is known
+/// by what it is ([`DirectoryIdentity`]), so a link inside it is seen under every name the
+/// directory has: a second mount of it, the data volume's own name for it on macOS, another
+/// letter case. Not a directory reached through a mount rooted below a writable entry: no
+/// directory above it on that path is the entry. Both backends call it before building their
+/// rules.
 ///
 /// # Errors
 ///
@@ -788,8 +794,12 @@ fn verify_no_nested_writable_link_from(
         .iter()
         .map(|entry| canonicalize_best_effort(entry))
         .collect();
+    let roots: Vec<DirectoryIdentity> = granted
+        .iter()
+        .filter_map(|given| DirectoryIdentity::of(given))
+        .collect();
     for ((entry, written), given) in writable.iter().zip(&written).zip(&granted) {
-        if passes_link_inside(written, &granted) || passes_link_inside(given, &granted) {
+        if passes_link_inside(written, &roots) || passes_link_inside(given, &roots) {
             return Err(SandboxError::NestedWritableLink {
                 path: entry.clone(),
             });
@@ -803,12 +813,40 @@ fn verify_no_nested_writable_link_from(
 /// either.
 const MAX_LINKS_FOLLOWED: usize = 40;
 
+/// What a directory is, whatever path names it: its device and inode where the platform has
+/// them, and its canonical path elsewhere, where no backend confines a process.
+///
+/// Not a path comparison: one directory has several names that hold no link, as a second mount
+/// of it or another letter case on a volume that ignores case.
+#[derive(Debug, PartialEq, Eq)]
+struct DirectoryIdentity(#[cfg(unix)] (u64, u64), #[cfg(not(unix))] PathBuf);
+
+impl DirectoryIdentity {
+    /// The directory `path` leads to, links followed. `None` when it leads to no directory.
+    fn of(path: &Path) -> Option<Self> {
+        let meta = std::fs::metadata(path).ok()?;
+        if !meta.is_dir() {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Some(Self((meta.dev(), meta.ino())))
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::canonicalize(path).ok().map(Self)
+        }
+    }
+}
+
 /// Whether resolving the absolute `path` passes through a symbolic link that stands inside one
-/// of `roots`, which are canonical. It resolves as the kernel does: `..` leaves the directory
-/// the links before it led to, and a link's target is resolved in the link's place, so a link an
-/// alias reaches is judged like one the path names. It stops at a component that does not
-/// exist, below which there is no link to follow.
-fn passes_link_inside(path: &Path, roots: &[PathBuf]) -> bool {
+/// of `roots`: in such a directory, or in one below it on the way the path takes. It resolves
+/// as the kernel does: `..` leaves the directory the links before it led to, and a link's
+/// target is resolved in the link's place, so a link an alias reaches is judged like one the
+/// path names. It stops at a component that does not exist, below which there is no link to
+/// follow.
+fn passes_link_inside(path: &Path, roots: &[DirectoryIdentity]) -> bool {
     use std::path::Component;
 
     // Components still to resolve, the next one last.
@@ -836,13 +874,14 @@ fn passes_link_inside(path: &Path, roots: &[PathBuf]) -> bool {
                     return false;
                 };
                 if !meta.file_type().is_symlink() {
-                    // The name as the file system spells it, which a root's path uses too.
-                    resolved = std::fs::canonicalize(&next).unwrap_or(next);
+                    resolved = next;
                     continue;
                 }
-                if roots
-                    .iter()
-                    .any(|root| next != *root && next.starts_with(root))
+                // `resolved` holds no link, so the directories above the link are its ancestors.
+                if resolved
+                    .ancestors()
+                    .filter_map(DirectoryIdentity::of)
+                    .any(|above| roots.contains(&above))
                 {
                     return true;
                 }
@@ -1456,6 +1495,27 @@ mod tests {
         }
     }
 
+    /// Makes `base/first-1` lead to `mid` and `mid/second-1` lead to `end`, each through a chain
+    /// of links that resolves alone, on Linux and on macOS, while a path through both takes more
+    /// links than one lookup follows.
+    #[cfg(unix)]
+    fn two_link_chains(base: &Path, mid: &Path, end: &Path) {
+        let chain = |dir: &Path, name: &str, links: usize, end: &Path| {
+            for at in 1..=links {
+                let target = if at == links {
+                    end.to_path_buf()
+                } else {
+                    dir.join(format!("{name}-{}", at + 1))
+                };
+                std::os::unix::fs::symlink(target, dir.join(format!("{name}-{at}"))).unwrap();
+            }
+        };
+        let (first, second) = (30, 11);
+        assert!(first + second > MAX_LINKS_FOLLOWED);
+        chain(base, "first", first, mid);
+        chain(mid, "second", second, end);
+    }
+
     /// The path a backend is given is resolved too. An entry that takes more links than one
     /// lookup follows does not resolve, so the backend is given a resolved ancestor plus the
     /// rest, which resolves afresh: a link inside a writable entry on that path refuses the box,
@@ -1471,22 +1531,7 @@ mod tests {
         std::fs::create_dir_all(&mid).unwrap();
         std::fs::create_dir_all(base.join("elsewhere/leaf")).unwrap();
         std::os::unix::fs::symlink(base.join("elsewhere"), root.join("link")).unwrap();
-        // `first-1` leads to `mid` through `first` links, and `mid/second-1` to `work` through
-        // `second`: each chain resolves alone, on Linux and on macOS, and the two together do not.
-        let chain = |dir: &Path, name: &str, links: usize, end: &Path| {
-            for at in 1..=links {
-                let target = if at == links {
-                    end.to_path_buf()
-                } else {
-                    dir.join(format!("{name}-{}", at + 1))
-                };
-                std::os::unix::fs::symlink(target, dir.join(format!("{name}-{at}"))).unwrap();
-            }
-        };
-        let (first, second) = (30, 11);
-        assert!(first + second > MAX_LINKS_FOLLOWED);
-        chain(&base, "first", first, &mid);
-        chain(&mid, "second", second, &root);
+        two_link_chains(&base, &mid, &root);
 
         let entry = base.join("first-1/second-1/link/leaf");
         assert_eq!(
@@ -1501,6 +1546,85 @@ mod tests {
                 }
                 other => panic!("{backend} must refuse `{}`, got {other:?}", entry.display()),
             }
+        }
+    }
+
+    /// A writable entry is the directory its grant leads to. A root that takes more links than
+    /// one lookup follows is granted as a resolved ancestor plus the rest, which names the
+    /// directory under another spelling: a link inside that directory refuses the box as one
+    /// inside a root spelled plainly does, and a plain directory inside it passes.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_inside_the_directory_a_grant_leads_to_refuses_the_box() {
+        let td = tempfile::tempdir().unwrap();
+        let base = canonicalize_best_effort(td.path());
+        let work = base.join("work");
+        let mid = base.join("mid");
+        std::fs::create_dir_all(work.join("plain")).unwrap();
+        std::fs::create_dir_all(&mid).unwrap();
+        std::fs::create_dir_all(base.join("elsewhere/leaf")).unwrap();
+        std::os::unix::fs::symlink(base.join("elsewhere"), work.join("link")).unwrap();
+        two_link_chains(&base, &mid, &work);
+
+        let root = base.join("first-1/second-1");
+        assert_eq!(
+            canonicalize_best_effort(&root),
+            mid.join("second-1"),
+            "the backend is given the resolved ancestor plus the rest"
+        );
+        let entry = work.join("link/leaf");
+        for (backend, wrap) in both_backends() {
+            match wrap(&writable_box(&work, vec![root.clone(), entry.clone()])) {
+                Err(SandboxError::NestedWritableLink { path }) => {
+                    assert_eq!(path, entry, "{backend} names the entry");
+                }
+                other => panic!("{backend} must refuse `{}`, got {other:?}", entry.display()),
+            }
+            let plain = writable_box(&work, vec![root.clone(), work.join("plain")]);
+            assert!(
+                !matches!(wrap(&plain), Err(SandboxError::NestedWritableLink { .. })),
+                "{backend} must not refuse a plain directory inside the root"
+            );
+        }
+    }
+
+    /// A directory a session may write is that directory under every name it has. On macOS the
+    /// data volume gives each directory a second name with no link in it, and a link inside a
+    /// writable entry, at its top or deeper, refuses the box when the entry reaches it by that
+    /// name, while a plain directory reached by it passes.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_link_inside_a_writable_entry_refuses_under_another_name_of_the_directory() {
+        let td = tempfile::tempdir().unwrap();
+        let base = canonicalize_best_effort(td.path());
+        let root = base.join("work");
+        std::fs::create_dir_all(root.join("plain/leaf")).unwrap();
+        std::fs::create_dir_all(base.join("elsewhere/leaf")).unwrap();
+        std::os::unix::fs::symlink(base.join("elsewhere"), root.join("link")).unwrap();
+        std::os::unix::fs::symlink(base.join("elsewhere"), root.join("plain/link")).unwrap();
+        let other_name = Path::new("/System/Volumes/Data").join(root.strip_prefix("/").unwrap());
+        assert!(
+            other_name.join("plain/leaf").is_dir(),
+            "the data volume names the root too"
+        );
+
+        for (backend, wrap) in both_backends() {
+            for entry in [
+                other_name.join("link/leaf"),
+                other_name.join("plain/link/leaf"),
+            ] {
+                match wrap(&writable_box(&root, vec![root.clone(), entry.clone()])) {
+                    Err(SandboxError::NestedWritableLink { path }) => {
+                        assert_eq!(path, entry, "{backend} names the entry");
+                    }
+                    other => panic!("{backend} must refuse `{}`, got {other:?}", entry.display()),
+                }
+            }
+            let plain = writable_box(&root, vec![root.clone(), other_name.join("plain/leaf")]);
+            assert!(
+                !matches!(wrap(&plain), Err(SandboxError::NestedWritableLink { .. })),
+                "{backend} must not refuse a plain directory under the other name"
+            );
         }
     }
 
