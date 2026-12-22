@@ -223,14 +223,22 @@ jobs:
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: nextest@0.9.152
-      - name: build and test Windows client
-        env:
-          VERSION: ${{ needs.plan.outputs.version }}
+      - name: test Windows client
+        id: tests
         run: |
           cargo nextest run --profile ci -p yunta-client --features https --locked
           cargo nextest run --profile ci -p yunta-tui --locked
+      # nextest does not run doctests. They run whether or not a test failed,
+      # so one run reports both.
+      - name: run Windows client doctests
+        if: ${{ !cancelled() && steps.tests.conclusion != 'skipped' }}
+        run: |
           cargo test --doc -p yunta-client --features https --locked --no-fail-fast
           cargo test --doc -p yunta-tui --locked --no-fail-fast
+      - name: build Windows client
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
           cargo build --release --locked --bin yunta
           said="$(./target/release/yunta.exe --version | tr -d '\r')"
           test "$said" = "yunta $VERSION"
@@ -277,12 +285,18 @@ jobs:
       - name: install Linux desktop libraries
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends at-spi2-core build-essential dbus-x11 libasound2-dev libclang-dev libfontconfig-dev libwayland-dev libx11-xcb-dev libxcb-randr0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev mesa-vulkan-drivers pkg-config xauth xvfb
-      - name: build and test yunta-desktop
+      - name: test yunta-desktop
+        id: tests
+        run: cargo nextest run --manifest-path crates/desktop/Cargo.toml --config-file .config/nextest.toml --profile ci --locked
+      # nextest does not run doctests. They run whether or not a test failed,
+      # so one run reports both.
+      - name: run yunta-desktop doctests
+        if: ${{ !cancelled() && steps.tests.conclusion != 'skipped' }}
+        run: cargo test --manifest-path crates/desktop/Cargo.toml --doc --locked --no-fail-fast
+      - name: build yunta-desktop
         env:
           VERSION: ${{ needs.plan.outputs.version }}
         run: |
-          cargo nextest run --manifest-path crates/desktop/Cargo.toml --config-file .config/nextest.toml --profile ci --locked
-          cargo test --manifest-path crates/desktop/Cargo.toml --doc --locked --no-fail-fast
           cargo build --manifest-path crates/desktop/Cargo.toml --release --locked --bin yunta-desktop
           if [ -f crates/desktop/target/release/yunta-desktop.exe ]; then
             said="$(./crates/desktop/target/release/yunta-desktop.exe --version | tr -d '\r')"

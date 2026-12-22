@@ -7,8 +7,9 @@
 //!
 //! A step that runs tests names `cargo nextest run --profile ci`, and a job with such a step
 //! installs nextest before its own steps. Doctests, which nextest does not run, stay on
-//! `cargo test --doc --no-fail-fast`. A unit test holds this for every workflow file and gives
-//! the reason.
+//! `cargo test --doc --no-fail-fast` in a step of their own, which the generator and the local
+//! runner let run whether or not the tests before it passed. Unit tests hold this for every
+//! workflow file and give the reasons.
 
 use std::path::Path;
 use std::process::Command;
@@ -79,6 +80,16 @@ pub(crate) enum Step {
     },
 }
 
+impl Step {
+    /// The script the step runs in the workflow, when it runs one.
+    fn script(&self) -> Option<&'static str> {
+        match self {
+            Self::Shell { run, .. } | Self::CiContainer { run, .. } => Some(run),
+            Self::Action { .. } => None,
+        }
+    }
+}
+
 /// One job in the CI table.
 pub(crate) struct Job {
     pub(crate) id: &'static str,
@@ -87,6 +98,100 @@ pub(crate) struct Job {
     pub(crate) extra_targets: &'static str,
     pub(crate) steps: &'static [Step],
 }
+
+/// A command of a step's script that runs tests, with the words after its subcommand.
+#[derive(Debug, PartialEq)]
+enum TestCommand {
+    /// `cargo nextest run`.
+    Nextest(Vec<String>),
+    /// `cargo test`.
+    CargoTest(Vec<String>),
+}
+
+/// The commands of `script` that run tests. Each command is read by its words, so extra spaces,
+/// a line continued with `\`, a toolchain (`cargo +nightly test`), an option before the
+/// subcommand and cargo's short names (`cargo t`, `cargo nextest r`) hide none.
+///
+/// Not a shell parser. Tests that a script file, a cargo plugin (`cargo hack test`) or another
+/// program starts are not seen. A script quoted inside a script is read like its outer one, so
+/// a `|` or `&` ends a command even inside quotes and a comment reads as a command: both find a
+/// test command where the shell runs none, which makes a check stricter.
+fn test_commands(script: &str) -> Vec<TestCommand> {
+    script
+        .replace("\\\n", " ")
+        .split(['\n', ';', '&', '|'])
+        .filter_map(|command| {
+            // A word may carry the shell's own marks: a subshell, a quote or a substitution.
+            let mut words = command
+                .split_whitespace()
+                .map(|word| word.trim_matches(['(', ')', '"', '\'', '\\', '$', '`']))
+                .filter(|word| !word.is_empty())
+                .skip_while(|word| *word != "cargo")
+                .skip(1)
+                .map(str::to_string)
+                .peekable();
+            while let Some(option) = words.next_if(|word| word.starts_with(['+', '-'])) {
+                // cargo's own options whose value is the next word.
+                if matches!(
+                    option.as_str(),
+                    "--config" | "--color" | "--explain" | "-C" | "-Z"
+                ) {
+                    words.next();
+                }
+            }
+            match words.next()?.as_str() {
+                "test" | "t" => Some(TestCommand::CargoTest(words.collect())),
+                "nextest" => {
+                    let rest: Vec<String> = words.collect();
+                    rest.iter()
+                        .any(|word| matches!(word.as_str(), "run" | "r"))
+                        .then_some(TestCommand::Nextest(rest))
+                }
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// Whether `script` runs tests under nextest.
+fn runs_nextest(script: &str) -> bool {
+    test_commands(script)
+        .iter()
+        .any(|command| matches!(command, TestCommand::Nextest(_)))
+}
+
+/// For each step, the earlier step whose tests it completes. nextest does not run doctests, so a
+/// step that runs doctests and no nextest completes the nearest earlier step that runs nextest.
+fn tests_each_step_completes(steps: &[Step]) -> Vec<Option<usize>> {
+    let mut nearest_tests = None;
+    steps
+        .iter()
+        .enumerate()
+        .map(|(index, step)| {
+            let commands = step.script().map(test_commands).unwrap_or_default();
+            if commands.is_empty() {
+                None
+            } else if commands
+                .iter()
+                .any(|command| matches!(command, TestCommand::Nextest(_)))
+            {
+                nearest_tests = Some(index);
+                None
+            } else {
+                nearest_tests
+            }
+        })
+        .collect()
+}
+
+/// The workflow condition of a step that completes the step `tests`: that step ran, whether or
+/// not its tests passed, and nobody cancelled the job. A failed test then hides no doctest.
+fn runs_after(tests: &str) -> String {
+    format!("${{{{ !cancelled() && steps.{tests}.conclusion != 'skipped' }}}}")
+}
+
+/// The id the generator gives the step of a job that another step completes.
+const TESTS_STEP_ID: &str = "tests";
 
 /// The action that installs a tool's own prebuilt binary and checks it against the digest the
 /// action records for that release.
@@ -281,9 +386,9 @@ pub(crate) const JOBS: &[Job] = &[
         id: "test-macos",
         os: Os::MacOs,
         // The steps take 13 to 23 minutes on a hosted runner and 35 on a day of slow runners, 16
-        // of them in the release build of the last step. A test that hangs ends by itself after
-        // five minutes, so the limit stops a hung build or runner, not a healthy job on a slow
-        // runner.
+        // of them in the release build of the last step. nextest ends a test that hangs after
+        // five minutes, so the limit stops a hung build, doctest or runner, not a healthy job on
+        // a slow runner.
         timeout_minutes: 60,
         extra_targets: "",
         steps: &[
@@ -342,6 +447,12 @@ pub(crate) const JOBS: &[Job] = &[
                 portable: true,
             },
             Step::Shell {
+                name: "yunta-domain-wasm doctests",
+                run: "cargo test --doc -p yunta-domain-wasm --locked --no-fail-fast",
+                env: &[],
+                portable: true,
+            },
+            Step::Shell {
                 name: "build domain-wasm and web SPA enforcing gzip budgets",
                 run: "cargo xtask web",
                 env: &[],
@@ -384,7 +495,13 @@ pub(crate) const JOBS: &[Job] = &[
             },
             Step::Shell {
                 name: "test Windows client crates and HTTP transport",
-                run: "cargo nextest run --profile ci -p yunta-client --features https --locked && cargo nextest run --profile ci -p yunta-tui --locked && cargo nextest run --profile ci -p yunta --lib --locked && cargo test --doc -p yunta-client --features https --locked --no-fail-fast && cargo test --doc -p yunta-tui --locked --no-fail-fast",
+                run: "cargo nextest run --profile ci -p yunta-client --features https --locked && cargo nextest run --profile ci -p yunta-tui --locked && cargo nextest run --profile ci -p yunta --lib --locked",
+                env: &[],
+                portable: false,
+            },
+            Step::Shell {
+                name: "Windows client crate doctests",
+                run: "cargo test --doc -p yunta-client --features https --locked --no-fail-fast && cargo test --doc -p yunta-tui --locked --no-fail-fast",
                 env: &[],
                 portable: false,
             },
@@ -403,8 +520,20 @@ pub(crate) const JOBS: &[Job] = &[
                 portable: false,
             },
             Step::Shell {
-                name: "test and build yunta-desktop on macOS",
-                run: "cargo nextest run --manifest-path crates/desktop/Cargo.toml --config-file .config/nextest.toml --profile ci --locked && cargo test --manifest-path crates/desktop/Cargo.toml --doc --locked --no-fail-fast && cargo build --manifest-path crates/desktop/Cargo.toml --bin yunta-desktop --locked",
+                name: "test yunta-desktop on macOS",
+                run: "cargo nextest run --manifest-path crates/desktop/Cargo.toml --config-file .config/nextest.toml --profile ci --locked",
+                env: &[],
+                portable: false,
+            },
+            Step::Shell {
+                name: "yunta-desktop doctests on macOS",
+                run: "cargo test --manifest-path crates/desktop/Cargo.toml --doc --locked --no-fail-fast",
+                env: &[],
+                portable: false,
+            },
+            Step::Shell {
+                name: "build yunta-desktop on macOS",
+                run: "cargo build --manifest-path crates/desktop/Cargo.toml --bin yunta-desktop --locked",
                 env: &[],
                 portable: false,
             },
@@ -433,8 +562,26 @@ pub(crate) const JOBS: &[Job] = &[
                 portable: false,
             },
             Step::Shell {
-                name: "clippy, test, and smoke-run yunta-desktop on Linux (Xvfb)",
-                run: "cargo clippy --manifest-path crates/desktop/Cargo.toml --all-targets --locked -- -D warnings && cargo nextest run --manifest-path crates/desktop/Cargo.toml --config-file .config/nextest.toml --profile ci --locked && cargo test --manifest-path crates/desktop/Cargo.toml --doc --locked --no-fail-fast && cargo build --manifest-path crates/desktop/Cargo.toml --bin yunta-desktop --locked && LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s '-screen 0 1280x820x24' dbus-run-session -- env YUNTA_DESKTOP_QUIT_AFTER_MS=2000 timeout --kill-after=5s 30s ./crates/desktop/target/debug/yunta-desktop",
+                name: "clippy yunta-desktop on Linux",
+                run: "cargo clippy --manifest-path crates/desktop/Cargo.toml --all-targets --locked -- -D warnings",
+                env: &[],
+                portable: false,
+            },
+            Step::Shell {
+                name: "test yunta-desktop on Linux",
+                run: "cargo nextest run --manifest-path crates/desktop/Cargo.toml --config-file .config/nextest.toml --profile ci --locked",
+                env: &[],
+                portable: false,
+            },
+            Step::Shell {
+                name: "yunta-desktop doctests on Linux",
+                run: "cargo test --manifest-path crates/desktop/Cargo.toml --doc --locked --no-fail-fast",
+                env: &[],
+                portable: false,
+            },
+            Step::Shell {
+                name: "build and smoke-run yunta-desktop on Linux (Xvfb)",
+                run: "cargo build --manifest-path crates/desktop/Cargo.toml --bin yunta-desktop --locked && LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s '-screen 0 1280x820x24' dbus-run-session -- env YUNTA_DESKTOP_QUIT_AFTER_MS=2000 timeout --kill-after=5s 30s ./crates/desktop/target/debug/yunta-desktop",
                 env: &[],
                 portable: false,
             },
@@ -447,8 +594,26 @@ pub(crate) const JOBS: &[Job] = &[
         extra_targets: "",
         steps: &[
             Step::Shell {
-                name: "clippy, test, and build yunta-desktop on Windows",
-                run: "cargo clippy --manifest-path crates/desktop/Cargo.toml --all-targets --locked -- -D warnings && cargo nextest run --manifest-path crates/desktop/Cargo.toml --config-file .config/nextest.toml --profile ci --locked && cargo test --manifest-path crates/desktop/Cargo.toml --doc --locked --no-fail-fast && cargo build --manifest-path crates/desktop/Cargo.toml --bin yunta-desktop --locked",
+                name: "clippy yunta-desktop on Windows",
+                run: "cargo clippy --manifest-path crates/desktop/Cargo.toml --all-targets --locked -- -D warnings",
+                env: &[],
+                portable: false,
+            },
+            Step::Shell {
+                name: "test yunta-desktop on Windows",
+                run: "cargo nextest run --manifest-path crates/desktop/Cargo.toml --config-file .config/nextest.toml --profile ci --locked",
+                env: &[],
+                portable: false,
+            },
+            Step::Shell {
+                name: "yunta-desktop doctests on Windows",
+                run: "cargo test --manifest-path crates/desktop/Cargo.toml --doc --locked --no-fail-fast",
+                env: &[],
+                portable: false,
+            },
+            Step::Shell {
+                name: "build yunta-desktop on Windows",
+                run: "cargo build --manifest-path crates/desktop/Cargo.toml --bin yunta-desktop --locked",
                 env: &[],
                 portable: false,
             },
@@ -582,47 +747,82 @@ pub(crate) fn run(args: &CiArgs) -> Result<(), String> {
 
 fn run_job_locally(root: &Path, job: &Job) -> Result<(), String> {
     println!("ci: running job `{}`", job.id);
-    for step in job.steps {
-        match step {
-            Step::Shell { name, run, env, .. } => {
-                println!("  -> {name}");
-                let mut cmd = Command::new("bash");
-                cmd.current_dir(root).args(["-euo", "pipefail", "-c", run]);
-                for (k, v) in *env {
-                    cmd.env(k, v);
-                }
-                let status = cmd
-                    .status()
-                    .map_err(|error| format!("cannot run step `{name}`: {error}"))?;
-                if !status.success() {
-                    return Err(format!("CI step `{name}` failed with status {status}"));
-                }
+    run_steps(job.steps, |step| run_step_locally(root, step))
+}
+
+/// Runs `steps` in order with `run` and stops at the first that fails, as a workflow job does.
+/// After a step that runs nextest fails, the steps that complete it still run, as in the
+/// workflow, and the error names every step that failed.
+fn run_steps(
+    steps: &[Step],
+    mut run: impl FnMut(&Step) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut failed_tests: Option<(usize, String)> = None;
+    let completes = tests_each_step_completes(steps);
+    for (index, (step, completed)) in steps.iter().zip(completes).enumerate() {
+        if failed_tests
+            .as_ref()
+            .is_some_and(|(tests, _)| completed != Some(*tests))
+        {
+            continue;
+        }
+        let Err(error) = run(step) else {
+            continue;
+        };
+        match &mut failed_tests {
+            Some((_, failures)) => {
+                failures.push_str("; ");
+                failures.push_str(&error);
             }
-            Step::Action {
-                local_cmd: Some(cmd_str),
-                uses,
-                ..
-            } => {
-                if !tool_available_for(cmd_str) {
-                    println!("  -> skipping local equivalent of `{uses}` (tool not installed)");
-                    continue;
-                }
-                println!("  -> {cmd_str}");
-                let status = Command::new("bash")
-                    .current_dir(root)
-                    .args(["-euo", "pipefail", "-c", cmd_str])
-                    .status()
-                    .map_err(|error| format!("cannot run `{cmd_str}`: {error}"))?;
-                if !status.success() {
-                    return Err(format!("CI step `{cmd_str}` failed with status {status}"));
-                }
+            None if step.script().is_some_and(runs_nextest) => {
+                failed_tests = Some((index, error));
             }
-            Step::Action {
-                local_cmd: None, ..
-            } => {}
-            Step::CiContainer { name, .. } => {
-                println!("  -> skipping CI container step `{name}` locally");
+            None => return Err(error),
+        }
+    }
+    failed_tests.map_or(Ok(()), |(_, failures)| Err(failures))
+}
+
+fn run_step_locally(root: &Path, step: &Step) -> Result<(), String> {
+    match step {
+        Step::Shell { name, run, env, .. } => {
+            println!("  -> {name}");
+            let mut cmd = Command::new("bash");
+            cmd.current_dir(root).args(["-euo", "pipefail", "-c", run]);
+            for (k, v) in *env {
+                cmd.env(k, v);
             }
+            let status = cmd
+                .status()
+                .map_err(|error| format!("cannot run step `{name}`: {error}"))?;
+            if !status.success() {
+                return Err(format!("CI step `{name}` failed with status {status}"));
+            }
+        }
+        Step::Action {
+            local_cmd: Some(cmd_str),
+            uses,
+            ..
+        } => {
+            if !tool_available_for(cmd_str) {
+                println!("  -> skipping local equivalent of `{uses}` (tool not installed)");
+                return Ok(());
+            }
+            println!("  -> {cmd_str}");
+            let status = Command::new("bash")
+                .current_dir(root)
+                .args(["-euo", "pipefail", "-c", cmd_str])
+                .status()
+                .map_err(|error| format!("cannot run `{cmd_str}`: {error}"))?;
+            if !status.success() {
+                return Err(format!("CI step `{cmd_str}` failed with status {status}"));
+            }
+        }
+        Step::Action {
+            local_cmd: None, ..
+        } => {}
+        Step::CiContainer { name, .. } => {
+            println!("  -> skipping CI container step `{name}` locally");
         }
     }
     Ok(())
@@ -703,6 +903,10 @@ struct WorkflowStep {
     #[serde(skip_serializing_if = "Option::is_none")]
     name: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<&'static str>,
+    #[serde(rename = "if", skip_serializing_if = "Option::is_none")]
+    if_expr: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     uses: Option<&'static str>,
     #[serde(skip_serializing_if = "IndexMap::is_empty")]
     with: IndexMap<&'static str, WithVal>,
@@ -723,6 +927,8 @@ pub(crate) fn render_workflow() -> String {
         checkout_with.insert("fetch-depth", WithVal::Int(0));
         steps.push(WorkflowStep {
             name: None,
+            id: None,
+            if_expr: None,
             uses: Some("actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"),
             with: checkout_with,
             env: IndexMap::new(),
@@ -741,6 +947,8 @@ pub(crate) fn render_workflow() -> String {
         );
         steps.push(WorkflowStep {
             name: None,
+            id: None,
+            if_expr: None,
             uses: Some(
                 "actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30",
             ),
@@ -749,17 +957,17 @@ pub(crate) fn render_workflow() -> String {
             run: None,
         });
 
-        let runs_nextest = job.steps.iter().any(|step| match step {
-            Step::Shell { run, .. } | Step::CiContainer { run, .. } => {
-                run.contains("cargo nextest")
-            }
-            Step::Action { .. } => false,
-        });
-        if runs_nextest {
+        if job
+            .steps
+            .iter()
+            .any(|step| step.script().is_some_and(runs_nextest))
+        {
             let mut install_with = IndexMap::new();
             install_with.insert("tool", WithVal::Str(NEXTEST));
             steps.push(WorkflowStep {
                 name: None,
+                id: None,
+                if_expr: None,
                 uses: Some(INSTALL_ACTION),
                 with: install_with,
                 env: IndexMap::new(),
@@ -767,7 +975,11 @@ pub(crate) fn render_workflow() -> String {
             });
         }
 
-        for step in job.steps {
+        // A step that another completes gets an id, by which the other's condition names it.
+        let completes = tests_each_step_completes(job.steps);
+        for (index, (step, completed)) in job.steps.iter().zip(&completes).enumerate() {
+            let id = completes.contains(&Some(index)).then_some(TESTS_STEP_ID);
+            let if_expr = completed.map(|_| runs_after(TESTS_STEP_ID));
             match step {
                 Step::Shell { name, run, env, .. } => {
                     let mut env_map = IndexMap::new();
@@ -776,6 +988,8 @@ pub(crate) fn render_workflow() -> String {
                     }
                     steps.push(WorkflowStep {
                         name: Some(name),
+                        id,
+                        if_expr,
                         uses: None,
                         with: IndexMap::new(),
                         env: env_map,
@@ -789,6 +1003,8 @@ pub(crate) fn render_workflow() -> String {
                     }
                     steps.push(WorkflowStep {
                         name: None,
+                        id,
+                        if_expr,
                         uses: Some(uses),
                         with: with_map,
                         env: IndexMap::new(),
@@ -798,6 +1014,8 @@ pub(crate) fn render_workflow() -> String {
                 Step::CiContainer { name, run } => {
                     steps.push(WorkflowStep {
                         name: Some(name),
+                        id,
+                        if_expr,
                         uses: None,
                         with: IndexMap::new(),
                         env: IndexMap::new(),
@@ -830,6 +1048,8 @@ pub(crate) fn render_workflow() -> String {
             timeout_minutes: 5,
             steps: vec![WorkflowStep {
                 name: Some("every job passed"),
+                id: None,
+                if_expr: None,
                 uses: None,
                 with: IndexMap::new(),
                 env: ok_env,
@@ -890,64 +1110,227 @@ mod tests {
         );
     }
 
-    /// `cargo test` sets no limit on a test, so a test that hangs holds its job to the job's own
-    /// limit and hides every test binary behind it. nextest's `ci` profile ends a hung test and
-    /// runs every other test to its end, so each test run of each workflow goes through that
-    /// profile, on the nextest release the job table names, which the job installs first.
-    /// nextest does not run doctests: they stay on `cargo test --doc`, with `--no-fail-fast` so
-    /// the failing doctests of one crate hide no other crate's.
-    ///
-    /// Reached by: `.github/workflows/**`, `.config/nextest.toml`
-    #[test]
-    fn every_workflow_runs_its_tests_under_the_profile_that_ends_a_hung_test() {
-        let root = workspace_root().unwrap();
+    /// GitHub's limit, in minutes, for a job that names no `timeout-minutes`.
+    const DEFAULT_JOB_MINUTES: u64 = 360;
 
-        let profiles: toml::Value =
-            toml::from_str(&std::fs::read_to_string(root.join(".config/nextest.toml")).unwrap())
-                .unwrap();
-        let ci = &profiles["profile"]["ci"];
-        assert!(
-            ci["slow-timeout"]
-                .get("terminate-after")
-                .and_then(toml::Value::as_integer)
-                .is_some_and(|periods| periods > 0),
-            "`[profile.ci]` of `.config/nextest.toml` ends no test: give `slow-timeout` a `terminate-after`"
-        );
-        assert_eq!(
-            ci.get("fail-fast").and_then(toml::Value::as_bool),
-            Some(false),
-            "`[profile.ci]` of `.config/nextest.toml` stops at the first failing test: set `fail-fast = false` so one run reports every failure"
-        );
+    /// The seconds nextest waits on Unix between asking a test to stop and killing it, when a
+    /// `slow-timeout` names no `grace-period`. On Windows it kills at once.
+    const DEFAULT_GRACE_SECONDS: u64 = 10;
 
-        let mut workflows: Vec<_> = std::fs::read_dir(root.join(".github/workflows"))
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .filter(|path| path.extension().is_some_and(|ext| ext == "yml"))
-            .collect();
-        workflows.sort();
-        for path in workflows {
+    /// Every job of every workflow file, as its file, its id and its body.
+    fn workflow_jobs() -> Vec<(String, String, serde_json::Value)> {
+        let mut paths: Vec<_> =
+            std::fs::read_dir(workspace_root().unwrap().join(".github/workflows"))
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| {
+                    path.extension()
+                        .is_some_and(|ext| ext == "yml" || ext == "yaml")
+                })
+                .collect();
+        paths.sort();
+        let mut jobs = Vec::new();
+        for path in paths {
             let file = path.file_name().unwrap().to_string_lossy().into_owned();
             let workflow: serde_json::Value =
                 serde_saphyr::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
             for (job, body) in workflow["jobs"].as_object().unwrap() {
-                let mut installs_nextest = false;
-                for step in body["steps"].as_array().into_iter().flatten() {
-                    installs_nextest |= step["uses"].as_str() == Some(INSTALL_ACTION)
-                        && step["with"]["tool"].as_str() == Some(NEXTEST);
-                    let run = step["run"].as_str().unwrap_or_default();
-                    for command in run.split("&&").flat_map(|part| part.split('\n')) {
-                        if let Some((_, rest)) = command.split_once("cargo test") {
-                            let args: Vec<&str> = rest.split_whitespace().collect();
+                jobs.push((file.clone(), job.clone(), body.clone()));
+            }
+        }
+        jobs
+    }
+
+    /// The seconds in `duration`, written as a whole number of seconds, minutes or hours.
+    fn seconds(duration: &str) -> Option<u64> {
+        let unit = duration.trim_start_matches(|c: char| c.is_ascii_digit());
+        let count: u64 = duration.strip_suffix(unit)?.parse().ok()?;
+        let unit_seconds = match unit {
+            "s" => 1,
+            "m" => 60,
+            "h" => 3600,
+            _ => return None,
+        };
+        Some(count * unit_seconds)
+    }
+
+    /// The seconds after which nextest has killed a test that `slow_timeout` covers, or how the
+    /// setting lets a test that hangs go on or pass.
+    fn seconds_to_kill(slow_timeout: &toml::Value) -> Result<u64, &'static str> {
+        let periods = slow_timeout
+            .get("terminate-after")
+            .and_then(toml::Value::as_integer)
+            .and_then(|periods| u64::try_from(periods).ok())
+            .filter(|periods| *periods > 0);
+        let (Some(period), Some(periods)) = (slow_timeout.get("period"), periods) else {
+            return Err(
+                "ends no test: write `slow-timeout = { period = \"60s\", terminate-after = 5 }`",
+            );
+        };
+        if slow_timeout
+            .get("on-timeout")
+            .is_some_and(|outcome| outcome.as_str() != Some("fail"))
+        {
+            return Err("counts a test that hangs as passed: remove `on-timeout`");
+        }
+        let unreadable = "has a duration this check cannot read: write it in whole seconds, minutes or hours, such as `60s`";
+        let period = period.as_str().and_then(seconds).ok_or(unreadable)?;
+        let grace = match slow_timeout.get("grace-period") {
+            None => DEFAULT_GRACE_SECONDS,
+            Some(grace) => grace.as_str().and_then(seconds).ok_or(unreadable)?,
+        };
+        Ok(period * periods + grace)
+    }
+
+    /// Whether `words` name nextest's `ci` profile, in any spelling nextest reads.
+    fn names_ci_profile(words: &[String]) -> bool {
+        words
+            .iter()
+            .any(|word| word == "--profile=ci" || word == "-Pci")
+            || words.windows(2).any(|pair| {
+                matches!(pair, [option, profile] if (option == "--profile" || option == "-P") && profile == "ci")
+            })
+    }
+
+    /// `cargo test` sets no limit on a test, so a test that hangs holds its job to the job's own
+    /// limit, which ends the job with no test named and the tests behind it unrun. nextest's
+    /// `ci` profile kills such a test and fails it by name. That holds while the profile, and
+    /// every override nextest reads before it, kills a test and counts it failed, and while no
+    /// job or step that runs nextest has a limit shorter than the time that takes. How much room
+    /// a job needs beyond that is a measurement this test cannot hold.
+    ///
+    /// Reached by: `.config/nextest.toml`, `.github/workflows/**`
+    #[test]
+    fn the_ci_profile_ends_a_hung_test_before_its_job_stops() {
+        let config: toml::Value = toml::from_str(
+            &std::fs::read_to_string(workspace_root().unwrap().join(".config/nextest.toml"))
+                .unwrap(),
+        )
+        .unwrap();
+        let profile = |name: &str| config.get("profile").and_then(|all| all.get(name));
+
+        // nextest reads a test's `slow-timeout` from the overrides of the selected profile, then
+        // from those of each profile it inherits from, down to `default`, then from the profile.
+        let mut chain = vec!["ci"];
+        while let Some(parent) = chain
+            .last()
+            .and_then(|name| profile(name))
+            .and_then(|settings| settings.get("inherits"))
+            .and_then(toml::Value::as_str)
+            .filter(|parent| !chain.contains(parent))
+        {
+            chain.push(parent);
+        }
+        if !chain.contains(&"default") {
+            chain.push("default");
+        }
+        let own = profile("ci")
+            .and_then(|settings| settings.get("slow-timeout"))
+            .expect("`[profile.ci]` of `.config/nextest.toml` ends no test: give it `slow-timeout = { period = \"60s\", terminate-after = 5 }`");
+        let mut slow_timeouts = vec![("`[profile.ci]`".to_string(), own)];
+        for name in chain {
+            let overrides = profile(name)
+                .and_then(|settings| settings.get("overrides"))
+                .and_then(toml::Value::as_array);
+            for slow_timeout in overrides
+                .into_iter()
+                .flatten()
+                .filter_map(|settings| settings.get("slow-timeout"))
+            {
+                slow_timeouts.push((format!("an override of `[profile.{name}]`"), slow_timeout));
+            }
+        }
+        let longest = slow_timeouts
+            .iter()
+            .map(|(place, slow_timeout)| {
+                seconds_to_kill(slow_timeout)
+                    .unwrap_or_else(|problem| panic!("{place} of `.config/nextest.toml` {problem}"))
+            })
+            .max()
+            .unwrap();
+
+        for (file, job, body) in workflow_jobs() {
+            let job_minutes = body["timeout-minutes"]
+                .as_u64()
+                .unwrap_or(DEFAULT_JOB_MINUTES);
+            for step in body["steps"].as_array().into_iter().flatten() {
+                if !step["run"].as_str().is_some_and(runs_nextest) {
+                    continue;
+                }
+                let minutes = step["timeout-minutes"]
+                    .as_u64()
+                    .map_or(job_minutes, |step_minutes| step_minutes.min(job_minutes));
+                assert!(
+                    longest < minutes * 60,
+                    "`{file}` job `{job}` stops a step that runs nextest after {minutes} minutes, before nextest has killed a test that hangs, {longest} seconds in, so the run would end with no test named: raise that `timeout-minutes` or shorten `slow-timeout` in `.config/nextest.toml`"
+                );
+            }
+        }
+    }
+
+    /// A failing test hides no other test of its run, and no doctest. nextest's `ci` profile
+    /// runs every test of a run to its end, so each `cargo nextest run` of each workflow goes
+    /// through that profile, on the nextest release the job table names, which the job installs
+    /// first. nextest does not run doctests: they stay on `cargo test --doc`, with
+    /// `--no-fail-fast` so that in a command over several crates the failing doctests of one
+    /// hide no other's, in a step of their own that runs whether or not the tests it completes
+    /// passed. The check reads the `cargo test` and `cargo nextest run` commands a step names.
+    /// Tests that a script file, a cargo plugin or another program starts are outside it.
+    ///
+    /// Reached by: `.github/workflows/**`, `.config/nextest.toml`
+    #[test]
+    fn every_workflow_runs_its_tests_under_the_ci_profile() {
+        let config: toml::Value = toml::from_str(
+            &std::fs::read_to_string(workspace_root().unwrap().join(".config/nextest.toml"))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            config
+                .get("profile")
+                .and_then(|all| all.get("ci"))
+                .and_then(|settings| settings.get("fail-fast"))
+                .and_then(toml::Value::as_bool),
+            Some(false),
+            "`[profile.ci]` of `.config/nextest.toml` stops at the first failing test: set `fail-fast = false` so one run reports every failure"
+        );
+
+        for (file, job, body) in workflow_jobs() {
+            let mut installs_nextest = false;
+            // The `id` of the nearest earlier step that runs nextest, when the job has such a
+            // step.
+            let mut nearest_tests: Option<Option<&str>> = None;
+            let mut ids = Vec::new();
+            for step in body["steps"].as_array().into_iter().flatten() {
+                if let Some(id) = step["id"].as_str() {
+                    assert!(
+                        !ids.contains(&id),
+                        "`{file}` job `{job}` has two steps with the id `{id}`, so a condition that names it is ambiguous: give each its own. In `ci.yml` the generator gives `{TESTS_STEP_ID}` to the one step of a job that a doctest step completes"
+                    );
+                    ids.push(id);
+                }
+                installs_nextest |= step["uses"].as_str() == Some(INSTALL_ACTION)
+                    && step["with"]["tool"].as_str() == Some(NEXTEST);
+                let mut step_runs_nextest = false;
+                let mut step_runs_doctests = false;
+                for command in test_commands(step["run"].as_str().unwrap_or_default()) {
+                    match command {
+                        TestCommand::CargoTest(words) => {
+                            step_runs_doctests = true;
                             assert!(
-                                args.contains(&"--doc") && args.contains(&"--no-fail-fast"),
-                                "`{file}` job `{job}` runs `cargo test{rest}`: run tests with `cargo nextest run --profile ci`, which ends a test that hangs, and doctests with `cargo test --doc --no-fail-fast`"
+                                ["--doc", "--no-fail-fast"]
+                                    .iter()
+                                    .all(|option| words.iter().any(|word| word == option)),
+                                "`{file}` job `{job}` runs `cargo test {}`: run tests with `cargo nextest run --profile ci`, which ends a test that hangs, and doctests with `cargo test --doc --no-fail-fast`",
+                                words.join(" ")
                             );
                         }
-                        if let Some((_, rest)) = command.split_once("cargo nextest run") {
-                            let args: Vec<&str> = rest.split_whitespace().collect();
+                        TestCommand::Nextest(words) => {
+                            step_runs_nextest = true;
                             assert!(
-                                args.windows(2).any(|pair| pair == ["--profile", "ci"]),
-                                "`{file}` job `{job}` runs `cargo nextest run{rest}` outside the profile that ends a test that hangs: add `--profile ci`"
+                                names_ci_profile(&words),
+                                "`{file}` job `{job}` runs `cargo nextest {}` outside the profile that ends a test that hangs: write `--profile ci` right after `run`",
+                                words.join(" ")
                             );
                             assert!(
                                 installs_nextest,
@@ -956,8 +1339,143 @@ mod tests {
                         }
                     }
                 }
+                if step_runs_doctests {
+                    assert!(
+                        !step_runs_nextest,
+                        "`{file}` job `{job}` runs doctests in the step that runs the tests, where a failed test ends the step before them: move each `cargo test --doc` to a step of its own after it"
+                    );
+                    if let Some(tests) = nearest_tests {
+                        assert!(
+                            tests.is_some_and(|id| step["if"].as_str() == Some(runs_after(id).as_str())),
+                            "`{file}` job `{job}` runs its doctests only when every step before them passed, so a failed test hides them until the next run: give the step that runs the tests an `id` and the doctest step `if: {}`",
+                            runs_after(tests.unwrap_or(TESTS_STEP_ID))
+                        );
+                    }
+                }
+                if step_runs_nextest {
+                    nearest_tests = Some(step["id"].as_str());
+                }
             }
         }
+    }
+
+    #[test]
+    fn a_test_command_is_read_by_its_words() {
+        let words = |words: &[&str]| words.iter().map(|word| word.to_string()).collect();
+        let cargo_test = |after: &[&str]| TestCommand::CargoTest(words(after));
+        let nextest = |after: &[&str]| TestCommand::Nextest(words(after));
+        let read = [
+            ("cargo test -p x", vec![cargo_test(&["-p", "x"])]),
+            ("cargo  test", vec![cargo_test(&[])]),
+            ("cargo +nightly t --doc", vec![cargo_test(&["--doc"])]),
+            (
+                "cargo --locked --config net.retry=3 test",
+                vec![cargo_test(&[])],
+            ),
+            ("(cd web && cargo test)", vec![cargo_test(&[])]),
+            (
+                "cargo test \\\n  --doc \\\n  --no-fail-fast",
+                vec![cargo_test(&["--doc", "--no-fail-fast"])],
+            ),
+            (
+                "su tester -c \"cargo build && cargo nextest run --profile ci\"",
+                vec![nextest(&["run", "--profile", "ci"])],
+            ),
+            (
+                "cargo nextest --config-file a.toml r",
+                vec![nextest(&["--config-file", "a.toml", "r"])],
+            ),
+            (
+                "cargo build --tests\ncargo test --doc || true; cargo nextest run",
+                vec![cargo_test(&["--doc"]), nextest(&["run"])],
+            ),
+            (
+                "cargo build --test x && cargo nextest list && cargo bench",
+                vec![],
+            ),
+        ];
+        for (script, commands) in read {
+            assert_eq!(test_commands(script), commands, "{script}");
+        }
+
+        for (after, named) in [
+            ("run --profile ci --locked", true),
+            ("run --profile=ci", true),
+            ("run -P ci", true),
+            ("run -Pci", true),
+            ("run --profile default", false),
+            ("run -P cid", false),
+            ("run --locked", false),
+        ] {
+            assert_eq!(
+                names_ci_profile(&words(&after.split(' ').collect::<Vec<_>>())),
+                named,
+                "{after}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_test_step_still_lets_its_doctests_run() {
+        const fn shell(name: &'static str, run: &'static str) -> Step {
+            Step::Shell {
+                name,
+                run,
+                env: &[],
+                portable: true,
+            }
+        }
+        const STEPS: &[Step] = &[
+            shell("build", "cargo build"),
+            shell("tests", "cargo nextest run --profile ci"),
+            shell("doctests", "cargo test --doc --no-fail-fast"),
+            shell("bench", "cargo bench"),
+        ];
+        let ran_when = |failing: &[&str]| {
+            let mut ran = Vec::new();
+            let outcome = run_steps(STEPS, |step| {
+                let Step::Shell { name, .. } = step else {
+                    return Ok(());
+                };
+                ran.push(*name);
+                if failing.contains(name) {
+                    Err(format!("{name} failed"))
+                } else {
+                    Ok(())
+                }
+            });
+            (ran, outcome)
+        };
+
+        assert_eq!(
+            ran_when(&[]),
+            (vec!["build", "tests", "doctests", "bench"], Ok(()))
+        );
+        assert_eq!(
+            ran_when(&["tests"]),
+            (
+                vec!["build", "tests", "doctests"],
+                Err("tests failed".to_string())
+            )
+        );
+        assert_eq!(
+            ran_when(&["tests", "doctests"]),
+            (
+                vec!["build", "tests", "doctests"],
+                Err("tests failed; doctests failed".to_string())
+            )
+        );
+        assert_eq!(
+            ran_when(&["build"]),
+            (vec!["build"], Err("build failed".to_string()))
+        );
+        assert_eq!(
+            ran_when(&["doctests"]),
+            (
+                vec!["build", "tests", "doctests"],
+                Err("doctests failed".to_string())
+            )
+        );
     }
 
     #[test]

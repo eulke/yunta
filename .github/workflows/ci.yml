@@ -108,8 +108,10 @@ jobs:
     - name: build yunta helper binary
       run: cargo build --bin yunta --locked
     - name: workspace unit, integration, and property tests
+      id: tests
       run: cargo nextest run --profile ci --workspace --locked
     - name: workspace doctests
+      if: ${{ !cancelled() && steps.tests.conclusion != 'skipped' }}
       run: cargo test --workspace --doc --locked --no-fail-fast
     - name: TUI 200-row frame render latency budget
       run: cargo bench -p yunta-tui --bench render_frame --locked
@@ -217,8 +219,10 @@ jobs:
     - name: build yunta helper binary
       run: cargo build --bin yunta --locked
     - name: workspace unit, integration, and property tests
+      id: tests
       run: cargo nextest run --profile ci --workspace --locked
     - name: workspace doctests
+      if: ${{ !cancelled() && steps.tests.conclusion != 'skipped' }}
       run: cargo test --workspace --doc --locked --no-fail-fast
     - name: TUI 200-row frame render latency budget
       run: cargo bench -p yunta-tui --bench render_frame --locked
@@ -248,7 +252,11 @@ jobs:
       with:
         node-version: "24"
     - name: test yunta-domain-wasm bindings
+      id: tests
       run: cargo nextest run --profile ci -p yunta-domain-wasm --locked
+    - name: yunta-domain-wasm doctests
+      if: ${{ !cancelled() && steps.tests.conclusion != 'skipped' }}
+      run: cargo test --doc -p yunta-domain-wasm --locked --no-fail-fast
     - name: build domain-wasm and web SPA enforcing gzip budgets
       run: cargo xtask web
     - name: install Chromium and run live Playwright E2E against yunta daemon
@@ -281,11 +289,16 @@ jobs:
     - name: build Windows yunta client binary (CLI, MCP, TUI)
       run: cargo build --bin yunta --locked
     - name: test Windows client crates and HTTP transport
+      id: tests
       run: >-
         cargo nextest run --profile ci -p yunta-client --features https --locked &&
         cargo nextest run --profile ci -p yunta-tui --locked && cargo nextest run --profile
-        ci -p yunta --lib --locked && cargo test --doc -p yunta-client --features https
-        --locked --no-fail-fast && cargo test --doc -p yunta-tui --locked --no-fail-fast
+        ci -p yunta --lib --locked
+    - name: Windows client crate doctests
+      if: ${{ !cancelled() && steps.tests.conclusion != 'skipped' }}
+      run: >-
+        cargo test --doc -p yunta-client --features https --locked --no-fail-fast &&
+        cargo test --doc -p yunta-tui --locked --no-fail-fast
   desktop-macos:
     runs-on: macos-latest
     timeout-minutes: 30
@@ -306,12 +319,20 @@ jobs:
       run: >-
         cargo clippy --manifest-path crates/desktop/Cargo.toml --all-targets --locked
         -- -D warnings
-    - name: test and build yunta-desktop on macOS
+    - name: test yunta-desktop on macOS
+      id: tests
       run: >-
         cargo nextest run --manifest-path crates/desktop/Cargo.toml --config-file
-        .config/nextest.toml --profile ci --locked && cargo test --manifest-path
-        crates/desktop/Cargo.toml --doc --locked --no-fail-fast && cargo build --manifest-path
-        crates/desktop/Cargo.toml --bin yunta-desktop --locked
+        .config/nextest.toml --profile ci --locked
+    - name: yunta-desktop doctests on macOS
+      if: ${{ !cancelled() && steps.tests.conclusion != 'skipped' }}
+      run: >-
+        cargo test --manifest-path crates/desktop/Cargo.toml --doc --locked
+        --no-fail-fast
+    - name: build yunta-desktop on macOS
+      run: >-
+        cargo build --manifest-path crates/desktop/Cargo.toml --bin yunta-desktop
+        --locked
   desktop-linux:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -338,15 +359,25 @@ jobs:
         at-spi2-core build-essential dbus-x11 libasound2-dev libclang-dev libfontconfig-dev
         libwayland-dev libx11-xcb-dev libxcb-randr0-dev libxcb-xfixes0-dev libxkbcommon-dev
         libxkbcommon-x11-dev mesa-vulkan-drivers pkg-config xauth xvfb
-    - name: clippy, test, and smoke-run yunta-desktop on Linux (Xvfb)
+    - name: clippy yunta-desktop on Linux
       run: >-
         cargo clippy --manifest-path crates/desktop/Cargo.toml --all-targets --locked
-        -- -D warnings && cargo nextest run --manifest-path crates/desktop/Cargo.toml
-        --config-file .config/nextest.toml --profile ci --locked && cargo test
-        --manifest-path crates/desktop/Cargo.toml --doc --locked --no-fail-fast && cargo build
-        --manifest-path crates/desktop/Cargo.toml --bin yunta-desktop --locked &&
-        LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s '-screen 0 1280x820x24' dbus-run-session -- env
-        YUNTA_DESKTOP_QUIT_AFTER_MS=2000 timeout --kill-after=5s 30s
+        -- -D warnings
+    - name: test yunta-desktop on Linux
+      id: tests
+      run: >-
+        cargo nextest run --manifest-path crates/desktop/Cargo.toml --config-file
+        .config/nextest.toml --profile ci --locked
+    - name: yunta-desktop doctests on Linux
+      if: ${{ !cancelled() && steps.tests.conclusion != 'skipped' }}
+      run: >-
+        cargo test --manifest-path crates/desktop/Cargo.toml --doc --locked
+        --no-fail-fast
+    - name: build and smoke-run yunta-desktop on Linux (Xvfb)
+      run: >-
+        cargo build --manifest-path crates/desktop/Cargo.toml --bin yunta-desktop
+        --locked && LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s '-screen 0 1280x820x24'
+        dbus-run-session -- env YUNTA_DESKTOP_QUIT_AFTER_MS=2000 timeout --kill-after=5s 30s
         ./crates/desktop/target/debug/yunta-desktop
   desktop-windows:
     runs-on: windows-latest
@@ -364,13 +395,24 @@ jobs:
     - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83
       with:
         tool: nextest@0.9.152
-    - name: clippy, test, and build yunta-desktop on Windows
+    - name: clippy yunta-desktop on Windows
       run: >-
         cargo clippy --manifest-path crates/desktop/Cargo.toml --all-targets --locked
-        -- -D warnings && cargo nextest run --manifest-path crates/desktop/Cargo.toml
-        --config-file .config/nextest.toml --profile ci --locked && cargo test
-        --manifest-path crates/desktop/Cargo.toml --doc --locked --no-fail-fast && cargo build
-        --manifest-path crates/desktop/Cargo.toml --bin yunta-desktop --locked
+        -- -D warnings
+    - name: test yunta-desktop on Windows
+      id: tests
+      run: >-
+        cargo nextest run --manifest-path crates/desktop/Cargo.toml --config-file
+        .config/nextest.toml --profile ci --locked
+    - name: yunta-desktop doctests on Windows
+      if: ${{ !cancelled() && steps.tests.conclusion != 'skipped' }}
+      run: >-
+        cargo test --manifest-path crates/desktop/Cargo.toml --doc --locked
+        --no-fail-fast
+    - name: build yunta-desktop on Windows
+      run: >-
+        cargo build --manifest-path crates/desktop/Cargo.toml --bin yunta-desktop
+        --locked
   package:
     runs-on: ubuntu-26.04
     timeout-minutes: 25

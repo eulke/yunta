@@ -1,8 +1,9 @@
-# How CI runs every test: `cargo nextest run --profile ci`. The default
-# profile, for a person at a terminal, is nextest's own.
+# How CI runs its tests: `cargo nextest run --profile ci`. Doctests, which
+# nextest does not run, stay on `cargo test --doc` with no limit of their
+# own. The default profile, for a person at a terminal, is nextest's own.
 
 [profile.ci]
-# Every test runs, so one run reports everything a change broke.
+# Every test of a run runs to its end, so one failing test hides no other.
 fail-fast = false
 # A test that fails once fails the run: a flaky test is fixed, not retried
 # until it passes.
@@ -10,8 +11,10 @@ retries = 0
 # A failure's output prints when it happens and again at the end of the
 # run, where a long log is read first.
 failure-output = "immediate-final"
-# A test is reported slow after each minute and ended after five, so a test
-# that hangs fails by name instead of holding its job to the job's limit.
-# The slowest test binary runs all its tests in 39 seconds on the macOS
-# runner and 18 on the Linux one; five minutes leaves room above both.
+# nextest reports a test slow after each minute and stops it after five: on
+# Unix it asks the test to stop and kills it ten seconds later, on Windows
+# it kills it at once. A test that hangs then fails by name instead of
+# holding its job to the job's limit. The slowest test takes 13 seconds on
+# the macOS runner and 11 on the Linux one; five minutes leaves room above
+# both.
 slow-timeout = { period = "60s", terminate-after = 5 }
