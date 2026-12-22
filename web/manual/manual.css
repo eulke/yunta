@@ -544,10 +544,6 @@ h1 {
   width: 100%;
   margin-bottom: 20px;
 }
-.home #results {
-  width: 100%;
-  max-height: min(58vh, 440px);
-}
 .home .search-box input {
   min-height: 38px;
   background: var(--s-surface-base);
@@ -574,7 +570,7 @@ h1 {
   border-radius: var(--s-radius-lg);
   overflow: hidden;
 }
-.task-list a {
+.task-list > :where(a) {
   display: grid;
   grid-template-columns: auto 1fr auto;
   align-items: center;
@@ -584,7 +580,7 @@ h1 {
   text-decoration: none;
   color: var(--s-ink-muted);
 }
-.task-list a + a {
+.task-list > :where(a + a) {
   border-top: 1px solid var(--s-border-subtle);
 }
 .task-list strong {
@@ -612,10 +608,6 @@ h1 {
   margin: 1em 0;
   font-size: 14px;
   font-weight: 600;
-}
-.home .guide-jump + h2 {
-  margin-top: 0.75em;
-  padding-top: 1em;
 }
 @media (min-width: 901px) {
   .home #topics {
@@ -648,6 +640,11 @@ h2 {
 
 .home h2 {
   margin-top: 1.9em;
+}
+
+.home .guide-jump + h2 {
+  margin-top: 0.75em;
+  padding-top: 1em;
 }
 
 h3 {
@@ -1253,6 +1250,11 @@ pre mark.step-highlight {
   border-radius: var(--s-radius-md);
   box-shadow: var(--s-shadow-lg);
   z-index: 30;
+}
+
+.home #results {
+  width: 100%;
+  max-height: min(58vh, 440px);
 }
 
 :where(#results) a,
