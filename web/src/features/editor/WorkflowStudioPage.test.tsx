@@ -1227,9 +1227,8 @@ describe("WorkflowStudioPage", () => {
 
     await waitFor(() => {
       expect(screen.getByText(/workflow file is missing on disk/i)).toBeTruthy();
+      expect(screen.getByText(/rev absent/i)).toBeTruthy();
     });
-    // Conflict banner remains active (updated to rev absent), Save stays disabled, and local edit stays unsaved.
-    expect(screen.getByText(/rev absent/i)).toBeTruthy();
     expect(screen.getByText("unsaved")).toBeTruthy();
     expect((screen.getByRole("button", { name: /^save$/i }) as HTMLButtonElement).disabled).toBe(
       true,
