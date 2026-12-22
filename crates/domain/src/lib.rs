@@ -13,6 +13,7 @@
 //! - `initiative`: Multi-repository initiative DAG model, static checking, transitive skip propagation, and abort compensation.
 //! - `expr`: Closed typed expression lexer, parser, static type checker, evaluator, and three-valued `fits`.
 //! - `config`: Layered configuration parser and ceiling-preserving resolver.
+//! - `launch`: How a provider CLI launches on this machine (`CliHome`, `CredentialSource`, `SessionLaunch`) and why it cannot (`ProviderIssue`).
 //! - `edit`: Span-preserving structural YAML edit operations (`WorkflowEdit`) keeping comments and formatting intact.
 //! - `environment`: Ephemeral environment manifest validation, egress-blocked Compose YAML generation, and forwarder env vars.
 //! - `flakiness`: JUnit XML (`$YUNTA_REPORT`) parser and deterministic flakiness diagnosis with vacuous-subset rejection.
@@ -22,6 +23,7 @@
 //! - `merge_queue`: PR-only merge queue state model, protected-branch direct-push guard, repair re-approval checks, and polling backoff.
 //! - `metrics`: Zero-phone-home four-quadrant organization metrics and shared flaky test quarantine rules.
 //! - `naming`: Configurable `${...}` workspace branch and worktree naming with 7-step git ref normalization and collision fallbacks.
+//! - `network_address`: Reach classification of IP addresses and loopback host names (global, private, loopback, cloud metadata, forbidden).
 //! - `organizations`: Persistent organizations, teams, subject validation, and project ownership invariants.
 //! - `policy`: Organization policy ceilings, ceiling-monotonic clamping, and Ed25519 signed policy bundles.
 //! - `rag`: Federated `kind: rag` source configuration, anti-SSRF validation, deterministic replay keys, and chunk capping.
@@ -31,7 +33,10 @@
 //! - `workflow`: Workflow AST and parser for all six node kinds.
 //! - `event`: Append-only event log envelope, closed event/public-event enums, typed failures, and JSON Schema registry.
 //! - `check`: Static workflow checker (`CheckRule`), pack contents validator, and walk simulator.
+//! - `drift`: What a person's configuration says now that differs from what a run froze, as `rebind` applies it (`runner_change`), as a decision names the rest (`frozen_keys`), and the sentences a decision shows about it (`heading`, `kept`).
+//! - `grant`: What a grant raises (`GrantScope`) and whether a run holds a limit for it to raise (`CapKind::limited`), how a person writes and reads an amount of a cap (`Notation`), what a cap decision proposes to grant (`GrantProposal`), and the words a cap stop, a grant offered outside a decision and a recorded grant read with.
 //! - `fold`: Pure event-log reducer (`RunState`, `fold`) with explicit handling of every event variant.
+//! - `resolution`: What the answer to a decision applied to its run, read back from the run's log (`applied`).
 //! - `scheduler`: Pure deterministic `next` scheduler and in-memory `run_pure_driver`.
 
 pub mod check;
@@ -39,6 +44,7 @@ pub mod check;
 pub mod cluster;
 pub mod config;
 pub mod document;
+pub mod drift;
 pub mod edit;
 pub mod environment;
 pub mod event;
@@ -46,17 +52,21 @@ pub mod expr;
 #[cfg(feature = "full")]
 pub mod flakiness;
 pub mod fold;
+pub mod grant;
 pub mod id;
 pub mod ingestion;
 pub mod initiative;
 pub mod knowledge;
+pub mod launch;
 pub mod learning;
 pub mod merge_queue;
 pub mod metrics;
 pub mod naming;
+pub mod network_address;
 pub mod organizations;
 pub mod policy;
 pub mod rag;
+pub mod resolution;
 pub mod routing;
 pub mod scheduler;
 #[cfg(feature = "full")]

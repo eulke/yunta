@@ -59,6 +59,9 @@ fn test_daemon_status() -> Value {
         active_clients: 1,
         failed_deliveries: 0,
         maintenance_reason: None,
+        warnings: Vec::new(),
+        trust: Default::default(),
+        notices: Vec::new(),
     })
     .unwrap()
 }
@@ -1466,6 +1469,7 @@ fn operation_inputs_work_item_detail_and_initiative_operation_lifecycle_hold(
                         Ok(serde_json::to_value(item).unwrap())
                     }
                     Method::RunPreflight => Ok(serde_json::to_value(PreflightReport {
+                        mode: yunta_protocol::methods::PreflightMode::Readiness,
                         target: Some(RunTargetView {
                             project_id: params["run"]["project"]
                                 .as_str()
@@ -1485,13 +1489,11 @@ fn operation_inputs_work_item_detail_and_initiative_operation_lifecycle_hold(
                             changed_paths: Vec::new(),
                             rejected_paths: Vec::new(),
                         }),
-                        ok: true,
                         workflow: params["run"]["workflow"]
                             .as_str()
                             .unwrap_or("vault-rotate")
                             .to_string(),
                         base_sha: "abc1234".into(),
-                        errors: Vec::new(),
                         warnings: Vec::new(),
                         issues: Vec::new(),
                         project_initialized: true,
@@ -1912,7 +1914,10 @@ fn operation_inputs_work_item_detail_and_initiative_operation_lifecycle_hold(
         &notify,
         &|s| {
             s.work_inbox.review_item_id.as_deref() == Some("wi-init-op-handoff")
-                && s.work_inbox.review_preflight.as_ref().is_some_and(|p| p.ok)
+                && s.work_inbox
+                    .review_preflight
+                    .as_ref()
+                    .is_some_and(PreflightReport::ok)
         },
         "owner preflight passed for initiative operation handoff",
     );
@@ -2874,6 +2879,7 @@ fn owner_approval_operation_inputs_work_review_and_decision_contract_holds(
                         }
                     }
                     Method::RunPreflight => Ok(serde_json::to_value(PreflightReport {
+                        mode: yunta_protocol::methods::PreflightMode::Readiness,
                         target: Some(RunTargetView {
                             project_id: "vault".into(),
                             repository_id: ProjectId::example(),
@@ -2890,10 +2896,8 @@ fn owner_approval_operation_inputs_work_review_and_decision_contract_holds(
                             changed_paths: Vec::new(),
                             rejected_paths: Vec::new(),
                         }),
-                        ok: true,
                         workflow: "vault-rotate".into(),
                         base_sha: "abc1234".into(),
-                        errors: Vec::new(),
                         warnings: Vec::new(),
                         issues: Vec::new(),
                         project_initialized: true,
@@ -2928,6 +2932,8 @@ fn owner_approval_operation_inputs_work_review_and_decision_contract_holds(
                                     option: OptionId::parse("approve").unwrap(),
                                     offered: true,
                                     not_offered_reason: None,
+                                    label: None,
+                                    grant: None,
                                     to_node: Some(NodePath::parse("execute").unwrap()),
                                     next_round: None,
                                     max_rounds: None,
@@ -2950,6 +2956,8 @@ fn owner_approval_operation_inputs_work_review_and_decision_contract_holds(
                                 resolved_option: None,
                                 resolved_text: None,
                                 operation_inputs: op_inputs,
+                                launch_issues: Vec::new(),
+                                config_drift: None,
                             })
                             .unwrap())
                         }
@@ -2960,7 +2968,14 @@ fn owner_approval_operation_inputs_work_review_and_decision_contract_holds(
                         resolved_run.decisions[0].open = false;
                         resolved_run.decisions[0].resolved_option =
                             Some(OptionId::parse("approve").unwrap());
-                        Ok(serde_json::to_value(resolved_run).unwrap())
+                        Ok(
+                            serde_json::to_value(yunta_protocol::methods::DecisionResolveResult {
+                                run: resolved_run,
+                                rebound: Vec::new(),
+                                granted: None,
+                            })
+                            .unwrap(),
+                        )
                     }
                     _ => Ok(json!({ "ok": true })),
                 }
@@ -3066,7 +3081,10 @@ fn owner_approval_operation_inputs_work_review_and_decision_contract_holds(
         &notify,
         &|s| {
             s.work_inbox.review_item_id.as_deref() == Some("wi-owner-op")
-                && s.work_inbox.review_preflight.as_ref().is_some_and(|p| p.ok)
+                && s.work_inbox
+                    .review_preflight
+                    .as_ref()
+                    .is_some_and(PreflightReport::ok)
         },
         "owner preflight completed for Accept and run review",
     );
@@ -3125,7 +3143,10 @@ fn owner_approval_operation_inputs_work_review_and_decision_contract_holds(
         &notify,
         &|s| {
             s.work_inbox.review_item_id.as_deref() == Some("wi-owner-op")
-                && s.work_inbox.review_preflight.as_ref().is_some_and(|p| p.ok)
+                && s.work_inbox
+                    .review_preflight
+                    .as_ref()
+                    .is_some_and(PreflightReport::ok)
         },
         "owner review reopened before permission change",
     );

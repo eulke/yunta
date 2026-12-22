@@ -18,7 +18,7 @@ defaults:
 jobs:
   lint:
     runs-on: ubuntu-26.04
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
@@ -83,7 +83,7 @@ jobs:
         .github
   test-linux:
     runs-on: ubuntu-26.04
-    timeout-minutes: 25
+    timeout-minutes: 35
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
@@ -101,7 +101,7 @@ jobs:
     - name: build yunta helper binary
       run: cargo build --bin yunta --locked
     - name: workspace unit, integration, and property tests
-      run: cargo test --workspace --locked
+      run: cargo test --workspace --locked --no-fail-fast
     - name: TUI 200-row frame render latency budget
       run: cargo bench -p yunta-tui --bench render_frame --locked
     - name: Live POSIX PTY TUI verification gate (release)
@@ -184,7 +184,7 @@ jobs:
         '
   test-macos:
     runs-on: macos-latest
-    timeout-minutes: 35
+    timeout-minutes: 40
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
@@ -198,7 +198,7 @@ jobs:
     - name: build yunta helper binary
       run: cargo build --bin yunta --locked
     - name: workspace unit, integration, and property tests
-      run: cargo test --workspace --locked
+      run: cargo test --workspace --locked --no-fail-fast
     - name: TUI 200-row frame render latency budget
       run: cargo bench -p yunta-tui --bench render_frame --locked
     - name: Live POSIX PTY TUI verification gate (release)
@@ -224,7 +224,7 @@ jobs:
       with:
         node-version: "24"
     - name: test yunta-domain-wasm bindings
-      run: cargo test -p yunta-domain-wasm --locked
+      run: cargo test -p yunta-domain-wasm --locked --no-fail-fast
     - name: build domain-wasm and web SPA enforcing gzip budgets
       run: cargo xtask web
     - name: install Chromium and run live Playwright E2E against yunta daemon
@@ -255,8 +255,8 @@ jobs:
       run: cargo build --bin yunta --locked
     - name: test Windows client crates and HTTP transport
       run: >-
-        cargo test -p yunta-client --features https --locked && cargo test -p yunta-tui
-        --locked && cargo test -p yunta --lib --locked
+        cargo test -p yunta-client --features https --locked --no-fail-fast && cargo
+        test -p yunta-tui --locked --no-fail-fast && cargo test -p yunta --lib --locked
   desktop-macos:
     runs-on: macos-latest
     timeout-minutes: 30
@@ -276,8 +276,9 @@ jobs:
         -- -D warnings
     - name: test and build yunta-desktop on macOS
       run: >-
-        cargo test --manifest-path crates/desktop/Cargo.toml --locked && cargo build
-        --manifest-path crates/desktop/Cargo.toml --bin yunta-desktop --locked
+        cargo test --manifest-path crates/desktop/Cargo.toml --locked --no-fail-fast &&
+        cargo build --manifest-path crates/desktop/Cargo.toml --bin yunta-desktop
+        --locked
   desktop-linux:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -304,11 +305,11 @@ jobs:
     - name: clippy, test, and smoke-run yunta-desktop on Linux (Xvfb)
       run: >-
         cargo clippy --manifest-path crates/desktop/Cargo.toml --all-targets --locked
-        -- -D warnings && cargo test --manifest-path crates/desktop/Cargo.toml --locked &&
-        cargo build --manifest-path crates/desktop/Cargo.toml --bin yunta-desktop
-        --locked && LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s '-screen 0 1280x820x24'
-        dbus-run-session -- env YUNTA_DESKTOP_QUIT_AFTER_MS=2000 timeout --kill-after=5s 30s
-        ./crates/desktop/target/debug/yunta-desktop
+        -- -D warnings && cargo test --manifest-path crates/desktop/Cargo.toml --locked
+        --no-fail-fast && cargo build --manifest-path crates/desktop/Cargo.toml --bin
+        yunta-desktop --locked && LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s '-screen 0
+        1280x820x24' dbus-run-session -- env YUNTA_DESKTOP_QUIT_AFTER_MS=2000 timeout
+        --kill-after=5s 30s ./crates/desktop/target/debug/yunta-desktop
   desktop-windows:
     runs-on: windows-latest
     timeout-minutes: 30
@@ -325,9 +326,9 @@ jobs:
     - name: clippy, test, and build yunta-desktop on Windows
       run: >-
         cargo clippy --manifest-path crates/desktop/Cargo.toml --all-targets --locked
-        -- -D warnings && cargo test --manifest-path crates/desktop/Cargo.toml --locked &&
-        cargo build --manifest-path crates/desktop/Cargo.toml --bin yunta-desktop
-        --locked
+        -- -D warnings && cargo test --manifest-path crates/desktop/Cargo.toml --locked
+        --no-fail-fast && cargo build --manifest-path crates/desktop/Cargo.toml --bin
+        yunta-desktop --locked
   package:
     runs-on: ubuntu-26.04
     timeout-minutes: 25

@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 use slack_blocks::Block;
 use url::Url;
 use yunta_client::bridge::parse_retry_after_header;
+use yunta_client::http::{http_client_builder, ClientCaBundle};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 
 /// Default Slack Web API base URL.
@@ -37,8 +38,13 @@ pub struct SlackApiClient {
 }
 
 impl SlackApiClient {
-    /// Creates a validated [`SlackApiClient`] targeting `api_base_url` with `bot_token`.
-    pub fn new(api_base_url: &str, bot_token: impl Into<String>) -> Result<Self, ProtocolError> {
+    /// Creates a validated [`SlackApiClient`] targeting `api_base_url` with `bot_token`, trusting
+    /// the system's roots plus `ca_bundle`.
+    pub fn new(
+        api_base_url: &str,
+        bot_token: impl Into<String>,
+        ca_bundle: &ClientCaBundle,
+    ) -> Result<Self, ProtocolError> {
         let base_url = Url::parse(api_base_url.trim()).map_err(|e| {
             ProtocolError::invalid(
                 "invalid_slack_api_url",
@@ -51,10 +57,13 @@ impl SlackApiClient {
                 "Slack API URL must use http:// or https://",
             ));
         }
-        let http = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(SLACK_API_TIMEOUT_SECS))
-            .build()
+        let http = http_client_builder(ca_bundle)
+            .and_then(|builder| {
+                builder
+                    .redirect(reqwest::redirect::Policy::none())
+                    .timeout(Duration::from_secs(SLACK_API_TIMEOUT_SECS))
+                    .build()
+            })
             .map_err(|e| {
                 ProtocolError::internal(format!("failed to build Slack HTTP client: {e}"))
             })?;

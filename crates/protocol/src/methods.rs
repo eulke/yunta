@@ -11,7 +11,9 @@ use yunta_domain::cluster::{
 };
 use yunta_domain::document::{KnowledgePin, Part, Passage, Receipt, RejudgmentReceipt};
 use yunta_domain::event::{Event, EventBody, Surface};
-use yunta_domain::id::{DecisionId, Digest, GateId, OptionId, RunId, RunnerName, SessionId};
+use yunta_domain::id::{
+    DecisionId, Digest, GateId, NodePath, OptionId, RunId, RunnerName, SessionId,
+};
 use yunta_domain::ingestion::{AdoptionLevel, WorkItemEnvelope};
 use yunta_domain::initiative::{InitiativeSpec, InitiativeView};
 use yunta_domain::knowledge::{CompiledKnowledge, KnowledgeSourceSpec};
@@ -38,14 +40,18 @@ use yunta_domain::workspaces::{
 use crate::error::ErrorCode;
 use crate::views::{
     ConfigGetResult, DaemonStatusView, DecisionSummaryView, DecisionView, ExpectedRevision,
-    PackSummary, Page, PreflightReport, ProjectInitView, ProviderModelCatalogView,
-    ProviderStatusView, RunView, StatsView, SubscriptionEvent, VerifyReport, WorkflowCheckView,
-    WorkflowGraphView, WorkflowPlace, WorkflowSourceView, WorkflowSummaryView,
+    LaunchIssueView, PackSummary, Page, PreflightReport, ProjectInitView, ProviderModelCatalogView,
+    ProviderStatusView, RunView, RunnerChangeView, StatsView, SubscriptionEvent, VerifyReport,
+    WorkflowCheckView, WorkflowGraphView, WorkflowPlace, WorkflowSourceView, WorkflowSummaryView,
     SUBSCRIPTION_EVENT_METHOD,
 };
 
-/// Current wire protocol version negotiated during `initialize`.
-pub const PROTOCOL_VERSION: u32 = 1;
+/// Current wire protocol version negotiated during `initialize`. It is `2` because a version `1`
+/// client writes `run.grant` amounts as numbers and reads `run.grant`, `decision.resolve`,
+/// `provider.status` and preflight reports in shapes this protocol does not have; a breaking
+/// wire change increments it, so such a client fails at `initialize`, not on the first call it
+/// cannot decode.
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Closed set of daemon capabilities advertised during `initialize`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -279,6 +285,8 @@ pub enum Method {
     ProviderModels,
     #[serde(rename = "provider.status")]
     ProviderStatus,
+    #[serde(rename = "provider.probe")]
+    ProviderProbe,
     #[serde(rename = "config.get")]
     ConfigGet,
     #[serde(rename = "config.check")]
@@ -517,6 +525,7 @@ impl Method {
         Self::ProviderList,
         Self::ProviderModels,
         Self::ProviderStatus,
+        Self::ProviderProbe,
         Self::ConfigGet,
         Self::ConfigCheck,
         Self::ConfigSave,
@@ -658,6 +667,7 @@ impl Method {
             Self::ProviderList => "provider.list",
             Self::ProviderModels => "provider.models",
             Self::ProviderStatus => "provider.status",
+            Self::ProviderProbe => "provider.probe",
             Self::ConfigGet => "config.get",
             Self::ConfigCheck => "config.check",
             Self::ConfigSave => "config.save",
@@ -875,6 +885,7 @@ impl Method {
             | Self::DaemonDiagnose
             | Self::MigrationApply
             | Self::BoxRun
+            | Self::ProviderProbe
             | Self::TokenCreate
             | Self::TokenList
             | Self::TokenRevoke
@@ -986,6 +997,7 @@ impl Method {
             | Self::DaemonStatus
             | Self::MigrationPlan
             | Self::BoxRun
+            | Self::ProviderProbe
             | Self::TokenCreate
             | Self::TokenList
             | Self::TokenRevoke
@@ -1093,8 +1105,9 @@ pub struct SubscribeResult {
     pub topic: String,
 }
 
-/// Parameter struct for `run.start`; `run.preflight` accepts [`RunPreflightParams`],
-/// which flattens `RunRequest` with an optional [`PreflightMode`].
+/// What a start asks for: the workflow, its request, inputs, answers and overrides.
+/// [`RunPreflightParams`] and [`RunStartParams`] flatten it, so one request is checked and
+/// started alike. Not the params of `run.start`: those add how the start answers.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RunRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1122,16 +1135,13 @@ pub struct RunRequest {
     pub project: Option<String>,
 }
 
-/// Validation scope for `run.preflight`.
+/// The question `run.preflight` answers.
 ///
-/// `Launch` (default) validates the complete run request including all required
-/// inputs. `Readiness` validates environment, configuration, workflow definition,
-/// static input defaults, and any already-supplied values while deferring
-/// unsupplied required user inputs to interactive launch forms.
-///
-/// Note: `PreflightReport.ok == true` in `Readiness` mode means the environment
-/// and workflow definition are ready, NOT that the caller has supplied every
-/// required input needed by `run.start`.
+/// `Launch` (default) asks whether the request can start as it stands: every required input
+/// must have a value. It is the question `run.start` is refused by. `Readiness` asks whether a
+/// person can start filling the request in: the machine, the configuration, the workflow, its
+/// defaults and any value already given are checked, and a required input with no value is not
+/// an issue yet.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PreflightMode {
@@ -1141,10 +1151,23 @@ pub enum PreflightMode {
 }
 
 impl PreflightMode {
+    /// Every mode, in declaration order.
+    pub const ALL: &'static [Self] = &[Self::Launch, Self::Readiness];
+
     /// Returns `true` when `self` is [`PreflightMode::Launch`].
     #[must_use]
     pub const fn is_launch(&self) -> bool {
         matches!(self, Self::Launch)
+    }
+
+    /// What a person reads as the status of a report in this mode that is `ok` or blocked.
+    #[must_use]
+    pub const fn status(self, ok: bool) -> &'static str {
+        match (ok, self) {
+            (false, _) => "blocked",
+            (true, Self::Launch) => "ready to launch",
+            (true, Self::Readiness) => "ready for inputs",
+        }
     }
 }
 
@@ -1156,6 +1179,19 @@ pub struct RunPreflightParams {
     pub run: RunRequest,
     #[serde(default, skip_serializing_if = "PreflightMode::is_launch")]
     pub mode: PreflightMode,
+}
+
+/// Parameter struct for `run.start`: the [`RunRequest`] to start, and when the call answers.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RunStartParams {
+    #[serde(flatten)]
+    pub run: RunRequest,
+    /// `true` answers as soon as the run exists, while the daemon drives it on, with the run as
+    /// the daemon reads it after starting its drive: usually `running`, already further on when
+    /// the drive was quick. A drive that fails after that answer records the run's stop in its
+    /// log. `false` (default) answers once the run finishes, stops or waits for a decision.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub return_after_commit: bool,
 }
 
 /// Parameters for `run.get`, `run.sync`, `run.receipt`, `run.verify`.
@@ -1257,10 +1293,24 @@ pub struct RunResumeParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RunGrantParams {
     pub run_id: RunId,
-    pub cap: String,
-    pub amount: u64,
+    pub cap: yunta_domain::event::CapKind,
+    /// The amount as a person wrote it, in the notation the configuration takes for the cap's
+    /// limit: `20000`, `10m`, `512MiB`. The engine reads it with the cap.
+    pub amount: String,
+    /// The node whose cap rises. Absent for a grant to the whole run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<NodePath>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegated_actor: Option<DelegatedActor>,
+}
+
+/// Result of `run.grant`: the run the grant raised, and what it raised in a person's words.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RunGrantResult {
+    pub run: RunView,
+    /// The amount read back with its unit and its scope:
+    /// `granted node sort 7m 30s more of wall time`.
+    pub granted: String,
 }
 
 /// Parameters for `run.stats`.
@@ -1386,6 +1436,22 @@ impl DecisionSubmission {
             return_after_commit: false,
         }
     }
+}
+
+/// Result of `decision.resolve`: the run once the answer is recorded, and what the answer applied
+/// to it as the engine recorded it. Not what the decision showed: `rebind` applies the
+/// configuration as it stands when the answer is recorded, and `grant` the amount as the engine
+/// read it. An answer sent again reads the same.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct DecisionResolveResult {
+    pub run: RunView,
+    /// The runner definitions `rebind` applied, each beside the one the run had.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rebound: Vec<RunnerChangeView>,
+    /// What `grant` raised, in the sentence `run.grant` answers with:
+    /// `granted node sort 7m 30s more of wall time`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub granted: Option<String>,
 }
 
 /// Parameters for `session.steer` and `session.interrupt`.
@@ -1556,6 +1622,344 @@ pub struct BoxRunResult {
     pub backend: String,
 }
 
+/// Parameters for `provider.probe`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProviderProbeParams {
+    pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// The `loads:` the probe launches with in place of the run's default; a remote caller never
+    /// gets `person`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loads: Option<yunta_domain::config::LoadsPolicy>,
+    /// Sends one turn to the CLI, which spends tokens. Without it no turn is sent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub turn: bool,
+}
+
+/// What `provider.probe` found: how the provider would launch on this machine, what the machine
+/// imposes, and the proof of each step. Every surface paints this value as it is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProviderProbeResult {
+    /// The canonical provider id.
+    pub provider: String,
+    pub cli: ProbeCli,
+    /// What this machine's managed settings impose; `None` when the catalog names none for the
+    /// CLI or the machine has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<ProbeMachine>,
+    pub plan: ProbePlan,
+    /// Each step in the order it ran.
+    pub proof: Vec<ProbeStep>,
+    /// The plan's problems plus the failed steps; the provider is ready when there are none.
+    pub problems: usize,
+    /// `Ready.` or `Not ready: N problems.`
+    pub verdict: String,
+}
+
+impl ProviderProbeResult {
+    /// Whether the provider is ready to launch on this machine.
+    #[must_use]
+    pub const fn ready(&self) -> bool {
+        self.problems == 0
+    }
+
+    /// The rows a provider screen paints for this result, in order: the CLI, what the machine
+    /// imposes, the plan part by part, the proof step by step and the verdict.
+    #[must_use]
+    pub fn rows(&self) -> Vec<ProbeRow> {
+        use ProbeRowTone::{Body, Heading, Muted, Problem, Ready, Warning};
+
+        let mut rows = Vec::new();
+        let cli = [
+            Some(self.cli.name.as_str()),
+            self.cli.version.as_deref(),
+            self.cli.path.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("  ");
+        rows.push(ProbeRow::plain(cli, Heading));
+        if let Some(machine) = &self.machine {
+            rows.push(ProbeRow::plain("This machine".to_string(), Heading));
+            for file in &machine.files {
+                rows.push(ProbeRow::plain(format!("  managed settings  {file}"), Body));
+            }
+            for setting in &machine.settings {
+                let value = setting.value.as_deref().unwrap_or("set, not shown");
+                rows.push(ProbeRow::plain(format!("  {}  {value}", setting.key), Body));
+            }
+            for unreadable in &machine.unreadable {
+                rows.push(ProbeRow::plain(
+                    format!("  unreadable  {unreadable}"),
+                    Warning,
+                ));
+            }
+            rows.push(ProbeRow::plain(format!("  {}", machine.note), Muted));
+        }
+        rows.push(ProbeRow::plain(
+            format!("Plan (loads: {})", self.plan.loads.as_str()),
+            Heading,
+        ));
+        for line in &self.plan.lines {
+            let part = line.part.as_str();
+            match &line.problem {
+                Some(problem) => {
+                    rows.push(ProbeRow::marked(
+                        format!("  {part:<10}  "),
+                        ProbeStepState::Failed,
+                        problem.message.clone(),
+                        Problem,
+                    ));
+                    rows.push(ProbeRow::plain(
+                        format!("  {:<10}  fix: {}", "", problem.fix),
+                        Muted,
+                    ));
+                }
+                None => {
+                    let detail = line
+                        .detail
+                        .as_deref()
+                        .map_or_else(String::new, |d| format!("  {d}"));
+                    rows.push(ProbeRow::plain(
+                        format!("  {part:<10}  {}{detail}", line.text),
+                        Body,
+                    ));
+                }
+            }
+        }
+        if !self.proof.is_empty() {
+            rows.push(ProbeRow::plain("Proof".to_string(), Heading));
+            for step in &self.proof {
+                let tone = match step.state {
+                    ProbeStepState::Passed => Ready,
+                    ProbeStepState::Failed => Problem,
+                    ProbeStepState::NotRun => Muted,
+                };
+                rows.push(ProbeRow::marked(
+                    "  ".to_string(),
+                    step.state,
+                    step.text.clone(),
+                    tone,
+                ));
+                for seen in &step.seen {
+                    rows.push(ProbeRow::plain(format!("      {seen}"), Muted));
+                }
+                if let Some(fix) = &step.fix {
+                    rows.push(ProbeRow::plain(format!("      fix: {fix}"), Muted));
+                }
+            }
+        }
+        let verdict_tone = if self.ready() { Ready } else { Problem };
+        rows.push(ProbeRow::plain(self.verdict.clone(), verdict_tone));
+        rows
+    }
+}
+
+/// One row of a probe result as every provider screen paints it, from
+/// [`ProviderProbeResult::rows`].
+/// Not a render block: a surface maps `tone` to its own style and writes a marked row's step
+/// state in its own glyph.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeRow {
+    /// The row's words, or a marked row's words before its mark.
+    lead: String,
+    /// The step state a surface writes as a glyph after `lead`, then a space and `rest`.
+    mark: Option<ProbeStepState>,
+    rest: String,
+    pub tone: ProbeRowTone,
+}
+
+impl ProbeRow {
+    fn plain(text: String, tone: ProbeRowTone) -> Self {
+        Self {
+            lead: text,
+            mark: None,
+            rest: String::new(),
+            tone,
+        }
+    }
+
+    fn marked(lead: String, mark: ProbeStepState, rest: String, tone: ProbeRowTone) -> Self {
+        Self {
+            lead,
+            mark: Some(mark),
+            rest,
+            tone,
+        }
+    }
+
+    /// The row's words, with its mark written as `glyph` spells the step state.
+    #[must_use]
+    pub fn text<G: std::fmt::Display>(&self, glyph: impl FnOnce(ProbeStepState) -> G) -> String {
+        match self.mark {
+            Some(state) => format!("{}{} {}", self.lead, glyph(state), self.rest),
+            None => self.lead.clone(),
+        }
+    }
+}
+
+/// How a [`ProbeRow`] is painted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeRowTone {
+    /// The CLI and each section's title.
+    Heading,
+    /// A fact of the machine or the plan.
+    Body,
+    /// A managed settings file that could not be read.
+    Warning,
+    /// A part of the plan that stops the launch, a failed step, or a verdict that is not ready.
+    Problem,
+    /// A note, a fix, what a step saw, or a step that did not run.
+    Muted,
+    /// A step that passed, or a ready verdict.
+    Ready,
+}
+
+/// The verdict of a provider with `problems` problems, as the probe and `yunta doctor` say it:
+/// `Ready.` or `Not ready: N problems.`
+#[must_use]
+pub fn readiness_verdict(problems: usize) -> String {
+    match problems {
+        0 => "Ready.".to_string(),
+        1 => "Not ready: 1 problem.".to_string(),
+        n => format!("Not ready: {n} problems."),
+    }
+}
+
+/// The CLI as the person would write it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProbeCli {
+    /// The binary's name.
+    pub name: String,
+    /// The version the CLI printed when it started; `None` when it did not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Where the binary is, with the home written as `~`; `None` for a remote reader or when the
+    /// binary is not found.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+/// What this machine's administrator imposes on the CLI through its managed settings, read for
+/// display. The CLI applies them above anything Yunta passes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProbeMachine {
+    /// The managed settings files read, in the order the CLI merges them; empty for a remote
+    /// reader.
+    pub files: Vec<String>,
+    /// Each value that changes a launch.
+    pub settings: Vec<ProbeSetting>,
+    /// Each managed settings file that exists and could not be read, with why; a remote reader
+    /// gets the reason without the path. What it imposes is unknown.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreadable: Vec<String>,
+    /// Who applies these and above what.
+    pub note: String,
+}
+
+/// One value a managed settings file sets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProbeSetting {
+    /// The key as the CLI spells it.
+    pub key: String,
+    /// The value as the file writes it; `None` for a credential, which is never shown, and for a
+    /// remote reader.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+}
+
+/// The launch the configuration resolves to on this machine, part by part.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProbePlan {
+    pub loads: yunta_domain::config::LoadsPolicy,
+    /// Each part of the launch, or the issue that stops it, in the order a screen shows them.
+    pub lines: Vec<ProbePlanLine>,
+}
+
+/// One part of the launch: its words, or the issue that stops it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProbePlanLine {
+    pub part: yunta_domain::launch::LaunchPart,
+    /// The part in words; for a problem, the issue's message.
+    pub text: String,
+    /// What this machine adds to the words: a path, the hosts, the CLI's flags.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// The issue that stops this part, written for the reader.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<LaunchIssueView>,
+}
+
+/// One step of the proof.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProbeStep {
+    pub step: ProbeStepKind,
+    pub state: ProbeStepState,
+    /// What the step proved, what failed, or why it did not run.
+    pub text: String,
+    /// What was seen, one line each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub seen: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix: Option<String>,
+}
+
+/// The steps a probe proves, in the order it runs them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ProbeStepKind {
+    /// The CLI starts inside the sandbox.
+    Starts,
+    /// The login the plan names is found.
+    Login,
+    /// The credential helper the machine's managed settings name works inside the sandbox.
+    Helper,
+    /// The CLI answers its protocol's handshake.
+    Handshake,
+    /// A host the launch reaches answers through the session's exit with a trusted certificate.
+    Host { host: String },
+    /// One turn, sent only when asked.
+    Turn,
+}
+
+impl ProbeStepKind {
+    /// The step's name as its `kind` tag spells it.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Starts => "starts",
+            Self::Login => "login",
+            Self::Helper => "helper",
+            Self::Handshake => "handshake",
+            Self::Host { .. } => "host",
+            Self::Turn => "turn",
+        }
+    }
+}
+
+/// How a probe step ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ProbeStepState {
+    Passed,
+    Failed,
+    NotRun,
+}
+
+impl ProbeStepState {
+    /// The state as its wire value spells it.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Passed => "passed",
+            Self::Failed => "failed",
+            Self::NotRun => "not_run",
+        }
+    }
+}
+
 /// Empty parameter object for parameterless methods.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct EmptyParams {}
@@ -1640,6 +2044,15 @@ fn schema_val<T: JsonSchema>() -> serde_json::Value {
     serde_json::to_value(schema_for!(T)).unwrap_or(serde_json::Value::Null)
 }
 
+/// The schema of a params type `T` that flattens [`RunRequest`], with `RunRequest` also named
+/// in its `$defs`: a flattened struct is inlined, and a client that builds one request for
+/// `run.preflight` and `run.start` still gets its type.
+fn schema_flattening_run_request<T: JsonSchema>() -> serde_json::Value {
+    let mut generator = schemars::SchemaGenerator::default();
+    generator.subschema_for::<RunRequest>();
+    serde_json::to_value(generator.into_root_schema_for::<T>()).unwrap_or(serde_json::Value::Null)
+}
+
 fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
     match m {
         Method::Initialize => (
@@ -1701,10 +2114,13 @@ fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
             schema_val::<serde_json::Value>(),
         ),
         Method::RunPreflight => (
-            schema_val::<RunPreflightParams>(),
+            schema_flattening_run_request::<RunPreflightParams>(),
             schema_val::<PreflightReport>(),
         ),
-        Method::RunStart => (schema_val::<RunRequest>(), schema_val::<RunView>()),
+        Method::RunStart => (
+            schema_flattening_run_request::<RunStartParams>(),
+            schema_val::<RunView>(),
+        ),
         Method::RunGet | Method::RunSync => (schema_val::<RunIdParams>(), schema_val::<RunView>()),
         Method::RunStop | Method::RunClose => {
             (schema_val::<RunActionParams>(), schema_val::<RunView>())
@@ -1719,7 +2135,10 @@ fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
         ),
         Method::RunList => (schema_val::<RunListParams>(), schema_val::<Page<RunView>>()),
         Method::RunResume => (schema_val::<RunResumeParams>(), schema_val::<RunView>()),
-        Method::RunGrant => (schema_val::<RunGrantParams>(), schema_val::<RunView>()),
+        Method::RunGrant => (
+            schema_val::<RunGrantParams>(),
+            schema_val::<RunGrantResult>(),
+        ),
         Method::RunEvents => (schema_val::<RunEventsParams>(), schema_val::<Page<Event>>()),
         Method::RunReceipt => (schema_val::<RunIdParams>(), schema_val::<Receipt>()),
         Method::RunStats => (schema_val::<RunStatsParams>(), schema_val::<StatsView>()),
@@ -1736,7 +2155,10 @@ fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
             schema_val::<DecisionNoteRequest>(),
             schema_val::<DecisionView>(),
         ),
-        Method::DecisionResolve => (schema_val::<DecisionSubmission>(), schema_val::<RunView>()),
+        Method::DecisionResolve => (
+            schema_val::<DecisionSubmission>(),
+            schema_val::<DecisionResolveResult>(),
+        ),
         Method::DecisionMarkOpened => (
             schema_val::<DecisionMarkOpenedParams>(),
             schema_val::<AckResult>(),
@@ -1761,6 +2183,10 @@ fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
         Method::ProviderModels => (
             schema_val::<EmptyParams>(),
             schema_val::<Vec<ProviderModelCatalogView>>(),
+        ),
+        Method::ProviderProbe => (
+            schema_val::<ProviderProbeParams>(),
+            schema_val::<ProviderProbeResult>(),
         ),
         Method::ConfigGet => (
             schema_val::<ConfigGetParams>(),
@@ -2901,5 +3327,53 @@ mod tests {
         assert_eq!(encoded["project"], "demo");
         let decoded: RunPreflightParams = serde_json::from_value(encoded).unwrap();
         assert_eq!(decoded, readiness);
+    }
+
+    /// `run.start` reads a request as every caller sends it, flat, and answers when the run
+    /// settles unless `return_after_commit` says otherwise; a client builds one request for both methods
+    /// from the type the catalog names.
+    #[test]
+    fn run_start_params_flatten_the_request_and_return_after_commit_only_when_asked() {
+        let plain: RunStartParams =
+            serde_json::from_value(serde_json::json!({ "workflow": "ship", "request": "Go" }))
+                .unwrap();
+        assert!(!plain.return_after_commit);
+        assert_eq!(plain.run.request.as_deref(), Some("Go"));
+        assert!(serde_json::to_value(&plain)
+            .unwrap()
+            .get("return_after_commit")
+            .is_none());
+
+        let detached = RunStartParams {
+            run: RunRequest {
+                workflow: "ship".into(),
+                ..RunRequest::default()
+            },
+            return_after_commit: true,
+        };
+        let encoded = serde_json::to_value(&detached).unwrap();
+        assert_eq!(encoded["return_after_commit"], true);
+        assert_eq!(encoded["workflow"], "ship");
+        assert_eq!(
+            serde_json::from_value::<RunStartParams>(encoded).unwrap(),
+            detached
+        );
+
+        for method in [Method::RunStart, Method::RunPreflight] {
+            let (params, _) = method_schemas(method);
+            assert!(
+                params["properties"].get("workflow").is_some(),
+                "{method:?}: {params}"
+            );
+            assert!(
+                params["$defs"].get("RunRequest").is_some(),
+                "{method:?} names the request it flattens: {params}"
+            );
+        }
+        let (start, _) = method_schemas(Method::RunStart);
+        assert!(
+            start["properties"].get("return_after_commit").is_some(),
+            "{start}"
+        );
     }
 }

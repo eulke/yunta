@@ -6,11 +6,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use yunta_contract::tools::SessionNodeKind;
 use yunta_domain::check::CheckedWorkflow;
-use yunta_domain::config::LoadsPolicy;
+use yunta_domain::config::{Config, LoadsPolicy, RunConfig};
 use yunta_domain::document::{DocumentKind, SpecDocument, TaskCriterion, TaskItem, TasksDocument};
 use yunta_domain::event::{
     Actor, Event, EventBody, Failure, SessionFailureCause as DomainSessionFailureCause,
@@ -22,6 +21,7 @@ use yunta_domain::scheduler::retains_checks;
 use yunta_domain::workflow::{Concurrency, NodeKind, OutputType, PermissionsMode, TaskPlanSource};
 use yunta_exec::judge::{CheckSpec, CheckStatus, JudgmentPhase};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
+use yunta_sandbox::process::ProcessMark;
 use yunta_store::traits::BlobStore;
 
 use crate::engine::Engine;
@@ -35,12 +35,14 @@ use crate::exec_loop::prompt::{
     resolve_runner_chain, BoundDocument, PlanSource, ResolvedRunner,
 };
 use crate::exec_loop::session::{
-    run_confined_session, OpenTaskSession, SessionInvocation, VisitOutcome,
+    run_confined_session, OpenTaskSession, ProcessEnd, SessionInvocation, VisitOutcome,
 };
+use crate::exec_loop::witness::LoginChange;
 use crate::exec_loop::{
     collect_approved_judge_paths, criterion_evidence, is_non_contestable_criterion,
     next_temp_nonce, session_approved_judge_paths, short_run_id,
 };
+use crate::refusal::LaunchFailure;
 use crate::tools::session_handler::CommandEvalTarget;
 use crate::tools::validate::{is_safe_tree_relative_path, ProofFiles};
 
@@ -95,11 +97,17 @@ pub async fn execute_run_tasks(
     if !engine.claim_visit(run_id, state, &node, visit)? {
         return Ok(false);
     }
+    let launch_config = match engine.run_launch_config(state) {
+        Ok(config) => config,
+        Err(err) => {
+            return super::session::fail_visit_on_host_config(engine, run_id, node, visit, err)
+        }
+    };
 
     ensure_run_tree_leased(engine, run_id, state, &node, true)?;
     let run_tree = engine.resolve_tree_for_run(run_id);
     let runners = resolve_runner_chain(
-        state,
+        &launch_config,
         events,
         &node,
         tasks_node
@@ -107,12 +115,10 @@ pub async fn execute_run_tasks(
             .as_ref()
             .or(checked.workflow.defaults.runner.as_ref()),
     )?;
-    let load_person_config = !engine.is_remote_mode()
-        && tasks_node
-            .loads
-            .or(checked.workflow.defaults.loads)
-            .unwrap_or(state.config.default_loads)
-            == LoadsPolicy::Person;
+    let loads = tasks_node
+        .loads
+        .or(checked.workflow.defaults.loads)
+        .unwrap_or(state.config.default_loads);
 
     let mcp_hosts: Vec<String> = tasks_node
         .mcp
@@ -126,10 +132,11 @@ pub async fn execute_run_tasks(
             node_secrets.extend(mcfg.secrets.iter().cloned());
         }
     }
-    let node_timeout = wf_node
-        .common
-        .timeout
-        .map(|d| Duration::from_secs(d.0.max(1)));
+    let node_timeout = super::budget::node_deadline(
+        state,
+        &super::budget::frame_node(&node),
+        wf_node.common.timeout,
+    );
 
     match &tasks_node.plan {
         TaskPlanSource::SelfPlan => {
@@ -190,6 +197,7 @@ pub async fn execute_run_tasks(
                 SessionInvocation {
                     run_id: run_id.clone(),
                     state: state.clone(),
+                    launch_config: launch_config.clone(),
                     checked: checked.clone(),
                     node: node.clone(),
                     visit,
@@ -223,7 +231,7 @@ pub async fn execute_run_tasks(
                     secrets: node_secrets,
                     mcp_hosts,
                     skills,
-                    load_person_config,
+                    loads,
                     max_weighted_tokens: tasks_node.max_weighted_tokens,
                     spec_protected_files: Vec::new(),
                     closed_task_guards: closed_tasks,
@@ -254,11 +262,8 @@ pub async fn execute_run_tasks(
                 VisitOutcome::Finished {
                     outputs,
                     commit_sha,
-                    live_session,
+                    ..
                 } => {
-                    if let Some(open) = live_session {
-                        open.close(engine).await?;
-                    }
                     let commit_for_close = commit_sha.clone();
                     if let Some(sha) = commit_sha {
                         engine.append_next_event(
@@ -438,7 +443,7 @@ pub async fn execute_run_tasks(
                     )
                     .await?
                     {
-                        IntegrationJudgment::Inconclusive(failure) => {
+                        IntegrationJudgment::Blocked(failure) => {
                             engine.append_next_event(
                                 run_id,
                                 Actor::engine(),
@@ -560,7 +565,11 @@ pub async fn execute_run_tasks(
                     let width = super::budget::task_width(
                         room,
                         max_parallel,
-                        super::budget::session_ceiling(&snapshot, tasks_node.max_weighted_tokens),
+                        super::budget::session_ceiling(
+                            &snapshot,
+                            &node,
+                            tasks_node.max_weighted_tokens,
+                        ),
                     );
                     // Local judgment can recover a saved edit even with no
                     // funded turn. Provider entry still checks admission.
@@ -623,7 +632,8 @@ pub async fn execute_run_tasks(
                                 shared.contains(&task.id),
                                 Some(contract_sequence),
                                 &runners,
-                                load_person_config,
+                                &launch_config,
+                                loads,
                                 tasks_node,
                                 &node_secrets,
                                 &mcp_hosts,
@@ -633,12 +643,8 @@ pub async fn execute_run_tasks(
                             .await?;
                             match res {
                                 TaskRunResult::Closed {
-                                    commit: new_head,
-                                    live_session,
+                                    commit: new_head, ..
                                 } => {
-                                    if let Some(open) = live_session {
-                                        open.close(engine).await?;
-                                    }
                                     if let Some(head) = new_head {
                                         current_head = head;
                                     }
@@ -743,7 +749,8 @@ pub async fn execute_run_tasks(
                                             .map_or(contract_sequence, |(_, _, s)| *s),
                                     ),
                                     &runners,
-                                    load_person_config,
+                                    &launch_config,
+                                    loads,
                                     tasks_node,
                                     &node_secrets,
                                     &mcp_hosts,
@@ -772,12 +779,16 @@ pub async fn execute_run_tasks(
                                 parked.insert(task.id.clone());
                             }
                         }
-                        let mut early_return: Option<Result<bool, ProtocolError>> = None;
+                        // How the wave ends before every task integrates, applied once every
+                        // live session of the wave is released, so a login account any of them
+                        // replaced is known first.
+                        let mut end: Option<WaveEnd> = None;
+                        let mut login_changed: Option<LoginChange> = None;
                         for idx in 0..pending.len() {
                             // Parked also covers an external stop or shutdown. Only a live
                             // run can integrate a sibling that finished before the pause.
                             if let Some(result) = integration_interrupted(engine, run_id) {
-                                early_return = Some(result);
+                                end = Some(WaveEnd::Aborted(result));
                                 break;
                             }
                             let (task, task_tree, task_res) = {
@@ -790,7 +801,7 @@ pub async fn execute_run_tasks(
                             let res = match task_res {
                                 Ok(r) => r,
                                 Err(err) => {
-                                    early_return = Some(Err(err));
+                                    end = Some(WaveEnd::Aborted(Err(err)));
                                     break;
                                 }
                             };
@@ -808,10 +819,13 @@ pub async fn execute_run_tasks(
                                             if let Some(result) =
                                                 integration_interrupted(engine, run_id)
                                             {
-                                                if let Some(open) = live_session.take() {
-                                                    open.teardown_without_event(engine).await;
-                                                }
-                                                early_return = Some(result);
+                                                tear_down_live(
+                                                    engine,
+                                                    &mut live_session,
+                                                    &mut login_changed,
+                                                )
+                                                .await;
+                                                end = Some(WaveEnd::Aborted(result));
                                                 break;
                                             }
                                         }
@@ -855,7 +869,7 @@ pub async fn execute_run_tasks(
                                                 Ok(IntegrationJudgment::Checked(r)) => {
                                                     regressed = r
                                                 }
-                                                Ok(IntegrationJudgment::Inconclusive(failure)) => {
+                                                Ok(IntegrationJudgment::Blocked(failure)) => {
                                                     blocking_failure = Some(failure);
                                                 }
                                                 Err(err) => {
@@ -865,11 +879,14 @@ pub async fn execute_run_tasks(
                                                             .workspace()
                                                             .reset_tree_hard(&run_tree, &prev_head);
                                                     }
-                                                    if let Some(open) = live_session.take() {
-                                                        // best-effort: close task session on error.
-                                                        let _ = open.close(engine).await;
-                                                    }
-                                                    early_return = Some(Err(err));
+                                                    // best-effort: close task session on error.
+                                                    close_live(
+                                                        engine,
+                                                        &mut live_session,
+                                                        &mut login_changed,
+                                                    )
+                                                    .await;
+                                                    end = Some(WaveEnd::Aborted(Err(err)));
                                                     break;
                                                 }
                                             }
@@ -878,16 +895,19 @@ pub async fn execute_run_tasks(
                                         if let Some(result) =
                                             integration_interrupted(engine, run_id)
                                         {
-                                            if let Some(open) = live_session.take() {
-                                                open.teardown_without_event(engine).await;
-                                            }
-                                            early_return = Some(rollback_integration(
+                                            tear_down_live(
+                                                engine,
+                                                &mut live_session,
+                                                &mut login_changed,
+                                            )
+                                            .await;
+                                            end = Some(WaveEnd::Aborted(rollback_integration(
                                                 engine,
                                                 &run_tree,
                                                 &prev_head,
                                                 &integrated,
                                                 result,
-                                            ));
+                                            )));
                                             break;
                                         }
                                         if conflict_detail.is_none()
@@ -895,14 +915,42 @@ pub async fn execute_run_tasks(
                                             && blocking_failure.is_none()
                                         {
                                             if let Some(open) = live_session.take() {
-                                                if let Err(err) = open.close(engine).await {
-                                                    early_return = Some(rollback_integration(
-                                                        engine,
-                                                        &run_tree,
-                                                        &prev_head,
-                                                        &integrated,
-                                                        Err(err),
-                                                    ));
+                                                let change = match open.close(engine).await {
+                                                    Ok(ended) => ended.into_login_change(),
+                                                    Err(err) => {
+                                                        end = Some(WaveEnd::Aborted(
+                                                            rollback_integration(
+                                                                engine,
+                                                                &run_tree,
+                                                                &prev_head,
+                                                                &integrated,
+                                                                Err(err),
+                                                            ),
+                                                        ));
+                                                        break;
+                                                    }
+                                                };
+                                                // Work of a session that replaced the login's
+                                                // account never enters the run branch.
+                                                if let Some(change) = change {
+                                                    end = Some(
+                                                        match rollback_integration(
+                                                            engine,
+                                                            &run_tree,
+                                                            &prev_head,
+                                                            &integrated,
+                                                            Ok(false),
+                                                        ) {
+                                                            Ok(_) => WaveEnd::Failed(
+                                                                change.clone().into_failure(),
+                                                            ),
+                                                            Err(err) => WaveEnd::Aborted(Err(err)),
+                                                        },
+                                                    );
+                                                    note_login_change(
+                                                        &mut login_changed,
+                                                        Some(change),
+                                                    );
                                                     break;
                                                 }
                                             }
@@ -916,17 +964,20 @@ pub async fn execute_run_tasks(
                                                 .workspace()
                                                 .reset_tree_hard(&run_tree, &prev_head)
                                             {
-                                                if let Some(open) = live_session.take() {
-                                                    // best-effort: close task session on rollback error.
-                                                    let _ = open.close(engine).await;
-                                                }
-                                                early_return = Some(Err(ProtocolError::new(
+                                                // best-effort: close task session on rollback error.
+                                                close_live(
+                                                    engine,
+                                                    &mut live_session,
+                                                    &mut login_changed,
+                                                )
+                                                .await;
+                                                end = Some(WaveEnd::Aborted(Err(ProtocolError::new(
                                                     ErrorCode::Internal,
                                                     None,
                                                     format!(
                                                         "failed to roll back regressed integration commit: {err}"
                                                     ),
-                                                )));
+                                                ))));
                                                 break;
                                             }
                                         }
@@ -959,11 +1010,14 @@ pub async fn execute_run_tasks(
                                                     &prev_head,
                                                     Some(repair_tree_seq),
                                                 ) {
-                                                    if let Some(open) = live_session.take() {
-                                                        // best-effort: close after a failed checkout.
-                                                        let _ = open.close(engine).await;
-                                                    }
-                                                    early_return = Some(Err(err));
+                                                    // best-effort: close after a failed checkout.
+                                                    close_live(
+                                                        engine,
+                                                        &mut live_session,
+                                                        &mut login_changed,
+                                                    )
+                                                    .await;
+                                                    end = Some(WaveEnd::Aborted(Err(err)));
                                                     break;
                                                 }
                                                 if let Err(err) = materialize_proofs(
@@ -972,11 +1026,14 @@ pub async fn execute_run_tasks(
                                                     accepted_spec.as_ref(),
                                                     ProofCheckout::Fresh,
                                                 ) {
-                                                    if let Some(open) = live_session.take() {
-                                                        // best-effort: release the task after a rejected proof.
-                                                        let _ = open.close(engine).await;
-                                                    }
-                                                    early_return = Some(Err(err));
+                                                    // best-effort: release the task after a rejected proof.
+                                                    close_live(
+                                                        engine,
+                                                        &mut live_session,
+                                                        &mut login_changed,
+                                                    )
+                                                    .await;
+                                                    end = Some(WaveEnd::Aborted(Err(err)));
                                                     break;
                                                 }
                                                 sess.update_for_repair(
@@ -1033,83 +1090,74 @@ pub async fn execute_run_tasks(
                                                         blocking_failure = Some(failure);
                                                     }
                                                     Err(error) => {
-                                                        if let Some(open) = live_session.take() {
-                                                            open.teardown_without_event(engine)
-                                                                .await;
-                                                        }
-                                                        early_return = Some(Err(error));
+                                                        tear_down_live(
+                                                            engine,
+                                                            &mut live_session,
+                                                            &mut login_changed,
+                                                        )
+                                                        .await;
+                                                        end = Some(WaveEnd::Aborted(Err(error)));
                                                         break;
                                                     }
                                                     Ok(VisitOutcome::Parked) => {
                                                         if let Some(open) = live_session.take() {
                                                             // best-effort: close parked repair session.
-                                                            let _ = open
-                                                                .close_with_reason(engine, "parked")
-                                                                .await;
+                                                            note_login_change(
+                                                                &mut login_changed,
+                                                                open.close_with_reason(
+                                                                    engine, "parked",
+                                                                )
+                                                                .await
+                                                                .ok()
+                                                                .and_then(
+                                                                    ProcessEnd::into_login_change,
+                                                                ),
+                                                            );
                                                         }
-                                                        parked.insert(task.id.clone());
-                                                        early_return = Some(Ok(true));
+                                                        end = Some(WaveEnd::Parked);
                                                         break;
                                                     }
                                                     Ok(VisitOutcome::Stopped(reason)) => {
-                                                        if let Some(open) = live_session.take() {
-                                                            // best-effort: close stopped repair session.
-                                                            let _ = open.close(engine).await;
-                                                        }
-                                                        early_return = Some(
-                                                            emit_run_stopped(
-                                                                engine, run_id, reason,
-                                                            )
-                                                            .map(|()| true),
-                                                        );
+                                                        // best-effort: close stopped repair session.
+                                                        close_live(
+                                                            engine,
+                                                            &mut live_session,
+                                                            &mut login_changed,
+                                                        )
+                                                        .await;
+                                                        end = Some(WaveEnd::Stopped(reason));
                                                         break;
                                                     }
                                                 }
                                             }
                                         }
 
-                                        if let Some(open) = live_session.take() {
-                                            // best-effort: close task session after exhausting integration repairs.
-                                            let _ = open.close(engine).await;
-                                        }
-                                        early_return = Some(
-                                            engine
-                                                .append_next_event(
-                                                    run_id,
-                                                    Actor::engine(),
-                                                    EventBody::NodeFailed {
-                                                        node: node.clone(),
-                                                        visit,
-                                                        failure: blocking_failure.unwrap_or_else(
-                                                            || Failure::Merge {
-                                                                conflicts: conflict_detail
-                                                                    .into_iter()
-                                                                    .collect(),
-                                                                broken_criteria: regressed,
-                                                            },
-                                                        ),
-                                                        retry_at: None,
-                                                    },
-                                                )
-                                                .map(|()| false),
-                                        );
+                                        // best-effort: close task session after exhausting integration repairs.
+                                        close_live(engine, &mut live_session, &mut login_changed)
+                                            .await;
+                                        end = Some(WaveEnd::Failed(
+                                            blocking_failure.unwrap_or_else(|| Failure::Merge {
+                                                conflicts: conflict_detail.into_iter().collect(),
+                                                broken_criteria: regressed,
+                                            }),
+                                        ));
                                         break;
                                     }
 
-                                    if early_return.is_some() {
+                                    if end.is_some() {
                                         break;
                                     }
                                     let Some(integrated) = integrated_ok else {
                                         break;
                                     };
                                     if let Some(result) = integration_interrupted(engine, run_id) {
-                                        early_return = Some(rollback_integration(
+                                        end = Some(WaveEnd::Aborted(rollback_integration(
                                             engine,
                                             &run_tree,
                                             &prev_head,
                                             &integrated,
                                             result,
-                                        ));
+                                        )));
                                         break;
                                     }
                                     if let Err(err) = engine.append_next_event(
@@ -1126,13 +1174,13 @@ pub async fn execute_run_tasks(
                                             spec_origin,
                                         },
                                     ) {
-                                        early_return = Some(rollback_integration(
+                                        end = Some(WaveEnd::Aborted(rollback_integration(
                                             engine,
                                             &run_tree,
                                             &prev_head,
                                             &integrated,
                                             Err(err),
-                                        ));
+                                        )));
                                         break;
                                     }
                                     current_head = integrated;
@@ -1142,26 +1190,11 @@ pub async fn execute_run_tasks(
                                 // Other completed tasks can still be integrated in plan order.
                                 TaskRunResult::Parked => continue,
                                 TaskRunResult::Stopped(reason) => {
-                                    early_return = Some(
-                                        emit_run_stopped(engine, run_id, reason).map(|()| true),
-                                    );
+                                    end = Some(WaveEnd::Stopped(reason));
                                     break;
                                 }
                                 TaskRunResult::Failed(failure) => {
-                                    early_return = Some(
-                                        engine
-                                            .append_next_event(
-                                                run_id,
-                                                Actor::engine(),
-                                                EventBody::NodeFailed {
-                                                    node: node.clone(),
-                                                    visit,
-                                                    failure,
-                                                    retry_at: None,
-                                                },
-                                            )
-                                            .map(|()| false),
-                                    );
+                                    end = Some(WaveEnd::Failed(failure));
                                     break;
                                 }
                             }
@@ -1170,17 +1203,32 @@ pub async fn execute_run_tasks(
                         // Ensure every remaining open task session in this wave is closed cleanly
                         // before removing temporary task worktrees.
                         for (_, _, rem) in pending {
-                            if let Ok(TaskRunResult::Closed {
-                                live_session: Some(open),
-                                ..
-                            }) = rem
-                            {
-                                if integration_interrupted(engine, run_id).is_some() {
-                                    open.teardown_without_event(engine).await;
-                                } else {
-                                    // best-effort: release the unintegrated sibling session.
-                                    let _ = open.close(engine).await;
+                            match rem {
+                                Ok(TaskRunResult::Closed {
+                                    live_session: Some(open),
+                                    ..
+                                }) => {
+                                    let change =
+                                        if integration_interrupted(engine, run_id).is_some() {
+                                            open.teardown_without_event(engine)
+                                                .await
+                                                .into_login_change()
+                                        } else {
+                                            // best-effort: release the unintegrated sibling session.
+                                            open.close(engine)
+                                                .await
+                                                .ok()
+                                                .and_then(ProcessEnd::into_login_change)
+                                        };
+                                    note_login_change(&mut login_changed, change);
                                 }
+                                // A sibling the wave never reached may have failed because its
+                                // session replaced the login's account.
+                                Ok(TaskRunResult::Failed(failure)) => note_login_change(
+                                    &mut login_changed,
+                                    LoginChange::recorded(&failure),
+                                ),
+                                _ => {}
                             }
                         }
 
@@ -1188,8 +1236,23 @@ pub async fn execute_run_tasks(
                         cleanup_task_trees(engine, &prepared_trees, |t| {
                             closed_ids.contains(t.id.as_str())
                         });
-                        if let Some(ret) = early_return {
-                            return ret;
+                        match (login_changed, end) {
+                            // A changed account replaces the outcome the wave decided, also
+                            // while the daemon stops.
+                            (Some(change), None | Some(WaveEnd::Failed(_) | WaveEnd::Parked)) => {
+                                return engine
+                                    .append_login_change(run_id, &node, visit, change)
+                                    .map(|()| false);
+                            }
+                            // The run stops or an error returns: the changed account is recorded
+                            // first.
+                            (Some(change), Some(other)) => {
+                                // best-effort: a store refusing this event refuses the stop's too.
+                                let _ = engine.append_login_change(run_id, &node, visit, change);
+                                return other.apply(engine, run_id, &node, visit);
+                            }
+                            (None, Some(end)) => return end.apply(engine, run_id, &node, visit),
+                            (None, None) => {}
                         }
                         if !parked.is_empty() {
                             return Ok(true);
@@ -1400,9 +1463,94 @@ fn cleanup_task_trees(
     }
 }
 
+/// How a parallel wave ends before every task integrates.
+enum WaveEnd {
+    /// The node's visit fails.
+    Failed(Failure),
+    /// A repair turn parked on a decision.
+    Parked,
+    /// The run stops.
+    Stopped(RunStopReason),
+    /// The run stopped or closed from outside, the daemon is stopping, or an engine error ended
+    /// the wave: the result returns as it is.
+    Aborted(Result<bool, ProtocolError>),
+}
+
+impl WaveEnd {
+    /// Records the end on the run and returns whether the run waits.
+    fn apply(
+        self,
+        engine: &Engine,
+        run_id: &RunId,
+        node: &NodePath,
+        visit: u32,
+    ) -> Result<bool, ProtocolError> {
+        match self {
+            WaveEnd::Failed(failure) => engine
+                .append_next_event(
+                    run_id,
+                    Actor::engine(),
+                    EventBody::NodeFailed {
+                        node: node.clone(),
+                        visit,
+                        failure,
+                        retry_at: None,
+                    },
+                )
+                .map(|()| false),
+            WaveEnd::Parked => Ok(true),
+            WaveEnd::Stopped(reason) => emit_run_stopped(engine, run_id, reason).map(|()| true),
+            WaveEnd::Aborted(result) => result,
+        }
+    }
+}
+
+/// Keeps the first login account change a session of a wave reported.
+fn note_login_change(seen: &mut Option<LoginChange>, change: Option<LoginChange>) {
+    if seen.is_none() {
+        *seen = change;
+    }
+}
+
+/// Tears the wave's live task session down, if one is open, keeping the first login change.
+async fn tear_down_live(
+    engine: &Engine,
+    live: &mut Option<Box<OpenTaskSession>>,
+    login_changed: &mut Option<LoginChange>,
+) {
+    if let Some(open) = live.take() {
+        note_login_change(
+            login_changed,
+            open.teardown_without_event(engine)
+                .await
+                .into_login_change(),
+        );
+    }
+}
+
+/// Closes the wave's live task session, if one is open, keeping the first login change.
+async fn close_live(
+    engine: &Engine,
+    live: &mut Option<Box<OpenTaskSession>>,
+    login_changed: &mut Option<LoginChange>,
+) {
+    if let Some(open) = live.take() {
+        // best-effort: a session that fails to close has no login change to report.
+        note_login_change(
+            login_changed,
+            open.close(engine)
+                .await
+                .ok()
+                .and_then(ProcessEnd::into_login_change),
+        );
+    }
+}
+
 enum TaskRunResult {
     Closed {
         commit: Option<String>,
+        /// The task's session, still open for integration repair, only for a task on an
+        /// isolated tree; a task on the run tree closes its session before it closes.
         live_session: Option<Box<OpenTaskSession>>,
     },
     Parked,
@@ -1450,7 +1598,8 @@ async fn run_single_plan_task(
     restored_tree: bool,
     tree_binding_seq: Option<u64>,
     runners: &[ResolvedRunner],
-    load_person_config: bool,
+    launch_config: &Config,
+    loads: LoadsPolicy,
     tasks_node: &yunta_domain::workflow::TasksNode,
     node_secrets: &[yunta_domain::id::SecretName],
     mcp_hosts: &[String],
@@ -1531,7 +1680,7 @@ async fn run_single_plan_task(
                 let evaluation = eval_criterion_command(
                     &rt,
                     run_id,
-                    &state.config,
+                    launch_config,
                     tree,
                     prior_base.unwrap_or(base_commit),
                     &command,
@@ -1636,12 +1785,15 @@ async fn run_single_plan_task(
             }));
         }
     };
-    let node_timeout = checked
-        .workflow
-        .nodes
-        .get(&node.leaf())
-        .and_then(|n| n.common.timeout)
-        .map(|d| Duration::from_secs(d.0.max(1)));
+    let node_timeout = super::budget::node_deadline(
+        state,
+        &super::budget::frame_node(node),
+        checked
+            .workflow
+            .nodes
+            .get(&node.leaf())
+            .and_then(|n| n.common.timeout),
+    );
     let bound_plan_source = plan_source.cloned().or_else(|| match &tasks_node.plan {
         TaskPlanSource::Ref(plan_ref) => {
             crate::exec_loop::prompt::PlanSource::from_plan_ref(node.parent().as_ref(), plan_ref)
@@ -1720,6 +1872,7 @@ async fn run_single_plan_task(
     let mut inv = SessionInvocation {
         run_id: run_id.clone(),
         state: assignment,
+        launch_config: launch_config.clone(),
         checked: checked.clone(),
         node: node.clone(),
         visit,
@@ -1753,7 +1906,7 @@ async fn run_single_plan_task(
         secrets: node_secrets.to_vec(),
         mcp_hosts: mcp_hosts.to_vec(),
         skills,
-        load_person_config,
+        loads,
         max_weighted_tokens: tasks_node.max_weighted_tokens,
         spec_protected_files,
         closed_task_guards: local_guards,
@@ -1795,9 +1948,6 @@ async fn run_single_plan_task(
         } => {
             let final_sha = commit_sha.unwrap_or_else(|| base_commit.to_string());
             if !isolated_tree {
-                if let Some(open) = live_session {
-                    open.close(engine).await?;
-                }
                 engine.append_next_event(
                     run_id,
                     Actor::engine(),
@@ -1830,9 +1980,13 @@ async fn run_single_plan_task(
     }
 }
 
+/// What checking the integrated tasks on the run tree found.
 enum IntegrationJudgment {
+    /// Every check ran; each entry names an obligation the integration broke.
     Checked(Vec<String>),
-    Inconclusive(Failure),
+    /// The judgment could not reach a verdict: a check was inconclusive, or a check's launch
+    /// was refused. The node's visit fails with it.
+    Blocked(Failure),
 }
 
 /// One published plan and the proof document that applies to it. A task
@@ -2774,7 +2928,14 @@ pub(crate) fn delivery_tasks(
     checked: &CheckedWorkflow,
     config: &yunta_domain::config::Config,
 ) -> Result<TaskChecks, String> {
-    applied_checks(engine, state, events, checked, config, Checkpoint::Delivery)
+    applied_checks(
+        engine,
+        state,
+        events,
+        checked,
+        &config.run,
+        Checkpoint::Delivery,
+    )
 }
 
 pub(super) fn applied_checks(
@@ -2782,7 +2943,7 @@ pub(super) fn applied_checks(
     state: &RunState,
     events: &[Event],
     checked: &CheckedWorkflow,
-    config: &yunta_domain::config::Config,
+    config: &RunConfig,
     point: Checkpoint<'_>,
 ) -> Result<TaskChecks, String> {
     let contracts = applied_contracts(engine, state, events, checked, point)?;
@@ -2914,7 +3075,7 @@ impl ClosedTasks {
 
     pub(super) fn append_guards(
         &self,
-        config: &yunta_domain::config::Config,
+        config: &RunConfig,
         spec: Option<&SpecDocument>,
         waived: &BTreeSet<String>,
         commands: &mut Vec<CheckSpec>,
@@ -3104,24 +3265,38 @@ async fn verify_integrated_tasks_hold(
             .join(short_run_id(run_id))
             .join(format!("integrate-judge-{nonce}"));
         let env_bindings = engine.active_run_env_bindings(run_id);
-        let report = judge_specs_with_command_specs(
-            engine,
-            JudgmentPhase::Work,
-            &specs,
-            run_tree,
-            &sess_dir,
-            &format!("int-{run_id}-{nonce}"),
-            Some("integrate"),
-            &state.config,
-            Some(&env_bindings),
-            state.config.limits.judgment_timeout(),
-            0,
-        )
-        .await?;
+        let judged = match engine.run_launch_config(state) {
+            Ok(launch_config) => {
+                judge_specs_with_command_specs(
+                    engine,
+                    JudgmentPhase::Work,
+                    &specs,
+                    run_tree,
+                    &sess_dir,
+                    &ProcessMark::new(engine.data_dir(), &format!("int-{run_id}-{nonce}")),
+                    Some("integrate"),
+                    &launch_config,
+                    Some(&env_bindings),
+                    state.config.limits.judgment_timeout(),
+                    0,
+                )
+                .await
+            }
+            Err(err) => Err(err.into()),
+        };
+        let report = match judged {
+            Ok(report) => report,
+            Err(LaunchFailure::Refused(issue)) => {
+                return Ok(IntegrationJudgment::Blocked(Failure::LaunchRefused {
+                    issues: vec![issue],
+                }))
+            }
+            Err(LaunchFailure::Engine(err)) => return Err(err),
+        };
 
         for v in report.verdicts {
             if let Some(failure) = super::closing::inconclusive_check(&v) {
-                return Ok(IntegrationJudgment::Inconclusive(failure));
+                return Ok(IntegrationJudgment::Blocked(failure));
             }
             if v.status == CheckStatus::Red {
                 regressed.push(format!(
@@ -3255,6 +3430,7 @@ mod tests {
             Arc::new(yunta_forge::port::InMemoryForge::new()),
             Arc::new(|| Timestamp::from_millis(1)),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap();
         let cfg = yunta_domain::config::parse_single_config(
@@ -3466,7 +3642,13 @@ nodes:
                 .fold(RunState::default(), yunta_domain::fold::fold);
             let guards = ClosedTasks::for_editor(&engine, &snapshot, history, &checked).unwrap();
             let mut commands = Vec::new();
-            guards.append_guards(&cfg, None, &BTreeSet::new(), &mut commands, &mut Vec::new());
+            guards.append_guards(
+                &cfg.run,
+                None,
+                &BTreeSet::new(),
+                &mut commands,
+                &mut Vec::new(),
+            );
             assert!(commands.iter().all(|command| command.is_guard));
             commands
                 .into_iter()
@@ -3486,7 +3668,7 @@ nodes:
         .unwrap();
         let mut inherited_specs = Vec::new();
         inherited.append_guards(
-            &cfg,
+            &cfg.run,
             None,
             &BTreeSet::from(["task:edit:c1".into()]),
             &mut inherited_specs,
@@ -3568,6 +3750,7 @@ nodes:
             std::sync::Arc::new(yunta_forge::port::InMemoryForge::new()),
             std::sync::Arc::new(|| Timestamp::from_millis(1)),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap();
         let cfg = yunta_domain::config::parse_single_config(
@@ -3659,6 +3842,7 @@ nodes:
             std::sync::Arc::new(yunta_forge::port::InMemoryForge::new()),
             std::sync::Arc::new(|| Timestamp::from_millis(1)),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap();
         let cfg = yunta_domain::config::parse_single_config(
@@ -3726,8 +3910,15 @@ nodes:
         let state = events
             .iter()
             .fold(RunState::default(), yunta_domain::fold::fold);
-        let current =
-            applied_checks(&engine, &state, &events, &checked, &cfg, Checkpoint::Edit).unwrap();
+        let current = applied_checks(
+            &engine,
+            &state,
+            &events,
+            &checked,
+            &cfg.run,
+            Checkpoint::Edit,
+        )
+        .unwrap();
         assert!(current.proofs.is_empty() && current.specs.is_empty());
         assert!(delivery_tasks(&engine, &state, &events, &checked, &cfg).is_err());
     }
@@ -3743,6 +3934,7 @@ nodes:
             std::sync::Arc::new(yunta_forge::port::InMemoryForge::new()),
             std::sync::Arc::new(|| Timestamp::from_millis(1)),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap();
         let cfg = yunta_domain::config::parse_single_config(
@@ -3942,6 +4134,7 @@ nodes:
             Arc::new(yunta_forge::port::InMemoryForge::new()),
             Arc::new(|| Timestamp::from_millis(1)),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap();
         let cfg = yunta_domain::config::parse_single_config(
@@ -4188,6 +4381,7 @@ nodes:
             Arc::new(yunta_forge::port::InMemoryForge::new()),
             Arc::new(|| Timestamp::from_millis(1)),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap();
         engine.workflows().save(
@@ -4244,7 +4438,11 @@ nodes:
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         let home = tempfile::tempdir().unwrap();
-        let git = yunta_workspace::git::HermeticGit::new(home.path().to_owned()).unwrap();
+        let git = yunta_workspace::git::HermeticGit::new(
+            home.path().to_owned(),
+            &yunta_testkit::host::path_var(),
+        )
+        .unwrap();
         git.run(tree, &["init", "-b", "main"]).unwrap();
         let base = git
             .commit_all(tree, "Track the original proof")

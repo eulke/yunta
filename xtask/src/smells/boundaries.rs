@@ -1,6 +1,7 @@
 //! Architectural boundary smells enforced via `syn` AST visitors:
-//! process-spawning ownership, UI domain isolation, Surco type shadowing,
-//! sleep in tests, discarded results, and fold wildcards.
+//! process-spawning ownership, HTTP client ownership, the daemon's one home and `PATH` lookup,
+//! UI domain isolation, Surco type shadowing, sleep in tests, discarded results, and fold
+//! wildcards.
 
 use std::path::Path;
 
@@ -265,6 +266,250 @@ fn violates_command_owner(
         crate_name,
         "workspace" | "sandbox" | "providers" | "server" | "client" | "cli" | "exec"
     )
+}
+
+/// Enforces that every HTTP client starts from one of the two trust-store constructors, so each
+/// trusts the system's roots plus the roots its process was given:
+/// - the daemon's clients start from `yunta_engine::trust::http_client_builder` in
+///   `crates/engine/src/trust.rs`, and a crate that cannot depend on the engine receives the builder;
+/// - client-side processes start from `yunta_client::http::http_client_builder` in
+///   `crates/client/src/http.rs`.
+///
+/// It counts `reqwest` client construction (`Client::builder()`, `Client::new()`,
+/// `ClientBuilder::new()` in a file that names `reqwest`, and `reqwest::get`) and `hyper` client
+/// connections (`hyper::client::conn::*::Builder`) anywhere else. The egress proxy
+/// (`crates/sandbox/src/proxy.rs`) is exempt: it relays a confined process's plain HTTP and
+/// tunnels HTTPS as bytes, originates no request, and terminates no TLS, so the confined
+/// process verifies its upstream with the bundle staged into it. Tests and `testkit` are exempt.
+pub(super) fn http_client_outside_owner(root: &Path) -> Result<usize, String> {
+    let mut total = 0usize;
+    for dir in crate_src_dirs(root) {
+        let crate_name = dir
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        if crate_name == "testkit" {
+            continue;
+        }
+        for path in rs_files(&dir) {
+            if is_test_source(&path) {
+                continue;
+            }
+            let rel_path = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if HTTP_CLIENT_OWNERS.contains(&rel_path.as_str()) {
+                continue;
+            }
+            let text = read_corpus(&path)?;
+            let file = syn::parse_file(&text)
+                .map_err(|err| format!("cannot parse `{}` as Rust: {err}", path.display()))?;
+            let mut visitor = HttpClientVisitor {
+                names_reqwest: text.contains("reqwest"),
+                violations: 0,
+            };
+            visitor.visit_file(&file);
+            total += visitor.violations;
+        }
+    }
+    Ok(total)
+}
+
+/// The files allowed to construct an HTTP client: the two trust-store constructors and the
+/// egress proxy, whose reason [`http_client_outside_owner`] states.
+const HTTP_CLIENT_OWNERS: &[&str] = &[
+    "crates/engine/src/trust.rs",
+    "crates/client/src/http.rs",
+    "crates/sandbox/src/proxy.rs",
+];
+
+struct HttpClientVisitor {
+    names_reqwest: bool,
+    violations: usize,
+}
+
+impl<'ast> Visit<'ast> for HttpClientVisitor {
+    fn visit_item_mod(&mut self, node: &'ast ItemMod) {
+        if is_cfg_test(&node.attrs) {
+            return;
+        }
+        visit::visit_item_mod(self, node);
+    }
+
+    fn visit_item_impl(&mut self, node: &'ast ItemImpl) {
+        if is_cfg_test(&node.attrs) {
+            return;
+        }
+        visit::visit_item_impl(self, node);
+    }
+
+    fn visit_item_fn(&mut self, node: &'ast ItemFn) {
+        if is_cfg_test(&node.attrs) {
+            return;
+        }
+        visit::visit_item_fn(self, node);
+    }
+
+    fn visit_expr_call(&mut self, node: &'ast ExprCall) {
+        if let Expr::Path(ref p) = *node.func {
+            let segs: Vec<String> = p
+                .path
+                .segments
+                .iter()
+                .map(|s| s.ident.to_string())
+                .collect();
+            if constructs_http_client(&segs, node.args.is_empty(), self.names_reqwest) {
+                self.violations += 1;
+            }
+        }
+        visit::visit_expr_call(self, node);
+    }
+}
+
+/// Whether a call to the path `segs` builds an HTTP client. A bare `Client::builder()` counts only
+/// with no arguments in a file that names `reqwest`, so a `kube` client or a pooled `hyper` client
+/// built with an executor does not.
+fn constructs_http_client(segs: &[String], no_args: bool, names_reqwest: bool) -> bool {
+    let names: Vec<&str> = segs.iter().map(String::as_str).collect();
+    match names.as_slice() {
+        ["reqwest", "get"] => true,
+        [.., "client", "conn", _, "Builder", "new"] => names.first() == Some(&"hyper"),
+        [.., "Client", "builder" | "new"] | [.., "ClientBuilder", "new"] => {
+            no_args && (names_reqwest || names.first() == Some(&"reqwest"))
+        }
+        _ => false,
+    }
+}
+
+/// Enforces that the daemon reads the home directory and `PATH` of its account once, in
+/// `yunta_sandbox::host_paths::HostPaths::from_process` called by a binary entry point, and
+/// passes the value down. A second lookup can disagree with the first, and a test cannot hand
+/// a temporary home to code that looks the real one up.
+///
+/// It counts, in the non-test source of the daemon-side crates outside the file that defines
+/// `HostPaths`: a call to a function named `host_home_dir`, any use of the `directories` crate,
+/// `env::home_dir`, and `env::var` or `env::var_os` of `HOME`, `PATH` or `USERPROFILE`. Reading
+/// any other variable stays allowed: a run passes the person's variables through on purpose.
+pub(super) fn home_lookup_outside_owner(root: &Path) -> Result<usize, String> {
+    let mut total = 0usize;
+    for krate in DAEMON_SIDE_CRATES {
+        let src = root.join("crates").join(krate).join("src");
+        for path in rs_files(&src) {
+            if is_test_source(&path) {
+                continue;
+            }
+            let rel_path = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if rel_path == HOST_PATHS_OWNER {
+                continue;
+            }
+            let text = read_corpus(&path)?;
+            let file = syn::parse_file(&text)
+                .map_err(|err| format!("cannot parse `{}` as Rust: {err}", path.display()))?;
+            let mut visitor = HomeLookupVisitor { violations: 0 };
+            visitor.visit_file(&file);
+            total += visitor.violations;
+        }
+    }
+    Ok(total)
+}
+
+/// The crates that run inside the daemon or a worker and so receive `HostPaths` instead of
+/// looking the account up; client-side crates keep their own lookup.
+const DAEMON_SIDE_CRATES: &[&str] = &[
+    "engine",
+    "providers",
+    "sandbox",
+    "exec",
+    "workspace",
+    "server",
+    "forge",
+    "store",
+    "worker",
+];
+
+/// The one file allowed to look the account's home and `PATH` up.
+const HOST_PATHS_OWNER: &str = "crates/sandbox/src/host_paths.rs";
+
+struct HomeLookupVisitor {
+    violations: usize,
+}
+
+impl<'ast> Visit<'ast> for HomeLookupVisitor {
+    fn visit_item_mod(&mut self, node: &'ast ItemMod) {
+        if is_cfg_test(&node.attrs) {
+            return;
+        }
+        visit::visit_item_mod(self, node);
+    }
+
+    fn visit_item_impl(&mut self, node: &'ast ItemImpl) {
+        if is_cfg_test(&node.attrs) {
+            return;
+        }
+        visit::visit_item_impl(self, node);
+    }
+
+    fn visit_item_fn(&mut self, node: &'ast ItemFn) {
+        if is_cfg_test(&node.attrs) {
+            return;
+        }
+        visit::visit_item_fn(self, node);
+    }
+
+    fn visit_item_use(&mut self, node: &'ast ItemUse) {
+        let root = match &node.tree {
+            UseTree::Path(p) => Some(&p.ident),
+            UseTree::Name(n) => Some(&n.ident),
+            UseTree::Rename(r) => Some(&r.ident),
+            UseTree::Glob(_) | UseTree::Group(_) => None,
+        };
+        if root.is_some_and(|ident| ident == "directories") {
+            self.violations += 1;
+        }
+    }
+
+    fn visit_expr_call(&mut self, node: &'ast ExprCall) {
+        if let Expr::Path(ref p) = *node.func {
+            let segs: Vec<String> = p
+                .path
+                .segments
+                .iter()
+                .map(|s| s.ident.to_string())
+                .collect();
+            let first_arg = node.args.first().and_then(|arg| match arg {
+                Expr::Lit(lit) => match &lit.lit {
+                    Lit::Str(s) => Some(s.value()),
+                    _ => None,
+                },
+                _ => None,
+            });
+            if looks_up_home(&segs, first_arg.as_deref()) {
+                self.violations += 1;
+            }
+        }
+        visit::visit_expr_call(self, node);
+    }
+}
+
+/// Whether a call to the path `segs` with the string literal `first_arg` looks up the account's
+/// home or `PATH`.
+fn looks_up_home(segs: &[String], first_arg: Option<&str>) -> bool {
+    let names: Vec<&str> = segs.iter().map(String::as_str).collect();
+    match names.as_slice() {
+        [.., "host_home_dir"] | [.., "env", "home_dir"] => true,
+        ["directories", ..] => true,
+        [.., "env", "var" | "var_os"] => {
+            matches!(first_arg, Some("HOME" | "PATH" | "USERPROFILE"))
+        }
+        _ => false,
+    }
 }
 
 /// Refuses `crates/tui` and `crates/desktop` naming internal engine/domain run-state
@@ -650,6 +895,90 @@ mod tests {
             ],
         );
         assert_eq!(command_new_outside_owner(root.path()).unwrap(), 5);
+    }
+
+    #[test]
+    fn planted_http_client_outside_owner_fires() {
+        let root = scratch_tree(
+            "http-owner",
+            &[
+                (
+                    "crates/engine/src/trust.rs",
+                    "pub fn b() -> reqwest::ClientBuilder { reqwest::Client::builder() }\n",
+                ),
+                (
+                    "crates/client/src/http.rs",
+                    "pub fn b() -> reqwest::ClientBuilder { reqwest::Client::builder() }\n",
+                ),
+                (
+                    "crates/sandbox/src/proxy.rs",
+                    "fn f() { let _ = hyper::client::conn::http1::Builder::new(); }\n",
+                ),
+                (
+                    "crates/engine/src/rag.rs",
+                    "use reqwest::Client;\nfn f() { let _ = Client::builder(); let _ = Client::new(); }\n",
+                ),
+                (
+                    "crates/store/src/s3.rs",
+                    "fn f() { let _ = reqwest::ClientBuilder::new(); let _ = reqwest::get(\"u\"); }\n",
+                ),
+                (
+                    "crates/server/src/gateway.rs",
+                    "fn f() { let _ = hyper::client::conn::http2::Builder::new(e); }\n",
+                ),
+                (
+                    "crates/engine/src/cluster.rs",
+                    "use kube::Client;\nfn f() { let _ = Client::try_default(); let _ = Client::new(s, ns); }\n",
+                ),
+                (
+                    "crates/worker/src/lib.rs",
+                    "use reqwest::Client;\n#[cfg(test)]\nmod tests { fn f() { let _ = super::Client::new(); } }\n",
+                ),
+                (
+                    "crates/forge/tests/github.rs",
+                    "fn f() { let _ = reqwest::Client::builder(); }\n",
+                ),
+            ],
+        );
+        assert_eq!(http_client_outside_owner(root.path()).unwrap(), 5);
+    }
+
+    #[test]
+    fn planted_home_lookup_outside_owner_fires() {
+        let root = scratch_tree(
+            "home-owner",
+            &[
+                (
+                    "crates/sandbox/src/host_paths.rs",
+                    "pub fn f() { let _ = directories::BaseDirs::new(); let _ = std::env::var(\"PATH\"); }\n",
+                ),
+                (
+                    "crates/engine/src/engine.rs",
+                    "use directories::BaseDirs;\nfn f() { let _ = std::env::var(\"HOME\"); let _ = host_home_dir(); }\n",
+                ),
+                (
+                    "crates/workspace/src/git.rs",
+                    "fn f() { let _ = env::var_os(\"PATH\"); let _ = std::env::home_dir(); }\n",
+                ),
+                (
+                    "crates/server/src/policy.rs",
+                    "fn f() { let _ = std::env::var(\"YUNTA_SIGNING_KEY\"); let _ = std::env::var(name); }\n",
+                ),
+                (
+                    "crates/providers/src/claude.rs",
+                    "#[cfg(test)]\nmod tests { fn f() { let _ = std::env::var(\"PATH\"); } }\n",
+                ),
+                (
+                    "crates/worker/tests/worker.rs",
+                    "fn f() { let _ = std::env::var(\"HOME\"); }\n",
+                ),
+                (
+                    "crates/cli/src/lib.rs",
+                    "fn f() { let _ = directories::BaseDirs::new(); }\n",
+                ),
+            ],
+        );
+        assert_eq!(home_lookup_outside_owner(root.path()).unwrap(), 5);
     }
 
     #[test]

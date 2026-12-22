@@ -246,6 +246,32 @@ impl Node {
         }
     }
 
+    /// Whether a visit of this node runs a provider session, so its runner's definition decides
+    /// how the visit launches.
+    pub fn runs_session(&self) -> bool {
+        matches!(self.kind, NodeKind::Agent(_) | NodeKind::Tasks(_))
+    }
+
+    /// The runners this node's sessions start from, before their fallbacks: each review seat's
+    /// runner, else the node's runner, else the workflow's default. Empty for a node that runs
+    /// no session or names no runner, which then takes the run's first runner.
+    pub fn session_runners(&self, defaults: &WorkflowDefaults) -> Vec<RunnerName> {
+        let named = match &self.kind {
+            NodeKind::Agent(agent) if agent.runners.len() > 1 => return agent.runners.clone(),
+            NodeKind::Agent(agent) => agent.runner.as_ref().or(agent.runners.first()),
+            NodeKind::Tasks(tasks) => tasks.runner.as_ref(),
+            NodeKind::Command(_)
+            | NodeKind::Gate(_)
+            | NodeKind::Call(_)
+            | NodeKind::PullRequest(_) => return Vec::new(),
+        };
+        named
+            .or(defaults.runner.as_ref())
+            .into_iter()
+            .cloned()
+            .collect()
+    }
+
     /// Returns whether this node is an invariant (`command` with `invariant: true`).
     pub fn is_invariant(&self) -> bool {
         matches!(&self.kind, NodeKind::Command(c) if c.invariant)

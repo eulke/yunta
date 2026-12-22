@@ -34,6 +34,7 @@ fn open(tmp: &TempDir) -> Dispatcher {
         Arc::new(InMemoryForge::new()),
         Arc::new(|| Timestamp::from_millis(TEST_CLOCK_MS)),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
     Dispatcher::new(Arc::new(engine), data.join("daemon.sock"), "admin".into()).unwrap()

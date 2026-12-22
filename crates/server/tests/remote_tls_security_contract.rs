@@ -34,7 +34,7 @@ use yunta_domain::policy::{verify_ed25519_raw, PolicyKeyPair};
 use yunta_engine::engine::{Clock, Engine};
 use yunta_forge::port::InMemoryForge;
 use yunta_protocol::error::ErrorCode;
-use yunta_protocol::methods::{Role, TokenCreateParams, TokenPurpose};
+use yunta_protocol::methods::{DecisionResolveResult, Role, TokenCreateParams, TokenPurpose};
 use yunta_protocol::rpc::{RpcId, RpcRequest};
 use yunta_server::auth::AuthContext;
 use yunta_server::dispatch::Dispatcher;
@@ -74,8 +74,18 @@ fn setup_dispatcher() -> (TempDir, Arc<Dispatcher>) {
     std::fs::create_dir_all(&person).unwrap();
 
     let forge = Arc::new(InMemoryForge::new());
-    let engine =
-        Arc::new(Engine::open(project, person, data.clone(), forge, fixed_clock(), true).unwrap());
+    let engine = Arc::new(
+        Engine::open(
+            project,
+            person,
+            data.clone(),
+            forge,
+            fixed_clock(),
+            true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
+        )
+        .unwrap(),
+    );
     let disp = Arc::new(Dispatcher::new(engine, data.join("daemon.sock"), "admin".into()).unwrap());
     (tmp, disp)
 }
@@ -466,6 +476,7 @@ async fn security_hardening_csprng_tokens_persistent_signing_key_and_bridge_rela
             Arc::new(InMemoryForge::new()),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp1.path().join("home")),
         )
         .unwrap(),
     );
@@ -664,13 +675,18 @@ async fn gateway_issues_rfc7515_eddsa_jwt_enforces_max_tokens_and_streams_sse_li
         }
     });
 
-    disp.gateway().configure(GatewayConfig {
-        enabled: true,
-        upstream_endpoint: upstream_addr.to_string(),
-        upstream_path: "/messages".into(),
-        provider_api_key: "sk-upstream-secret".into(),
-        provider_header: "x-api-key".into(),
-    });
+    disp.gateway()
+        .configure(
+            GatewayConfig {
+                enabled: true,
+                upstream_endpoint: upstream_addr.to_string(),
+                upstream_path: "/messages".into(),
+                provider_api_key: "sk-upstream-secret".into(),
+                provider_header: "x-api-key".into(),
+            },
+            &yunta_sandbox::ca_bundle::CaBundle::default(),
+        )
+        .unwrap();
 
     let srv = RemoteServer::bind(
         "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
@@ -863,7 +879,7 @@ fn seed_live_run(disp: &Arc<Dispatcher>, nonce: u128) -> String {
                 project: yunta_domain::id::ProjectId::example(),
                 workflow: yunta_domain::id::WorkflowName::parse("ship").unwrap(),
                 workflow_digest: yunta_domain::id::Digest::of_bytes(b"ship"),
-                config: Box::new(yunta_domain::config::Config::default()),
+                config: Box::default(),
                 base_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
                 inputs: std::collections::BTreeMap::new(),
                 given_gates: std::collections::BTreeMap::new(),
@@ -875,6 +891,8 @@ fn seed_live_run(disp: &Arc<Dispatcher>, nonce: u128) -> String {
                 merge_repair_item_id: None,
                 workflow_pack: None,
                 workflow_pack_digest: None,
+                project_config_blob: None,
+                remote_caller: false,
             },
         })
         .unwrap();
@@ -1013,13 +1031,18 @@ async fn gateway_hardening_chunked_json_cap_fail_closed_claims_concurrent_burst_
         }
     });
 
-    disp.gateway().configure(GatewayConfig {
-        enabled: true,
-        upstream_endpoint: upstream_addr.to_string(),
-        upstream_path: "/messages".into(),
-        provider_api_key: "sk-must-never-leak-on-redirect".into(),
-        provider_header: "x-api-key".into(),
-    });
+    disp.gateway()
+        .configure(
+            GatewayConfig {
+                enabled: true,
+                upstream_endpoint: upstream_addr.to_string(),
+                upstream_path: "/messages".into(),
+                provider_api_key: "sk-must-never-leak-on-redirect".into(),
+                provider_header: "x-api-key".into(),
+            },
+            &yunta_sandbox::ca_bundle::CaBundle::default(),
+        )
+        .unwrap();
 
     let srv = RemoteServer::bind(
         "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
@@ -1204,6 +1227,7 @@ async fn ws_topic_rbac_cookie_bearer_precedence_tls12_rejection_and_corrupted_ke
             Arc::new(InMemoryForge::new()),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap(),
     );
@@ -1529,13 +1553,18 @@ async fn gateway_sse_passthrough_normalizes_mixed_case_content_type_and_skips_gz
         }
     });
 
-    disp.gateway().configure(GatewayConfig {
-        enabled: true,
-        upstream_endpoint: upstream_addr.to_string(),
-        upstream_path: "/messages".into(),
-        provider_api_key: "sk-upstream-secret".into(),
-        provider_header: "x-api-key".into(),
-    });
+    disp.gateway()
+        .configure(
+            GatewayConfig {
+                enabled: true,
+                upstream_endpoint: upstream_addr.to_string(),
+                upstream_path: "/messages".into(),
+                provider_api_key: "sk-upstream-secret".into(),
+                provider_header: "x-api-key".into(),
+            },
+            &yunta_sandbox::ca_bundle::CaBundle::default(),
+        )
+        .unwrap();
 
     let srv = RemoteServer::bind(
         "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
@@ -1788,7 +1817,7 @@ async fn wss_client_tls13_mtls_receives_unified_push_empty_decisions_and_initiat
     .expect("decision.note must broadcast DecisionsChanged with updated note_count");
 
     // 3. Resolve the final open decision -> MUST broadcast `DecisionsChanged` with empty `decisions`!
-    let _: RunView = wss
+    let _: DecisionResolveResult = wss
         .call(
             "decision.resolve",
             &json!({
@@ -1961,7 +1990,7 @@ nodes:
         .await
         .unwrap();
 
-    let _: RunView = wss
+    let _: DecisionResolveResult = wss
         .call(
             "decision.resolve",
             &json!({
@@ -2103,4 +2132,317 @@ nodes:
     wss.close();
     assert!(wss.is_closed());
     srv2.stop().await;
+}
+
+/// The TLS error `err` carries, looked up through its source chain, including the inner error of
+/// an `io::Error`, whose `source` skips it.
+fn rustls_error_in<'a>(err: &'a (dyn std::error::Error + 'static)) -> Option<&'a rustls::Error> {
+    let mut current = Some(err);
+    while let Some(e) = current {
+        if let Some(tls) = e.downcast_ref::<rustls::Error>() {
+            return Some(tls);
+        }
+        if let Some(inner) = e
+            .downcast_ref::<std::io::Error>()
+            .and_then(std::io::Error::get_ref)
+        {
+            if let Some(tls) = rustls_error_in(inner) {
+                return Some(tls);
+            }
+        }
+        current = e.source();
+    }
+    None
+}
+
+/// The daemon's HTTP client constructor and the client-side processes' constructor each trust a
+/// server whose certificate chains to a private root exactly when that root is in their bundle,
+/// and otherwise refuse it as signed by an unknown issuer.
+#[tokio::test]
+async fn daemon_and_client_http_clients_trust_exactly_the_roots_of_their_bundle() {
+    let (_tmp, disp) = setup_dispatcher();
+    let pki = generate_test_pki();
+    let tls_srv = RemoteServer::bind_tls_pem(
+        "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
+        Arc::clone(&disp),
+        pki.server_cert_pem.as_bytes(),
+        pki.server_key_pem.as_bytes(),
+        None,
+    )
+    .await
+    .expect("bind TLS 1.3 server");
+    let url = format!("https://127.0.0.1:{}/healthz", tls_srv.local_addr().port());
+
+    let daemon_bundle =
+        yunta_sandbox::ca_bundle::CaBundle::from_pem(pki.ca_pem.as_bytes()).unwrap();
+    let client_bundle =
+        yunta_client::http::ClientCaBundle::from_pem(pki.ca_pem.as_bytes()).unwrap();
+    let constructors =
+        [
+            (
+                "daemon",
+                yunta_engine::trust::http_client_builder(&daemon_bundle).unwrap(),
+                yunta_engine::trust::http_client_builder(
+                    &yunta_sandbox::ca_bundle::CaBundle::default(),
+                )
+                .unwrap(),
+            ),
+            (
+                "client-side",
+                yunta_client::http::http_client_builder(&client_bundle).unwrap(),
+                yunta_client::http::http_client_builder(
+                    &yunta_client::http::ClientCaBundle::default(),
+                )
+                .unwrap(),
+            ),
+        ];
+    for (who, with_root, without_root) in constructors {
+        let resp = with_root
+            .build()
+            .unwrap()
+            .get(&url)
+            .send()
+            .await
+            .unwrap_or_else(|err| {
+                panic!("the {who} client trusting the root must connect: {err:?}")
+            });
+        assert!(resp.status().is_success(), "{who}: {}", resp.status());
+
+        let err = without_root
+            .build()
+            .unwrap()
+            .get(&url)
+            .send()
+            .await
+            .expect_err("a client without the root must refuse the server");
+        assert!(
+            matches!(
+                rustls_error_in(&err),
+                Some(rustls::Error::InvalidCertificate(
+                    rustls::CertificateError::UnknownIssuer
+                ))
+            ),
+            "the {who} client without the root must refuse an unknown issuer: {err:?}"
+        );
+    }
+    tls_srv.stop().await;
+}
+
+/// A TLS endpoint that speaks just enough of the PostgreSQL wire protocol to tell a refused
+/// certificate from an accepted one: it grants the TLS upgrade, finishes the handshake with the
+/// server certificate of `pki`, and answers the startup message with a fatal error whose message
+/// is `reached`.
+async fn postgres_tls_endpoint(pki: &TestPki, reached: &'static str) -> SocketAddr {
+    let certs: Vec<CertificateDer<'static>> =
+        CertificateDer::pem_slice_iter(pki.server_cert_pem.as_bytes())
+            .collect::<Result<_, _>>()
+            .unwrap();
+    let key =
+        rustls_pki_types::PrivateKeyDer::from_pem_slice(pki.server_key_pem.as_bytes()).unwrap();
+    let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(certs, key)
+    .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                // The client asks for TLS with an eight-byte request; `S` grants it.
+                let mut tls_request = [0u8; 8];
+                if tcp.read_exact(&mut tls_request).await.is_err()
+                    || tcp.write_all(b"S").await.is_err()
+                {
+                    return;
+                }
+                let Ok(mut stream) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                // The startup message: its length, itself included, then its body.
+                let mut len = [0u8; 4];
+                if stream.read_exact(&mut len).await.is_err() {
+                    return;
+                }
+                let mut body = vec![0u8; (u32::from_be_bytes(len) as usize).saturating_sub(4)];
+                if stream.read_exact(&mut body).await.is_err() {
+                    return;
+                }
+                let mut fields = Vec::new();
+                for (code, value) in [
+                    (b'S', "FATAL"),
+                    (b'V', "FATAL"),
+                    (b'C', "28000"),
+                    (b'M', reached),
+                ] {
+                    fields.push(code);
+                    fields.extend_from_slice(value.as_bytes());
+                    fields.push(0);
+                }
+                fields.push(0);
+                let mut error_response = vec![b'E'];
+                error_response.extend_from_slice(&(fields.len() as u32 + 4).to_be_bytes());
+                error_response.extend_from_slice(&fields);
+                // best-effort: the client may already have closed after reading the error.
+                let _ = stream.write_all(&error_response).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    addr
+}
+
+/// The PostgreSQL control store trusts a server whose certificate chains to a private root
+/// exactly when that root is among its extra roots: the roots the daemon hands it from
+/// `network.ca_bundle`.
+/// Reached by: `crates/store/src/postgres/mod.rs`, `crates/store/src/postgres/pubsub.rs`
+#[tokio::test]
+async fn the_postgres_store_trusts_exactly_the_roots_the_daemon_hands_it() {
+    let pki = generate_test_pki();
+    let addr = postgres_tls_endpoint(&pki, "the startup message arrived over TLS").await;
+    let bundle = yunta_sandbox::ca_bundle::CaBundle::from_pem(pki.ca_pem.as_bytes()).unwrap();
+    let connect = |extra_roots: Vec<Vec<u8>>| {
+        yunta_store::postgres::PostgresStore::connect_async(yunta_store::postgres::PostgresConfig {
+            dsn: format!(
+                "postgres://yunta@127.0.0.1:{}/yunta?sslmode=require",
+                addr.port()
+            ),
+            extra_roots,
+            ..Default::default()
+        })
+    };
+
+    let with_root = bundle
+        .extra_roots()
+        .iter()
+        .map(|der| der.as_ref().to_vec())
+        .collect();
+    let Err(past_tls) = connect(with_root).await else {
+        panic!("the endpoint refuses every login");
+    };
+    assert!(
+        past_tls
+            .to_string()
+            .contains("the startup message arrived over TLS"),
+        "a store that trusts the root must finish the handshake and reach the server: {past_tls}"
+    );
+
+    let Err(refused) = connect(Vec::new()).await else {
+        panic!("the endpoint refuses every login");
+    };
+    assert!(
+        refused.to_string().contains("UnknownIssuer"),
+        "a store without the root must refuse the certificate as signed by an unknown issuer: {refused}"
+    );
+}
+
+/// The daemon's bundle is the roots its trusted layers name, or the refusal that explains why
+/// they give none. It never falls back to the system's roots alone while a layer that could add
+/// a root does not parse or names a bundle that does not load.
+/// Reached by: `crates/engine/src/trust.rs`, `crates/engine/src/engine.rs`
+#[tokio::test]
+async fn the_daemon_bundle_is_the_roots_of_its_layers_or_the_refusal_that_explains_their_absence() {
+    let tmp = TempDir::new().unwrap();
+    let data = tmp.path().join("data");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&repo).unwrap();
+    let org_layer = data.join("org-config.yaml");
+    let host_paths = yunta_testkit::host::host_paths(tmp.path().join("home"));
+    let load =
+        |remote| yunta_engine::trust::DaemonCaBundle::load(&host_paths, &data, None, &repo, remote);
+
+    let no_bundle = load(false).await;
+    assert!(!no_bundle.bundle().unwrap().has_extra_roots());
+    assert_eq!(no_bundle.view(false), Default::default());
+
+    let root = tmp.path().join("corp-root.pem");
+    std::fs::write(&root, generate_test_pki().ca_pem).unwrap();
+    std::fs::write(
+        &org_layer,
+        format!("version: 1\nnetwork:\n  ca_bundle: {root:?}\n"),
+    )
+    .unwrap();
+    let with_root = load(false).await;
+    assert_eq!(with_root.bundle().unwrap().extra_roots().len(), 1);
+    // The test machine's system root holds no roots file: a launch's staged file holds the
+    // bundle alone, and `daemon.status` says so.
+    let trust = with_root.view(false);
+    assert!(
+        trust.missing.is_none() && trust.bundle_without_system_roots,
+        "{trust:?}"
+    );
+    // A roots file under the machine's system root is the one staging reads: no note.
+    let system_roots = host_paths.system_root.join("etc/ssl/cert.pem");
+    std::fs::create_dir_all(system_roots.parent().unwrap()).unwrap();
+    std::fs::write(&system_roots, generate_test_pki().ca_pem).unwrap();
+    assert_eq!(load(false).await.view(false), Default::default());
+
+    // A layer that does not parse may hold the bundle: the daemon trusts nothing in its place.
+    std::fs::write(&org_layer, "version: 1\nnetwork: [\n").unwrap();
+    let broken_layer = load(false).await.bundle().unwrap_err();
+    assert_eq!(broken_layer.rule.as_deref(), Some("config_invalid"));
+    assert!(
+        broken_layer.fix.contains("org-config.yaml")
+            && broken_layer.fix.contains("yunta daemon restart"),
+        "{}",
+        broken_layer.fix
+    );
+    // A daemon that serves remote callers tells them no path of its configuration, and keeps
+    // the path for its own log.
+    let served_remotely = load(true).await;
+    let told = served_remotely.bundle().unwrap_err();
+    assert_eq!(told.rule.as_deref(), Some("config_invalid"));
+    assert!(!told.fix.contains("org-config.yaml"), "{}", told.fix);
+    assert!(served_remotely
+        .start_error()
+        .is_some_and(|cause| cause.fix.contains("org-config.yaml")));
+    // `daemon.status` names the cause, with the path for a local reader only.
+    let missing = load(false).await.view(false).missing.unwrap();
+    assert_eq!(missing.code, "config_invalid");
+    assert!(missing.message.contains("org-config.yaml"), "{missing:?}");
+    assert!(
+        missing.fix.ends_with(", then run `yunta daemon restart`"),
+        "{missing:?}"
+    );
+    let missing_remote = load(false).await.view(true).missing.unwrap();
+    assert!(
+        !missing_remote.message.contains("org-config.yaml"),
+        "{missing_remote:?}"
+    );
+    assert!(
+        !missing_remote.fix.contains("org-config.yaml"),
+        "{missing_remote:?}"
+    );
+
+    let not_a_bundle = tmp.path().join("not-a-bundle.pem");
+    std::fs::write(&not_a_bundle, "not a certificate\n").unwrap();
+    std::fs::write(
+        &org_layer,
+        format!("version: 1\nnetwork:\n  ca_bundle: {not_a_bundle:?}\n"),
+    )
+    .unwrap();
+    let bad_bundle = load(false).await.bundle().unwrap_err();
+    assert_eq!(
+        bad_bundle.rule.as_deref(),
+        Some("network_ca_bundle_invalid")
+    );
+    assert_eq!(
+        load(false)
+            .await
+            .view(false)
+            .missing
+            .map(|missing| missing.code),
+        Some("network_ca_bundle_invalid".to_string())
+    );
+    assert!(
+        bad_bundle.fix.contains("yunta daemon restart"),
+        "{}",
+        bad_bundle.fix
+    );
 }

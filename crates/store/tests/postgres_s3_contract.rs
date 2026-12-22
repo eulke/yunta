@@ -67,6 +67,8 @@ fn run_created_event(run: &RunId) -> Event {
             merge_repair_item_id: None,
             workflow_pack: None,
             workflow_pack_digest: None,
+            project_config_blob: None,
+            remote_caller: false,
         },
     }
 }
@@ -91,6 +93,102 @@ fn commit_event(run: &RunId, seq: u64, sha: &str) -> Event {
             ),
         },
     }
+}
+
+/// A stored event whose body this binary does not decode is read as written and keeps its run
+/// from being driven: `events_for_run` gives its kind and its whole payload under
+/// `EventBody::Unknown`, the events before and after it read as they were written, the fold
+/// keeps what they say and marks the run, and the scheduler gives no step for the marked run. A
+/// `session_opened` that names no `launch`, as an earlier release wrote it, is such an event.
+///
+/// Reached by: `crates/domain/src/event.rs`, `crates/domain/src/fold.rs`, `crates/domain/src/scheduler.rs`
+#[test]
+fn a_stored_event_this_binary_does_not_decode_is_kept_as_written_and_never_driven() {
+    use yunta_domain::check::{check_workflow, CheckContext};
+    use yunta_domain::config::Config;
+    use yunta_domain::fold::{fold, RunState};
+    use yunta_domain::scheduler::next;
+    use yunta_domain::workflow::parse_workflow;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("yunta.db");
+    let run = RunId::example();
+    let created = run_created_event(&run);
+    let earlier_session_opened = serde_json::json!({
+        "kind": "session_opened",
+        "session": "01J00000000000000000000011",
+        "node": "fix",
+        "visit": 1,
+        "provider": "claude",
+        "model": "claude-sonnet-4-6",
+        "resume_handle": null
+    });
+    let committed = commit_event(&run, 3, "def5678");
+    SqliteStore::open(&db_path)
+        .unwrap()
+        .append(&created)
+        .unwrap();
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        for (seq, kind, body) in [
+            (2i64, "session_opened", earlier_session_opened.to_string()),
+            (
+                3i64,
+                committed.body.kind_name(),
+                serde_json::to_string(&committed.body).unwrap(),
+            ),
+        ] {
+            conn.execute(
+                "INSERT INTO events (run_id, seq, at_ms, kind, actor_json, body_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                rusqlite::params![
+                    run.as_str(),
+                    seq,
+                    committed.at.as_millis(),
+                    kind,
+                    serde_json::to_string(&committed.actor).unwrap(),
+                    body,
+                ],
+            )
+            .unwrap();
+        }
+    }
+
+    let events = SqliteStore::open(&db_path)
+        .unwrap()
+        .events_for_run(&run)
+        .unwrap();
+    assert_eq!(events.len(), 3, "{events:#?}");
+    assert_eq!(events[0], created);
+    assert_eq!(
+        events[1].body,
+        EventBody::Unknown {
+            original_kind: "session_opened".to_string(),
+            payload: earlier_session_opened,
+        }
+    );
+    assert_eq!(events[2], committed);
+
+    let workflow = parse_workflow(
+        "version: 1\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  step:\n    kind: command\n    script: \"true\"\n",
+    )
+    .unwrap();
+    let plan = check_workflow(workflow, &Config::default(), &CheckContext::default()).unwrap();
+    let ready = fold(RunState::default(), &events[0]);
+    assert!(!ready.has_unknown_event);
+    assert!(
+        !next(&ready, &plan).is_empty(),
+        "the run is driven before it holds the event"
+    );
+    let marked = events[1..].iter().fold(ready.clone(), fold);
+    assert!(marked.has_unknown_event);
+    assert_eq!(marked.workflow, ready.workflow);
+    assert_eq!(marked.status, ready.status);
+    assert_eq!(marked.head_commit, "def5678");
+    assert!(
+        next(&marked, &plan).is_empty(),
+        "a run that holds the event is never driven"
+    );
 }
 
 #[test]
@@ -627,6 +725,7 @@ fn check_run_admission(store: &yunta_store::backend::ControlStore) {
                         EventBody::GrantRecorded {
                             cap: yunta_domain::event::CapKind::Tokens,
                             amount: 1,
+                            node: None,
                         },
                     ),
                     (
@@ -869,15 +968,18 @@ async fn s3_real_sigv4_crud_list_and_presigned_put_get_roundtrip() {
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "minioadmin".to_string());
 
-    let s3 = S3BlobStore::new(S3Config {
-        endpoint,
-        bucket,
-        region: "us-east-1".to_string(),
-        access_key,
-        secret_key,
-        session_token: None,
-        force_path_style: true,
-    })
+    let s3 = S3BlobStore::new(
+        S3Config {
+            endpoint,
+            bucket,
+            region: "us-east-1".to_string(),
+            access_key,
+            secret_key,
+            session_token: None,
+            force_path_style: true,
+        },
+        reqwest::Client::builder(),
+    )
     .expect("construct S3BlobStore");
     s3.ensure_bucket_exists_async()
         .await
@@ -1530,6 +1632,88 @@ fn postgres_competing_turns_survive_restart() {
         })
         .unwrap()
     });
+}
+
+/// A run counts as confined while every session it opens records a launch inside an OS sandbox,
+/// whichever backend it recorded and whatever machine reads it; one session launched outside it
+/// takes the run out of `confined_runs`, also after a rebuild.
+/// Reached by: `crates/store/src/sqlite.rs`, `crates/store/src/postgres/mod.rs`
+fn confined_runs_follow_the_launch_record(store: &yunta_store::backend::ControlStore) {
+    use yunta_domain::id::{ProviderId, SessionId};
+    use yunta_domain::launch::{SandboxBackend, SessionLaunch};
+
+    let opened = |run: &RunId, seq: u64, n: u128, sandbox: SandboxBackend| Event {
+        run: run.clone(),
+        seq: Seq::new(seq).unwrap(),
+        at: Timestamp::from_millis(1_700_000_000_000 + i64::try_from(seq).unwrap()),
+        actor: Actor::engine(),
+        body: EventBody::SessionOpened {
+            session: SessionId::from_parts(1_700_000_000_000, n),
+            task: None,
+            node: NodePath::parse("implement").unwrap(),
+            visit: 1,
+            provider: ProviderId::parse("claude").unwrap(),
+            model: "sonnet".into(),
+            resume_handle: None,
+            requested_model: None,
+            review_role: None,
+            runner_name: None,
+            launch: SessionLaunch {
+                sandbox,
+                ..SessionLaunch::example()
+            },
+        },
+    };
+    let confined = RunId::from_parts(1_700_000_200_000, 1);
+    let mixed = RunId::from_parts(1_700_000_200_000, 2);
+    let elsewhere = RunId::from_parts(1_700_000_200_000, 3);
+    for event in [
+        run_created_event(&confined),
+        opened(&confined, 2, 1, SandboxBackend::Seatbelt),
+        opened(&confined, 3, 2, SandboxBackend::Seatbelt),
+        run_created_event(&mixed),
+        opened(&mixed, 2, 3, SandboxBackend::Seatbelt),
+        opened(&mixed, 3, 4, SandboxBackend::External),
+        opened(&mixed, 4, 5, SandboxBackend::Seatbelt),
+        run_created_event(&elsewhere),
+        opened(&elsewhere, 2, 6, SandboxBackend::Bubblewrap),
+    ] {
+        store.append(&event).unwrap();
+    }
+    let confined_runs = || {
+        store
+            .compute_metrics_summary_for_project_since(None, None)
+            .unwrap()
+            .harness_health
+            .unwrap()
+            .confined_runs
+    };
+    assert_eq!(confined_runs(), 2);
+    store.rebuild_projections().unwrap();
+    assert_eq!(confined_runs(), 2);
+}
+
+#[test]
+fn sqlite_confined_runs_follow_the_launch_record() {
+    let tmp = tempfile::tempdir().unwrap();
+    confined_runs_follow_the_launch_record(
+        &yunta_store::backend::ControlStore::open_sqlite(tmp.path().join("confined.db")).unwrap(),
+    );
+}
+
+#[test]
+fn postgres_confined_runs_follow_the_launch_record() {
+    let Some(dsn) = require_or_skip_env("YUNTA_TEST_POSTGRES_URL") else {
+        return;
+    };
+    confined_runs_follow_the_launch_record(
+        &yunta_store::backend::ControlStore::connect_postgres(PostgresConfig {
+            dsn,
+            schema: unique_test_schema("confined"),
+            ..PostgresConfig::default()
+        })
+        .unwrap(),
+    );
 }
 
 fn gateway_reservations(open: impl Fn() -> yunta_store::backend::ControlStore) {

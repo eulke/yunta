@@ -11,16 +11,17 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ActiveProjectProvider } from "../../lib/project";
 import { yuntaClient } from "../../protocol/client";
-import type {
-  InitializeResult,
-  WorkItem,
-  WorkSubmitParams,
-  Workspace,
+import {
+  type InitializeResult,
+  PROTOCOL_VERSION,
+  type WorkItem,
+  type WorkSubmitParams,
+  type Workspace,
 } from "../../protocol/generated";
 import { WorkItems } from "./WorkItems";
 
 const RUNNER_INIT: InitializeResult = {
-  protocol_version: 1,
+  protocol_version: PROTOCOL_VERSION,
   server_version: "0.1.0",
   capabilities: ["web"],
   role: "runner",
@@ -28,7 +29,7 @@ const RUNNER_INIT: InitializeResult = {
 };
 
 const VIEWER_INIT: InitializeResult = {
-  protocol_version: 1,
+  protocol_version: PROTOCOL_VERSION,
   server_version: "0.1.0",
   capabilities: ["web"],
   role: "viewer",
@@ -89,10 +90,11 @@ function renderItems(items: WorkItem[], failFirst = false) {
     if (method === "work.submit" || method === "work.respond") return item as never;
     if (method === "run.preflight")
       return {
+        mode: "readiness",
         workflow: "release",
         ok: true,
         base_sha: "abc",
-        errors: [],
+        issues: [],
         warnings: [],
         target: {
           workspace: "shop",
@@ -1053,10 +1055,11 @@ describe("Work items", () => {
       }
       if (method === "run.preflight") {
         return {
+          mode: "readiness",
           workflow: "release",
           ok: true,
           base_sha: "abc",
-          errors: [],
+          issues: [],
           warnings: [],
           target: {
             workspace: "shop",

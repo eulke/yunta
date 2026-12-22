@@ -1,4 +1,12 @@
-import type { Part, Passage, RunStatus, RunView, StopReason } from "../protocol/generated";
+import type {
+  DecisionMenuEntry,
+  Part,
+  Passage,
+  RunnerChangeView,
+  RunStatus,
+  RunView,
+  StopReason,
+} from "../protocol/generated";
 
 const CROCKFORD_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
@@ -15,11 +23,33 @@ export function decodeUlidTimestampMs(id: string): number | null {
   return Number.isFinite(ts) && ts > 0 ? ts : null;
 }
 
-/** Converts a machine option id (`changes_requested`) to a readable sentence-case label. */
-export function formatOptionLabel(optionId: string): string {
-  const spaced = optionId.replaceAll(/[_-]+/g, " ").trim();
-  if (!spaced) return optionId;
+/**
+ * The words an option reads as: the engine's `label` as given when the view carries one, else
+ * its id in sentence case (`changes_requested` reads `Changes requested`).
+ */
+export function formatOptionLabel(entry: Pick<DecisionMenuEntry, "option" | "label">): string {
+  if (entry.label) return entry.label;
+  const spaced = entry.option.replaceAll(/[_-]+/g, " ").trim();
+  if (!spaced) return entry.option;
   return spaced.charAt(0).toUpperCase() + spaced.slice(1);
+}
+
+/**
+ * The words the option a decision recorded reads as: the label its menu entry gives, else the id
+ * as recorded. Not `formatOptionLabel`, whose sentence-case fallback names an option still to choose.
+ */
+export function formatRecordedOption(menu: readonly DecisionMenuEntry[], option: string): string {
+  return menu.find((entry) => entry.option === option)?.label || option;
+}
+
+/** One runner a `rebind` would apply: `runners.builder  claude / opus -> codex / gpt-5.3-codex`. */
+export function formatRunnerChange(change: RunnerChangeView): string {
+  return `runners.${change.runner}  ${change.from ?? "(not in this run)"} -> ${change.to}`;
+}
+
+/** One runner a `rebind` applied, as the engine's answer names it. */
+export function formatAppliedRunner(change: RunnerChangeView): string {
+  return `applied ${formatRunnerChange(change)}`;
 }
 
 export function shortRunId(runId: string): string {
@@ -128,10 +158,6 @@ export function formatStopReason(reason: StopReason | null | undefined): string 
       return `Hit ${reason.cap} cap`;
     case "provider_limit":
       return `Provider rate limit until ${new Date(reason.come_back_at).toLocaleTimeString()}`;
-    case "quota_exhausted":
-      return "Provider quota exhausted";
-    case "authentication":
-      return "Provider authentication required";
     case "engine_fault":
       return `Engine fault (${reason.fault_id})`;
   }

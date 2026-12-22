@@ -1,16 +1,19 @@
 //! Deterministic TypeScript 7 protocol SDK generator (`cargo xtask sdk [--check]`).
 //!
-//! Reads `crates/protocol/schemas/methods.json` and [`yunta_protocol::error::ErrorCode`]
-//! to emit `web/src/protocol/generated.ts` strictly compatible with TypeScript 7
-//! (`strict`, `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`) and Biome.
+//! Reads `crates/protocol/schemas/methods.json`, [`yunta_protocol::error::ErrorCode`],
+//! [`yunta_domain::event::CapKind`] and [`PreflightMode::status`] to emit
+//! `web/src/protocol/generated.ts` strictly compatible with TypeScript 7 (`strict`,
+//! `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`) and Biome.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
 use serde_json::{Map, Value};
+use yunta_domain::event::CapKind;
 use yunta_protocol::error::ErrorCode;
-use yunta_protocol::methods::MethodsDocument;
+use yunta_protocol::methods::{MethodsDocument, PreflightMode};
+use yunta_protocol::views::PreflightReport;
 
 use crate::{workspace_root, Mode};
 
@@ -205,6 +208,51 @@ pub(crate) fn generate_typescript_sdk(doc: &MethodsDocument) -> Result<String, S
     );
 
     out.push_str("export const SUBSCRIPTION_EVENT_METHOD = \"subscription.event\" as const;\n\n");
+
+    // Emit every cap and the caps that are the run's alone from `CapKind`, so a screen that
+    // offers a grant lists what the engine accepts and asks for a node only where one can rise.
+    out.push_str("export const CAP_KINDS = [\n");
+    for cap in CapKind::ALL {
+        out.push_str(&format!("  \"{cap}\",\n"));
+    }
+    out.push_str("] as const satisfies readonly CapKind[];\n\n");
+    out.push_str("/** Caps that are the run's alone: a grant of one names no node. */\n");
+    out.push_str("export const RUN_ONLY_CAP_KINDS = [\n");
+    for cap in CapKind::ALL.into_iter().filter(|cap| cap.belongs_to_run()) {
+        out.push_str(&format!("  \"{cap}\",\n"));
+    }
+    out.push_str("] as const satisfies readonly CapKind[];\n\n");
+
+    // Emit the words a person reads as a preflight report's status from the mode's own
+    // function, so the web paints what every Rust screen paints.
+    out.push_str(
+        "/** What a person reads as a preflight report's status, by its mode and whether it is ok. */\n",
+    );
+    out.push_str("export const PREFLIGHT_STATUS = {\n");
+    for mode in PreflightMode::ALL {
+        let name = serde_json::to_value(mode)
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_string))
+            .ok_or_else(|| "a preflight mode serializes to no wire name".to_string())?;
+        out.push_str(&format!(
+            "  {name}: {{ ok: \"{}\", blocked: \"{}\" }},\n",
+            mode.status(true),
+            mode.status(false)
+        ));
+    }
+    out.push_str(
+        "} as const satisfies Record<PreflightMode, { ok: string; blocked: string }>;\n\n",
+    );
+
+    // Emit the rule a refused start carries from the report's own constant, so the web
+    // recognizes the refusal the daemon builds.
+    out.push_str(
+        "/** The rule of the error a start is refused with, whose data is the launch preflight report. */\n",
+    );
+    out.push_str(&format!(
+        "export const PREFLIGHT_REFUSAL_RULE = \"{}\";\n\n",
+        PreflightReport::REFUSAL_RULE
+    ));
 
     // Emit every collected named schema type in deterministic alphabetical order.
     for (name, schema) in &named_defs {
@@ -563,6 +611,55 @@ mod tests {
                 method.name()
             );
         }
+        let caps = |name: &str| -> Vec<String> {
+            let start = a
+                .find(&format!("export const {name} = [\n"))
+                .unwrap_or_else(|| panic!("{name} missing"));
+            let body = &a[start..];
+            let end = body.find("] as const").unwrap();
+            body[..end]
+                .lines()
+                .skip(1)
+                .map(|line| {
+                    line.trim()
+                        .trim_end_matches(',')
+                        .trim_matches('"')
+                        .to_string()
+                })
+                .collect()
+        };
+        let every: Vec<String> = CapKind::ALL.iter().map(ToString::to_string).collect();
+        assert_eq!(caps("CAP_KINDS"), every, "a screen offers every cap");
+        let run_only: Vec<String> = CapKind::ALL
+            .iter()
+            .filter(|cap| cap.belongs_to_run())
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            caps("RUN_ONLY_CAP_KINDS"),
+            run_only,
+            "a node's field is absent only for the caps that are the run's alone"
+        );
+        for mode in PreflightMode::ALL {
+            let name = serde_json::to_value(mode).unwrap();
+            let line = format!(
+                "  {}: {{ ok: \"{}\", blocked: \"{}\" }},",
+                name.as_str().unwrap(),
+                mode.status(true),
+                mode.status(false)
+            );
+            assert!(
+                a.contains(&line),
+                "the web reads the status words the report gives: {line}"
+            );
+        }
+        assert!(
+            a.contains(&format!(
+                "export const PREFLIGHT_REFUSAL_RULE = \"{}\";",
+                PreflightReport::REFUSAL_RULE
+            )),
+            "the web recognizes a refused start by the rule the report gives"
+        );
         assert!(a.contains("export type ConfigGetResult ="));
         assert!(a.contains("export type SubscriptionEvent ="));
         for kind in [

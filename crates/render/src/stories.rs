@@ -4,18 +4,19 @@
 use std::collections::BTreeMap;
 
 use surco_core::Document;
+use yunta_domain::config::ConfigScope;
 use yunta_domain::document::{
     FindingSeverity, Part, Passage, PlanChoice, TaskChange, TaskCriterion, TaskItem, TasksDocument,
     TokenTotals,
 };
 use yunta_domain::event::{DecisionKind, RunStatus};
-use yunta_domain::id::{CommandName, DecisionId, NodePath, OptionId, RunId, TaskId};
+use yunta_domain::id::{CommandName, DecisionId, NodePath, OptionId, RunId, RunnerName, TaskId};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::views::{
-    BaseCriterionView, DaemonStatusView, DecisionMenuEntry, DecisionView, DocumentDelivererView,
-    FindingView, GraphEdgeView, GraphNodeView, NodeRouteView, NoteDestination, NoteState, NoteView,
-    RouteView, RunView, StatsView, UsageView, WorkflowCheckView, WorkflowDiagnosticView,
-    WorkflowGraphView,
+    BaseCriterionView, ConfigDriftView, DaemonStatusView, DecisionMenuEntry, DecisionView,
+    DocumentDelivererView, FindingView, GraphEdgeView, GraphNodeView, NodeRouteView,
+    NoteDestination, NoteState, NoteView, RouteView, RunView, RunnerChangeView, StatsView,
+    UsageView, WorkflowCheckView, WorkflowDiagnosticView, WorkflowGraphView,
 };
 
 use crate::plan::render_decision;
@@ -23,6 +24,53 @@ use crate::views::{
     render_daemon_status, render_error, render_run_list, render_run_status, render_stats,
     render_workflow_check, render_workflow_graph,
 };
+
+/// A failure decision whose runner's account refused the session after the person changed the
+/// runner in the project file: the drift and the three options a screen paints.
+#[must_use]
+pub fn sample_rebind_decision() -> DecisionView {
+    let entry = |id: &str, label: Option<&str>| DecisionMenuEntry {
+        option: OptionId::parse(id).unwrap_or_else(|_| OptionId::example()),
+        offered: true,
+        not_offered_reason: None,
+        to_node: None,
+        next_round: None,
+        max_rounds: None,
+        next_nodes: Vec::new(),
+        next_task_count: None,
+        settles_findings: BTreeMap::new(),
+        note_routing: Vec::new(),
+        recommended: false,
+        label: label.map(str::to_string),
+        grant: None,
+    };
+    let mut view = sample_plan_review_decision();
+    view.kind = DecisionKind::Failure;
+    view.node = NodePath::parse("builder").unwrap_or_else(|_| NodePath::example());
+    view.question = "builder failed: the provider account's quota is exhausted".into();
+    view.menu = vec![
+        entry("retry", Some(yunta_domain::drift::RETRY_AS_IT_WAS_LABEL)),
+        entry("rebind", Some(yunta_domain::drift::REBIND_LABEL)),
+        entry("stop", None),
+    ];
+    view.recommendation = None;
+    view.plan = None;
+    view.document_deliverers = BTreeMap::new();
+    view.base_criteria = Vec::new();
+    view.proof_files = BTreeMap::new();
+    view.findings = Vec::new();
+    view.notes = Vec::new();
+    view.config_drift = Some(ConfigDriftView {
+        heading: yunta_domain::drift::heading(Some(ConfigScope::Project)),
+        runners: vec![RunnerChangeView {
+            runner: RunnerName::parse("builder").unwrap_or_else(|_| RunnerName::example()),
+            from: Some("claude / opus".into()),
+            to: "antigravity / gemini-4-neon".into(),
+        }],
+        kept: yunta_domain::drift::kept(&["commands".into(), "guards".into()], true),
+    });
+    view
+}
 
 /// One named visual story holding a complete Surco [`Document`].
 #[derive(Debug, Clone)]
@@ -153,6 +201,8 @@ fn verifies_total() {
                     builder_cannot_edit_proof: false,
                 }],
                 recommended: true,
+                label: None,
+                grant: None,
             },
             DecisionMenuEntry {
                 option: adjust_opt,
@@ -166,6 +216,8 @@ fn verifies_total() {
                 settles_findings: BTreeMap::new(),
                 note_routing: Vec::new(),
                 recommended: false,
+                label: None,
+                grant: None,
             },
         ],
         recommendation: Some(yunta_protocol::views::RecommendationView {
@@ -230,6 +282,8 @@ fn verifies_total() {
         resolved_option: None,
         resolved_text: None,
         operation_inputs: BTreeMap::new(),
+        launch_issues: Vec::new(),
+        config_drift: None,
     }
 }
 
@@ -337,6 +391,10 @@ pub fn all_stories() -> Vec<Story> {
             doc: render_decision(&sample_plan_review_decision()),
         },
         Story {
+            name: "page/rebind-decision",
+            doc: render_decision(&sample_rebind_decision()),
+        },
+        Story {
             name: "page/workflow-check",
             doc: render_workflow_check(&WorkflowCheckView {
                 ok: false,
@@ -387,6 +445,9 @@ pub fn all_stories() -> Vec<Story> {
                 active_clients: 1,
                 failed_deliveries: 0,
                 maintenance_reason: None,
+                warnings: Vec::new(),
+                trust: Default::default(),
+                notices: Vec::new(),
             }),
         },
         Story {

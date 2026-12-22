@@ -31,22 +31,25 @@ use yunta_domain::ingestion::{
 use yunta_domain::initiative::{
     InitiativeSpec, InitiativeStageSpec, StageWaitFor, UpstreamNoChangesPolicy,
 };
+use yunta_domain::launch::NetworkCeilingIssue;
 use yunta_domain::learning::{LearningSignal, LearningSignalKind};
 use yunta_domain::metrics::ActorAttributionCeiling;
 use yunta_domain::policy::{ExecutionMode, NetworkCeiling, OrgPolicy};
 use yunta_domain::workflow::NetworkSpec;
 use yunta_engine::engine::Engine;
-use yunta_engine::exec_loop::confinement::bind_session_proxy_with_policy_and_extra_private;
+use yunta_engine::exec_loop::confinement::{
+    bind_session_proxy_with_policy_and_extra_private, ProxyBindError,
+};
 use yunta_forge::port::{ForgeFactory, ForgePort, InMemoryForge};
-use yunta_protocol::error::ErrorCode;
+use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
-    BlobPresignGetParams, BlobPresignPutParams, DecisionResolveParams, DelegatedActor,
-    IngestionSubmitParams, MergeQueueEnqueueParams, Method, Role, RunRequest, TokenCreateParams,
-    TokenPurpose, WorkerClaimParams, WorkerControlStreamParams, WorkerHeartbeatParams,
-    WorkerRegisterParams, WorkerReleaseParams, WorkerVoiceStreamParams,
+    BlobPresignGetParams, BlobPresignPutParams, DecisionResolveParams, DecisionResolveResult,
+    DelegatedActor, IngestionSubmitParams, MergeQueueEnqueueParams, Method, Role, RunRequest,
+    TokenCreateParams, TokenPurpose, WorkerClaimParams, WorkerControlStreamParams,
+    WorkerHeartbeatParams, WorkerRegisterParams, WorkerReleaseParams, WorkerVoiceStreamParams,
 };
 use yunta_protocol::rpc::{RpcId, RpcRequest};
-use yunta_protocol::views::{RunView, VoiceMessage};
+use yunta_protocol::views::{PreflightReport, RunView, VoiceMessage};
 use yunta_providers::declaration::ProviderDeclaration;
 use yunta_server::auth::AuthContext;
 use yunta_server::dispatch::Dispatcher;
@@ -101,6 +104,12 @@ impl ForgeFactory for MemoryForgeFactory {
     }
 }
 
+/// Whether a refused `run.start` carries a launch report with an issue under `rule`.
+fn refused_by(err: &ProtocolError, rule: &str) -> bool {
+    PreflightReport::of_refusal(err)
+        .is_some_and(|report| report.issues.iter().any(|issue| issue.kind.rule() == rule))
+}
+
 fn fixed_clock() -> Arc<dyn Fn() -> Timestamp + Send + Sync> {
     Arc::new(|| Timestamp::from_millis(1_740_000_000_000))
 }
@@ -113,7 +122,11 @@ fn init_git_repo(dir: &Path, config_yaml: &str, workflows: &[(&str, &str)]) {
     }
     std::fs::write(dir.join("README.md"), "# repo\n").unwrap();
     let scratch = tempfile::tempdir().unwrap();
-    let git = HermeticGit::new(scratch.path().to_path_buf()).unwrap();
+    let git = HermeticGit::new(
+        scratch.path().to_path_buf(),
+        &yunta_testkit::host::path_var(),
+    )
+    .unwrap();
     git.run(dir, &["init", "-b", "main"]).unwrap();
     git.commit_all(dir, "initial").unwrap();
 }
@@ -160,6 +173,7 @@ fn build_engine(root: &Path, person: &Path, data: &Path) -> Arc<Engine> {
             Arc::new(InMemoryForge::new()),
             fixed_clock(),
             false,
+            yunta_testkit::host::host_paths(data.with_file_name("home")),
         )
         .unwrap(),
     );
@@ -225,18 +239,18 @@ async fn hostile_repo_config_and_remote_config_isolation_contract() {
     .unwrap();
     let resolved = resolve_layers(&[machine_layer, person_layer, project_layer.clone()]);
     assert_eq!(
-        resolved.env_pass,
+        resolved.host.env_pass,
         vec!["RUST_LOG".to_string()],
         "lower layers must monotonically narrow env.pass without widening"
     );
     assert_eq!(
-        resolved.upstream_proxy.as_deref(),
+        resolved.host.upstream_proxy.as_deref(),
         Some("http://corp-proxy.internal:8080"),
         "lower layers must not override higher-precedence network.upstream_proxy"
     );
     let project_only_resolved = resolve_layers(&[project_layer]);
     assert!(
-        project_only_resolved.env_pass.is_empty(),
+        project_only_resolved.host.env_pass.is_empty(),
         "project layer alone must never establish a fresh env.pass allowlist"
     );
 
@@ -709,7 +723,7 @@ async fn multi_tenant_project_scope_rpcs_and_subscriptions_contract() {
         ("run.delete", json!({ "run_id": run_b.id })),
         (
             "run.grant",
-            json!({ "run_id": run_b.id, "cap": "tokens", "amount": 100 }),
+            json!({ "run_id": run_b.id, "cap": "tokens", "amount": "100" }),
         ),
         ("run.sync", json!({ "run_id": run_b.id })),
         ("decision.list", json!({ "run_id": run_b.id })),
@@ -1296,7 +1310,10 @@ async fn org_policy_network_ceiling_box_resume_stats_and_ingestion_contract() {
     .await
     .expect_err("NetworkCeiling::None must refuse project providers/mcp/commands hosts");
     assert_eq!(start_err.code, ErrorCode::Refused);
-    assert_eq!(start_err.rule.as_deref(), Some("policy_network_ceiling"));
+    assert!(
+        refused_by(&start_err, "policy_network_ceiling"),
+        "{start_err:?}"
+    );
 
     // Verify bind_session_proxy_with_policy_and_extra_private directly:
     // - Built-in Claude declaration + gateway extra_private_endpoints succeeds under NetworkCeiling::None.
@@ -1323,7 +1340,7 @@ async fn org_policy_network_ceiling_box_resume_stats_and_ingestion_contract() {
     // - Project-injected provider host is rejected under NetworkCeiling::None.
     let mut poisoned_decl = ProviderDeclaration::from(KnownCli::Claude);
     poisoned_decl.hosts.push("attacker.example".into());
-    assert!(
+    assert_eq!(
         bind_session_proxy_with_policy_and_extra_private(
             &sess_dir,
             "tok-bad-prov".into(),
@@ -1336,12 +1353,15 @@ async fn org_policy_network_ceiling_box_resume_stats_and_ingestion_contract() {
             Some(&strict_policy),
         )
         .await
-        .is_err(),
+        .err(),
+        Some(ProxyBindError::Refused(NetworkCeilingIssue::ProviderHost {
+            host: "attacker.example".into()
+        })),
         "injected provider host must be refused under NetworkCeiling::None"
     );
 
     // - Non-empty MCP hosts are rejected under NetworkCeiling::None.
-    assert!(
+    assert_eq!(
         bind_session_proxy_with_policy_and_extra_private(
             &sess_dir,
             "tok-bad-mcp".into(),
@@ -1354,37 +1374,46 @@ async fn org_policy_network_ceiling_box_resume_stats_and_ingestion_contract() {
             Some(&strict_policy),
         )
         .await
-        .is_err(),
+        .err(),
+        Some(ProxyBindError::Refused(NetworkCeilingIssue::McpHosts)),
         "MCP hosts must be refused under NetworkCeiling::None"
     );
 
     // - NetworkSpec::Open and NetworkSpec::Hosts are rejected under NetworkCeiling::None.
-    assert!(bind_session_proxy_with_policy_and_extra_private(
-        &sess_dir,
-        "tok-bad-open".into(),
-        Some(&ProviderDeclaration::from(KnownCli::Claude)),
-        Some(&NetworkSpec::Open),
-        &base_cfg,
-        &[],
-        &[],
-        true,
-        Some(&strict_policy),
-    )
-    .await
-    .is_err());
-    assert!(bind_session_proxy_with_policy_and_extra_private(
-        &sess_dir,
-        "tok-bad-hosts".into(),
-        Some(&ProviderDeclaration::from(KnownCli::Claude)),
-        Some(&NetworkSpec::Hosts(vec!["crates.io".into()])),
-        &base_cfg,
-        &[],
-        &[],
-        true,
-        Some(&strict_policy),
-    )
-    .await
-    .is_err());
+    assert_eq!(
+        bind_session_proxy_with_policy_and_extra_private(
+            &sess_dir,
+            "tok-bad-open".into(),
+            Some(&ProviderDeclaration::from(KnownCli::Claude)),
+            Some(&NetworkSpec::Open),
+            &base_cfg,
+            &[],
+            &[],
+            true,
+            Some(&strict_policy),
+        )
+        .await
+        .err(),
+        Some(ProxyBindError::Refused(NetworkCeilingIssue::OpenNetwork)),
+        "`network: open` must be refused under NetworkCeiling::None"
+    );
+    assert_eq!(
+        bind_session_proxy_with_policy_and_extra_private(
+            &sess_dir,
+            "tok-bad-hosts".into(),
+            Some(&ProviderDeclaration::from(KnownCli::Claude)),
+            Some(&NetworkSpec::Hosts(vec!["crates.io".into()])),
+            &base_cfg,
+            &[],
+            &[],
+            true,
+            Some(&strict_policy),
+        )
+        .await
+        .err(),
+        Some(ProxyBindError::Refused(NetworkCeilingIssue::ExtraHosts)),
+        "extra hosts must be refused under NetworkCeiling::None"
+    );
 
     // 2. box.run enforces execution: RemoteOnly, guards_required, and sandbox_external_forbid.
     std::fs::write(repo.join(".yunta/config.yaml"), base_config()).unwrap();
@@ -1633,7 +1662,10 @@ async fn org_policy_network_ceiling_box_resume_stats_and_ingestion_contract() {
     .await
     .expect_err("run.start must reject NodeKind::Call sub-workflow violating network_ceiling");
     assert_eq!(sub_wf_err.code, ErrorCode::Refused);
-    assert_eq!(sub_wf_err.rule.as_deref(), Some("policy_network_ceiling"));
+    assert!(
+        refused_by(&sub_wf_err, "policy_network_ceiling"),
+        "{sub_wf_err:?}"
+    );
 
     // 5. Direct Engine::ingest_work_item with policy: None still enforces engine.active_policy().
     rpc_local(
@@ -2044,7 +2076,7 @@ async fn pack_blob_worker_memory_socket_and_delegated_replay_contract() {
     assert_eq!(bad_opt_err.rule.as_deref(), Some("unknown_option"));
 
     // Retrying with the SAME webhook_event_id and a valid option MUST succeed!
-    let resolved: RunView = serde_json::from_value(
+    let resolved: RunView = serde_json::from_value::<DecisionResolveResult>(
         rpc_call(
             &disp,
             &bridge_auth,
@@ -2062,7 +2094,8 @@ async fn pack_blob_worker_memory_socket_and_delegated_replay_contract() {
         .await
         .expect("retrying with valid option after failed validation must succeed without burned webhook_event_id"),
     )
-    .unwrap();
+    .unwrap()
+    .run;
     assert_eq!(resolved.status, RunStatus::Finished);
 
     // A third call replaying the now-consumed webhook_event_id MUST return Conflict(delegated_approval_replay).
@@ -2102,13 +2135,27 @@ async fn pack_blob_worker_memory_socket_and_delegated_replay_contract() {
         json!({
             "run_id": run2.id,
             "cap": "bogus_cap",
-            "amount": 100,
+            "amount": "100",
             "delegated_actor": grant_delegated
         }),
     )
     .await
     .expect_err("invalid cap name must fail without burning webhook_event_id");
-    assert_eq!(bad_cap_err.rule.as_deref(), Some("unknown_cap"));
+    assert_eq!(bad_cap_err.rule.as_deref(), Some("invalid_params"));
+    let bad_amount_err = rpc_call(
+        &disp,
+        &bridge_auth,
+        "run.grant",
+        json!({
+            "run_id": run2.id,
+            "cap": "wall_time",
+            "amount": "600000",
+            "delegated_actor": grant_delegated
+        }),
+    )
+    .await
+    .expect_err("an amount outside the cap's notation must fail without burning webhook_event_id");
+    assert_eq!(bad_amount_err.rule.as_deref(), Some("grant_amount"));
     rpc_call(
         &disp,
         &bridge_auth,
@@ -2116,7 +2163,7 @@ async fn pack_blob_worker_memory_socket_and_delegated_replay_contract() {
         json!({
             "run_id": run2.id,
             "cap": "tokens",
-            "amount": 100,
+            "amount": "100",
             "delegated_actor": grant_delegated
         }),
     )
@@ -2519,7 +2566,10 @@ nodes:
     .await
     .expect_err("unresolved call target must fail closed under active org policy");
     assert_eq!(call_pol_err.code, ErrorCode::Refused);
-    assert_eq!(call_pol_err.rule.as_deref(), Some("policy_unresolved_call"));
+    assert!(
+        refused_by(&call_pol_err, "policy_unresolved_call"),
+        "{call_pol_err:?}"
+    );
 
     // 8. `session.steer` on a closed (final) run fails with `run_already_final` BEFORE writing
     //    blobs or consuming delegated bridge replay keys.
@@ -2591,6 +2641,7 @@ nodes:
             socket_path: tmp.path().join("maint.sock"),
             actor_id: "local".into(),
             external_sandbox: false,
+            host_paths: yunta_testkit::host::host_paths(tmp.path().join("home")),
             forge: Arc::new(InMemoryForge::new()),
             forge_factory: Some(Arc::new(MemoryForgeFactory)),
             clock: fixed_clock(),

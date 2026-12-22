@@ -24,14 +24,14 @@ use yunta_domain::id::{OptionId, Timestamp};
 use yunta_domain::policy::{verify_policy_bundle, ExecutionMode, OrgPolicy};
 use yunta_engine::engine::{Clock, Engine};
 use yunta_forge::port::{InMemoryForge, PullRequestState};
-use yunta_protocol::error::ErrorCode;
+use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
-    AuditExportPage, AuditExportParams, DecisionResolveParams, DiagnoseBundle, DiagnoseParams,
-    EmptyParams, PolicySaveParams, PolicyStatusView, Role, RunIdParams, RunRequest,
-    TokenCreateParams, TokenPurpose,
+    AuditExportPage, AuditExportParams, DecisionResolveParams, DecisionResolveResult,
+    DiagnoseBundle, DiagnoseParams, EmptyParams, PolicySaveParams, PolicyStatusView, Role,
+    RunIdParams, RunRequest, TokenCreateParams, TokenPurpose,
 };
 use yunta_protocol::rpc::{RpcId, RpcRequest};
-use yunta_protocol::views::RunView;
+use yunta_protocol::views::{PreflightReport, RunView};
 use yunta_server::dispatch::Dispatcher;
 use yunta_server::gateway::{GatewayConfig, GatewayState, RunTokenClaims};
 use yunta_server::http::RemoteServer;
@@ -81,6 +81,12 @@ nodes:
       - { id: closed, label: Closed }
 "#;
 
+/// Whether a refused `run.start` carries a launch report with an issue under `rule`.
+fn refused_by(err: &ProtocolError, rule: &str) -> bool {
+    PreflightReport::of_refusal(err)
+        .is_some_and(|report| report.issues.iter().any(|issue| issue.kind.rule() == rule))
+}
+
 fn fixed_clock() -> Clock {
     Arc::new(|| Timestamp::from_millis(1_700_000_000_000))
 }
@@ -120,6 +126,7 @@ fn setup_org_fixture() -> (TempDir, Arc<InMemoryForge>, Arc<Dispatcher>) {
             forge.clone(),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap(),
     );
@@ -230,7 +237,7 @@ async fn policy_model_refusal_remote_only_no_self_approval_verified_check_and_au
         .await
         .unwrap_err();
     assert_eq!(denied.code, ErrorCode::Refused);
-    assert_eq!(denied.rule.as_deref(), Some("policy_model_denied"));
+    assert!(refused_by(&denied, "policy_model_denied"), "{denied:?}");
 
     // 3. Save policy allowing gpt-5.3-codex, requiring remote_only + no_self_approval + redaction pattern.
     let _: PolicyStatusView = admin
@@ -260,7 +267,10 @@ async fn policy_model_refusal_remote_only_no_self_approval_verified_check_and_au
         .await;
     let local_err = local_resp.error.expect("local run must be refused");
     assert_eq!(local_err.data.code, ErrorCode::Refused);
-    assert_eq!(local_err.data.rule.as_deref(), Some("policy_remote_only"));
+    assert!(
+        refused_by(&local_err.data, "policy_remote_only"),
+        "{local_err:?}"
+    );
 
     // Remote run by alice succeeds with ZERO policy network calls per step!
     let run: RunView = alice.call("run.start", &req).await.unwrap();
@@ -288,7 +298,7 @@ async fn policy_model_refusal_remote_only_no_self_approval_verified_check_and_au
 
     // Bob (different actor) approves -> PR opens -> PR approved -> run.sync finishes and publishes `yunta/verified`!
     let after_bob: RunView = bob
-        .call(
+        .call::<_, DecisionResolveResult>(
             "decision.resolve",
             &DecisionResolveParams {
                 run_id: run.id.clone(),
@@ -301,7 +311,8 @@ async fn policy_model_refusal_remote_only_no_self_approval_verified_check_and_au
             },
         )
         .await
-        .unwrap();
+        .unwrap()
+        .run;
     let pr = after_bob.pull_request.expect("PR opened");
     forge
         .set_state(pr.number, PullRequestState::Approved)
@@ -319,7 +330,7 @@ async fn policy_model_refusal_remote_only_no_self_approval_verified_check_and_au
     assert_eq!(disp.policy().step_network_calls(), 0);
 
     let replayed: RunView = bob
-        .call(
+        .call::<_, DecisionResolveResult>(
             "decision.resolve",
             &DecisionResolveParams {
                 run_id: run.id.clone(),
@@ -332,7 +343,8 @@ async fn policy_model_refusal_remote_only_no_self_approval_verified_check_and_au
             },
         )
         .await
-        .unwrap();
+        .unwrap()
+        .run;
     assert_eq!(replayed.revision, finished.revision);
     let checks = forge.checks_for(pr.number);
     assert_eq!(checks.len(), 1, "expected yunta/verified check on PR");
@@ -369,7 +381,10 @@ async fn policy_model_refusal_remote_only_no_self_approval_verified_check_and_au
         .await
         .unwrap_err();
     assert_eq!(spend_err.code, ErrorCode::Refused);
-    assert_eq!(spend_err.rule.as_deref(), Some("policy_spend_ceiling"));
+    assert!(
+        refused_by(&spend_err, "policy_spend_ceiling"),
+        "{spend_err:?}"
+    );
 
     // 6. Rate limiting refuses burst requests and records rejections in audit.
     let _: PolicyStatusView = admin
@@ -490,13 +505,18 @@ async fn gateway_injects_provider_key_publishes_jwks_and_adds_under_20ms_median(
     });
 
     // Enable the server's included gateway.
-    disp.gateway().configure(GatewayConfig {
-        enabled: true,
-        upstream_endpoint: upstream_addr.to_string(),
-        upstream_path: "/messages".into(),
-        provider_api_key: real_provider_key.into(),
-        provider_header: "x-api-key".into(),
-    });
+    disp.gateway()
+        .configure(
+            GatewayConfig {
+                enabled: true,
+                upstream_endpoint: upstream_addr.to_string(),
+                upstream_path: "/messages".into(),
+                provider_api_key: real_provider_key.into(),
+                provider_header: "x-api-key".into(),
+            },
+            &yunta_sandbox::ca_bundle::CaBundle::default(),
+        )
+        .unwrap();
 
     let srv = RemoteServer::bind("127.0.0.1:0".parse::<SocketAddr>().unwrap(), disp.clone())
         .await
@@ -529,7 +549,7 @@ async fn gateway_injects_provider_key_publishes_jwks_and_adds_under_20ms_median(
                 project: yunta_domain::id::ProjectId::example(),
                 workflow: yunta_domain::id::WorkflowName::parse("ship").unwrap(),
                 workflow_digest: yunta_domain::id::Digest::of_bytes(b"ship"),
-                config: Box::new(yunta_domain::config::Config::default()),
+                config: Box::default(),
                 base_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
                 inputs: BTreeMap::new(),
                 given_gates: BTreeMap::new(),
@@ -541,6 +561,8 @@ async fn gateway_injects_provider_key_publishes_jwks_and_adds_under_20ms_median(
                 merge_repair_item_id: None,
                 workflow_pack: None,
                 workflow_pack_digest: None,
+                project_config_blob: None,
+                remote_caller: false,
             },
         })
         .unwrap();

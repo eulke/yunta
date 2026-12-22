@@ -46,6 +46,7 @@ fn init_engine() -> (TempDir, Engine) {
         Arc::new(InMemoryForge::new()),
         Arc::new(|| Timestamp::from_millis(1_760_000_000_000)),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
     (tmp, engine)

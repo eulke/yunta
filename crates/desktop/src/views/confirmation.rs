@@ -8,6 +8,12 @@
 //! 4. Matching `review_rev` and `active_daemon` (edits or daemon switches disarm).
 //!
 //! Plain `Enter` is never bound to confirm: only explicit click or `Cmd+Enter`.
+//!
+//! An option the engine labels is named by its label, which says what confirming applies. A
+//! `grant` field starts with the engine's proposal and is sent as the person left it, trimmed,
+//! with no text when empty, which applies the proposal; the screen judges no number and no unit.
+//! When the engine refuses a sent confirmation, its words show at the field and the sheet stays
+//! open with what the person typed.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -43,6 +49,9 @@ const SHEET_TOP_INSET_PX: f32 = 38.0;
 /// Maximum scrollable height in logical pixels for read-only operation inputs in the Layer 2 modal (`160px`).
 const CONFIRMATION_OPERATION_INPUTS_MAX_HEIGHT_PX: f32 = 160.0;
 
+/// What the field says while empty on an option that takes adjustment instructions.
+const ADJUSTMENT_PLACEHOLDER: &str = "Optional adjustment note for the next revision...";
+
 /// GPUI entity rendering the Layer 2 confirmation modal scoped strictly to `origin`.
 pub struct ConfirmationSheet {
     store: Entity<DesktopStore>,
@@ -52,6 +61,9 @@ pub struct ConfirmationSheet {
     previous_focus: Option<FocusHandle>,
     was_open: bool,
     adjustment_input: Entity<TextInput>,
+    /// The arm whose starting text the field holds, so a new arm refills it and the same arm
+    /// keeps what the person typed.
+    field_filled_for: Option<Instant>,
     lock_timer_armed_at: Option<Instant>,
     last_block_reason: Option<ConfirmationBlockReason>,
     _lock_timer_task: Option<gpui::Task<()>>,
@@ -73,13 +85,8 @@ impl ConfirmationSheet {
     ) -> Self {
         let initial_theme = store.read(cx).theme;
         let adjustment_input = cx.new(|cx| {
-            TextInput::new(
-                "Optional adjustment note for the next revision...",
-                true,
-                initial_theme,
-                cx,
-            )
-            .with_submit_on_enter(false)
+            TextInput::new(ADJUSTMENT_PLACEHOLDER, true, initial_theme, cx)
+                .with_submit_on_enter(false)
         });
         cx.subscribe(&adjustment_input, |this, _, event, cx| {
             if let TextInputEvent::Changed(text) = event {
@@ -90,23 +97,37 @@ impl ConfirmationSheet {
         })
         .detach();
         cx.observe(&store, |this, store, cx| {
-            let (theme, decision_arm_at, migration_arm_at) = {
+            let (theme, decision_arm, migration_arm_at) = {
                 let s = store.read(cx);
-                let dec_at = s
+                let dec_arm = s
                     .armed_confirmation
                     .as_ref()
                     .filter(|a| a.source_window == this.origin)
-                    .map(|a| a.armed_at);
+                    .map(|a| {
+                        // An empty grant field applies the proposal, which the label words.
+                        let placeholder = match (&a.grant, &a.label) {
+                            (Some(_), Some(label)) => label.clone(),
+                            (Some(_), None) => a.option.to_string(),
+                            (None, _) => ADJUSTMENT_PLACEHOLDER.to_string(),
+                        };
+                        (a.armed_at, a.adjustment_text.clone(), placeholder)
+                    });
                 let mig_at = s
                     .armed_migration_confirmation
                     .as_ref()
                     .filter(|a| a.source_window == this.origin)
                     .map(|a| a.armed_at);
-                (s.theme, dec_at, mig_at)
+                (s.theme, dec_arm, mig_at)
             };
+            let decision_arm_at = decision_arm.as_ref().map(|(at, _, _)| *at);
+            let refill = decision_arm.filter(|(at, _, _)| this.field_filled_for != Some(*at));
+            this.field_filled_for = decision_arm_at;
             this.adjustment_input.update(cx, |inp, cx| {
                 inp.set_theme(theme);
-                if decision_arm_at.is_none() && !inp.text().is_empty() {
+                if let Some((_, text, placeholder)) = refill {
+                    inp.set_disabled(false, Some(placeholder));
+                    inp.reset_text(text, cx);
+                } else if decision_arm_at.is_none() && !inp.text().is_empty() {
                     inp.clear(cx);
                 }
             });
@@ -126,10 +147,17 @@ impl ConfirmationSheet {
             previous_focus: None,
             was_open: false,
             adjustment_input,
+            field_filled_for: None,
             lock_timer_armed_at: None,
             last_block_reason: None,
             _lock_timer_task: None,
         }
+    }
+
+    /// The field a `grant` amount or an adjustment's instructions are typed in.
+    #[must_use]
+    pub const fn adjustment_input(&self) -> &Entity<TextInput> {
+        &self.adjustment_input
     }
 
     /// Saves the prior window focus handle and focuses this window's confirmation dialog.
@@ -195,11 +223,8 @@ impl ConfirmationSheet {
             .store
             .read(cx)
             .answers_for_decision(&arm.run_id, &arm.decision_id);
-        let text = if arm.adjustment_text.trim().is_empty() {
-            None
-        } else {
-            Some(arm.adjustment_text.clone())
-        };
+        let trimmed = arm.adjustment_text.trim();
+        let text = (!trimmed.is_empty()).then(|| trimmed.to_string());
 
         self.connection.update(cx, |conn, cx| {
             conn.resolve_decision(
@@ -1047,6 +1072,20 @@ impl Render for ConfirmationSheet {
             "Signed via desktop | {} | rev {}",
             daemon_label, arm.review_rev
         );
+        let takes_text =
+            arm.grant.is_some() || arm.option.as_str() == "adjust" || arm.next_round.is_some();
+        let refusal_row = arm.refusal.clone().map(|words| {
+            div()
+                .id("confirm-refusal")
+                .debug_selector(|| "confirm-refusal".to_string())
+                .px(theme.space(Space::Sm))
+                .py(theme.space(Space::Xs))
+                .rounded(theme.radius(RadiusStep::Xs))
+                .bg(theme.tone_danger_bg())
+                .text_size(theme.type_px(TypeRole::Caption))
+                .text_color(theme.tone_danger_fg())
+                .child(SharedString::from(words))
+        });
 
         div()
             .id("confirmation-scrim")
@@ -1094,7 +1133,7 @@ impl Render for ConfirmationSheet {
                                     .text_color(theme.ink_primary())
                                     .child(SharedString::from(format!(
                                         "Confirm decision: {} (r/{})",
-                                        arm.option,
+                                        arm.label.as_deref().unwrap_or(arm.option.as_str()),
                                         arm.run_id.short_id()
                                     ))),
                             )
@@ -1146,24 +1185,27 @@ impl Render for ConfirmationSheet {
                             .children(unopened_rows)
                             .children(unanswered_row)
                             .children(block_notice)
-                            .when(
-                                matches!(arm.option.as_str(),"grant"|"adjust") || arm.next_round.is_some(),
-                                |col| {
+                            .when(takes_text, |col| {
+                                // A grant's field needs no caption: the label above it says
+                                // whose cap rises and by how much.
                                 col.child(
                                     div()
                                         .flex()
                                         .flex_col()
                                         .gap(theme.space(Space::Xs))
                                         .pt(theme.space(Space::Xs))
-                                        .child(
-                                            div()
-                                                .text_size(theme.type_px(TypeRole::Caption))
-                                                .text_color(theme.ink_muted())
-                                                .child(if arm.option.as_str()=="grant" {"Amount to add to this run"} else {"Adjustment instructions"}),
-                                        )
+                                        .when(arm.grant.is_none(), |field| {
+                                            field.child(
+                                                div()
+                                                    .text_size(theme.type_px(TypeRole::Caption))
+                                                    .text_color(theme.ink_muted())
+                                                    .child("Adjustment instructions"),
+                                            )
+                                        })
                                         .child(self.adjustment_input.clone()),
                                 )
                             })
+                            .children(refusal_row)
                             .child(
                                 div()
                                     .font_family(mono_font_family())

@@ -9,6 +9,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use yunta_sandbox::confinement::Confinement;
 use yunta_sandbox::env::SecretRedactor;
+use yunta_sandbox::process::ProcessMark;
 
 use crate::command::{run_confined_command, ExecError};
 
@@ -98,7 +99,7 @@ pub struct JudgmentReport {
 
 /// Runtime options for [`judge_phase`].
 pub struct JudgeOptions<'a> {
-    pub session_mark: &'a str,
+    pub process_mark: &'a ProcessMark,
     pub timeout: Duration,
     pub inline_limit: usize,
     pub redactor: &'a SecretRedactor,
@@ -269,7 +270,7 @@ pub async fn judge_check(
         let exec_res = run_confined_command(
             &check_conf,
             &spec.command,
-            opts.session_mark,
+            opts.process_mark,
             opts.timeout,
             opts.inline_limit,
             opts.redactor,
@@ -456,13 +457,14 @@ mod tests {
     use yunta_sandbox::env::{build_session_env, write_session_git_config, SessionEnvSpec};
 
     #[cfg(unix)]
-    fn test_confinement(mark: &str) -> (TempDir, Confinement) {
+    fn test_confinement(launch: &str) -> (TempDir, Confinement, ProcessMark) {
         let dir = TempDir::new().unwrap();
         let tree = dir.path().join("tree");
         let sess = dir.path().join("sess");
         std::fs::create_dir_all(&tree).unwrap();
         std::fs::create_dir_all(&sess).unwrap();
         let gitconfig = write_session_git_config(&sess).unwrap();
+        let mark = ProcessMark::new(dir.path(), launch);
         let env = build_session_env(&SessionEnvSpec {
             home: &sess,
             tmpdir: &sess,
@@ -470,7 +472,7 @@ mod tests {
             path_var: "/usr/bin:/bin",
             user: "yunta",
             shell: "/bin/sh",
-            session_mark: mark,
+            process_mark: &mark,
             step_id: Some("judge"),
             pass_vars: &BTreeMap::new(),
             provider_env: &BTreeMap::new(),
@@ -492,6 +494,7 @@ mod tests {
             denied_loopback_ports: Vec::new(),
             pinned_loopback: Vec::new(),
             readonly_file_overlays: Vec::new(),
+            replaceable: Vec::new(),
             session_dir: None,
             cache_templates: None,
             marker_dir: None,
@@ -499,14 +502,13 @@ mod tests {
             helper_binary: None,
         };
 
-        (dir, conf)
+        (dir, conf, mark)
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn unavailable_command_cannot_supply_red_proof() {
-        let mark = "judge-missing-command";
-        let (_dir, conf) = test_confinement(mark);
+        let (_dir, conf, mark) = test_confinement("judge-missing-command");
         let spec = CheckSpec {
             id: "proof".into(),
             command: "yunta-absent-executable".into(),
@@ -527,7 +529,7 @@ mod tests {
             ],
             &conf,
             &JudgeOptions {
-                session_mark: mark,
+                process_mark: &mark,
                 timeout: Duration::from_secs(10),
                 inline_limit: 4096,
                 redactor: &SecretRedactor::default(),
@@ -545,8 +547,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn proof_deadline_discards_partial_reports_without_red_or_retries() {
-        let mark = "judge-proof-deadline";
-        let (_dir, conf) = test_confinement(mark);
+        let (_dir, conf, mark) = test_confinement("judge-proof-deadline");
         let spec = CheckSpec {
             id: "proof".into(),
             // Keep the foreground command alive inside the PID namespace.
@@ -564,7 +565,7 @@ mod tests {
                 &[spec],
                 &conf,
                 &JudgeOptions {
-                    session_mark: mark,
+                    process_mark: &mark,
                     timeout: Duration::from_secs(1),
                     inline_limit: 4096,
                     redactor: &SecretRedactor::default(),
@@ -587,8 +588,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn command_deadline_includes_pipes_held_after_shell_exit() {
-        let mark = "judge-inherited-pipe";
-        let (_dir, mut conf) = test_confinement(mark);
+        let (_dir, mut conf, mark) = test_confinement("judge-inherited-pipe");
         // Bubblewrap tears down the PID namespace when its foreground shell
         // exits. Exercise the shared command runner with an inherited pipe
         // outside that namespace, retaining Seatbelt on macOS.
@@ -598,7 +598,7 @@ mod tests {
             run_confined_command(
                 &conf,
                 "mkfifo pipe && { trap '' TERM; cat pipe & echo $! > holder.pid; exit 0; }",
-                mark,
+                &mark,
                 Duration::from_secs(1),
                 4096,
                 &SecretRedactor::default(),
@@ -615,8 +615,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn successful_check_reaps_unmarked_background_group_members() {
-        let mark = "judge-detached-stdio";
-        let (_dir, conf) = test_confinement(mark);
+        let (_dir, conf, mark) = test_confinement("judge-detached-stdio");
         let outcome = run_confined_command(
             &conf,
             r#"mkfifo pipe || exit 1
@@ -624,7 +623,7 @@ mod tests {
                echo $! > holder.pid
                while [ ! -s ready ]; do :; done
                exit 0"#,
-            mark,
+            &mark,
             Duration::from_secs(5),
             4096,
             &SecretRedactor::default(),
@@ -663,7 +662,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn an_empty_junit_report_proves_neither_success_nor_failure() {
-        let (_dir, conf) = test_confinement("empty-report");
+        let (_dir, conf, mark) = test_confinement("empty-report");
         let redactor = SecretRedactor::default();
         for code in [0, 1] {
             let spec = CheckSpec {
@@ -678,7 +677,7 @@ mod tests {
                 &[spec],
                 &conf,
                 &JudgeOptions {
-                    session_mark: "empty-report",
+                    process_mark: &mark,
                     timeout: Duration::from_secs(10),
                     inline_limit: 4096,
                     redactor: &redactor,
@@ -694,7 +693,7 @@ mod tests {
 
     #[tokio::test]
     async fn work_phase_fast_fails_after_compile_red() {
-        let (_dir, conf) = test_confinement("judge-test");
+        let (_dir, conf, mark) = test_confinement("judge-test");
         let specs = vec![
             CheckSpec {
                 id: "slow-test".into(),
@@ -722,7 +721,7 @@ mod tests {
             &specs,
             &conf,
             &JudgeOptions {
-                session_mark: "judge-test",
+                process_mark: &mark,
                 timeout: Duration::from_secs(10),
                 inline_limit: 4096,
                 redactor: &redactor,
@@ -747,7 +746,7 @@ mod tests {
             &delivery,
             &conf,
             &JudgeOptions {
-                session_mark: "judge-test",
+                process_mark: &mark,
                 timeout: Duration::from_secs(10),
                 inline_limit: 4096,
                 redactor: &redactor,

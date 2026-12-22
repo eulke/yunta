@@ -6,16 +6,32 @@
 //! isolation (`--unshare-net` + proxy Unix socket bridged via `yunta sandbox-helper`),
 //! socket covers (`--tmpfs` over `/run`, `/tmp`, `/var/tmp`, `/dev/shm`), and
 //! PID namespace teardown (`--unshare-pid`, `--die-with-parent`).
+//!
+//! One predicate says when a box needs `yunta sandbox-helper`: environment endpoints, pinned
+//! loopback endpoints, or a proxy on a Unix socket. Such a box with no `helper_binary` is
+//! refused with what needed the helper, because built without it the box would run with no
+//! proxy and no forward, and nothing would say why.
+//!
+//! It refuses a non-empty `replaceable` with a typed error, and
+//! `SandboxBackend::replaces_files` says so before launching. A rename over a
+//! bind-mounted file fails with `EBUSY`, and neither mount rules nor Landlock match
+//! names, so the only way to let the rename land would be to open the target's whole
+//! directory: the process could then plant files the person's own CLI loads later.
+//! A caller grants such a file as writable instead: the process can then change it only in place.
+//! Writable and readable entries are literal paths for the same reason; only
+//! `unreadable` takes a leaf glob, expanded against the directory at wrap time.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use crate::confinement::{
-    canonicalize_best_effort, canonicalize_parent_preserving_leaf, intermediate_ancestors,
-    open_nofollow_regular_file, verify_no_protected_symlink_escapes, Confinement, Network,
-    ProxyEndpoint, SandboxBackend, SandboxError, WrappedCommand,
+    canonicalize_best_effort, intermediate_ancestors, leaf_glob_matches,
+    open_nofollow_regular_file, verify_declared_paths, verify_no_nested_writable_link,
+    verify_no_protected_link_in_writable_dir, verify_no_protected_symlink_escapes, Confinement,
+    Network, ProxyEndpoint, SandboxError, WrappedCommand,
 };
+use yunta_domain::launch::SandboxBackend;
 
 /// Strategy for mounting `/dev` and `/proc` selected once by [`crate::probe::probe_bwrap_mode`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,13 +42,28 @@ pub enum DevProcMode {
     BindHostDev,
 }
 
+/// What of `confinement` reaches the host from inside `--unshare-net` only through
+/// `yunta sandbox-helper`, in the words a refusal names it with. Empty when the box needs no
+/// helper.
+fn helper_needs(confinement: &Confinement) -> Vec<&'static str> {
+    let mut needs = Vec::new();
+    if !confinement.env_endpoints.is_empty() {
+        needs.push("ephemeral environment endpoints");
+    }
+    if !confinement.pinned_loopback.is_empty() {
+        needs.push("pinned loopback endpoints");
+    }
+    if matches!(
+        confinement.network,
+        Network::Proxy(ProxyEndpoint::UnixSocket { .. })
+    ) {
+        needs.push("the egress proxy's Unix socket");
+    }
+    needs
+}
+
 fn needs_helper(confinement: &Confinement) -> bool {
-    !confinement.env_endpoints.is_empty()
-        || !confinement.pinned_loopback.is_empty()
-        || matches!(
-            confinement.network,
-            Network::Proxy(ProxyEndpoint::UnixSocket { .. })
-        )
+    !helper_needs(confinement).is_empty()
 }
 
 /// Bubblewrap encodes a signal as 128 plus its Linux number. The network
@@ -74,6 +105,14 @@ pub fn wrap_with_bin(
     bwrap_bin: PathBuf,
 ) -> Result<WrappedCommand, SandboxError> {
     verify_no_protected_symlink_escapes(confinement)?;
+    verify_declared_paths(confinement)?;
+    verify_no_nested_writable_link(&confinement.writable)?;
+    if let Some(file) = confinement.replaceable.first() {
+        return Err(SandboxError::ReplaceableFileUnsupported {
+            backend: "bubblewrap",
+            target: file.target.clone(),
+        });
+    }
 
     let mut bwrap_args: Vec<String> = vec![
         "--unshare-user".to_string(),
@@ -119,13 +158,11 @@ pub fn wrap_with_bin(
     let canon_readable: Vec<PathBuf> = confinement
         .readable
         .iter()
-        .filter(|p| !is_wildcard_path(p))
         .map(|p| canonicalize_best_effort(p))
         .collect();
     let canon_writable: Vec<PathBuf> = confinement
         .writable
         .iter()
-        .filter(|p| !is_wildcard_path(p))
         .map(|p| canonicalize_best_effort(p))
         .collect();
     let mut canon_unreadable: Vec<PathBuf> = Vec::new();
@@ -235,41 +272,18 @@ pub fn wrap_with_bin(
         Some(md) => Some(prepare_daemon_marker_dir(md, &existing_writable_dirs)?),
         None => None,
     };
-    let raw_protected: Vec<(&PathBuf, PathBuf, PathBuf, bool)> = confinement
-        .protected
-        .iter()
-        .map(|p| {
-            (
-                p,
-                canonicalize_parent_preserving_leaf(p),
-                canonicalize_best_effort(p),
-                is_absent_protected_dir(p),
-            )
-        })
-        .collect();
     // Run the leaf-symlink refusal on every raw protected path before deduplicating canonical
     // entries so an alias symlink inside a writable root cannot hide behind a sibling entry.
-    for (p, lexical, _, _) in &raw_protected {
-        // Linux `mount(MS_BIND)` follows symlinks on the target path and cannot mount over a
-        // symlink entry itself inside a writable root; refuse any leaf symlink in `protected`
-        // inside a writable root so agents cannot unlink and replace it (e.g. `CLAUDE.md -> AGENTS.md`).
-        if existing_writable_dirs
-            .iter()
-            .any(|w| lexical.starts_with(w) && lexical != w)
-            && std::fs::symlink_metadata(lexical).is_ok_and(|m| m.file_type().is_symlink())
-        {
-            return Err(SandboxError::ProtectedSymlinkEscape {
-                path: (*p).clone(),
-                detail: "Linux bubblewrap cannot bind-mount a symlink entry read-only inside a writable root"
-                    .to_string(),
-            });
-        }
-    }
+    verify_no_protected_link_in_writable_dir(&confinement.writable, &confinement.protected)?;
     // Deduplicate canonical protected targets while merging directory markers (`tree/docs` +
     // `tree/docs/` -> single entry with `wants_dir = true`) so a single wrap pass never emits
     // conflicting file and directory placeholders for the same canonical path.
     let mut deduped_protected: BTreeMap<PathBuf, bool> = BTreeMap::new();
-    for (_, _, canon, wants_dir) in raw_protected {
+    for (canon, wants_dir) in confinement
+        .protected
+        .iter()
+        .map(|p| (canonicalize_best_effort(p), is_absent_protected_dir(p)))
+    {
         deduped_protected
             .entry(canon)
             .and_modify(|existing_dir| *existing_dir |= wants_dir)
@@ -590,38 +604,37 @@ pub fn wrap_with_bin(
         }
         _ => None,
     };
-    if (!confinement.env_endpoints.is_empty() || !confinement.pinned_loopback.is_empty())
-        && confinement.helper_binary.is_none()
-    {
-        return Err(SandboxError::Unavailable {
-            backend: "bwrap",
-            reason: "ephemeral environment or pinned loopback endpoints inside `--unshare-net` require `sandbox-helper`"
-                .to_string(),
-            remediation: "ensure the `yunta` binary is resolvable as `helper_binary` before running confined commands".to_string(),
-        });
-    }
-    if let Some(helper_bin) = &confinement.helper_binary {
-        if needs_helper(confinement) {
-            bwrap_args.push(path_str(helper_bin));
-            bwrap_args.push("sandbox-helper".to_string());
-            if let Some((socket_path, token)) = proxy_unix {
-                let canon_sock = canonicalize_best_effort(socket_path);
-                bwrap_args.push("--proxy-socket".to_string());
-                bwrap_args.push(path_str(&canon_sock));
-                bwrap_args.push("--proxy-token".to_string());
-                bwrap_args.push(token.clone());
-            }
-            for ep in &confinement.env_endpoints {
-                let canon_sock = canonicalize_best_effort(&ep.socket_path);
-                bwrap_args.push("--env-endpoint".to_string());
-                bwrap_args.push(format!("{}={}", ep.service, path_str(&canon_sock)));
-            }
-            for (port, canon_sock) in &pinned_forwards {
-                bwrap_args.push("--loopback-forward".to_string());
-                bwrap_args.push(format!("{port}={}", path_str(canon_sock)));
-            }
-            bwrap_args.push("--".to_string());
+    let needs = helper_needs(confinement);
+    if !needs.is_empty() {
+        let Some(helper_bin) = &confinement.helper_binary else {
+            return Err(SandboxError::Unavailable {
+                backend: "bwrap",
+                reason: format!(
+                    "the box names no `helper_binary`, and only `yunta sandbox-helper` carries {} inside `--unshare-net`",
+                    needs.join(", ")
+                ),
+                remediation: "ensure the `yunta` binary is resolvable as `helper_binary` before running confined commands".to_string(),
+            });
+        };
+        bwrap_args.push(path_str(helper_bin));
+        bwrap_args.push("sandbox-helper".to_string());
+        if let Some((socket_path, token)) = proxy_unix {
+            let canon_sock = canonicalize_best_effort(socket_path);
+            bwrap_args.push("--proxy-socket".to_string());
+            bwrap_args.push(path_str(&canon_sock));
+            bwrap_args.push("--proxy-token".to_string());
+            bwrap_args.push(token.clone());
         }
+        for ep in &confinement.env_endpoints {
+            let canon_sock = canonicalize_best_effort(&ep.socket_path);
+            bwrap_args.push("--env-endpoint".to_string());
+            bwrap_args.push(format!("{}={}", ep.service, path_str(&canon_sock)));
+        }
+        for (port, canon_sock) in &pinned_forwards {
+            bwrap_args.push("--loopback-forward".to_string());
+            bwrap_args.push(format!("{port}={}", path_str(canon_sock)));
+        }
+        bwrap_args.push("--".to_string());
     }
 
     bwrap_args.push(path_str(program));
@@ -690,7 +703,7 @@ fn expand_unreadable_leaf_glob(pattern: &Path) -> Vec<PathBuf> {
     for entry in entries.flatten() {
         let name = entry.file_name();
         if let Some(name_str) = name.to_str() {
-            if star_glob_matches(leaf_pat, name_str) {
+            if leaf_glob_matches(leaf_pat, name_str) {
                 matched.push(canon_parent.join(name));
             }
         }
@@ -699,34 +712,9 @@ fn expand_unreadable_leaf_glob(pattern: &Path) -> Vec<PathBuf> {
     matched
 }
 
-fn star_glob_matches(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let mut star_idx: Option<usize> = None;
-    let mut match_idx = 0usize;
-    while ti < t.len() {
-        if pi < p.len() && p.get(pi) == t.get(ti) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p.get(pi) == Some(&'*') {
-            star_idx = Some(pi);
-            match_idx = ti;
-            pi += 1;
-        } else if let Some(si) = star_idx {
-            pi = si + 1;
-            match_idx += 1;
-            ti = match_idx;
-        } else {
-            return false;
-        }
-    }
-    while pi < p.len() && p.get(pi) == Some(&'*') {
-        pi += 1;
-    }
-    pi == p.len()
-}
-
+/// Whether an absent protected path is kept read-only as a directory rather than a file: its
+/// caller says so with a trailing separator, which the provider catalog's directory entries and
+/// a workflow's `dir/` patterns carry. `.git` and `.yunta` are the tree's own directories.
 fn is_absent_protected_dir(raw: &Path) -> bool {
     let s = raw.to_string_lossy();
     if s.ends_with('/') || s.ends_with(std::path::MAIN_SEPARATOR) {
@@ -735,7 +723,7 @@ fn is_absent_protected_dir(raw: &Path) -> bool {
     let Some(name) = raw.file_name().and_then(std::ffi::OsStr::to_str) else {
         return false;
     };
-    matches!(name, ".git" | ".yunta" | "skills" | "packages")
+    matches!(name, ".git" | ".yunta")
 }
 
 /// Subdirectory under `<data_dir>` reserved exclusively for daemon-owned Linux `bwrap`
@@ -1360,6 +1348,7 @@ mod tests {
             denied_loopback_ports: Vec::new(),
             pinned_loopback: Vec::new(),
             readonly_file_overlays: Vec::new(),
+            replaceable: Vec::new(),
             external: false,
             helper_binary: None,
             session_dir: None,
@@ -1413,6 +1402,21 @@ mod tests {
         );
     }
 
+    /// The sandbox knows no CLI's directory names: a caller marks a directory with a trailing
+    /// separator, as the provider catalog's directory entries reach it, and only the tree's own
+    /// `.git` and `.yunta` are directories by name.
+    #[test]
+    fn an_absent_protected_path_is_a_directory_only_when_its_caller_marks_it() {
+        assert!(is_absent_protected_dir(Path::new("/home/a/.codex/hooks/")));
+        assert!(!is_absent_protected_dir(Path::new("/home/a/.codex/hooks")));
+        assert!(!is_absent_protected_dir(Path::new("/home/a/.codex/skills")));
+        assert!(!is_absent_protected_dir(Path::new(
+            "/home/a/.codex/hooks.json"
+        )));
+        assert!(is_absent_protected_dir(Path::new("/tree/.git")));
+        assert!(is_absent_protected_dir(Path::new("/tree/.yunta")));
+    }
+
     #[test]
     fn absent_protected_paths_use_ephemeral_ro_placeholder_without_creating_host_zero_mode_markers()
     {
@@ -1427,7 +1431,7 @@ mod tests {
         let absent_yunta_cfg = tree.join(".yunta/config.yaml");
         let absent_acceptance_dir = tree.join("acceptance/");
         let absent_home_hooks = home_codex.join("hooks.json");
-        let absent_home_skills = home_codex.join("skills");
+        let absent_home_skills = home_codex.join("skills/");
         assert!(!absent_tree.exists());
         assert!(!absent_home_hooks.exists());
         assert!(!absent_home_skills.exists());
@@ -1456,6 +1460,7 @@ mod tests {
             denied_loopback_ports: Vec::new(),
             pinned_loopback: Vec::new(),
             readonly_file_overlays: Vec::new(),
+            replaceable: Vec::new(),
             external: false,
             helper_binary: None,
             session_dir: None,
@@ -1651,6 +1656,7 @@ mod tests {
             denied_loopback_ports: Vec::new(),
             pinned_loopback: Vec::new(),
             readonly_file_overlays: Vec::new(),
+            replaceable: Vec::new(),
             external: false,
             helper_binary: None,
             session_dir: None,
@@ -1730,6 +1736,7 @@ mod tests {
             denied_loopback_ports: Vec::new(),
             pinned_loopback: Vec::new(),
             readonly_file_overlays: Vec::new(),
+            replaceable: Vec::new(),
             external: false,
             helper_binary: None,
             session_dir: Some(sess.clone()),
@@ -1770,6 +1777,7 @@ mod tests {
             denied_loopback_ports: Vec::new(),
             pinned_loopback: Vec::new(),
             readonly_file_overlays: Vec::new(),
+            replaceable: Vec::new(),
             external: false,
             helper_binary: None,
             session_dir: Some(sess.clone()),
@@ -1895,6 +1903,7 @@ mod tests {
             denied_loopback_ports: Vec::new(),
             pinned_loopback: Vec::new(),
             readonly_file_overlays: Vec::new(),
+            replaceable: Vec::new(),
             external: false,
             helper_binary: None,
             session_dir: Some(sess),
@@ -1958,6 +1967,7 @@ mod tests {
             denied_loopback_ports: Vec::new(),
             pinned_loopback: Vec::new(),
             readonly_file_overlays: Vec::new(),
+            replaceable: Vec::new(),
             external: false,
             helper_binary: None,
             session_dir: None,
@@ -2012,6 +2022,7 @@ mod tests {
             denied_loopback_ports: Vec::new(),
             pinned_loopback: Vec::new(),
             readonly_file_overlays: Vec::new(),
+            replaceable: Vec::new(),
             external: false,
             helper_binary: None,
             session_dir: None,
@@ -2040,6 +2051,175 @@ mod tests {
             ),
             "expected Unavailable(bwrap), got {err:?}"
         );
+    }
+
+    /// A box whose only network is the egress proxy on a Unix socket reaches that proxy only
+    /// through `yunta sandbox-helper`: with no helper binary it is refused with the reason,
+    /// never run with no proxy, and with one the helper carries the socket.
+    #[test]
+    fn wrap_with_bin_refuses_a_proxy_socket_without_helper_binary() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let tree = tmp.path().join("tree");
+        let sock = tmp.path().join("proxy.sock");
+        let helper = tmp.path().join("yunta");
+        std::fs::create_dir_all(&tree).expect("mkdir tree");
+        std::fs::write(&sock, "").expect("touch sock");
+        std::fs::write(&helper, "").expect("touch helper");
+
+        let proxied = Confinement {
+            tree: tree.clone(),
+            writable: vec![tree.clone()],
+            protected: Vec::new(),
+            unreadable: Vec::new(),
+            readable: vec![tree.clone()],
+            network: Network::Proxy(ProxyEndpoint::UnixSocket {
+                socket_path: sock.clone(),
+                token: "proxy-token".to_string(),
+            }),
+            sockets: Vec::new(),
+            env_endpoints: Vec::new(),
+            env: BTreeMap::new(),
+            limits: ResourceLimits::default(),
+            loopback_ipc: false,
+            denied_loopback_ports: Vec::new(),
+            pinned_loopback: Vec::new(),
+            readonly_file_overlays: Vec::new(),
+            replaceable: Vec::new(),
+            external: false,
+            helper_binary: None,
+            session_dir: None,
+            cache_templates: None,
+            marker_dir: None,
+        };
+        let wrap = |conf: &Confinement| {
+            wrap_with_bin(
+                conf,
+                Path::new("/bin/sh"),
+                &[],
+                DevProcMode::FreshDevProc,
+                PathBuf::from("/usr/bin/bwrap"),
+            )
+        };
+
+        let err =
+            wrap(&proxied).expect_err("a proxy socket without helper_binary must fail closed");
+        let SandboxError::Unavailable {
+            backend: "bwrap",
+            reason,
+            ..
+        } = &err
+        else {
+            panic!("expected Unavailable(bwrap), got {err:?}");
+        };
+        assert!(
+            reason.contains("the egress proxy's Unix socket"),
+            "the refusal names what needed the helper: {reason}"
+        );
+
+        let wrapped = wrap(&Confinement {
+            helper_binary: Some(helper.clone()),
+            ..proxied
+        })
+        .expect("a proxy socket with a helper binary wraps");
+        let canon_helper = path_str(&std::fs::canonicalize(&helper).unwrap());
+        let canon_sock = path_str(&std::fs::canonicalize(&sock).unwrap());
+        assert!(wrapped
+            .args
+            .windows(2)
+            .any(|w| w[0] == path_str(&helper) && w[1] == "sandbox-helper"));
+        assert!(wrapped.args.windows(4).any(|w| w[0] == "--proxy-socket"
+            && w[1] == canon_sock
+            && w[2] == "--proxy-token"
+            && w[3] == "proxy-token"));
+        assert!(
+            wrapped
+                .args
+                .windows(3)
+                .any(|w| w[0] == "--ro-bind" && w[1] == canon_helper && w[2] == canon_helper),
+            "the helper binary is mounted read-only"
+        );
+    }
+
+    #[test]
+    fn wrap_with_bin_refuses_replaceable_files_and_wildcards_instead_of_dropping_them() {
+        use crate::confinement::ReplaceableFile;
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let tree = tmp.path().join("tree");
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&tree).expect("mkdir tree");
+        std::fs::create_dir_all(&home).expect("mkdir home");
+        let base = Confinement {
+            tree: tree.clone(),
+            writable: vec![tree.clone()],
+            replaceable: Vec::new(),
+            protected: Vec::new(),
+            unreadable: vec![home.clone()],
+            readable: vec![tree.clone()],
+            network: Network::None,
+            sockets: Vec::new(),
+            env_endpoints: Vec::new(),
+            env: BTreeMap::new(),
+            limits: ResourceLimits::default(),
+            loopback_ipc: false,
+            denied_loopback_ports: Vec::new(),
+            pinned_loopback: Vec::new(),
+            readonly_file_overlays: Vec::new(),
+            external: false,
+            helper_binary: None,
+            session_dir: None,
+            cache_templates: None,
+            marker_dir: None,
+        };
+        let wrap = |conf: &Confinement| {
+            wrap_with_bin(
+                conf,
+                Path::new("/bin/sh"),
+                &[],
+                DevProcMode::FreshDevProc,
+                PathBuf::from("/usr/bin/bwrap"),
+            )
+        };
+
+        let replaceable = Confinement {
+            replaceable: vec![ReplaceableFile {
+                target: home.join(".claude.json"),
+                temporary: home.join(".claude.json.tmp.*"),
+            }],
+            ..base.clone()
+        };
+        assert!(!SandboxBackend::Bubblewrap.replaces_files());
+        assert!(
+            matches!(
+                wrap(&replaceable),
+                Err(SandboxError::ReplaceableFileUnsupported {
+                    backend: "bubblewrap",
+                    ..
+                })
+            ),
+            "bwrap must refuse a replaceable file"
+        );
+
+        let mut wildcard_writable = base.clone();
+        wildcard_writable
+            .writable
+            .push(home.join(".claude.json.tmp.*"));
+        assert!(matches!(
+            wrap(&wildcard_writable),
+            Err(SandboxError::WildcardPath {
+                list: "writable",
+                ..
+            })
+        ));
+        let mut wildcard_readable = base;
+        wildcard_readable.readable.push(home.join(".cargo/*"));
+        assert!(matches!(
+            wrap(&wildcard_readable),
+            Err(SandboxError::WildcardPath {
+                list: "readable",
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -2089,6 +2269,7 @@ mod tests {
             denied_loopback_ports: Vec::new(),
             pinned_loopback: Vec::new(),
             readonly_file_overlays: Vec::new(),
+            replaceable: Vec::new(),
             external: false,
             helper_binary: None,
             session_dir: Some(session.clone()),
@@ -2197,6 +2378,7 @@ mod tests {
             denied_loopback_ports: Vec::new(),
             pinned_loopback: Vec::new(),
             readonly_file_overlays: Vec::new(),
+            replaceable: Vec::new(),
             external: false,
             helper_binary: None,
             session_dir: Some(session),
@@ -2261,6 +2443,7 @@ mod tests {
             denied_loopback_ports: Vec::new(),
             pinned_loopback: Vec::new(),
             readonly_file_overlays: Vec::new(),
+            replaceable: Vec::new(),
             external: false,
             helper_binary: None,
             session_dir: Some(session),
@@ -2314,6 +2497,7 @@ mod tests {
             denied_loopback_ports: Vec::new(),
             pinned_loopback: Vec::new(),
             readonly_file_overlays: Vec::new(),
+            replaceable: Vec::new(),
             external: false,
             helper_binary: None,
             session_dir: Some(session),
@@ -2366,6 +2550,7 @@ mod tests {
             denied_loopback_ports: Vec::new(),
             pinned_loopback: Vec::new(),
             readonly_file_overlays: Vec::new(),
+            replaceable: Vec::new(),
             external: false,
             helper_binary: None,
             session_dir: Some(session.clone()),
@@ -2489,6 +2674,7 @@ mod tests {
                 socket_path: Some(bridge_sock.clone()),
             }],
             readonly_file_overlays: vec![(stub.clone(), claude_json.clone())],
+            replaceable: Vec::new(),
             external: false,
             helper_binary: Some(helper.clone()),
             session_dir: Some(session.clone()),
@@ -2601,6 +2787,83 @@ mod tests {
                     && w[1] == canon_stub.to_string_lossy()
                     && w[2] == canon_dotfile.to_string_lossy()
             }));
+        }
+    }
+
+    /// A directory entry reaches the sandbox with its trailing separator, as the provider
+    /// catalog's directory entries do, and an absent one binds a directory placeholder; the
+    /// same names unmarked bind file placeholders.
+    #[test]
+    fn absent_codex_protected_dirs_bind_rodir_placeholders_not_regular_files() {
+        let td = tempfile::tempdir().unwrap();
+        let tree = td.path().join("tree");
+        let home = td.path().join("home");
+        let codex = home.join(".codex");
+        let sess = td.path().join("sess");
+        let markers = td.path().join("markers");
+        for d in [&tree, &codex, &sess, &markers] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let absent_dirs: Vec<PathBuf> = ["rules", "plugins", "memories", "agents", "hooks", "ipc"]
+            .into_iter()
+            .map(|name| codex.join(name).join(""))
+            .collect();
+        let mut env = BTreeMap::new();
+        env.insert("HOME".into(), home.to_string_lossy().into_owned());
+        let conf = Confinement {
+            tree: tree.clone(),
+            writable: vec![tree.clone(), codex.clone()],
+            protected: absent_dirs.clone(),
+            unreadable: Vec::new(),
+            readable: vec![codex.clone()],
+            network: Network::None,
+            sockets: Vec::new(),
+            env_endpoints: Vec::new(),
+            env,
+            limits: ResourceLimits::default(),
+            loopback_ipc: false,
+            denied_loopback_ports: Vec::new(),
+            pinned_loopback: Vec::new(),
+            readonly_file_overlays: Vec::new(),
+            replaceable: Vec::new(),
+            session_dir: Some(sess),
+            cache_templates: None,
+            marker_dir: Some(markers),
+            external: false,
+            helper_binary: None,
+        };
+        let wrapped = wrap_with_bin(
+            &conf,
+            Path::new("/bin/true"),
+            &[],
+            DevProcMode::FreshDevProc,
+            PathBuf::from("/usr/bin/bwrap"),
+        )
+        .unwrap();
+        let canon_codex = std::fs::canonicalize(&codex).unwrap();
+        for name in ["rules", "plugins", "memories", "agents", "hooks", "ipc"] {
+            let target = canon_codex.join(name);
+            let target_str = target.to_string_lossy();
+            let ro_bind = wrapped
+                .args
+                .windows(3)
+                .find(|w| w[0] == "--ro-bind" && w[2] == target_str)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "expected --ro-bind for absent protected dir {name}, args={:?}",
+                        wrapped.args
+                    )
+                });
+            assert!(
+                ro_bind[1].contains(".yunta-bwrap-rodir-"),
+                "absent dir {name} must bind .yunta-bwrap-rodir-* placeholder, got {}",
+                ro_bind[1]
+            );
+            assert!(
+                !ro_bind[1].contains(".yunta-bwrap-ro-"),
+                "absent dir {name} must not bind regular file placeholder: {}",
+                ro_bind[1]
+            );
         }
     }
 }

@@ -101,7 +101,18 @@ async fn setup_cluster_server() -> (
     let forge = Arc::new(InMemoryForge::new());
     let clock: Clock = Arc::new(|| Timestamp::from_millis(1_740_000_000_000));
     let sock = data.join("daemon.sock");
-    let engine = Arc::new(Engine::open(project, person, data, forge, clock, true).unwrap());
+    let engine = Arc::new(
+        Engine::open(
+            project,
+            person,
+            data,
+            forge,
+            clock,
+            true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
+        )
+        .unwrap(),
+    );
     engine.set_provider_factory(
         yunta_testkit::agent_double::ProtocolTestProvider::auto_fulfill_factory(),
     );

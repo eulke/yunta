@@ -1470,7 +1470,7 @@ mod tests {
                                 "jsonrpc": "2.0",
                                 "id": id,
                                 "result": {
-                                    "protocol_version": 1,
+                                    "protocol_version": yunta_protocol::methods::PROTOCOL_VERSION,
                                     "server_version": "0.1.0",
                                     "capabilities": [],
                                     "actor_id": "gh-test",

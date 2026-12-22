@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use indexmap::IndexMap;
 use serde::Serialize;
 
-use crate::config::{AskPolicy, Config};
+use crate::config::{AskPolicy, Config, HostConfig, RunConfig};
 use crate::document::{DocumentKind, PackManifest};
 use crate::event::FailureKind;
 use crate::expr::{
@@ -250,6 +250,29 @@ pub fn check_workflow(
     check_workflow_with_callees::<true>(workflow, config, ctx)
 }
 
+/// Validates a workflow a run recorded against the run config it froze. Leaves out the checks
+/// that read the host config (declared secrets, provider efforts): they ran when the run
+/// started, and each launch resolves them again from the live host config.
+pub fn check_recorded_workflow(
+    workflow: Workflow,
+    config: &RunConfig,
+    ctx: &CheckContext,
+) -> Result<CheckedWorkflow, Vec<CheckDiagnostic>> {
+    let output_memo = std::cell::RefCell::new(MemoTable::default());
+    let checked_memo = std::cell::RefCell::new(MemoTable::default());
+    let frame = CallFrame::from(ctx);
+    let (res, _reachable, _cycle_targets) = check_workflow_inner::<true>(
+        &workflow,
+        config,
+        None,
+        ctx,
+        &frame,
+        &output_memo,
+        &checked_memo,
+    );
+    res.map(|analysis| analysis.bind(workflow))
+}
+
 /// Validates a standalone `workflow` against `config` at `profile` with no called
 /// sub-workflow context. Produces the same result as [`check_workflow`] with an empty
 /// [`CheckContext`] while letting single-file callers omit callee recursion.
@@ -275,7 +298,8 @@ fn check_workflow_with_callees<const WITH_CALLEES: bool>(
     let frame = CallFrame::from(ctx);
     let (res, _reachable, _cycle_targets) = check_workflow_inner::<WITH_CALLEES>(
         &workflow,
-        config,
+        &config.run,
+        Some(&config.host),
         ctx,
         &frame,
         &output_memo,
@@ -478,7 +502,7 @@ struct WorkflowGraph<'a, const WITH_CALLEES: bool> {
 
 fn workflow_graph<'a, const WITH_CALLEES: bool>(
     workflow: &'a Workflow,
-    config: &Config,
+    config: &RunConfig,
     ctx: &'a CheckContext,
     frame: &CallFrame<'a>,
     output_memo: &'a std::cell::RefCell<OutputInferenceMemo>,
@@ -664,9 +688,12 @@ fn workflow_graph<'a, const WITH_CALLEES: bool>(
     }
 }
 
+/// `host` is absent when a recorded workflow is replayed: replay never reads the host config, so
+/// the checks that need it (declared secrets, provider efforts) ran when the run started.
 fn check_workflow_inner<const WITH_CALLEES: bool>(
     workflow: &Workflow,
-    config: &Config,
+    config: &RunConfig,
+    host: Option<&HostConfig>,
     ctx: &CheckContext,
     frame: &CallFrame<'_>,
     output_memo: &std::cell::RefCell<OutputInferenceMemo>,
@@ -694,6 +721,7 @@ fn check_workflow_inner<const WITH_CALLEES: bool>(
             workflow,
             &mut checked_stub,
             config,
+            host,
             ctx,
             frame,
             output_memo,
@@ -1692,7 +1720,8 @@ fn check_known_names<const WITH_CALLEES: bool>(
     node: &Node,
     workflow: &Workflow,
     checked: &mut WorkflowAnalysis,
-    config: &Config,
+    config: &RunConfig,
+    host: Option<&HostConfig>,
     ctx: &CheckContext,
     frame: &CallFrame<'_>,
     output_memo: &std::cell::RefCell<OutputInferenceMemo>,
@@ -1727,10 +1756,10 @@ fn check_known_names<const WITH_CALLEES: bool>(
                 for fb in &runner.fallback {
                     queue.push_back(fb.clone());
                 }
-                if let Some(ref effort) = runner.effort {
+                if let (Some(effort), Some(host)) = (&runner.effort, host) {
                     if let Err((message, fix)) = crate::config::validate_runner_effort(
                         runner.provider.as_str(),
-                        config.providers.get(&runner.provider),
+                        host.providers.get(&runner.provider),
                         effort,
                     ) {
                         d.push(CheckDiagnostic {
@@ -1802,7 +1831,7 @@ fn check_known_names<const WITH_CALLEES: bool>(
                 });
             }
             for s in &a.secrets {
-                if !config.secrets.contains_key(s) {
+                if host.is_some_and(|h| !h.secrets.contains_key(s)) {
                     diags.push(CheckDiagnostic {
                         rule: CheckRule::KnownNames,
                         span: node.common.span,
@@ -1927,7 +1956,7 @@ fn check_known_names<const WITH_CALLEES: bool>(
                 }
             }
             for s in &c.secrets {
-                if !config.secrets.contains_key(s) {
+                if host.is_some_and(|h| !h.secrets.contains_key(s)) {
                     diags.push(CheckDiagnostic {
                         rule: CheckRule::KnownNames,
                         span: node.common.span,
@@ -2028,7 +2057,7 @@ fn check_known_names<const WITH_CALLEES: bool>(
                 });
             }
             for s in &t.secrets {
-                if !config.secrets.contains_key(s) {
+                if host.is_some_and(|h| !h.secrets.contains_key(s)) {
                     diags.push(CheckDiagnostic {
                         rule: CheckRule::KnownNames,
                         span: node.common.span,
@@ -2425,6 +2454,7 @@ fn check_known_names<const WITH_CALLEES: bool>(
                     check_workflow_inner::<WITH_CALLEES>(
                         callee,
                         config,
+                        host,
                         ctx,
                         &child_frame,
                         output_memo,
@@ -2921,6 +2951,12 @@ fn check_routes<const WITH_CALLEES: bool>(
             if matches!(node.kind, NodeKind::Agent(_) | NodeKind::Tasks(_)) {
                 possible.extend([FailureKind::Notes, FailureKind::Contested]);
             }
+            if matches!(
+                node.kind,
+                NodeKind::Agent(_) | NodeKind::Command(_) | NodeKind::Tasks(_)
+            ) {
+                possible.push(FailureKind::LaunchRefused);
+            }
             // Checks may fail to run without an environment. The failure decision
             // is the fallback when the workflow supplies no infrastructure route.
             if matches!(node.kind, NodeKind::Tasks(_))
@@ -3185,7 +3221,7 @@ fn known_gate_condition(expr: &Expr, known: &MapValueEnv) -> Option<bool> {
 fn check_walks(
     workflow: &Workflow,
     checked: &WorkflowAnalysis,
-    config: &Config,
+    config: &RunConfig,
     ctx: &CheckContext,
     gate_combos: &[GateAssignment],
     standby_routes: &StandbyRoutes,
@@ -3504,7 +3540,7 @@ fn check_walks(
     }
 }
 
-fn requires_human_approval(node: &Node, workflow: &Workflow, config: &Config) -> bool {
+fn requires_human_approval(node: &Node, workflow: &Workflow, config: &RunConfig) -> bool {
     let NodeKind::Gate(gate) = &node.kind else {
         return false;
     };
@@ -3522,7 +3558,7 @@ fn requires_human_approval(node: &Node, workflow: &Workflow, config: &Config) ->
             == AskPolicy::Always
 }
 
-fn untrusted_violation(node: &Node, config: &Config) -> Option<&'static str> {
+fn untrusted_violation(node: &Node, config: &RunConfig) -> Option<&'static str> {
     if !config.hooks.before.is_empty() || !config.hooks.after.is_empty() {
         return Some("hooks cannot run before the first `ask: always` gate");
     }
@@ -4099,7 +4135,7 @@ nodes:
     script: "true"
 "#;
         let mut config = Config::default();
-        config.runners.insert(
+        config.run.runners.insert(
             crate::id::RunnerName::parse("inspect").unwrap(),
             crate::config::RunnerConfig {
                 provider: crate::id::ProviderId::parse("claude").unwrap(),
@@ -4470,7 +4506,7 @@ nodes:
 
         let root_wf = crate::workflow::parse_workflow(&mk_fwd("l1")).unwrap();
         let mut cfg = Config::default();
-        cfg.runners.insert(
+        cfg.run.runners.insert(
             crate::id::RunnerName::parse("r").unwrap(),
             crate::config::RunnerConfig {
                 provider: crate::id::ProviderId::parse("claude").unwrap(),
@@ -4479,7 +4515,7 @@ nodes:
                 fallback: Vec::new(),
             },
         );
-        cfg.limits.call_depth = 5;
+        cfg.run.limits.call_depth = 5;
         let checked = check_workflow(root_wf.clone(), &cfg, &ctx)
             .expect("memoized 4-level wide call chain must check quickly within call_depth=5");
         let root_call_outs = checked
@@ -4489,7 +4525,7 @@ nodes:
         assert_eq!(root_call_outs.len(), width);
 
         // Lowering `limits.call_depth` to 2 must bound inference and reject the 4-level chain.
-        cfg.limits.call_depth = 2;
+        cfg.run.limits.call_depth = 2;
         let err = check_workflow(root_wf, &cfg, &ctx)
             .expect_err("4-level chain must fail when limits.call_depth=2");
         assert!(
@@ -4533,7 +4569,7 @@ nodes:
         );
         let root_wf = crate::workflow::parse_workflow(&mk_diamond("d1")).unwrap();
         let mut cfg = Config::default();
-        cfg.runners.insert(
+        cfg.run.runners.insert(
             crate::id::RunnerName::parse("r").unwrap(),
             crate::config::RunnerConfig {
                 provider: crate::id::ProviderId::parse("claude").unwrap(),
@@ -4542,7 +4578,7 @@ nodes:
                 fallback: Vec::new(),
             },
         );
-        cfg.limits.call_depth = 4;
+        cfg.run.limits.call_depth = 4;
         let checked = check_workflow(root_wf.clone(), &cfg, &ctx)
             .expect("4-level 40-wide diamond DAG must validate quickly via memoization");
         assert_eq!(
@@ -4578,7 +4614,7 @@ nodes:
         );
 
         // Depth-capped 40-wide 4-level diamond (`limits.call_depth = 3`) must stay bounded too.
-        cfg.limits.call_depth = 3;
+        cfg.run.limits.call_depth = 3;
         let cap_diags = check_workflow(root_wf.clone(), &cfg, &ctx)
             .expect_err("4-level diamond must fail when limits.call_depth=3");
         assert!(
@@ -4593,7 +4629,7 @@ nodes:
 
         // Strictly internal mutual cycle at the bottom of a 40-wide 4-level diamond (`d4 -> e -> d4`)
         // MUST still memoize cleanly across all 40^4 arms without exponential fallback.
-        cfg.limits.call_depth = 6;
+        cfg.run.limits.call_depth = 6;
         let mut internal_cycle_ctx = ctx.clone();
         internal_cycle_ctx.called_workflows.insert(
             "d4".into(),
@@ -4626,7 +4662,7 @@ nodes:
         // Wide 40-wide ancestor cycle (`root -> d1 -> d2 -> d3 -> root`) at default `call_depth=4`
         // MUST also cache equivalent ancestor contexts in both `CheckedCallMemo` and
         // `OutputInferenceMemo` instead of expanding 40^4 = 2.56M diagnostics.
-        cfg.limits.call_depth = 4;
+        cfg.run.limits.call_depth = 4;
         let mut ancestor_cycle_ctx = CheckContext {
             current_workflow: Some("root".into()),
             ..Default::default()
@@ -4759,7 +4795,7 @@ nodes:
             "version: 1\ndescription: Root\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  first:\n    kind: call\n    workflow: a\n  second:\n    kind: call\n    workflow: b\n",
         )
         .unwrap();
-        cfg.limits.call_depth = 3;
+        cfg.run.limits.call_depth = 3;
         let depth_diags = check_workflow(depth_cycle_root, &cfg, &depth_cycle_ctx).expect_err(
             "depth-capped cached `shared` must still detect cycle on second arm reaching `b`",
         );
@@ -4806,7 +4842,7 @@ nodes:
             .call_outputs
             .contains_key(&NodeId::parse("sub").unwrap()));
 
-        cfg.limits.call_depth = 0;
+        cfg.run.limits.call_depth = 0;
         let wf_a = crate::workflow::parse_workflow(yaml).unwrap();
         let wf_b = crate::workflow::parse_workflow(yaml).unwrap();
         assert_eq!(
@@ -4815,7 +4851,7 @@ nodes:
         );
 
         let mut cfg = Config::default();
-        cfg.limits.call_depth = 2;
+        cfg.run.limits.call_depth = 2;
         let child = crate::workflow::parse_workflow(
             r#"version: 1
 description: Child requiring typed documents
@@ -4869,7 +4905,7 @@ nodes:
     #[test]
     fn checked_workflow_classifies_scalar_and_non_scalar_outputs_across_expressions_and_calls() {
         let mut cfg = Config::default();
-        cfg.runners.insert(
+        cfg.run.runners.insert(
             RunnerName::parse("r").unwrap(),
             crate::config::RunnerConfig {
                 provider: crate::id::ProviderId::parse("claude").unwrap(),
@@ -4878,7 +4914,7 @@ nodes:
                 fallback: Vec::new(),
             },
         );
-        cfg.limits.call_depth = 3;
+        cfg.run.limits.call_depth = 3;
 
         let child_yaml = r#"version: 1
 description: Child exporting scalar and non-scalar outputs

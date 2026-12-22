@@ -35,6 +35,7 @@ fn open_dispatcher(tmp: &TempDir) -> Dispatcher {
         Arc::new(InMemoryForge::new()),
         Arc::new(|| Timestamp::from_millis(1_760_000_000_000)),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
     Dispatcher::new(Arc::new(engine), data.join("daemon.sock"), "admin".into()).unwrap()
@@ -881,13 +882,18 @@ async fn work_diagnose_is_read_only_constrains_model_suggestions_and_falls_back_
     )
     .await;
 
-    d.gateway().configure(GatewayConfig {
-        enabled: true,
-        upstream_endpoint: format!("http://{addr}"),
-        upstream_path: "/messages".into(),
-        provider_api_key: "test-key".into(),
-        provider_header: "x-api-key".into(),
-    });
+    d.gateway()
+        .configure(
+            GatewayConfig {
+                enabled: true,
+                upstream_endpoint: format!("http://{addr}"),
+                upstream_path: "/messages".into(),
+                provider_api_key: "test-key".into(),
+                provider_header: "x-api-key".into(),
+            },
+            &yunta_sandbox::ca_bundle::CaBundle::default(),
+        )
+        .unwrap();
 
     // Without explicit operator opt-in (or with `"auto"`), gateway stays unused with zero upstream calls.
     d.gateway().set_diagnosis_model(None);
@@ -1020,13 +1026,18 @@ async fn work_diagnose_enforces_signed_org_policy_and_configured_limits_with_zer
     )
     .await;
 
-    d.gateway().configure(GatewayConfig {
-        enabled: true,
-        upstream_endpoint: format!("http://{addr}"),
-        upstream_path: "/messages".into(),
-        provider_api_key: "test-key".into(),
-        provider_header: "x-api-key".into(),
-    });
+    d.gateway()
+        .configure(
+            GatewayConfig {
+                enabled: true,
+                upstream_endpoint: format!("http://{addr}"),
+                upstream_path: "/messages".into(),
+                provider_api_key: "test-key".into(),
+                provider_header: "x-api-key".into(),
+            },
+            &yunta_sandbox::ca_bundle::CaBundle::default(),
+        )
+        .unwrap();
     d.gateway()
         .set_diagnosis_model(Some("claude-sonnet-4-20250514".into()));
 
@@ -1135,13 +1146,18 @@ async fn work_diagnose_rechecks_live_grants_after_model_call_and_bounds_readme_m
     )
     .await;
 
-    d.gateway().configure(GatewayConfig {
-        enabled: true,
-        upstream_endpoint: format!("http://{addr}"),
-        upstream_path: "/messages".into(),
-        provider_api_key: "test-key".into(),
-        provider_header: "x-api-key".into(),
-    });
+    d.gateway()
+        .configure(
+            GatewayConfig {
+                enabled: true,
+                upstream_endpoint: format!("http://{addr}"),
+                upstream_path: "/messages".into(),
+                provider_api_key: "test-key".into(),
+                provider_header: "x-api-key".into(),
+            },
+            &yunta_sandbox::ca_bundle::CaBundle::default(),
+        )
+        .unwrap();
     d.gateway()
         .set_diagnosis_model(Some("claude-sonnet-4-20250514".into()));
 

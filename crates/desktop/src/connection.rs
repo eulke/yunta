@@ -32,12 +32,13 @@ use yunta_domain::workspaces::{Access, Workspace, WorkspaceListResult, Workspace
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
     AckResult, ConfigGetParams, ConfigSaveParams, DecisionGetParams, DecisionMarkOpenedParams,
-    DecisionNoteParams, DecisionResolveParams, InitiativeIdParams, InitiativeListResult,
-    KnowledgeSearchParams, KnowledgeSearchResult, KnowledgeSourcesResult, KnowledgeSyncParams,
-    LearningDismissParams, LearningProposalsResult, MergeQueueEvictParams, MergeQueueItemIdParams,
-    MergeQueueStatusParams, MergeQueueStatusView, Method, PackParams, PolicyStatusView,
-    PreflightMode, ProjectInitParams, ProjectParams, Role, RunActionParams, RunDeleteParams,
-    RunDeleteResult, RunIdParams, RunListParams, RunPreflightParams, RunRequest, RunResumeParams,
+    DecisionNoteParams, DecisionResolveParams, DecisionResolveResult, InitiativeIdParams,
+    InitiativeListResult, KnowledgeSearchParams, KnowledgeSearchResult, KnowledgeSourcesResult,
+    KnowledgeSyncParams, LearningDismissParams, LearningProposalsResult, MergeQueueEvictParams,
+    MergeQueueItemIdParams, MergeQueueStatusParams, MergeQueueStatusView, Method, PackParams,
+    PolicyStatusView, PreflightMode, ProjectInitParams, ProjectParams, ProviderProbeParams,
+    ProviderProbeResult, Role, RunActionParams, RunDeleteParams, RunDeleteResult, RunIdParams,
+    RunListParams, RunPreflightParams, RunRequest, RunResumeParams, RunStartParams,
     SessionMessageParams, WorkflowCheckParams, WorkflowGetParams, WorkflowListParams,
     WorkflowSaveParams, WorkflowSaveResult,
 };
@@ -45,14 +46,16 @@ use yunta_protocol::rpc::RpcNotification;
 use yunta_protocol::views::{
     ConfigGetResult, ConfigSourceView, DaemonStatusView, DecisionView, ExpectedRevision,
     MigrationApplyParams, MigrationApplyResult, MigrationPlanParams, MigrationPlanView,
-    PackSummary, Page, PreflightIssue, PreflightIssueKind, PreflightReport, ProjectInitView,
-    ProviderModelCatalogView, ProviderStatusView, RemediationAction, RunView, RunViewSurface,
-    SubscriptionEvent, WorkflowCheckView, WorkflowPlace, WorkflowSourceView, WorkflowSummaryView,
+    PackSummary, Page, PreflightReport, ProjectInitView, ProviderModelCatalogView,
+    ProviderStatusView, RunView, RunViewSurface, SubscriptionEvent, WorkflowCheckView,
+    WorkflowPlace, WorkflowSourceView, WorkflowSummaryView,
 };
+use yunta_render::plan::{applied_lines, option_label};
 
 use crate::workspace::{
     read_only_role_notice, ConfigScope, ConfigScopeEditorState, ConnectionState, DaemonOption,
-    DesktopStore, FactorySection, OperationalState, StatusNotice, TabKind, WorkflowEditorState,
+    DecisionWords, DesktopStore, FactorySection, OperationalState, ProviderProbe, StatusNotice,
+    TabKind, WindowOrigin, WorkflowEditorState,
 };
 #[cfg(unix)]
 use crate::workspace::{FocusedPane, TerminalLaunchRequest};
@@ -1651,9 +1654,9 @@ impl DaemonConnection {
                             workspace_access_enabled,
                         );
                         s.workspace_picker.workflows = project_workflows;
-                        if s.start_run_workflow.trim().is_empty() {
-                            if let Some(first) = s.start_workflows().first() {
-                                s.start_run_workflow = first.name.clone();
+                        if s.start_draft().workflow.trim().is_empty() {
+                            if let Some(first) = s.start_workflows().first().cloned() {
+                                s.start_draft_mut().workflow = first.name;
                             }
                         }
                         s.apply_projects_list(projects);
@@ -2184,8 +2187,9 @@ impl DaemonConnection {
         });
     }
 
-    /// Loads the full [`DecisionView`] for `(run_id, decision_id)` from the daemon,
-    /// re-fetching if a newer run snapshot invalidates the decision while the RPC is in flight.
+    /// Loads the full [`DecisionView`] for `(run_id, decision_id)` from the daemon, reading once
+    /// more when it lands if a newer run snapshot invalidated the decision, or the decision was
+    /// asked for again, while the RPC was in flight.
     pub fn load_decision(&self, run_id: RunId, decision_id: DecisionId, cx: &mut Context<Self>) {
         let req_inval_seq = {
             let s = self.store.read(cx);
@@ -2194,10 +2198,14 @@ impl DaemonConnection {
             }
             s.decision_invalidation_seq(&decision_id)
         };
-        if let Ok(mut in_flight) = self.loading_decisions.lock() {
-            if !in_flight.insert(decision_id.clone()) {
-                return;
-            }
+        let asked_in_flight = self
+            .loading_decisions
+            .lock()
+            .is_ok_and(|mut in_flight| !in_flight.insert(decision_id.clone()));
+        if asked_in_flight {
+            self.store
+                .update(cx, |s, _| s.owe_decision_read(&decision_id));
+            return;
         }
         let transport = Arc::clone(&self.transport);
         let runtime = self.runtime.clone();
@@ -2252,6 +2260,7 @@ impl DaemonConnection {
                             }
                         }
                         Ok(Err(err)) => {
+                            s.forget_withheld_ask(&dec_key);
                             if matches!(
                                 err.code,
                                 ErrorCode::Forbidden
@@ -2271,7 +2280,7 @@ impl DaemonConnection {
                                 is_error: true,
                             });
                         }
-                        Err(_) => {}
+                        Err(_) => s.forget_withheld_ask(&dec_key),
                     }
                     cx.notify();
                 });
@@ -2284,6 +2293,16 @@ impl DaemonConnection {
             });
         })
         .detach();
+    }
+
+    /// Reads again every open decision `origin` shows. A window calls it when it regains focus:
+    /// what a decision offers can change while it waits (a person edits the configuration
+    /// `rebind` applies in another window) and no event says so.
+    pub fn read_shown_decisions_again(&self, origin: WindowOrigin, cx: &mut Context<Self>) {
+        let shown = self.store.read(cx).open_decisions_shown_in(origin);
+        for (run_id, decision_id) in shown {
+            self.load_decision(run_id, decision_id, cx);
+        }
     }
 
     fn reject_if_switching(&self, action: &str, cx: &mut Context<Self>) -> bool {
@@ -2679,7 +2698,11 @@ impl DaemonConnection {
             self.store.update(cx, |s, cx| {
                 s.disarm_confirmation();
                 s.open_decisions.remove(&run_id);
+                let mut words = option.to_string();
                 if let Some(dec) = s.loaded_decisions.get_mut(&decision_id) {
+                    if let Some(entry) = dec.menu.iter().find(|entry| entry.option == option) {
+                        words = option_label(entry).to_string();
+                    }
                     dec.open = false;
                     dec.resolved_option = Some(option.clone());
                     dec.operation_inputs.clear();
@@ -2693,10 +2716,13 @@ impl DaemonConnection {
                         }
                     }
                 }
-                s.status_notice = Some(StatusNotice {
-                    message: format!("Signed `{option}` on r/{}", run_id.short_id()),
-                    is_error: false,
-                });
+                s.say_about_decision(
+                    decision_id,
+                    DecisionWords::Said(vec![format!(
+                        "Signed `{words}` on r/{}",
+                        run_id.short_id()
+                    )]),
+                );
                 cx.notify();
             });
             return;
@@ -2709,9 +2735,9 @@ impl DaemonConnection {
         let store = self.store.clone();
         let opt_clone = option.clone();
         let dec_id_clone = decision_id.clone();
-        let opt_label = option.to_string();
+        let read_target = (run_id.clone(), decision_id.clone());
         let short = run_id.short_id().to_string();
-        cx.spawn(async move |_entity, cx| {
+        cx.spawn(async move |entity, cx| {
             let res = runtime
                 .spawn(async move {
                     transport
@@ -2739,36 +2765,59 @@ impl DaemonConnection {
                 return;
             }
             cx.update(|cx: &mut App| {
-                store.update(cx, |s, cx| {
-                    match res {
+                let refused = store.update(cx, |s, cx| {
+                    let refused = match res {
                         Ok(Ok(val)) => {
                             s.disarm_confirmation();
+                            let mut words = opt_clone.to_string();
                             if let Some(dec) = s.loaded_decisions.get_mut(&dec_id_clone) {
+                                if let Some(entry) =
+                                    dec.menu.iter().find(|entry| entry.option == opt_clone)
+                                {
+                                    words = option_label(entry).to_string();
+                                }
                                 dec.open = false;
                                 dec.resolved_option = Some(opt_clone);
                                 dec.operation_inputs.clear();
                             }
-                            if let Ok(updated) = serde_json::from_value::<RunView>(val) {
-                                s.apply_existing_run_update(updated);
+                            let resolved =
+                                serde_json::from_value::<DecisionResolveResult>(val).ok();
+                            let mut applied =
+                                resolved.as_ref().map(applied_lines).unwrap_or_default();
+                            if let Some(resolved) = resolved {
+                                s.apply_existing_run_update(resolved.run);
                             }
-                            s.status_notice = Some(StatusNotice {
-                                message: format!("Signed `{opt_label}` on r/{short}"),
-                                is_error: false,
-                            });
+                            if applied.is_empty() {
+                                applied.push(format!("Signed `{words}` on r/{short}"));
+                            }
+                            s.say_about_decision(dec_id_clone, DecisionWords::Said(applied));
+                            false
                         }
                         Ok(Err(err)) => {
-                            s.cancel_submit_confirmation();
-                            s.status_notice = Some(StatusNotice {
-                                message: err.to_string(),
-                                is_error: true,
-                            });
+                            // The engine's refusal shows in the confirmation it refused, else on
+                            // the decision's place.
+                            if !s.refuse_submitted_confirmation(&dec_id_clone, err.fix.clone()) {
+                                s.say_about_decision(dec_id_clone, DecisionWords::Refused(err.fix));
+                            }
+                            true
                         }
                         Err(_) => {
                             s.cancel_submit_confirmation();
+                            false
                         }
-                    }
+                    };
                     cx.notify();
+                    refused
                 });
+                // What the engine refused may no longer be on offer: the confirmation stays open
+                // only while the fresh decision is the one it was opened against.
+                if refused {
+                    let (run_id, decision_id) = read_target;
+                    // best-effort: the connection is gone when its window closed meanwhile.
+                    let _ = entity.update(cx, |conn, cx| {
+                        conn.load_decision(run_id, decision_id, cx);
+                    });
+                }
             });
         })
         .detach();
@@ -3033,7 +3082,7 @@ impl DaemonConnection {
             .can_create_unbound_workspace(s.connected_role, s.maintenance_reason.is_some())
             || s.workspace_picker.saving
             || s.maintenance_reason.is_some()
-            || s.start_run_submitting
+            || s.start_in_flight()
             || s.init_submitting
         {
             return;
@@ -3212,27 +3261,60 @@ impl DaemonConnection {
     }
 
     /// Updates the Start Run workflow text and invalidates any stale or in-flight preflight
-    /// check so an unvalidated workflow can never be launched.
+    /// check so an unvalidated workflow can never be launched. Nothing while a start is in
+    /// flight, since the form then holds still.
     pub fn invalidate_preflight_for_workflow_edit(&self, workflow: String, cx: &mut Context<Self>) {
+        if self.store.read(cx).start_in_flight() {
+            return;
+        }
         self.preflight_seq.fetch_add(1, Ordering::AcqRel);
         self.store.update(cx, |s, cx| {
-            s.start_run_workflow = workflow;
+            s.start_draft_mut().workflow = workflow;
             s.start_run_preflight_loading = false;
             s.start_preflight = None;
+            s.start_run_asked = None;
             s.start_run_error = None;
             cx.notify();
         });
     }
 
-    /// Runs generation-fenced `run.preflight` for `workflow` and triggers an inline
-    /// `project.init` dry-run preview automatically for administrators when uninitialized.
+    /// The person committed a field of the Start Run form (left it, or picked a choice): asks
+    /// `run.preflight` again when what the form holds differs from what the last one carried,
+    /// so a keystroke alone never asks. Maintenance Mode asks nothing, as opening the form
+    /// there does not.
+    pub fn commit_start_field(&self, cx: &mut Context<Self>) {
+        let workflow = {
+            let s = self.store.read(cx);
+            let workflow = s.effective_start_workflow();
+            if s.maintenance_reason.is_some()
+                || s.start_run_asked.as_ref() == Some(&s.start_run_request_for(&workflow))
+            {
+                return;
+            }
+            workflow
+        };
+        self.run_preflight(workflow, cx);
+    }
+
+    /// Runs generation-fenced `run.preflight` in `readiness` mode for `workflow`, carrying what
+    /// the Start Run form holds, and triggers an inline `project.init` dry-run preview
+    /// automatically for administrators when uninitialized. While a start of the form is in
+    /// flight it asks nothing and moves the form to no workflow: every way to the form (its
+    /// workflow chips, Recheck, opening it, a refresh) meets a form that holds still.
+    ///
+    /// What the form holds reads each input's default from the report on hand, so the report
+    /// that lands can change it with no edit: a text the form asked with can turn out to be the
+    /// default, or a default can have changed. When it does and nobody edited the form since
+    /// the ask, the form asks again with what it holds under that report, so Start is never
+    /// withheld for an edit nobody made. An edit typed since the ask waits for its field to be
+    /// left, which asks.
     pub fn run_preflight(&self, workflow: String, cx: &mut Context<Self>) {
-        let picker = &self.store.read(cx).workspace_picker;
-        if !picker.allows_run() {
-            return;
+        {
+            let s = self.store.read(cx);
+            if s.start_in_flight() || !s.workspace_picker.allows_run() {
+                return;
+            }
         }
-        let project = picker.project.clone();
-        let workspace = picker.selected.clone();
         let trimmed = workflow.trim();
         let target_workflow = if trimmed.is_empty() {
             self.store.read(cx).effective_start_workflow()
@@ -3242,47 +3324,23 @@ impl DaemonConnection {
         if self.store.read(cx).active_daemon.is_preview {
             self.preflight_seq.fetch_add(1, Ordering::AcqRel);
             self.store.update(cx, |s, cx| {
-                s.start_run_workflow = target_workflow.clone();
+                s.start_draft_mut().workflow = target_workflow.clone();
                 s.start_run_preflight_loading = false;
                 s.start_run_error = None;
-                s.apply_start_preflight(PreflightReport {
-                    target: None,
-                    ok: true,
-                    workflow: target_workflow,
-                    base_sha: "4a91c8e".to_string(),
-                    errors: Vec::new(),
-                    warnings: Vec::new(),
-                    issues: Vec::new(),
-                    project_initialized: true,
-                    inputs: Vec::new(),
-                });
+                s.start_run_asked = Some(s.start_run_request_for(&target_workflow));
+                s.take_start_report(preview_readiness_report(target_workflow));
                 cx.notify();
             });
             return;
         }
-        if let Some(reason) = self.store.read(cx).maintenance_reason.clone() {
+        if self.store.read(cx).maintenance_reason.is_some() {
             self.preflight_seq.fetch_add(1, Ordering::AcqRel);
             self.store.update(cx, |s, cx| {
-                s.start_run_workflow = target_workflow.clone();
+                s.start_draft_mut().workflow = target_workflow;
                 s.start_run_preflight_loading = false;
+                s.start_preflight = None;
+                s.start_run_asked = None;
                 s.start_run_error = None;
-                s.apply_start_preflight(PreflightReport {
-                    target: None,
-                    ok: false,
-                    workflow: target_workflow,
-                    base_sha: String::new(),
-                    errors: vec![reason.clone()],
-                    warnings: Vec::new(),
-                    issues: vec![PreflightIssue {
-                        kind: PreflightIssueKind::MaintenanceRequired,
-                        message: reason,
-                        fix: "Open Migrations and apply blocking migrations before starting runs."
-                            .to_string(),
-                        remediation: Some(RemediationAction::RunMigrate),
-                    }],
-                    project_initialized: false,
-                    inputs: Vec::new(),
-                });
                 cx.notify();
             });
             return;
@@ -3296,9 +3354,10 @@ impl DaemonConnection {
         {
             self.preflight_seq.fetch_add(1, Ordering::AcqRel);
             self.store.update(cx, |s, cx| {
-                s.start_run_workflow = target_workflow;
+                s.start_draft_mut().workflow = target_workflow;
                 s.start_run_preflight_loading = false;
                 s.start_preflight = None;
+                s.start_run_asked = None;
                 s.start_run_error = None;
                 cx.notify();
             });
@@ -3307,10 +3366,13 @@ impl DaemonConnection {
 
         let seq = self.preflight_seq.fetch_add(1, Ordering::AcqRel) + 1;
         let seq_ref = Arc::clone(&self.preflight_seq);
-        self.store.update(cx, |s, cx| {
-            s.start_run_workflow = target_workflow.clone();
+        let run = self.store.update(cx, |s, cx| {
+            s.start_draft_mut().workflow = target_workflow.clone();
             s.start_run_preflight_loading = true;
+            let run = s.start_run_request_for(&target_workflow);
+            s.start_run_asked = Some(run.clone());
             cx.notify();
+            run
         });
 
         let transport = Arc::clone(&self.transport);
@@ -3325,12 +3387,7 @@ impl DaemonConnection {
                         .invoke(
                             Method::RunPreflight,
                             json!(RunPreflightParams {
-                                run: RunRequest {
-                                    project,
-                                    workspace,
-                                    workflow: target_workflow,
-                                    ..RunRequest::default()
-                                },
+                                run,
                                 mode: PreflightMode::Readiness,
                             }),
                         )
@@ -3348,30 +3405,25 @@ impl DaemonConnection {
             cx.update(|cx: &mut App| {
                 let mut should_preview_init = false;
                 let mut should_refresh_maintenance = false;
+                let mut ask_again = None;
                 store.update(cx, |s, cx| {
                     s.start_run_preflight_loading = false;
                     match res {
                         Ok(Ok(report)) => {
-                            let needs_init = report.issues.iter().any(|issue| {
-                                matches!(issue.kind, PreflightIssueKind::ProjectNotInitialized)
-                                    || matches!(
-                                        issue.remediation,
-                                        Some(RemediationAction::InitProject)
-                                    )
-                            });
-                            if needs_init && s.is_admin() && s.init_preview.is_none() {
-                                should_preview_init = true;
+                            let workflow = report.workflow.clone();
+                            let holds = |s: &DesktopStore| s.start_run_request_for(&workflow);
+                            let unedited = s.start_run_asked.as_ref() == Some(&holds(s));
+                            should_preview_init = s.take_start_report(report);
+                            if unedited && s.start_run_asked.as_ref() != Some(&holds(s)) {
+                                ask_again = Some(workflow);
                             }
-                            if report.ok {
-                                s.start_run_error = None;
-                            }
-                            s.apply_start_preflight(report);
                         }
                         Ok(Err(err)) => {
                             if err.rule.as_deref() == Some("migration_required") {
                                 should_refresh_maintenance = true;
                             }
                             s.start_preflight = None;
+                            s.start_run_asked = None;
                             s.start_run_error = Some(err.clone());
                             s.status_notice = Some(StatusNotice {
                                 message: err.to_string(),
@@ -3388,6 +3440,10 @@ impl DaemonConnection {
                 } else if should_preview_init {
                     // best-effort: load inline dry-run init preview for administrators.
                     let _ = entity.update(cx, |conn, cx| conn.preview_project_init(cx));
+                }
+                if let Some(workflow) = ask_again {
+                    // best-effort: the form asks again with what it holds under this report.
+                    let _ = entity.update(cx, |conn, cx| conn.run_preflight(workflow, cx));
                 }
             });
         })
@@ -3526,17 +3582,8 @@ impl DaemonConnection {
                         },
                     ),
                 );
-                s.apply_start_preflight(PreflightReport {
-                    target: None,
-                    ok: true,
-                    workflow: wf,
-                    base_sha: "4a91c8e".to_string(),
-                    errors: Vec::new(),
-                    warnings: Vec::new(),
-                    issues: Vec::new(),
-                    project_initialized: true,
-                    inputs: Vec::new(),
-                });
+                s.start_run_asked = Some(s.start_run_request_for(&wf));
+                s.take_start_report(preview_readiness_report(wf));
                 s.status_notice = Some(StatusNotice {
                     message: "Initialized preview .yunta/config.yaml".to_string(),
                     is_error: false,
@@ -3676,7 +3723,7 @@ impl DaemonConnection {
                                     .map(|w| w.name.clone())
                                     .unwrap_or_default()
                             };
-                            s.start_run_workflow = next_wf.clone();
+                            s.start_draft_mut().workflow = next_wf.clone();
                             s.start_run_error = None;
                             s.status_notice = Some(StatusNotice {
                                 message: init_view.detail.clone().unwrap_or_else(|| {
@@ -3979,14 +4026,19 @@ impl DaemonConnection {
         .detach();
     }
 
-    /// Starts a new run via `run.start`, surfacing typed remediation errors on raced failures.
-    pub fn start_run(
-        &self,
-        workflow: String,
-        request: String,
-        inputs: BTreeMap<String, String>,
-        cx: &mut Context<Self>,
-    ) {
+    /// Starts `run` via `run.start`, holding the form of the active daemon still until the
+    /// answer lands. The start asks for the answer as soon as the run exists, so the form holds
+    /// still for the checks and the write, and a started run opens while it runs. A start
+    /// refused with a report puts that report on the form, each issue where a preflight's would
+    /// paint, and moves the focus to the first field an issue names; any other refusal shows as
+    /// the form's start error.
+    ///
+    /// The answer is for the daemon the start went to, so it is read against the daemon the
+    /// person is on when it lands, not against the switches in between: on that daemon it opens
+    /// the run, or reports, as above. On another daemon a started run clears the draft it
+    /// started from, on the daemon it started on, and any other answer is dropped: that daemon's
+    /// form asks again when the person is back on it.
+    pub fn start_run(&self, run: RunRequest, cx: &mut Context<Self>) {
         if self.reject_if_read_only("run.start", cx) {
             return;
         }
@@ -4006,60 +4058,57 @@ impl DaemonConnection {
             });
             return;
         }
-        if self.store.read(cx).start_run_submitting {
+        if self.store.read(cx).start_in_flight() {
             return;
         }
         if self.store.read(cx).active_daemon.is_preview {
             self.store.update(cx, |s, cx| {
                 s.status_notice = Some(StatusNotice {
-                    message: format!("Preview mode: connect to a daemon to start `{workflow}`"),
+                    message: format!(
+                        "Preview mode: connect to a daemon to start `{}`",
+                        run.workflow
+                    ),
                     is_error: false,
                 });
                 cx.notify();
             });
             return;
         }
-        let picker = &self.store.read(cx).workspace_picker;
-        if !picker.allows_run() || picker.draft.is_some() {
-            return;
+        let (picker_workspace, picker_project) = {
+            let picker = &self.store.read(cx).workspace_picker;
+            if !picker.allows_run() || picker.draft.is_some() {
+                return;
+            }
+            (picker.selected.clone(), picker.project.clone())
+        };
+        let mut run = run;
+        if run.workspace.is_none() {
+            run.workspace = picker_workspace;
         }
-        let project = picker.project.clone();
-        let workspace = picker.selected.clone();
-        let wf_for_recheck = workflow.clone();
-        self.store.update(cx, |s, cx| {
-            s.start_run_submitting = true;
+        if run.project.is_none() {
+            run.project = picker_project;
+        }
+        let wf_for_recheck = run.workflow.clone();
+        let daemon = self.store.update(cx, |s, cx| {
+            s.start_runs_in_flight.insert(s.active_daemon.id.clone());
             s.start_run_error = None;
             cx.notify();
+            s.active_daemon.id.clone()
         });
         let transport = Arc::clone(&self.transport);
         let runtime = self.runtime.clone();
-        let epoch_ref = Arc::clone(&self.epoch);
-        let req_epoch = epoch_ref.load(Ordering::Acquire);
         let expected_gen = transport.current_generation();
         let store = self.store.clone();
         cx.spawn(async move |entity, cx| {
-            let trimmed_req = request.trim();
-            let request_opt = (!trimmed_req.is_empty()).then(|| trimmed_req.to_string());
-            let cleaned_inputs: BTreeMap<String, String> = inputs
-                .into_iter()
-                .filter_map(|(k, v)| {
-                    let t = v.trim();
-                    (!t.is_empty()).then(|| (k, t.to_string()))
-                })
-                .collect();
             let res = runtime
                 .spawn(async move {
                     let val = transport
                         .invoke_for_generation(
                             expected_gen,
                             Method::RunStart,
-                            json!(RunRequest {
-                                workspace,
-                                project,
-                                workflow,
-                                request: request_opt,
-                                inputs: cleaned_inputs,
-                                ..RunRequest::default()
+                            json!(RunStartParams {
+                                run,
+                                return_after_commit: true,
                             }),
                         )
                         .await?;
@@ -4068,69 +4117,57 @@ impl DaemonConnection {
                     })
                 })
                 .await;
-            if epoch_ref.load(Ordering::Acquire) != req_epoch {
-                return;
-            }
             cx.update(|cx: &mut App| {
                 let mut started_ok = false;
+                let mut preview_init = false;
                 let mut recheck_preflight = false;
                 let mut refresh_maint = false;
                 let mut maint_notice: Option<StatusNotice> = None;
                 store.update(cx, |s, cx| {
-                    s.start_run_submitting = false;
+                    s.start_runs_in_flight.remove(&daemon);
+                    if s.active_daemon.id != daemon {
+                        if matches!(res, Ok(Ok(_))) {
+                            s.clear_started_start_draft(&daemon, &wf_for_recheck);
+                        }
+                        cx.notify();
+                        return;
+                    }
                     match res {
                         Ok(Ok(run)) => {
                             let id_s = run.id.as_str().to_string();
                             s.start_run_error = None;
-                            s.start_run_request.clear();
-                            s.start_run_inputs.clear();
-                            s.start_run_optional_inputs_expanded = false;
-                            if let Some(preflight) = s
-                                .start_preflight
-                                .as_ref()
-                                .filter(|p| p.workflow == wf_for_recheck)
-                            {
-                                let defaults: Vec<(String, String)> = preflight
-                                    .inputs
-                                    .iter()
-                                    .filter_map(|inp| {
-                                        (!inp.is_request)
-                                            .then(|| {
-                                                inp.default
-                                                    .as_ref()
-                                                    .map(|d| (inp.name.clone(), d.clone()))
-                                            })
-                                            .flatten()
-                                    })
-                                    .collect();
-                                for (k, v) in defaults {
-                                    s.start_run_inputs.insert(k, v);
-                                }
-                            }
+                            s.clear_started_start_draft(&daemon, &wf_for_recheck);
                             s.apply_run_update(run);
                             s.switch_session(&id_s);
                             started_ok = true;
                         }
-                        Ok(Err(err)) => {
-                            let notice = StatusNotice {
-                                message: err.to_string(),
-                                is_error: true,
-                            };
-                            match err.rule.as_deref() {
-                                Some("project_not_initialized" | "config_invalid") => {
-                                    s.start_preflight = None;
-                                    recheck_preflight = true;
-                                }
-                                Some("migration_required") => {
-                                    s.start_preflight = None;
-                                    refresh_maint = true;
-                                    maint_notice = Some(notice.clone());
-                                }
-                                _ => {}
+                        Ok(Err(err)) => match PreflightReport::of_refusal(&err) {
+                            Some(report) => {
+                                s.start_run_error = None;
+                                preview_init = s.take_start_report(report);
+                                s.focus_first_start_issue();
                             }
-                            s.start_run_error = Some(err);
-                            s.status_notice = Some(notice);
-                        }
+                            None => {
+                                let notice = StatusNotice {
+                                    message: err.to_string(),
+                                    is_error: true,
+                                };
+                                match err.rule.as_deref() {
+                                    Some("project_not_initialized" | "config_invalid") => {
+                                        s.start_preflight = None;
+                                        recheck_preflight = true;
+                                    }
+                                    Some("migration_required") => {
+                                        s.start_preflight = None;
+                                        refresh_maint = true;
+                                        maint_notice = Some(notice.clone());
+                                    }
+                                    _ => {}
+                                }
+                                s.start_run_error = Some(err);
+                                s.status_notice = Some(notice);
+                            }
+                        },
                         Err(join_err) => {
                             s.status_notice = Some(StatusNotice {
                                 message: format!("run start task failed: {join_err}"),
@@ -4148,6 +4185,9 @@ impl DaemonConnection {
                     let _ = entity.update(cx, |conn, cx| {
                         conn.refresh_all_with_notice(maint_notice, cx);
                     });
+                } else if preview_init {
+                    // best-effort: load inline dry-run init preview for administrators.
+                    let _ = entity.update(cx, |conn, cx| conn.preview_project_init(cx));
                 } else if recheck_preflight {
                     // best-effort: re-run preflight so stale green status clears and init preview loads.
                     let _ = entity.update(cx, |conn, cx| conn.run_preflight(wf_for_recheck, cx));
@@ -5110,6 +5150,11 @@ impl DaemonConnection {
     /// Hydrates live daemon data for an on-demand factory view (`StartRun`, `Work`, `Health`,
     /// `Knowledge`, `Settings`, `Migrations`, `Packs`, or `Providers`).
     pub fn hydrate_factory_section(&self, section: FactorySection, cx: &mut Context<Self>) {
+        if section == FactorySection::StartRun {
+            // A form that opens has no field the person is on, even one they left by switching
+            // daemon, whose blur reached the daemon switched to.
+            self.store.update(cx, |s, _| s.leave_start_fields());
+        }
         if self.store.read(cx).active_daemon.is_preview {
             if section == FactorySection::StartRun {
                 let wf = self.store.read(cx).effective_start_workflow();
@@ -5809,6 +5854,60 @@ impl DaemonConnection {
         .detach();
     }
 
+    /// Probes how `provider` would launch on the daemon's machine (`provider.probe`) and keeps the
+    /// typed answer for the provider's card; no turn is sent.
+    pub fn probe_provider(&self, provider: String, cx: &mut Context<Self>) {
+        let transport = Arc::clone(&self.transport);
+        let runtime = self.runtime.clone();
+        let epoch_ref = Arc::clone(&self.epoch);
+        let req_epoch = epoch_ref.load(Ordering::Acquire);
+        let store = self.store.clone();
+        store.update(cx, |s, cx| {
+            s.provider_probes
+                .insert(provider.clone(), ProviderProbe::Running);
+            cx.notify();
+        });
+        let params = json!(ProviderProbeParams {
+            provider: provider.clone(),
+            project: None,
+            loads: None,
+            turn: false,
+        });
+        cx.spawn(async move |_entity, cx| {
+            let res = runtime
+                .spawn(async move {
+                    transport
+                        .invoke(Method::ProviderProbe, params)
+                        .await
+                        .and_then(|val| {
+                            serde_json::from_value::<ProviderProbeResult>(val).map_err(|e| {
+                                ProtocolError::new(
+                                    ErrorCode::Internal,
+                                    Some("decode"),
+                                    e.to_string(),
+                                )
+                            })
+                        })
+                })
+                .await;
+            if epoch_ref.load(Ordering::Acquire) != req_epoch {
+                return;
+            }
+            let probe = match res {
+                Ok(Ok(result)) => ProviderProbe::Answered(Box::new(result)),
+                Ok(Err(err)) => ProviderProbe::Failed(err.fix),
+                Err(join) => ProviderProbe::Failed(join.to_string()),
+            };
+            cx.update(|cx: &mut App| {
+                store.update(cx, |s, cx| {
+                    s.provider_probes.insert(provider, probe);
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
     /// Loads configured provider CLI statuses (`provider.status`) and truthful model catalogs
     /// (`provider.models`).
     pub fn load_providers(&self, cx: &mut Context<Self>) {
@@ -5879,6 +5978,21 @@ impl DaemonConnection {
             });
         })
         .detach();
+    }
+}
+
+/// The report the offline preview answers every Start Run check with: a readiness report with
+/// no issue, since no engine runs to judge the form.
+fn preview_readiness_report(workflow: String) -> PreflightReport {
+    PreflightReport {
+        mode: PreflightMode::Readiness,
+        target: None,
+        workflow,
+        base_sha: "4a91c8e".to_string(),
+        warnings: Vec::new(),
+        issues: Vec::new(),
+        project_initialized: true,
+        inputs: Vec::new(),
     }
 }
 

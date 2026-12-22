@@ -25,6 +25,7 @@ https = [
     "dep:reqwest",
     "dep:rustls",
     "dep:rustls-pki-types",
+    "dep:rustls-platform-verifier",
     "dep:serde",
     "dep:serde_json",
     "dep:sha2",
@@ -34,7 +35,6 @@ https = [
     "dep:tokio",
     "dep:tokio-tungstenite",
     "dep:url",
-    "dep:webpki-roots",
     "dep:yunta-domain",
     "dep:zeroize",
 ]
@@ -55,6 +55,7 @@ jiff = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
 rustls-pki-types = { workspace = true, optional = true }
+rustls-platform-verifier = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
@@ -65,7 +66,6 @@ tokio = { workspace = true, optional = true }
 tokio-tungstenite = { workspace = true, optional = true }
 tokio-util = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
-webpki-roots = { workspace = true, optional = true }
 yunta-domain = { workspace = true, optional = true }
 zeroize = { workspace = true, optional = true }
 

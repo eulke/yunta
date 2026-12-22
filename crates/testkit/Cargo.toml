@@ -24,11 +24,15 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 yunta-domain.workspace = true
+yunta-protocol.workspace = true
 yunta-providers.workspace = true
 yunta-sandbox.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+yunta-engine.workspace = true
+yunta-forge.workspace = true
+yunta-workspace.workspace = true
 
 [lints]
 workspace = true

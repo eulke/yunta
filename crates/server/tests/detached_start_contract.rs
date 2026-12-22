@@ -1,0 +1,488 @@
+//! `run.start` with `return_after_commit` answers as soon as the run exists, with the run as the
+//! daemon reads it after starting its drive, and the daemon drives the run on; without it the
+//! call answers once the run settles. Everything else a start answers is the same either way: a
+//! refusal carries its launch report, a reserved name is refused, and one idempotency key gives
+//! one run however close its starts come. A drive that fails after a detached answer stops the
+//! run with its fault, as an inline drive does.
+//!
+//! A test holds the run's first node with a provider whose session opens only once the test
+//! releases it, so whether the call answered before the node ended needs no clock. Each wait is
+//! bounded, so a start that drives inline or a drive that never ends fails the test instead of
+//! hanging it.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
+use std::future::Future;
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures_util::future::BoxFuture;
+use serde_json::{json, Value};
+use tempfile::TempDir;
+use tokio::sync::{broadcast, Notify};
+use yunta_domain::event::{RunStatus, StopReason, Surface};
+use yunta_domain::id::{RunId, Timestamp};
+use yunta_engine::engine::{Clock, Engine};
+use yunta_forge::port::InMemoryForge;
+use yunta_protocol::error::ProtocolError;
+use yunta_protocol::methods::{PreflightMode, RunPreflightParams, RunRequest};
+use yunta_protocol::rpc::{RpcId, RpcNotification, RpcRequest};
+use yunta_protocol::views::{PreflightIssueKind, PreflightReport, RunView, SubscriptionEvent};
+use yunta_providers::declaration::ProviderKind;
+use yunta_providers::port::{ProviderError, ProviderRuntime, Session, SessionSpec};
+use yunta_server::auth::AuthContext;
+use yunta_server::dispatch::Dispatcher;
+use yunta_testkit::agent_double::{ProtocolTestMode, ProtocolTestProvider, TestProviderTrace};
+
+/// How long a test waits for a call to answer, a session to open or a run to settle before it
+/// fails: a drive of these workflows takes well under a second, so only a wait that would never
+/// end reaches it on a loaded machine.
+const WAIT_BOUND: Duration = Duration::from_secs(60);
+
+/// The repository's `.yunta/config.yaml`: the runner `builder` on `claude`, one run at a time,
+/// so a second run of one key would be refused for the place the first holds.
+const PROJECT_CONFIG: &str =
+    "version: 1\nlimits:\n  parallel_runs: 1\nrunners:\n  builder:\n    provider: claude\n    model: sonnet\n";
+
+/// One agent node, `work`, over the run's required request.
+const HELD_WORKFLOW: &str = r#"version: 1
+defaults:
+  runner: builder
+  on_failure: { "*": ask }
+inputs:
+  request: { type: text, required: true }
+nodes:
+  work:
+    kind: agent
+    prompt: "Summarize ${inputs.request}"
+    outputs:
+      summary: text
+"#;
+
+/// The agent node `work`, then a call of the workflow `leaf`.
+const CALLS_WORKFLOW: &str = r#"version: 1
+defaults:
+  runner: builder
+  on_failure: { "*": ask }
+nodes:
+  work:
+    kind: agent
+    prompt: Summarize the repository
+    outputs:
+      summary: text
+  sub:
+    kind: call
+    after: [work]
+    workflow: leaf
+"#;
+
+/// One command node that succeeds.
+const LEAF_WORKFLOW: &str = r#"version: 1
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  step:
+    kind: command
+    script: "true"
+"#;
+
+/// Two signals around the opening of each agent session: the provider raises `opening` once a
+/// drive opens a session, and opens it only after the test raises `release`. Each signal keeps
+/// its permit, so neither side must be waiting first.
+#[derive(Clone, Default)]
+struct Hold {
+    opening: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+/// A provider that fulfills every node, each session once [`Hold::release`] lets it open.
+struct HeldProvider {
+    hold: Hold,
+    inner: ProtocolTestProvider,
+}
+
+impl ProviderRuntime for HeldProvider {
+    fn kind(&self) -> ProviderKind {
+        self.inner.kind()
+    }
+
+    fn open<'a>(&'a self, spec: SessionSpec) -> BoxFuture<'a, Result<Session, ProviderError>> {
+        Box::pin(async move {
+            self.hold.opening.notify_one();
+            self.hold.release.notified().await;
+            self.inner.open(spec).await
+        })
+    }
+}
+
+/// A repository with the workflows `held`, `calls` and `leaf`, served by a dispatcher that owns
+/// itself as a daemon's does, and whose agent sessions open as [`Fixture::hold`] lets them.
+struct Fixture {
+    tmp: TempDir,
+    engine: Arc<Engine>,
+    disp: Arc<Dispatcher>,
+    hold: Hold,
+}
+
+fn fixture() -> Fixture {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let person = tmp.path().join("person");
+    let data = tmp.path().join("data");
+    for dir in [&repo.join(".yunta/workflows"), &person, &data] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::write(repo.join(".yunta/config.yaml"), PROJECT_CONFIG).unwrap();
+    for (name, text) in [
+        ("held", HELD_WORKFLOW),
+        ("calls", CALLS_WORKFLOW),
+        ("leaf", LEAF_WORKFLOW),
+    ] {
+        std::fs::write(repo.join(format!(".yunta/workflows/{name}.yaml")), text).unwrap();
+    }
+    let git = yunta_workspace::git::HermeticGit::new(
+        tmp.path().join("git"),
+        &yunta_testkit::host::path_var(),
+    )
+    .unwrap();
+    git.run(&repo, &["init", "-b", "main"]).unwrap();
+    git.run(&repo, &["add", "."]).unwrap();
+    git.run(&repo, &["commit", "-m", "initial"]).unwrap();
+
+    let clock: Clock = Arc::new(|| Timestamp::from_millis(1_780_000_000_000));
+    let engine = Arc::new(
+        Engine::open(
+            repo,
+            person,
+            data,
+            Arc::new(InMemoryForge::new()),
+            clock,
+            true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
+        )
+        .unwrap(),
+    );
+    let hold = Hold::default();
+    let trace = TestProviderTrace::new();
+    let provider_hold = hold.clone();
+    engine.set_provider_factory(Arc::new(move |kind| {
+        Box::new(HeldProvider {
+            hold: provider_hold.clone(),
+            inner: ProtocolTestProvider::new(
+                kind,
+                ProtocolTestMode::AutoFulfill,
+                Arc::clone(&trace),
+            ),
+        })
+    }));
+    let disp = Arc::new(
+        Dispatcher::new(
+            Arc::clone(&engine),
+            tmp.path().join("yunta.sock"),
+            "local-admin".into(),
+        )
+        .unwrap(),
+    );
+    disp.attach_self(&disp);
+    Fixture {
+        tmp,
+        engine,
+        disp,
+        hold,
+    }
+}
+
+async fn rpc(disp: &Dispatcher, method: &str, params: Value) -> Result<Value, ProtocolError> {
+    let auth = AuthContext::local_admin("local-admin".to_string());
+    let resp = disp
+        .handle_with_auth(
+            RpcRequest::new(RpcId::Number(1), method, params),
+            Surface::Cli,
+            &auth,
+        )
+        .await;
+    match resp.error {
+        Some(err) => Err(err.data),
+        None => Ok(resp.result.unwrap_or(Value::Null)),
+    }
+}
+
+/// `run.start` with `params`, answered with a run.
+async fn start(disp: &Dispatcher, params: Value) -> Result<RunView, ProtocolError> {
+    rpc(disp, "run.start", params)
+        .await
+        .map(|run| serde_json::from_value(run).unwrap())
+}
+
+/// What `wait` gives, failing the test with `what` when it gives nothing within [`WAIT_BOUND`].
+async fn within<T>(what: &str, wait: impl Future<Output = T>) -> T {
+    tokio::time::timeout(WAIT_BOUND, wait)
+        .await
+        .unwrap_or_else(|_| panic!("{what} did not happen within {WAIT_BOUND:?}"))
+}
+
+/// The first run of `run` that `told` hears is no longer running.
+async fn settled(told: &mut broadcast::Receiver<RpcNotification>, run: &RunId) -> RunView {
+    within("a subscriber being told the run settled", async {
+        loop {
+            let notification = match told.recv().await {
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                received => received.expect("the dispatcher keeps telling its subscribers"),
+            };
+            if let Some(SubscriptionEvent::RunChanged { change, .. }) =
+                SubscriptionEvent::from_notification(&notification)
+            {
+                if change.run_id == *run && change.snapshot.status != RunStatus::Running {
+                    return change.snapshot;
+                }
+            }
+        }
+    })
+    .await
+}
+
+/// The run's first node opening its session, which the test then holds until it releases it.
+async fn opened(hold: &Hold) {
+    within(
+        "the run's first node opening its session",
+        hold.opening.notified(),
+    )
+    .await;
+}
+
+/// With `return_after_commit`, a start whose first node is held answers with a run that is
+/// `running`, and a subscriber is told once the run finishes after the release. The call is raced
+/// against the node's session: a call that answers first answered while the node was held; a
+/// session that opens first is released, and the call still answers with the run it read before
+/// the drive moved it on, where a start that drove the run would answer with the finished run. On
+/// this one-thread runtime the drive the call spawns runs only once the call yields, after that
+/// read.
+///
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/engine/src/engine.rs`, `crates/protocol/src/methods.rs`
+#[tokio::test]
+async fn a_detached_start_answers_with_the_running_run_before_its_first_node_ends() {
+    let fx = fixture();
+    let mut told = fx.disp.subscribe_notifications();
+    let call = start(
+        &fx.disp,
+        json!({"workflow": "held", "request": "the release notes", "return_after_commit": true}),
+    );
+    tokio::pin!(call);
+    let (answered, held) = within("the start answering", async {
+        tokio::select! {
+            biased;
+            answer = &mut call => (answer, true),
+            () = fx.hold.opening.notified() => {
+                fx.hold.release.notify_one();
+                ((&mut call).await, false)
+            }
+        }
+    })
+    .await;
+    let answered = answered.unwrap();
+    assert_eq!(answered.status, RunStatus::Running, "{answered:#?}");
+    assert!(answered.sessions.is_empty(), "{answered:#?}");
+    if held {
+        opened(&fx.hold).await;
+        fx.hold.release.notify_one();
+    }
+
+    let finished = settled(&mut told, &answered.id).await;
+    assert_eq!(finished.status, RunStatus::Finished, "{finished:#?}");
+    assert!(finished.revision > answered.revision, "{finished:#?}");
+    assert_eq!(fx.engine.list_runs().unwrap().len(), 1);
+}
+
+/// Without `return_after_commit`, the same start answers only once the run settles: the call has
+/// not answered when the node's session opens, and answers with the finished run after the
+/// release.
+///
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/engine/src/engine.rs`
+#[tokio::test]
+async fn an_attached_start_answers_once_its_run_settles() {
+    let fx = fixture();
+    let call = start(
+        &fx.disp,
+        json!({"workflow": "held", "request": "the release notes"}),
+    );
+    tokio::pin!(call);
+    within("the run's first node opening its session", async {
+        tokio::select! {
+            biased;
+            answer = &mut call => panic!("the start answered while its node was held: {answer:#?}"),
+            () = fx.hold.opening.notified() => {}
+        }
+    })
+    .await;
+    fx.hold.release.notify_one();
+    let answered = within("the start answering once its run settled", call)
+        .await
+        .unwrap();
+    assert_eq!(answered.status, RunStatus::Finished, "{answered:#?}");
+    assert_eq!(
+        answered.revision,
+        fx.engine.get_run(&answered.id).unwrap().revision,
+        "the answer is the run as it settled"
+    );
+}
+
+/// With `return_after_commit`, a start answers as it does without it, for what a start decides
+/// before the run exists: a refusal carries the launch report `run.preflight` gives; a reserved
+/// input and a reserved idempotency key are refused; and a used idempotency key returns its run,
+/// which a second start does not refuse for the place of `limits.parallel_runs` that run holds.
+///
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/engine/src/engine.rs`
+#[tokio::test]
+async fn a_detached_start_decides_what_an_attached_start_decides() {
+    let fx = fixture();
+    let mut told = fx.disp.subscribe_notifications();
+
+    let report: PreflightReport = serde_json::from_value(
+        rpc(
+            &fx.disp,
+            "run.preflight",
+            json!(RunPreflightParams {
+                run: RunRequest {
+                    workflow: "held".into(),
+                    ..Default::default()
+                },
+                mode: PreflightMode::Launch,
+            }),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let refused = start(
+        &fx.disp,
+        json!({"workflow": "held", "return_after_commit": true}),
+    )
+    .await
+    .expect_err("a start without its required request is refused");
+    assert_eq!(
+        PreflightReport::of_refusal(&refused).as_ref(),
+        Some(&report),
+        "{refused:?}"
+    );
+    assert_eq!(
+        report.issues.iter().map(|i| &i.kind).collect::<Vec<_>>(),
+        vec![&PreflightIssueKind::InputMissing {
+            input: "request".into()
+        }]
+    );
+    for (params, rule) in [
+        (
+            json!({"workflow": "held", "request": "notes", "inputs": {"merge-repair-item-id": "item-1"}, "return_after_commit": true}),
+            "reserved_input",
+        ),
+        (
+            json!({"workflow": "held", "request": "notes", "idempotency_key": "__yunta_internal:notes", "return_after_commit": true}),
+            "reserved_idempotency_key",
+        ),
+    ] {
+        let err = start(&fx.disp, params)
+            .await
+            .expect_err("a reserved name is refused");
+        assert_eq!(err.rule.as_deref(), Some(rule), "{err:?}");
+    }
+    assert!(fx.engine.list_runs().unwrap().is_empty());
+
+    let keyed = json!({"workflow": "held", "request": "notes", "idempotency_key": "notes-1", "return_after_commit": true});
+    let first = within(
+        "a start answering while its node is held",
+        start(&fx.disp, keyed.clone()),
+    )
+    .await
+    .unwrap();
+    let again = within("a retried start answering", start(&fx.disp, keyed))
+        .await
+        .unwrap();
+    assert_eq!(again.id, first.id, "a used key returns its run");
+    opened(&fx.hold).await;
+    fx.hold.release.notify_one();
+    assert_eq!(
+        settled(&mut told, &first.id).await.status,
+        RunStatus::Finished
+    );
+    assert_eq!(fx.engine.list_runs().unwrap().len(), 1);
+}
+
+/// Two detached starts of one idempotency key on two threads at once give one run: the second
+/// gets back the run the first wrote, and is not refused for the one place of
+/// `limits.parallel_runs` that run holds. Each start of a key looks for the key's run, asks the
+/// launch report and writes in a turn of its own.
+///
+/// Reached by: `crates/engine/src/engine.rs`, `crates/server/src/dispatch.rs`
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_detached_starts_of_one_key_give_one_run() {
+    let fx = fixture();
+    let mut told = fx.disp.subscribe_notifications();
+    let raced = json!({"workflow": "held", "request": "notes", "idempotency_key": "notes", "return_after_commit": true});
+    let starts = [raced.clone(), raced].map(|params| {
+        let disp = Arc::clone(&fx.disp);
+        tokio::spawn(async move { start(&disp, params).await })
+    });
+    let [one, other] = starts;
+    let (one, other) = within("both starts answering while the node is held", async {
+        (one.await.unwrap().unwrap(), other.await.unwrap().unwrap())
+    })
+    .await;
+    assert_eq!(one.id, other.id, "one key gives one run");
+    assert_eq!(fx.engine.list_runs().unwrap().len(), 1);
+    opened(&fx.hold).await;
+    fx.hold.release.notify_one();
+    assert_eq!(
+        settled(&mut told, &one.id).await.status,
+        RunStatus::Finished
+    );
+}
+
+/// A drive that fails after a detached start answered has no caller to tell: the run records its
+/// own stop with the fault, here a call of a workflow removed while the node before it ran, and
+/// a subscriber is told.
+///
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/engine/src/engine.rs`
+#[tokio::test]
+async fn a_drive_that_fails_after_a_detached_answer_stops_the_run_with_its_fault() {
+    let fx = fixture();
+    let mut told = fx.disp.subscribe_notifications();
+    let call = start(
+        &fx.disp,
+        json!({"workflow": "calls", "return_after_commit": true}),
+    );
+    tokio::pin!(call);
+    let answered = within("the run's first node opening its session", async {
+        tokio::select! {
+            biased;
+            answer = &mut call => {
+                fx.hold.opening.notified().await;
+                Some(answer)
+            }
+            () = fx.hold.opening.notified() => None,
+        }
+    })
+    .await;
+    std::fs::remove_file(fx.tmp.path().join("repo/.yunta/workflows/leaf.yaml")).unwrap();
+    fx.hold.release.notify_one();
+    let answered = match answered {
+        Some(answer) => answer,
+        None => within("the start answering", call).await,
+    }
+    .unwrap();
+    assert_eq!(answered.status, RunStatus::Running, "{answered:#?}");
+
+    let stopped = settled(&mut told, &answered.id).await;
+    assert_eq!(stopped.status, RunStatus::Stopped, "{stopped:#?}");
+    assert!(
+        matches!(
+            &stopped.stop_reason,
+            Some(StopReason::EngineFault { fault_id }) if fault_id == "not_found"
+        ),
+        "{stopped:#?}"
+    );
+}

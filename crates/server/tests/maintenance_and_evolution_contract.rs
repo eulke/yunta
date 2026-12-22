@@ -26,11 +26,11 @@ use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use yunta_client::http::HttpClient;
 use yunta_client::socket::UnixSocketClient;
-use yunta_domain::config::Config;
 use yunta_domain::event::{Actor, Event, EventBody, Surface};
 use yunta_domain::id::{Digest, ProjectId, RunId, Seq, Timestamp, WorkflowName};
 use yunta_domain::policy::{OrgPolicy, SignedPolicyBundle};
 use yunta_engine::engine::{Clock, Engine};
+use yunta_engine::trust::DaemonCaBundle;
 use yunta_forge::port::InMemoryForge;
 use yunta_protocol::error::ErrorCode;
 use yunta_protocol::methods::{
@@ -99,9 +99,20 @@ nodes:
     }
 }
 
+/// A gateway configuration the Ready dispatcher accepts.
+fn working_gateway() -> GatewayConfig {
+    GatewayConfig {
+        enabled: true,
+        upstream_endpoint: "https://api.example.invalid".into(),
+        upstream_path: "/messages".into(),
+        provider_api_key: "sk-ant-secret-gw-key".into(),
+        provider_header: "x-api-key".into(),
+    }
+}
+
 fn build_drifted_maintenance_context(
     tmp: &TempDir,
-    webhook_cfg: WebhookWorkerConfig,
+    gateway: GatewayConfig,
     seed_running_run: bool,
 ) -> (MaintenanceContext, std::path::PathBuf, std::path::PathBuf) {
     let project = tmp.path().join("project");
@@ -129,7 +140,7 @@ fn build_drifted_maintenance_context(
                     project: ProjectId::example(),
                     workflow: WorkflowName::parse("gateflow").unwrap(),
                     workflow_digest: Digest::of_bytes(b"wf"),
-                    config: Box::new(Config::default()),
+                    config: Box::default(),
                     base_sha: "HEAD".into(),
                     inputs: BTreeMap::new(),
                     given_gates: BTreeMap::new(),
@@ -141,6 +152,8 @@ fn build_drifted_maintenance_context(
                     merge_repair_item_id: None,
                     workflow_pack: None,
                     workflow_pack_digest: None,
+                    project_config_blob: None,
+                    remote_caller: false,
                 },
             };
             store.append(&ev).unwrap();
@@ -170,17 +183,9 @@ fn build_drifted_maintenance_context(
         env_backend_pref: Some("inmemory".into()),
         storage_secrets: vec!["top-secret-storage-token".into()],
         oidc_verifier: None,
-        gateway: Some((
-            GatewayConfig {
-                enabled: true,
-                upstream_endpoint: "https://api.example.invalid".into(),
-                upstream_path: "/messages".into(),
-                provider_api_key: "sk-ant-secret-gw-key".into(),
-                provider_header: "x-api-key".into(),
-            },
-            None,
-        )),
-        webhook_cfg,
+        ca_bundle: DaemonCaBundle::default(),
+        gateway: Some(gateway),
+        webhook_cfg: WebhookWorkerConfig::default(),
         schedule_poll: Duration::from_secs(30),
         receipt_renderer: None,
         remote_mode: false,
@@ -194,6 +199,7 @@ fn build_drifted_maintenance_context(
         socket_path: socket_path.clone(),
         actor_id: "alice".into(),
         external_sandbox: true,
+        host_paths: yunta_testkit::host::host_paths(tmp.path().join("home")),
         forge: Arc::new(InMemoryForge::new()),
         forge_factory: None,
         clock: fixed_clock(),
@@ -209,7 +215,7 @@ async fn maintenance_mode_preserves_live_unix_and_ws_pushes_cookies_local_web_bu
 ) {
     let tmp = TempDir::new().unwrap();
     let (ctx, db_path, socket_path) =
-        build_drifted_maintenance_context(&tmp, WebhookWorkerConfig::default(), true);
+        build_drifted_maintenance_context(&tmp, working_gateway(), true);
     let service = DaemonService::new_maintenance(ctx);
 
     let sock_lock = DaemonLock::try_acquire(
@@ -602,13 +608,13 @@ async fn maintenance_mode_preserves_live_unix_and_ws_pushes_cookies_local_web_bu
 }
 
 #[tokio::test]
-async fn worker_spawn_failure_during_transition_keeps_daemon_in_maintenance_mode() {
+async fn ready_setup_failure_during_transition_keeps_daemon_in_maintenance_mode() {
     let tmp = TempDir::new().unwrap();
-    let bad_wh = WebhookWorkerConfig {
-        ca_pem: Some(b"-----BEGIN CERTIFICATE-----\nINVALID\n-----END CERTIFICATE-----\n".to_vec()),
-        ..WebhookWorkerConfig::default()
+    let bad_gateway = GatewayConfig {
+        provider_header: "not a header name".into(),
+        ..working_gateway()
     };
-    let (ctx, _db_path, _socket_path) = build_drifted_maintenance_context(&tmp, bad_wh, false);
+    let (ctx, _db_path, _socket_path) = build_drifted_maintenance_context(&tmp, bad_gateway, false);
     let service = DaemonService::new_maintenance(ctx);
 
     let resp = service
@@ -617,13 +623,15 @@ async fn worker_spawn_failure_during_transition_keeps_daemon_in_maintenance_mode
             Surface::Cli,
         )
         .await;
-    assert!(
-        resp.error.is_some(),
-        "invalid webhook CA PEM during worker spawn must return an error"
+    assert_eq!(
+        resp.error.as_ref().and_then(|e| e.data.rule.as_deref()),
+        Some("invalid_gateway_header"),
+        "a gateway the Ready dispatcher cannot configure must fail the transition: {:?}",
+        resp.error
     );
     assert!(
         service.ready_dispatcher().is_none(),
-        "daemon must remain in Maintenance Mode when spawn_background_workers fails"
+        "daemon must remain in Maintenance Mode when Ready setup fails"
     );
 
     // `daemon.stop { only_if_idle: true }` still succeeds cleanly in Maintenance Mode.
@@ -690,6 +698,7 @@ async fn lost_signing_key_recovers_via_maintenance_while_tampered_same_key_fails
         socket_path,
         actor_id: "alice".into(),
         external_sandbox: true,
+        host_paths: yunta_testkit::host::host_paths(tmp.path().join("home")),
         forge: Arc::new(InMemoryForge::new()),
         forge_factory: None,
         clock: fixed_clock(),
@@ -755,7 +764,7 @@ async fn lost_signing_key_recovers_via_maintenance_while_tampered_same_key_fails
 async fn remote_http_maintenance_endpoints_role_negotiation_and_person_migration_redaction() {
     let tmp = TempDir::new().unwrap();
     let (ctx, _db_path, _socket_path) =
-        build_drifted_maintenance_context(&tmp, WebhookWorkerConfig::default(), false);
+        build_drifted_maintenance_context(&tmp, working_gateway(), false);
     let maint_service = DaemonService::new_maintenance(ctx);
     let maint_http = RemoteServer::bind_service(
         "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
@@ -814,6 +823,7 @@ async fn remote_http_maintenance_endpoints_role_negotiation_and_person_migration
             Arc::new(InMemoryForge::new()),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp2.path().join("home")),
         )
         .unwrap(),
     );
@@ -1010,6 +1020,7 @@ async fn engine_fold_run_state_recovers_from_stale_and_corrupt_run_snapshots() {
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
     let run = engine

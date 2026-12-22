@@ -21,6 +21,7 @@ use yunta_domain::id::{
     Digest, NodeId, NodePath, OptionId, OutputName, RunId, Seq, SessionId, StepId, StepKind,
     Timestamp,
 };
+use yunta_domain::launch::LaunchIssue;
 use yunta_domain::naming::{
     resolve_workspace_names, BranchNamingConfig, NamingContext, WorkspaceNamingConfig,
     WorkspaceVarSpec, WorktreeNamingConfig,
@@ -30,15 +31,16 @@ use yunta_exec::command::run_confined_command;
 use yunta_exec::judge::{CheckSpec, CheckStatus, CheckVerdict, JudgmentPhase};
 use yunta_forge::port::{CommitCheckSpec, PullRequestSpec};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
+use yunta_sandbox::ca_bundle::CaBundle;
+use yunta_sandbox::process::ProcessMark;
 use yunta_sandbox::proxy::EgressProxy;
 use yunta_store::traits::BlobStore;
 use yunta_workspace::lease::LeaseKind;
 
 use crate::engine::Engine;
 use crate::exec_loop::confinement::{
-    bind_session_proxy_with_policy, build_command_confinement,
-    resolve_declared_secrets_with_patterns, unconditional_protected_patterns,
-    CommandConfinementInput,
+    bind_session_proxy_with_policy, build_command_confinement, resolve_declared_secrets,
+    unconditional_protected_patterns, CommandConfinementInput, ProxyBindError,
 };
 use crate::exec_loop::prompt::resolve_scope_patterns;
 use crate::exec_loop::{
@@ -46,6 +48,7 @@ use crate::exec_loop::{
     next_temp_nonce, short_run_id, DEFAULT_CMD_TIMEOUT_SECS, MAX_STORED_OUTPUT_BYTES,
 };
 use crate::notes::parse_unified_diff_lines;
+use crate::refusal::LaunchFailure;
 use crate::tools::validate::path_in_scope_list;
 use crate::workflows::sha256_hex;
 
@@ -366,8 +369,53 @@ pub async fn execute_run_command(
     let redaction_patterns = active_policy
         .as_ref()
         .map_or(&[][..], |p| p.redaction_patterns.as_slice());
-    let (secrets, _) =
-        resolve_declared_secrets_with_patterns(&state.config, &merged_secrets, redaction_patterns);
+    // An issue that stops the command before it starts fails the visit, and the step's failure
+    // decision shows each issue with its fix.
+    let refused = |issues: Vec<LaunchIssue>| {
+        engine.append_next_event(
+            run_id,
+            Actor::engine(),
+            EventBody::NodeFailed {
+                node: node.clone(),
+                visit,
+                failure: Failure::LaunchRefused { issues },
+                retry_at: None,
+            },
+        )
+    };
+    let launch_config = match engine.run_launch_config(state) {
+        Ok(config) => config,
+        Err(crate::engine::HostConfigError::Layer { layer, .. }) => {
+            return refused(vec![layer.into()])
+        }
+        Err(err) => return Err(err.into()),
+    };
+    let mut issues: Vec<LaunchIssue> = Vec::new();
+    let secrets = resolve_declared_secrets(&launch_config, engine.host_paths(), &merged_secrets)
+        .unwrap_or_else(|issue| {
+            issues.push(issue.into());
+            BTreeMap::new()
+        });
+    let ca_bundle = if matches!(
+        merged_network,
+        Some(NetworkSpec::Open | NetworkSpec::Hosts(_))
+    ) {
+        crate::trust::load_ca_bundle(
+            &launch_config.host,
+            engine.host_paths(),
+            engine.data_dir(),
+            &[engine.project_root(), &tree],
+        )
+        .unwrap_or_else(|issue| {
+            issues.push(issue.into());
+            CaBundle::default()
+        })
+    } else {
+        CaBundle::default()
+    };
+    if !issues.is_empty() {
+        return refused(issues);
+    }
     engine.remember_redaction_secrets(secrets.values().cloned());
     let mut redaction_vals = engine.collect_redaction_secrets();
     redaction_vals.extend(secrets.values().cloned());
@@ -390,22 +438,32 @@ pub async fn execute_run_command(
         .await
         .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
 
-    let mut proxy_config = state.config.clone();
-    if let Some(live_proxy) = engine.load_config().upstream_proxy {
-        proxy_config.upstream_proxy = Some(live_proxy);
-    }
-    let proxy = bind_session_proxy_with_policy(
+    let proxy = match bind_session_proxy_with_policy(
         &sess_dir,
         super::confinement::proxy_password()?,
         None,
         merged_network.as_ref(),
-        &proxy_config,
+        &launch_config,
         &[],
         engine.is_external_sandbox(),
         active_policy.as_ref(),
     )
     .await
-    .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("proxy"), e))?;
+    {
+        Ok(proxy) => proxy,
+        Err(ProxyBindError::Refused(issue)) => {
+            // best-effort: the command never ran, so its fresh directory holds nothing.
+            let _ = tokio::fs::remove_dir_all(&sess_dir).await;
+            return refused(vec![issue.into()]);
+        }
+        Err(ProxyBindError::Bind(detail)) => {
+            return Err(ProtocolError::new(
+                ErrorCode::Internal,
+                Some("proxy"),
+                detail,
+            ))
+        }
+    };
     let proxy_credentials: Vec<_> = proxy
         .iter()
         .flat_map(EgressProxy::redaction_values)
@@ -415,7 +473,7 @@ pub async fn execute_run_command(
         yunta_sandbox::env::SecretRedactor::with_patterns(redaction_vals, redaction_patterns);
     let proxy_ep = proxy.as_ref().map(|p| p.endpoint().clone());
 
-    let run_res: Result<_, ProtocolError> = async {
+    let run_res: Result<_, LaunchFailure> = async {
         let run_changed_before = if writable && tree.join(".git").exists() {
             let git = engine.workspace().git().clone();
             let tree_for_git = tree.clone();
@@ -429,30 +487,33 @@ pub async fn execute_run_command(
             Vec::new()
         };
         let helper = super::confinement::resolve_helper_binary();
-        // Cleanup scans the whole host. Independent stores can issue the same run ID,
-        // and multiple commands in one run can share a visit number.
-        let session_mark = format!(
-            "cmd-{run_id}-{visit}-{}-{}",
-            std::process::id(),
-            next_temp_nonce()
+        // Several commands in one run can share a visit number.
+        let process_mark = ProcessMark::new(
+            engine.data_dir(),
+            &format!("cmd-{run_id}-{visit}-{}", next_temp_nonce()),
         );
         let mut conf = build_command_confinement(&CommandConfinementInput {
             tree: &tree,
             project_root: engine.project_root(),
             data_dir: engine.data_dir(),
             session_dir: &sess_dir,
-            session_mark: &session_mark,
+            process_mark: &process_mark,
             step_id: Some(step.as_str()),
             writable_tree: writable,
-            config: &state.config,
+            config: &launch_config,
             secrets: &secrets,
             proxy: proxy_ep.as_ref(),
             external_sandbox: engine.is_external_sandbox(),
             helper_binary: helper,
+            host_paths: engine.host_paths(),
         })
         .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("sandbox"), e.to_string()))?;
         let (run_env_eps, run_env_vars) = engine.active_run_env_bindings(run_id);
         super::confinement::apply_env_endpoints(&mut conf, &run_env_eps, &run_env_vars);
+        ca_bundle
+            .stage(&sess_dir, &mut conf)
+            .await
+            .map_err(|issue| LaunchFailure::Refused(issue.into()))?;
 
         if !context_sections.is_empty() {
             let ctx_path = sess_dir.join("context.md");
@@ -489,7 +550,7 @@ pub async fn execute_run_command(
         let outcome = run_confined_command(
             &conf,
             &cmd_str,
-            &session_mark,
+            &process_mark,
             timeout,
             effective_inline_limit(&state.config),
             &redactor,
@@ -505,7 +566,11 @@ pub async fn execute_run_command(
         p.close().await;
     }
 
-    let (run_changed_before, declared_outputs, outputs_path, outcome) = run_res?;
+    let (run_changed_before, declared_outputs, outputs_path, outcome) = match run_res {
+        Ok(ran) => ran,
+        Err(LaunchFailure::Refused(issue)) => return refused(vec![issue]),
+        Err(LaunchFailure::Engine(err)) => return Err(err),
+    };
 
     let combined = format!("{}\n{}", outcome.stdout, outcome.stderr);
     let put_res = engine
@@ -674,7 +739,6 @@ pub async fn execute_run_command(
                 visit,
                 failure: Failure::Command {
                     exit_code: outcome.exit_code,
-                    rule: None,
                     output: output_digest,
                 },
                 retry_at: None,
@@ -915,6 +979,17 @@ pub async fn execute_delivery_judge(
         extra_invariant_plans,
     );
     let dp_token = sanitize_dir_token(&delivery_point);
+    let refused = RefusedDelivery {
+        engine,
+        run_id,
+        state,
+        delivery_point: &delivery_point,
+        call_path,
+    };
+    let launch_config = match engine.run_launch_config(state) {
+        Ok(config) => config,
+        Err(err) => return refused.fail(err.into()),
+    };
 
     let nonce = next_temp_nonce();
     // Prepare clean judgment tree at `commit` (linking warm caches ONLY from trusted base repo,
@@ -950,7 +1025,7 @@ pub async fn execute_delivery_judge(
     let missing = if missing.is_none() && !pending_proofs.is_empty() {
         let base = super::closing::ProofBase {
             run_id,
-            config: &state.config,
+            config: &launch_config,
             commit: &state.base_sha,
             candidate: &judge_tree_path,
         };
@@ -959,7 +1034,11 @@ pub async fn execute_delivery_judge(
                 prior_red_on_base.extend(pending_proofs.into_iter().map(|(spec, _)| spec.id));
                 None
             }
-            Err(cause) => Some(cause),
+            Err(super::closing::UnprovenProof::Unproven(cause)) => Some(cause),
+            Err(super::closing::UnprovenProof::Refused(issue)) => {
+                remove_judgment_tree(engine, delivery_jt.take());
+                return refused.fail(LaunchFailure::Refused(issue));
+            }
         }
     } else {
         missing
@@ -1018,7 +1097,7 @@ pub async fn execute_delivery_judge(
             match crate::environments::provision_virgin_envs_for_delivery(
                 engine,
                 run_id,
-                &state.config,
+                &launch_config,
                 &required_envs,
                 &judge_tree_path,
                 nonce,
@@ -1026,13 +1105,9 @@ pub async fn execute_delivery_judge(
             .await
             {
                 Ok(lease) => Some(lease),
-                Err(err) => {
-                    if let Some(jt) = delivery_jt.take() {
-                        // best-effort: clean up temporary judgment tree after env provision error.
-                        let _ = engine.workspace().remove_tree(&jt.path);
-                        drop(jt);
-                    }
-                    return Err(err);
+                Err(failure) => {
+                    remove_judgment_tree(engine, delivery_jt.take());
+                    return refused.fail(failure);
                 }
             }
         } else {
@@ -1053,9 +1128,12 @@ pub async fn execute_delivery_judge(
             &runnable_specs,
             &judge_tree_path,
             &sess_dir,
-            &format!("judge-{run_id}-{delivery_point}-{nonce}"),
+            &ProcessMark::new(
+                engine.data_dir(),
+                &format!("judge-{run_id}-{delivery_point}-{nonce}"),
+            ),
             Some(step.as_str()),
-            &state.config,
+            &launch_config,
             env_endpoints.as_ref(),
             state.config.limits.judgment_timeout(),
             clone_ms,
@@ -1063,16 +1141,12 @@ pub async fn execute_delivery_judge(
         .await;
         let report = match report_res {
             Ok(r) => r,
-            Err(err) => {
+            Err(failure) => {
                 if let Some(ref lease) = virgin_lease {
                     crate::environments::release_virgin_envs(engine, &lease.stack_ids).await;
                 }
-                if let Some(jt) = delivery_jt.take() {
-                    // best-effort: clean up temporary judgment tree after error while still holding its lease.
-                    let _ = engine.workspace().remove_tree(&jt.path);
-                    drop(jt);
-                }
-                return Err(err);
+                remove_judgment_tree(engine, delivery_jt.take());
+                return refused.fail(failure);
             }
         };
 
@@ -1085,6 +1159,8 @@ pub async fn execute_delivery_judge(
             .as_ref()
             .map(|p| p.as_str().to_string())
             .unwrap_or_else(|| "default".to_string());
+        // A stability pass whose launch is refused fails the delivery judgment like the first pass.
+        let mut stability_refused = None;
         let known_flaky_tests: BTreeSet<String> = engine
             .store_arc()
             .list_flaky_tests()
@@ -1116,13 +1192,15 @@ pub async fn execute_delivery_judge(
                 && v.is_guard
                 && check_spec.is_some_and(|s| s.report_junit)
             {
-                if let (Some(spec), Some(head_xml)) = (check_spec, v.report_xml.as_deref()) {
+                if let (Some(spec), Some(head_xml)) = (check_spec, v.report_xml.clone()) {
                     let mut base_xmls = Vec::new();
+                    let mut base_refused = None;
                     for pass in 0..BASE_FLAKE_VERIFY_PASSES {
-                        if let Some(xml) = run_single_base_flake_pass(
+                        match run_single_base_flake_pass(
                             engine,
                             run_id,
                             state,
+                            &launch_config,
                             spec,
                             virgin_lease.as_mut(),
                             nonce,
@@ -1130,18 +1208,31 @@ pub async fn execute_delivery_judge(
                         )
                         .await
                         {
-                            base_xmls.push(xml);
+                            Ok(Some(xml)) => base_xmls.push(xml),
+                            Ok(None) => {}
+                            Err(issue) => {
+                                base_refused = Some(issue);
+                                break;
+                            }
                         }
                     }
                     let base_refs: Vec<&str> = base_xmls.iter().map(String::as_str).collect();
-                    if let Ok(yunta_domain::flakiness::FlakeDiagnosis::PreexistingBaseFlake {
-                        ..
-                    }) = engine.diagnose_guard_flakiness(
+                    if let Some(issue) = base_refused {
+                        // The guard stays red: a base that could not be judged clears nothing.
+                        let remote = state.remote_caller || engine.is_remote_mode();
+                        v.full_output.push_str(&format!(
+                            "\nThe base comparison could not launch: {}; {}\n",
+                            issue.message(remote),
+                            issue.fix(remote)
+                        ));
+                    } else if let Ok(
+                        yunta_domain::flakiness::FlakeDiagnosis::PreexistingBaseFlake { .. },
+                    ) = engine.diagnose_guard_flakiness(
                         run_id,
                         &project_id_str,
                         &v.id,
                         false,
-                        head_xml,
+                        &head_xml,
                         &base_refs,
                     ) {
                         v.status = CheckStatus::Green;
@@ -1188,24 +1279,30 @@ pub async fn execute_delivery_judge(
                             .as_ref()
                             .map_or(judge_tree_path.as_path(), |jt| jt.path.as_path());
                         if let Some(ref mut lease) = virgin_lease {
-                            if crate::environments::reset_virgin_envs_and_reseed(
+                            if let Err(failure) = crate::environments::reset_virgin_envs_and_reseed(
                                 engine,
                                 run_id,
-                                &state.config,
+                                &launch_config,
                                 stab_tree_path,
                                 lease,
                             )
                             .await
-                            .is_err()
                             {
                                 if let Some(jt) = stab_jt {
                                     // best-effort: clean up stability worktree after env reset error.
                                     let _ = engine.workspace().remove_tree(&jt.path);
                                 }
-                                v = unavailable_stability_pass(
-                                    v,
-                                    "cannot reset stability environment",
-                                );
+                                match failure {
+                                    LaunchFailure::Refused(issue) => {
+                                        stability_refused = Some(issue)
+                                    }
+                                    LaunchFailure::Engine(_) => {
+                                        v = unavailable_stability_pass(
+                                            v,
+                                            "cannot reset stability environment",
+                                        );
+                                    }
+                                }
                                 break;
                             }
                         }
@@ -1224,20 +1321,29 @@ pub async fn execute_delivery_judge(
                                 std::slice::from_ref(spec),
                                 stab_tree_path,
                                 &stab_sess_dir,
-                                &format!("judge-{run_id}-{delivery_point}-{nonce}-s{pass}"),
+                                &ProcessMark::new(
+                                    engine.data_dir(),
+                                    &format!("judge-{run_id}-{delivery_point}-{nonce}-s{pass}"),
+                                ),
                                 Some(step.as_str()),
-                                &state.config,
+                                &launch_config,
                                 stab_env.as_ref(),
                                 state.config.limits.judgment_timeout(),
                                 0,
                             )
-                            .await
-                            .ok()
-                            .and_then(|r| r.verdicts.into_iter().next());
+                            .await;
                         if let Some(jt) = stab_jt {
                             // best-effort: clean up temporary stability pass worktree.
                             let _ = engine.workspace().remove_tree(&jt.path);
                         }
+                        let next_verdict = match next_verdict {
+                            Ok(report) => report.verdicts.into_iter().next(),
+                            Err(LaunchFailure::Refused(issue)) => {
+                                stability_refused = Some(issue);
+                                break;
+                            }
+                            Err(LaunchFailure::Engine(_)) => None,
+                        };
                         let Some(next) = next_verdict else {
                             v = unavailable_stability_pass(v, "cannot execute stability check");
                             break;
@@ -1261,6 +1367,10 @@ pub async fn execute_delivery_judge(
                         break;
                     }
                 }
+            }
+
+            if stability_refused.is_some() {
+                break;
             }
 
             let out_digest = if v.full_output.is_empty() {
@@ -1302,6 +1412,10 @@ pub async fn execute_delivery_judge(
         if let Some(ref lease) = virgin_lease {
             crate::environments::release_virgin_envs(engine, &lease.stack_ids).await;
         }
+        if let Some(issue) = stability_refused {
+            remove_judgment_tree(engine, delivery_jt.take());
+            return refused.fail(LaunchFailure::Refused(issue));
+        }
     }
 
     // Evaluate `gone` criteria cleanly on the delivered tree, skipping accepted contested deviations.
@@ -1338,12 +1452,7 @@ pub async fn execute_delivery_judge(
         });
     }
 
-    // Clean up temporary judgment tree while still holding its lease, then drop the lease.
-    if let Some(jt) = delivery_jt.take() {
-        // best-effort: remove temporary delivery judgment tree after verdicts are recorded.
-        let _ = engine.workspace().remove_tree(&jt.path);
-        drop(jt);
-    }
+    remove_judgment_tree(engine, delivery_jt.take());
 
     // Record real verdicts in the append-only event log.
     engine.append_next_event(
@@ -1360,46 +1469,119 @@ pub async fn execute_delivery_judge(
 
     if !all_passed {
         // Stop the run cleanly with an explicit decision so red delivery never ships.
-        let dec_id = engine.next_decision_id();
-        let dp_node = NodePath::parse(&delivery_point).unwrap_or_else(|_| {
-            call_path.cloned().unwrap_or_else(|| {
-                NodePath::parse("delivery").unwrap_or_else(|_| NodePath::example())
-            })
-        });
-        engine.append_next_event(
+        open_delivery_failure_decision(
+            engine,
             run_id,
-            Actor::engine(),
-            EventBody::DecisionOpened {
-                decision: dec_id,
-                decision_kind: DecisionKind::Failure,
-                node: dp_node,
-                menu: vec![
-                    DecisionOption {
-                        id: OptionId::parse("retry").unwrap_or_else(|_| OptionId::example()),
-                        label: "Retry delivery judgment".to_string(),
-                        offered: true,
-                        withheld_reason: None,
-                        to: None,
-                    },
-                    DecisionOption {
-                        id: OptionId::parse("stop").unwrap_or_else(|_| OptionId::example()),
-                        label: "Stop run".to_string(),
-                        offered: true,
-                        withheld_reason: None,
-                        to: None,
-                    },
-                ],
-                commit: Some(state.head_commit.clone()),
-                expires_at: None,
-                parked_session: None,
-                discarded_auto: None,
-                allowed_approvers: None,
-            },
+            state,
+            delivery_node(&delivery_point, call_path),
         )?;
         return Ok(true);
     }
 
     Ok(false)
+}
+
+/// The node a delivery judgment's failure is reported on: the delivery point, or the call (or
+/// `delivery`) when the point is no node path.
+fn delivery_node(delivery_point: &str, call_path: Option<&NodePath>) -> NodePath {
+    NodePath::parse(delivery_point).unwrap_or_else(|_| {
+        call_path
+            .cloned()
+            .unwrap_or_else(|| NodePath::parse("delivery").unwrap_or_else(|_| NodePath::example()))
+    })
+}
+
+/// Opens the failure decision of a delivery judgment on `node`: retry judges the delivery again,
+/// stop ends the run.
+fn open_delivery_failure_decision(
+    engine: &Engine,
+    run_id: &RunId,
+    state: &RunState,
+    node: NodePath,
+) -> Result<(), ProtocolError> {
+    engine.append_next_event(
+        run_id,
+        Actor::engine(),
+        EventBody::DecisionOpened {
+            decision: engine.next_decision_id(),
+            decision_kind: DecisionKind::Failure,
+            node,
+            menu: vec![
+                DecisionOption {
+                    id: OptionId::parse("retry").unwrap_or_else(|_| OptionId::example()),
+                    label: "Retry delivery judgment".to_string(),
+                    offered: true,
+                    withheld_reason: None,
+                    to: None,
+                },
+                DecisionOption {
+                    id: OptionId::parse("stop").unwrap_or_else(|_| OptionId::example()),
+                    label: "Stop run".to_string(),
+                    offered: true,
+                    withheld_reason: None,
+                    to: None,
+                },
+            ],
+            commit: Some(state.head_commit.clone()),
+            expires_at: None,
+            parked_session: None,
+            discarded_auto: None,
+            allowed_approvers: None,
+        },
+    )?;
+    Ok(())
+}
+
+/// Where a delivery judgment whose launch is refused fails. The judgment belongs to no node, so
+/// the failure is reported where a red delivery is: on the delivery point, whose failure decision
+/// shows each issue. Retry judges the delivery again; the engine's own error stops the run.
+struct RefusedDelivery<'a> {
+    engine: &'a Engine,
+    run_id: &'a RunId,
+    state: &'a RunState,
+    delivery_point: &'a str,
+    call_path: Option<&'a NodePath>,
+}
+
+impl RefusedDelivery<'_> {
+    fn fail(&self, failure: LaunchFailure) -> Result<bool, ProtocolError> {
+        let issue = match failure {
+            LaunchFailure::Refused(issue) => issue,
+            LaunchFailure::Engine(err) => return Err(err),
+        };
+        let node = delivery_node(self.delivery_point, self.call_path);
+        let local = self
+            .delivery_point
+            .rsplit_once('/')
+            .map_or(self.delivery_point, |(_, leaf)| leaf);
+        let visit = NodePath::parse(local)
+            .ok()
+            .and_then(|path| self.state.nodes.get(&path))
+            .map_or(1, |n| n.visits + 1);
+        self.engine.append_next_event(
+            self.run_id,
+            Actor::engine(),
+            EventBody::NodeFailed {
+                node: node.clone(),
+                visit,
+                failure: Failure::LaunchRefused {
+                    issues: vec![issue],
+                },
+                retry_at: None,
+            },
+        )?;
+        open_delivery_failure_decision(self.engine, self.run_id, self.state, node)?;
+        Ok(true)
+    }
+}
+
+/// Removes a temporary judgment tree while still holding its lease, then drops the lease.
+fn remove_judgment_tree(engine: &Engine, tree: Option<yunta_workspace::manager::JudgmentTree>) {
+    if let Some(jt) = tree {
+        // best-effort: the verdicts are recorded or the judgment stopped; a stale tree is collected later.
+        let _ = engine.workspace().remove_tree(&jt.path);
+        drop(jt);
+    }
 }
 
 /// Executes `Step::OpenPullRequest`: checks that changes exist, detects branch rebinds,
@@ -2289,6 +2471,17 @@ fn render_receipt_markdown(
     out
 }
 
+/// The box a session ran in, from the launch its `session_opened` recorded: the host config of
+/// that moment, never this machine's current config.
+fn receipt_sandbox_label(launch: &yunta_domain::launch::SessionLaunch) -> String {
+    let backend = launch.sandbox.as_str();
+    if launch.read_mode == ReadMode::Open {
+        format!("{backend} (read.mode=open)")
+    } else {
+        backend.to_string()
+    }
+}
+
 /// Builds a canonical verifiable [`Receipt`] covering `1..=through`, all opened
 /// sessions, cited object digests, `unproven` tasks, and accepted deviations, and stores
 /// it in the blob store.
@@ -2308,14 +2501,6 @@ fn build_and_store_receipt(
     let log_digest = Digest::parse(format!("sha256:{}", sha256_hex(&log_json)))
         .unwrap_or_else(|_| Digest::example());
 
-    let base_sandbox_label = yunta_sandbox::probe::probe_sandbox(engine.is_external_sandbox())
-        .map(|report| report.backend.as_str())
-        .unwrap_or("unavailable");
-    let sandbox_label = if state.config.permissions.read_mode == ReadMode::Open {
-        format!("{base_sandbox_label} (read.mode=open)")
-    } else {
-        base_sandbox_label.to_string()
-    };
     let mut seen_sessions: BTreeSet<SessionId> = BTreeSet::new();
     let mut sessions: Vec<ReceiptSession> = Vec::new();
     let mut cited_set: BTreeSet<Digest> = BTreeSet::new();
@@ -2346,7 +2531,7 @@ fn build_and_store_receipt(
                 session,
                 provider,
                 model,
-                gateway,
+                launch,
                 ..
             } => {
                 if seen_sessions.insert(session.clone()) {
@@ -2354,8 +2539,8 @@ fn build_and_store_receipt(
                     sessions.push(ReceiptSession {
                         provider: provider.clone(),
                         model: model.clone(),
-                        sandbox: sandbox_label.clone(),
-                        gateway: gateway.clone(),
+                        sandbox: receipt_sandbox_label(launch),
+                        launch: launch.clone(),
                     });
                 }
             }
@@ -3384,7 +3569,7 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
     }
 }
 
-/// Helper to emit `RunStopped` cleanly on terminal session stops (`QuotaExhausted`, `Authentication`, `ProviderLimit`),
+/// Emits `RunStopped` on terminal session stops (`ProviderLimit`, a cap),
 /// releasing any in-memory tree lease lock while leaving the worktree intact on disk for `resume`.
 pub fn emit_run_stopped(
     engine: &Engine,
@@ -3416,43 +3601,47 @@ fn unavailable_stability_pass(mut check: CheckVerdict, cause: &str) -> CheckVerd
 }
 
 /// Executes one fresh `base_sha` judgment pass for `spec` and returns the captured `$YUNTA_REPORT`
-/// JUnit XML contents if written.
+/// JUnit XML contents if written. A pass whose launch is refused returns the issue, so the guard
+/// stays red and its output says why the base could not be compared.
+#[allow(clippy::too_many_arguments)]
 async fn run_single_base_flake_pass(
     engine: &Engine,
     run_id: &RunId,
     state: &RunState,
+    launch_config: &yunta_domain::config::Config,
     spec: &CheckSpec,
     mut virgin_lease: Option<&mut crate::environments::VirginEnvLease>,
     nonce: u64,
     pass: usize,
-) -> Option<String> {
+) -> Result<Option<String>, LaunchIssue> {
     if state.base_sha.is_empty() || !engine.project_root().join(".git").exists() {
-        return None;
+        return Ok(None);
     }
     let label = format!("{}-baseflake-{nonce}-p{pass}", short_run_id(run_id));
-    let jt = engine
-        .workspace()
-        .prepare_judgment_tree_with_warm(
-            &label,
-            &state.base_sha,
-            &state.config.workspace.warm,
-            None,
-        )
-        .ok()?;
+    let Ok(jt) = engine.workspace().prepare_judgment_tree_with_warm(
+        &label,
+        &state.base_sha,
+        &state.config.workspace.warm,
+        None,
+    ) else {
+        return Ok(None);
+    };
     if let Some(ref mut lease) = virgin_lease {
-        if crate::environments::reset_virgin_envs_and_reseed(
+        if let Err(failure) = crate::environments::reset_virgin_envs_and_reseed(
             engine,
             run_id,
-            &state.config,
+            launch_config,
             &jt.path,
             lease,
         )
         .await
-        .is_err()
         {
             // best-effort: clean up temporary base-flake worktree on env reset failure.
             let _ = engine.workspace().remove_tree(&jt.path);
-            return None;
+            return match failure {
+                LaunchFailure::Refused(issue) => Err(issue),
+                LaunchFailure::Engine(_) => Ok(None),
+            };
         }
     }
     let sess_dir = engine
@@ -3469,26 +3658,60 @@ async fn run_single_base_flake_pass(
         std::slice::from_ref(spec),
         &jt.path,
         &sess_dir,
-        &format!("bf-{run_id}-{nonce}-p{pass}"),
+        &ProcessMark::new(engine.data_dir(), &format!("bf-{run_id}-{nonce}-p{pass}")),
         Some("base-flake"),
-        &state.config,
+        launch_config,
         env_bindings.as_ref(),
         state.config.limits.judgment_timeout(),
         0,
     )
-    .await
-    .ok();
+    .await;
     // best-effort: clean up temporary base-flake diagnosis worktree.
     let _ = engine.workspace().remove_tree(&jt.path);
-    res.and_then(|r| r.verdicts.into_iter().next())
-        .filter(|v| v.status == CheckStatus::Red)
-        .and_then(|v| v.report_xml)
+    match res {
+        Ok(report) => Ok(report
+            .verdicts
+            .into_iter()
+            .next()
+            .filter(|v| v.status == CheckStatus::Red)
+            .and_then(|v| v.report_xml)),
+        Err(LaunchFailure::Refused(issue)) => Err(issue),
+        Err(LaunchFailure::Engine(_)) => Ok(None),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    /// A receipt labels each session's box from the backend its launch recorded, so a read mode
+    /// or sandbox changed on the machine afterwards, or a receipt read on another machine, never
+    /// relabels it.
+    /// Reached by: `crates/engine/src/exec_loop/judge.rs`
+    #[test]
+    fn a_receipt_labels_the_box_from_the_recorded_launch() {
+        use yunta_domain::launch::{SandboxBackend, SessionLaunch};
+        for (backend, label) in [
+            (SandboxBackend::Seatbelt, "seatbelt"),
+            (SandboxBackend::Bubblewrap, "bubblewrap"),
+            (SandboxBackend::External, "external"),
+        ] {
+            let recorded = SessionLaunch {
+                sandbox: backend,
+                ..SessionLaunch::example()
+            };
+            assert_eq!(receipt_sandbox_label(&recorded), label);
+            let open = SessionLaunch {
+                read_mode: ReadMode::Open,
+                ..recorded
+            };
+            assert_eq!(
+                receipt_sandbox_label(&open),
+                format!("{label} (read.mode=open)")
+            );
+        }
+    }
     use yunta_domain::config::Config;
     use yunta_domain::environment::{
         EnvResetStrategy, EnvServiceResources, EnvServiceSpec, EnvironmentSpec,
@@ -3512,7 +3735,11 @@ mod tests {
         std::fs::create_dir_all(&data).expect("data");
 
         // Initialize a real Git repo with a base commit and a single test marker file.
-        let git = yunta_workspace::git::HermeticGit::new(td.path().join("git-home")).expect("git");
+        let git = yunta_workspace::git::HermeticGit::new(
+            td.path().join("git-home"),
+            &yunta_testkit::host::path_var(),
+        )
+        .expect("git");
         git.run(&project, &["init", "-b", "main"]).expect("init");
         std::fs::write(project.join("README.md"), "base\n").expect("readme");
         git.run(&project, &["add", "."]).expect("add");
@@ -3527,6 +3754,7 @@ mod tests {
             Arc::new(UnconfiguredForge::new("test")),
             test_clock(),
             true,
+            yunta_testkit::host::host_paths(td.path().join("home")),
         )
         .expect("open engine");
         engine
@@ -3538,7 +3766,7 @@ mod tests {
         let seed_marker = td.path().join("seed-count.txt");
         let pinned_img = format!("postgres@sha256:{}", "a".repeat(64));
         let mut cfg = Config::default();
-        cfg.commands.insert(
+        cfg.run.commands.insert(
             yunta_domain::id::CommandName::parse("seed-db").expect("cmd name"),
             yunta_domain::config::CommandSpec {
                 cmd: format!("echo seeded >> {}", seed_marker.display()),
@@ -3550,7 +3778,7 @@ mod tests {
                 secrets: Vec::new(),
             },
         );
-        cfg.workspace.environments.insert(
+        cfg.run.workspace.environments.insert(
             env_name.clone(),
             EnvironmentSpec {
                 name: "db".to_string(),
@@ -3583,7 +3811,7 @@ mod tests {
                     project: yunta_domain::id::ProjectId::example(),
                     workflow: yunta_domain::id::WorkflowName::parse("ci").expect("wf name"),
                     workflow_digest: Digest::example(),
-                    config: Box::new(cfg.clone()),
+                    config: Box::new(cfg.run.clone()),
                     base_sha: base_sha.clone(),
                     inputs: BTreeMap::new(),
                     given_gates: BTreeMap::new(),
@@ -3595,6 +3823,8 @@ mod tests {
                     merge_repair_item_id: None,
                     workflow_pack: None,
                     workflow_pack_digest: None,
+                    project_config_blob: None,
+                    remote_caller: false,
                 },
             })
             .expect("seed run created");
@@ -3627,7 +3857,7 @@ mod tests {
         //    `PreexistingBaseFlake` when failing head JUnit tests also fail on `base_sha`.
         let state = RunState {
             base_sha,
-            config: cfg,
+            config: cfg.run,
             ..Default::default()
         };
         let spec = CheckSpec {
@@ -3651,8 +3881,17 @@ mod tests {
         };
         // A red JUnit compile guard can be cleared by the base comparison below.
         // A separate command confinement must still run every required guard.
-        let mut isolated = state.config.clone();
-        isolated.commands.insert(
+        let mut isolated = Config {
+            run: state.config.clone(),
+            host: cfg.host.clone(),
+        };
+        let guard_token = td.path().join("guard-token");
+        std::fs::write(&guard_token, "guard-token-value\n").expect("guard token");
+        isolated.host.secrets.insert(
+            yunta_domain::id::SecretName::parse("TEST_GUARD_TOKEN").unwrap(),
+            yunta_domain::config::SecretSource::File(guard_token.display().to_string()),
+        );
+        isolated.run.commands.insert(
             yunta_domain::id::CommandName::parse("check").unwrap(),
             yunta_domain::config::CommandSpec {
                 cmd: spec.command.clone(),
@@ -3683,11 +3922,11 @@ mod tests {
             &checks,
             &project,
             &td.path().join("isolated"),
-            "isolated",
+            &ProcessMark::new(engine.data_dir(), "isolated"),
             None,
             &isolated,
             None,
-            isolated.limits.judgment_timeout(),
+            isolated.run.limits.judgment_timeout(),
             0,
         )
         .await
@@ -3702,17 +3941,50 @@ mod tests {
                 .replace("exit 1", "mkfifo blocked && cat blocked"),
             ..spec.clone()
         };
-        assert!(
-            run_single_base_flake_pass(&engine, &run_id, &timed, &partial, None, 10, 0)
-                .await
-                .is_none()
+        let launch = engine.run_launch_config(&state).expect("launch config");
+        assert_eq!(
+            run_single_base_flake_pass(&engine, &run_id, &timed, &launch, &partial, None, 10, 0)
+                .await,
+            Ok(None)
         );
-        let xml_p1 = run_single_base_flake_pass(&engine, &run_id, &state, &spec, None, 10, 1)
-            .await
-            .expect("base pass 1 junit xml");
-        let xml_p2 = run_single_base_flake_pass(&engine, &run_id, &state, &spec, None, 10, 2)
-            .await
-            .expect("base pass 2 junit xml");
+        let xml_p1 =
+            run_single_base_flake_pass(&engine, &run_id, &state, &launch, &spec, None, 10, 1)
+                .await
+                .expect("base pass 1 launches")
+                .expect("base pass 1 junit xml");
+        let xml_p2 =
+            run_single_base_flake_pass(&engine, &run_id, &state, &launch, &spec, None, 10, 2)
+                .await
+                .expect("base pass 2 launches")
+                .expect("base pass 2 junit xml");
+        // A base pass whose check declares a secret with no value returns the issue, so the guard
+        // stays red with the reason instead of losing it.
+        let mut unresolved = isolated.clone();
+        unresolved.host.secrets.insert(
+            yunta_domain::id::SecretName::parse("TEST_GUARD_TOKEN").unwrap(),
+            yunta_domain::config::SecretSource::File(
+                td.path().join("missing-token").display().to_string(),
+            ),
+        );
+        let privileged = CheckSpec {
+            command_name: Some("check".into()),
+            ..spec.clone()
+        };
+        let refused = run_single_base_flake_pass(
+            &engine,
+            &run_id,
+            &state,
+            &unresolved,
+            &privileged,
+            None,
+            10,
+            3,
+        )
+        .await;
+        assert!(
+            matches!(refused, Err(LaunchIssue::Secret { .. })),
+            "{refused:?}"
+        );
         let diag = engine
             .diagnose_guard_flakiness(
                 &run_id,
@@ -3742,7 +4014,11 @@ mod tests {
         std::fs::create_dir_all(&person).expect("person");
         std::fs::create_dir_all(&data).expect("data");
         std::fs::write(project.join("README.md"), "base\n").expect("readme");
-        let git = yunta_workspace::git::HermeticGit::new(tmp.path().join("git-scratch")).unwrap();
+        let git = yunta_workspace::git::HermeticGit::new(
+            tmp.path().join("git-scratch"),
+            &yunta_testkit::host::path_var(),
+        )
+        .unwrap();
         git.run(&project, &["init", "-b", "main"]).unwrap();
         git.run(&project, &["config", "user.name", "Test"]).unwrap();
         git.run(&project, &["config", "user.email", "t@example.invalid"])
@@ -3755,7 +4031,16 @@ mod tests {
             Arc::new(yunta_forge::port::InMemoryForge::new());
         let clock: crate::engine::Clock =
             Arc::new(|| yunta_domain::id::Timestamp::from_millis(1_700_000_000_000));
-        let engine = Engine::open(project, person, data, forge, clock, true).unwrap();
+        let engine = Engine::open(
+            project,
+            person,
+            data,
+            forge,
+            clock,
+            true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
+        )
+        .unwrap();
         use yunta_store::traits::EventStore;
         let run_id = RunId::example();
         engine
@@ -3781,7 +4066,9 @@ mod tests {
                     merge_repair_item_id: None,
                     workflow_pack: None,
                     workflow_pack_digest: None,
-                    config: Box::new(yunta_domain::config::Config::default()),
+                    project_config_blob: None,
+                    remote_caller: false,
+                    config: Box::default(),
                 },
             })
             .unwrap();
@@ -4088,7 +4375,11 @@ mod tests {
         std::fs::create_dir_all(&project).unwrap();
         std::fs::create_dir_all(&person).unwrap();
         std::fs::create_dir_all(&data).unwrap();
-        let git = yunta_workspace::git::HermeticGit::new(td.path().join("git-home")).unwrap();
+        let git = yunta_workspace::git::HermeticGit::new(
+            td.path().join("git-home"),
+            &yunta_testkit::host::path_var(),
+        )
+        .unwrap();
         git.run(&project, &["init", "-b", "main"]).unwrap();
         std::fs::write(project.join("README.md"), "base\n").unwrap();
         git.run(&project, &["add", "."]).unwrap();
@@ -4101,6 +4392,7 @@ mod tests {
             Arc::new(UnconfiguredForge::new("test")),
             test_clock(),
             true,
+            yunta_testkit::host::host_paths(td.path().join("home")),
         )
         .unwrap();
 
@@ -4219,7 +4511,11 @@ mod tests {
         std::fs::create_dir_all(&project).unwrap();
         std::fs::create_dir_all(&person).unwrap();
         std::fs::create_dir_all(&data).unwrap();
-        let git = yunta_workspace::git::HermeticGit::new(td.path().join("git-home")).unwrap();
+        let git = yunta_workspace::git::HermeticGit::new(
+            td.path().join("git-home"),
+            &yunta_testkit::host::path_var(),
+        )
+        .unwrap();
         git.run(&project, &["init", "-b", "main"]).unwrap();
         std::fs::write(project.join("README.md"), "hello\n").unwrap();
         git.run(&project, &["add", "."]).unwrap();
@@ -4233,6 +4529,7 @@ mod tests {
             Arc::new(UnconfiguredForge::new("test")),
             test_clock(),
             true,
+            yunta_testkit::host::host_paths(td.path().join("home")),
         )
         .unwrap();
 
@@ -4371,7 +4668,11 @@ mod tests {
         std::fs::create_dir_all(&project).unwrap();
         std::fs::create_dir_all(&person).unwrap();
         std::fs::create_dir_all(&data).unwrap();
-        let git = yunta_workspace::git::HermeticGit::new(td.path().join("git-home")).unwrap();
+        let git = yunta_workspace::git::HermeticGit::new(
+            td.path().join("git-home"),
+            &yunta_testkit::host::path_var(),
+        )
+        .unwrap();
         git.run(&project, &["init", "-b", "main"]).unwrap();
         std::fs::write(project.join("README.md"), "base\n").unwrap();
         git.run(&project, &["add", "."]).unwrap();
@@ -4384,6 +4685,7 @@ mod tests {
             Arc::new(UnconfiguredForge::new("test")),
             test_clock(),
             true,
+            yunta_testkit::host::host_paths(td.path().join("home")),
         )
         .unwrap();
 
@@ -4735,7 +5037,11 @@ mod tests {
         std::fs::create_dir_all(&project).unwrap();
         std::fs::create_dir_all(&person).unwrap();
         std::fs::create_dir_all(&data).unwrap();
-        let git = yunta_workspace::git::HermeticGit::new(tmp.path().join("git-home")).unwrap();
+        let git = yunta_workspace::git::HermeticGit::new(
+            tmp.path().join("git-home"),
+            &yunta_testkit::host::path_var(),
+        )
+        .unwrap();
         git.run(&project, &["init", "-b", "main"]).unwrap();
         std::fs::write(project.join("README.md"), "base\n").unwrap();
         git.run(&project, &["add", "."]).unwrap();
@@ -4747,6 +5053,7 @@ mod tests {
             Arc::new(UnconfiguredForge::new("test")),
             test_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap();
 

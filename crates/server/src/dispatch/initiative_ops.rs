@@ -2046,6 +2046,7 @@ mod tests {
             Arc::new(InMemoryForge::new()),
             Arc::new(|| Timestamp::from_millis(UNIT_TEST_CLOCK_MS)),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )?;
         let dispatcher =
             Dispatcher::new(Arc::new(engine), data.join("daemon.sock"), "admin".into())?;

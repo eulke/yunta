@@ -1,8 +1,15 @@
 name: Nightly
 
-# Runs daily verification beyond PR gates: security advisories, full event-log
-# replay corpus, property and load suites, and live provider canaries when API
-# secrets are configured in the repository.
+# Runs daily what no pull-request check covers:
+# - `advisories`: security advisories against both workspaces (`audit.yml`).
+# - `replay-and-load`: the event-log replay corpus, schemas, packs, and the
+#   workspace's tests on Linux.
+# - `canary`: the newest Claude Code and Codex launched through the built
+#   `yunta` on Linux and macOS (`canary.yml`), each skipped when the repository
+#   lacks its API key secret.
+# - `published-version`: the version this commit carries is the latest
+#   published release, so a version that was never released does not sit
+#   unnoticed.
 on:
   schedule:
     - cron: "41 3 * * *"
@@ -36,34 +43,63 @@ jobs:
           rustflags: ""
           cache-save-if: "false"
       - name: install bubblewrap for Linux confinement suites
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends bubblewrap
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends bubblewrap && (sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true)
       - name: run replay corpus, schema, pack, and workspace test suites
         run: |
           cargo build --bin yunta --bin yunta-worker --locked
           cargo xtask schema --check
           cargo xtask packs
           cargo test -p yunta-engine --test replay_corpus --locked
-          cargo test --workspace --locked
+          cargo test --workspace --locked --no-fail-fast
 
   canary:
+    uses: ./.github/workflows/canary.yml # zizmor: ignore[self-repository]
+    secrets:
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+
+  published-version:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 5
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
-        with:
-          build-warnings: ""
-          rustflags: ""
-          cache-save-if: "false"
-      - name: run provider canary when API keys are configured
+          sparse-checkout: Cargo.toml
+          sparse-checkout-cone-mode: false
+      - name: this commit's version is the latest published release
         env:
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          if [ -z "$ANTHROPIC_API_KEY" ] && [ -z "$OPENAI_API_KEY" ]; then
-            echo "No provider API key secrets configured; skipping live canary." | tee -a "$GITHUB_STEP_SUMMARY"
+          version="$(python3 -c '
+          import tomllib
+          print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])
+          ')"
+          status="$(curl -sS -o "$RUNNER_TEMP/latest.json" -w '%{http_code}' \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/latest")"
+          case "$status" in
+            200)
+              published="$(jq -r '.tag_name' "$RUNNER_TEMP/latest.json")"
+              latest="the latest published release is $published"
+              ;;
+            404)
+              published=""
+              latest="the repository has published no release"
+              ;;
+            *)
+              echo "::error::GitHub answered HTTP $status when reading the latest release"
+              exit 1
+              ;;
+          esac
+          if [ "$published" = "v$version" ]; then
+            echo "$GITHUB_SHA carries $version, and $latest." | tee -a "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          cargo xtask canary
+          said="$GITHUB_SHA carries $version, but $latest: run the Release workflow (Actions, Release, Run workflow) to publish v$version."
+          echo "::error::$said"
+          echo "$said" >> "$GITHUB_STEP_SUMMARY"
+          exit 1

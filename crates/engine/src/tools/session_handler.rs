@@ -233,7 +233,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
 
     fn contestable_ids(&self, task: &TaskItem) -> Vec<String> {
         use crate::exec_loop::closing::{task_check_specs, task_gone_specs};
-        task_check_specs(task, &self.rt.config, self.rt.accepted_spec.as_ref())
+        task_check_specs(task, &self.rt.config.run, self.rt.accepted_spec.as_ref())
             .into_iter()
             .filter(|check| !check.is_guard)
             .map(|check| check.id)
@@ -420,7 +420,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                 )?;
                 if let Some(level) = self.rt.effective_level {
                     if self.rt.plan_self || self.rt.has_tasks_exec_node {
-                        validate_adoption_level_0_tasks(level, &doc, &self.rt.config)?;
+                        validate_adoption_level_0_tasks(level, &doc, &self.rt.config.run)?;
                     }
                     yunta_domain::ingestion::validate_adoption_level_2_tasks(
                         level,
@@ -528,14 +528,14 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                 let doc = validate_spec_for_run(
                     doc,
                     plan,
-                    &self.rt.config,
+                    &self.rt.config.run,
                     &self.rt.approved_judge_paths,
                 )?;
                 if let Some(level) = self.rt.effective_level {
                     crate::tools::validate::validate_adoption_level_0_spec(
                         level,
                         &doc,
-                        &self.rt.config,
+                        &self.rt.config.run,
                     )?;
                 }
                 self.validate_spec_red_at_base(&doc)?;
@@ -766,7 +766,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
         match crit {
             TaskCriterion::Cmd { cmd, guard, .. } => Ok(Some((cmd.clone(), None, *guard))),
             TaskCriterion::Run { run, guard, .. } => {
-                let Some(def) = self.rt.config.commands.get(run) else {
+                let Some(def) = self.rt.config.run.commands.get(run) else {
                     return Err(refusal(
                         RuleId::Shape,
                         Some(&format!("unknown configured command `{run}`")),
@@ -970,9 +970,9 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
             let hit_protected = bad_path
                 || broad_wildcard
                 || is_hard_protected_path(norm)
-                || path_matches_pattern_list(norm, &self.rt.config.permissions.paths_deny)
-                || path_matches_pattern_list(norm, &self.rt.config.permissions.org_paths_deny)
-                || path_matches_pattern_list(norm, &self.rt.config.judges)
+                || path_matches_pattern_list(norm, &self.rt.config.run.permissions.paths_deny)
+                || path_matches_pattern_list(norm, &self.rt.config.run.permissions.org_paths_deny)
+                || path_matches_pattern_list(norm, &self.rt.config.run.judges)
                 || path_matches_pattern_list(norm, &self.rt.spec_protected_files);
             if hit_protected {
                 protected_hits.push(p.clone());
@@ -992,7 +992,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                 let norm = p.trim().trim_start_matches("./");
                 if !crate::tools::validate::scope_pattern_contained_in(
                     norm,
-                    &self.rt.config.workspace.test_paths,
+                    &self.rt.config.run.workspace.test_paths,
                 ) {
                     return Err(refusal(
                         RuleId::ScopeAllowed,
@@ -1012,7 +1012,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
             })
         };
 
-        match self.rt.config.permissions.scope_requests_mode {
+        match self.rt.config.run.permissions.scope_requests_mode {
             ScopeRequestMode::Deny => {
                 record(None)?;
                 self.emit(EventBody::ScopeDecided {
@@ -1028,10 +1028,10 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
             }
             ScopeRequestMode::Rules => {
                 if self.rt.node_ask != Some(AskPolicy::Always)
-                    && self.rt.config.default_ask != AskPolicy::Always
+                    && self.rt.config.run.default_ask != AskPolicy::Always
                 {
                     let max_files =
-                        usize::try_from(self.rt.config.permissions.scope_requests_max_files)
+                        usize::try_from(self.rt.config.run.permissions.scope_requests_max_files)
                             .unwrap_or(0);
                     let already_granted = self
                         .rt
@@ -1039,7 +1039,13 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                         .lock()
                         .map(|st| st.granted_extra_scope.len())
                         .unwrap_or(0);
-                    let all_allowed = !self.rt.config.permissions.scope_requests_allow.is_empty()
+                    let all_allowed = !self
+                        .rt
+                        .config
+                        .run
+                        .permissions
+                        .scope_requests_allow
+                        .is_empty()
                         && already_granted.saturating_add(paths.len()) <= max_files
                         && paths.iter().all(|p| {
                             let norm = p.trim().trim_start_matches("./");
@@ -1050,7 +1056,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                                 && !norm.contains('}')
                                 && path_matches_pattern_list(
                                     norm,
-                                    &self.rt.config.permissions.scope_requests_allow,
+                                    &self.rt.config.run.permissions.scope_requests_allow,
                                 )
                         });
                     if all_allowed {
@@ -1141,7 +1147,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                 .flat_map(|task| {
                     crate::exec_loop::closing::task_check_specs(
                         task,
-                        &self.rt.config,
+                        &self.rt.config.run,
                         self.rt.accepted_spec.as_ref(),
                     )
                 })
@@ -1165,7 +1171,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                 Some("cannot contest a criterion belonging to another task"),
             ));
         }
-        let contest_cap = self.rt.config.limits.contest_rounds;
+        let contest_cap = self.rt.config.run.limits.contest_rounds;
         if let Ok(mut st) = self.rt.state.lock() {
             let used = self
                 .rt
@@ -1679,7 +1685,7 @@ impl<B: BlobStore + Send + Sync + 'static> RunToolHandler for SessionRunToolHand
             RunTool::AnswerFinding => self.handle_answer_finding(&arguments),
             RunTool::AnswerNote => self.handle_answer_note(&arguments),
             RunTool::SearchKnowledge | RunTool::ReadKnowledge => {
-                let limit = self.rt.config.limits.knowledge_calls_per_session;
+                let limit = self.rt.config.run.limits.knowledge_calls_per_session;
                 {
                     let mut st = self.rt.state.lock().map_err(|_| {
                         refusal(RuleId::Shape, Some("session tool state lock poisoned"))
@@ -1754,7 +1760,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let blobs = Arc::new(LocalBlobStore::open(tmp.path().join("blobs")).unwrap());
         let mut cfg = Config::default();
-        cfg.limits.knowledge_calls_per_session = 0;
+        cfg.run.limits.knowledge_calls_per_session = 0;
 
         let rt = SessionToolRuntime {
             session_id: SessionId::example(),
@@ -1856,13 +1862,11 @@ mod tests {
     fn request_scope_under_rules_mode_opens_decision_when_config_default_ask_is_always() {
         let tmp = tempfile::TempDir::new().unwrap();
         let blobs = Arc::new(LocalBlobStore::open(tmp.path().join("blobs")).unwrap());
-        let mut cfg = Config {
-            default_ask: AskPolicy::Always,
-            ..Config::default()
-        };
-        cfg.permissions.scope_requests_mode = ScopeRequestMode::Rules;
-        cfg.permissions.scope_requests_allow = vec!["src/**".to_string()];
-        cfg.permissions.scope_requests_max_files = 5;
+        let mut cfg = Config::default();
+        cfg.run.default_ask = AskPolicy::Always;
+        cfg.run.permissions.scope_requests_mode = ScopeRequestMode::Rules;
+        cfg.run.permissions.scope_requests_allow = vec!["src/**".to_string()];
+        cfg.run.permissions.scope_requests_max_files = 5;
 
         let emitted = Arc::new(Mutex::new(Vec::<EventBody>::new()));
         let emitted_cb = Arc::clone(&emitted);
@@ -1954,8 +1958,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let blobs = Arc::new(LocalBlobStore::open(tmp.path()).unwrap());
         let mut cfg = Config::default();
-        cfg.permissions.scope_requests_mode = ScopeRequestMode::Rules;
-        cfg.workspace.test_paths = vec!["tests/**".to_string()];
+        cfg.run.permissions.scope_requests_mode = ScopeRequestMode::Rules;
+        cfg.run.workspace.test_paths = vec!["tests/**".to_string()];
         let rt = SessionToolRuntime {
             session_id: SessionId::example(),
             node: NodePath::parse("worker").unwrap(),

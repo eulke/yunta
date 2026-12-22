@@ -33,6 +33,9 @@ nix.workspace = true
 [dev-dependencies]
 surco-test.workspace = true
 
+[target.'cfg(unix)'.dev-dependencies]
+yunta-testkit.workspace = true
+
 [[bench]]
 name = "render_frame"
 harness = false

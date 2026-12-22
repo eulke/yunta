@@ -17,9 +17,10 @@ use yunta_domain::document::{
     FindingSeverity, Part, Passage, QuestionType, QuestionsDocument, TaskCriterion, TaskItem,
     TasksDocument,
 };
+use yunta_protocol::methods::DecisionResolveResult;
 use yunta_protocol::views::{
-    DecisionMenuEntry, DecisionView, FindingView, NoteState, NoteView, PartDiffState,
-    RoundComparisonView,
+    ConfigDriftView, DecisionMenuEntry, DecisionView, FindingView, LaunchIssueView, NoteState,
+    NoteView, PartDiffState, RoundComparisonView, RunnerChangeView,
 };
 
 use crate::blocks::{
@@ -1042,6 +1043,14 @@ pub fn render_decision(view: &DecisionView) -> Document {
         doc = doc.with(build_operation_inputs_block(&view.operation_inputs));
     }
 
+    if !view.launch_issues.is_empty() {
+        doc = doc.with(build_launch_issues_block(&view.launch_issues));
+    }
+
+    if let Some(drift) = &view.config_drift {
+        doc = doc.with(build_config_drift_block(drift));
+    }
+
     for proposed in view
         .base_criteria
         .iter()
@@ -1077,6 +1086,61 @@ pub fn render_decision(view: &DecisionView) -> Document {
     }
 
     doc.with(build_decision_foot_block(view))
+}
+
+/// What the configuration says now that differs from what the run froze, in the engine's words:
+/// its heading, each runner `rebind` would apply, `from -> to`, and what a live run keeps.
+fn build_config_drift_block(drift: &ConfigDriftView) -> Block {
+    let mut lines: Vec<Block> = drift
+        .runners
+        .iter()
+        .map(|change| note(runner_change_line(change)))
+        .collect();
+    if let Some(kept) = &drift.kept {
+        lines.push(prose(kept));
+    }
+    section(drift.heading.clone(), lines)
+}
+
+/// One runner `rebind` applies, as the decision shows it:
+/// `runners.builder  claude / opus -> antigravity / gemini-4-neon`.
+#[must_use]
+pub fn runner_change_line(change: &RunnerChangeView) -> String {
+    format!(
+        "runners.{}  {} -> {}",
+        change.runner,
+        change.from.as_deref().unwrap_or("(not in this run)"),
+        change.to
+    )
+}
+
+/// The lines every surface says after a resolution, in order: `applied runners.builder  claude /
+/// opus -> antigravity / gemini-4-neon` for each runner `rebind` applied, then the sentence of
+/// what `grant` raised. They are the result's rows, never the rows the decision showed, because
+/// `rebind` applies the configuration as it stands when the answer is recorded. Empty when the
+/// answer applied neither.
+#[must_use]
+pub fn applied_lines(resolved: &DecisionResolveResult) -> Vec<String> {
+    resolved
+        .rebound
+        .iter()
+        .map(|change| format!("applied {}", runner_change_line(change)))
+        .chain(resolved.granted.clone())
+        .collect()
+}
+
+/// What stopped a launch, each issue with its fix, as the server wrote them for this reader.
+fn build_launch_issues_block(issues: &[LaunchIssueView]) -> Block {
+    let children = issues
+        .iter()
+        .map(|issue| {
+            kv_block(vec![
+                kv("issue", format!("{} ({})", issue.message, issue.code)),
+                kv("fix", &issue.fix),
+            ])
+        })
+        .collect();
+    section_toned(Tone::Warning, "launch refused", children)
 }
 
 fn build_prior_round_block(prior: &RoundComparisonView) -> Block {
@@ -1540,7 +1604,7 @@ fn build_notes_block(notes: &[NoteView]) -> Block {
 fn build_decision_foot_block(view: &DecisionView) -> Block {
     let mut children = Vec::new();
     for (idx, entry) in view.menu.iter().enumerate() {
-        children.push(note(format_menu_entry(idx + 1, entry, view)));
+        children.push(note(format_menu_entry(idx + 1, entry, view, ChosenBy::Id)));
     }
     if let Some(resolved) = &view.resolved_option {
         let mut rows = vec![kv("chosen", resolved.as_str())];
@@ -1552,11 +1616,39 @@ fn build_decision_foot_block(view: &DecisionView) -> Block {
     section_toned(Tone::Strong, "options", children)
 }
 
+/// How a person picks an option where its line is printed, which decides whether the line names
+/// the option's id beside the engine's label. Not the option's words: those are
+/// [`option_label`] on every surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChosenBy {
+    /// The person types the id (`yunta decide <run> rebind`): `1. retry as it was (retry)`.
+    Id,
+    /// The person presses the line's digit: `1. retry as it was`.
+    Digit,
+}
+
+/// The words an option reads with: the engine's label when the view gives one, else its id.
+#[must_use]
+pub fn option_label(entry: &DecisionMenuEntry) -> &str {
+    entry.label.as_deref().unwrap_or(entry.option.as_str())
+}
+
 /// Formats one option line from [`DecisionMenuEntry`] stating where it leads,
 /// where notes go, which findings it settles, or why it is unavailable.
 #[must_use]
-pub fn format_menu_entry(ordinal: usize, entry: &DecisionMenuEntry, view: &DecisionView) -> String {
-    let mut parts = vec![format!("{ordinal}. {}", entry.option.as_str())];
+pub fn format_menu_entry(
+    ordinal: usize,
+    entry: &DecisionMenuEntry,
+    view: &DecisionView,
+    chosen_by: ChosenBy,
+) -> String {
+    let words = option_label(entry);
+    let mut parts = vec![match chosen_by {
+        ChosenBy::Id if entry.label.is_some() => {
+            format!("{ordinal}. {words} ({})", entry.option.as_str())
+        }
+        ChosenBy::Id | ChosenBy::Digit => format!("{ordinal}. {words}"),
+    }];
     if !entry.offered {
         if let Some(reason) = &entry.not_offered_reason {
             parts.push(format!("[unavailable: {reason}]"));
@@ -1622,6 +1714,7 @@ pub enum PlanReviewMessage<'a> {
     TargetChangedOnRefresh,
     EmptyNoteText,
     DecisionAlreadyResolved,
+    /// A withheld option was pressed; `option` is the words the menu shows it with.
     OptionUnavailable {
         option: &'a str,
         reason: Option<&'a str>,
@@ -1642,7 +1735,11 @@ pub enum PlanReviewMessage<'a> {
     ResyncIncomplete,
     GateResolvedExternally,
     SuspendedDisarmed,
-    ReadRemainingConsequences,
+    /// Enter pressed before every consequence was read; `keys` are the keys that scroll them in
+    /// the state the field is in.
+    ReadRemainingConsequences {
+        keys: &'a str,
+    },
     QuestionChoiceOutOfRange(usize),
 }
 
@@ -1707,8 +1804,8 @@ pub fn format_plan_review_message(msg: PlanReviewMessage<'_>) -> String {
         PlanReviewMessage::SuspendedDisarmed => {
             "Suspended; re-arm confirmation after returning.".to_string()
         }
-        PlanReviewMessage::ReadRemainingConsequences => {
-            "Read remaining consequences (j/k)".to_string()
+        PlanReviewMessage::ReadRemainingConsequences { keys } => {
+            format!("Read remaining consequences ({keys})")
         }
         PlanReviewMessage::QuestionChoiceOutOfRange(digit) => {
             format!(
@@ -1725,7 +1822,12 @@ pub enum ConfirmFooterStatus<'a> {
     Resyncing,
     TerminalUnfocused,
     RevisionUnverified,
-    ReadRemaining { remaining: usize, sep: &'a str },
+    /// Unread consequences remain; `keys` scroll them in the state the field is in.
+    ReadRemaining {
+        remaining: usize,
+        sep: &'a str,
+        keys: &'a str,
+    },
     Ready,
 }
 
@@ -1739,6 +1841,17 @@ pub fn format_confirm_footer_title(ordinal: usize, option: &str) -> String {
 #[must_use]
 pub fn format_confirm_note_prompt(before: &str, after: &str) -> String {
     format!("Note (optional): {before}|{after}")
+}
+
+/// Formats the amount input line of a `grant` inside the Plan Review 2-step confirmation footer:
+/// the option's words, so the person confirms what they read, then the amount as typed.
+#[must_use]
+pub fn format_confirm_amount_prompt(
+    entry: &DecisionMenuEntry,
+    before: &str,
+    after: &str,
+) -> String {
+    format!("{}: {before}|{after}", option_label(entry))
 }
 
 /// Formats the bottom gate status prompt of the Plan Review 2-step confirmation footer.
@@ -1755,8 +1868,12 @@ pub fn format_confirm_footer_status(status: ConfirmFooterStatus<'_>) -> String {
         ConfirmFooterStatus::RevisionUnverified => {
             "Review revision unverified: wait for refresh before confirming.".to_string()
         }
-        ConfirmFooterStatus::ReadRemaining { remaining, sep } => {
-            format!("Read remaining consequences {sep} j/k ({remaining} more)")
+        ConfirmFooterStatus::ReadRemaining {
+            remaining,
+            sep,
+            keys,
+        } => {
+            format!("Read remaining consequences {sep} {keys} ({remaining} more)")
         }
         ConfirmFooterStatus::Ready => "Enter confirm decision | Esc cancel".to_string(),
     }
@@ -1786,7 +1903,14 @@ pub fn format_confirm_consequences(
     view: &DecisionView,
     unopened_places: &[String],
 ) -> Vec<String> {
-    format_confirm_consequences_with_answers(ordinal, entry, view, unopened_places, None)
+    format_confirm_consequences_with_answers(
+        ordinal,
+        entry,
+        view,
+        unopened_places,
+        None,
+        ChosenBy::Id,
+    )
 }
 
 /// Builds the full list of consequence disclosure lines shown in a Plan Review
@@ -1798,8 +1922,9 @@ pub fn format_confirm_consequences_with_answers(
     view: &DecisionView,
     unopened_places: &[String],
     answered_questions: Option<(usize, usize)>,
+    chosen_by: ChosenBy,
 ) -> Vec<String> {
-    let mut lines = vec![format_menu_entry(ordinal, entry, view)];
+    let mut lines = vec![format_menu_entry(ordinal, entry, view, chosen_by)];
     if let Some((answered, total)) = answered_questions {
         if total > 0 {
             let noun = if total == 1 { "question" } else { "questions" };
@@ -2164,6 +2289,8 @@ def test_payload():
                 settles_findings: BTreeMap::new(),
                 note_routing: Vec::new(),
                 recommended: false,
+                label: None,
+                grant: None,
             }],
             recommendation: None,
             plan: None,
@@ -2178,6 +2305,8 @@ def test_payload():
             resolved_option: None,
             resolved_text: None,
             operation_inputs: inputs,
+            launch_issues: Vec::new(),
+            config_drift: None,
         };
 
         let doc = render_decision(&view);
@@ -2223,8 +2352,14 @@ def test_payload():
             );
         }
 
-        let consequences =
-            format_confirm_consequences_with_answers(1, &view.menu[0], &view, &[], None);
+        let consequences = format_confirm_consequences_with_answers(
+            1,
+            &view.menu[0],
+            &view,
+            &[],
+            None,
+            ChosenBy::Id,
+        );
         assert!(consequences
             .iter()
             .any(|line| line.contains("order-id = \"42\"")));
@@ -2251,6 +2386,7 @@ def test_payload():
             &empty_view,
             &[],
             None,
+            ChosenBy::Id,
         );
         assert!(
             !empty_consequences

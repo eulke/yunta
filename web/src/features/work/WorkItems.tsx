@@ -1195,10 +1195,12 @@ function WorkItemRow({
     }
   }, [reviewable]);
   const preflight = useRunPreflight(
-    item.workflow,
+    {
+      workflow: item.workflow,
+      ...(item.project ? { project: item.project } : {}),
+      ...(item.workspace ? { workspace: item.workspace } : {}),
+    },
     reviewing && reviewable && Boolean(item.project),
-    item.project,
-    item.workspace,
   );
   const response = useMutation({
     mutationFn: (params: WorkRespondParams) => yuntaClient.call("work.respond", params),
@@ -1210,7 +1212,7 @@ function WorkItemRow({
     },
   });
   const busy = response.isPending;
-  const report = preflight.data;
+  const report = preflight.isPlaceholderData ? undefined : preflight.data;
   const wrongTarget =
     report?.ok &&
     (report.target?.workspace !== item.workspace || report.target.project_id !== item.project);
@@ -1350,9 +1352,13 @@ function WorkItemRow({
               </p>
             ) : null}
             {report?.target ? <RunTarget target={report.target} /> : null}
-            {report?.errors.map((error) => (
-              <p key={error} role="alert" className="text-label text-tone-danger-fg">
-                {error}
+            {report?.issues.map((issue) => (
+              <p
+                key={`${issue.kind.code}:${issue.message}`}
+                role="alert"
+                className="text-label text-tone-danger-fg"
+              >
+                {issue.message}
               </p>
             ))}
             {report?.warnings.map((warning) => (

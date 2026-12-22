@@ -1360,7 +1360,7 @@ impl FactoryWorkspaceView {
         if show_review_panel {
             let is_accept = item.status == WorkStatus::Requested;
             let wrong_target = review_preflight.is_some_and(|report| {
-                report.ok
+                report.ok()
                     && report.target.as_ref().is_some_and(|t| {
                         t.workspace.as_deref() != Some(item.workspace.as_str())
                             || Some(t.project_id.as_str()) != item.project.as_deref()
@@ -1371,7 +1371,7 @@ impl FactoryWorkspaceView {
                 && !review_preflight_loading
                 && review_preflight_error.is_none()
                 && !wrong_target
-                && review_preflight.is_some_and(|r| r.ok);
+                && review_preflight.is_some_and(yunta_protocol::views::PreflightReport::ok);
 
             let mut review_box = div()
                 .p(theme.space(Space::Sm))
@@ -1404,11 +1404,16 @@ impl FactoryWorkspaceView {
                 ));
             }
             if let Some(report) = review_preflight {
-                if !report.ok {
-                    let msg = if report.errors.is_empty() {
+                if !report.ok() {
+                    let msg = if report.issues.is_empty() {
                         "Preflight reported issues blocking execution.".to_string()
                     } else {
-                        report.errors.join("; ")
+                        report
+                            .issues
+                            .iter()
+                            .map(|issue| issue.message.as_str())
+                            .collect::<Vec<_>>()
+                            .join("; ")
                     };
                     review_box = review_box.child(error_box(msg, theme));
                 } else {

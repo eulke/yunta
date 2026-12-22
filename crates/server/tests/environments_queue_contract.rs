@@ -34,8 +34,9 @@ use yunta_forge::port::{ForgePort, InMemoryForge, PullRequestSpec};
 use yunta_protocol::error::ErrorCode;
 use yunta_protocol::methods::{
     AdoptionPromoteParams, AdoptionStatusView, Capability, DecisionResolveParams,
-    MergeQueueEnqueueParams, MergeQueueItemIdParams, MergeQueueStatusParams, MergeQueueStatusView,
-    MergeQueueVerifyResult, Role, RunRequest, TokenCreateParams, TokenPurpose,
+    DecisionResolveResult, MergeQueueEnqueueParams, MergeQueueItemIdParams, MergeQueueStatusParams,
+    MergeQueueStatusView, MergeQueueVerifyResult, Role, RunRequest, TokenCreateParams,
+    TokenPurpose,
 };
 use yunta_protocol::views::RunView;
 use yunta_server::dispatch::Dispatcher;
@@ -97,7 +98,18 @@ async fn setup_server() -> (
     let forge = Arc::new(InMemoryForge::new());
     let clock: Clock = Arc::new(|| Timestamp::from_millis(1_730_000_000_000));
     let sock = data.join("daemon.sock");
-    let engine = Arc::new(Engine::open(project, person, data, forge.clone(), clock, true).unwrap());
+    let engine = Arc::new(
+        Engine::open(
+            project,
+            person,
+            data,
+            forge.clone(),
+            clock,
+            true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
+        )
+        .unwrap(),
+    );
     engine.set_provider_factory(
         yunta_testkit::agent_double::ProtocolTestProvider::auto_fulfill_factory(),
     );
@@ -414,7 +426,7 @@ async fn merge_queue_contract_serializes_pr_only_verifies_rejudgment_and_enforce
         .id
         .clone();
     let run1: RunView = client
-        .call(
+        .call::<_, DecisionResolveResult>(
             "decision.resolve",
             &DecisionResolveParams {
                 run_id: run1.id.clone(),
@@ -427,7 +439,8 @@ async fn merge_queue_contract_serializes_pr_only_verifies_rejudgment_and_enforce
             },
         )
         .await
-        .unwrap();
+        .unwrap()
+        .run;
     assert_eq!(run1.status, RunStatus::Finished);
 
     let run2: RunView = client
@@ -447,7 +460,7 @@ async fn merge_queue_contract_serializes_pr_only_verifies_rejudgment_and_enforce
         .id
         .clone();
     let run2: RunView = client
-        .call(
+        .call::<_, DecisionResolveResult>(
             "decision.resolve",
             &DecisionResolveParams {
                 run_id: run2.id.clone(),
@@ -460,7 +473,8 @@ async fn merge_queue_contract_serializes_pr_only_verifies_rejudgment_and_enforce
             },
         )
         .await
-        .unwrap();
+        .unwrap()
+        .run;
     assert_eq!(run2.status, RunStatus::Finished);
 
     let pr1 = forge
@@ -612,7 +626,7 @@ async fn merge_queue_contract_serializes_pr_only_verifies_rejudgment_and_enforce
         .id
         .clone();
     let run3: RunView = client
-        .call(
+        .call::<_, DecisionResolveResult>(
             "decision.resolve",
             &DecisionResolveParams {
                 run_id: run3.id.clone(),
@@ -625,7 +639,8 @@ async fn merge_queue_contract_serializes_pr_only_verifies_rejudgment_and_enforce
             },
         )
         .await
-        .unwrap();
+        .unwrap()
+        .run;
     assert_eq!(run3.status, RunStatus::Finished);
 
     let pr3 = forge
@@ -766,7 +781,7 @@ async fn merge_queue_contract_serializes_pr_only_verifies_rejudgment_and_enforce
         .id
         .clone();
     let run4: RunView = client
-        .call(
+        .call::<_, DecisionResolveResult>(
             "decision.resolve",
             &DecisionResolveParams {
                 run_id: run4.id.clone(),
@@ -779,7 +794,8 @@ async fn merge_queue_contract_serializes_pr_only_verifies_rejudgment_and_enforce
             },
         )
         .await
-        .unwrap();
+        .unwrap()
+        .run;
     assert_eq!(run4.status, RunStatus::Finished);
     let pr4 = forge
         .open_pull_request(

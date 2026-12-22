@@ -1826,7 +1826,20 @@ impl DaemonConnection {
             if s.active_daemon.is_preview {
                 s.work_inbox.selected_detail = Some(item.clone());
                 s.work_inbox.review_preflight_loading = false;
+                let issues = if item.project.is_some() {
+                    Vec::new()
+                } else {
+                    vec![yunta_protocol::views::PreflightIssue {
+                        kind: yunta_protocol::views::PreflightIssueKind::WorkflowInvalid {
+                            rule: "project_required".to_string(),
+                        },
+                        message: "Work item has no target project selected.".to_string(),
+                        fix: "Assign a target project before starting.".to_string(),
+                        remediation: None,
+                    }]
+                };
                 s.work_inbox.review_preflight = Some(PreflightReport {
+                    mode: PreflightMode::Readiness,
                     target: item.project.as_ref().map(|proj| {
                         yunta_protocol::views::RunTargetView {
                             workspace: Some(item.workspace.clone()),
@@ -1845,12 +1858,10 @@ impl DaemonConnection {
                             rejected_paths: Vec::new(),
                         }
                     }),
-                    ok: item.project.is_some(),
                     workflow: item.workflow.clone(),
                     base_sha: "4a91c8e".to_string(),
-                    errors: Vec::new(),
                     warnings: Vec::new(),
-                    issues: Vec::new(),
+                    issues,
                     project_initialized: true,
                     inputs: Vec::new(),
                 });

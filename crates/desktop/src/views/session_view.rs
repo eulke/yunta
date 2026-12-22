@@ -96,7 +96,7 @@ impl AgentDockView {
                     }
                 }
             }
-            TextInputEvent::Cancelled => {}
+            TextInputEvent::Cancelled | TextInputEvent::Left(_) => {}
         })
         .detach();
 

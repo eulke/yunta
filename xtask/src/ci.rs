@@ -88,7 +88,9 @@ pub(crate) const JOBS: &[Job] = &[
     Job {
         id: "lint",
         os: Os::Linux,
-        timeout_minutes: 15,
+        // The steps take 13 to 17 minutes on a hosted runner, where only third-party crates
+        // come from the cache. The limit stops a hung job, not a healthy one on a slow runner.
+        timeout_minutes: 30,
         extra_targets: "wasm32-unknown-unknown",
         steps: &[
             Step::Shell {
@@ -187,7 +189,9 @@ pub(crate) const JOBS: &[Job] = &[
     Job {
         id: "test-linux",
         os: Os::Linux,
-        timeout_minutes: 25,
+        // The steps take 9 to 21 minutes on a hosted runner, up to 10 of them in the release
+        // build of the last step. The limit stops a hung job, not a healthy one on a slow runner.
+        timeout_minutes: 35,
         extra_targets: "",
         steps: &[
             Step::Shell {
@@ -204,7 +208,7 @@ pub(crate) const JOBS: &[Job] = &[
             },
             Step::Shell {
                 name: "workspace unit, integration, and property tests",
-                run: "cargo test --workspace --locked",
+                run: "cargo test --workspace --locked --no-fail-fast",
                 env: &[],
                 portable: false,
             },
@@ -258,7 +262,10 @@ pub(crate) const JOBS: &[Job] = &[
     Job {
         id: "test-macos",
         os: Os::MacOs,
-        timeout_minutes: 35,
+        // The steps take 13 to 23 minutes on a hosted runner, and a slow runner passes 25 with
+        // every test green and the release build of the last step unfinished. The limit stops a
+        // hung job, not a healthy one on a slow runner.
+        timeout_minutes: 40,
         extra_targets: "",
         steps: &[
             Step::Shell {
@@ -269,7 +276,7 @@ pub(crate) const JOBS: &[Job] = &[
             },
             Step::Shell {
                 name: "workspace unit, integration, and property tests",
-                run: "cargo test --workspace --locked",
+                run: "cargo test --workspace --locked --no-fail-fast",
                 env: &[],
                 portable: false,
             },
@@ -305,7 +312,7 @@ pub(crate) const JOBS: &[Job] = &[
             },
             Step::Shell {
                 name: "test yunta-domain-wasm bindings",
-                run: "cargo test -p yunta-domain-wasm --locked",
+                run: "cargo test -p yunta-domain-wasm --locked --no-fail-fast",
                 env: &[],
                 portable: true,
             },
@@ -352,7 +359,7 @@ pub(crate) const JOBS: &[Job] = &[
             },
             Step::Shell {
                 name: "test Windows client crates and HTTP transport",
-                run: "cargo test -p yunta-client --features https --locked && cargo test -p yunta-tui --locked && cargo test -p yunta --lib --locked",
+                run: "cargo test -p yunta-client --features https --locked --no-fail-fast && cargo test -p yunta-tui --locked --no-fail-fast && cargo test -p yunta --lib --locked",
                 env: &[],
                 portable: false,
             },
@@ -372,7 +379,7 @@ pub(crate) const JOBS: &[Job] = &[
             },
             Step::Shell {
                 name: "test and build yunta-desktop on macOS",
-                run: "cargo test --manifest-path crates/desktop/Cargo.toml --locked && cargo build --manifest-path crates/desktop/Cargo.toml --bin yunta-desktop --locked",
+                run: "cargo test --manifest-path crates/desktop/Cargo.toml --locked --no-fail-fast && cargo build --manifest-path crates/desktop/Cargo.toml --bin yunta-desktop --locked",
                 env: &[],
                 portable: false,
             },
@@ -402,7 +409,7 @@ pub(crate) const JOBS: &[Job] = &[
             },
             Step::Shell {
                 name: "clippy, test, and smoke-run yunta-desktop on Linux (Xvfb)",
-                run: "cargo clippy --manifest-path crates/desktop/Cargo.toml --all-targets --locked -- -D warnings && cargo test --manifest-path crates/desktop/Cargo.toml --locked && cargo build --manifest-path crates/desktop/Cargo.toml --bin yunta-desktop --locked && LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s '-screen 0 1280x820x24' dbus-run-session -- env YUNTA_DESKTOP_QUIT_AFTER_MS=2000 timeout --kill-after=5s 30s ./crates/desktop/target/debug/yunta-desktop",
+                run: "cargo clippy --manifest-path crates/desktop/Cargo.toml --all-targets --locked -- -D warnings && cargo test --manifest-path crates/desktop/Cargo.toml --locked --no-fail-fast && cargo build --manifest-path crates/desktop/Cargo.toml --bin yunta-desktop --locked && LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s '-screen 0 1280x820x24' dbus-run-session -- env YUNTA_DESKTOP_QUIT_AFTER_MS=2000 timeout --kill-after=5s 30s ./crates/desktop/target/debug/yunta-desktop",
                 env: &[],
                 portable: false,
             },
@@ -416,7 +423,7 @@ pub(crate) const JOBS: &[Job] = &[
         steps: &[
             Step::Shell {
                 name: "clippy, test, and build yunta-desktop on Windows",
-                run: "cargo clippy --manifest-path crates/desktop/Cargo.toml --all-targets --locked -- -D warnings && cargo test --manifest-path crates/desktop/Cargo.toml --locked && cargo build --manifest-path crates/desktop/Cargo.toml --bin yunta-desktop --locked",
+                run: "cargo clippy --manifest-path crates/desktop/Cargo.toml --all-targets --locked -- -D warnings && cargo test --manifest-path crates/desktop/Cargo.toml --locked --no-fail-fast && cargo build --manifest-path crates/desktop/Cargo.toml --bin yunta-desktop --locked",
                 env: &[],
                 portable: false,
             },
@@ -838,6 +845,35 @@ mod tests {
             render_workflow(),
             "`.github/workflows/ci.yml` drifted from `xtask/src/ci.rs`; run `cargo xtask ci --write-workflow`"
         );
+    }
+
+    /// `cargo test` over several test binaries stops at the first one that fails, so the run
+    /// shows the failures of that binary and hides every one behind it, unless it runs with
+    /// `--no-fail-fast`. A run restricted to one target (`--test`, `--lib`, `--bin`, `--bench`,
+    /// `--doc`) has nothing behind it.
+    #[test]
+    fn every_test_run_over_several_binaries_reports_each_failing_binary() {
+        for job in JOBS {
+            for step in job.steps {
+                let (Step::Shell { run, .. } | Step::CiContainer { run, .. }) = step else {
+                    continue;
+                };
+                for command in run.split("&&").flat_map(|part| part.split('\n')) {
+                    let Some((_, rest)) = command.split_once("cargo test") else {
+                        continue;
+                    };
+                    let args: Vec<&str> = rest.split_whitespace().collect();
+                    let one_target = args.iter().any(|arg| {
+                        matches!(*arg, "--test" | "--lib" | "--bin" | "--bench" | "--doc")
+                    });
+                    assert!(
+                        one_target || args.contains(&"--no-fail-fast"),
+                        "job `{}` runs `cargo test{rest}` over several test binaries: add `--no-fail-fast` so the run reports every failing binary",
+                        job.id
+                    );
+                }
+            }
+        }
     }
 
     #[test]

@@ -60,3 +60,23 @@ pub fn canonical_exe_path(path: &Path) -> String {
         Err(_) => stripped.to_string_lossy().into_owned(),
     }
 }
+
+/// Whether `err` says this client reached no daemon, so the call never arrived: no socket or
+/// server took the connection, a daemon the client started did not come up, or the connection
+/// was closed before the request left. Not an error a daemon answered with, nor a connection
+/// that dropped once the request left, which a daemon may have read.
+#[must_use]
+pub fn reached_no_daemon(err: &yunta_protocol::error::ProtocolError) -> bool {
+    err.code == yunta_protocol::error::ErrorCode::Unavailable
+        && matches!(
+            err.rule.as_deref(),
+            Some(
+                "daemon_unreachable"
+                    | "daemon_start_timeout"
+                    | "daemon_spawn_failed"
+                    | "daemon_connect_aborted"
+                    | "daemon_closed"
+                    | "server_unreachable"
+            )
+        )
+}

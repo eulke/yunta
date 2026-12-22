@@ -48,7 +48,7 @@ fn setup_dispatcher(tmp: &Path, sock_name: &str) -> (std::path::PathBuf, Arc<Dis
     std::fs::create_dir_all(&data).unwrap();
     std::fs::create_dir_all(&scratch).unwrap();
     std::fs::write(repo.join("README.md"), "hello\n").unwrap();
-    let git = HermeticGit::new(scratch).unwrap();
+    let git = HermeticGit::new(scratch, &yunta_testkit::host::path_var()).unwrap();
     git.run(&repo, &["init", "-b", "main"]).unwrap();
     git.run(&repo, &["add", "."]).unwrap();
     git.run(&repo, &["commit", "-m", "init"]).unwrap();
@@ -61,6 +61,7 @@ fn setup_dispatcher(tmp: &Path, sock_name: &str) -> (std::path::PathBuf, Arc<Dis
             Arc::new(InMemoryForge::new()),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.join("home")),
         )
         .unwrap(),
     );
@@ -343,7 +344,7 @@ nodes:
 "#,
     )
     .unwrap();
-    let git = HermeticGit::new(scratch).unwrap();
+    let git = HermeticGit::new(scratch, &yunta_testkit::host::path_var()).unwrap();
     git.run(&repo, &["init", "-b", "main"]).unwrap();
     git.run(&repo, &["add", "."]).unwrap();
     git.run(&repo, &["commit", "-m", "init"]).unwrap();
@@ -356,6 +357,7 @@ nodes:
             Arc::new(InMemoryForge::new()),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap(),
     );
@@ -446,6 +448,7 @@ nodes:
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
     let rehydrated = reopened.get_run(&parked_run.id).unwrap();

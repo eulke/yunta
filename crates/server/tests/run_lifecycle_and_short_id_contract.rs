@@ -24,6 +24,7 @@ use yunta_client::http::HttpClient;
 use yunta_domain::config::Config;
 use yunta_domain::event::{Actor, Event, EventBody, RunStatus, Surface};
 use yunta_domain::id::{Digest, ProjectId, RunId, Seq, Timestamp, WorkflowName};
+use yunta_domain::launch::SandboxBackend;
 use yunta_domain::policy::OrgPolicy;
 use yunta_engine::engine::{Clock, Engine};
 use yunta_forge::port::InMemoryForge;
@@ -39,7 +40,6 @@ use yunta_providers::port::{
     ProviderError, ProviderRuntime, Session, SessionControl, SessionEvent, SessionSpec,
     StopReason as ProviderStopReason, Turn,
 };
-use yunta_sandbox::confinement::SandboxBackend;
 use yunta_server::auth::AuthContext;
 use yunta_server::dispatch::Dispatcher;
 use yunta_server::http::RemoteServer;
@@ -136,6 +136,7 @@ fn setup_fixture() -> (TempDir, PathBuf, Arc<Engine>, Arc<Dispatcher>) {
             forge,
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .expect("engine open"),
     );
@@ -887,7 +888,7 @@ async fn run_ref_suffix_resolves_uniquely_and_fails_closed_on_ambiguity() {
             project: ProjectId::from_origin("test-proj"),
             workflow: WorkflowName::parse("quick").unwrap(),
             workflow_digest: wf_digest.clone(),
-            config: Box::new((*cfg).clone()),
+            config: Box::new(cfg.run.clone()),
             base_sha: "abc1234".into(),
             inputs: BTreeMap::new(),
             given_gates: BTreeMap::new(),
@@ -899,6 +900,8 @@ async fn run_ref_suffix_resolves_uniquely_and_fails_closed_on_ambiguity() {
             merge_repair_item_id: None,
             workflow_pack: None,
             workflow_pack_digest: None,
+            project_config_blob: None,
+            remote_caller: false,
         },
     };
     engine.store_arc().append(&make_created(&run_a)).unwrap();

@@ -76,6 +76,7 @@ async fn signed_jira_issue_routes_via_server_workspace_automation_and_blocks_una
         Arc::new(InMemoryForge::new()),
         Arc::new(|| Timestamp::from_millis(1_760_000_000_000)),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
     let disp = Arc::new(

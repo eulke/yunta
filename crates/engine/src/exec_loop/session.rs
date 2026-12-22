@@ -1,6 +1,8 @@
 //! Real `Step::RunAgent` execution loop and core confined session driver:
 //! per-session proxy & 17-tool Unix server, live provider streaming, token cap
-//! enforcement, cross-provider `quota_exhausted` handover, and closing judgment.
+//! enforcement, handover down the runner chain when an account refuses the session (its quota
+//! exhausted or its credential refused), and closing judgment. When every runner of the chain
+//! was refused, the visit fails with the last refusal and its failure decision asks the person.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
@@ -11,27 +13,33 @@ use serde_json::Value;
 use yunta_contract::rules::{refusal, RuleId};
 use yunta_contract::tools::{tools_for_session, RunTool, SessionNodeKind, SessionToolContext};
 use yunta_domain::check::CheckedWorkflow;
-use yunta_domain::config::{AskPolicy, LoadsPolicy};
+use yunta_domain::config::{AskPolicy, Config, LoadsPolicy};
 use yunta_domain::document::{DocumentKind, SpecDocument, TaskItem, TasksDocument};
 use yunta_domain::event::{
-    Actor, Event, EventBody, Failure, SessionFailureCause as DomainSessionFailureCause,
+    Actor, CapKind, Event, EventBody, Failure, SessionFailureCause as DomainSessionFailureCause,
     StopReason as RunStopReason,
 };
 use yunta_domain::fold::RunState;
 use yunta_domain::id::{
     Digest, GateId, NodePath, OptionId, OutputName, RunId, SessionId, StepId, StepKind,
 };
+use yunta_domain::launch::{CredentialSource, LaunchIssue};
 use yunta_domain::workflow::{Independence, NodeCriterion, NodeKind, OutputType, PermissionsMode};
 use yunta_exec::prompt::HandoverDigest;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::KnowledgeResolveParams;
 use yunta_protocol::views::VoiceMessage;
+use yunta_providers::launch::{
+    derive_launch, normalize_host, LaunchSite, ProviderIssue, ProviderRequest, ResolvedProvider,
+    RunToken, StateAccess,
+};
 use yunta_providers::port::{
     DefaultPolicyBroker, PolicyBroker, Session, SessionEnd, SessionEvent, SessionFailureCause,
     SessionSpec, StopReason as ProviderStopReason, Turn, Usage,
 };
 use yunta_providers::skills::SkillSpec;
 use yunta_sandbox::hardlink::verify_no_hardlink_aliases;
+use yunta_sandbox::process::ProcessMark;
 use yunta_sandbox::proxy::EgressProxy;
 use yunta_store::traits::BlobStore;
 
@@ -41,15 +49,9 @@ use crate::exec_loop::closing::{
     evaluate_closing_judgment, run_live_check, ClosingVerdict,
 };
 use crate::exec_loop::confinement::{
-    bind_session_proxy_with_gateway_extras, build_session_confinement,
-    exemptible_protected_patterns, expand_protected_paths_with_judges,
-    hard_unconditional_protected_patterns, host_home_dir, resolve_declared_secrets_with_patterns,
-    SessionConfinementInput, SessionProxyGatewayExtras,
-};
-use crate::exec_loop::gateway::{
-    apply_ca_bundle_to_confinement, build_claude_gateway_settings, build_codex_gateway_override,
-    normalize_gateway_host, prepare_gateway_credential_isolation, prepare_session_ca_bundle,
-    resolve_provider_gateway, GatewayIsolationExtras,
+    bind_provider_network, build_session_box, exemptible_protected_patterns,
+    expand_protected_paths_with_judges, hard_unconditional_protected_patterns,
+    resolve_declared_secrets, ProviderNetwork, SessionBoxInput,
 };
 use crate::exec_loop::judge::{emit_run_stopped, ensure_run_tree_leased};
 use crate::exec_loop::prompt::{
@@ -59,10 +61,12 @@ use crate::exec_loop::prompt::{
     load_node_skills, resolve_context_reads, resolve_runner_chain, resolve_scope_patterns,
     ParkedResumeCandidate, ResolvedRunner,
 };
+use crate::exec_loop::witness::{CertificateCheck, LoginChange, LoginWatch};
 use crate::exec_loop::{
     collect_approved_judge_paths, compute_run_changed_paths, effective_inline_limit,
     next_temp_nonce, short_run_id, LiveSessionHandle, MAX_STORED_OUTPUT_BYTES,
 };
+use crate::refusal::LaunchFailure;
 use crate::tools::session_handler::{
     CarriedNoteInfo, CommandEvalTarget, SessionRunToolHandler, SessionToolRuntime, SessionToolState,
 };
@@ -350,6 +354,10 @@ pub async fn execute_run_agent(
     if !engine.claim_visit(run_id, state, &node, visit)? {
         return Ok(false);
     }
+    let launch_config = match engine.run_launch_config(state) {
+        Ok(config) => config,
+        Err(err) => return fail_visit_on_host_config(engine, run_id, node, visit, err),
+    };
 
     ensure_run_tree_leased(engine, run_id, state, &node, writes_tree)?;
     let tree = engine.resolve_tree_for_run(run_id);
@@ -380,10 +388,11 @@ pub async fn execute_run_agent(
             return Ok(false);
         }
     };
-    let node_timeout = wf_node
-        .common
-        .timeout
-        .map(|d| Duration::from_secs(d.0.max(1)));
+    let node_timeout = super::budget::node_deadline(
+        state,
+        &super::budget::frame_node(&node),
+        wf_node.common.timeout,
+    );
     let node_ask = if agent_node.ask == Some(yunta_domain::config::AskPolicy::Always)
         || checked.workflow.defaults.ask == Some(yunta_domain::config::AskPolicy::Always)
         || state.config.default_ask == yunta_domain::config::AskPolicy::Always
@@ -454,12 +463,10 @@ pub async fn execute_run_agent(
     )
     .await;
     let skills = load_node_skills(engine, state, checked, &agent_node.skills, None);
-    let load_person_config = !engine.is_remote_mode()
-        && agent_node
-            .loads
-            .or(checked.workflow.defaults.loads)
-            .unwrap_or(state.config.default_loads)
-            == LoadsPolicy::Person;
+    let loads = agent_node
+        .loads
+        .or(checked.workflow.defaults.loads)
+        .unwrap_or(state.config.default_loads);
     let mcp_hosts: Vec<String> = agent_node
         .mcp
         .iter()
@@ -548,7 +555,7 @@ pub async fn execute_run_agent(
         }
         for (role, profile) in seats.iter().zip(&agent_node.runners) {
             // A single resume override cannot represent several independent roles.
-            let mut chain = resolve_runner_chain(state, &[], &node, Some(profile))?;
+            let mut chain = resolve_runner_chain(&launch_config, &[], &node, Some(profile))?;
             if agent_node.independence != Independence::Session {
                 let identity = chain.first().and_then(|r| match agent_node.independence {
                     Independence::Provider => {
@@ -623,8 +630,8 @@ pub async fn execute_run_agent(
             })?,
         );
         let mut reports = BTreeMap::new();
-        // A completed visit consumes its reports. A quota stop or an interrupted
-        // attempt keeps independently judged reports on the exact same inputs.
+        // A completed visit consumes its reports. A failed or interrupted attempt keeps
+        // independently judged reports on the exact same inputs.
         for event in events.iter().rev() {
             match &event.body {
                 EventBody::NodeFinished { node: owner, .. } if *owner == node => break,
@@ -660,7 +667,7 @@ pub async fn execute_run_agent(
             let room = super::budget::ceiling(engine, &snapshot, false)
                 .map(|n| n.saturating_sub(snapshot.committed_and_reserved(&BTreeMap::new())));
             let allocation =
-                super::budget::session_ceiling(&snapshot, agent_node.max_weighted_tokens);
+                super::budget::session_ceiling(&snapshot, &node, agent_node.max_weighted_tokens);
             let slots = super::budget::review_width(room, pending.len(), allocation);
             if slots == 0 {
                 engine.append_next_event(
@@ -686,6 +693,7 @@ pub async fn execute_run_agent(
                 let inv = SessionInvocation {
                     run_id: run_id.clone(),
                     state: state.clone(),
+                    launch_config: launch_config.clone(),
                     checked: checked.clone(),
                     node: node.clone(),
                     visit,
@@ -719,7 +727,7 @@ pub async fn execute_run_agent(
                     secrets: secrets.clone(),
                     mcp_hosts: mcp_hosts.clone(),
                     skills: skills.clone(),
-                    load_person_config,
+                    loads,
                     max_weighted_tokens: agent_node.max_weighted_tokens,
                     spec_protected_files: Vec::new(),
                     closed_task_guards: super::tasks::ClosedTasks::default(),
@@ -842,7 +850,7 @@ pub async fn execute_run_agent(
     }
 
     let runners = resolve_runner_chain(
-        state,
+        &launch_config,
         events,
         &node,
         agent_node
@@ -857,6 +865,7 @@ pub async fn execute_run_agent(
         SessionInvocation {
             run_id: run_id.clone(),
             state: state.clone(),
+            launch_config: launch_config.clone(),
             checked: checked.clone(),
             node: node.clone(),
             visit,
@@ -890,7 +899,7 @@ pub async fn execute_run_agent(
             secrets,
             mcp_hosts,
             skills,
-            load_person_config,
+            loads,
             max_weighted_tokens: agent_node.max_weighted_tokens,
             spec_protected_files: Vec::new(),
             closed_task_guards,
@@ -914,11 +923,8 @@ pub async fn execute_run_agent(
         VisitOutcome::Finished {
             outputs,
             commit_sha,
-            live_session,
+            ..
         } => {
-            if let Some(open) = live_session {
-                open.close(engine).await?;
-            }
             if let Some(sha) = commit_sha {
                 engine.append_next_event(
                     run_id,
@@ -967,6 +973,10 @@ pub async fn execute_run_agent(
 pub(crate) struct SessionInvocation {
     pub(crate) run_id: RunId,
     pub(crate) state: RunState,
+    /// What this invocation's launches read: the run config `state` froze and the host config
+    /// resolved from the live trusted layers when the invocation was built. Not `state.config`,
+    /// which holds no host value.
+    pub(crate) launch_config: Config,
     pub(crate) checked: CheckedWorkflow,
     pub(crate) node: NodePath,
     pub(crate) visit: u32,
@@ -1005,7 +1015,8 @@ pub(crate) struct SessionInvocation {
     pub(crate) secrets: Vec<yunta_domain::id::SecretName>,
     pub(crate) mcp_hosts: Vec<String>,
     pub(crate) skills: Vec<SkillSpec>,
-    pub(crate) load_person_config: bool,
+    /// The `loads:` the step asks for; `providers.<id>.loads` replaces it for that provider.
+    pub(crate) loads: LoadsPolicy,
     pub(crate) max_weighted_tokens: Option<u64>,
     pub(crate) spec_protected_files: Vec<PathBuf>,
     pub(crate) closed_task_guards: super::tasks::ClosedTasks,
@@ -1046,6 +1057,8 @@ pub(crate) struct OpenTaskSession {
     writes_tree: bool,
     redactor: yunta_sandbox::env::SecretRedactor,
     session: Session,
+    /// Owned for as long as the process lives, so ending the process hands back what they find.
+    checks: SessionChecks,
     proxy: Option<EgressProxy>,
     #[cfg(unix)]
     loopback_bridges: Vec<yunta_sandbox::loopback_bridge::LoopbackBridge>,
@@ -1068,10 +1081,19 @@ pub(crate) struct OpenTaskSession {
 }
 
 /// A driver returns either a workflow outcome or a request for another runner.
-/// Only quota and authentication refusals allow a handover.
+/// Only an exhausted quota or a refused credential allows a handover.
 enum SessionExit {
     Visit(VisitOutcome),
-    Handover { stop: RunStopReason, detail: String },
+    /// The provider account refused the session; `cause` is the failure the visit records when
+    /// no runner of the chain is left.
+    Handover {
+        cause: DomainSessionFailureCause,
+        detail: String,
+    },
+    /// The session failed and neither the CLI's protocol nor Yunta named why: the process died,
+    /// went silent, or reported an error Yunta does not classify. What Yunta reads itself may
+    /// still name a cause before the failure is recorded.
+    Unexplained(DomainSessionFailureCause),
 }
 
 impl OpenTaskSession {
@@ -1105,28 +1127,49 @@ impl OpenTaskSession {
         Ok(
             breached.map(|(used, limit)| SessionFailureCause::CapExceeded {
                 cap: if global.is_some() {
-                    "tokens"
+                    CapKind::Tokens
                 } else {
-                    "session_tokens"
-                }
-                .into(),
+                    CapKind::SessionTokens
+                },
                 used,
                 limit,
             }),
         )
     }
 
-    /// A warm repair belongs to this session. Only the runner chain can
-    /// hand work to another provider, so a refusal here stops the run.
+    /// A warm repair belongs to this session. Only the runner chain can hand work to another
+    /// provider, so a refusal here fails the visit with the account's cause.
     pub(super) async fn repair_integration(
         &mut self,
         engine: &Engine,
         prompt: String,
     ) -> Result<VisitOutcome, ProtocolError> {
-        match self.drive_turns(engine, prompt, 1).await? {
-            SessionExit::Visit(outcome) => Ok(outcome),
-            SessionExit::Handover { stop, .. } => Ok(VisitOutcome::Stopped(stop)),
-        }
+        let (outcome, unexplained) = match self.drive_turns(engine, prompt, 1).await? {
+            SessionExit::Visit(outcome) => (outcome, false),
+            SessionExit::Handover { cause, .. } => {
+                (VisitOutcome::Failed(Failure::Session { cause }), false)
+            }
+            SessionExit::Unexplained(cause) => {
+                (VisitOutcome::Failed(Failure::Session { cause }), true)
+            }
+        };
+        Ok(self.checked_turn(outcome, unexplained).await)
+    }
+
+    /// `outcome` of turns that ended while the process stays open, checked as the end of a
+    /// process is: the process may already have replaced the login's account, or failed against
+    /// a certificate, and integration would otherwise keep driving it.
+    async fn checked_turn(&self, outcome: VisitOutcome, unexplained: bool) -> VisitOutcome {
+        let proxy_stats = self.proxy.as_ref().map(EgressProxy::stats);
+        self.checks
+            .settle(
+                outcome,
+                unexplained,
+                &self.redactor,
+                proxy_stats.as_ref(),
+                self.checks.login_changed(),
+            )
+            .await
     }
 
     /// Drives provider turns starting from `initial_prompt` until closing judgment passes,
@@ -1270,9 +1313,9 @@ impl OpenTaskSession {
                             metrics: Some(metrics),
                         },
                     )?;
-                    return Ok(SessionExit::Visit(VisitOutcome::Failed(Failure::Session {
-                        cause: DomainSessionFailureCause::RefusedFinal { detail: message },
-                    })));
+                    return Ok(SessionExit::Unexplained(
+                        DomainSessionFailureCause::RefusedFinal { detail: message },
+                    ));
                 }
                 // A failed acknowledgement can follow delivery. Reconcile queued counters
                 // through the same path as a normal stream and retain any unresolved balance.
@@ -1306,7 +1349,7 @@ impl OpenTaskSession {
                             let breach = *active.limit.borrow_and_update();
                             if let Some((used, limit)) = breach {
                                 terminal_fail = Some(SessionFailureCause::CapExceeded {
-                                    cap: "tokens".into(), used, limit,
+                                    cap: CapKind::Tokens, used, limit,
                                 });
                                 // best-effort: a sibling crosses the shared ceiling while this provider streams.
                                 let _ = self.session.control.interrupt().await;
@@ -1321,9 +1364,12 @@ impl OpenTaskSession {
                         } => {
                             // best-effort: interrupt the provider at the node deadline.
                             let _ = self.session.control.interrupt().await;
-                            let limit = self.inv.node_timeout.map_or(0, |d| d.as_secs());
+                            let limit = self
+                                .inv
+                                .node_timeout
+                                .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
                             terminal_fail.get_or_insert(SessionFailureCause::CapExceeded {
-                                cap: "wall_time".into(), used: limit, limit,
+                                cap: CapKind::WallTime, used: limit, limit,
                             });
                             break;
                         }
@@ -1414,7 +1460,7 @@ impl OpenTaskSession {
                         let trimmed = model.trim();
                         if !trimmed.is_empty() {
                             engine.record_observed_provider_models(
-                                &self.inv.state.config,
+                                &self.inv.launch_config.host,
                                 &self.provider_id,
                                 Some(trimmed),
                                 self.is_auto_model,
@@ -1571,7 +1617,6 @@ impl OpenTaskSession {
                     return Ok(SessionExit::Visit(VisitOutcome::Parked));
                 }
             }
-
             let stop_str = match &turn_stop {
                 Some(ProviderStopReason::EndTurn) => "end_turn".to_string(),
                 Some(ProviderStopReason::Interrupted) => "interrupted".to_string(),
@@ -1603,13 +1648,13 @@ impl OpenTaskSession {
                 match cause {
                     SessionFailureCause::QuotaExhausted { message } => {
                         return Ok(SessionExit::Handover {
-                            stop: RunStopReason::QuotaExhausted,
+                            cause: DomainSessionFailureCause::QuotaExhausted,
                             detail: format!("quota_exhausted: {message}"),
                         });
                     }
                     SessionFailureCause::RefusedAuthentication { message } => {
                         return Ok(SessionExit::Handover {
-                            stop: RunStopReason::Authentication,
+                            cause: DomainSessionFailureCause::RefusedAuthentication,
                             detail: format!("authentication: {message}"),
                         });
                     }
@@ -1624,18 +1669,8 @@ impl OpenTaskSession {
                         )));
                     }
                     SessionFailureCause::CapExceeded { cap, used, limit } => {
-                        let kind = match cap.as_str() {
-                            "session_tokens" => yunta_domain::event::CapKind::SessionTokens,
-                            "wall_time" => yunta_domain::event::CapKind::WallTime,
-                            "memory" => yunta_domain::event::CapKind::Memory,
-                            "processes" => yunta_domain::event::CapKind::Processes,
-                            "disk" => yunta_domain::event::CapKind::Disk,
-                            "visits" => yunta_domain::event::CapKind::Visits,
-                            "depth" => yunta_domain::event::CapKind::Depth,
-                            _ => yunta_domain::event::CapKind::Tokens,
-                        };
                         return Ok(SessionExit::Visit(VisitOutcome::Failed(Failure::Cap {
-                            cap: kind,
+                            cap,
                             used,
                             allowed: limit,
                         })));
@@ -1664,9 +1699,7 @@ impl OpenTaskSession {
                             }
                             _ => DomainSessionFailureCause::Died,
                         };
-                        return Ok(SessionExit::Visit(VisitOutcome::Failed(Failure::Session {
-                            cause: domain_cause,
-                        })));
+                        return Ok(SessionExit::Unexplained(domain_cause));
                     }
                 }
             }
@@ -1798,24 +1831,29 @@ impl OpenTaskSession {
 
     /// Cleanly terminates the live provider session, proxy, and tool socket and records
     /// `EventBody::SessionClosed`.
-    pub(crate) async fn close(self: Box<Self>, engine: &Engine) -> Result<(), ProtocolError> {
+    pub(crate) async fn close(
+        self: Box<Self>,
+        engine: &Engine,
+    ) -> Result<ProcessEnd, ProtocolError> {
         self.close_with_reason(engine, "completed").await
     }
 
     /// Releases local provider handle, egress proxy, and tool server without
     /// appending any event (used when the run has already been finalized externally).
-    pub(crate) async fn teardown_without_event(mut self: Box<Self>, engine: &Engine) {
+    pub(crate) async fn teardown_without_event(mut self: Box<Self>, engine: &Engine) -> ProcessEnd {
         engine.unregister_live_session(&self.session_id);
         // best-effort: close provider session process during cleanup.
         let _ = self.session.control.close().await;
-        if let Some(p) = self.proxy.take() {
-            p.close().await;
-        }
+        let proxy_stats = match self.proxy.take() {
+            Some(p) => Some(p.close().await),
+            None => None,
+        };
         #[cfg(unix)]
         for bridge in std::mem::take(&mut self.loopback_bridges) {
             bridge.close().await;
         }
         drop(self._tool_server);
+        self.checks.ended(self.redactor, proxy_stats)
     }
 
     /// Terminates the live provider session with an explicit close `reason`,
@@ -1824,10 +1862,10 @@ impl OpenTaskSession {
         self: Box<Self>,
         engine: &Engine,
         reason: &str,
-    ) -> Result<(), ProtocolError> {
+    ) -> Result<ProcessEnd, ProtocolError> {
         self.close_with_evidence(engine, reason, None)
             .await
-            .map(|_| ())
+            .map(|(_, end)| end)
     }
 
     async fn close_with_evidence(
@@ -1835,53 +1873,39 @@ impl OpenTaskSession {
         engine: &Engine,
         reason: &str,
         evidence: Option<EventBody>,
-    ) -> Result<bool, ProtocolError> {
+    ) -> Result<(bool, ProcessEnd), ProtocolError> {
         let resume_handle = self.session.control.resume_handle();
         engine.unregister_live_session(&self.session_id);
         // best-effort: close provider session process during cleanup.
         let _ = self.session.control.close().await;
-        let hosts_used: Vec<String> = if let Some(p) = self.proxy.take() {
-            let stats = p.close().await;
-            stats.bytes_by_host.into_keys().collect()
-        } else {
-            Vec::new()
+        let proxy_stats = match self.proxy.take() {
+            Some(p) => Some(p.close().await),
+            None => None,
         };
+        let hosts_used: Vec<String> = proxy_stats
+            .as_ref()
+            .map(|stats| stats.bytes_by_host.keys().cloned().collect())
+            .unwrap_or_default();
         #[cfg(unix)]
         for bridge in std::mem::take(&mut self.loopback_bridges) {
             bridge.close().await;
         }
         drop(self._tool_server);
-        let mut batch = vec![(
-            Actor::engine(),
-            EventBody::SessionClosed {
-                session: self.session_id.clone(),
-                reason: reason.to_string(),
-                hosts_used,
-                resume_handle,
-            },
-        )];
-        if let Some(evidence) = evidence {
-            batch.push((Actor::engine(), evidence));
-            if engine.commit_review(
-                &self.inv.run_id,
-                &self.inv.node,
-                self.inv.visit,
-                &self.inv.base_commit,
-                Some(&self.session_id),
-                batch.clone(),
-            )? {
-                return Ok(true);
+        let end = self.checks.ended(self.redactor, proxy_stats);
+        let closed = EventBody::SessionClosed {
+            session: self.session_id.clone(),
+            reason: reason.to_string(),
+            hosts_used,
+            resume_handle,
+        };
+        match record_close(engine, &self.inv, &self.session_id, closed, evidence) {
+            Ok(committed) => Ok((committed, end)),
+            Err(err) => {
+                // The checks ran: the error must not carry a replaced login away unrecorded.
+                record_login_change(engine, &self.inv, end.into_login_change());
+                Err(err)
             }
-            let state = engine.fold_run_state(&self.inv.run_id)?;
-            if !state.status.is_final() && state.active_sessions.contains_key(&self.session_id) {
-                batch.truncate(1);
-                engine.append_next_events(&self.inv.run_id, batch)?;
-            }
-            return Ok(false);
         }
-        engine
-            .append_next_events(&self.inv.run_id, batch)
-            .map(|_| true)
     }
 
     /// Terminates a lost provider session cleanly and records `EventBody::SessionLost`.
@@ -1889,26 +1913,388 @@ impl OpenTaskSession {
         mut self,
         engine: &Engine,
         cause_label: String,
-    ) -> Result<(), ProtocolError> {
+    ) -> Result<ProcessEnd, ProtocolError> {
         engine.unregister_live_session(&self.session_id);
         // best-effort: close provider session process during fallback handover.
         let _ = self.session.control.close().await;
-        if let Some(p) = self.proxy.take() {
-            p.close().await;
-        }
+        let proxy_stats = match self.proxy.take() {
+            Some(p) => Some(p.close().await),
+            None => None,
+        };
         #[cfg(unix)]
         for bridge in std::mem::take(&mut self.loopback_bridges) {
             bridge.close().await;
         }
         drop(self._tool_server);
-        engine.append_next_event(
+        let end = self.checks.ended(self.redactor, proxy_stats);
+        if let Err(err) = engine.append_next_event(
             &self.inv.run_id,
             Actor::engine(),
             EventBody::SessionLost {
                 session: self.session_id,
                 cause: cause_label,
             },
-        )
+        ) {
+            // The checks ran: the error must not carry a replaced login away unrecorded.
+            record_login_change(engine, &self.inv, end.into_login_change());
+            return Err(err);
+        }
+        Ok(end)
+    }
+}
+
+/// What a session answers to besides the CLI's own account of it, for as long as its process
+/// lives: the login watch, the certificate check, and what naming a failure from the egress
+/// proxy's record needs.
+pub(crate) struct SessionChecks {
+    login: Option<LoginWatch>,
+    certificate: CertificateCheck,
+    provider_or_gateway_hosts: BTreeSet<String>,
+    has_upstream_proxy: bool,
+    is_remote: bool,
+}
+
+impl SessionChecks {
+    /// The change when the login file names another account than before the process started,
+    /// read now.
+    fn login_changed(&self) -> Option<LoginChange> {
+        self.login.as_ref().and_then(LoginWatch::changed)
+    }
+
+    /// What the checks find once the process is gone. The login is read now, before anything
+    /// else can launch on it.
+    fn ended(
+        self,
+        redactor: yunta_sandbox::env::SecretRedactor,
+        proxy_stats: Option<yunta_sandbox::proxy::ProxyStats>,
+    ) -> ProcessEnd {
+        let login_changed = self.login_changed();
+        ProcessEnd {
+            checks: self,
+            redactor,
+            proxy_stats,
+            login_changed,
+        }
+    }
+
+    /// `outcome` as Yunta settles it after turns or a process ended. A changed login account
+    /// (`login_changed`) replaces any outcome. A session failure neither the CLI's protocol nor
+    /// Yunta named (`unexplained`) is named by what the proxy recorded against the provider's
+    /// hosts or, when it recorded nothing, by a handshake that finds a model host whose issuer
+    /// the session's roots lack; one the CLI named gets the proxy's record. When neither knows,
+    /// the CLI's text stays as the CLI wrote it.
+    async fn settle(
+        &self,
+        mut outcome: VisitOutcome,
+        unexplained: bool,
+        redactor: &yunta_sandbox::env::SecretRedactor,
+        proxy_stats: Option<&yunta_sandbox::proxy::ProxyStats>,
+        login_changed: Option<LoginChange>,
+    ) -> VisitOutcome {
+        if let Some(change) = login_changed {
+            return VisitOutcome::Failed(change.into_failure());
+        }
+        if let VisitOutcome::Failed(Failure::Session { cause }) = &mut outcome {
+            if unexplained
+                && !has_provider_or_gateway_proxy_failure(
+                    proxy_stats,
+                    &self.provider_or_gateway_hosts,
+                )
+            {
+                if let Some(untrusted) = self.certificate.untrusted_host(proxy_stats).await {
+                    *cause = untrusted;
+                    return outcome;
+                }
+            }
+            enrich_session_failure_cause(
+                cause,
+                redactor,
+                proxy_stats,
+                &self.provider_or_gateway_hosts,
+                self.has_upstream_proxy,
+                self.is_remote,
+            );
+        }
+        outcome
+    }
+}
+
+/// What a session's checks found once its process was gone. Every method that ends the process
+/// returns one, or records its login change itself when it fails after the checks ran, so no
+/// caller ends a session without the login watch's answer. Not the visit's outcome: a caller
+/// that decides one passes it through [`Self::settle`]; a caller that stops the run or returns
+/// an error takes [`Self::into_login_change`] and records it as the node's failure first.
+#[must_use = "a login account the session replaced fails the visit through `settle`, or `into_login_change` hands it to the caller to record as the node's failure, best effort, before the run stops or an error returns"]
+pub(crate) struct ProcessEnd {
+    checks: SessionChecks,
+    redactor: yunta_sandbox::env::SecretRedactor,
+    proxy_stats: Option<yunta_sandbox::proxy::ProxyStats>,
+    login_changed: Option<LoginChange>,
+}
+
+impl ProcessEnd {
+    /// The visit's outcome once the process is gone; see [`SessionChecks::settle`].
+    pub(crate) async fn settle(self, outcome: VisitOutcome, unexplained: bool) -> VisitOutcome {
+        self.checks
+            .settle(
+                outcome,
+                unexplained,
+                &self.redactor,
+                self.proxy_stats.as_ref(),
+                self.login_changed,
+            )
+            .await
+    }
+
+    /// The change when the process replaced the login's account.
+    pub(crate) fn into_login_change(self) -> Option<LoginChange> {
+        self.login_changed
+    }
+}
+
+/// Records `closed` for `session`, with the review's `evidence` when there is one: `true` when
+/// the evidence committed, or when there was none and the close was recorded. Evidence whose
+/// candidate, owner or visit moved on is dropped, and only the close is recorded, while the run
+/// still holds the session.
+fn record_close(
+    engine: &Engine,
+    inv: &SessionInvocation,
+    session: &SessionId,
+    closed: EventBody,
+    evidence: Option<EventBody>,
+) -> Result<bool, ProtocolError> {
+    let Some(evidence) = evidence else {
+        return engine
+            .append_next_events(&inv.run_id, vec![(Actor::engine(), closed)])
+            .map(|_| true);
+    };
+    let batch = vec![
+        (Actor::engine(), closed.clone()),
+        (Actor::engine(), evidence),
+    ];
+    if engine.commit_review(
+        &inv.run_id,
+        &inv.node,
+        inv.visit,
+        &inv.base_commit,
+        Some(session),
+        batch,
+    )? {
+        return Ok(true);
+    }
+    let state = engine.fold_run_state(&inv.run_id)?;
+    if !state.status.is_final() && state.active_sessions.contains_key(session) {
+        engine.append_next_events(&inv.run_id, vec![(Actor::engine(), closed)])?;
+    }
+    Ok(false)
+}
+
+/// Records a login account a session replaced as the visit's failure, for a path that returns
+/// without deciding the visit (an engine error, a stopped or finished run, a shutdown). The
+/// write passes the shutdown gate, so a restarted daemon finds the node failed; only a run
+/// already final or a store that refuses the write leaves the change unrecorded.
+fn record_login_change(engine: &Engine, inv: &SessionInvocation, change: Option<LoginChange>) {
+    if let Some(change) = change {
+        // best-effort: a final run refuses every event of this visit.
+        let _ = engine.append_login_change(&inv.run_id, &inv.node, inv.visit, change);
+    }
+}
+
+/// Limit inline session failure attribution hints to the first three relevant proxy targets.
+const MAX_ATTRIBUTED_PROXY_DENIALS: usize = 3;
+
+fn is_private_or_loopback_host(host: &str) -> bool {
+    let norm = normalize_host(host);
+    if norm.is_empty() {
+        return false;
+    }
+    if let Ok(ip) = norm.parse::<std::net::IpAddr>() {
+        return yunta_domain::network_address::is_non_global_ip(ip)
+            || yunta_domain::network_address::is_any_loopback_ip(ip)
+            || yunta_domain::network_address::is_unconditionally_forbidden_ip(ip);
+    }
+    norm == "localhost"
+        || norm.ends_with(".localhost")
+        || norm.ends_with(".local")
+        || norm.ends_with(".internal")
+        || !norm.contains('.')
+}
+
+fn is_relevant_provider_denial(
+    denial: &yunta_sandbox::proxy::ProxyDenial,
+    provider_or_gateway_hosts: &BTreeSet<String>,
+) -> bool {
+    if denial.reason == yunta_sandbox::proxy::ProxyDenialReason::UpstreamProxyError {
+        return true;
+    }
+    denial.host.as_deref().is_some_and(|h| {
+        let norm = normalize_host(h);
+        !norm.is_empty()
+            && provider_or_gateway_hosts.iter().any(|pat| {
+                pat != "*" && yunta_domain::policy::host_matches_deny_pattern(&norm, pat)
+            })
+    })
+}
+
+/// The words a failure names a proxy denial's reason with.
+fn proxy_denial_reason_label(reason: yunta_sandbox::proxy::ProxyDenialReason) -> &'static str {
+    use yunta_sandbox::proxy::ProxyDenialReason;
+    match reason {
+        ProxyDenialReason::HostNotAllowed => "host_not_allowed",
+        ProxyDenialReason::PolicyDeniedHost => "policy_denied_host",
+        ProxyDenialReason::PrivateOrLoopbackForbidden => "private_or_loopback_forbidden",
+        ProxyDenialReason::NonStandardPortForbidden => "non_standard_port_forbidden",
+        ProxyDenialReason::DeniedLoopbackPort => "denied_loopback_port",
+        ProxyDenialReason::UpstreamProxyError => "upstream_proxy_error",
+        ProxyDenialReason::UpstreamConnectFailed => "upstream_connect_failed",
+        ProxyDenialReason::DnsResolutionFailed => "dns_resolution_failed",
+        ProxyDenialReason::MalformedTarget => "malformed_target",
+        ProxyDenialReason::AuthRequired => "auth_required",
+        ProxyDenialReason::ConcurrencyLimit => "concurrency_limit",
+    }
+}
+
+/// The fix a failure gives for a proxy denial of `reason`; the probe's helper step gives the same.
+pub(crate) fn proxy_denial_fix(
+    reason: yunta_sandbox::proxy::ProxyDenialReason,
+    has_upstream_proxy: bool,
+) -> &'static str {
+    use yunta_sandbox::proxy::ProxyDenialReason;
+    match reason {
+        ProxyDenialReason::HostNotAllowed => {
+            "add the required host to `network.hosts` or configure a gateway"
+        }
+        ProxyDenialReason::PolicyDeniedHost => {
+            "check organization `network.hosts_deny`, or list the host in the provider's `hosts:` when it has a gateway"
+        }
+        ProxyDenialReason::PrivateOrLoopbackForbidden
+        | ProxyDenialReason::NonStandardPortForbidden
+        | ProxyDenialReason::DeniedLoopbackPort => {
+            "declare the provider's `gateway` with the matching `access` mode instead of raw private or non-standard endpoints"
+        }
+        ProxyDenialReason::UpstreamProxyError => {
+            "verify `network.upstream_proxy` reachability and credentials"
+        }
+        ProxyDenialReason::UpstreamConnectFailed => {
+            if has_upstream_proxy {
+                "verify upstream reachability through `network.upstream_proxy`"
+            } else {
+                "if outbound traffic requires a corporate proxy, set `network.upstream_proxy` in machine, organization, or person config"
+            }
+        }
+        ProxyDenialReason::DnsResolutionFailed => {
+            "verify host DNS resolution or configure `network.upstream_proxy` for split-horizon networks"
+        }
+        ProxyDenialReason::MalformedTarget
+        | ProxyDenialReason::AuthRequired
+        | ProxyDenialReason::ConcurrencyLimit => {
+            "inspect `yunta check --config` and gateway configuration"
+        }
+    }
+}
+
+fn has_provider_or_gateway_proxy_failure(
+    proxy_stats: Option<&yunta_sandbox::proxy::ProxyStats>,
+    provider_or_gateway_hosts: &BTreeSet<String>,
+) -> bool {
+    proxy_stats.is_some_and(|stats| {
+        stats
+            .denied_targets
+            .iter()
+            .any(|d| is_relevant_provider_denial(d, provider_or_gateway_hosts))
+    })
+}
+
+/// One denial the egress proxy recorded, as a failure names it: its target, a private or
+/// loopback host hidden from a remote reader, and the reason's words. The probe's helper step
+/// names a denial the same way.
+pub(crate) fn proxy_denial_words(
+    denial: &yunta_sandbox::proxy::ProxyDenial,
+    is_remote: bool,
+) -> String {
+    let target = match denial.host.as_deref() {
+        Some(host) if is_remote && is_private_or_loopback_host(host) => {
+            "<private-endpoint>".to_string()
+        }
+        Some(host) => match denial.port {
+            Some(port) => format!("{host}:{port}"),
+            None => host.to_string(),
+        },
+        None => "<unknown-target>".to_string(),
+    };
+    format!("{target} ({})", proxy_denial_reason_label(denial.reason))
+}
+
+/// Appends to `base_detail` what the egress proxy recorded against the provider's or gateway's
+/// hosts (a denial, a failed connection, or an upstream proxy error) with its fix. The proxy's
+/// typed denial is the only source: the CLI's text decides nothing.
+pub(crate) fn attribute_session_failure(
+    base_detail: &str,
+    proxy_stats: Option<&yunta_sandbox::proxy::ProxyStats>,
+    provider_or_gateway_hosts: &BTreeSet<String>,
+    has_upstream_proxy: bool,
+    is_remote: bool,
+) -> String {
+    let Some(stats) = proxy_stats else {
+        return base_detail.to_string();
+    };
+    let relevant: Vec<&yunta_sandbox::proxy::ProxyDenial> = stats
+        .denied_targets
+        .iter()
+        .filter(|d| is_relevant_provider_denial(d, provider_or_gateway_hosts))
+        .take(MAX_ATTRIBUTED_PROXY_DENIALS)
+        .collect();
+    let Some(first) = relevant.first() else {
+        return base_detail.to_string();
+    };
+    let formatted: Vec<String> = relevant
+        .iter()
+        .map(|d| proxy_denial_words(d, is_remote))
+        .collect();
+    let fix = proxy_denial_fix(first.reason, has_upstream_proxy);
+    format!(
+        "{base_detail}. Egress proxy recorded: {} ({fix}).",
+        formatted.join(", ")
+    )
+}
+
+/// The proxy's account of a failed session, written into its cause: the detail of a
+/// `RefusedFinal`, and a `Died`, `Silent` or `Unreachable` the proxy explains, which becomes a
+/// `RefusedFinal` naming what the proxy recorded.
+fn enrich_session_failure_cause(
+    cause: &mut DomainSessionFailureCause,
+    redactor: &yunta_sandbox::env::SecretRedactor,
+    proxy_stats: Option<&yunta_sandbox::proxy::ProxyStats>,
+    provider_or_gateway_hosts: &BTreeSet<String>,
+    has_upstream_proxy: bool,
+    is_remote: bool,
+) {
+    match cause {
+        DomainSessionFailureCause::RefusedFinal { detail } => {
+            let redacted = redactor.redact(detail);
+            *detail = attribute_session_failure(
+                &redacted,
+                proxy_stats,
+                provider_or_gateway_hosts,
+                has_upstream_proxy,
+                is_remote,
+            );
+        }
+        DomainSessionFailureCause::Died
+        | DomainSessionFailureCause::Silent
+        | DomainSessionFailureCause::Unreachable
+            if has_provider_or_gateway_proxy_failure(proxy_stats, provider_or_gateway_hosts) =>
+        {
+            let detail = attribute_session_failure(
+                &cause.message(),
+                proxy_stats,
+                provider_or_gateway_hosts,
+                has_upstream_proxy,
+                is_remote,
+            );
+            *cause = DomainSessionFailureCause::RefusedFinal { detail };
+        }
+        _ => {}
     }
 }
 
@@ -1916,6 +2302,8 @@ pub(crate) enum VisitOutcome {
     Finished {
         outputs: BTreeMap<OutputName, Value>,
         commit_sha: Option<String>,
+        /// The session, still open, only when the invocation keeps it open for integration
+        /// (`keep_open_for_integration`); every other invocation closes it before it returns.
         live_session: Option<Box<OpenTaskSession>>,
     },
     Parked,
@@ -2159,6 +2547,124 @@ struct ReviewAssignment {
     verify_model: bool,
 }
 
+/// Resolves the launch value of `runner`'s provider for one session: the checks, the gateway
+/// URL's host source when the provider names one, then the provider. The outer error is the
+/// engine's own; the inner one is every issue that stops the provider on this machine.
+async fn resolve_session_provider(
+    engine: &Engine,
+    inv: &SessionInvocation,
+    runner: &ResolvedRunner,
+    policy: Option<&yunta_domain::policy::OrgPolicy>,
+    ca_bundle: yunta_sandbox::ca_bundle::CaBundle,
+    remote: bool,
+) -> Result<Result<ResolvedProvider, Vec<ProviderIssue>>, ProtocolError> {
+    let Some(backend) = yunta_domain::launch::SandboxBackend::on_host(engine.is_external_sandbox())
+    else {
+        return Err(ProtocolError::new(
+            ErrorCode::Unavailable,
+            Some("sandbox_unavailable"),
+            "this platform has no sandbox a session can run under",
+        ));
+    };
+    let denied_loopback_ports = engine.denied_loopback_ports_for_run(&inv.run_id);
+    let builtin_gateway = engine.builtin_gateway();
+    let request = ProviderRequest {
+        provider: &runner.provider_id,
+        config: &inv.launch_config,
+        loads: inv.loads,
+        state_access: StateAccess::ReadWrite,
+        host_paths: engine.host_paths(),
+        data_dir: engine.data_dir(),
+        backend,
+        remote,
+        policy,
+        denied_loopback_ports: &denied_loopback_ports,
+        builtin_gateway: builtin_gateway.as_ref(),
+        ca_bundle,
+    };
+    Ok(super::gateway::resolve_reading_gateway_source(&request).await)
+}
+
+/// Records the failure of a visit whose host config does not resolve, or returns the engine's
+/// own error. `Ok(false)`: the visit failed and the run goes on to its failure route.
+pub(super) fn fail_visit_on_host_config(
+    engine: &Engine,
+    run_id: &RunId,
+    node: NodePath,
+    visit: u32,
+    err: crate::engine::HostConfigError,
+) -> Result<bool, ProtocolError> {
+    let crate::engine::HostConfigError::Layer { layer, .. } = err else {
+        return Err(err.into());
+    };
+    engine.append_next_event(
+        run_id,
+        Actor::engine(),
+        EventBody::NodeFailed {
+            node,
+            visit,
+            failure: Failure::LaunchRefused {
+                issues: vec![layer.into()],
+            },
+            retry_at: None,
+        },
+    )?;
+    Ok(false)
+}
+
+/// The directory of one provider conversation: `r/<run>/c/<session that opened it>` under the
+/// data directory. A native resume names the conversation by its handle, so it finds the session
+/// that first recorded that handle for the same provider and reuses that session's directory,
+/// and with it the CLI home built there; a fresh session starts its own.
+/// Not the session directory: that one is per session, short enough for its sockets, and holds
+/// no state a resume reads.
+fn conversation_dir(
+    data_dir: &std::path::Path,
+    run_id: &RunId,
+    events: &[Event],
+    provider: &yunta_domain::id::ProviderId,
+    resume: Option<(&str, &SessionId)>,
+    session_id: &SessionId,
+) -> PathBuf {
+    let origin = resume.map_or(session_id, |(handle, parked)| {
+        conversation_origin(events, provider, handle).unwrap_or(parked)
+    });
+    data_dir
+        .join("r")
+        .join(short_run_id(run_id))
+        .join("c")
+        .join(origin.as_str())
+}
+
+/// The first session in log order that recorded `handle` for `provider`: opened with it, or
+/// closed with it after opening on that provider.
+fn conversation_origin<'a>(
+    events: &'a [Event],
+    provider: &yunta_domain::id::ProviderId,
+    handle: &str,
+) -> Option<&'a SessionId> {
+    let mut opened_on: BTreeMap<&SessionId, &yunta_domain::id::ProviderId> = BTreeMap::new();
+    events.iter().find_map(|event| match &event.body {
+        EventBody::SessionOpened {
+            session,
+            provider: opened,
+            resume_handle,
+            ..
+        } => {
+            opened_on.insert(session, opened);
+            (opened == provider && resume_handle.as_deref() == Some(handle)).then_some(session)
+        }
+        EventBody::SessionClosed {
+            session,
+            resume_handle,
+            ..
+        } => (resume_handle.as_deref() == Some(handle)
+            && opened_on.get(session) == Some(&provider))
+        .then_some(session),
+        _ => None,
+    })
+}
+
 async fn run_assigned_session(
     engine: &Engine,
     inv: SessionInvocation,
@@ -2167,7 +2673,12 @@ async fn run_assigned_session(
     // Streaming observations or an interrupt request cannot guarantee a hard ceiling.
     if inv.state.config.limits.strict_token_budget
         && (inv.state.effective_token_cap() > 0
-            || super::budget::session_ceiling(&inv.state, inv.max_weighted_tokens).is_some()
+            || super::budget::session_ceiling(
+                &inv.state,
+                &super::budget::frame_node(&inv.node),
+                inv.max_weighted_tokens,
+            )
+            .is_some()
             || super::budget::ceiling(engine, &inv.state, false).is_some())
     {
         return Ok(VisitOutcome::Failed(Failure::Infra {
@@ -2179,13 +2690,14 @@ async fn run_assigned_session(
         engine,
         &inv.run_id,
         inv.node_kind == SessionNodeKind::Tasks,
+        &inv.node,
         inv.max_weighted_tokens,
         review.is_some(),
     )? {
         return Ok(VisitOutcome::Failed(failure));
     }
     let mut handover: Option<HandoverDigest> = None;
-    let mut last_stop_reason = RunStopReason::QuotaExhausted;
+    let mut last_refusal: Option<DomainSessionFailureCause> = None;
 
     let knowledge = if let Some(assignment) = &review {
         Arc::clone(&assignment.knowledge)
@@ -2231,13 +2743,60 @@ async fn run_assigned_session(
             }
         }
 
-        let mut all_secret_names = inv.secrets.clone();
-        all_secret_names.extend(runner.provider_secrets.iter().cloned());
-        let (resolved_secrets, _) = resolve_declared_secrets_with_patterns(
-            &inv.state.config,
-            &all_secret_names,
-            redaction_patterns,
-        );
+        // Every issue that stops the launch is gathered before the visit fails, so the person
+        // repairs them all before the retry.
+        let remote = inv.state.remote_caller || engine.is_remote_mode();
+        let mut issues: Vec<LaunchIssue> = Vec::new();
+        let mut resolved_secrets =
+            resolve_declared_secrets(&inv.launch_config, engine.host_paths(), &inv.secrets)
+                .unwrap_or_else(|issue| {
+                    issues.push(issue.into());
+                    BTreeMap::new()
+                });
+        let ca_bundle = crate::trust::load_ca_bundle(
+            &inv.launch_config.host,
+            engine.host_paths(),
+            engine.data_dir(),
+            &[engine.project_root(), &inv.tree],
+        )
+        .unwrap_or_else(|issue| {
+            issues.push(issue.into());
+            yunta_sandbox::ca_bundle::CaBundle::default()
+        });
+        let resolved = match resolve_session_provider(
+            engine,
+            &inv,
+            runner,
+            active_policy.as_ref(),
+            ca_bundle.clone(),
+            remote,
+        )
+        .await?
+        {
+            Ok(resolved) => match super::confinement::resolve_provider_secrets(
+                &inv.launch_config,
+                engine.host_paths(),
+                &resolved.secrets,
+            ) {
+                Ok(values) => {
+                    resolved_secrets.extend(values);
+                    Some(resolved)
+                }
+                Err(issue) => {
+                    issues.push(issue.into());
+                    None
+                }
+            },
+            Err(provider) => {
+                issues.extend(provider.into_iter().map(LaunchIssue::from));
+                None
+            }
+        };
+        // A refused launch ends the visit at once: the runners after this one in the fallback
+        // chain are not tried, because what stops the launch is this machine's.
+        let Some(resolved) = resolved.filter(|_| issues.is_empty()) else {
+            return Ok(VisitOutcome::Failed(Failure::LaunchRefused { issues }));
+        };
         engine.remember_redaction_secrets(resolved_secrets.values().cloned());
         let mut base_secret_vals = engine.collect_redaction_secrets();
         base_secret_vals.extend(resolved_secrets.values().cloned());
@@ -2245,7 +2804,15 @@ async fn run_assigned_session(
             yunta_sandbox::env::SecretRedactor::with_patterns(base_secret_vals, redaction_patterns);
 
         let mut pending_native_handle: Option<String> = None;
-        let mut pending_degraded_why: Option<String> = None;
+        let mut pending_degraded: Vec<(String, String)> = Vec::new();
+        let push_pending_degraded =
+            |list: &mut Vec<(String, String)>, capability: &str, why: String| {
+                if let Some(existing) = list.iter_mut().find(|(c, _)| c == capability) {
+                    existing.1 = why;
+                } else {
+                    list.push((capability.to_string(), why));
+                }
+            };
         if runner_idx == 0 && handover.is_none() {
             if let Some(cand) = &inv.parked_resume {
                 let model_matches = if cand.runner_name.is_some() {
@@ -2263,10 +2830,14 @@ async fn run_assigned_session(
                     {
                         pending_native_handle = Some(handle.to_string());
                     } else {
-                        pending_degraded_why = Some(format!(
-                            "parked session `{}` recorded no resume handle; opened fresh session over intact worktree",
-                            cand.session_id
-                        ));
+                        push_pending_degraded(
+                            &mut pending_degraded,
+                            "resume",
+                            format!(
+                                "parked session `{}` recorded no resume handle; opened fresh session over intact worktree",
+                                cand.session_id
+                            ),
+                        );
                         handover = Some(build_handover_digest(
                             engine,
                             &inv,
@@ -2557,7 +3128,7 @@ async fn run_assigned_session(
             let run_id_cmd = inv.run_id.clone();
             let tree_cmd = inv.tree.clone();
             let base_sha_cmd = inv.state.base_sha.clone();
-            let cfg_cmd = inv.state.config.clone();
+            let cfg_cmd = inv.launch_config.clone();
             let eval_command = Arc::new(
                 move |cmd: &str,
                       cmd_name: Option<&yunta_domain::id::CommandName>,
@@ -2597,7 +3168,7 @@ async fn run_assigned_session(
                 inv.closed_task_guards.clone(),
             )));
             let live_check_ctx_chk = Arc::clone(&live_check_ctx);
-            let cfg_chk = inv.state.config.clone();
+            let cfg_chk = inv.launch_config.clone();
             let scope_chk = inv.scope_patterns.clone();
             let granted_scope_chk = inv.granted_scope.clone();
             let writes_chk = writes_tree;
@@ -2864,7 +3435,7 @@ async fn run_assigned_session(
                 node: inv.node.clone(),
                 visit: inv.visit,
                 tree: inv.tree.clone(),
-                config: inv.state.config.clone(),
+                config: inv.launch_config.clone(),
                 max_object_bytes,
                 declared_outputs: inv.declared_outputs.clone(),
                 plan_self: inv.plan_self,
@@ -2949,326 +3520,199 @@ async fn run_assigned_session(
             .await
             .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("tools"), e.to_string()))?;
 
-            let effective_gateway_cap = {
-                let base_cap = engine
-                    .fold_run_state(&inv.run_id)
-                    .map(|s| s.effective_token_cap())
-                    .unwrap_or_else(|_| inv.state.effective_token_cap());
-                match active_policy
-                    .as_ref()
-                    .and_then(|p| p.max_tokens_per_run)
-                    .filter(|&c| c > 0)
-                {
-                    Some(org_cap) if base_cap > 0 => base_cap.min(org_cap),
-                    Some(org_cap) => org_cap,
-                    None => base_cap,
-                }
-            };
-            let run_starter_actor = engine
-                .events_for_run(&inv.run_id)
-                .ok()
-                .and_then(|evs| {
-                    evs.into_iter().find_map(|ev| {
-                        matches!(ev.body, EventBody::RunCreated { .. }).then_some(ev.actor.id)
-                    })
-                })
-                .unwrap_or_else(|| "engine".to_string());
-            /// Default gateway session JWT lifetime in milliseconds (`4` hours) scaled up to the run's wall/idle limits.
-            const DEFAULT_GATEWAY_TTL_MS: i64 = 4 * 60 * 60 * 1_000;
-            let limit_secs = inv
-                .state
-                .config
-                .limits
-                .session_wall
-                .map(yunta_domain::id::DurationSpec::as_secs)
-                .unwrap_or_else(|| {
-                    inv.state
-                        .config
-                        .limits
-                        .session_idle
-                        .as_secs()
-                        .saturating_mul(6)
-                });
-            let session_ttl_ms = i64::try_from(limit_secs.saturating_mul(1_000))
-                .unwrap_or(DEFAULT_GATEWAY_TTL_MS)
-                .max(DEFAULT_GATEWAY_TTL_MS);
-            // Compute denied loopback ports first; exempt ONLY the built-in gateway port when
-            // built-in `yunta-server` key-through-gateway supersedes external gateways.
-            let mut denied_ports = engine.denied_loopback_ports_for_run(&inv.run_id);
-            let gateway_cred = engine.mint_gateway_session_token(
-                &inv.run_id,
-                &session_id,
-                &knowledge.project_id,
-                &run_starter_actor,
-                runner.kind.as_str(),
-                effective_gateway_cap,
-                session_ttl_ms,
-            );
-            let mut extra_private_endpoints: Vec<(String, u16)> = Vec::new();
-            let mut external_non_loopback_private_endpoints: Vec<(String, u16)> = Vec::new();
-            let mut extra_public_endpoints: Vec<(String, u16)> = Vec::new();
-            let mut extra_denied_hosts: BTreeSet<String> = BTreeSet::new();
-            let mut session_secret_vals = engine.collect_redaction_secrets();
-            session_secret_vals.extend(resolved_secrets.values().cloned());
-            let mut session_gateway_label: Option<String> = None;
-
-            if let Some((ref gw_url, _, ref jwt)) = gateway_cred {
-                if let Ok(parsed) = url::Url::parse(gw_url) {
-                    if let (Some(host), Some(port)) =
-                        (parsed.host_str(), parsed.port_or_known_default())
+            // A run token is minted for a session whose credential is the built-in gateway's.
+            let run_token = if resolved.credential == CredentialSource::RunToken {
+                let effective_gateway_cap = {
+                    let base_cap = engine
+                        .fold_run_state(&inv.run_id)
+                        .map(|s| s.effective_token_cap())
+                        .unwrap_or_else(|_| inv.state.effective_token_cap());
+                    match active_policy
+                        .as_ref()
+                        .and_then(|p| p.max_tokens_per_run)
+                        .filter(|&c| c > 0)
                     {
-                        let norm_host = normalize_gateway_host(host);
-                        extra_private_endpoints.push((norm_host.clone(), port));
-                        if yunta_domain::rag::is_canonical_loopback_host(&norm_host) {
-                            denied_ports.retain(|&p| p != port);
-                        }
-                        let origin = format!("{}://{host}:{port}", parsed.scheme());
-                        session_gateway_label = Some(format!("yunta-server ({origin}, private)"));
+                        Some(org_cap) if base_cap > 0 => base_cap.min(org_cap),
+                        Some(org_cap) => org_cap,
+                        None => base_cap,
                     }
-                }
-                if !jwt.is_empty() {
-                    session_secret_vals.push(jwt.clone());
-                }
-            }
-
-            // When the built-in gateway does not supersede, resolve any configured external
-            // provider gateway.
-            let external_gateway = if gateway_cred.is_none() {
-                let resolved_cfg = inv
+                };
+                let run_starter_actor = run_events
+                    .iter()
+                    .find_map(|ev| {
+                        matches!(ev.body, EventBody::RunCreated { .. }).then(|| ev.actor.id.clone())
+                    })
+                    .unwrap_or_else(|| "engine".to_string());
+                /// Default gateway session JWT lifetime in milliseconds (`4` hours) scaled up to the run's wall/idle limits.
+                const DEFAULT_GATEWAY_TTL_MS: i64 = 4 * 60 * 60 * 1_000;
+                let limit_secs = inv
                     .state
                     .config
-                    .resolve_provider_config(&runner.provider_id)
-                    .map_err(|err| match err {
-                        yunta_domain::config::ProviderLookupError::UnknownProvider(id) => {
-                            ProtocolError::invalid(
-                                "unknown_provider",
-                                format!("provider `{id}` is not configured and is not a built-in CLI"),
-                            )
-                        }
-                        yunta_domain::config::ProviderLookupError::AmbiguousCliGateway {
-                            cli,
-                            profiles,
-                        } => ProtocolError::invalid(
-                            "ambiguous_cli_gateway_binding",
-                            format!(
-                                "built-in CLI `{cli}` has multiple gateway-bound profiles ({}); reference a profile explicitly",
-                                profiles.join(", ")
-                            ),
-                        ),
-                    })?;
-                if let Some((_, pcfg)) = resolved_cfg {
-                    resolve_provider_gateway(
-                        pcfg,
-                        &runner.declaration,
-                        &inv.state.config,
-                        active_policy.as_ref(),
-                        &denied_ports,
-                        engine.is_external_sandbox(),
-                        true,
-                        engine.is_remote_mode(),
-                    )
-                    .await?
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-
-            if let Some(ref ext_gw) = external_gateway {
-                if let Some(ref auth) = ext_gw.auth {
-                    session_secret_vals.push(auth.secret_value.clone());
-                    engine.remember_redaction_secrets([auth.secret_value.clone()]);
-                }
-                match ext_gw.access {
-                    yunta_domain::config::GatewayAccess::Private => {
-                        if ext_gw.parsed_url.is_loopback {
-                            extra_private_endpoints
-                                .push((ext_gw.parsed_url.host.clone(), ext_gw.parsed_url.port));
-                        } else {
-                            external_non_loopback_private_endpoints
-                                .push((ext_gw.parsed_url.host.clone(), ext_gw.parsed_url.port));
-                        }
-                    }
-                    yunta_domain::config::GatewayAccess::Public => {
-                        extra_public_endpoints
-                            .push((ext_gw.parsed_url.host.clone(), ext_gw.parsed_url.port));
-                    }
-                }
-                extra_denied_hosts.extend(ext_gw.suppressed_proxy_deny_hosts.iter().cloned());
-                session_gateway_label = Some(ext_gw.audit_label.clone());
-            }
-
-            // Build `effective_declaration`, strip suppressed hosts and credentials, and stage
-            // session-local CA bundles BEFORE proxy bind.
-            let host_home = host_home_dir();
-            let mut effective_declaration = runner.declaration.clone();
-            if let Some(ref ext_gw) = external_gateway {
-                if !ext_gw.suppressed_builtin_hosts.is_empty() {
-                    effective_declaration.hosts.retain(|h| {
-                        !ext_gw
-                            .suppressed_builtin_hosts
-                            .contains(&normalize_gateway_host(h))
+                    .limits
+                    .session_wall
+                    .map(yunta_domain::id::DurationSpec::as_secs)
+                    .unwrap_or_else(|| {
+                        inv.state
+                            .config
+                            .limits
+                            .session_idle
+                            .as_secs()
+                            .saturating_mul(6)
                     });
-                }
-            }
-            let strip_keychain = gateway_cred.is_some()
-                || external_gateway.as_ref().is_some_and(|g| g.strip_keychain);
-            let isolation_extras = if strip_keychain {
-                prepare_gateway_credential_isolation(
-                    &mut effective_declaration,
-                    &host_home,
-                    &sess_dir,
-                )
-                .await?
-            } else {
-                GatewayIsolationExtras::default()
-            };
-            let staged_ca_bundle = if let Some(raw_ca) = external_gateway
-                .as_ref()
-                .and_then(|g| g.ca_bundle_raw.as_deref())
-            {
-                Some(
-                    prepare_session_ca_bundle(
-                        raw_ca,
-                        &sess_dir,
-                        &inv.state.config,
-                        &host_home,
-                        engine.data_dir(),
-                        engine.project_root(),
-                        &inv.tree,
-                        engine.is_remote_mode(),
+                let session_ttl_ms = i64::try_from(limit_secs.saturating_mul(1_000))
+                    .unwrap_or(DEFAULT_GATEWAY_TTL_MS)
+                    .max(DEFAULT_GATEWAY_TTL_MS);
+                engine
+                    .mint_gateway_session_token(
+                        &inv.run_id,
+                        &session_id,
+                        &knowledge.project_id,
+                        &run_starter_actor,
+                        effective_gateway_cap,
+                        session_ttl_ms,
                     )
-                    .await?,
-                )
+                    .map(|(_, header, token)| RunToken { header, token })
             } else {
                 None
             };
-
-            // Bind per-session egress proxy using `effective_declaration`, live host
-            // `upstream_proxy` credentials, gateway endpoints, suppressed hosts, and denied ports.
-            let mut proxy_config = inv.state.config.clone();
-            if let Some(live_proxy) = engine.load_config().upstream_proxy {
-                proxy_config.upstream_proxy = Some(live_proxy);
+            let mut session_secret_vals = engine.collect_redaction_secrets();
+            session_secret_vals.extend(resolved_secrets.values().cloned());
+            if let Some(token) = &run_token {
+                session_secret_vals.push(token.token.clone());
             }
-            let proxy = bind_session_proxy_with_gateway_extras(
+            let session_launch = resolved.session_launch(&inv.launch_config.host);
+
+            // The proxy opens what the launch value names for this provider: its hosts, and
+            // its gateway by exact host and port.
+            let egress = resolved.egress();
+            let host_paths = engine.host_paths();
+            let network = match bind_provider_network(
                 &sess_dir,
-                super::confinement::proxy_password()?,
-                Some(&effective_declaration),
+                &resolved.network(),
                 inv.network.as_ref(),
-                &proxy_config,
+                &inv.launch_config,
                 &inv.mcp_hosts,
-                &SessionProxyGatewayExtras {
-                    extra_private_endpoints: &extra_private_endpoints,
-                    external_non_loopback_private_endpoints:
-                        &external_non_loopback_private_endpoints,
-                    extra_public_endpoints: &extra_public_endpoints,
-                    extra_denied_hosts: &extra_denied_hosts,
-                    denied_loopback_ports: &denied_ports,
-                },
                 engine.is_external_sandbox(),
                 active_policy.as_ref(),
             )
             .await
-            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("proxy"), e))?;
+            {
+                Ok(network) => network,
+                Err(LaunchFailure::Refused(issue)) => {
+                    drop(tool_server);
+                    return Ok(VisitOutcome::Failed(Failure::LaunchRefused {
+                        issues: vec![issue],
+                    }));
+                }
+                Err(LaunchFailure::Engine(err)) => {
+                    drop(tool_server);
+                    return Err(err);
+                }
+            };
+            let ProviderNetwork {
+                proxy,
+                pinned_loopback,
+                #[cfg(unix)]
+                loopback_bridges,
+            } = network;
             session_secret_vals.extend(proxy.iter().flat_map(EgressProxy::redaction_values));
             let session_redactor = yunta_sandbox::env::SecretRedactor::with_patterns(
                 session_secret_vals,
                 redaction_patterns,
             );
             let proxy_ep = proxy.as_ref().map(|p| p.endpoint().clone());
+            // Read before anything launches: the login watch keeps the account the login file
+            // names now.
+            let checks = SessionChecks {
+                login: LoginWatch::before(&resolved),
+                certificate: CertificateCheck::new(&resolved),
+                provider_or_gateway_hosts: egress
+                    .hosts
+                    .iter()
+                    .chain(egress.denied_hosts.iter())
+                    .chain(egress.gateway.iter().map(|gateway| &gateway.host))
+                    .map(|h| normalize_host(h))
+                    .filter(|h| !h.is_empty())
+                    .collect(),
+                has_upstream_proxy: inv.launch_config.host.upstream_proxy.is_some(),
+                is_remote: engine.is_remote_mode(),
+            };
 
-            // Bind pinned loopback gateway endpoint (and host-side LoopbackBridge on Linux bwrap).
-            let mut pinned_loopback: Vec<yunta_sandbox::confinement::PinnedLoopbackEndpoint> =
-                Vec::new();
-            #[cfg(target_os = "linux")]
-            let mut loopback_bridges: Vec<
-                yunta_sandbox::loopback_bridge::LoopbackBridge,
-            > = Vec::new();
-            #[cfg(all(unix, not(target_os = "linux")))]
-            let loopback_bridges: Vec<yunta_sandbox::loopback_bridge::LoopbackBridge> = Vec::new();
-            if let Some(ref ext_gw) = external_gateway {
-                if ext_gw.parsed_url.is_loopback {
-                    #[cfg(target_os = "linux")]
-                    {
-                        if engine.is_external_sandbox() {
-                            pinned_loopback.push(
-                                yunta_sandbox::confinement::PinnedLoopbackEndpoint {
-                                    port: ext_gw.parsed_url.port,
-                                    socket_path: None,
-                                },
-                            );
-                        } else {
-                            match yunta_sandbox::loopback_bridge::LoopbackBridge::bind(
-                                &sess_dir,
-                                ext_gw.parsed_url.port,
-                                ext_gw.loopback_targets.clone(),
-                                &denied_ports,
-                                None,
-                            ) {
-                                Ok(bridge) => {
-                                    pinned_loopback.push(
-                                        yunta_sandbox::confinement::PinnedLoopbackEndpoint {
-                                            port: ext_gw.parsed_url.port,
-                                            socket_path: Some(bridge.socket_path().to_path_buf()),
-                                        },
-                                    );
-                                    loopback_bridges.push(bridge);
-                                }
-                                Err(err) => {
-                                    if let Some(p) = proxy {
-                                        p.close().await;
-                                    }
-                                    for b in loopback_bridges {
-                                        b.close().await;
-                                    }
-                                    drop(tool_server);
-                                    return Err(ProtocolError::new(
-                                        ErrorCode::Internal,
-                                        Some("gateway_bridge"),
-                                        err.to_string(),
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                    #[cfg(not(target_os = "linux"))]
-                    {
-                        pinned_loopback.push(yunta_sandbox::confinement::PinnedLoopbackEndpoint {
-                            port: ext_gw.parsed_url.port,
-                            socket_path: None,
-                        });
-                    }
-                }
-            }
-
-            // Build `Confinement`, applying gateway endpoints, CA bundles, isolation extras, and
-            // driver-level settings.
+            // The box holds the tree, the session and the run's environment; the launch value
+            // adds the provider to it.
             let helper_bin = super::confinement::resolve_helper_binary();
-            let mut confinement = match build_session_confinement(&SessionConfinementInput {
+            let process_mark = ProcessMark::new(engine.data_dir(), session_id.as_str());
+            let built = build_session_box(&SessionBoxInput {
                 tree: &inv.tree,
                 project_root: engine.project_root(),
                 data_dir: engine.data_dir(),
                 session_dir: &sess_dir,
                 knowledge_ro_dir: &knowledge.ro_dir,
-                session_mark: session_id.as_str(),
+                process_mark: &process_mark,
                 step_id: Some(&format!("{}@{}", inv.node, inv.visit)),
                 writable_tree: writes_tree,
                 approved_judge_paths: &inv.approved_judge_paths,
                 spec_protected_files: &inv.spec_protected_files,
-                declaration: &effective_declaration,
-                config: &inv.state.config,
-                provider_env: &runner.provider_env,
+                config: &inv.launch_config,
+                provider_env: &resolved.env,
                 secrets: &resolved_secrets,
                 proxy: proxy_ep.as_ref(),
                 mcp_socket: Some(tool_server.socket_path()),
                 external_sandbox: engine.is_external_sandbox(),
                 helper_binary: helper_bin.clone(),
-                program_override: runner.program_override.as_deref(),
-                load_person_config: inv.load_person_config,
-            }) {
-                Ok(c) => c,
-                Err(e) => {
+                host_paths,
+            })
+            .map_err(|e| {
+                LaunchFailure::Engine(ProtocolError::new(
+                    ErrorCode::Internal,
+                    Some("sandbox"),
+                    e.to_string(),
+                ))
+            });
+            let built = match built {
+                Ok(mut c) => ca_bundle
+                    .stage(&sess_dir, &mut c)
+                    .await
+                    .map(|()| c)
+                    .map_err(|issue| LaunchFailure::Refused(issue.into())),
+                Err(err) => Err(err),
+            };
+            let launch = built.and_then(|mut session_box| {
+                super::budget::raise_session_limits(
+                    &mut session_box.limits,
+                    &inv.state,
+                    &super::budget::frame_node(&inv.node),
+                );
+                let (run_env_eps, run_env_vars) = engine.active_run_env_bindings(&inv.run_id);
+                super::confinement::apply_env_endpoints(
+                    &mut session_box,
+                    &run_env_eps,
+                    &run_env_vars,
+                );
+                session_box.pinned_loopback = pinned_loopback;
+                let conversation_dir = conversation_dir(
+                    engine.data_dir(),
+                    &inv.run_id,
+                    &run_events,
+                    &runner.provider_id,
+                    resume_handle
+                        .as_deref()
+                        .zip(inv.parked_resume.as_ref().map(|c| &c.session_id)),
+                    &session_id,
+                );
+                derive_launch(
+                    &resolved,
+                    LaunchSite {
+                        confinement: session_box,
+                        conversation_dir: &conversation_dir,
+                        run_token: run_token.as_ref(),
+                    },
+                )
+                .map_err(|issue| LaunchFailure::Refused(issue.into()))
+            });
+            let launch = match launch {
+                Ok(launch) => launch,
+                Err(failure) => {
                     if let Some(p) = proxy {
                         p.close().await;
                     }
@@ -3277,136 +3721,23 @@ async fn run_assigned_session(
                         b.close().await;
                     }
                     drop(tool_server);
-                    return Err(ProtocolError::new(
-                        ErrorCode::Internal,
-                        Some("sandbox"),
-                        e.to_string(),
-                    ));
+                    return match failure {
+                        LaunchFailure::Refused(issue) => {
+                            Ok(VisitOutcome::Failed(Failure::LaunchRefused {
+                                issues: vec![issue],
+                            }))
+                        }
+                        LaunchFailure::Engine(err) => Err(err),
+                    };
                 }
             };
-
-            confinement
-                .unreadable
-                .extend(isolation_extras.extra_unreadable);
-            confinement
-                .protected
-                .extend(isolation_extras.extra_protected);
-            confinement
-                .readonly_file_overlays
-                .extend(isolation_extras.readonly_file_overlays);
-            if let Some(ref ca) = staged_ca_bundle {
-                apply_ca_bundle_to_confinement(ca, &mut confinement);
-            }
-
-            let mut claude_gateway = None;
-            let mut codex_gateway = None;
-            if let Some((ref gw_url, ref gw_header, ref jwt)) = gateway_cred {
-                let gw_base = gw_url.trim_end_matches('/');
-                confinement
-                    .env
-                    .insert("YUNTA_GATEWAY_URL".to_string(), gw_base.to_string());
-                confinement
-                    .env
-                    .insert("YUNTA_GATEWAY_HEADER".to_string(), gw_header.clone());
-                confinement
-                    .env
-                    .insert("YUNTA_RUN_TOKEN".to_string(), jwt.clone());
-                match runner.kind {
-                    yunta_providers::declaration::ProviderKind::Claude => {
-                        confinement
-                            .env
-                            .insert("ANTHROPIC_BASE_URL".to_string(), gw_base.to_string());
-                        confinement
-                            .env
-                            .insert("ANTHROPIC_AUTH_TOKEN".to_string(), jwt.clone());
-                        confinement.env.remove("ANTHROPIC_API_KEY");
-                        claude_gateway = Some(build_claude_gateway_settings(
-                            "ANTHROPIC_BASE_URL",
-                            gw_base,
-                            Some(("ANTHROPIC_AUTH_TOKEN", jwt.as_str())),
-                        ));
-                    }
-                    yunta_providers::declaration::ProviderKind::Codex => {
-                        let codex_base = format!(
-                            "{gw_base}{}",
-                            yunta_domain::config::CODEX_DEFAULT_GATEWAY_PATH
-                        );
-                        confinement
-                            .env
-                            .insert("OPENAI_BASE_URL".to_string(), codex_base.clone());
-                        confinement
-                            .env
-                            .insert("OPENAI_API_KEY".to_string(), jwt.clone());
-                        codex_gateway = Some(build_codex_gateway_override(
-                            runner.provider_id.as_str(),
-                            None,
-                            &codex_base,
-                            Some("OPENAI_API_KEY".to_string()),
-                        ));
-                    }
-                    yunta_providers::declaration::ProviderKind::Acp => {
-                        let acp_base = format!(
-                            "{gw_base}{}",
-                            yunta_domain::config::CODEX_DEFAULT_GATEWAY_PATH
-                        );
-                        confinement
-                            .env
-                            .insert("OPENAI_BASE_URL".to_string(), acp_base);
-                        confinement
-                            .env
-                            .insert("OPENAI_API_KEY".to_string(), jwt.clone());
-                    }
-                }
-            } else if let Some(ref ext_gw) = external_gateway {
-                if let Some(ref base_env) = ext_gw.base_url_env {
-                    confinement
-                        .env
-                        .insert(base_env.clone(), ext_gw.effective_base_url.clone());
-                }
-                if let Some(ref auth) = ext_gw.auth {
-                    confinement
-                        .env
-                        .insert(auth.env_var.clone(), auth.secret_value.clone());
-                }
-                match runner.kind {
-                    yunta_providers::declaration::ProviderKind::Claude => {
-                        let base_env = ext_gw
-                            .base_url_env
-                            .as_deref()
-                            .unwrap_or("ANTHROPIC_BASE_URL");
-                        let auth_pair = ext_gw
-                            .auth
-                            .as_ref()
-                            .map(|a| (a.env_var.as_str(), a.secret_value.as_str()));
-                        claude_gateway = Some(build_claude_gateway_settings(
-                            base_env,
-                            &ext_gw.effective_base_url,
-                            auth_pair,
-                        ));
-                    }
-                    yunta_providers::declaration::ProviderKind::Codex => {
-                        let env_key = ext_gw.auth.as_ref().map(|a| a.env_var.clone());
-                        codex_gateway = Some(build_codex_gateway_override(
-                            runner.provider_id.as_str(),
-                            Some(ext_gw.gateway_id.as_str()),
-                            &ext_gw.effective_base_url,
-                            env_key,
-                        ));
-                    }
-                    yunta_providers::declaration::ProviderKind::Acp => {}
-                }
-            }
-
-            let (run_env_eps, run_env_vars) = engine.active_run_env_bindings(&inv.run_id);
-            super::confinement::apply_env_endpoints(&mut confinement, &run_env_eps, &run_env_vars);
-            confinement.denied_loopback_ports = denied_ports;
-            confinement.pinned_loopback = pinned_loopback;
             #[cfg(target_os = "linux")]
             if !engine.is_external_sandbox() {
-                let decl_for_dirs = effective_declaration.clone();
+                let decl_for_dirs = resolved.declaration.clone();
+                let home_for_dirs = host_paths.home.clone();
                 // best-effort: pre-create declared provider state directories before bwrap launch.
                 let _ = tokio::task::spawn_blocking(move || {
-                    super::confinement::ensure_provider_state_dirs(&decl_for_dirs);
+                    super::confinement::ensure_provider_state_dirs(&home_for_dirs, &decl_for_dirs);
                 })
                 .await;
             }
@@ -3418,23 +3749,18 @@ async fn run_assigned_session(
                 inv.repairing_integration || inv.recovered_feedback.is_some() || handover.is_some(),
             );
             let session_spec = SessionSpec {
-                session_id: session_id.to_string(),
+                process_mark,
                 step_id: Some(format!("{}@{}", inv.node, inv.visit)),
-                provider: effective_declaration.clone(),
-                program_override: runner.program_override.clone(),
-                extra_args: runner.extra_args.clone(),
+                provider: resolved.clone(),
+                launch,
                 model: runner.model.clone(),
                 effort: requested_effort.clone(),
                 system_prompt: Some(build_system_rules(&offered_specs)),
                 tree: inv.tree.clone(),
                 session_dir: sess_dir.clone(),
-                confinement,
                 mcp_socket: Some(tool_server.socket_path().to_path_buf()),
                 yunta_binary: helper_bin,
                 skills: inv.skills.clone(),
-                load_person_config: inv.load_person_config,
-                claude_gateway,
-                codex_gateway,
                 resume_handle: resume_handle.clone(),
                 policy: Arc::clone(&policy) as Arc<dyn PolicyBroker>,
                 redactor: session_redactor.clone(),
@@ -3452,10 +3778,17 @@ async fn run_assigned_session(
                         b.close().await;
                     }
                     drop(tool_server);
-                    pending_degraded_why = Some(format!(
-                    "provider `{}` does not advertise resume capability; opened fresh session over intact worktree",
-                    runner.name
-                ));
+                    if let Some(change) = checks.login_changed() {
+                        return Ok(VisitOutcome::Failed(change.into_failure()));
+                    }
+                    push_pending_degraded(
+                        &mut pending_degraded,
+                        "resume",
+                        format!(
+                            "provider `{}` does not advertise resume capability; opened fresh session over intact worktree",
+                            runner.name
+                        ),
+                    );
                     handover = Some(build_handover_digest(
                         engine,
                         &inv,
@@ -3477,10 +3810,17 @@ async fn run_assigned_session(
                         b.close().await;
                     }
                     drop(tool_server);
-                    pending_degraded_why = Some(format!(
-                    "native resume failed for `{}`: {err}; opened fresh session over intact worktree",
-                    runner.name
-                ));
+                    if let Some(change) = checks.login_changed() {
+                        return Ok(VisitOutcome::Failed(change.into_failure()));
+                    }
+                    push_pending_degraded(
+                        &mut pending_degraded,
+                        "resume",
+                        format!(
+                            "native resume failed for `{}`: {err}; opened fresh session over intact worktree",
+                            runner.name
+                        ),
+                    );
                     handover = Some(build_handover_digest(
                         engine,
                         &inv,
@@ -3493,22 +3833,27 @@ async fn run_assigned_session(
                     continue;
                 }
                 Err(err) => {
-                    if let Some(p) = proxy {
-                        p.close().await;
-                    }
+                    let proxy_stats = if let Some(p) = proxy {
+                        Some(p.close().await)
+                    } else {
+                        None
+                    };
                     #[cfg(unix)]
                     for b in loopback_bridges {
                         b.close().await;
                     }
                     drop(tool_server);
+                    let end = checks.ended(session_redactor, proxy_stats);
                     if engine.is_shutting_down() {
+                        record_login_change(engine, &inv, end.into_login_change());
                         return Ok(VisitOutcome::Parked);
                     }
-                    return Ok(VisitOutcome::Failed(Failure::Session {
+                    let failed = VisitOutcome::Failed(Failure::Session {
                         cause: DomainSessionFailureCause::RefusedFinal {
                             detail: format!("failed to open `{}` session: {err}", runner.name),
                         },
-                    }));
+                    });
+                    return Ok(end.settle(failed, true).await);
                 }
             };
 
@@ -3525,7 +3870,7 @@ async fn run_assigned_session(
                 .filter(|m| !m.is_empty());
             let observed_available_models = session.control.observed_available_models();
             engine.record_observed_provider_models(
-                &inv.state.config,
+                &inv.launch_config.host,
                 &runner.provider_id,
                 initial_resolved_model.as_deref(),
                 runner.model.is_none(),
@@ -3548,7 +3893,7 @@ async fn run_assigned_session(
                     requested_model: runner.model.clone(),
                     runner_name: yunta_domain::id::RunnerName::parse(&runner.name).ok(),
                     resume_handle: opened_handle,
-                    gateway: session_gateway_label,
+                    launch: session_launch,
                 },
             )];
             if let Some(model) = initial_resolved_model.as_ref() {
@@ -3583,6 +3928,7 @@ async fn run_assigned_session(
                     b.close().await;
                 }
                 drop(tool_server);
+                record_login_change(engine, &inv, checks.login_changed());
                 if engine.is_shutting_down() || err.rule.as_deref() == Some("daemon_shutting_down")
                 {
                     return Ok(VisitOutcome::Parked);
@@ -3590,14 +3936,16 @@ async fn run_assigned_session(
                 return Err(err);
             }
             let mut degraded_caps_logged = BTreeSet::new();
-            if let Some(why) = pending_degraded_why.take() {
-                degraded_caps_logged.insert("resume".to_string());
+            for (capability, why) in std::mem::take(&mut pending_degraded) {
+                if !degraded_caps_logged.insert(capability.clone()) {
+                    continue;
+                }
                 if let Err(err) = engine.append_next_event(
                     &inv.run_id,
                     Actor::engine(),
                     EventBody::CapabilityDegraded {
                         session: session_id.clone(),
-                        capability: "resume".to_string(),
+                        capability,
                         why,
                     },
                 ) {
@@ -3612,6 +3960,7 @@ async fn run_assigned_session(
                         b.close().await;
                     }
                     drop(tool_server);
+                    record_login_change(engine, &inv, checks.login_changed());
                     if engine.is_shutting_down()
                         || err.rule.as_deref() == Some("daemon_shutting_down")
                     {
@@ -3634,9 +3983,12 @@ async fn run_assigned_session(
                 )
             };
 
-            let session_token_cap =
-                super::budget::session_ceiling(&inv.state, inv.max_weighted_tokens)
-                    .unwrap_or_default();
+            let session_token_cap = super::budget::session_ceiling(
+                &inv.state,
+                &super::budget::frame_node(&inv.node),
+                inv.max_weighted_tokens,
+            )
+            .unwrap_or_default();
             // Keep one owner across provider handoff, integration and cleanup.
             // Moving this state by value expands every suspended close path.
             let mut open = Box::new(OpenTaskSession {
@@ -3651,6 +4003,7 @@ async fn run_assigned_session(
                 writes_tree,
                 redactor: session_redactor,
                 session,
+                checks,
                 proxy,
                 #[cfg(unix)]
                 loopback_bridges,
@@ -3679,7 +4032,8 @@ async fn run_assigned_session(
                         // Always unregister the live session and close provider/proxy/tool resources
                         // before unwinding so neither shutdown nor store/judgment errors leak child
                         // processes or stale `live_sessions` entries.
-                        open.teardown_without_event(engine).await;
+                        let end = open.teardown_without_event(engine).await;
+                        record_login_change(engine, &inv, end.into_login_change());
                         if engine.is_shutting_down()
                             || err.rule.as_deref() == Some("daemon_shutting_down")
                         {
@@ -3693,7 +4047,8 @@ async fn run_assigned_session(
             // resources without writing durable failure/close/stop events so the restarted
             // daemon can resume the interrupted run cleanly.
             if engine.is_shutting_down() {
-                open.teardown_without_event(engine).await;
+                let end = open.teardown_without_event(engine).await;
+                record_login_change(engine, &inv, end.into_login_change());
                 return Ok(VisitOutcome::Parked);
             }
 
@@ -3701,20 +4056,26 @@ async fn run_assigned_session(
             // exit cleanly without triggering native-resume retry or fallback runners.
             if let Ok(latest) = engine.fold_run_state(&inv.run_id) {
                 if latest.status.is_final() {
-                    open.teardown_without_event(engine).await;
+                    let end = open.teardown_without_event(engine).await;
+                    record_login_change(engine, &inv, end.into_login_change());
                     return Ok(VisitOutcome::Parked);
                 }
                 if latest.status == yunta_domain::event::RunStatus::Stopped {
                     // best-effort: release proxy, tool server, and provider handle after external stop.
-                    let _ = open.close_with_reason(engine, "run_stopped").await;
+                    if let Ok(end) = open.close_with_reason(engine, "run_stopped").await {
+                        record_login_change(engine, &inv, end.into_login_change());
+                    }
                     return Ok(VisitOutcome::Parked);
                 }
             }
 
-            let session_result = match exit {
-                SessionExit::Visit(outcome) => outcome,
-                SessionExit::Handover { stop, detail } => {
-                    last_stop_reason = stop;
+            let (mut session_result, unexplained) = match exit {
+                SessionExit::Visit(outcome) => (outcome, false),
+                SessionExit::Unexplained(cause) => {
+                    (VisitOutcome::Failed(Failure::Session { cause }), true)
+                }
+                SessionExit::Handover { cause, detail } => {
+                    last_refusal = Some(cause);
                     handover = Some(build_handover_digest(
                         engine,
                         &open.inv,
@@ -3724,7 +4085,10 @@ async fn run_assigned_session(
                         &open.last_red_criteria,
                         &open.last_response_text,
                     ));
-                    open.close_lost(engine, detail).await?;
+                    if let Some(change) = open.close_lost(engine, detail).await?.into_login_change()
+                    {
+                        return Ok(VisitOutcome::Failed(change.into_failure()));
+                    }
                     break;
                 }
             };
@@ -3741,25 +4105,7 @@ async fn run_assigned_session(
                 )
             {
                 let err_detail = match &session_result {
-                    VisitOutcome::Failed(Failure::Session { cause }) => match cause {
-                        DomainSessionFailureCause::Died => "provider process exited".to_string(),
-                        DomainSessionFailureCause::Silent => {
-                            "provider stopped responding".to_string()
-                        }
-                        DomainSessionFailureCause::RefusedAuthentication => {
-                            "authentication refused".to_string()
-                        }
-                        DomainSessionFailureCause::RefusedModel => "model refused".to_string(),
-                        DomainSessionFailureCause::RefusedFinal { detail } => detail.clone(),
-                        DomainSessionFailureCause::Unreachable => {
-                            "provider unreachable".to_string()
-                        }
-                        DomainSessionFailureCause::QuotaExhausted => "quota exhausted".to_string(),
-                        DomainSessionFailureCause::ContextExhausted => {
-                            "context window exhausted".to_string()
-                        }
-                        DomainSessionFailureCause::Limit { .. } => "rate limit reached".to_string(),
-                    },
+                    VisitOutcome::Failed(Failure::Session { cause }) => cause.message(),
                     _ => "resume turn failed".to_string(),
                 };
                 handover = Some(build_handover_digest(
@@ -3771,16 +4117,29 @@ async fn run_assigned_session(
                     &open.last_red_criteria,
                     &open.last_response_text,
                 ));
-                pending_degraded_why = Some(format!(
-                "native resume failed on first turn for `{}` ({err_detail}); opened fresh session over intact worktree",
-                runner.name
-            ));
-                open.close_lost(engine, format!("native_resume_failed: {err_detail}"))
+                push_pending_degraded(
+                    &mut pending_degraded,
+                    "resume",
+                    format!(
+                        "native resume failed on first turn for `{}` ({err_detail}); opened fresh session over intact worktree",
+                        runner.name
+                    ),
+                );
+                let end = open
+                    .close_lost(engine, format!("native_resume_failed: {err_detail}"))
                     .await?;
+                if let Some(change) = end.into_login_change() {
+                    return Ok(VisitOutcome::Failed(change.into_failure()));
+                }
                 continue;
             }
 
-            if open.inv.keep_open_for_integration {
+            // A session integration keeps open hands back a live process, so its turn is checked
+            // now; any other outcome ends the process below and is checked there.
+            if open.inv.keep_open_for_integration
+                && matches!(session_result, VisitOutcome::Finished { .. })
+            {
+                session_result = open.checked_turn(session_result, false).await;
                 if let VisitOutcome::Finished {
                     outputs,
                     commit_sha,
@@ -3806,11 +4165,12 @@ async fn run_assigned_session(
                 if !matches_review_checkout(engine, &open.inv.tree, &open.inv.base_commit)
                     || !review_evidence_exists(engine, &open.inv.declared_outputs, outputs)
                 {
-                    open.close_with_reason(engine, "candidate_changed").await?;
-                    return Ok(VisitOutcome::Failed(Failure::Infra {
+                    let end = open.close_with_reason(engine, "candidate_changed").await?;
+                    let failed = VisitOutcome::Failed(Failure::Infra {
                         detail: "Review candidate or evidence changed".into(),
                         retries: 0,
-                    }));
+                    });
+                    return Ok(end.settle(failed, false).await);
                 }
                 let confirmed = runner.model.as_deref().is_some_and(|expected| {
                     runner
@@ -3821,11 +4181,13 @@ async fn run_assigned_session(
                         })
                 });
                 if review.verify_model && (!open.model_resolved_logged || !confirmed) {
-                    open.close_with_reason(engine, "identity_unconfirmed")
+                    let end = open
+                        .close_with_reason(engine, "identity_unconfirmed")
                         .await?;
-                    return Ok(VisitOutcome::Failed(Failure::Guards {
+                    let failed = VisitOutcome::Failed(Failure::Guards {
                         red: vec!["The provider did not confirm the required review model".into()],
-                    }));
+                    });
+                    return Ok(end.settle(failed, false).await);
                 }
                 Some(EventBody::ReviewCompleted {
                     node: open.inv.node.clone(),
@@ -3839,19 +4201,27 @@ async fn run_assigned_session(
             } else {
                 None
             };
-            if !open
+            let (committed, end) = open
                 .close_with_evidence(engine, close_reason, evidence)
-                .await?
-            {
-                return Ok(VisitOutcome::Parked);
-            }
-
-            return Ok(session_result);
+                .await?;
+            let decided = if committed {
+                session_result
+            } else {
+                VisitOutcome::Parked
+            };
+            return Ok(end.settle(decided, unexplained).await);
         }
     }
 
-    // All runners in the fallback chain exhausted with quota/auth errors: keep worktree intact.
-    Ok(VisitOutcome::Stopped(last_stop_reason))
+    // The account of every runner in the chain refused the session: the visit fails with the
+    // last refusal over an intact worktree, and its decision asks the person.
+    Ok(VisitOutcome::Failed(match last_refusal {
+        Some(cause) => Failure::Session { cause },
+        None => Failure::Infra {
+            detail: "the node has no runner to launch".into(),
+            retries: 0,
+        },
+    }))
 }
 
 #[cfg(test)]
@@ -3860,6 +4230,90 @@ mod tests {
     use yunta_domain::document::{FindingLocation, FindingSeverity};
     use yunta_domain::event::{ActorKind, TurnAllocation};
     use yunta_domain::id::{FindingId, RunnerName, Seq, Timestamp};
+
+    /// A native resume finds the session that first recorded its handle for the same provider,
+    /// whether that session was opened with the handle or learned it before it closed; a handle
+    /// another provider recorded is not that conversation.
+    #[test]
+    fn a_resume_finds_the_session_that_first_recorded_its_handle_on_its_provider() {
+        let codex = yunta_domain::id::ProviderId::parse("codex").unwrap();
+        let claude = yunta_domain::id::ProviderId::parse("claude").unwrap();
+        let first = SessionId::from_parts(1, 1);
+        let second = SessionId::from_parts(1, 2);
+        let resumed = SessionId::from_parts(1, 3);
+        let other = SessionId::from_parts(1, 4);
+        let event = |seq, body| Event {
+            run: RunId::example(),
+            seq: Seq::new(seq).unwrap(),
+            at: Timestamp::from_millis(1),
+            actor: Actor::engine(),
+            body,
+        };
+        let opened = |seq,
+                      session: &SessionId,
+                      provider: &yunta_domain::id::ProviderId,
+                      handle: Option<&str>| {
+            event(
+                seq,
+                EventBody::SessionOpened {
+                    session: session.clone(),
+                    task: None,
+                    node: NodePath::example(),
+                    visit: 1,
+                    provider: provider.clone(),
+                    model: "auto".into(),
+                    resume_handle: handle.map(str::to_string),
+                    requested_model: None,
+                    review_role: None,
+                    runner_name: None,
+                    launch: yunta_domain::launch::SessionLaunch::example(),
+                },
+            )
+        };
+        let closed = |seq, session: &SessionId, handle: &str| {
+            event(
+                seq,
+                EventBody::SessionClosed {
+                    session: session.clone(),
+                    reason: "parked".into(),
+                    hosts_used: Vec::new(),
+                    resume_handle: Some(handle.into()),
+                },
+            )
+        };
+        let events = vec![
+            opened(1, &other, &claude, Some("late")),
+            opened(2, &first, &codex, Some("thread-a")),
+            opened(3, &second, &codex, None),
+            closed(4, &second, "late"),
+            opened(5, &resumed, &codex, Some("thread-a")),
+        ];
+
+        assert_eq!(
+            conversation_origin(&events, &codex, "thread-a"),
+            Some(&first)
+        );
+        assert_eq!(conversation_origin(&events, &codex, "late"), Some(&second));
+        assert_eq!(conversation_origin(&events, &claude, "late"), Some(&other));
+        assert_eq!(conversation_origin(&events, &codex, "unknown"), None);
+        let data_dir = std::path::Path::new("/data");
+        let fresh = SessionId::from_parts(1, 9);
+        assert_eq!(
+            conversation_dir(
+                data_dir,
+                &RunId::example(),
+                &events,
+                &codex,
+                Some(("thread-a", &resumed)),
+                &fresh,
+            ),
+            conversation_dir(data_dir, &RunId::example(), &events, &codex, None, &first),
+        );
+        assert_ne!(
+            conversation_dir(data_dir, &RunId::example(), &events, &codex, None, &fresh),
+            conversation_dir(data_dir, &RunId::example(), &events, &codex, None, &first),
+        );
+    }
 
     #[test]
     fn only_the_issuing_role_inherits_messages_and_open_findings() {
@@ -3993,7 +4447,7 @@ mod tests {
                 requested_model: None,
                 review_role: Some(owner.clone()),
                 runner_name: Some(owner.clone()),
-                gateway: None,
+                launch: yunta_domain::launch::SessionLaunch::example(),
             },
         );
         let instruction = Digest::example();
@@ -4049,5 +4503,151 @@ mod tests {
             vec![instruction],
         ));
         assert!(undelivered_messages(&first, &node, None, Some(&owner)).is_empty());
+    }
+
+    /// The proxy's typed denials against the provider's or gateway's hosts are the only thing
+    /// written into a failed session's cause; a third party's denial promotes nothing, and a
+    /// remote reader never sees a private endpoint.
+    #[test]
+    fn a_failed_session_cause_names_what_the_proxy_recorded_against_the_provider() {
+        use yunta_sandbox::proxy::{ProxyDenial, ProxyDenialReason, ProxyStats};
+
+        let provider_hosts = BTreeSet::from(["api.openai.com".into(), "gw.corp.internal".into()]);
+        let redactor = yunta_sandbox::env::SecretRedactor::new(["sk-top-secret".into()]);
+
+        let third_party_stats = ProxyStats {
+            bytes_by_host: BTreeMap::new(),
+            denied_requests: 1,
+            denied_targets: vec![
+                ProxyDenial {
+                    host: Some("random-third-party.example".into()),
+                    port: Some(443),
+                    reason: ProxyDenialReason::HostNotAllowed,
+                },
+                ProxyDenial {
+                    host: Some("down-third-party.example".into()),
+                    port: Some(443),
+                    reason: ProxyDenialReason::UpstreamConnectFailed,
+                },
+            ],
+        };
+        let mut died = DomainSessionFailureCause::Died;
+        enrich_session_failure_cause(
+            &mut died,
+            &redactor,
+            Some(&third_party_stats),
+            &provider_hosts,
+            false,
+            false,
+        );
+        assert_eq!(died, DomainSessionFailureCause::Died);
+
+        let provider_down = ProxyStats {
+            bytes_by_host: BTreeMap::new(),
+            denied_requests: 0,
+            denied_targets: vec![ProxyDenial {
+                host: Some("api.openai.com".into()),
+                port: Some(443),
+                reason: ProxyDenialReason::UpstreamConnectFailed,
+            }],
+        };
+        let mut silent = DomainSessionFailureCause::Silent;
+        enrich_session_failure_cause(
+            &mut silent,
+            &redactor,
+            Some(&provider_down),
+            &provider_hosts,
+            false,
+            false,
+        );
+        match silent {
+            DomainSessionFailureCause::RefusedFinal { detail } => {
+                assert!(
+                    detail.starts_with("the provider stopped responding. "),
+                    "{detail}"
+                );
+                assert!(detail.contains("api.openai.com:443 (upstream_connect_failed)"));
+                assert!(detail.contains("network.upstream_proxy"));
+            }
+            other => panic!("expected RefusedFinal promotion, got {other:?}"),
+        }
+
+        let upstream_err = ProxyStats {
+            bytes_by_host: BTreeMap::new(),
+            denied_requests: 0,
+            denied_targets: vec![ProxyDenial {
+                host: Some("gw.corp.internal".into()),
+                port: Some(8443),
+                reason: ProxyDenialReason::UpstreamProxyError,
+            }],
+        };
+        let mut unreachable = DomainSessionFailureCause::Unreachable;
+        enrich_session_failure_cause(
+            &mut unreachable,
+            &redactor,
+            Some(&upstream_err),
+            &provider_hosts,
+            true,
+            true,
+        );
+        match unreachable {
+            DomainSessionFailureCause::RefusedFinal { detail } => {
+                assert!(detail.contains("<private-endpoint> (upstream_proxy_error)"));
+                assert!(!detail.contains("gw.corp.internal"));
+                assert!(!detail.contains("8443"));
+            }
+            other => panic!("expected RefusedFinal promotion, got {other:?}"),
+        }
+
+        let wildcard_hosts = BTreeSet::from(["*.openai.com".to_string()]);
+        let mut wildcard_died = DomainSessionFailureCause::Died;
+        enrich_session_failure_cause(
+            &mut wildcard_died,
+            &redactor,
+            Some(&provider_down),
+            &wildcard_hosts,
+            false,
+            false,
+        );
+        assert!(matches!(
+            wildcard_died,
+            DomainSessionFailureCause::RefusedFinal { .. }
+        ));
+    }
+
+    /// No fragment of a CLI's text decides a cause: an error that mentions a certificate, a
+    /// permission or an `EPERM` keeps its text as it is, with no hint appended, and its secrets
+    /// redacted.
+    #[test]
+    fn a_cli_text_that_mentions_a_certificate_or_a_permission_attributes_nothing() {
+        let provider_hosts = BTreeSet::from(["api.openai.com".to_string()]);
+        let redactor = yunta_sandbox::env::SecretRedactor::new(["sk-top-secret".into()]);
+        for text in [
+            "x509: certificate signed by unknown issuer",
+            "unable to get local issuer certificate (self signed certificate in chain)",
+            "certificate verify failed: SELF_SIGNED_CERT_IN_CHAIN",
+            "failed reading config: Operation not permitted (os error 1)",
+            "open auth.json: Permission denied (os error 13)",
+            "spawn failed: EPERM; retry with EACCES",
+        ] {
+            let mut cause = DomainSessionFailureCause::RefusedFinal {
+                detail: format!("{text} sk-top-secret"),
+            };
+            enrich_session_failure_cause(
+                &mut cause,
+                &redactor,
+                None,
+                &provider_hosts,
+                false,
+                false,
+            );
+            let DomainSessionFailureCause::RefusedFinal { detail } = cause else {
+                panic!("the cause changed kind for {text:?}");
+            };
+            assert!(detail.starts_with(text), "{detail}");
+            assert!(!detail.contains("sk-top-secret"), "{detail}");
+            assert!(!detail.contains("network.ca_bundle"), "{detail}");
+            assert!(!detail.contains("yunta doctor"), "{detail}");
+        }
     }
 }

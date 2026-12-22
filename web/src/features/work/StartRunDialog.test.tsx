@@ -7,19 +7,25 @@ import {
   createRouter,
   RouterProvider,
 } from "@tanstack/react-router";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { type ReactNode, useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ActiveProjectProvider, useActiveProject } from "../../lib/project";
 import { YuntaRpcError, yuntaClient } from "../../protocol/client";
-import type {
-  DaemonStatusView,
-  InitializeResult,
-  PreflightReport,
-  ProjectInitView,
-  WorkflowSummaryView,
+import {
+  type DaemonStatusView,
+  type InitializeResult,
+  PREFLIGHT_REFUSAL_RULE,
+  PROTOCOL_VERSION,
+  type PreflightIssue,
+  type PreflightReport,
+  type ProjectInitView,
+  type WorkflowInputView,
+  type WorkflowSummaryView,
 } from "../../protocol/generated";
 import { StartRunDialog } from "./StartRunDialog";
+import { StartDraftsProvider } from "./startRunForm";
 
 afterEach(() => {
   cleanup();
@@ -69,7 +75,9 @@ function renderWithRouter(ui: ReactNode, queryClient: QueryClient) {
     router,
     ...render(
       <QueryClientProvider client={queryClient}>
-        <RouterProvider router={router} />
+        <StartDraftsProvider>
+          <RouterProvider router={router} />
+        </StartDraftsProvider>
       </QueryClientProvider>,
     ),
   };
@@ -94,11 +102,11 @@ const WORKFLOWS: WorkflowSummaryView[] = [
 ];
 
 const UNINIT_PREFLIGHT: PreflightReport = {
+  mode: "readiness",
   workflow: "ship",
   ok: false,
   base_sha: "abc123",
   project_initialized: false,
-  errors: ["[project_not_initialized] missing .yunta/config.yaml"],
   warnings: [],
   issues: [
     {
@@ -117,13 +125,21 @@ const UNINIT_PREFLIGHT: PreflightReport = {
 };
 
 const GREEN_PREFLIGHT: PreflightReport = {
+  mode: "readiness",
   workflow: "ship",
   ok: true,
   base_sha: "abc123",
   project_initialized: true,
-  errors: [],
   warnings: [],
   issues: [],
+};
+
+const ADMIN_INIT: InitializeResult = {
+  protocol_version: PROTOCOL_VERSION,
+  server_version: "0.1.0",
+  capabilities: ["web"],
+  role: "admin",
+  actor_id: "alice",
 };
 
 const INIT_PREVIEW: ProjectInitView = {
@@ -137,6 +153,13 @@ const INIT_PREVIEW: ProjectInitView = {
   read_allow: [],
   config_yaml: "runners:\n  builder:\n    provider: claude\n",
 };
+
+/** Whether Start run is offered. It never leaves the Tab order: `aria-disabled` withholds it. */
+function startOffered(): boolean {
+  const button = screen.getByRole<HTMLButtonElement>("button", { name: /^(Start run|Starting…)$/ });
+  expect(button.disabled, "Start run leaves the Tab order").toBe(false);
+  return button.getAttribute("aria-disabled") !== "true";
+}
 
 function ProjectScopeHarness() {
   const { setActiveProject } = useActiveProject();
@@ -153,6 +176,21 @@ function ProjectScopeHarness() {
         Toggle Dialog
       </button>
       <StartRunDialog open={open} onOpenChange={setOpen} />
+    </>
+  );
+}
+
+function WorkspaceScopeHarness() {
+  const { setActiveProject } = useActiveProject();
+  return (
+    <>
+      <button type="button" onClick={() => setActiveProject("api", "checkout")}>
+        Checkout API
+      </button>
+      <button type="button" onClick={() => setActiveProject("api", "billing")}>
+        Billing API
+      </button>
+      <StartRunDialog open onOpenChange={vi.fn()} />
     </>
   );
 }
@@ -175,7 +213,7 @@ describe("StartRunDialog", () => {
   it("guides Admin through inline project.init preview, unlocks preflight, and starts the run", async () => {
     let initialized = false;
     const adminInit: InitializeResult = {
-      protocol_version: 1,
+      protocol_version: PROTOCOL_VERSION,
       server_version: "0.1.0",
       capabilities: ["web"],
       role: "admin",
@@ -212,8 +250,7 @@ describe("StartRunDialog", () => {
       expect(screen.getByText("cargo test")).toBeTruthy();
     });
 
-    const startBtn = screen.getByRole("button", { name: "Start run" }) as HTMLButtonElement;
-    expect(startBtn.disabled).toBe(true);
+    expect(startOffered()).toBe(false);
 
     fireEvent.click(screen.getByRole("button", { name: "Initialize project config" }));
 
@@ -221,9 +258,7 @@ describe("StartRunDialog", () => {
       expect(callSpy).toHaveBeenCalledWith("project.init", { dry_run: false });
     });
     await waitFor(() => {
-      expect(
-        (screen.getByRole("button", { name: "Start run" }) as HTMLButtonElement).disabled,
-      ).toBe(false);
+      expect(startOffered()).toBe(true);
     });
 
     fireEvent.click(screen.getByRole("button", { name: "Start run" }));
@@ -232,6 +267,7 @@ describe("StartRunDialog", () => {
         workflow: "ship",
         request: null,
         ask_always: false,
+        return_after_commit: true,
       });
     });
     expect(onOpenChange).toHaveBeenCalledWith(false);
@@ -239,7 +275,7 @@ describe("StartRunDialog", () => {
 
   it("shows read-only Admin guidance without calling project.init for non-Admin Runner sessions", async () => {
     const runnerInit: InitializeResult = {
-      protocol_version: 1,
+      protocol_version: PROTOCOL_VERSION,
       server_version: "0.1.0",
       capabilities: ["web"],
       role: "runner",
@@ -266,9 +302,9 @@ describe("StartRunDialog", () => {
     expect(callSpy).not.toHaveBeenCalledWith("project.init", expect.anything());
   });
 
-  it("renders ConfigInvalid location, MaintenanceRequired action, and raced run.start remediation CTAs", async () => {
+  it("renders a config_invalid location and the action of a start refused under its own rule", async () => {
     const adminInit: InitializeResult = {
-      protocol_version: 1,
+      protocol_version: PROTOCOL_VERSION,
       server_version: "0.1.0",
       capabilities: ["web"],
       role: "admin",
@@ -277,10 +313,10 @@ describe("StartRunDialog", () => {
     vi.spyOn(yuntaClient, "initialize").mockResolvedValue(adminInit);
 
     let preflightResponse: PreflightReport = {
+      mode: "readiness",
       workflow: "ship",
       ok: false,
       base_sha: "abc123",
-      errors: ["invalid yaml"],
       warnings: [],
       issues: [
         {
@@ -293,12 +329,6 @@ describe("StartRunDialog", () => {
           },
           message: "project config `.yunta/config.yaml` is invalid",
           fix: "fix syntax error",
-        },
-        {
-          kind: { code: "maintenance_required" },
-          message: "storage migration pending",
-          fix: "apply migrations",
-          remediation: { kind: "run_migrate" },
         },
       ],
     };
@@ -326,15 +356,11 @@ describe("StartRunDialog", () => {
       expect(screen.getByText(".yunta/config.yaml:7:3")).toBeTruthy();
     });
     expect(screen.getByRole("button", { name: "Open Project Settings" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Open Migration panel" })).toBeTruthy();
 
-    // Now test defensive raced run.start fallback when preflight initially returned ok: true.
     preflightResponse = GREEN_PREFLIGHT;
     await queryClient.refetchQueries({ queryKey: ["preflight"] });
     await waitFor(() => {
-      expect(
-        (screen.getByRole("button", { name: "Start run" }) as HTMLButtonElement).disabled,
-      ).toBe(false);
+      expect(startOffered()).toBe(true);
     });
 
     fireEvent.click(screen.getByRole("button", { name: "Start run" }));
@@ -347,7 +373,7 @@ describe("StartRunDialog", () => {
   it("offers inline project initialization when a fresh repository has zero workflows and absent project config", async () => {
     let initialized = false;
     const adminInit: InitializeResult = {
-      protocol_version: 1,
+      protocol_version: PROTOCOL_VERSION,
       server_version: "0.1.0",
       capabilities: ["web"],
       role: "admin",
@@ -393,15 +419,13 @@ describe("StartRunDialog", () => {
 
     await waitFor(() => {
       expect(callSpy).toHaveBeenCalledWith("project.init", { dry_run: false });
-      expect(
-        (screen.getByRole("button", { name: "Start run" }) as HTMLButtonElement).disabled,
-      ).toBe(false);
+      expect(startOffered()).toBe(true);
     });
   });
 
   it("renders projectConfigQuery.error in an ErrorBanner when zero workflows exist", async () => {
     const adminInit: InitializeResult = {
-      protocol_version: 1,
+      protocol_version: PROTOCOL_VERSION,
       server_version: "0.1.0",
       capabilities: ["web"],
       role: "admin",
@@ -431,32 +455,14 @@ describe("StartRunDialog", () => {
     });
   });
 
-  it("validates required request locally on yunta/fix with readiness preflight and zero keystroke RPCs", async () => {
-    const adminInit: InitializeResult = {
-      protocol_version: 1,
-      server_version: "0.1.0",
-      capabilities: ["web"],
-      role: "admin",
-      actor_id: "alice",
-    };
-    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(adminInit);
-
+  it("marks the request a workflow needs and leaves judging it to the engine", async () => {
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(ADMIN_INIT);
     const fixWorkflow: WorkflowSummaryView[] = [
-      {
-        name: "yunta/fix",
-        place: { kind: "project" },
-        description: "Fix a bug",
-        node_count: 4,
-      },
+      { name: "yunta/fix", place: { kind: "project" }, description: "Fix a bug", node_count: 4 },
     ];
     const fixPreflight: PreflightReport = {
+      ...GREEN_PREFLIGHT,
       workflow: "yunta/fix",
-      ok: true,
-      base_sha: "abc123",
-      project_initialized: true,
-      errors: [],
-      warnings: [],
-      issues: [],
       inputs: [
         {
           name: "request",
@@ -467,67 +473,32 @@ describe("StartRunDialog", () => {
         },
       ],
     };
-
     const callSpy = vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
       if (method === "daemon.status") return READY_STATUS as never;
       if (method === "workflow.list") return { items: fixWorkflow } as never;
       if (method === "run.preflight") return fixPreflight as never;
-      if (method === "run.start") return { id: "01JTESTRUN0000000000000002" } as never;
       return {} as never;
     });
 
-    const queryClient = new QueryClient({
-      defaultOptions: { queries: { retry: false } },
-    });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     renderWithRouter(<StartRunDialog open onOpenChange={vi.fn()} />, queryClient);
 
     await waitFor(() => {
-      expect(screen.getByText("Preflight checks passed for yunta/fix.")).toBeTruthy();
+      expect(screen.getByText("Status: ready for inputs")).toBeTruthy();
     });
     expect(callSpy).toHaveBeenCalledWith("run.preflight", {
       workflow: "yunta/fix",
+      request: null,
       mode: "readiness",
     });
-
-    const preflightCallsBeforeTyping = callSpy.mock.calls.filter(
-      ([m]) => m === "run.preflight",
-    ).length;
-    const reqBox = screen.getByPlaceholderText("What needs to be fixed") as HTMLTextAreaElement;
-    expect(reqBox.getAttribute("aria-required")).toBe("true");
-    expect(screen.getByText("Required to start: request")).toBeTruthy();
-    expect((screen.getByRole("button", { name: "Start run" }) as HTMLButtonElement).disabled).toBe(
-      true,
-    );
-
-    fireEvent.change(reqBox, { target: { value: "Fix crash on empty config" } });
-
-    expect(callSpy.mock.calls.filter(([m]) => m === "run.preflight").length).toBe(
-      preflightCallsBeforeTyping,
-    );
-    expect((screen.getByRole("button", { name: "Start run" }) as HTMLButtonElement).disabled).toBe(
-      false,
-    );
-
-    fireEvent.click(screen.getByRole("button", { name: "Start run" }));
-    await waitFor(() => {
-      expect(callSpy).toHaveBeenCalledWith("run.start", {
-        workflow: "yunta/fix",
-        request: "Fix crash on empty config",
-        ask_always: false,
-      });
-    });
+    const requestBox = screen.getByPlaceholderText("What needs to be fixed");
+    expect(requestBox.getAttribute("aria-required")).toBe("true");
+    expect(requestBox.getAttribute("aria-invalid")).toBe("false");
+    expect(startOffered()).toBe(true);
   });
 
-  it("renders required custom inputs for merge-repair with optional request", async () => {
-    const adminInit: InitializeResult = {
-      protocol_version: 1,
-      server_version: "0.1.0",
-      capabilities: ["web"],
-      role: "admin",
-      actor_id: "alice",
-    };
-    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(adminInit);
-
+  it("lays out the inputs a person must fill in before the optional ones", async () => {
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(ADMIN_INIT);
     const mergeWorkflows: WorkflowSummaryView[] = [
       {
         name: "yunta/merge-repair",
@@ -537,82 +508,39 @@ describe("StartRunDialog", () => {
       },
     ];
     const mergePreflight: PreflightReport = {
+      ...GREEN_PREFLIGHT,
       workflow: "yunta/merge-repair",
-      ok: true,
-      base_sha: "abc123",
-      project_initialized: true,
-      errors: [],
-      warnings: [],
-      issues: [],
       inputs: [
-        {
-          name: "guard-baseline-sha",
-          kind: { type: "text" },
-          required: true,
-        },
-        {
-          name: "branch-name",
-          kind: { type: "text" },
-          required: true,
-        },
+        { name: "guard-baseline-sha", kind: { type: "text" }, required: true },
+        { name: "branch-name", kind: { type: "text" }, required: true },
+        { name: "attempts", kind: { type: "int" }, required: true, default: "2" },
       ],
     };
-
-    const callSpy = vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
+    vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
       if (method === "daemon.status") return READY_STATUS as never;
       if (method === "workflow.list") return { items: mergeWorkflows } as never;
       if (method === "run.preflight") return mergePreflight as never;
-      if (method === "run.start") return { id: "01JTESTRUN0000000000000003" } as never;
       return {} as never;
     });
 
-    const queryClient = new QueryClient({
-      defaultOptions: { queries: { retry: false } },
-    });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     renderWithRouter(<StartRunDialog open onOpenChange={vi.fn()} />, queryClient);
 
-    await waitFor(() => {
-      expect(screen.getByText("Required to start: guard-baseline-sha, branch-name")).toBeTruthy();
-    });
+    const optional = await screen.findByText("Workflow inputs (1)");
     expect(screen.getByText("(optional)")).toBeTruthy();
-
-    const startBtn = screen.getByRole("button", { name: "Start run" }) as HTMLButtonElement;
-    expect(startBtn.disabled).toBe(true);
-
-    fireEvent.change(screen.getByLabelText(/guard-baseline-sha/i), {
-      target: { value: "  deadbeef  " },
-    });
-    expect(startBtn.disabled).toBe(true);
-
-    fireEvent.change(screen.getByLabelText(/branch-name/i), {
-      target: { value: "feat/repair" },
-    });
-    expect(startBtn.disabled).toBe(false);
-
-    fireEvent.click(startBtn);
-    await waitFor(() => {
-      expect(callSpy).toHaveBeenCalledWith("run.start", {
-        workflow: "yunta/merge-repair",
-        request: null,
-        ask_always: false,
-        inputs: {
-          "guard-baseline-sha": "deadbeef",
-          "branch-name": "feat/repair",
-        },
-      });
-    });
+    const disclosure = optional.closest("details");
+    for (const needed of ["guard-baseline-sha", "branch-name"]) {
+      const field = screen.getByRole("textbox", { name: needed });
+      expect(field.getAttribute("aria-required")).toBe("true");
+      expect(disclosure?.contains(field)).toBe(false);
+    }
+    const attempts = screen.getByRole("textbox", { name: "attempts" }) as HTMLInputElement;
+    expect(disclosure?.contains(attempts)).toBe(true);
+    expect(attempts.value).toBe("2");
   });
 
-  it("renders optional bool defaults in collapsible section for fragua-guided and submits overrides", async () => {
-    const adminInit: InitializeResult = {
-      protocol_version: 1,
-      server_version: "0.1.0",
-      capabilities: ["web"],
-      role: "admin",
-      actor_id: "alice",
-    };
-    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(adminInit);
-
+  it("answers a boolean with one click on either value and sends only what changed", async () => {
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(ADMIN_INIT);
     const guidedWorkflows: WorkflowSummaryView[] = [
       {
         name: "yunta/fragua-guided",
@@ -622,13 +550,8 @@ describe("StartRunDialog", () => {
       },
     ];
     const guidedPreflight: PreflightReport = {
+      ...GREEN_PREFLIGHT,
       workflow: "yunta/fragua-guided",
-      ok: true,
-      base_sha: "abc123",
-      project_initialized: true,
-      errors: [],
-      warnings: [],
-      issues: [],
       inputs: [
         { name: "request", kind: { type: "text" }, required: true, is_request: true },
         {
@@ -645,16 +568,8 @@ describe("StartRunDialog", () => {
           default: "true",
           description: "Prepare a separate proof document",
         },
-        {
-          name: "second",
-          kind: { type: "bool" },
-          required: false,
-          default: "true",
-          description: "Request an additional review",
-        },
       ],
     };
-
     const callSpy = vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
       if (method === "daemon.status") return READY_STATUS as never;
       if (method === "workflow.list") return { items: guidedWorkflows } as never;
@@ -663,151 +578,68 @@ describe("StartRunDialog", () => {
       return {} as never;
     });
 
-    const queryClient = new QueryClient({
-      defaultOptions: { queries: { retry: false } },
-    });
+    const user = userEvent.setup();
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     renderWithRouter(<StartRunDialog open onOpenChange={vi.fn()} />, queryClient);
 
+    await user.click(await screen.findByText("Workflow inputs (2)"));
+    const consult = screen.getByRole("radiogroup", { name: "consult" });
+    const proof = screen.getByRole("radiogroup", { name: "proof" });
+    expect(proof.getAttribute("aria-describedby")).toBe("start-input-proof-description");
+    expect((within(consult).getByRole("radio", { name: "true" }) as HTMLInputElement).checked).toBe(
+      true,
+    );
+    await user.click(within(proof).getByRole("radio", { name: "false" }));
     await waitFor(() => {
-      expect(screen.getByText("Workflow inputs (3)")).toBeTruthy();
+      expect(callSpy).toHaveBeenCalledWith("run.preflight", {
+        workflow: "yunta/fragua-guided",
+        request: null,
+        inputs: { proof: "false" },
+        mode: "readiness",
+      });
     });
 
-    const consultBox = screen.getByLabelText(/consult/i) as HTMLInputElement;
-    const proofBox = screen.getByLabelText(/proof/i) as HTMLInputElement;
-    expect(consultBox.checked).toBe(true);
-    expect(proofBox.checked).toBe(true);
-
-    fireEvent.change(screen.getByLabelText(/^Request/), {
-      target: { value: "Add readiness support" },
+    await user.type(screen.getByRole("textbox", { name: /^Request/ }), "Add readiness support");
+    await user.tab();
+    await waitFor(() => {
+      expect(startOffered()).toBe(true);
     });
-    fireEvent.click(proofBox);
-    expect(proofBox.checked).toBe(false);
-
-    fireEvent.click(screen.getByRole("button", { name: "Start run" }));
+    await user.click(screen.getByRole("button", { name: "Start run" }));
     await waitFor(() => {
       expect(callSpy).toHaveBeenCalledWith("run.start", {
         workflow: "yunta/fragua-guided",
         request: "Add readiness support",
         ask_always: false,
         inputs: { proof: "false" },
+        return_after_commit: true,
       });
     });
   });
 
-  it("validates typed int and enum inputs inline and blocks invalid submit", async () => {
-    const adminInit: InitializeResult = {
-      protocol_version: 1,
-      server_version: "0.1.0",
-      capabilities: ["web"],
-      role: "admin",
-      actor_id: "alice",
-    };
-    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(adminInit);
-
-    const typedWorkflows: WorkflowSummaryView[] = [
-      {
-        name: "typed",
-        place: { kind: "project" },
-        description: "Typed inputs",
-        node_count: 1,
-      },
-    ];
-    const typedPreflight: PreflightReport = {
-      workflow: "typed",
-      ok: true,
-      base_sha: "abc123",
-      project_initialized: true,
-      errors: [],
-      warnings: [],
-      issues: [],
-      inputs: [
-        { name: "retries", kind: { type: "int" }, required: true },
-        { name: "mode", kind: { type: "enum" }, required: true, values: ["hold", "publish"] },
-      ],
-    };
-
-    const callSpy = vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
-      if (method === "daemon.status") return READY_STATUS as never;
-      if (method === "workflow.list") return { items: typedWorkflows } as never;
-      if (method === "run.preflight") return typedPreflight as never;
-      if (method === "run.start") return { id: "01JTESTRUN0000000000000005" } as never;
-      return {} as never;
-    });
-
-    const queryClient = new QueryClient({
-      defaultOptions: { queries: { retry: false } },
-    });
-    renderWithRouter(<StartRunDialog open onOpenChange={vi.fn()} />, queryClient);
-
-    await waitFor(() => {
-      expect(screen.getByLabelText(/retries/i)).toBeTruthy();
-    });
-
-    const retriesInput = screen.getByLabelText(/retries/i) as HTMLInputElement;
-    const modeSelect = screen.getByLabelText(/mode/i) as HTMLSelectElement;
-    const startBtn = screen.getByRole("button", { name: "Start run" }) as HTMLButtonElement;
-
-    fireEvent.change(retriesInput, { target: { value: "abc" } });
-    expect(screen.getByText("Must be a 64-bit integer")).toBeTruthy();
-    expect(startBtn.disabled).toBe(true);
-
-    fireEvent.change(retriesInput, { target: { value: "3" } });
-    expect(screen.queryByText("Must be a 64-bit integer")).toBeNull();
-    expect(startBtn.disabled).toBe(true);
-
-    fireEvent.change(modeSelect, { target: { value: "publish" } });
-    expect(startBtn.disabled).toBe(false);
-
-    fireEvent.click(startBtn);
-    await waitFor(() => {
-      expect(callSpy).toHaveBeenCalledWith("run.start", {
-        workflow: "typed",
-        request: null,
-        ask_always: false,
-        inputs: { retries: "3", mode: "publish" },
-      });
-    });
-  });
-
-  it("preserves request draft across workflow switches and reopen while isolating overrides per workflow and project", async () => {
-    const adminInit: InitializeResult = {
-      protocol_version: 1,
-      server_version: "0.1.0",
-      capabilities: ["web"],
-      role: "admin",
-      actor_id: "alice",
-    };
-    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(adminInit);
-
+  it("keeps each project's request and inputs apart while the app runs", async () => {
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(ADMIN_INIT);
     const workflows: WorkflowSummaryView[] = [
       { name: "alpha", place: { kind: "project" }, description: "Alpha", node_count: 1 },
-      { name: "beta", place: { kind: "project" }, description: "Beta", node_count: 1 },
     ];
-    vi.spyOn(yuntaClient, "call").mockImplementation(async (method, params) => {
+    const callSpy = vi.spyOn(yuntaClient, "call").mockImplementation(async (method, params) => {
       if (method === "daemon.status") return READY_STATUS as never;
       if (method === "workflow.list") return { items: workflows } as never;
       if (method === "run.preflight") {
         const p = params as { workflow: string };
         return {
+          ...GREEN_PREFLIGHT,
           workflow: p.workflow,
-          ok: true,
-          base_sha: "abc123",
-          project_initialized: true,
-          errors: [],
-          warnings: [],
-          issues: [],
           inputs: [
             { name: "request", kind: { type: "text" }, required: true, is_request: true },
             { name: "target", kind: { type: "text" }, required: true },
           ],
-        } as PreflightReport as never;
+        } satisfies PreflightReport as never;
       }
       return {} as never;
     });
 
-    const queryClient = new QueryClient({
-      defaultOptions: { queries: { retry: false } },
-    });
+    const user = userEvent.setup();
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     renderWithRouter(
       <ActiveProjectProvider>
         <ProjectScopeHarness />
@@ -816,96 +648,46 @@ describe("StartRunDialog", () => {
     );
 
     fireEvent.click(await screen.findByRole("button", { name: "Project A", hidden: true }));
+    const target = await screen.findByRole("textbox", { name: "target" });
+    await user.type(screen.getByRole("textbox", { name: /^Request/ }), "Draft for A");
+    await user.type(target, "alpha-a");
+    await user.tab();
     await waitFor(() => {
-      expect(screen.getByText("Preflight checks passed for alpha.")).toBeTruthy();
+      expect(callSpy).toHaveBeenCalledWith("run.preflight", {
+        workflow: "alpha",
+        request: "Draft for A",
+        inputs: { target: "alpha-a" },
+        project: "proj-a",
+        mode: "readiness",
+      });
     });
 
-    fireEvent.change(screen.getByLabelText(/^Request/), {
-      target: { value: "Shared draft text" },
-    });
-    fireEvent.change(screen.getByLabelText(/^target/), {
-      target: { value: "alpha-proj-a" },
-    });
-
-    // Switch workflow: request preserved, custom override isolated.
-    fireEvent.change(screen.getByLabelText("Workflow"), { target: { value: "beta" } });
-    await waitFor(() => {
-      expect(screen.getByText("Preflight checks passed for beta.")).toBeTruthy();
-    });
-    expect((screen.getByLabelText(/^Request/) as HTMLTextAreaElement).value).toBe(
-      "Shared draft text",
-    );
-    expect((screen.getByLabelText(/^target/) as HTMLInputElement).value).toBe("");
-
-    // Switch back to alpha: alpha's override is still intact.
-    fireEvent.change(screen.getByLabelText("Workflow"), { target: { value: "alpha" } });
-    await waitFor(() => {
-      expect((screen.getByLabelText(/^target/) as HTMLInputElement).value).toBe("alpha-proj-a");
-    });
-
-    // Switch activeProject with the same workflow name: override isolated per project.
     fireEvent.click(screen.getByRole("button", { name: "Project B", hidden: true }));
     await waitFor(() => {
-      expect((screen.getByLabelText(/^target/) as HTMLInputElement).value).toBe("");
-    });
-
-    // Close and reopen dialog: request draft preserved.
-    fireEvent.click(screen.getByRole("button", { name: "Toggle Dialog", hidden: true }));
-    fireEvent.click(screen.getByRole("button", { name: "Toggle Dialog", hidden: true }));
-    await waitFor(() => {
-      expect((screen.getByLabelText(/^Request/) as HTMLTextAreaElement).value).toBe(
-        "Shared draft text",
+      expect((screen.getByRole("textbox", { name: /^Request/ }) as HTMLTextAreaElement).value).toBe(
+        "",
       );
     });
-  });
+    expect(
+      ((await screen.findByRole("textbox", { name: "target" })) as HTMLInputElement).value,
+    ).toBe("");
 
-  it("renders input_invalid preflight issues without an Open Workflow Studio CTA", async () => {
-    const adminInit: InitializeResult = {
-      protocol_version: 1,
-      server_version: "0.1.0",
-      capabilities: ["web"],
-      role: "admin",
-      actor_id: "alice",
-    };
-    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(adminInit);
-    vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
-      if (method === "daemon.status") return READY_STATUS as never;
-      if (method === "workflow.list") return { items: WORKFLOWS } as never;
-      if (method === "run.preflight") {
-        return {
-          workflow: "ship",
-          ok: false,
-          base_sha: "abc123",
-          project_initialized: true,
-          errors: ["[invalid_input] input `retries` expects an integer"],
-          warnings: [],
-          issues: [
-            {
-              kind: { code: "input_invalid", input: "retries", rule: "invalid_input" },
-              message: "input `retries` expects an integer",
-              fix: "provide a valid value for input `retries`",
-            },
-          ],
-        } as PreflightReport as never;
-      }
-      return {} as never;
-    });
-
-    const queryClient = new QueryClient({
-      defaultOptions: { queries: { retry: false } },
-    });
-    renderWithRouter(<StartRunDialog open onOpenChange={vi.fn()} />, queryClient);
-
+    fireEvent.click(screen.getByRole("button", { name: "Project A", hidden: true }));
+    fireEvent.click(screen.getByRole("button", { name: "Toggle Dialog", hidden: true }));
+    fireEvent.click(screen.getByRole("button", { name: "Toggle Dialog", hidden: true }));
     await waitFor(() => {
-      expect(screen.getByText("input invalid")).toBeTruthy();
-      expect(screen.getByText("retries (invalid_input)")).toBeTruthy();
+      expect((screen.getByRole("textbox", { name: /^Request/ }) as HTMLTextAreaElement).value).toBe(
+        "Draft for A",
+      );
     });
-    expect(screen.queryByRole("button", { name: "Open Workflow Studio" })).toBeNull();
+    expect(
+      ((await screen.findByRole("textbox", { name: "target" })) as HTMLInputElement).value,
+    ).toBe("alpha-a");
   });
 
   it("renders gateway_unavailable preflight blocker with Open Providers action", async () => {
     const adminInit: InitializeResult = {
-      protocol_version: 1,
+      protocol_version: PROTOCOL_VERSION,
       server_version: "0.1.0",
       capabilities: ["web"],
       role: "admin",
@@ -917,16 +699,16 @@ describe("StartRunDialog", () => {
       if (method === "workflow.list") return { items: WORKFLOWS } as never;
       if (method === "run.preflight") {
         return {
+          mode: "readiness",
           workflow: "ship",
           ok: false,
           base_sha: "abc123",
           project_initialized: true,
-          errors: ["[gateway_unavailable] loopback gateway refused connection"],
           warnings: [],
           issues: [
             {
-              kind: { code: "gateway_unavailable", provider: "claude", gateway: "corp" },
-              message: "provider `claude` loopback gateway `corp` refused connection",
+              kind: { code: "gateway_unavailable", provider: "claude-corp" },
+              message: "the loopback gateway of provider `claude-corp` refused connection",
               fix: "start the local gateway listener at http://127.0.0.1:18787",
             },
           ],
@@ -942,7 +724,7 @@ describe("StartRunDialog", () => {
 
     await waitFor(() => {
       expect(screen.getByText("gateway unavailable")).toBeTruthy();
-      expect(screen.getByText("claude / corp")).toBeTruthy();
+      expect(screen.getByText("claude-corp")).toBeTruthy();
     });
     expect(screen.getByRole("button", { name: "Open Providers" })).toBeTruthy();
   });
@@ -953,7 +735,7 @@ describe("StartRunDialog", () => {
       actor_id: "alice",
       capabilities: ["web"],
       server_version: "0.1.0",
-      protocol_version: 1,
+      protocol_version: PROTOCOL_VERSION,
     });
     window.localStorage.setItem(
       "yunta.web.workspaceProject",
@@ -995,12 +777,13 @@ describe("StartRunDialog", () => {
       <ActiveProjectProvider>
         <StartRunDialog open onOpenChange={vi.fn()} />
       </ActiveProjectProvider>,
-      new QueryClient(),
+      new QueryClient({ defaultOptions: { queries: { retry: false } } }),
     );
     expect(await screen.findByText("shop/api")).toBeTruthy();
     expect(screen.getByText(/src\/\*\*.*runtime paths/)).toBeTruthy();
     expect(call).toHaveBeenCalledWith("run.preflight", {
       workflow: "ship",
+      request: null,
       project: "api",
       workspace: "checkout",
       mode: "readiness",
@@ -1013,7 +796,550 @@ describe("StartRunDialog", () => {
         workspace: "checkout",
         ask_always: false,
         request: null,
+        return_after_commit: true,
       }),
     );
   });
+
+  it("blocks launch when the preflight target mismatches the active workspace or project", async () => {
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue({
+      ...ADMIN_INIT,
+      role: "runner",
+    });
+    window.localStorage.setItem(
+      "yunta.web.workspaceProject",
+      JSON.stringify({ activeWorkspace: "checkout", activeProject: "api" }),
+    );
+    const call = vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "workspace.list")
+        return {
+          can_manage: false,
+          items: [
+            {
+              id: "checkout",
+              name: "Checkout",
+              projects: ["api"],
+              members: [{ subject: "alice", project: "api", access: "run" }],
+            },
+          ],
+        } as never;
+      if (method === "workspace.workflows") return { workspace: "checkout", items: [] } as never;
+      if (method === "workflow.list") return { items: WORKFLOWS } as never;
+      if (method === "run.preflight")
+        return {
+          ...GREEN_PREFLIGHT,
+          target: {
+            project_id: "api",
+            workspace: "other-ws",
+            repository: "other/api",
+            repository_id: "test",
+            writable_paths: ["src/**"],
+            changed_paths: [],
+            dynamic_scope: false,
+          },
+        } as never;
+      return {} as never;
+    });
+
+    renderWithRouter(
+      <ActiveProjectProvider>
+        <StartRunDialog open onOpenChange={vi.fn()} />
+      </ActiveProjectProvider>,
+      new QueryClient({ defaultOptions: { queries: { retry: false } } }),
+    );
+
+    expect(
+      await screen.findByText(
+        "The preview does not match the selected workspace and project. Choose the target again.",
+      ),
+    ).toBeTruthy();
+    expect(startOffered()).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "Start run" }));
+    expect(call).not.toHaveBeenCalledWith("run.start", expect.anything());
+  });
+
+  it("isolates drafts and in-flight starts across workspaces sharing a project id", async () => {
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(ADMIN_INIT);
+    let resolveCheckoutStart!: (value: unknown) => void;
+    const callSpy = vi.spyOn(yuntaClient, "call").mockImplementation(async (method, params) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "workspace.list")
+        return {
+          can_manage: true,
+          items: [
+            {
+              id: "checkout",
+              name: "Checkout",
+              projects: ["api"],
+              project_access: { api: "run" },
+            },
+            {
+              id: "billing",
+              name: "Billing",
+              projects: ["api"],
+              project_access: { api: "run" },
+            },
+          ],
+        } as never;
+      if (method === "workflow.list") return { items: WORKFLOWS } as never;
+      if (method === "run.preflight") {
+        const p = params as { workspace?: string; project?: string };
+        return {
+          ...shipReport([]),
+          target: {
+            project_id: p.project ?? "api",
+            workspace: p.workspace ?? null,
+            repository: `${p.workspace ?? "root"}/api`,
+            repository_id: "test",
+            writable_paths: ["src/**"],
+            changed_paths: [],
+            dynamic_scope: false,
+          },
+        } as never;
+      }
+      if (method === "run.start") {
+        return new Promise((resolve) => {
+          resolveCheckoutStart = resolve;
+        }) as never;
+      }
+      return {} as never;
+    });
+
+    const user = userEvent.setup();
+    renderWithRouter(
+      <ActiveProjectProvider>
+        <WorkspaceScopeHarness />
+      </ActiveProjectProvider>,
+      new QueryClient({ defaultOptions: { queries: { retry: false } } }),
+    );
+
+    fireEvent.click(await screen.findByRole("button", { name: "Checkout API", hidden: true }));
+    expect(await screen.findByText("checkout/api")).toBeTruthy();
+    await user.type(screen.getByRole("textbox", { name: /^Request/ }), "Checkout draft");
+    await user.type(screen.getByRole("textbox", { name: "target" }), "cart");
+    await user.tab();
+    await waitFor(() => expect(startOffered()).toBe(true));
+
+    await user.click(screen.getByRole("button", { name: "Start run" }));
+    await waitFor(() =>
+      expect(callSpy).toHaveBeenCalledWith(
+        "run.start",
+        expect.objectContaining({ workspace: "checkout", project: "api" }),
+      ),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Billing API", hidden: true }));
+    expect(await screen.findByText("billing/api")).toBeTruthy();
+    const billingRequest = screen.getByRole("textbox", { name: /^Request/ }) as HTMLTextAreaElement;
+    const billingTarget = screen.getByRole("textbox", { name: "target" }) as HTMLInputElement;
+    expect(billingRequest.value).toBe("");
+    expect(billingTarget.value).toBe("");
+    expect(billingRequest.disabled).toBe(false);
+    expect(startOffered()).toBe(true);
+
+    await user.type(billingRequest, "Uncommitted billing secret");
+    fireEvent.click(screen.getByRole("button", { name: "Checkout API", hidden: true }));
+    await waitFor(() => {
+      expect(screen.queryByDisplayValue("Uncommitted billing secret")).toBeNull();
+      expect((screen.getByRole("textbox", { name: /^Request/ }) as HTMLTextAreaElement).value).toBe(
+        "Checkout draft",
+      );
+    });
+    resolveCheckoutStart({ id: "01JTESTRUN0000000000000010" });
+    await waitFor(() =>
+      expect((screen.getByRole("textbox", { name: /^Request/ }) as HTMLTextAreaElement).value).toBe(
+        "",
+      ),
+    );
+  });
+
+  it("hides stale drafts and blocks launch when workspace run access drops or the actor changes", async () => {
+    let currentActor = "alice";
+    let checkoutAccess: "run" | "read" = "run";
+    vi.spyOn(yuntaClient, "initialize").mockImplementation(async () => ({
+      ...ADMIN_INIT,
+      role: "runner",
+      actor_id: currentActor,
+    }));
+    const callSpy = vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "workspace.list")
+        return {
+          can_manage: false,
+          items: [
+            {
+              id: "checkout",
+              name: "Checkout",
+              projects: ["api"],
+              project_access: { api: checkoutAccess },
+            },
+          ],
+        } as never;
+      if (method === "workflow.list") return { items: WORKFLOWS } as never;
+      if (method === "run.preflight")
+        return {
+          ...shipReport([]),
+          target: {
+            project_id: "api",
+            workspace: "checkout",
+            repository: "checkout/api",
+            repository_id: "test",
+            writable_paths: ["src/**"],
+            changed_paths: [],
+            dynamic_scope: false,
+          },
+        } as never;
+      return {} as never;
+    });
+
+    window.localStorage.setItem(
+      "yunta.web.workspaceProject",
+      JSON.stringify({ activeWorkspace: "checkout", activeProject: "api" }),
+    );
+    const user = userEvent.setup();
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    renderWithRouter(
+      <ActiveProjectProvider>
+        <StartRunDialog open onOpenChange={vi.fn()} />
+      </ActiveProjectProvider>,
+      queryClient,
+    );
+
+    expect(await screen.findByText("checkout/api")).toBeTruthy();
+    await user.type(screen.getByRole("textbox", { name: /^Request/ }), "Sensitive alice draft");
+    await user.tab();
+    await waitFor(() => expect(startOffered()).toBe(true));
+
+    checkoutAccess = "read";
+    await queryClient.refetchQueries({ queryKey: ["workspaces"] });
+    await waitFor(() => {
+      expect(screen.getByRole("alert").textContent).toContain(
+        "Run access is unavailable for the selected workspace and project.",
+      );
+    });
+    expect(screen.queryByDisplayValue("Sensitive alice draft")).toBeNull();
+    expect(screen.queryByText("checkout/api")).toBeNull();
+    expect(startOffered()).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "Start run" }));
+    expect(callSpy).not.toHaveBeenCalledWith("run.start", expect.anything());
+
+    currentActor = "bob";
+    checkoutAccess = "run";
+    await queryClient.refetchQueries({ queryKey: ["initialize"] });
+    await queryClient.refetchQueries({ queryKey: ["workspaces"] });
+    expect(await screen.findByText("checkout/api")).toBeTruthy();
+    expect((screen.getByRole("textbox", { name: /^Request/ }) as HTMLTextAreaElement).value).toBe(
+      "",
+    );
+  });
+
+  it("keeps a withheld Start run in the Tab order and announces each reason it gives", async () => {
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(ADMIN_INIT);
+    const callSpy = vi.spyOn(yuntaClient, "call").mockImplementation(async (method, params) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "workflow.list") return { items: WORKFLOWS } as never;
+      if (method === "run.preflight") {
+        const held = (params as { inputs?: Record<string, string> }).inputs ?? {};
+        return shipReport(held.target ? [] : [POLICY_DENIED]) as never;
+      }
+      return {} as never;
+    });
+
+    const user = userEvent.setup();
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    renderWithRouter(<StartRunDialog open onOpenChange={vi.fn()} />, queryClient);
+
+    await screen.findByText("Status: blocked");
+    const start = screen.getByRole("button", { name: "Start run" });
+    for (let presses = 0; presses < 20 && document.activeElement !== start; presses += 1) {
+      await user.tab();
+    }
+    expect(document.activeElement, "Tab reaches a withheld Start run").toBe(start);
+    expect(start.getAttribute("aria-disabled")).toBe("true");
+    expect(
+      screen.getByRole("button", {
+        name: "Start run",
+        description: "Resolve what the report above names to start.",
+      }),
+    ).toBe(start);
+    const reason = screen.getByText("Resolve what the report above names to start.");
+    expect(reason.getAttribute("role"), "the reason is a polite live region").toBe("status");
+
+    await user.keyboard("{Enter}");
+    expect(screen.getByRole("dialog", { name: "Start a run" })).toBeTruthy();
+    expect(callSpy).not.toHaveBeenCalledWith("run.start", expect.anything());
+
+    await user.type(screen.getByRole("textbox", { name: "target" }), "docs");
+    expect(reason.textContent).toBe("Leave the field to check what it holds.");
+    await user.tab();
+    await waitFor(() => expect(startOffered()).toBe(true));
+    expect(reason.isConnected, "the live region stays mounted while its reason changes").toBe(true);
+    expect(reason.textContent).toBe("");
+    expect(start.hasAttribute("aria-describedby")).toBe(false);
+  });
+
+  it("keeps the focus on Start run when a refused start names no field", async () => {
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(ADMIN_INIT);
+    vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "workflow.list") return { items: WORKFLOWS } as never;
+      if (method === "run.preflight") return shipReport([]) as never;
+      if (method === "run.start") throw refusal([POLICY_DENIED]);
+      return {} as never;
+    });
+
+    const user = userEvent.setup();
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    renderWithRouter(<StartRunDialog open onOpenChange={vi.fn()} />, queryClient);
+
+    await screen.findByText("Status: ready for inputs");
+    const start = screen.getByRole("button", { name: "Start run" });
+    await user.click(start);
+
+    await screen.findByText("Status: blocked");
+    expect(screen.getByRole("alert", { name: "Preflight checks" }).textContent).toContain(
+      POLICY_DENIED.message,
+    );
+    expect(document.activeElement, "the focus stays where the person pressed").toBe(start);
+    expect(
+      screen.getByRole("button", {
+        name: "Start run",
+        description: "Resolve what the report above names to start.",
+      }),
+    ).toBe(start);
+  });
+
+  it("keeps an edit not yet committed when Escape closes the form, and asks with it on open", async () => {
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(ADMIN_INIT);
+    const callSpy = vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "workflow.list") return { items: WORKFLOWS } as never;
+      if (method === "run.preflight") return shipReport([]) as never;
+      return {} as never;
+    });
+    const asked = () => callSpy.mock.calls.filter(([method]) => method === "run.preflight");
+
+    const user = userEvent.setup();
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    renderWithRouter(<PageHost />, queryClient);
+
+    await user.click(await screen.findByRole("button", { name: "Open the start form" }));
+    await screen.findByText("Status: ready for inputs");
+    await user.type(screen.getByRole("textbox", { name: "target" }), "  T-9 ");
+    await user.type(screen.getByRole("textbox", { name: /^Request/ }), "Ship it");
+    const before = asked().length;
+
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(asked().length, "a form that is closing asks nothing").toBe(before);
+
+    await user.click(screen.getByRole("button", { name: "Open the start form" }));
+    await screen.findByText("Status: ready for inputs");
+    expect((screen.getByRole("textbox", { name: /^Request/ }) as HTMLTextAreaElement).value).toBe(
+      "Ship it",
+    );
+    expect((screen.getByRole("textbox", { name: "target" }) as HTMLInputElement).value).toBe("T-9");
+    expect(asked().slice(before)).toEqual([
+      [
+        "run.preflight",
+        { workflow: "ship", request: "Ship it", inputs: { target: "T-9" }, mode: "readiness" },
+      ],
+    ]);
+  });
+
+  it("holds a form opened from another page still while a start is in flight", async () => {
+    const pages = await startOnTheFirstPage();
+    const before = pages.asked();
+
+    fireEvent.click(pages.second);
+    await waitFor(() => expect(document.querySelectorAll('[role="dialog"]')).toHaveLength(2));
+    const form = heldForm();
+    fireEvent.change(form.list, { target: { value: "tidy" } });
+    await pages.user.click(form.pause);
+    expect(form.pause.checked).toBe(false);
+    expect(pages.asked(), "a form that opens during a start asks nothing").toBe(before);
+
+    pages.answer.refuse(refusal([TARGET_MISSING]));
+    await waitFor(() => expect(form.dialog.getByText(TARGET_MISSING.message)).toBeTruthy());
+    expect(form.list.value).toBe("ship");
+    expect(form.target.disabled).toBe(false);
+    expect(pages.asked(), "the refusal is the report, with no check after it").toBe(before);
+  });
+
+  it("makes a refusal the report of a form opened again after its page was left", async () => {
+    const pages = await startOnTheFirstPage();
+    const before = pages.asked();
+
+    fireEvent.click(pages.leave);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    fireEvent.click(pages.second);
+    const form = heldForm();
+    expect(pages.asked(), "a form that opens during a start asks nothing").toBe(before);
+
+    pages.answer.refuse(refusal([TARGET_MISSING]));
+    await waitFor(() => expect(form.dialog.getByText(TARGET_MISSING.message)).toBeTruthy());
+    expect(form.target.disabled).toBe(false);
+    expect(pages.asked()).toBe(before);
+  });
+
+  it("clears the draft of a run that started after its page was left", async () => {
+    const pages = await startOnTheFirstPage();
+
+    fireEvent.click(pages.leave);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    fireEvent.click(pages.second);
+    const form = heldForm();
+    expect(form.target.value).toBe("T-1");
+
+    pages.answer.start({ id: "01JTESTRUN0000000000000009" });
+    await waitFor(() => expect(form.target.value).toBe(""));
+    expect(
+      (form.dialog.getByRole("textbox", { name: /^Request/ }) as HTMLTextAreaElement).value,
+    ).toBe("");
+    expect(form.target.disabled).toBe(false);
+  });
 });
+
+/**
+ * Two pages that open the start form, the first of which the person can leave, and a start of
+ * `ship` with `target` held sent from the first and still in flight.
+ */
+async function startOnTheFirstPage() {
+  vi.spyOn(yuntaClient, "initialize").mockResolvedValue(ADMIN_INIT);
+  const answer = { start: (_run: unknown) => {}, refuse: (_error: unknown) => {} };
+  const callSpy = vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
+    if (method === "daemon.status") return READY_STATUS as never;
+    if (method === "workflow.list") return { items: TWO_WORKFLOWS } as never;
+    if (method === "run.preflight") return shipReport([]) as never;
+    if (method === "run.start") {
+      return new Promise((resolve, reject) => {
+        answer.start = resolve;
+        answer.refuse = reject;
+      }) as never;
+    }
+    return {} as never;
+  });
+  const user = userEvent.setup();
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  renderWithRouter(
+    <>
+      <LeavablePage />
+      <PageHost />
+    </>,
+    queryClient,
+  );
+  const opens = await screen.findAllByRole("button", { name: "Open the start form" });
+  expect(opens).toHaveLength(2);
+  const [first, second] = opens as [HTMLElement, HTMLElement];
+  const leave = screen.getByRole("button", { name: "Leave the page" });
+
+  await user.click(first);
+  await screen.findByText("Status: ready for inputs");
+  await user.type(screen.getByRole("textbox", { name: "target" }), "T-1");
+  await user.tab();
+  await waitFor(() => expect(startOffered()).toBe(true));
+  await user.click(screen.getByRole("button", { name: "Start run" }));
+  await waitFor(() =>
+    expect(callSpy).toHaveBeenCalledWith(
+      "run.start",
+      expect.objectContaining({ workflow: "ship" }),
+    ),
+  );
+  return {
+    user,
+    answer,
+    second,
+    leave,
+    asked: () => callSpy.mock.calls.filter(([method]) => method === "run.preflight").length,
+  };
+}
+
+/** The newest start form, which a start in flight holds still, read as a screen reader reads it. */
+function heldForm() {
+  const dialog = within(screen.getByRole("dialog", { name: "Start a run" }));
+  // Two open forms give their fields the same ids, so a label may name the other form's field.
+  const target = dialog.getByPlaceholderText("Enter target…") as HTMLInputElement;
+  const list = dialog.getByDisplayValue("ship — Ship changes") as HTMLSelectElement;
+  const pause = dialog.getByRole("checkbox", {
+    name: "Pause at every human gate",
+  }) as HTMLInputElement;
+  expect(target.disabled).toBe(true);
+  expect(list.disabled).toBe(true);
+  expect(pause.disabled).toBe(true);
+  expect(
+    dialog.getByRole("button", {
+      name: "Starting…",
+      description:
+        "Starting the run; the form holds still until the run exists or the daemon refuses it.",
+    }),
+  ).toBeTruthy();
+  return { dialog, target, list, pause };
+}
+
+/** A page the person can leave, which unmounts the start form it opened. */
+function LeavablePage() {
+  const [here, setHere] = useState(true);
+  return (
+    <>
+      <button type="button" onClick={() => setHere(false)}>
+        Leave the page
+      </button>
+      {here ? <PageHost /> : null}
+    </>
+  );
+}
+
+/** A page that mounts the start form only while it is open, as Today, Work and the palette do. */
+function PageHost() {
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      <button type="button" onClick={() => setOpen(true)}>
+        Open the start form
+      </button>
+      {open ? <StartRunDialog open onOpenChange={setOpen} /> : null}
+    </>
+  );
+}
+
+const TWO_WORKFLOWS: WorkflowSummaryView[] = [
+  ...WORKFLOWS,
+  { name: "tidy", place: { kind: "project" }, description: "Tidy one area", node_count: 1 },
+];
+
+const SHIP_INPUTS: WorkflowInputView[] = [
+  { name: "target", kind: { type: "text" }, required: true },
+];
+
+const POLICY_DENIED: PreflightIssue = {
+  kind: { code: "policy_denied", rule: "policy_provider_denied" },
+  message: "provider `claude` is not allowed by organization policy (allowed: codex)",
+  fix: "use a provider the organization policy allows",
+};
+
+const TARGET_MISSING: PreflightIssue = {
+  kind: { code: "input_missing", input: "target" },
+  message: "workflow requires input `target`",
+  fix: "supply input `target` before starting the run",
+};
+
+function shipReport(issues: PreflightIssue[], mode: PreflightReport["mode"] = "readiness") {
+  return {
+    ...GREEN_PREFLIGHT,
+    mode,
+    ok: issues.length === 0,
+    issues,
+    inputs: SHIP_INPUTS,
+  } satisfies PreflightReport;
+}
+
+/** The daemon's refusal of a start: its launch report as data. */
+function refusal(issues: PreflightIssue[]): YuntaRpcError {
+  return new YuntaRpcError({
+    code: "refused",
+    rule: PREFLIGHT_REFUSAL_RULE,
+    fix: issues[0]?.fix ?? "",
+    data: shipReport(issues, "launch"),
+  });
+}

@@ -751,7 +751,9 @@ impl Dispatcher {
         let Some(model) = self.gateway.diagnosis_model() else {
             return DiagnosisAttempt::NotAttempted;
         };
-        let cfg = self.gateway.snapshot();
+        let Some((cfg, client)) = self.gateway.configured_snapshot() else {
+            return DiagnosisAttempt::NotAttempted;
+        };
         if !cfg.enabled || cfg.validate().is_err() {
             return DiagnosisAttempt::NotAttempted;
         }
@@ -887,7 +889,6 @@ impl Dispatcher {
             return DiagnosisAttempt::NotAttempted;
         };
 
-        let client = self.gateway.http_client();
         let mut req = client
             .post(parsed_url)
             .timeout(Duration::from_secs(DIAGNOSIS_MODEL_TIMEOUT_SECS))

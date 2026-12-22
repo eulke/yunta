@@ -1,7 +1,15 @@
 //! Confined child process lifecycle, process-group cleanup, `YUNTA_SESSION`
 //! mark sweeping, and resource watchdog sampling.
+//!
+//! Every process a launch starts carries its [`ProcessMark`] in `YUNTA_SESSION`. The launch's
+//! end kills every process on the machine that carries that exact mark, and the watchdog counts
+//! their memory and number, so a mark names one launch of one daemon on the whole machine. It is
+//! made from the daemon's data directory and the launch's own name: two daemons never share a
+//! data directory, and a restarted daemon gives a launch of the same name the same mark. A
+//! session id or the daemon's process id would not do: two daemons on one clock mint the same
+//! session ids, and a process id changes with every restart.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -10,7 +18,44 @@ use std::time::{Duration, Instant};
 use tokio::process::{Child, Command};
 use tokio::sync::oneshot;
 
-use crate::confinement::{ResourceLimits, SandboxBackend, SandboxError, WrappedCommand};
+use crate::confinement::{ResourceLimits, SandboxError, WrappedCommand};
+use yunta_domain::id::Digest;
+use yunta_domain::launch::SandboxBackend;
+
+/// What every process one launch starts carries in `YUNTA_SESSION`, so the launch's end sweeps
+/// them and its watchdog counts them: the digest of the daemon's data directory, then the
+/// launch's own name.
+/// Not a session id: commands, environment seeds, model discovery and the probe carry one too,
+/// and two daemons can mint the same session id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessMark(String);
+
+impl ProcessMark {
+    /// The mark of the launch `name` of the daemon that keeps its state in `data_dir`.
+    #[must_use]
+    pub fn new(data_dir: &Path, name: &str) -> Self {
+        let daemon = Digest::of_bytes(data_dir.as_os_str().as_encoded_bytes());
+        Self(format!("{}-{name}", daemon.hex()))
+    }
+
+    /// The mark of the launch `part` that runs within this one in a box of its own.
+    #[must_use]
+    pub fn within(&self, part: impl std::fmt::Display) -> Self {
+        Self(format!("{}-{part}", self.0))
+    }
+
+    /// The text `YUNTA_SESSION` holds.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for ProcessMark {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
 
 /// Grace period between `SIGTERM` and `SIGKILL` during graceful session teardown.
 const KILL_GRACE_MS: u64 = 250;
@@ -110,12 +155,12 @@ impl Drop for WatchdogHandle {
 }
 
 /// Spawns a background watchdog enforcing `limits` (`idle`, `wall`, `memory`, `processes`)
-/// against processes carrying `YUNTA_SESSION=<session_mark>`.
+/// against processes carrying `process_mark`.
 ///
 /// When all four limits are `None`, no background task is spawned and the receiver stays open
 /// until the returned [`WatchdogHandle`] is dropped.
 pub fn spawn_watchdog(
-    session_mark: String,
+    process_mark: ProcessMark,
     limits: ResourceLimits,
     activity: ActivityTracker,
     sample_interval: Duration,
@@ -176,7 +221,7 @@ pub fn spawn_watchdog(
                         }
                     }
                     if mem_limit_bytes.is_some() || proc_limit.is_some() {
-                        let mark = session_mark.clone();
+                        let mark = process_mark.clone();
                         let sample = tokio::task::spawn_blocking(move || sample_marked_processes(&mark))
                             .await
                             .unwrap_or_default();
@@ -220,7 +265,7 @@ pub fn spawn_watchdog(
 #[derive(Clone)]
 pub struct ProcessGroupKiller {
     live_pid: Arc<AtomicU32>,
-    session_mark: Arc<String>,
+    process_mark: Arc<ProcessMark>,
     swept: Arc<AtomicBool>,
 }
 
@@ -255,19 +300,17 @@ impl ProcessGroupKiller {
         self.sweep_descendants().await;
     }
 
-    /// Sweeps any surviving host processes carrying `YUNTA_SESSION=<session_mark>`.
+    /// Sweeps any surviving host processes carrying this child's [`ProcessMark`].
     pub async fn sweep_descendants(&self) {
-        if !self.session_mark.is_empty() {
-            for _ in 0..SWEEP_SETTLE_PASSES {
-                let mark = (*self.session_mark).clone();
-                let killed = tokio::task::spawn_blocking(move || sweep_marked_processes(&mark))
-                    .await
-                    .unwrap_or(0);
-                if killed == 0 {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(SWEEP_SETTLE_INTERVAL_MS)).await;
+        for _ in 0..SWEEP_SETTLE_PASSES {
+            let mark = Arc::clone(&self.process_mark);
+            let killed = tokio::task::spawn_blocking(move || sweep_marked_processes(&mark))
+                .await
+                .unwrap_or(0);
+            if killed == 0 {
+                break;
             }
+            tokio::time::sleep(Duration::from_millis(SWEEP_SETTLE_INTERVAL_MS)).await;
         }
         if self.live_pid.load(Ordering::SeqCst) == 0 {
             self.swept.store(true, Ordering::SeqCst);
@@ -285,10 +328,7 @@ impl ProcessGroupKiller {
         if pid == 0 && self.swept.load(Ordering::SeqCst) {
             return;
         }
-        if self.session_mark.is_empty() {
-            return;
-        }
-        let mark = (*self.session_mark).clone();
+        let mark = Arc::clone(&self.process_mark);
         let sweep = move || {
             sweep_marked_processes(&mark);
         };
@@ -311,10 +351,9 @@ impl ProcessGroupKiller {
 pub struct ConfinedChild {
     pub child: Child,
     pub pid: u32,
-    pub session_mark: String,
     pub backend: SandboxBackend,
     live_pid: Arc<AtomicU32>,
-    live_mark: Arc<String>,
+    process_mark: Arc<ProcessMark>,
     swept: Arc<AtomicBool>,
     _cache: Option<tempfile::TempDir>,
     cleanup_markers: Vec<PathBuf>,
@@ -328,8 +367,9 @@ pub struct WatchdogSample {
 }
 
 impl ConfinedChild {
-    /// Spawns `wrapped` with a completely cleared environment, piped stdio, and its own process group.
-    pub fn spawn(wrapped: WrappedCommand, session_mark: String) -> Result<Self, SandboxError> {
+    /// Spawns `wrapped` with a completely cleared environment, piped stdio, and its own process
+    /// group; its end sweeps every process carrying `process_mark`.
+    pub fn spawn(wrapped: WrappedCommand, process_mark: ProcessMark) -> Result<Self, SandboxError> {
         let mut cmd = Command::new(&wrapped.program);
         cmd.args(&wrapped.args)
             .current_dir(&wrapped.cwd)
@@ -359,28 +399,26 @@ impl ConfinedChild {
         };
         let pid = child.id().unwrap_or(0);
         let live_pid = Arc::new(AtomicU32::new(pid));
-        let live_mark = Arc::new(session_mark.clone());
         let swept = Arc::new(AtomicBool::new(false));
 
         Ok(Self {
             child,
             pid,
-            session_mark,
             backend: wrapped.backend,
             live_pid,
-            live_mark,
+            process_mark: Arc::new(process_mark),
             swept,
             _cache: wrapped.cache,
             cleanup_markers: wrapped.cleanup_markers,
         })
     }
 
-    /// Returns a lock-free [`ProcessGroupKiller`] sharing this child's live PID and session mark.
+    /// Returns a lock-free [`ProcessGroupKiller`] sharing this child's live PID and process mark.
     #[must_use]
     pub fn killer(&self) -> ProcessGroupKiller {
         ProcessGroupKiller {
             live_pid: Arc::clone(&self.live_pid),
-            session_mark: Arc::clone(&self.live_mark),
+            process_mark: Arc::clone(&self.process_mark),
             swept: Arc::clone(&self.swept),
         }
     }
@@ -431,7 +469,7 @@ impl ConfinedChild {
     }
 
     /// Terminates the process group (`SIGTERM` -> grace -> `SIGKILL`) and sweeps any
-    /// surviving descendants still carrying `YUNTA_SESSION=<session_mark>`.
+    /// surviving descendants still carrying this child's [`ProcessMark`].
     pub async fn terminate_and_sweep(&mut self) {
         // Keep the root unreaped through escalation. A shell can finish on
         // TERM while a descendant ignores it and still owns an output pipe.
@@ -460,17 +498,13 @@ impl Drop for ConfinedChild {
             send_group_signal(pid, nix::sys::signal::Signal::SIGKILL);
         }
         let already_swept = pid == 0 && self.swept.load(Ordering::SeqCst);
-        let mark = if already_swept {
-            String::new()
-        } else {
-            std::mem::take(&mut self.session_mark)
-        };
         let markers = std::mem::take(&mut self.cleanup_markers);
-        if mark.is_empty() && markers.is_empty() {
+        if already_swept && markers.is_empty() {
             return;
         }
+        let mark = Arc::clone(&self.process_mark);
         let sweep = || {
-            if !mark.is_empty() {
+            if !already_swept {
                 sweep_marked_processes(&mark);
             }
             for marker in &markers {
@@ -497,13 +531,13 @@ fn send_group_signal(pgid: u32, signal: nix::sys::signal::Signal) {
     }
 }
 
-/// Sweeps any live host process whose environment contains `YUNTA_SESSION=<session_mark>`.
+/// Sweeps any live host process whose environment carries `process_mark`.
 /// Returns the number of processes killed.
-pub fn sweep_marked_processes(session_mark: &str) -> usize {
+pub fn sweep_marked_processes(process_mark: &ProcessMark) -> usize {
     #[cfg(unix)]
     {
         let mut killed = 0usize;
-        for (pid, _rss) in list_marked_processes(session_mark) {
+        for (pid, _rss) in list_marked_processes(process_mark) {
             if let Ok(ip) = i32::try_from(pid) {
                 // best-effort: process may exit concurrently during sweep.
                 let _ = nix::sys::signal::kill(
@@ -517,17 +551,17 @@ pub fn sweep_marked_processes(session_mark: &str) -> usize {
     }
     #[cfg(not(unix))]
     {
-        drop(session_mark);
+        drop(process_mark);
         0
     }
 }
 
-/// Samples current process count and aggregate RSS bytes for all processes tagged with `session_mark`.
-pub fn sample_marked_processes(session_mark: &str) -> WatchdogSample {
+/// Samples current process count and aggregate RSS bytes for all processes carrying `process_mark`.
+pub fn sample_marked_processes(process_mark: &ProcessMark) -> WatchdogSample {
     #[cfg(unix)]
     {
         let mut sample = WatchdogSample::default();
-        for (_pid, rss) in list_marked_processes(session_mark) {
+        for (_pid, rss) in list_marked_processes(process_mark) {
             sample.process_count = sample.process_count.saturating_add(1);
             sample.rss_bytes = sample.rss_bytes.saturating_add(rss);
         }
@@ -535,22 +569,21 @@ pub fn sample_marked_processes(session_mark: &str) -> WatchdogSample {
     }
     #[cfg(not(unix))]
     {
-        drop(session_mark);
+        drop(process_mark);
         WatchdogSample::default()
     }
 }
 
 /// Lists `(pid, rss_bytes)` for every live host process whose OS environment carries
-/// `YUNTA_SESSION=<session_mark>` (never matching argv strings).
+/// `YUNTA_SESSION=<process_mark>` (never matching argv strings).
+/// One listing misses a process that is replacing its image: macOS refuses to read its
+/// environment until the new image is in place.
 #[cfg(unix)]
-fn list_marked_processes(session_mark: &str) -> Vec<(u32, u64)> {
+fn list_marked_processes(process_mark: &ProcessMark) -> Vec<(u32, u64)> {
     use std::ffi::OsString;
     use sysinfo::{ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System, UpdateKind};
 
-    if session_mark.is_empty() {
-        return Vec::new();
-    }
-    let needle = OsString::from(format!("YUNTA_SESSION={session_mark}"));
+    let needle = OsString::from(format!("YUNTA_SESSION={process_mark}"));
     let self_pid = std::process::id();
 
     let Ok(mut sys) = System::new() else {
@@ -603,7 +636,9 @@ mod tests {
             backend: SandboxBackend::External,
             cleanup_markers: Vec::new(),
         };
-        let mut child = ConfinedChild::spawn(wrapped, String::new()).unwrap();
+        let data_dir = tempfile::tempdir().unwrap();
+        let mark = ProcessMark::new(data_dir.path(), "reaped-shell");
+        let mut child = ConfinedChild::spawn(wrapped, mark).unwrap();
         let killer = child.killer();
         let mut output = child.child.stdout.take().unwrap();
         assert_ne!(killer.live_pid.load(Ordering::SeqCst), 0);
@@ -617,6 +652,7 @@ mod tests {
 
     #[tokio::test]
     async fn watchdog_triggers_idle_and_wall_violations() {
+        let data_dir = tempfile::tempdir().unwrap();
         let activity = ActivityTracker::new();
         let limits = ResourceLimits {
             idle: Some(DurationSpec(1)),
@@ -625,7 +661,7 @@ mod tests {
             processes: None,
         };
         let (_handle, rx) = spawn_watchdog(
-            "wd-idle-test".to_string(),
+            ProcessMark::new(data_dir.path(), "wd-idle-test"),
             limits,
             activity,
             Duration::from_millis(50),
@@ -644,7 +680,7 @@ mod tests {
             processes: None,
         };
         let (_handle2, rx2) = spawn_watchdog(
-            "wd-wall-test".to_string(),
+            ProcessMark::new(data_dir.path(), "wd-wall-test"),
             limits2,
             activity2,
             Duration::from_millis(50),

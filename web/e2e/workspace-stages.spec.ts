@@ -434,7 +434,10 @@ test.describe("Live Workspace Stages E2E", () => {
         .getByRole("button", { name: /approve run/i })
         .first()
         .click();
-      const confirmPanel = page.getByRole("region", { name: "Confirm decision approve-run" });
+      const confirmPanel = page.getByRole("region", {
+        name: "Confirm decision: Approve run",
+        exact: true,
+      });
       const confirmInputs = confirmPanel.getByRole("region", {
         name: "Submitted operation inputs",
       });

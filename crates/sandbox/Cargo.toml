@@ -22,13 +22,15 @@ hyper.workspace = true
 hyper-util.workspace = true
 path-clean.workspace = true
 regex = { workspace = true, features = ["perf", "unicode"] }
+rustls.workspace = true
+rustls-pki-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-shellexpand.workspace = true
 subtle.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
 url.workspace = true
 which.workspace = true
 yunta-domain.workspace = true
@@ -41,6 +43,7 @@ walkdir.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+rcgen.workspace = true
 
 [lints]
 workspace = true

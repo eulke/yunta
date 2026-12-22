@@ -2002,7 +2002,11 @@ impl Dispatcher {
                 },
                 policy.as_ref(),
                 actor,
-                Some((report.effective, report.revision)),
+                Some(yunta_engine::engine::PreloadedStartConfig {
+                    config: report.effective,
+                    revision: report.revision,
+                    project_raw_bytes: report.project_raw_bytes,
+                }),
                 Some(route),
                 None,
                 false,

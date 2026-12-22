@@ -74,7 +74,7 @@ fn parse_check_config_json(raw: &str) -> Result<Config, String> {
                     .as_object()
                     .and_then(|o| json_str(o, "environment"))
                     .and_then(|e| EnvName::parse(e).ok());
-                cfg.commands.insert(
+                cfg.run.commands.insert(
                     name,
                     CommandSpec {
                         cmd: String::new(),
@@ -109,7 +109,7 @@ fn parse_check_config_json(raw: &str) -> Result<Config, String> {
                             .collect()
                     })
                     .unwrap_or_default();
-                cfg.runners.insert(
+                cfg.run.runners.insert(
                     name,
                     RunnerConfig {
                         provider,
@@ -128,7 +128,7 @@ fn parse_check_config_json(raw: &str) -> Result<Config, String> {
                     .as_object()
                     .and_then(|o| json_str(o, "cli"))
                     .and_then(KnownCli::from_id);
-                cfg.providers.insert(
+                cfg.host.providers.insert(
                     id,
                     ProviderConfig {
                         cli,
@@ -136,8 +136,9 @@ fn parse_check_config_json(raw: &str) -> Result<Config, String> {
                         command: Vec::new(),
                         hosts: Vec::new(),
                         env: BTreeMap::new(),
-                        secrets: Vec::new(),
+                        secrets: BTreeMap::new(),
                         gateway: None,
+                        loads: None,
                         source_scope: None,
                     },
                 );
@@ -147,14 +148,16 @@ fn parse_check_config_json(raw: &str) -> Result<Config, String> {
     if let Some(secrets) = json_obj(obj, "secrets") {
         for key in secrets.keys() {
             if let Ok(name) = SecretName::parse(key) {
-                cfg.secrets.insert(name, SecretSource::Env(String::new()));
+                cfg.host
+                    .secrets
+                    .insert(name, SecretSource::Env(String::new()));
             }
         }
     }
     if let Some(mcp) = json_obj(obj, "mcp") {
         for key in mcp.keys() {
             if let Ok(name) = McpServerName::parse(key) {
-                cfg.mcp.insert(
+                cfg.run.mcp.insert(
                     name,
                     McpServerConfig {
                         command: Vec::new(),
@@ -169,7 +172,7 @@ fn parse_check_config_json(raw: &str) -> Result<Config, String> {
     if let Some(skills) = json_arr(obj, "available_skills") {
         for s in skills.iter().filter_map(Value::as_str) {
             if let Ok(skill) = SkillName::parse(s) {
-                cfg.available_skills.insert(skill);
+                cfg.run.available_skills.insert(skill);
             }
         }
     }
@@ -177,7 +180,7 @@ fn parse_check_config_json(raw: &str) -> Result<Config, String> {
         if let Some(envs) = json_obj(ws, "environments") {
             for key in envs.keys() {
                 if let Ok(env_name) = EnvName::parse(key) {
-                    cfg.workspace.environments.insert(
+                    cfg.run.workspace.environments.insert(
                         env_name,
                         EnvironmentSpec {
                             name: String::new(),
@@ -191,33 +194,33 @@ fn parse_check_config_json(raw: &str) -> Result<Config, String> {
             }
         }
         if json_arr(ws, "test_paths").is_some_and(|a| !a.is_empty()) {
-            cfg.workspace.test_paths.push(String::new());
+            cfg.run.workspace.test_paths.push(String::new());
         }
     }
     if let Some(rags) = json_arr(obj, "knowledge_rag_sources") {
         for s in rags.iter().filter_map(Value::as_str) {
             if let Ok(src) = SourceId::parse(s) {
-                cfg.knowledge_rag_sources.insert(src);
+                cfg.run.knowledge_rag_sources.insert(src);
             }
         }
     }
     if let Some(limits) = json_obj(obj, "limits") {
         if let Some(call_depth) = json_u32(limits, "call_depth") {
-            cfg.limits.call_depth = call_depth;
+            cfg.run.limits.call_depth = call_depth;
         }
         if let Some(visits) = json_u32(limits, "visits") {
-            cfg.limits.visits = visits;
+            cfg.run.limits.visits = visits;
         }
     }
     if json_str(obj, "default_ask") == Some("always") {
-        cfg.default_ask = AskPolicy::Always;
+        cfg.run.default_ask = AskPolicy::Always;
     }
     if let Some(hooks) = json_obj(obj, "hooks") {
         let has_any = json_arr(hooks, "before").is_some_and(|a| !a.is_empty())
             || json_arr(hooks, "after").is_some_and(|a| !a.is_empty());
         if has_any {
             if let Ok(placeholder_cmd) = CommandName::parse("hook") {
-                cfg.hooks.before.push(HookStep {
+                cfg.run.hooks.before.push(HookStep {
                     run: placeholder_cmd,
                     if_fails: HookFailPolicy::default(),
                     timeout: DurationSpec(1),
@@ -1081,7 +1084,7 @@ nodes:
         use yunta_domain::id::CommandName;
 
         let mut cfg = Config::default();
-        cfg.commands.insert(
+        cfg.run.commands.insert(
             CommandName::parse("undeclared-cmd").unwrap(),
             CommandSpec {
                 cmd: "echo ok".to_string(),
@@ -1121,7 +1124,7 @@ nodes:
 
         // Inherited command.environment must be validated against workspace.environments.
         let mut env_cfg = Config::default();
-        env_cfg.commands.insert(
+        env_cfg.run.commands.insert(
             CommandName::parse("undeclared-cmd").unwrap(),
             CommandSpec {
                 cmd: "echo ok".to_string(),
@@ -1146,7 +1149,7 @@ nodes:
             missing_env.diagnostics
         );
 
-        env_cfg.workspace.environments.insert(
+        env_cfg.run.workspace.environments.insert(
             EnvName::parse("postgres").unwrap(),
             EnvironmentSpec {
                 name: "postgres".to_string(),

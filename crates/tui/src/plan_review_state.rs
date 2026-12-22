@@ -4,6 +4,19 @@
 //! exact task finding matching, per-criterion proof note targets, horizontal
 //! diff panning, structured question validation, and a reflow-safe 2-step
 //! `CONFIRM` footer with focus and non-repeat `Enter` guards.
+//!
+//! Words come from the view: an option reads as its engine label, a `grant` field starts with the
+//! engine's proposal and is sent as the person left it, and the engine's refusal of a sent
+//! confirmation comes back into that confirmation instead of a status line elsewhere. A withheld
+//! option the person asks for reads the decision again, and so does a refusal, because what the
+//! decision offers (the configuration `rebind` applies) can change while it waits and no event
+//! says so.
+//!
+//! The screen's reads of its decision run one at a time. Two in flight could land in either order,
+//! and the decision a person edited would read as it was before whenever the older reply landed
+//! last: their revisions are equal, so nothing tells them apart. A read asked while another is in
+//! flight, or while the stream is not live, is owed and runs once that read lands or the stream
+//! catches up.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -12,10 +25,11 @@ use yunta_domain::document::{
     parse_bool_answer, FindingSeverity, Part, Passage, QuestionType, TaskCriterion,
 };
 use yunta_domain::id::OptionId;
-use yunta_protocol::views::{DecisionView, NoteView};
+use yunta_protocol::views::{DecisionMenuEntry, DecisionView, NoteView};
 use yunta_render::plan::{
     finding_relates_to_task, format_confirm_consequences_with_answers,
-    format_missing_required_questions, format_plan_review_message, PlanReviewMessage,
+    format_missing_required_questions, format_plan_review_message, option_label, ChosenBy,
+    PlanReviewMessage,
 };
 
 use crate::geometry::hard_wrap_tokens;
@@ -102,8 +116,12 @@ pub struct ActiveNoteDraft {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfirmState {
     pub option_index: usize,
-    pub option: OptionId,
+    /// The option as the menu showed it when armed: its id, its words and any proposal.
+    pub entry: DecisionMenuEntry,
+    /// The note, or a grant's amount, which starts with the engine's proposal.
     pub answer_text: TextEditBuffer,
+    /// The engine's words refusing what this confirmation sent, shown at its field.
+    pub refusal: Option<String>,
     pub consequences: Vec<String>,
     pub wrapped_lines: Vec<String>,
     pub footer_scroll: usize,
@@ -174,6 +192,23 @@ impl ConfirmState {
             .len()
             .saturating_sub(self.footer_scroll + self.visible_rows)
     }
+
+    /// Whether `j` and `k` scroll the consequences: only while the field is empty, because a field
+    /// that holds text takes them as typed letters.
+    #[must_use]
+    pub fn letters_scroll(&self) -> bool {
+        self.answer_text.is_empty()
+    }
+
+    /// The keys that scroll the consequences in the state the field is in.
+    #[must_use]
+    pub fn scroll_keys(&self) -> &'static str {
+        if self.letters_scroll() {
+            "j/k"
+        } else {
+            "Up/Down"
+        }
+    }
 }
 
 /// Complete state of the interactive Plan Review Desk.
@@ -203,6 +238,16 @@ pub struct PlanReviewState {
     pub typing_question: Option<TextEditBuffer>,
     pub prior_question_answer: Option<String>,
     pub confirm: Option<ConfirmState>,
+    /// The confirmation sent to the daemon and not yet answered: it comes back with what the
+    /// person typed when the engine refuses it.
+    pub in_flight: Option<ConfirmState>,
+    /// A withheld option the person asked for, armed when the decision read again offers it.
+    pub asked_withheld: Option<OptionId>,
+    /// A read of this decision is in flight.
+    pub reading: bool,
+    /// A read was asked while another was in flight or the stream was not live; it runs when that
+    /// read lands or the stream catches up.
+    pub read_owed: bool,
     pub validation_error: Option<String>,
     pub focus_decision_bar: bool,
     pub viewport: (u16, u16),
@@ -275,6 +320,10 @@ impl PlanReviewState {
             typing_question: None,
             prior_question_answer: None,
             confirm: None,
+            in_flight: None,
+            asked_withheld: None,
+            reading: false,
+            read_owed: false,
             validation_error: None,
             focus_decision_bar: false,
             viewport,
@@ -981,18 +1030,27 @@ impl PlanReviewState {
     /// immediately disarming any armed confirmation on revision or content change.
     pub fn refresh_preserving_draft(&mut self, fresh: DecisionView, new_review_rev: u64) {
         let active_kind = self.active_place_kind();
+        let armed_another = self
+            .confirm
+            .as_ref()
+            .zip(self.asked_withheld.as_ref())
+            .is_some_and(|(confirm, asked)| &confirm.entry.option != asked);
         let changed = !self.review_rev_verified
             || self.review_rev != new_review_rev
             || self.decision.notes != fresh.notes
             || self.decision.findings != fresh.findings
             || self.decision.open != fresh.open
             || self.decision.menu != fresh.menu
-            || self.decision.operation_inputs != fresh.operation_inputs;
+            || self.decision.operation_inputs != fresh.operation_inputs
+            || self.decision.config_drift != fresh.config_drift;
         self.decision = fresh;
         self.review_rev = new_review_rev;
         self.review_rev_verified = true;
         if changed {
-            self.confirm = None;
+            if let Some(refusal) = self.confirm.take().and_then(|confirm| confirm.refusal) {
+                // The engine's words outlive the confirmation the fresh view no longer holds.
+                self.validation_error = Some(refusal);
+            }
         }
         if matches!(
             self.validation_error.as_deref(),
@@ -1044,6 +1102,79 @@ impl PlanReviewState {
                     PlanReviewMessage::TargetChangedOnRefresh,
                 ));
             }
+        }
+        if let Some(asked) = self.asked_withheld.take() {
+            let idx = self.decision.menu.iter().position(|e| e.option == asked);
+            if let Some(idx) = idx.filter(|_| !armed_another) {
+                self.arm_option(idx + 1);
+            }
+        }
+    }
+
+    /// Asks to read this decision again: now when no read is in flight and the stream is
+    /// `live`, else owed until that read lands or the stream catches up.
+    pub fn ask_read(&mut self, live: bool) -> Option<Effect> {
+        if self.reading || !live {
+            self.read_owed = true;
+            return None;
+        }
+        self.reading = true;
+        self.read_owed = false;
+        Some(Effect::GetDecision {
+            run_id: self.decision.run.clone(),
+            decision_id: self.decision.id.clone(),
+        })
+    }
+
+    /// A read of this decision landed or failed: the owed read runs now.
+    pub fn read_landed(&mut self, live: bool) -> Option<Effect> {
+        self.reading = false;
+        self.caught_up(live)
+    }
+
+    /// The owed read, when the stream is `live` and no read is in flight.
+    pub fn caught_up(&mut self, live: bool) -> Option<Effect> {
+        if self.read_owed {
+            self.ask_read(live)
+        } else {
+            None
+        }
+    }
+
+    /// Pressing an option's digit: arms the option when offered. A withheld option says why,
+    /// and the decision is read again, because what withholds it can change while the decision
+    /// waits (a person edits the configuration `rebind` applies); the fresh view arms it if it
+    /// offers it.
+    pub fn press_option(&mut self, ordinal: usize, live: bool) -> Option<Effect> {
+        if self.arm_option(ordinal) {
+            return None;
+        }
+        let entry = self.decision.menu.get(ordinal.checked_sub(1)?)?;
+        if !self.decision.open || !self.review_rev_verified || entry.offered {
+            return None;
+        }
+        self.asked_withheld = Some(entry.option.clone());
+        self.ask_read(live)
+    }
+
+    /// A read of this decision failed: the withheld option it was asked for is forgotten, so it
+    /// never arms later unasked.
+    pub fn read_failed(&mut self, live: bool) -> Option<Effect> {
+        self.asked_withheld = None;
+        self.read_landed(live)
+    }
+
+    /// The engine refused the confirmation in flight: it comes back as the person left it, with
+    /// the engine's words at its field, and the decision stays open. A person who armed another
+    /// option meanwhile keeps it and reads the words on the message line.
+    pub fn refuse_in_flight(&mut self, words: String) {
+        match self.in_flight.take() {
+            Some(mut confirm) if self.confirm.is_none() => {
+                confirm.refusal = Some(words);
+                confirm.reflow(self.viewport.0, self.viewport.1);
+                self.confirm = Some(confirm);
+            }
+            Some(_) | None => self.validation_error = Some(words),
         }
     }
 
@@ -1164,7 +1295,7 @@ impl PlanReviewState {
         if !entry.offered {
             self.validation_error = Some(format_plan_review_message(
                 PlanReviewMessage::OptionUnavailable {
-                    option: entry.option.as_str(),
+                    option: option_label(entry),
                     reason: entry.not_offered_reason.as_deref(),
                 },
             ));
@@ -1211,12 +1342,20 @@ impl PlanReviewState {
             &self.decision,
             &unopened,
             answered_questions,
+            ChosenBy::Digit,
         );
+        let answer_text = entry
+            .grant
+            .as_ref()
+            .map_or_else(TextEditBuffer::new, |grant| {
+                TextEditBuffer::from_text(grant.amount.clone())
+            });
 
         let mut confirm = ConfirmState {
             option_index: idx,
-            option: entry.option.clone(),
-            answer_text: TextEditBuffer::new(),
+            entry: entry.clone(),
+            answer_text,
+            refusal: None,
             consequences,
             wrapped_lines: Vec::new(),
             footer_scroll: 0,
@@ -1279,24 +1418,18 @@ impl PlanReviewState {
         }
         if !confirm.read_all {
             self.validation_error = Some(format_plan_review_message(
-                PlanReviewMessage::ReadRemainingConsequences,
+                PlanReviewMessage::ReadRemainingConsequences {
+                    keys: confirm.scroll_keys(),
+                },
             ));
             return None;
         }
 
         let answers = self.encode_question_answers();
         let trimmed_text = confirm.answer_text.as_str().trim().to_string();
-        if self.decision.kind == yunta_domain::event::DecisionKind::Cap
-            && confirm.option.as_str() == "grant"
-            && !trimmed_text.parse::<u64>().is_ok_and(|amount| amount > 0)
-        {
-            self.validation_error =
-                Some("Enter a positive whole amount to add to this run.".into());
-            return None;
-        }
         let text = (!trimmed_text.is_empty()).then_some(trimmed_text);
-        let option = confirm.option.clone();
-        self.confirm = None;
+        let option = confirm.entry.option.clone();
+        self.in_flight = self.confirm.take();
         self.validation_error = None;
         Some(Effect::ResolveDecision {
             run_id: self.decision.run.clone(),

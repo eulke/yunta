@@ -43,16 +43,16 @@ use yunta_domain::id::{OptionId, RunId, Timestamp};
 use yunta_domain::policy::{NetworkCeiling, OrgPolicy};
 use yunta_engine::engine::{verify_sqlite_database_file, Engine};
 use yunta_forge::port::InMemoryForge;
-use yunta_protocol::error::ErrorCode;
+use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
-    AckResult, AuditExportPage, AuditExportParams, DecisionResolveParams, EventsAckParams,
-    EventsSincePage, EventsSinceParams, PackParams, PolicySaveParams, PolicyStatusView,
-    ProjectParams, Role, RunRequest, ScheduleCatchup, ScheduleEntry, ScheduleFireParams,
-    ScheduleFireResult, ScheduleOverlap, ScheduleSetParams, TokenCreateParams, TokenPurpose,
-    TokenView, WebhookEntry, WebhookSetParams,
+    AckResult, AuditExportPage, AuditExportParams, DecisionResolveParams, DecisionResolveResult,
+    EventsAckParams, EventsSincePage, EventsSinceParams, PackParams, PolicySaveParams,
+    PolicyStatusView, ProjectParams, Role, RunRequest, ScheduleCatchup, ScheduleEntry,
+    ScheduleFireParams, ScheduleFireResult, ScheduleOverlap, ScheduleSetParams, TokenCreateParams,
+    TokenPurpose, TokenView, WebhookEntry, WebhookSetParams,
 };
 use yunta_protocol::rpc::{RpcId, RpcRequest};
-use yunta_protocol::views::{DaemonStatusView, Page, RunView};
+use yunta_protocol::views::{DaemonStatusView, Page, PreflightReport, RunView};
 use yunta_server::auth::AuthContext;
 use yunta_server::dispatch::Dispatcher;
 use yunta_server::http::RemoteServer;
@@ -124,6 +124,12 @@ const CONFIG_YAML: &str = r#"commands:
   build: "true"
 "#;
 
+/// Whether a refused `run.start` carries a launch report with an issue under `rule`.
+fn refused_by(err: &ProtocolError, rule: &str) -> bool {
+    PreflightReport::of_refusal(err)
+        .is_some_and(|report| report.issues.iter().any(|issue| issue.kind.rule() == rule))
+}
+
 fn init_git_repo(dir: &Path) {
     for args in [
         &["init", "-b", "main"][..],
@@ -190,6 +196,7 @@ fn open_dispatcher_with_forge(
             forge.clone(),
             clock,
             true,
+            yunta_testkit::host::host_paths(data.with_file_name("home")),
         )
         .expect("open engine"),
     );
@@ -500,7 +507,7 @@ async fn sqlite_persistence_survives_daemon_restart_including_no_self_approval_a
     assert_eq!(self_err.code, ErrorCode::Forbidden);
     assert_eq!(self_err.rule.as_deref(), Some("no_self_approval"));
 
-    let resolved: RunView = rpc_ok(
+    let resolved: RunView = rpc_ok::<DecisionResolveResult>(
         &restarted,
         &bob_approver,
         "decision.resolve",
@@ -514,7 +521,8 @@ async fn sqlite_persistence_survives_daemon_restart_including_no_self_approval_a
             expected_revision: None,
         }),
     )
-    .await;
+    .await
+    .run;
     assert_eq!(resolved.status, RunStatus::Finished);
 
     // Spend persisted across restart AND rolls over cleanly across UTC midnight and month boundary!
@@ -611,10 +619,11 @@ nodes:
     // 1. Config clamping reflects permissions_paths_deny and max_tokens_per_run.
     let effective_cfg = disp.engine().load_config();
     assert!(effective_cfg
+        .run
         .permissions
         .paths_deny
         .contains(&"secrets/**".to_string()));
-    assert_eq!(effective_cfg.limits.weighted_tokens_per_run, 123_456);
+    assert_eq!(effective_cfg.run.limits.weighted_tokens_per_run, 123_456);
 
     // 2. Redaction patterns apply to daemon logs / redactor.
     disp.append_log("leaked token CORP-9876 in stdout");
@@ -649,7 +658,10 @@ nodes:
         }),
     )
     .await;
-    assert_eq!(guard_err.rule.as_deref(), Some("policy_guards_required"));
+    assert!(
+        refused_by(&guard_err, "policy_guards_required"),
+        "{guard_err:?}"
+    );
 
     // Add `lint` to both `commands:` and `guards:` so subsequent checks proceed past `guards.required`.
     std::fs::write(
@@ -679,7 +691,10 @@ nodes:
         }),
     )
     .await;
-    assert_eq!(net_err.rule.as_deref(), Some("policy_network_ceiling"));
+    assert!(
+        refused_by(&net_err, "policy_network_ceiling"),
+        "{net_err:?}"
+    );
 
     // 5. `network.hosts.deny` rejects `evil.example.com`.
     let host_err = rpc_err(
@@ -702,7 +717,10 @@ nodes:
         }),
     )
     .await;
-    assert_eq!(host_err.rule.as_deref(), Some("policy_network_host_denied"));
+    assert!(
+        refused_by(&host_err, "policy_network_host_denied"),
+        "{host_err:?}"
+    );
 
     // 6. `ask.floor` strips pre-given `--gate approve=go` so gate still pauses for human approval.
     let mut pre_gates = BTreeMap::new();
@@ -795,7 +813,10 @@ nodes:
         }),
     )
     .await;
-    assert_eq!(ext_err.rule.as_deref(), Some("policy_sandbox_external"));
+    assert!(
+        refused_by(&ext_err, "policy_sandbox_external"),
+        "{ext_err:?}"
+    );
 }
 
 #[tokio::test]
@@ -1035,7 +1056,8 @@ async fn oidc_jwks_verification_rs256_es256_eddsa_and_real_pkce_device_login() {
     cfg.role_map.insert("eng-approvers".into(), Role::Approver);
     cfg.role_map.insert("eng-admins".into(), Role::Admin);
 
-    let verifier = Arc::new(OidcVerifier::new(cfg).unwrap());
+    let verifier =
+        Arc::new(OidcVerifier::new(cfg, &yunta_sandbox::ca_bundle::CaBundle::default()).unwrap());
 
     // 1. Verify RS256, ES256, and EdDSA via live discovery + JWKS fetch!
     let claims_ok = json!({
@@ -1454,9 +1476,9 @@ async fn background_http_webhook_delivery_hmac_retry_and_dead_letter() {
                 poll_interval: Duration::from_millis(20),
                 request_timeout: Duration::from_secs(5),
                 max_attempts: 3,
-                ca_pem: None,
                 allow_private_ips: true,
             },
+            &yunta_engine::trust::DaemonCaBundle::default(),
             disp.subscribe_shutdown(),
         )
         .unwrap();
@@ -1633,7 +1655,7 @@ async fn cron_scheduler_yaml_catchup_and_overlap_queue_end_to_end() {
     // Resolve run1's gate -> run1 finishes -> next tick drains the queued slot and starts run2!
     let run1 = disp.engine().get_run(&run1_id).unwrap();
     let dec1 = run1.decisions.iter().find(|d| d.open).unwrap().id.clone();
-    let _: RunView = rpc_ok(
+    let _: DecisionResolveResult = rpc_ok(
         &disp,
         &admin,
         "decision.resolve",
@@ -1926,9 +1948,9 @@ runners:
                 poll_interval: Duration::from_millis(20),
                 request_timeout: Duration::from_secs(5),
                 max_attempts: 2,
-                ca_pem: None,
                 allow_private_ips: true,
             },
+            &yunta_engine::trust::DaemonCaBundle::default(),
             disp.subscribe_shutdown(),
         )
         .unwrap();
@@ -2104,6 +2126,7 @@ runners:
             Arc::new(InMemoryForge::new()),
             Arc::new(|| Timestamp::from_millis(now_ms())),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap(),
     );
@@ -2351,7 +2374,7 @@ async fn oidc_pkce_scheme_favicon_remote_cron_and_restart_resume_contract() {
                 project: yunta_domain::id::ProjectId::example(),
                 base_sha: head_sha,
                 inputs: BTreeMap::new(),
-                config: Box::new(disp.engine().load_config()),
+                config: Box::new(disp.engine().load_config().run),
                 given_gates: BTreeMap::new(),
                 work_item_fingerprint: None,
                 effective_level: None,
@@ -2361,6 +2384,8 @@ async fn oidc_pkce_scheme_favicon_remote_cron_and_restart_resume_contract() {
                 merge_repair_item_id: None,
                 workflow_pack: None,
                 workflow_pack_digest: None,
+                project_config_blob: None,
+                remote_caller: false,
             },
         })
         .unwrap();
@@ -2454,7 +2479,11 @@ limits:
     )
     .await;
     assert_eq!(
-        disp.engine().load_config().limits.weighted_tokens_per_run,
+        disp.engine()
+            .load_config()
+            .run
+            .limits
+            .weighted_tokens_per_run,
         50_000,
         "policy.max_tokens_per_run must clamp weighted_tokens_per_run: 0"
     );
@@ -2488,7 +2517,10 @@ limits:
     )
     .await;
     assert_eq!(host_err.code, ErrorCode::Refused);
-    assert_eq!(host_err.rule.as_deref(), Some("policy_network_host_denied"));
+    assert!(
+        refused_by(&host_err, "policy_network_host_denied"),
+        "{host_err:?}"
+    );
 
     // 4. Project-scoped token (`proj-acme`) records its spend project durably in `run_starters`,
     //    enforces `run.grant` against `max_tokens_per_run`, and isolates spend buckets per project.
@@ -2540,8 +2572,9 @@ limits:
         "run.grant",
         json!(RunGrantParams {
             run_id: acme_run.id.clone(),
-            cap: "tokens".into(),
-            amount: 10_000,
+            cap: yunta_domain::event::CapKind::Tokens,
+            amount: "10000".into(),
+            node: None,
             delegated_actor: None,
         }),
     )
@@ -2581,7 +2614,10 @@ limits:
         }),
     )
     .await;
-    assert_eq!(acme_start_err.rule.as_deref(), Some("policy_spend_ceiling"));
+    assert!(
+        refused_by(&acme_start_err, "policy_spend_ceiling"),
+        "{acme_start_err:?}"
+    );
 
     let acme_resume_err = rpc_err(
         &disp,
@@ -2790,7 +2826,7 @@ async fn delegated_actor_rejects_non_bridge_roles_and_namespaces_replay_after_ma
     assert_eq!(gh_replay.code, ErrorCode::Conflict);
     assert_eq!(gh_replay.rule.as_deref(), Some("delegated_approval_replay"));
 
-    let _: RunView = rpc_ok(
+    let _: DecisionResolveResult = rpc_ok(
         &disp,
         &bridge_relay,
         "decision.resolve",

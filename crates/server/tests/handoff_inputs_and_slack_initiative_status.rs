@@ -28,6 +28,7 @@ fn open(tmp: &TempDir) -> Dispatcher {
         Arc::new(InMemoryForge::new()),
         Arc::new(|| Timestamp::from_millis(TEST_CLOCK_MS)),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
     Dispatcher::new(Arc::new(engine), data.join("daemon.sock"), "admin".into()).unwrap()
@@ -1137,8 +1138,8 @@ async fn untrusted_entry_approval_blocks_revoked_and_unauthorized_handoffs_while
         json!({"run_id": owner_run_id, "decision_id": ext_decision_id, "option": "close"}),
     )
     .await;
-    assert_eq!(closed["status"], "closed");
-    assert!(closed["outcome"].is_null());
+    assert_eq!(closed["run"]["status"], "closed");
+    assert!(closed["run"]["outcome"].is_null());
     let closed_dec = rpc_ok(
         &d,
         &pay,
@@ -1187,9 +1188,9 @@ async fn untrusted_entry_approval_blocks_revoked_and_unauthorized_handoffs_while
         json!({"run_id": live_close_run_id, "decision_id": live_close_dec_id, "option": "close"}),
     )
     .await;
-    assert_eq!(live_closed["status"], "closed");
-    assert!(live_closed["outcome"].is_null());
-    assert!(live_closed["decisions"]
+    assert_eq!(live_closed["run"]["status"], "closed");
+    assert!(live_closed["run"]["outcome"].is_null());
+    assert!(live_closed["run"]["decisions"]
         .as_array()
         .unwrap()
         .iter()
@@ -1291,8 +1292,8 @@ async fn untrusted_entry_approval_blocks_revoked_and_unauthorized_handoffs_while
         json!({"run_id": init_run_id, "decision_id": init_dec_id, "option": "close"}),
     )
     .await;
-    assert_eq!(init_closed["status"], "closed");
-    assert!(init_closed["outcome"].is_null());
+    assert_eq!(init_closed["run"]["status"], "closed");
+    assert!(init_closed["run"]["outcome"].is_null());
     d.tick_initiatives().await;
 
     let init_after_close = rpc_ok(
@@ -1386,7 +1387,7 @@ async fn untrusted_entry_approval_blocks_revoked_and_unauthorized_handoffs_while
         json!({"run_id": ping_run_id, "decision_id": ping_dec_id, "option": "approve-run"}),
     )
     .await;
-    assert_eq!(ping_finished["status"], "finished");
+    assert_eq!(ping_finished["run"]["status"], "finished");
 
     let slack_sub = rpc_ok(
         &d,
@@ -1430,7 +1431,7 @@ async fn untrusted_entry_approval_blocks_revoked_and_unauthorized_handoffs_while
         json!({"run_id": slack_run_id, "decision_id": slack_dec_id, "option": "approve-run"}),
     )
     .await;
-    assert_eq!(slack_finished["status"], "finished");
+    assert_eq!(slack_finished["run"]["status"], "finished");
 }
 
 #[tokio::test]
@@ -1556,5 +1557,5 @@ nodes:
         json!({"run_id": run_id, "decision_id": wf_dec_id, "option": "close"}),
     )
     .await;
-    assert_eq!(finished["status"], "finished");
+    assert_eq!(finished["run"]["status"], "finished");
 }

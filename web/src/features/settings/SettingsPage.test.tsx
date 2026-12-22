@@ -10,6 +10,7 @@ import {
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ThemeProvider } from "../../lib/theme";
+import { PROTOCOL_VERSION } from "../../protocol/generated";
 
 vi.mock("../../lib/domainWasm", () => ({
   loadDomainWasm: vi.fn().mockRejectedValue(new Error("wasm unavailable in jsdom test")),
@@ -90,7 +91,7 @@ describe("SettingsPage", () => {
       revision: null,
     };
     const adminInit: InitializeResult = {
-      protocol_version: 1,
+      protocol_version: PROTOCOL_VERSION,
       server_version: "0.1.0",
       capabilities: ["web"],
       role: "admin",
@@ -160,7 +161,7 @@ describe("SettingsPage", () => {
 
   it("hides Save and Initialize controls for non-Admin Runner sessions", async () => {
     const runnerInit: InitializeResult = {
-      protocol_version: 1,
+      protocol_version: PROTOCOL_VERSION,
       server_version: "0.1.0",
       capabilities: ["web"],
       role: "runner",
@@ -229,7 +230,7 @@ describe("SettingsPage", () => {
     };
     let migrated = false;
     const adminInit: InitializeResult = {
-      protocol_version: 1,
+      protocol_version: PROTOCOL_VERSION,
       server_version: "0.1.0",
       capabilities: ["web"],
       role: "admin",
@@ -351,7 +352,7 @@ describe("SettingsPage", () => {
   it("refreshes migration.plan and config.get when migration.apply returns a CAS stale_revision conflict", async () => {
     let planVersion = 1;
     const adminInit: InitializeResult = {
-      protocol_version: 1,
+      protocol_version: PROTOCOL_VERSION,
       server_version: "0.1.0",
       capabilities: ["web"],
       role: "admin",
@@ -435,7 +436,7 @@ describe("SettingsPage", () => {
 
   it("falls back to daemon workspace.preview when WASM fails, surfaces config.check errors, and requires 2-step confirmation for Promote level", async () => {
     const adminInit: InitializeResult = {
-      protocol_version: 1,
+      protocol_version: PROTOCOL_VERSION,
       server_version: "0.1.0",
       capabilities: ["web"],
       role: "admin",

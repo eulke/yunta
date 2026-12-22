@@ -111,6 +111,7 @@ async fn setup_platform_server() -> (
             forge.clone(),
             fixed_clock(),
             false,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .expect("engine"),
     );
@@ -724,6 +725,8 @@ fn postgres_event_append_p95_under_15ms() {
             merge_repair_item_id: None,
             workflow_pack: None,
             workflow_pack_digest: None,
+            project_config_blob: None,
+            remote_caller: false,
         },
     };
     pg.append(&init).unwrap();

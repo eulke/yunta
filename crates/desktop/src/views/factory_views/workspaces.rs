@@ -61,7 +61,7 @@ impl FactoryWorkspaceView {
             .workspace_admin
             .can_create_unbound_workspace(s.connected_role, s.maintenance_reason.is_some());
         let creation_notice = s.catalog_creation_notice();
-        let enabled = !s.start_run_submitting && !s.init_submitting && !picker.saving;
+        let enabled = !s.start_in_flight() && !s.init_submitting && !picker.saving;
         let projects = s.projects.clone();
         let mut card = div()
             .flex()

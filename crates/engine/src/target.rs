@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use std::path::{Component, Path};
 use std::sync::Mutex;
 
-use yunta_domain::config::{AskPolicy, Config, ForgeConfig};
+use yunta_domain::config::{AskPolicy, Config, ForgeConfig, RunConfig};
 use yunta_domain::event::RunTarget;
 use yunta_domain::id::{Digest, ProjectId};
 use yunta_domain::ingestion::AdoptionLevel;
@@ -58,18 +58,19 @@ impl Engine {
         workflows: &[Workflow],
         level: Option<AdoptionLevel>,
     ) -> RunTarget {
-        let (repository_id, repository) = self.repository_origin(config);
-        let (read_paths, knowledge_sources) = authorized_read_context(config, workflows);
-        let (writable_paths, dynamic_scope) = declared_scope(config, workflows, level);
-        let protected_paths = protected_scope(config);
-        let delivery_conditions = declared_delivery_conditions(config, workflows, level);
+        let run = &config.run;
+        let (repository_id, repository) = self.repository_origin(run);
+        let (read_paths, knowledge_sources) = authorized_read_context(run, workflows);
+        let (writable_paths, dynamic_scope) = declared_scope(run, workflows, level);
+        let protected_paths = protected_scope(run);
+        let delivery_conditions = declared_delivery_conditions(run, workflows, level);
         RunTarget {
             project_id: project_id.to_owned(),
             repository_id,
             repository,
             workspace: workspace.map(str::to_owned),
             work_item: work_item.map(str::to_owned),
-            read_mode: Some(config.permissions.read_mode),
+            read_mode: Some(config.host.read.mode),
             read_paths,
             knowledge_sources,
             writable_paths,
@@ -81,7 +82,7 @@ impl Engine {
         }
     }
 
-    fn repository_origin(&self, config: &Config) -> (ProjectId, Option<String>) {
+    fn repository_origin(&self, config: &RunConfig) -> (ProjectId, Option<String>) {
         let forge = &config.forge;
         if forge.repo.is_some() {
             if let Some((id, name)) = forge.repository_origin(None) {
@@ -242,7 +243,10 @@ fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
         .any(|window| window.eq_ignore_ascii_case(needle_lower))
 }
 
-fn authorized_read_context(config: &Config, workflows: &[Workflow]) -> (Vec<String>, Vec<String>) {
+fn authorized_read_context(
+    config: &RunConfig,
+    workflows: &[Workflow],
+) -> (Vec<String>, Vec<String>) {
     let mut read_paths = BTreeSet::new();
     let mut knowledge: BTreeSet<String> = config
         .knowledge_sources
@@ -297,7 +301,7 @@ fn authorized_read_context(config: &Config, workflows: &[Workflow]) -> (Vec<Stri
 }
 
 fn declared_scope(
-    config: &Config,
+    config: &RunConfig,
     workflows: &[Workflow],
     level: Option<AdoptionLevel>,
 ) -> (Vec<String>, bool) {
@@ -331,7 +335,7 @@ fn declared_scope(
     (paths.into_iter().collect(), dynamic)
 }
 
-fn protected_scope(config: &Config) -> Vec<String> {
+fn protected_scope(config: &RunConfig) -> Vec<String> {
     let mut patterns = hard_unconditional_protected_patterns(config);
     for pattern in exemptible_protected_patterns(config) {
         if !patterns.contains(&pattern) {
@@ -342,7 +346,7 @@ fn protected_scope(config: &Config) -> Vec<String> {
 }
 
 fn declared_delivery_conditions(
-    config: &Config,
+    config: &RunConfig,
     workflows: &[Workflow],
     level: Option<AdoptionLevel>,
 ) -> Vec<String> {

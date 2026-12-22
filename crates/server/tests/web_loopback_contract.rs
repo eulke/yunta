@@ -60,8 +60,18 @@ async fn loopback_web_enforces_host_origin_csp_cookie_and_single_use_tokens() {
     std::fs::create_dir_all(&person).unwrap();
 
     let forge = Arc::new(InMemoryForge::new());
-    let engine =
-        Arc::new(Engine::open(project, person, data.clone(), forge, fixed_clock(), true).unwrap());
+    let engine = Arc::new(
+        Engine::open(
+            project,
+            person,
+            data.clone(),
+            forge,
+            fixed_clock(),
+            true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
+        )
+        .unwrap(),
+    );
     let disp = Arc::new(Dispatcher::new(engine, data.join("daemon.sock"), "admin".into()).unwrap());
     let srv =
         RemoteServer::bind_local_web("127.0.0.1:0".parse::<SocketAddr>().unwrap(), disp.clone())
@@ -224,7 +234,7 @@ async fn loopback_web_enforces_host_origin_csp_cookie_and_single_use_tokens() {
         "id": 10,
         "method": "initialize",
         "params": {
-            "protocol_version": 1,
+            "protocol_version": yunta_protocol::methods::PROTOCOL_VERSION,
             "client_name": "yunta-web",
             "client_version": "0.1.0",
             "surface": "web"
@@ -317,8 +327,18 @@ async fn on_demand_local_web_starts_on_token_create_and_closes_when_idle() {
     std::fs::create_dir_all(&person).unwrap();
 
     let forge = Arc::new(InMemoryForge::new());
-    let engine =
-        Arc::new(Engine::open(project, person, data.clone(), forge, fixed_clock(), true).unwrap());
+    let engine = Arc::new(
+        Engine::open(
+            project,
+            person,
+            data.clone(),
+            forge,
+            fixed_clock(),
+            true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
+        )
+        .unwrap(),
+    );
     let disp =
         Arc::new(Dispatcher::new(engine, data.join("daemon.sock"), "local-person".into()).unwrap());
     disp.attach_self(&disp);
@@ -490,8 +510,18 @@ async fn local_web_enforces_purpose_separation_csrf_headers_ws_masking_and_remot
     std::fs::create_dir_all(&person).unwrap();
 
     let forge = Arc::new(InMemoryForge::new());
-    let engine =
-        Arc::new(Engine::open(project, person, data.clone(), forge, fixed_clock(), true).unwrap());
+    let engine = Arc::new(
+        Engine::open(
+            project,
+            person,
+            data.clone(),
+            forge,
+            fixed_clock(),
+            true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
+        )
+        .unwrap(),
+    );
     let disp =
         Arc::new(Dispatcher::new(engine, data.join("daemon.sock"), "local-person".into()).unwrap());
     disp.attach_self(&disp);
@@ -953,8 +983,18 @@ async fn websocket_connection_tracks_single_active_client_and_releases_on_close(
     std::fs::create_dir_all(&person).unwrap();
 
     let forge = Arc::new(InMemoryForge::new());
-    let engine =
-        Arc::new(Engine::open(project, person, data.clone(), forge, fixed_clock(), true).unwrap());
+    let engine = Arc::new(
+        Engine::open(
+            project,
+            person,
+            data.clone(),
+            forge,
+            fixed_clock(),
+            true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
+        )
+        .unwrap(),
+    );
     let disp = Arc::new(Dispatcher::new(engine, data.join("daemon.sock"), "admin".into()).unwrap());
     let srv = RemoteServer::bind(
         "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
@@ -1010,7 +1050,7 @@ async fn websocket_connection_tracks_single_active_client_and_releases_on_close(
         "id": 1,
         "method": "initialize",
         "params": {
-            "protocol_version": 1,
+            "protocol_version": yunta_protocol::methods::PROTOCOL_VERSION,
             "client_name": "yunta-web",
             "client_version": "0.1.0",
             "surface": "web"
@@ -1064,8 +1104,18 @@ async fn gate_link_preserves_decision_path_and_query_params_with_split_csp() {
     setup_git_project(&project);
     std::fs::create_dir_all(&person).unwrap();
     let forge = Arc::new(InMemoryForge::new());
-    let engine =
-        Arc::new(Engine::open(project, person, data.clone(), forge, fixed_clock(), true).unwrap());
+    let engine = Arc::new(
+        Engine::open(
+            project,
+            person,
+            data.clone(),
+            forge,
+            fixed_clock(),
+            true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
+        )
+        .unwrap(),
+    );
     let disp = Arc::new(Dispatcher::new(engine, data.join("daemon.sock"), "admin".into()).unwrap());
     let srv = RemoteServer::bind(
         "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
@@ -1196,8 +1246,18 @@ async fn vite_assets_route_serves_immutable_files_and_blocks_traversal() {
     setup_git_project(&project);
     std::fs::create_dir_all(&person).unwrap();
     let forge = Arc::new(InMemoryForge::new());
-    let engine =
-        Arc::new(Engine::open(project, person, data.clone(), forge, fixed_clock(), true).unwrap());
+    let engine = Arc::new(
+        Engine::open(
+            project,
+            person,
+            data.clone(),
+            forge,
+            fixed_clock(),
+            true,
+            yunta_testkit::host::host_paths(dir.path().join("home")),
+        )
+        .unwrap(),
+    );
     let disp = Arc::new(Dispatcher::new(engine, data.join("daemon.sock"), "admin".into()).unwrap());
     let srv = RemoteServer::bind_with_web_dist(
         "127.0.0.1:0".parse().unwrap(),
@@ -1462,8 +1522,18 @@ async fn opened_places_cookie_sync_sets_no_store_and_enforces_origin_csrf() {
     std::fs::create_dir_all(&person).unwrap();
 
     let forge = Arc::new(InMemoryForge::new());
-    let engine =
-        Arc::new(Engine::open(project, person, data.clone(), forge, fixed_clock(), true).unwrap());
+    let engine = Arc::new(
+        Engine::open(
+            project,
+            person,
+            data.clone(),
+            forge,
+            fixed_clock(),
+            true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
+        )
+        .unwrap(),
+    );
     let disp = Arc::new(Dispatcher::new(engine, data.join("daemon.sock"), "admin".into()).unwrap());
     let srv =
         RemoteServer::bind_local_web("127.0.0.1:0".parse::<SocketAddr>().unwrap(), disp.clone())

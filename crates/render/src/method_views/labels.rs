@@ -3,7 +3,7 @@
 
 use surco_tokens::Tone;
 use yunta_domain::cluster::DeploymentOutcome;
-use yunta_domain::config::{AskPolicy, LoadsPolicy, ReadMode};
+use yunta_domain::config::{AskPolicy, ReadMode};
 use yunta_domain::ingestion::AdoptionLevel;
 use yunta_domain::initiative::{InitiativeStageStatus, InitiativeState};
 use yunta_domain::knowledge::{KnowledgeMode, KnowledgeSourceKind};
@@ -61,13 +61,6 @@ pub(super) fn ask_policy_label(ask: AskPolicy) -> &'static str {
     match ask {
         AskPolicy::WhenNeeded => "when_needed",
         AskPolicy::Always => "always",
-    }
-}
-
-pub(super) fn loads_policy_label(loads: LoadsPolicy) -> &'static str {
-    match loads {
-        LoadsPolicy::Run => "run",
-        LoadsPolicy::Person => "person",
     }
 }
 

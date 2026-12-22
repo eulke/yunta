@@ -5,54 +5,119 @@ use std::path::{Path, PathBuf};
 
 #[cfg(test)]
 use yunta_domain::config::KnownCli;
-use yunta_domain::config::{Config, ReadMode, KNOWN_CREDENTIAL_DIRS, KNOWN_CREDENTIAL_FILES};
-use yunta_domain::workflow::NetworkSpec;
-use yunta_providers::declaration::{
-    expand_home_path as expand_provider_home_path, ProviderDeclaration,
+use yunta_domain::config::{
+    Config, ReadMode, RunConfig, KNOWN_CREDENTIAL_DIRS, KNOWN_CREDENTIAL_FILES,
 };
+use yunta_domain::launch::NetworkCeilingIssue;
+use yunta_domain::launch::SecretIssue;
+use yunta_domain::workflow::NetworkSpec;
+use yunta_protocol::error::{ErrorCode, ProtocolError};
+use yunta_providers::declaration::ProviderDeclaration;
+use yunta_providers::launch::normalize_host;
+use yunta_sandbox::ca_bundle::CaBundle;
 use yunta_sandbox::confinement::{
-    CacheTemplates, Confinement, Network, ProxyEndpoint, ResourceLimits,
+    canonicalize_best_effort, is_safe_readable_override, CacheTemplates, Confinement, Network,
+    ProxyEndpoint, ResourceLimits,
 };
 use yunta_sandbox::env::{
     build_session_env, resolve_secret_source, write_session_git_config, SecretRedactor,
     SessionEnvSpec,
 };
+use yunta_sandbox::host_paths::HostPaths;
+use yunta_sandbox::process::ProcessMark;
 use yunta_sandbox::proxy::{EgressProxy, ProxyConfig};
 
-/// Default host PATH fallback when `PATH` is absent from the daemon environment.
-const FALLBACK_PATH_VAR: &str = "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin";
+use crate::refusal::LaunchFailure;
 
-/// Resolves declared secret names from `config.secrets` (never including `forge.token`).
+/// Resolves the secrets a launch declares from the live `secrets:` (never `forge.token`).
+///
+/// A name no trusted layer declares, or whose source gives no value, fails the launch: a run
+/// checks its secret names when it starts, but the host config is read again at every launch,
+/// so a name can disappear in between, and a process launched without a secret it declares fails
+/// later with an error that names nothing.
 pub fn resolve_declared_secrets(
     config: &Config,
+    host_paths: &HostPaths,
     names: &[yunta_domain::id::SecretName],
-) -> (BTreeMap<String, String>, SecretRedactor) {
-    resolve_declared_secrets_with_patterns(config, names, &[])
+) -> Result<BTreeMap<String, String>, SecretIssue> {
+    resolve_secret_pairs(
+        config,
+        host_paths,
+        names.iter().map(|name| (name.to_string(), name)),
+    )
 }
 
-/// Resolves declared secret names from `config.secrets` and attaches organization
-/// `redaction.patterns` regexes to the returned [`SecretRedactor`].
-pub fn resolve_declared_secrets_with_patterns(
+/// Resolves a provider's `secrets` (variable -> declared secret) into variable -> value.
+///
+/// Every one must resolve, as a launch's own secrets must: a provider launched without a secret
+/// its configuration names fails later with an error that names nothing, or with its login
+/// already withheld.
+pub fn resolve_provider_secrets(
     config: &Config,
-    names: &[yunta_domain::id::SecretName],
-    redaction_patterns: &[String],
-) -> (BTreeMap<String, String>, SecretRedactor) {
+    host_paths: &HostPaths,
+    secrets: &BTreeMap<String, yunta_domain::id::SecretName>,
+) -> Result<BTreeMap<String, String>, SecretIssue> {
+    resolve_secret_pairs(
+        config,
+        host_paths,
+        secrets.iter().map(|(var, name)| (var.clone(), name)),
+    )
+}
+
+/// Resolves each declared secret into the map under its key, failing on the first name no
+/// trusted layer declares or whose source gives no value.
+fn resolve_secret_pairs<'n>(
+    config: &Config,
+    host_paths: &HostPaths,
+    pairs: impl IntoIterator<Item = (String, &'n yunta_domain::id::SecretName)>,
+) -> Result<BTreeMap<String, String>, SecretIssue> {
     let mut resolved = BTreeMap::new();
-    for name in names {
-        if let Some(src) = config.secrets.get(name) {
-            if let Ok(val) = resolve_secret_source(src) {
-                resolved.insert(name.to_string(), val);
-            }
-        }
+    for (key, name) in pairs {
+        resolved.insert(key, resolve_secret(config, host_paths, name)?);
     }
-    let redactor = SecretRedactor::with_patterns(resolved.values().cloned(), redaction_patterns);
-    (resolved, redactor)
+    Ok(resolved)
+}
+
+/// The value of the declared secret `name` from the live `secrets:`, or the issue a launch is
+/// refused with when no trusted layer declares it or its source gives no value.
+fn resolve_secret(
+    config: &Config,
+    host_paths: &HostPaths,
+    name: &yunta_domain::id::SecretName,
+) -> Result<String, SecretIssue> {
+    let Some(src) = config.host.secrets.get(name) else {
+        return Err(SecretIssue::Undeclared { name: name.clone() });
+    };
+    resolve_secret_source(src, host_paths).map_err(|detail| SecretIssue::Unresolved {
+        name: name.clone(),
+        detail,
+    })
+}
+
+/// The issue a launch that resolves the secret `name` is refused with, as far as a check may
+/// find out, in the launch's own words. An `exec:` helper, and a `file:` that is a named pipe or
+/// a device, are read only by a launch, so a check reports nothing for them
+/// ([`yunta_sandbox::env::secret_source_failure`]).
+pub(crate) fn secret_launch_issue(
+    config: &Config,
+    host_paths: &HostPaths,
+    name: &yunta_domain::id::SecretName,
+) -> Option<SecretIssue> {
+    let Some(source) = config.host.secrets.get(name) else {
+        return Some(SecretIssue::Undeclared { name: name.clone() });
+    };
+    yunta_sandbox::env::secret_source_failure(source, host_paths).map(|detail| {
+        SecretIssue::Unresolved {
+            name: name.clone(),
+            detail,
+        }
+    })
 }
 
 /// Collects non-secret `env.pass` values from the daemon environment.
 fn collect_pass_vars(config: &Config) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
-    for var in &config.env_pass {
+    for var in &config.host.env_pass {
         if let Ok(val) = std::env::var(var) {
             out.insert(var.clone(), val);
         }
@@ -60,24 +125,9 @@ fn collect_pass_vars(config: &Config) -> BTreeMap<String, String> {
     out
 }
 
-/// Expands leading `~/` relative to the host's `$HOME`.
-pub fn expand_home_path(raw: &str, host_home: &Path) -> PathBuf {
-    let expanded = shellexpand::tilde_with_context(raw, || host_home.to_str());
-    if expanded.as_ref() != raw {
-        return PathBuf::from(expanded.as_ref());
-    }
-    if let Some(rest) = raw.strip_prefix("~/") {
-        host_home.join(rest)
-    } else if raw == "~" {
-        host_home.to_path_buf()
-    } else {
-        PathBuf::from(raw)
-    }
-}
-
 /// Returns the unconditional repository-relative protected path patterns (`.git`, `.yunta`,
 /// `AGENTS.md`, `CLAUDE.md`, and `permissions.paths.deny`) for non-exemptible contexts.
-pub(crate) fn unconditional_protected_patterns(config: &Config) -> Vec<String> {
+pub(crate) fn unconditional_protected_patterns(config: &RunConfig) -> Vec<String> {
     let mut patterns = hard_unconditional_protected_patterns(config);
     for p in &config.permissions.paths_deny {
         if !patterns.contains(p) {
@@ -90,7 +140,7 @@ pub(crate) fn unconditional_protected_patterns(config: &Config) -> Vec<String> {
 /// Returns strictly non-exemptible protected path patterns (`.git`, `.yunta`, `AGENTS.md`,
 /// `CLAUDE.md`, and organization-mandated `permissions.org_paths_deny`) that can never be
 /// waived by human `JudgeChange` approval or `allows_protected_proposal`.
-pub(crate) fn hard_unconditional_protected_patterns(config: &Config) -> Vec<String> {
+pub(crate) fn hard_unconditional_protected_patterns(config: &RunConfig) -> Vec<String> {
     let mut patterns = vec![
         ".git".to_string(),
         ".yunta".to_string(),
@@ -109,7 +159,7 @@ pub(crate) fn hard_unconditional_protected_patterns(config: &Config) -> Vec<Stri
 /// `permissions.paths_deny` excluding organization-mandated `org_paths_deny`) that remain
 /// protected by default and may be exempted only for exact paths explicitly approved via a
 /// human `JudgeChange` decision.
-pub(crate) fn exemptible_protected_patterns(config: &Config) -> Vec<String> {
+pub(crate) fn exemptible_protected_patterns(config: &RunConfig) -> Vec<String> {
     let mut patterns = config.judges.clone();
     for p in &config.permissions.paths_deny {
         if !config.permissions.org_paths_deny.contains(p) && !patterns.contains(p) {
@@ -136,7 +186,7 @@ fn insert_protected_path(out: &mut BTreeSet<PathBuf>, path: PathBuf) {
 /// organization-mandated `org_paths_deny`).
 pub(crate) fn expand_protected_paths_with_judges(
     tree: &Path,
-    config: &Config,
+    config: &RunConfig,
     approved_judge_paths: &BTreeSet<String>,
 ) -> Vec<PathBuf> {
     let mut out: BTreeSet<PathBuf> = BTreeSet::new();
@@ -243,13 +293,6 @@ pub(crate) fn expand_protected_paths_with_judges(
     out.into_iter().collect()
 }
 
-/// Resolves the host's `$HOME` directory.
-pub fn host_home_dir() -> PathBuf {
-    directories::BaseDirs::new()
-        .map(|dirs| dirs.home_dir().to_path_buf())
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
-}
-
 /// Expands repository-relative literal paths and glob patterns (`config.judges`,
 /// `permissions.paths.deny`) plus mandatory protected roots (`.git`, `.yunta`,
 /// `AGENTS.md`, `CLAUDE.md`) into concrete filesystem paths inside `tree` for OS confinement.
@@ -350,10 +393,11 @@ fn collect_matching_paths(root: &Path, globs: &globset::GlobSet, out: &mut BTree
 /// Resolves the `yunta` executable capable of serving `yunta sandbox-helper` and
 /// `yunta session-bridge`.
 ///
-/// Returns the current executable when it is `yunta`, or a sibling `yunta` binary
-/// in the same directory or parent Cargo profile directory (when invoked from a test
-/// binary under `target/<profile>/deps/`). Returns `None` when neither exists so Linux
-/// `bwrap` never invokes a test harness binary with `sandbox-helper` flags.
+/// Returns the current executable when it is `yunta`; from a test binary, the `yunta` binary
+/// beside it, or the one its Cargo profile directory holds when the test binary sits under
+/// `target/<profile>/build/<package>/<hash>/out/`, where Cargo puts every test binary and
+/// `cargo build --bin yunta` leaves `target/<profile>/yunta`. Returns `None` when neither exists
+/// so Linux `bwrap` never invokes a test harness binary with `sandbox-helper` flags.
 pub(crate) fn resolve_helper_binary() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     resolve_helper_binary_from(&exe)
@@ -364,21 +408,17 @@ fn resolve_helper_binary_from(exe: &Path) -> Option<PathBuf> {
         return Some(exe.to_path_buf());
     }
     let bin_name = format!("yunta{}", std::env::consts::EXE_SUFFIX);
-    if let Some(dir) = exe.parent() {
-        let direct = dir.join(&bin_name);
-        if direct.is_file() {
-            return Some(direct);
-        }
-        if dir.file_name().and_then(|s| s.to_str()) == Some("deps") {
-            if let Some(profile_dir) = dir.parent() {
-                let sibling = profile_dir.join(&bin_name);
-                if sibling.is_file() {
-                    return Some(sibling);
-                }
-            }
-        }
-    }
-    None
+    let dir = exe.parent()?;
+    let profile_dir = (dir.file_name() == Some(std::ffi::OsStr::new("out")))
+        .then(|| dir.ancestors().nth(3))
+        .flatten()
+        .filter(|build| build.file_name() == Some(std::ffi::OsStr::new("build")))
+        .and_then(Path::parent);
+    [Some(dir), profile_dir]
+        .into_iter()
+        .flatten()
+        .map(|candidate_dir| candidate_dir.join(&bin_name))
+        .find(|candidate| candidate.is_file())
 }
 
 fn is_yunta_executable(path: &Path) -> bool {
@@ -387,10 +427,32 @@ fn is_yunta_executable(path: &Path) -> bool {
         .is_some_and(|stem| stem == "yunta")
 }
 
-pub(crate) fn proxy_password() -> Result<String, yunta_protocol::error::ProtocolError> {
-    use yunta_protocol::error::{ErrorCode, ProtocolError};
+pub(crate) fn proxy_password() -> Result<String, ProtocolError> {
     yunta_sandbox::proxy::random_proxy_token()
         .map_err(|err| ProtocolError::new(ErrorCode::Internal, Some("proxy"), err))
+}
+
+/// Why a session's or command's egress proxy was not bound.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProxyBindError {
+    /// The organization's `network.ceiling` forbids what the launch would reach: an issue the
+    /// person repairs, which fails the step that launches.
+    Refused(NetworkCeilingIssue),
+    /// The proxy's listener could not be bound: the engine's own error.
+    Bind(String),
+}
+
+impl From<ProxyBindError> for LaunchFailure {
+    fn from(err: ProxyBindError) -> Self {
+        match err {
+            ProxyBindError::Refused(issue) => Self::Refused(issue.into()),
+            ProxyBindError::Bind(detail) => Self::Engine(ProtocolError::new(
+                ErrorCode::Internal,
+                Some("proxy"),
+                detail,
+            )),
+        }
+    }
 }
 
 /// Binds a live per-session [`EgressProxy`] (loopback TCP on macOS or when `external_sandbox`
@@ -407,7 +469,7 @@ pub async fn bind_session_proxy(
     config: &Config,
     mcp_hosts: &[String],
     external_sandbox: bool,
-) -> Result<Option<EgressProxy>, String> {
+) -> Result<Option<EgressProxy>, ProxyBindError> {
     bind_session_proxy_with_policy(
         session_dir,
         token,
@@ -421,14 +483,6 @@ pub async fn bind_session_proxy(
     .await
 }
 
-fn normalize_proxy_host(raw: &str) -> String {
-    raw.trim()
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .trim_end_matches('.')
-        .to_ascii_lowercase()
-}
-
 /// Binds a live per-session [`EgressProxy`] clamped by an optional [`yunta_domain::policy::OrgPolicy`].
 #[allow(clippy::too_many_arguments)]
 pub async fn bind_session_proxy_with_policy(
@@ -440,7 +494,7 @@ pub async fn bind_session_proxy_with_policy(
     mcp_hosts: &[String],
     external_sandbox: bool,
     policy: Option<&yunta_domain::policy::OrgPolicy>,
-) -> Result<Option<EgressProxy>, String> {
+) -> Result<Option<EgressProxy>, ProxyBindError> {
     bind_session_proxy_with_policy_and_extra_private(
         session_dir,
         token,
@@ -455,28 +509,34 @@ pub async fn bind_session_proxy_with_policy(
     .await
 }
 
-/// Resolved per-command secrets, optional live egress proxy, and secret redactor for a configured
-/// [`yunta_domain::config::CommandSpec`].
+/// Resolved per-command secrets, optional live egress proxy, the CA bundle a networked command
+/// stages, and secret redactor for a configured [`yunta_domain::config::CommandSpec`].
 pub(crate) struct CommandSpecRuntime {
     pub(crate) secrets: BTreeMap<String, String>,
     pub(crate) proxy: Option<EgressProxy>,
+    /// The system's roots alone unless the command reaches the network.
+    pub(crate) ca_bundle: CaBundle,
     pub(crate) redactor: SecretRedactor,
 }
 
 /// Resolves declared `CommandSpec.{network, secrets}` under active organization policy so
 /// closing judgment, live `check`, environment seed commands, and merge-queue rejudgment
-/// honor command-level egress allowlists and secret bindings identically to `command` nodes.
+/// honor command-level egress allowlists, corporate CA bundles, and secret bindings identically
+/// to `command` nodes. A secret with no value or a trust store that does not load refuses the
+/// launch with its issue; what else stops it is the engine's own error.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn prepare_command_spec_runtime(
     session_dir: &Path,
-    token: String,
+    tree: &Path,
+    project_root: &Path,
+    data_dir: &Path,
+    host_paths: &HostPaths,
     cmd_spec: Option<&yunta_domain::config::CommandSpec>,
     config: &Config,
-    live_upstream_proxy: Option<String>,
     external_sandbox: bool,
     policy: Option<&yunta_domain::policy::OrgPolicy>,
     mut existing_redaction_secrets: Vec<String>,
-) -> Result<CommandSpecRuntime, String> {
+) -> Result<CommandSpecRuntime, LaunchFailure> {
     let redaction_patterns = policy.map_or(&[][..], |p| p.redaction_patterns.as_slice());
     let Some(spec) = cmd_spec else {
         let redactor =
@@ -484,25 +544,28 @@ pub(crate) async fn prepare_command_spec_runtime(
         return Ok(CommandSpecRuntime {
             secrets: BTreeMap::new(),
             proxy: None,
+            ca_bundle: CaBundle::default(),
             redactor,
         });
     };
 
-    let (secrets, _) =
-        resolve_declared_secrets_with_patterns(config, &spec.secrets, redaction_patterns);
+    let secrets = resolve_declared_secrets(config, host_paths, &spec.secrets)
+        .map_err(|issue| LaunchFailure::Refused(issue.into()))?;
     existing_redaction_secrets.extend(secrets.values().cloned());
-    let redactor = SecretRedactor::with_patterns(existing_redaction_secrets, redaction_patterns);
 
-    let proxy = if spec.network.is_empty() {
-        None
+    let (proxy, ca_bundle) = if spec.network.is_empty() {
+        (None, CaBundle::default())
     } else {
-        tokio::fs::create_dir_all(session_dir)
-            .await
-            .map_err(|e| format!("cannot create command confinement dir: {e}"))?;
-        let mut proxy_config = config.clone();
-        if let Some(live_proxy) = live_upstream_proxy {
-            proxy_config.upstream_proxy = Some(live_proxy);
-        }
+        let ca_bundle =
+            crate::trust::load_ca_bundle(&config.host, host_paths, data_dir, &[project_root, tree])
+                .map_err(|issue| LaunchFailure::Refused(issue.into()))?;
+        tokio::fs::create_dir_all(session_dir).await.map_err(|e| {
+            ProtocolError::new(
+                ErrorCode::Internal,
+                Some("command_confinement"),
+                format!("cannot create command confinement dir: {e}"),
+            )
+        })?;
         let net_spec = if spec
             .network
             .iter()
@@ -512,34 +575,38 @@ pub(crate) async fn prepare_command_spec_runtime(
         } else {
             NetworkSpec::Hosts(spec.network.clone())
         };
-        bind_session_proxy_with_policy(
+        let proxy = bind_session_proxy_with_policy(
             session_dir,
-            token,
+            proxy_password()?,
             None,
             Some(&net_spec),
-            &proxy_config,
+            config,
             &[],
             external_sandbox,
             policy,
         )
-        .await?
+        .await?;
+        (proxy, ca_bundle)
     };
+    existing_redaction_secrets.extend(proxy.iter().flat_map(EgressProxy::redaction_values));
+    let redactor = SecretRedactor::with_patterns(existing_redaction_secrets, redaction_patterns);
 
     Ok(CommandSpecRuntime {
         secrets,
         proxy,
+        ca_bundle,
         redactor,
     })
 }
 
 /// Gateway-specific endpoint and host/port overrides forwarded into [`ProxyConfig`].
 #[derive(Debug)]
-pub struct SessionProxyGatewayExtras<'a> {
-    pub extra_private_endpoints: &'a [(String, u16)],
-    pub external_non_loopback_private_endpoints: &'a [(String, u16)],
-    pub extra_public_endpoints: &'a [(String, u16)],
-    pub extra_denied_hosts: &'a BTreeSet<String>,
-    pub denied_loopback_ports: &'a [u16],
+struct SessionProxyGatewayExtras<'a> {
+    extra_private_endpoints: &'a [(String, u16)],
+    external_non_loopback_private_endpoints: &'a [(String, u16)],
+    extra_public_endpoints: &'a [(String, u16)],
+    extra_denied_hosts: &'a BTreeSet<String>,
+    denied_loopback_ports: &'a [u16],
 }
 
 /// Binds a per-session egress proxy with optional exact `(host, port)` private endpoints
@@ -555,7 +622,7 @@ pub async fn bind_session_proxy_with_policy_and_extra_private(
     extra_private_endpoints: &[(String, u16)],
     external_sandbox: bool,
     policy: Option<&yunta_domain::policy::OrgPolicy>,
-) -> Result<Option<EgressProxy>, String> {
+) -> Result<Option<EgressProxy>, ProxyBindError> {
     let empty_denied = BTreeSet::new();
     bind_session_proxy_with_gateway_extras(
         session_dir,
@@ -580,7 +647,7 @@ pub async fn bind_session_proxy_with_policy_and_extra_private(
 /// Binds a per-session egress proxy with explicit public/private gateway endpoints,
 /// suppressed vendor hosts, and denied loopback ports.
 #[allow(clippy::too_many_arguments)]
-pub async fn bind_session_proxy_with_gateway_extras(
+async fn bind_session_proxy_with_gateway_extras(
     session_dir: &Path,
     token: String,
     declaration: Option<&ProviderDeclaration>,
@@ -590,7 +657,7 @@ pub async fn bind_session_proxy_with_gateway_extras(
     extras: &SessionProxyGatewayExtras<'_>,
     external_sandbox: bool,
     policy: Option<&yunta_domain::policy::OrgPolicy>,
-) -> Result<Option<EgressProxy>, String> {
+) -> Result<Option<EgressProxy>, ProxyBindError> {
     use yunta_domain::policy::NetworkCeiling;
 
     let mut allowed: BTreeSet<String> = BTreeSet::new();
@@ -605,14 +672,14 @@ pub async fn bind_session_proxy_with_gateway_extras(
 
     if let Some(pol) = policy {
         for h in &pol.network_hosts_deny {
-            let norm = normalize_proxy_host(h);
+            let norm = normalize_host(h);
             if !norm.is_empty() {
                 denied.insert(norm);
             }
         }
     }
     for h in extras.extra_denied_hosts {
-        let norm = normalize_proxy_host(h);
+        let norm = normalize_host(h);
         if !norm.is_empty() {
             denied.insert(norm);
         }
@@ -620,22 +687,19 @@ pub async fn bind_session_proxy_with_gateway_extras(
 
     if ceiling == NetworkCeiling::None {
         if !mcp_hosts.is_empty() {
-            return Err(
-                "MCP network hosts are forbidden under organization `network.ceiling: none`"
-                    .to_string(),
-            );
+            return Err(ProxyBindError::Refused(NetworkCeilingIssue::McpHosts));
         }
         if let Some(decl) = declaration {
             let builtin = crate::engine::builtin_hosts(decl.builtin);
             for h in &decl.hosts {
-                let norm = normalize_proxy_host(h);
+                let norm = normalize_host(h);
                 if norm.is_empty() {
                     continue;
                 }
                 if !builtin.contains(&norm) {
-                    return Err(format!(
-                        "provider host `{norm}` is forbidden under organization `network.ceiling: none`"
-                    ));
+                    return Err(ProxyBindError::Refused(NetworkCeilingIssue::ProviderHost {
+                        host: norm,
+                    }));
                 }
                 allowed.insert(norm);
             }
@@ -643,34 +707,34 @@ pub async fn bind_session_proxy_with_gateway_extras(
     } else {
         if let Some(decl) = declaration {
             for h in &decl.hosts {
-                let norm = normalize_proxy_host(h);
+                let norm = normalize_host(h);
                 if !norm.is_empty() {
                     allowed.insert(norm);
                 }
             }
         }
         for h in mcp_hosts {
-            let norm = normalize_proxy_host(h);
+            let norm = normalize_host(h);
             if !norm.is_empty() {
                 allowed.insert(norm);
             }
         }
     }
     for (h, port) in extras.extra_private_endpoints {
-        let norm = normalize_proxy_host(h);
+        let norm = normalize_host(h);
         if !norm.is_empty() {
             private_endpoints.insert((norm, *port));
         }
     }
     for (h, port) in extras.external_non_loopback_private_endpoints {
-        let norm = normalize_proxy_host(h);
+        let norm = normalize_host(h);
         if !norm.is_empty() {
             private_endpoints.insert((norm.clone(), *port));
             external_non_loopback_private_endpoints.insert((norm, *port));
         }
     }
     for (h, port) in extras.extra_public_endpoints {
-        let norm = normalize_proxy_host(h);
+        let norm = normalize_host(h);
         if !norm.is_empty() {
             allowed_public_endpoints.insert((norm, *port));
         }
@@ -685,16 +749,13 @@ pub async fn bind_session_proxy_with_gateway_extras(
             }
         }
         Some(NetworkSpec::Open) => {
-            if ceiling == NetworkCeiling::None {
-                return Err(
-                    "`network: open` is forbidden under organization `network.ceiling: none`"
-                        .to_string(),
-                );
+            if ceiling != NetworkCeiling::Open {
+                return Err(ProxyBindError::Refused(NetworkCeilingIssue::OpenNetwork));
             }
-            allow_open_public = ceiling == NetworkCeiling::Open;
+            allow_open_public = true;
             if declaration.is_some() {
-                for h in &config.network_hosts {
-                    let norm = normalize_proxy_host(h);
+                for h in &config.run.network_hosts {
+                    let norm = normalize_host(h);
                     if !norm.is_empty() {
                         allowed.insert(norm);
                     }
@@ -704,25 +765,22 @@ pub async fn bind_session_proxy_with_gateway_extras(
         Some(NetworkSpec::Hosts(extra)) => {
             if ceiling == NetworkCeiling::None {
                 if !extra.is_empty() {
-                    return Err(
-                        "extra network hosts are forbidden under organization `network.ceiling: none`"
-                            .to_string(),
-                    );
+                    return Err(ProxyBindError::Refused(NetworkCeilingIssue::ExtraHosts));
                 }
                 if declaration.is_none() && !has_extra_endpoints {
                     return Ok(None);
                 }
             } else {
                 if declaration.is_some() {
-                    for h in &config.network_hosts {
-                        let norm = normalize_proxy_host(h);
+                    for h in &config.run.network_hosts {
+                        let norm = normalize_host(h);
                         if !norm.is_empty() {
                             allowed.insert(norm);
                         }
                     }
                 }
                 for h in extra {
-                    let norm = normalize_proxy_host(h);
+                    let norm = normalize_host(h);
                     if !norm.is_empty() {
                         allowed.insert(norm);
                     }
@@ -732,8 +790,8 @@ pub async fn bind_session_proxy_with_gateway_extras(
         None => {
             if declaration.is_some() {
                 if ceiling != NetworkCeiling::None {
-                    for h in &config.network_hosts {
-                        let norm = normalize_proxy_host(h);
+                    for h in &config.run.network_hosts {
+                        let norm = normalize_host(h);
                         if !norm.is_empty() {
                             allowed.insert(norm);
                         }
@@ -780,7 +838,7 @@ pub async fn bind_session_proxy_with_gateway_extras(
         external_non_loopback_private_endpoints,
         allowed_public_endpoints,
         denied_loopback_ports,
-        upstream_proxy: config.upstream_proxy.clone(),
+        upstream_proxy: config.host.upstream_proxy.clone(),
         ..ProxyConfig::default()
     };
 
@@ -788,11 +846,11 @@ pub async fn bind_session_proxy_with_gateway_extras(
     let proxy = if external_sandbox {
         EgressProxy::bind_tcp(proxy_cfg)
             .await
-            .map_err(|e| format!("cannot bind loopback egress proxy: {e}"))?
+            .map_err(|e| ProxyBindError::Bind(format!("cannot bind loopback egress proxy: {e}")))?
     } else {
         EgressProxy::bind_unix(&session_dir.join("proxy.sock"), proxy_cfg)
             .await
-            .map_err(|e| format!("cannot bind unix egress proxy: {e}"))?
+            .map_err(|e| ProxyBindError::Bind(format!("cannot bind unix egress proxy: {e}")))?
     };
 
     #[cfg(not(target_os = "linux"))]
@@ -800,10 +858,132 @@ pub async fn bind_session_proxy_with_gateway_extras(
         let _unused = (session_dir, external_sandbox);
         EgressProxy::bind_tcp(proxy_cfg)
             .await
-            .map_err(|e| format!("cannot bind loopback egress proxy: {e}"))?
+            .map_err(|e| ProxyBindError::Bind(format!("cannot bind loopback egress proxy: {e}")))?
     };
 
     Ok(Some(proxy))
+}
+
+/// A provider launch's network on this machine: the proxy that opens what the launch value names
+/// for the provider, and a declared loopback gateway pinned into the box, which a bridge forwards
+/// under Bubblewrap. The caller closes the proxy and the bridges when its process ends.
+pub(crate) struct ProviderNetwork {
+    pub(crate) proxy: Option<EgressProxy>,
+    pub(crate) pinned_loopback: Vec<yunta_sandbox::confinement::PinnedLoopbackEndpoint>,
+    #[cfg(unix)]
+    pub(crate) loopback_bridges: Vec<yunta_sandbox::loopback_bridge::LoopbackBridge>,
+}
+
+impl ProviderNetwork {
+    pub(crate) async fn close(self) {
+        if let Some(proxy) = self.proxy {
+            proxy.close().await;
+        }
+        #[cfg(unix)]
+        for bridge in self.loopback_bridges {
+            bridge.close().await;
+        }
+    }
+}
+
+/// Binds the network of one launch from [`ResolvedNetwork::egress`]: the provider's hosts and
+/// the node's `network_spec` and MCP hosts through the proxy, the gateway by exact host and port
+/// in the reach class the value gives it, the public hosts a gateway replaces refused, and a
+/// declared loopback gateway pinned. A session, model discovery and `box.run --provider` bind it
+/// here, so none of them opens a gateway its own way.
+///
+/// [`ResolvedNetwork::egress`]: yunta_providers::launch::ResolvedNetwork::egress
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn bind_provider_network(
+    dir: &Path,
+    resolved: &yunta_providers::launch::ResolvedNetwork,
+    network_spec: Option<&NetworkSpec>,
+    config: &Config,
+    mcp_hosts: &[String],
+    external_sandbox: bool,
+    policy: Option<&yunta_domain::policy::OrgPolicy>,
+) -> Result<ProviderNetwork, LaunchFailure> {
+    use yunta_providers::launch::{EndpointReach, ResolvedProviderGateway};
+
+    let egress = resolved.egress();
+    let mut private: Vec<(String, u16)> = Vec::new();
+    let mut external_private: Vec<(String, u16)> = Vec::new();
+    let mut public: Vec<(String, u16)> = Vec::new();
+    if let Some(gateway) = &egress.gateway {
+        let endpoint = (gateway.host.clone(), gateway.port);
+        match gateway.reach {
+            EndpointReach::Loopback => private.push(endpoint),
+            EndpointReach::PrivateNetwork => external_private.push(endpoint),
+            EndpointReach::Public => public.push(endpoint),
+        }
+    }
+    let proxy = bind_session_proxy_with_gateway_extras(
+        dir,
+        proxy_password()?,
+        Some(&resolved.declaration),
+        network_spec,
+        config,
+        mcp_hosts,
+        &SessionProxyGatewayExtras {
+            extra_private_endpoints: &private,
+            external_non_loopback_private_endpoints: &external_private,
+            extra_public_endpoints: &public,
+            extra_denied_hosts: &egress.denied_hosts,
+            denied_loopback_ports: &egress.denied_loopback_ports,
+        },
+        external_sandbox,
+        policy,
+    )
+    .await?;
+    let mut network = ProviderNetwork {
+        proxy,
+        pinned_loopback: Vec::new(),
+        #[cfg(unix)]
+        loopback_bridges: Vec::new(),
+    };
+    let declared_loopback = matches!(
+        &resolved.gateway,
+        Some(ResolvedProviderGateway::Declared { url, .. }) if url.is_loopback
+    );
+    let Some(gateway) = egress.gateway.filter(|_| declared_loopback) else {
+        return Ok(network);
+    };
+    #[cfg(target_os = "linux")]
+    if !external_sandbox {
+        match yunta_sandbox::loopback_bridge::LoopbackBridge::bind(
+            dir,
+            gateway.port,
+            gateway.loopback_targets.clone(),
+            &egress.denied_loopback_ports,
+            None,
+        ) {
+            Ok(bridge) => {
+                network
+                    .pinned_loopback
+                    .push(yunta_sandbox::confinement::PinnedLoopbackEndpoint {
+                        port: gateway.port,
+                        socket_path: Some(bridge.socket_path().to_path_buf()),
+                    });
+                network.loopback_bridges.push(bridge);
+                return Ok(network);
+            }
+            Err(err) => {
+                network.close().await;
+                return Err(LaunchFailure::Engine(ProtocolError::new(
+                    ErrorCode::Internal,
+                    Some("gateway_bridge"),
+                    err.to_string(),
+                )));
+            }
+        }
+    }
+    network
+        .pinned_loopback
+        .push(yunta_sandbox::confinement::PinnedLoopbackEndpoint {
+            port: gateway.port,
+            socket_path: None,
+        });
+    Ok(network)
 }
 
 /// Parameters for building a confined command or delivery-judgment [`Confinement`].
@@ -812,7 +992,7 @@ pub struct CommandConfinementInput<'a> {
     pub project_root: &'a Path,
     pub data_dir: &'a Path,
     pub session_dir: &'a Path,
-    pub session_mark: &'a str,
+    pub process_mark: &'a ProcessMark,
     pub step_id: Option<&'a str>,
     pub writable_tree: bool,
     pub config: &'a Config,
@@ -820,6 +1000,8 @@ pub struct CommandConfinementInput<'a> {
     pub proxy: Option<&'a ProxyEndpoint>,
     pub external_sandbox: bool,
     pub helper_binary: Option<PathBuf>,
+    /// The daemon account: the box's `HOME` and `PATH`, and the home its read rules hide.
+    pub host_paths: &'a HostPaths,
 }
 
 /// Builds a full [`Confinement`] for a `command` node or `DeliveryJudge` evaluation,
@@ -827,27 +1009,21 @@ pub struct CommandConfinementInput<'a> {
 pub fn build_command_confinement(
     input: &CommandConfinementInput<'_>,
 ) -> Result<Confinement, std::io::Error> {
-    build_command_confinement_with_home(input, host_home_dir())
-}
-
-fn build_command_confinement_with_home(
-    input: &CommandConfinementInput<'_>,
-    host_home: PathBuf,
-) -> Result<Confinement, std::io::Error> {
+    let host_home = &input.host_paths.home;
     std::fs::create_dir_all(input.session_dir)?;
     let gitconfig = write_session_git_config(input.session_dir)?;
-    let path_var = std::env::var("PATH").unwrap_or_else(|_| FALLBACK_PATH_VAR.to_string());
+    let path_var = &input.host_paths.path_var;
     let user = std::env::var("USER").unwrap_or_else(|_| "yunta".to_string());
     let pass_vars = collect_pass_vars(input.config);
 
     let env = build_session_env(&SessionEnvSpec {
-        home: &host_home,
+        home: host_home,
         tmpdir: input.session_dir,
         git_config_global: &gitconfig,
-        path_var: &path_var,
+        path_var,
         user: &user,
         shell: "/bin/sh",
-        session_mark: input.session_mark,
+        process_mark: input.process_mark,
         step_id: input.step_id,
         pass_vars: &pass_vars,
         provider_env: &BTreeMap::new(),
@@ -860,11 +1036,12 @@ fn build_command_confinement_with_home(
         writable.push(input.tree.to_path_buf());
     }
 
-    let protected = expand_protected_paths_with_judges(input.tree, input.config, &BTreeSet::new());
+    let protected =
+        expand_protected_paths_with_judges(input.tree, &input.config.run, &BTreeSet::new());
 
     let (unreadable, mut readable) = build_read_boundaries(
         input.config,
-        &host_home,
+        input.host_paths,
         input.data_dir,
         input.project_root,
         input.tree,
@@ -898,15 +1075,16 @@ fn build_command_confinement_with_home(
         env_endpoints: Vec::new(),
         env,
         limits: ResourceLimits {
-            idle: Some(input.config.limits.session_idle),
-            wall: input.config.limits.session_wall,
-            memory: input.config.limits.session_memory,
-            processes: input.config.limits.session_processes,
+            idle: Some(input.config.run.limits.session_idle),
+            wall: input.config.run.limits.session_wall,
+            memory: input.config.run.limits.session_memory,
+            processes: input.config.run.limits.session_processes,
         },
         loopback_ipc: false,
         denied_loopback_ports: Vec::new(),
         pinned_loopback: Vec::new(),
         readonly_file_overlays: Vec::new(),
+        replaceable: Vec::new(),
         session_dir: Some(input.session_dir.to_path_buf()),
         cache_templates: Some(CacheTemplates::Command(
             input.data_dir.join("cache-templates"),
@@ -921,19 +1099,20 @@ fn build_command_confinement_with_home(
     })
 }
 
-/// Parameters for building a full live agent/task session [`Confinement`].
-pub struct SessionConfinementInput<'a> {
+/// What a session's box is built from before any provider is added to it: the tree, the
+/// session's own directories and sockets, the run's protected paths, the host's read rules, and
+/// the environment with the launch's secrets.
+pub struct SessionBoxInput<'a> {
     pub tree: &'a Path,
     pub project_root: &'a Path,
     pub data_dir: &'a Path,
     pub session_dir: &'a Path,
     pub knowledge_ro_dir: &'a Path,
-    pub session_mark: &'a str,
+    pub process_mark: &'a ProcessMark,
     pub step_id: Option<&'a str>,
     pub writable_tree: bool,
     pub approved_judge_paths: &'a BTreeSet<String>,
     pub spec_protected_files: &'a [PathBuf],
-    pub declaration: &'a ProviderDeclaration,
     pub config: &'a Config,
     pub provider_env: &'a BTreeMap<String, String>,
     pub secrets: &'a BTreeMap<String, String>,
@@ -941,38 +1120,28 @@ pub struct SessionConfinementInput<'a> {
     pub mcp_socket: Option<&'a Path>,
     pub external_sandbox: bool,
     pub helper_binary: Option<PathBuf>,
-    pub program_override: Option<&'a Path>,
-    /// When `false` (`loads: run`), hide provider personal config/skills/hooks (e.g. `~/.codex/config.toml`).
-    pub load_person_config: bool,
+    /// The daemon account: the session's `HOME` and `PATH`, and the home its read rules hide.
+    pub host_paths: &'a HostPaths,
 }
 
-/// Builds a complete [`Confinement`] for an agent or task session including provider
-/// `home`/`credentials`/`state`/`protected`, read-only `knowledge.md`, read-only `spec`
-/// files, and per-session tool + proxy sockets.
-pub fn build_session_confinement(
-    input: &SessionConfinementInput<'_>,
-) -> Result<Confinement, std::io::Error> {
-    build_session_confinement_with_home(input, host_home_dir())
-}
-
-fn build_session_confinement_with_home(
-    input: &SessionConfinementInput<'_>,
-    host_home: PathBuf,
-) -> Result<Confinement, std::io::Error> {
+/// Builds the box of a provider launch (a session, model discovery, the probe): everything but
+/// the provider, whose home, grants and credential [`yunta_providers::launch::derive_launch`]
+/// adds.
+pub fn build_session_box(input: &SessionBoxInput<'_>) -> Result<Confinement, std::io::Error> {
+    let host_paths = input.host_paths;
     std::fs::create_dir_all(input.session_dir)?;
     let gitconfig = write_session_git_config(input.session_dir)?;
-    let path_var = std::env::var("PATH").unwrap_or_else(|_| FALLBACK_PATH_VAR.to_string());
     let user = std::env::var("USER").unwrap_or_else(|_| "yunta".to_string());
     let pass_vars = collect_pass_vars(input.config);
 
     let env = build_session_env(&SessionEnvSpec {
-        home: &host_home,
+        home: &host_paths.home,
         tmpdir: input.session_dir,
         git_config_global: &gitconfig,
-        path_var: &path_var,
+        path_var: &host_paths.path_var,
         user: &user,
         shell: "/bin/sh",
-        session_mark: input.session_mark,
+        process_mark: input.process_mark,
         step_id: input.step_id,
         pass_vars: &pass_vars,
         provider_env: input.provider_env,
@@ -984,22 +1153,17 @@ fn build_session_confinement_with_home(
     if input.writable_tree {
         writable.push(input.tree.to_path_buf());
     }
-    for st in &input.declaration.state {
-        writable.push(expand_provider_home_path(&host_home, st));
-    }
 
-    let mut protected =
-        expand_protected_paths_with_judges(input.tree, input.config, input.approved_judge_paths);
-    for sp in input.spec_protected_files {
-        protected.push(sp.clone());
-    }
-    for prot in &input.declaration.protected {
-        protected.push(expand_provider_home_path(&host_home, prot));
-    }
+    let mut protected = expand_protected_paths_with_judges(
+        input.tree,
+        &input.config.run,
+        input.approved_judge_paths,
+    );
+    protected.extend(input.spec_protected_files.iter().cloned());
 
-    let (mut unreadable, mut readable) = build_read_boundaries(
+    let (unreadable, mut readable) = build_read_boundaries(
         input.config,
-        &host_home,
+        host_paths,
         input.data_dir,
         input.project_root,
         input.tree,
@@ -1008,68 +1172,8 @@ fn build_session_confinement_with_home(
     readable.push(input.session_dir.to_path_buf());
     readable.push(input.knowledge_ro_dir.to_path_buf());
     readable.push(input.project_root.join(".git"));
-
-    let explicit_read_denies: Vec<PathBuf> = input
-        .config
-        .permissions
-        .read_deny
-        .iter()
-        .map(|d| canonicalize_with_existing_ancestor(&expand_home_path(d, &host_home)))
-        .collect();
-    for p in input
-        .declaration
-        .readable
-        .iter()
-        .chain(input.declaration.state.iter())
-    {
-        let expanded = expand_provider_home_path(&host_home, p);
-        let canon_expanded = canonicalize_with_existing_ancestor(&expanded);
-        if !explicit_read_denies
-            .iter()
-            .any(|deny| canon_expanded.starts_with(deny))
-        {
-            // Provider-declared auth paths (such as `Library/Keychains` for macOS subscription
-            // login, already absent in key-through-gateway mode) supersede the default credential
-            // deny strictly for the provider that declared them unless explicitly read-denied.
-            unreadable.retain(|u| canonicalize_with_existing_ancestor(u) != canon_expanded);
-            readable.push(expanded);
-        }
-    }
-    // Under `loads: run` (`load_person_config == false`), hide personal config/skills/hooks
-    // inside provider state/readable directories via OS `unreadable` confinement.
-    if !input.load_person_config {
-        for path in input.declaration.personal_paths() {
-            unreadable.push(expand_provider_home_path(&host_home, path));
-        }
-    }
     if let Some(helper) = &input.helper_binary {
         readable.push(helper.clone());
-    }
-    let mut toolchain_denied: Vec<PathBuf> = vec![input.data_dir.to_path_buf()];
-    for deny in &input.config.permissions.read_deny {
-        toolchain_denied.push(expand_home_path(deny, &host_home));
-    }
-    if let Some(prog) = input.program_override {
-        if is_safe_readable_override(prog, &host_home, input.data_dir) {
-            readable.push(prog.to_path_buf());
-        }
-        push_safe_resolved_binary(
-            prog,
-            &path_var,
-            &host_home,
-            input.data_dir,
-            &toolchain_denied,
-            &mut readable,
-        );
-    } else if !input.declaration.binary.trim().is_empty() {
-        push_safe_resolved_binary(
-            Path::new(&input.declaration.binary),
-            &path_var,
-            &host_home,
-            input.data_dir,
-            &toolchain_denied,
-            &mut readable,
-        );
     }
 
     let mut sockets = Vec::new();
@@ -1089,6 +1193,7 @@ fn build_session_confinement_with_home(
     Ok(Confinement {
         tree: input.tree.to_path_buf(),
         writable,
+        replaceable: Vec::new(),
         protected,
         unreadable,
         readable,
@@ -1097,12 +1202,12 @@ fn build_session_confinement_with_home(
         env_endpoints: Vec::new(),
         env,
         limits: ResourceLimits {
-            idle: Some(input.config.limits.session_idle),
-            wall: input.config.limits.session_wall,
-            memory: input.config.limits.session_memory,
-            processes: input.config.limits.session_processes,
+            idle: Some(input.config.run.limits.session_idle),
+            wall: input.config.run.limits.session_wall,
+            memory: input.config.run.limits.session_memory,
+            processes: input.config.run.limits.session_processes,
         },
-        loopback_ipc: input.declaration.loopback_ipc,
+        loopback_ipc: false,
         denied_loopback_ports: Vec::new(),
         pinned_loopback: Vec::new(),
         readonly_file_overlays: Vec::new(),
@@ -1123,7 +1228,7 @@ fn build_session_confinement_with_home(
 /// Pre-creates declared `$HOME`-relative provider state directories under `host_home`
 /// before Linux `bwrap` launch so writable bind mounts exist on the host rather than
 /// vanishing into ephemeral `--tmpfs $HOME`. Refuses `..`, absolute paths, and symlink escapes.
-pub fn ensure_provider_state_dirs_under(host_home: &Path, declaration: &ProviderDeclaration) {
+pub fn ensure_provider_state_dirs(host_home: &Path, declaration: &ProviderDeclaration) {
     if !host_home.is_dir() {
         return;
     }
@@ -1136,12 +1241,6 @@ pub fn ensure_provider_state_dirs_under(host_home: &Path, declaration: &Provider
             let _ = std::fs::create_dir_all(&target);
         }
     }
-}
-
-/// Pre-creates declared provider state directories under the live host `$HOME`.
-pub fn ensure_provider_state_dirs(declaration: &ProviderDeclaration) {
-    let home = host_home_dir();
-    ensure_provider_state_dirs_under(&home, declaration);
 }
 
 /// Attaches provisioned ephemeral environment forwarder endpoints and their `YUNTA_ENV_*`
@@ -1160,101 +1259,14 @@ pub fn apply_env_endpoints(
     }
 }
 
-pub(crate) fn canonicalize_with_existing_ancestor(path: &Path) -> PathBuf {
-    if let Ok(canon) = std::fs::canonicalize(path) {
-        return canon;
-    }
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    let mut cur = path;
-    while let Some(parent) = cur.parent() {
-        if let Some(name) = cur.file_name() {
-            tail.push(name.to_os_string());
-        }
-        if let Ok(mut canon) = std::fs::canonicalize(parent) {
-            for seg in tail.into_iter().rev() {
-                canon.push(seg);
-            }
-            return canon;
-        }
-        cur = parent;
-    }
-    path.to_path_buf()
-}
-
-pub(crate) fn is_safe_readable_override(
-    candidate: &Path,
-    host_home: &Path,
-    data_dir: &Path,
-) -> bool {
-    if candidate
-        .to_string_lossy()
-        .chars()
-        .any(|c| matches!(c, '*' | '?' | '[' | ']' | '{' | '}'))
-    {
-        return false;
-    }
-    let canon_cand = canonicalize_with_existing_ancestor(candidate);
-    let canon_home = canonicalize_with_existing_ancestor(host_home);
-    let canon_data = canonicalize_with_existing_ancestor(data_dir);
-
-    // Reject `/`, `$HOME`, `data_dir`, and any ancestor of `$HOME` or `data_dir`.
-    if canon_cand == Path::new("/")
-        || canon_home.starts_with(&canon_cand)
-        || canon_data.starts_with(&canon_cand)
-        || canon_cand.starts_with(&canon_data)
-    {
-        return false;
-    }
-    // Reject any candidate equal to or inside well-known credential directories/files
-    // (including `~/.yunta`, `~/.cargo/credentials.toml`, and `~/Library/Keychains`).
-    // Enclosing trusted paths such as `~/.config` remain permitted because Seatbelt and bwrap
-    // re-apply nested `unreadable` entries (`~/.config/gh`, `~/.config/gcloud`) last.
-    for cred in KNOWN_CREDENTIAL_DIRS
-        .iter()
-        .copied()
-        .chain(KNOWN_CREDENTIAL_FILES.iter().copied())
-    {
-        let cred_path = canon_home.join(cred);
-        let canon_cred = canonicalize_with_existing_ancestor(&cred_path);
-        if canon_cand.starts_with(&canon_cred) {
-            return false;
-        }
-    }
-    true
-}
-
-fn push_safe_resolved_binary(
-    binary: &Path,
-    path_var: &str,
-    host_home: &Path,
-    data_dir: &Path,
-    toolchain_denied: &[PathBuf],
-    readable: &mut Vec<PathBuf>,
-) {
-    if let Some(resolved) =
-        yunta_providers::discovery::resolve_provider_binary(binary, path_var, host_home)
-    {
-        if is_safe_readable_override(&resolved.launch_path, host_home, data_dir) {
-            readable.push(resolved.launch_path.clone());
-        }
-        if is_safe_readable_override(&resolved.canonical_path, host_home, data_dir) {
-            readable.push(resolved.canonical_path.clone());
-        }
-        for dir in resolved.safe_readable_toolchain_dirs(host_home, toolchain_denied) {
-            if is_safe_readable_override(&dir, host_home, data_dir) {
-                readable.push(dir);
-            }
-        }
-    }
-}
-
 fn build_read_boundaries(
     config: &Config,
-    host_home: &Path,
+    host_paths: &HostPaths,
     data_dir: &Path,
     project_root: &Path,
     tree: &Path,
 ) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let host_home = host_paths.home.as_path();
     let mut unreadable = vec![data_dir.to_path_buf()];
     // Unconditionally keep well-known credential directories and files unreadable across every
     // ReadMode so `permissions.read.allow` can never expose `~/.ssh`, `~/.aws`, `~/.yunta`,
@@ -1267,33 +1279,33 @@ fn build_read_boundaries(
         unreadable.push(host_home.join(cred));
     }
     let mut readable = Vec::new();
-    let canon_home = canonicalize_with_existing_ancestor(host_home);
-    let canon_project_root = canonicalize_with_existing_ancestor(project_root);
-    let canon_tree = canonicalize_with_existing_ancestor(tree);
+    let canon_home = canonicalize_best_effort(host_home);
+    let canon_project_root = canonicalize_best_effort(project_root);
+    let canon_tree = canonicalize_best_effort(tree);
     let mask_project_root = !canon_project_root.starts_with(&canon_home)
         && !canon_project_root.starts_with(&canon_tree);
 
-    match config.permissions.read_mode {
+    match config.host.read.mode {
         ReadMode::PrivateHome => {
             unreadable.push(host_home.to_path_buf());
             if mask_project_root {
                 unreadable.push(project_root.to_path_buf());
             }
-            for allow in &config.permissions.read_allow {
+            for allow in &config.host.read.allow {
                 if !allow.split(['/', '\\']).any(|seg| seg == "..") {
-                    let expanded = expand_home_path(allow, host_home);
+                    let expanded = host_paths.expand_tilde(allow);
                     if is_safe_readable_override(&expanded, host_home, data_dir) {
                         readable.push(expanded);
                     }
                 }
             }
-            for deny in &config.permissions.read_deny {
-                unreadable.push(expand_home_path(deny, host_home));
+            for deny in &config.host.read.deny {
+                unreadable.push(host_paths.expand_tilde(deny));
             }
         }
         ReadMode::Open => {
-            for deny in &config.permissions.read_deny {
-                unreadable.push(expand_home_path(deny, host_home));
+            for deny in &config.host.read.deny {
+                unreadable.push(host_paths.expand_tilde(deny));
             }
         }
         ReadMode::Allowlist => {
@@ -1301,9 +1313,9 @@ fn build_read_boundaries(
             if mask_project_root {
                 unreadable.push(project_root.to_path_buf());
             }
-            for allow in &config.permissions.read_allow {
+            for allow in &config.host.read.allow {
                 if !allow.split(['/', '\\']).any(|seg| seg == "..") {
-                    let expanded = expand_home_path(allow, host_home);
+                    let expanded = host_paths.expand_tilde(allow);
                     if is_safe_readable_override(&expanded, host_home, data_dir) {
                         readable.push(expanded);
                     }
@@ -1311,7 +1323,7 @@ fn build_read_boundaries(
             }
             let canon_readable_exact: Vec<PathBuf> = readable
                 .iter()
-                .map(|r| canonicalize_with_existing_ancestor(r))
+                .map(|r| canonicalize_best_effort(r))
                 .collect();
             // In strict `allowlist` mode, mask non-system top-level user/data filesystem roots
             // outside `permissions.read.allow` (keeping runtime system dirs like `/usr`, `/bin`,
@@ -1322,7 +1334,7 @@ fn build_read_boundaries(
             ] {
                 let p = Path::new(root);
                 if p.exists() {
-                    let canon_p = canonicalize_with_existing_ancestor(p);
+                    let canon_p = canonicalize_best_effort(p);
                     if !canon_readable_exact.iter().any(|r| r == &canon_p)
                         && !unreadable.iter().any(|existing| existing == p)
                     {
@@ -1330,8 +1342,8 @@ fn build_read_boundaries(
                     }
                 }
             }
-            for deny in &config.permissions.read_deny {
-                unreadable.push(expand_home_path(deny, host_home));
+            for deny in &config.host.read.deny {
+                unreadable.push(host_paths.expand_tilde(deny));
             }
         }
     }
@@ -1342,12 +1354,211 @@ fn build_read_boundaries(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use yunta_domain::config::{ConfigScope, LoadsPolicy, ProviderConfig, SecretSource};
+    use yunta_domain::id::{ProviderId, SecretName};
+    use yunta_domain::launch::{ProviderIssue, SandboxBackend};
     use yunta_providers::declaration::builtin_declarations;
+    use yunta_providers::launch::{derive_launch, resolve_provider, LaunchSite, ResolvedProvider};
+    use yunta_providers::launch::{ProviderRequest, StateAccess};
+    use yunta_sandbox::confinement::ReplaceableFile;
+
+    /// What a local session asks for `provider` under `loads` in the box `input` describes.
+    fn launch_request<'a>(
+        input: &SessionBoxInput<'a>,
+        provider: &'a ProviderId,
+        loads: LoadsPolicy,
+    ) -> ProviderRequest<'a> {
+        ProviderRequest {
+            provider,
+            config: input.config,
+            loads,
+            state_access: StateAccess::ReadWrite,
+            host_paths: input.host_paths,
+            data_dir: input.data_dir,
+            backend: SandboxBackend::on_host(input.external_sandbox).expect("a sandbox backend"),
+            remote: false,
+            policy: None,
+            denied_loopback_ports: &[],
+            builtin_gateway: None,
+            ca_bundle: CaBundle::default(),
+        }
+    }
+
+    /// What `provider` resolves to for a local session under `loads`.
+    fn resolve_for(
+        input: &SessionBoxInput<'_>,
+        provider: &str,
+        loads: LoadsPolicy,
+    ) -> Result<ResolvedProvider, Vec<ProviderIssue>> {
+        let provider = ProviderId::parse(provider).unwrap();
+        resolve_provider(&launch_request(input, &provider, loads), None)
+    }
+
+    /// What a local session's launch of `provider` under `loads` confines: the box `input`
+    /// describes, with the home, grants and credential the launch value derives into it.
+    fn launch_confinement(
+        input: &SessionBoxInput<'_>,
+        provider: &str,
+        loads: LoadsPolicy,
+    ) -> Confinement {
+        let resolved = resolve_for(input, provider, loads)
+            .unwrap_or_else(|issues| panic!("`{provider}` resolves: {issues:?}"));
+        let session_box = build_session_box(input).expect("session box");
+        derive_launch(
+            &resolved,
+            LaunchSite {
+                confinement: session_box,
+                conversation_dir: input.session_dir,
+                run_token: None,
+            },
+        )
+        .expect("the launch derives")
+        .confinement
+    }
+
+    fn cli_provider(cli: KnownCli) -> ProviderConfig {
+        ProviderConfig {
+            cli: Some(cli),
+            acp: Vec::new(),
+            command: Vec::new(),
+            hosts: Vec::new(),
+            env: BTreeMap::new(),
+            secrets: BTreeMap::new(),
+            gateway: None,
+            loads: None,
+            source_scope: Some(ConfigScope::Person),
+        }
+    }
+
+    /// `config` with `provider` declared, its credential the secret `CORP_KEY` in `variable`.
+    fn with_credential_secret(config: &Config, provider: KnownCli, variable: &str) -> Config {
+        let mut config = config.clone();
+        let secret = SecretName::parse("CORP_KEY").unwrap();
+        config
+            .host
+            .secrets
+            .insert(secret.clone(), SecretSource::Env("CORP_KEY".to_string()));
+        let mut pcfg = cli_provider(provider);
+        pcfg.secrets.insert(variable.to_string(), secret);
+        config
+            .host
+            .providers
+            .insert(ProviderId::parse(provider.profile().id).unwrap(), pcfg);
+        config
+    }
+
+    /// The status line the launch's egress proxy answers a `CONNECT` to `target` with.
+    async fn connect_status(proxy: &ProxyEndpoint, target: &str) -> String {
+        use base64::Engine as _;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (ProxyEndpoint::LoopbackTcp { token, .. } | ProxyEndpoint::UnixSocket { token, .. }) =
+            proxy;
+        let auth = base64::engine::general_purpose::STANDARD.encode(format!("yunta:{token}"));
+        let request = format!(
+            "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\nProxy-Authorization: Basic {auth}\r\n\r\n"
+        );
+        let mut buf = [0u8; 256];
+        let read = match proxy {
+            ProxyEndpoint::LoopbackTcp { port, .. } => {
+                let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", *port))
+                    .await
+                    .expect("connect proxy");
+                stream.write_all(request.as_bytes()).await.expect("write");
+                stream.read(&mut buf).await.expect("read")
+            }
+            #[cfg(unix)]
+            ProxyEndpoint::UnixSocket { socket_path, .. } => {
+                let mut stream = tokio::net::UnixStream::connect(socket_path)
+                    .await
+                    .expect("connect proxy");
+                stream.write_all(request.as_bytes()).await.expect("write");
+                stream.read(&mut buf).await.expect("read")
+            }
+            #[cfg(not(unix))]
+            ProxyEndpoint::UnixSocket { .. } => 0,
+        };
+        let response = String::from_utf8_lossy(&buf[..read]).into_owned();
+        response.lines().next().unwrap_or_default().to_string()
+    }
+
+    /// A gateway on the private network is the one private host the launch's proxy admits for
+    /// every launch that binds it (a session, model discovery, the probe, `box.run --provider`),
+    /// while the CLI's public hosts stay denied.
+    #[tokio::test]
+    async fn the_launch_proxy_admits_a_private_network_gateway_and_denies_the_cli_public_hosts() {
+        use yunta_domain::config::{GatewayAccess, GatewayUrl, ProviderGateway};
+        let td = tempfile::tempdir().expect("tempdir");
+        let host_paths = yunta_testkit::host::host_paths(td.path().join("home"));
+        let (tree, data, sess, kb) = (
+            td.path().join("tree"),
+            td.path().join("data"),
+            td.path().join("sess"),
+            td.path().join("ro"),
+        );
+        for dir in [&tree, &data, &sess, &kb] {
+            std::fs::create_dir_all(dir).expect("dir");
+        }
+        let mut cfg = with_credential_secret(&Config::default(), KnownCli::Codex, "OPENAI_API_KEY");
+        let codex = ProviderId::parse("codex").unwrap();
+        cfg.host
+            .providers
+            .get_mut(&codex)
+            .expect("codex declared")
+            .gateway = Some(ProviderGateway {
+            url: GatewayUrl::Literal("https://ai-gateway.corp.invalid:8443/api".to_string()),
+            access: GatewayAccess::Private,
+            base_url_env: None,
+        });
+        let empty = BTreeSet::new();
+        let (no_env, no_secrets) = (BTreeMap::new(), BTreeMap::new());
+        let input = SessionBoxInput {
+            tree: &tree,
+            project_root: &tree,
+            data_dir: &data,
+            session_dir: &sess,
+            knowledge_ro_dir: &kb,
+            process_mark: &ProcessMark::new(&data, "private-gateway"),
+            step_id: None,
+            writable_tree: false,
+            approved_judge_paths: &empty,
+            spec_protected_files: &[],
+            config: &cfg,
+            provider_env: &no_env,
+            secrets: &no_secrets,
+            proxy: None,
+            mcp_socket: None,
+            external_sandbox: false,
+            helper_binary: None,
+            host_paths: &host_paths,
+        };
+        let resolved = resolve_for(&input, "codex", LoadsPolicy::Run).expect("codex resolves");
+        let network = bind_provider_network(
+            &sess,
+            &resolved.network(),
+            Some(&NetworkSpec::None),
+            &cfg,
+            &[],
+            false,
+            None,
+        )
+        .await
+        .unwrap_or_else(|_| panic!("the launch's network binds"));
+        let proxy = network.proxy.as_ref().expect("a proxy").endpoint().clone();
+
+        // Admitted past the policy, so only the unresolvable name fails it upstream.
+        let gateway = connect_status(&proxy, "ai-gateway.corp.invalid:8443").await;
+        assert!(!gateway.contains("403"), "{gateway}");
+        assert!(gateway.starts_with("HTTP/1.1 "), "{gateway}");
+        let vendor = connect_status(&proxy, "api.openai.com:443").await;
+        assert!(vendor.starts_with("HTTP/1.1 403"), "{vendor}");
+        network.close().await;
+    }
 
     #[test]
     fn provider_declaration_paths_expand_under_host_home() {
-        let host_home = host_home_dir();
         let td = tempfile::tempdir().expect("tempdir");
+        let host_paths = yunta_testkit::host::host_paths(td.path().join("home"));
+        let host_home = host_paths.home.clone();
         let tree = td.path().join("tree");
         let data = td.path().join("data");
         let sess = td.path().join("sess");
@@ -1357,10 +1568,13 @@ mod tests {
         std::fs::create_dir_all(&kb).expect("kb");
 
         let mut cfg = Config::default();
-        cfg.judges.push("judge.sh".to_string());
-        cfg.judges.push("tests/golden/**".to_string());
-        cfg.judges.push(".github/**".to_string());
-        cfg.permissions.paths_deny.push("secrets.env".to_string());
+        cfg.run.judges.push("judge.sh".to_string());
+        cfg.run.judges.push("tests/golden/**".to_string());
+        cfg.run.judges.push(".github/**".to_string());
+        cfg.run
+            .permissions
+            .paths_deny
+            .push("secrets.env".to_string());
         std::fs::create_dir_all(tree.join("tests/golden")).expect("golden");
         std::fs::write(tree.join("tests/golden/a.snap"), "a").expect("a.snap");
         std::fs::write(tree.join("tests/golden/b.snap"), "b").expect("b.snap");
@@ -1369,29 +1583,30 @@ mod tests {
 
         let empty_approved = BTreeSet::new();
         for decl in builtin_declarations() {
-            let conf = build_session_confinement(&SessionConfinementInput {
-                tree: &tree,
-                project_root: &tree,
-                data_dir: &data,
-                session_dir: &sess,
-                knowledge_ro_dir: &kb,
-                session_mark: "test-mark",
-                step_id: Some("node@1"),
-                writable_tree: true,
-                approved_judge_paths: &empty_approved,
-                spec_protected_files: &[],
-                declaration: &decl,
-                config: &cfg,
-                provider_env: &BTreeMap::new(),
-                secrets: &BTreeMap::new(),
-                proxy: None,
-                mcp_socket: None,
-                external_sandbox: false,
-                helper_binary: None,
-                program_override: None,
-                load_person_config: false,
-            })
-            .expect("build confinement");
+            let conf = launch_confinement(
+                &SessionBoxInput {
+                    tree: &tree,
+                    project_root: &tree,
+                    data_dir: &data,
+                    session_dir: &sess,
+                    knowledge_ro_dir: &kb,
+                    process_mark: &ProcessMark::new(&data, "test-mark"),
+                    step_id: Some("node@1"),
+                    writable_tree: true,
+                    approved_judge_paths: &empty_approved,
+                    spec_protected_files: &[],
+                    config: &cfg,
+                    provider_env: &BTreeMap::new(),
+                    secrets: &BTreeMap::new(),
+                    proxy: None,
+                    mcp_socket: None,
+                    external_sandbox: false,
+                    helper_binary: None,
+                    host_paths: &host_paths,
+                },
+                &decl.id,
+                LoadsPolicy::Person,
+            );
 
             for st in &decl.state {
                 let expected = host_home.join(st);
@@ -1435,21 +1650,19 @@ mod tests {
         // Scoped JudgeChange approval lifts ONLY the approved judge files (`judge.sh` and
         // `tests/golden/a.snap`) while keeping unapproved sibling files (`tests/golden/b.snap`),
         // unrelated judge globs (`.github`), `.git`, `.yunta`, and `paths_deny` protected.
-        let decl = ProviderDeclaration::from(KnownCli::Codex);
         let partial_approved =
             BTreeSet::from(["judge.sh".to_string(), "tests/golden/a.snap".to_string()]);
-        let approved = build_session_confinement(&SessionConfinementInput {
+        let approved = build_session_box(&SessionBoxInput {
             tree: &tree,
             project_root: &tree,
             data_dir: &data,
             session_dir: &sess,
             knowledge_ro_dir: &kb,
-            session_mark: "test-mark-approved",
+            process_mark: &ProcessMark::new(&data, "test-mark-approved"),
             step_id: Some("node@2"),
             writable_tree: true,
             approved_judge_paths: &partial_approved,
             spec_protected_files: &[],
-            declaration: &decl,
             config: &cfg,
             provider_env: &BTreeMap::new(),
             secrets: &BTreeMap::new(),
@@ -1457,8 +1670,7 @@ mod tests {
             mcp_socket: None,
             external_sandbox: false,
             helper_binary: None,
-            program_override: None,
-            load_person_config: false,
+            host_paths: &host_paths,
         })
         .expect("build approved confinement");
         assert!(!approved.protected.contains(&tree.join("judge.sh")));
@@ -1482,18 +1694,17 @@ mod tests {
         std::fs::create_dir_all(tree.join(".github/scripts")).expect("scripts");
         std::fs::write(tree.join(".github/scripts/check.sh"), "#!/bin/sh\n").expect("check.sh");
         let nested_approved = BTreeSet::from([".github/workflows/ci.yml".to_string()]);
-        let nested_conf = build_session_confinement(&SessionConfinementInput {
+        let nested_conf = build_session_box(&SessionBoxInput {
             tree: &tree,
             project_root: &tree,
             data_dir: &data,
             session_dir: &sess,
             knowledge_ro_dir: &kb,
-            session_mark: "test-mark-nested",
+            process_mark: &ProcessMark::new(&data, "test-mark-nested"),
             step_id: Some("node@3"),
             writable_tree: true,
             approved_judge_paths: &nested_approved,
             spec_protected_files: &[],
-            declaration: &decl,
             config: &cfg,
             provider_env: &BTreeMap::new(),
             secrets: &BTreeMap::new(),
@@ -1501,8 +1712,7 @@ mod tests {
             mcp_socket: None,
             external_sandbox: false,
             helper_binary: None,
-            program_override: None,
-            load_person_config: false,
+            host_paths: &host_paths,
         })
         .expect("build nested approved confinement");
         assert!(!nested_conf.protected.contains(&tree.join(".github")));
@@ -1519,8 +1729,9 @@ mod tests {
             .protected
             .contains(&tree.join(".github/scripts")));
 
-        let uncond = unconditional_protected_patterns(&cfg);
-        let broker_protected = expand_protected_paths_with_judges(&tree, &cfg, &nested_approved);
+        let uncond = unconditional_protected_patterns(&cfg.run);
+        let broker_protected =
+            expand_protected_paths_with_judges(&tree, &cfg.run, &nested_approved);
         let approved_vec: Vec<String> = nested_approved.iter().cloned().collect();
         let broker = yunta_providers::port::DefaultPolicyBroker::new(
             tree.clone(),
@@ -1529,7 +1740,7 @@ mod tests {
             true,
         )
         .and_then(|b| b.with_protected_patterns(&uncond))
-        .and_then(|b| b.with_judge_patterns(&cfg.judges, &approved_vec))
+        .and_then(|b| b.with_judge_patterns(&cfg.run.judges, &approved_vec))
         .expect("broker");
         use yunta_providers::port::{PermissionDecision, PolicyBroker};
         assert!(matches!(
@@ -1548,8 +1759,9 @@ mod tests {
 
     #[tokio::test]
     async fn proxy_blocks_imds_and_loopback_and_codex_hides_person_config_under_loads_run() {
-        let host_home = host_home_dir();
         let td = tempfile::tempdir().expect("tempdir");
+        let host_paths = yunta_testkit::host::host_paths(td.path().join("home"));
+        let host_home = host_paths.home.clone();
         let tree = td.path().join("tree");
         let data = td.path().join("data");
         let sess = td.path().join("sess");
@@ -1559,108 +1771,61 @@ mod tests {
         std::fs::create_dir_all(&sess).expect("sess");
         std::fs::create_dir_all(&kb).expect("kb");
 
-        // 1. Codex `load_person_config == false` hides `~/.codex/{config.toml,skills,hooks.json,packages}`
-        // in `unreadable`; `load_person_config == true` keeps them readable.
-        // Also verifies `build_read_boundaries` drops `..` traversal entries in `read_allow`.
+        // 1. The box drops a `read.allow` entry that climbs with `..` and keeps a plain one; under
+        //    `loads: run` an agent's personal skills are unreadable, and under `loads: person`
+        //    Codex keeps reading its own config.
         let mut cfg = Config::default();
-        cfg.permissions
-            .read_allow
-            .push("~/.cargo/../.ssh".to_string());
-        cfg.permissions
-            .read_allow
-            .push("~/.cargo/registry".to_string());
-        let decl = ProviderDeclaration::from(KnownCli::Codex);
+        cfg.host.read.allow.push("~/.cargo/../.ssh".to_string());
+        cfg.host.read.allow.push("~/.cargo/registry".to_string());
         let empty = BTreeSet::new();
-
-        let conf_run = build_session_confinement(&SessionConfinementInput {
+        let (no_env, no_secrets) = (BTreeMap::new(), BTreeMap::new());
+        let input = SessionBoxInput {
             tree: &tree,
             project_root: &tree,
             data_dir: &data,
             session_dir: &sess,
             knowledge_ro_dir: &kb,
-            session_mark: "codex-run",
+            process_mark: &ProcessMark::new(&data, "loads-test"),
             step_id: Some("node@1"),
             writable_tree: true,
             approved_judge_paths: &empty,
             spec_protected_files: &[],
-            declaration: &decl,
             config: &cfg,
-            provider_env: &BTreeMap::new(),
-            secrets: &BTreeMap::new(),
+            provider_env: &no_env,
+            secrets: &no_secrets,
             proxy: None,
             mcp_socket: None,
             external_sandbox: false,
             helper_binary: None,
-            program_override: None,
-            load_person_config: false,
-        })
-        .expect("conf_run");
-        assert!(conf_run
-            .unreadable
-            .contains(&host_home.join(".codex/config.toml")));
-        assert!(conf_run
-            .unreadable
-            .contains(&host_home.join(".codex/skills")));
-        assert!(conf_run
+            host_paths: &host_paths,
+        };
+        let session_box = build_session_box(&input).expect("session box");
+        assert!(session_box
             .readable
             .contains(&host_home.join(".cargo/registry")));
-        assert!(!conf_run
+        assert!(!session_box
             .readable
             .iter()
             .any(|p| p.to_string_lossy().contains("..")));
 
-        let conf_person = build_session_confinement(&SessionConfinementInput {
-            tree: &tree,
-            project_root: &tree,
-            data_dir: &data,
-            session_dir: &sess,
-            knowledge_ro_dir: &kb,
-            session_mark: "codex-person",
-            step_id: Some("node@2"),
-            writable_tree: true,
-            approved_judge_paths: &empty,
-            spec_protected_files: &[],
-            declaration: &decl,
-            config: &cfg,
-            provider_env: &BTreeMap::new(),
-            secrets: &BTreeMap::new(),
-            proxy: None,
-            mcp_socket: None,
-            external_sandbox: false,
-            helper_binary: None,
-            program_override: None,
-            load_person_config: true,
-        })
-        .expect("conf_person");
+        // A launch refuses the climbing entry instead of dropping it.
+        assert_eq!(
+            resolve_for(&input, "codex", LoadsPolicy::Person).err(),
+            Some(vec![ProviderIssue::ReadAllowUnsafe {
+                entry: "~/.cargo/../.ssh".to_string()
+            }])
+        );
+        let plain_cfg = Config::default();
+        let input = SessionBoxInput {
+            config: &plain_cfg,
+            ..input
+        };
+        let conf_person = launch_confinement(&input, "codex", LoadsPolicy::Person);
         assert!(!conf_person
             .unreadable
             .contains(&host_home.join(".codex/config.toml")));
 
-        // Antigravity under `loads: run` also hides `~/.gemini/antigravity-cli/skills`.
-        let agy_decl = ProviderDeclaration::from(KnownCli::Antigravity);
-        let conf_agy_run = build_session_confinement(&SessionConfinementInput {
-            tree: &tree,
-            project_root: &tree,
-            data_dir: &data,
-            session_dir: &sess,
-            knowledge_ro_dir: &kb,
-            session_mark: "agy-run",
-            step_id: Some("node@3"),
-            writable_tree: true,
-            approved_judge_paths: &empty,
-            spec_protected_files: &[],
-            declaration: &agy_decl,
-            config: &cfg,
-            provider_env: &BTreeMap::new(),
-            secrets: &BTreeMap::new(),
-            proxy: None,
-            mcp_socket: None,
-            external_sandbox: false,
-            helper_binary: None,
-            program_override: None,
-            load_person_config: false,
-        })
-        .expect("conf_agy_run");
+        let conf_agy_run = launch_confinement(&input, "antigravity", LoadsPolicy::Run);
         assert!(conf_agy_run
             .unreadable
             .contains(&host_home.join(".gemini/antigravity-cli/skills")));
@@ -1668,7 +1833,9 @@ mod tests {
         // 2. Workflow `network: ["169.254.169.254", "metadata.google.internal", "127.0.0.1"]`
         // MUST NEVER auto-promote into `private_hosts`; proxy must reject CONNECT with 403,
         // and a command node (`declaration: None`) must NOT inherit `config.network_hosts`.
-        cfg.network_hosts.push("config-only.example".to_string());
+        cfg.run
+            .network_hosts
+            .push("config-only.example".to_string());
         let spec = NetworkSpec::Hosts(vec![
             "169.254.169.254".to_string(),
             "metadata.google.internal".to_string(),
@@ -1768,11 +1935,13 @@ mod tests {
         assert!(is_yunta_executable(Path::new("/usr/local/bin/yunta")));
         assert!(is_yunta_executable(Path::new("C:/bin/yunta.exe")));
         assert!(!is_yunta_executable(Path::new(
-            "/tmp/target/debug/deps/real_exec_loop-0123456789abcdef"
+            "/tmp/target/debug/build/yunta-engine/0123456789abcdef/out/real_exec_loop-0123456789abcdef"
         )));
-        let empty_deps = td.path().join("fake-target/debug/deps");
-        std::fs::create_dir_all(&empty_deps).expect("create deps");
-        let fake_test_exe = empty_deps.join("real_exec_loop-deadbeef");
+        let test_out = td
+            .path()
+            .join("fake-target/debug/build/yunta-engine/deadbeef/out");
+        std::fs::create_dir_all(&test_out).expect("create test binary directory");
+        let fake_test_exe = test_out.join("real_exec_loop-deadbeef");
         assert_eq!(resolve_helper_binary_from(&fake_test_exe), None);
         let sibling_yunta = td.path().join(format!(
             "fake-target/debug/yunta{}",
@@ -1802,13 +1971,13 @@ mod tests {
     #[test]
     fn expand_protected_paths_with_judges_preserves_directory_markers_when_exemptions_active() {
         let td = tempfile::tempdir().unwrap();
-        let cfg = Config {
+        let cfg = RunConfig {
             judges: vec![
                 "acceptance/**".to_string(),
                 "specs/".to_string(),
                 "tests/approved.rs".to_string(),
             ],
-            ..Config::default()
+            ..RunConfig::default()
         };
         let mut approved = BTreeSet::new();
         approved.insert("tests/approved.rs".to_string());
@@ -1839,9 +2008,9 @@ mod tests {
             "expand_protected_paths must preserve trailing slash over bare path: {direct:?}"
         );
         let mut cfg_dup = Config::default();
-        cfg_dup.permissions.paths_deny = vec!["docs".to_string()];
-        cfg_dup.judges = vec!["docs/**".to_string()];
-        let merged = expand_protected_paths_with_judges(td.path(), &cfg_dup, &BTreeSet::new());
+        cfg_dup.run.permissions.paths_deny = vec!["docs".to_string()];
+        cfg_dup.run.judges = vec!["docs/**".to_string()];
+        let merged = expand_protected_paths_with_judges(td.path(), &cfg_dup.run, &BTreeSet::new());
         assert!(
             merged
                 .iter()
@@ -1852,7 +2021,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn session_confinement_suppresses_toolchain_grants_under_explicit_read_deny() {
+    fn a_read_deny_over_a_toolchain_path_stops_the_launch_instead_of_dropping_the_grant() {
         use std::os::unix::fs::PermissionsExt as _;
 
         let td = tempfile::tempdir().unwrap();
@@ -1874,91 +2043,76 @@ mod tests {
         std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::write(mise_cfg_dir.join("config.toml"), "").unwrap();
 
-        let decl = ProviderDeclaration::from(KnownCli::Codex);
+        let host_paths = yunta_testkit::host::host_paths(fake_home.clone());
         let empty = BTreeSet::new();
         let empty_env = BTreeMap::new();
         let empty_secrets = BTreeMap::new();
-        let build_for = |cfg: &Config| {
-            build_session_confinement_with_home(
-                &SessionConfinementInput {
-                    tree: &tree,
-                    project_root: &tree,
-                    data_dir: &data,
-                    session_dir: &sess,
-                    knowledge_ro_dir: &kb,
-                    session_mark: "mise-deny-test",
-                    step_id: Some("node@1"),
-                    config: cfg,
-                    declaration: &decl,
-                    program_override: Some(&shim),
-                    provider_env: &empty_env,
-                    secrets: &empty_secrets,
-                    approved_judge_paths: &empty,
-                    spec_protected_files: &[],
-                    writable_tree: false,
-                    load_person_config: true,
-                    proxy: None,
-                    mcp_socket: None,
-                    external_sandbox: false,
-                    helper_binary: None,
-                },
-                fake_home.clone(),
-            )
-            .expect("build confinement")
+        let with_shim = |deny: &[&str]| {
+            let mut cfg = Config::default();
+            let mut pcfg = cli_provider(KnownCli::Codex);
+            pcfg.command = vec![shim.to_string_lossy().into_owned()];
+            cfg.host
+                .providers
+                .insert(ProviderId::parse("codex").unwrap(), pcfg);
+            cfg.host
+                .read
+                .deny
+                .extend(deny.iter().map(|entry| (*entry).to_string()));
+            cfg
+        };
+        let launch_with = |cfg: &Config| -> Result<Confinement, Vec<ProviderIssue>> {
+            let input = SessionBoxInput {
+                tree: &tree,
+                project_root: &tree,
+                data_dir: &data,
+                session_dir: &sess,
+                knowledge_ro_dir: &kb,
+                process_mark: &ProcessMark::new(&data, "mise-deny-test"),
+                step_id: Some("node@1"),
+                config: cfg,
+                provider_env: &empty_env,
+                secrets: &empty_secrets,
+                approved_judge_paths: &empty,
+                spec_protected_files: &[],
+                writable_tree: false,
+                proxy: None,
+                mcp_socket: None,
+                external_sandbox: false,
+                helper_binary: None,
+                host_paths: &host_paths,
+            };
+            resolve_for(&input, "codex", LoadsPolicy::Person)?;
+            Ok(launch_confinement(&input, "codex", LoadsPolicy::Person))
         };
 
-        // Baseline without `read_deny`: mise config.toml and .tool-versions ARE granted.
-        let cfg_allow = Config::default();
-        let conf_allow = build_for(&cfg_allow);
-        assert!(
-            conf_allow
-                .readable
-                .iter()
-                .any(|p| p.ends_with(".config/mise/config.toml")),
-            "baseline mise session must grant ~/.config/mise/config.toml: {:?}",
-            conf_allow.readable
-        );
-        assert!(
-            conf_allow
-                .readable
-                .iter()
-                .any(|p| p.ends_with(".tool-versions")),
-            "baseline mise session must grant ~/.tool-versions: {:?}",
-            conf_allow.readable
-        );
+        // Without a deny rule, the shim's mise config and `.tool-versions` are granted.
+        let cfg_allow = with_shim(&[]);
+        let conf_allow = launch_with(&cfg_allow).expect("the shim resolves");
+        for granted in [
+            ".local/share/mise/shims",
+            ".config/mise/config.toml",
+            ".tool-versions",
+        ] {
+            assert!(
+                conf_allow.readable.iter().any(|p| p.ends_with(granted)),
+                "a mise session must grant ~/{granted}: {:?}",
+                conf_allow.readable
+            );
+        }
 
-        // With `read_deny: ["~/.config", "~/.tool-versions"]`: both denied paths are suppressed
-        // from `readable` while `~/.local/share/mise/shims` remains granted.
-        let mut cfg_deny = Config::default();
-        cfg_deny.permissions.read_deny.push("~/.config".to_string());
-        cfg_deny
-            .permissions
-            .read_deny
-            .push("~/.tool-versions".to_string());
-        let conf_deny = build_for(&cfg_deny);
+        // A deny rule over either path stops the launch and names the path it hides.
+        let cfg_deny = with_shim(&["~/.config", "~/.tool-versions"]);
+        let issues = launch_with(&cfg_deny).expect_err("a hidden toolchain path stops the launch");
+        let hidden: Vec<&str> = issues
+            .iter()
+            .filter_map(|issue| match issue {
+                ProviderIssue::ReadDenyHides { path, .. } => Some(path.as_str()),
+                _ => None,
+            })
+            .collect();
         assert!(
-            conf_deny
-                .readable
-                .iter()
-                .any(|p| p.ends_with(".local/share/mise/shims")),
-            "allowed mise shims must stay granted: {:?}",
-            conf_deny.readable
-        );
-        assert!(
-            !conf_deny
-                .readable
-                .iter()
-                .any(|p| p.ends_with(".config/mise/config.toml")),
-            "explicit read_deny ~/.config must suppress ~/.config/mise/config.toml: {:?}",
-            conf_deny.readable
-        );
-        assert!(
-            !conf_deny
-                .readable
-                .iter()
-                .any(|p| p.ends_with(".tool-versions")),
-            "explicit read_deny ~/.tool-versions must suppress ~/.tool-versions: {:?}",
-            conf_deny.readable
+            hidden.contains(&"~/.config/mise/config.toml") && hidden.contains(&"~/.tool-versions"),
+            "{issues:?}"
         );
     }
 
@@ -1978,8 +2132,8 @@ mod tests {
 
         for mode in [ReadMode::Open, ReadMode::PrivateHome, ReadMode::Allowlist] {
             let mut cfg = Config::default();
-            cfg.permissions.read_mode = mode;
-            cfg.permissions.read_allow = vec![
+            cfg.host.read.mode = mode;
+            cfg.host.read.allow = vec![
                 "/".to_string(),
                 "~".to_string(),
                 "~/.ssh".to_string(),
@@ -1992,8 +2146,13 @@ mod tests {
                 "~/.config".to_string(),
                 "~/.cargo".to_string(),
             ];
-            let (unreadable, readable) =
-                build_read_boundaries(&cfg, &home, &data, &project, &project.join("worktree"));
+            let (unreadable, readable) = build_read_boundaries(
+                &cfg,
+                &yunta_testkit::host::host_paths(home.clone()),
+                &data,
+                &project,
+                &project.join("worktree"),
+            );
             assert!(unreadable.contains(&home.join(".ssh")));
             assert!(unreadable.contains(&home.join(".yunta")));
             assert!(unreadable.contains(&home.join(".config/gh")));
@@ -2040,49 +2199,43 @@ mod tests {
         std::fs::write(&cargo_creds, "token = 'secret'").unwrap();
         std::fs::write(yunta_dir.join("config.yaml"), "secret: true\n").unwrap();
 
-        let decl = ProviderDeclaration::from(KnownCli::Codex);
         let empty = BTreeSet::new();
         let empty_env = BTreeMap::new();
         let empty_secrets = BTreeMap::new();
 
         for mode in [ReadMode::PrivateHome, ReadMode::Open, ReadMode::Allowlist] {
             let mut cfg = Config::default();
-            cfg.permissions.read_mode = mode;
-            cfg.permissions.read_allow = vec!["~/.cargo".to_string()];
+            cfg.host.read.mode = mode;
+            cfg.host.read.allow = vec!["~/.cargo".to_string()];
 
-            let conf = build_session_confinement_with_home(
-                &SessionConfinementInput {
-                    tree: &tree,
-                    project_root: &repo,
-                    data_dir: &data_dir,
-                    session_dir: &session,
-                    knowledge_ro_dir: &knowledge_ro,
-                    session_mark: "default-layout-test",
-                    step_id: Some("node@1"),
-                    config: &cfg,
-                    declaration: &decl,
-                    program_override: None,
-                    provider_env: &empty_env,
-                    secrets: &empty_secrets,
-                    approved_judge_paths: &empty,
-                    spec_protected_files: &[],
-                    writable_tree: true,
-                    load_person_config: false,
-                    proxy: None,
-                    mcp_socket: None,
-                    external_sandbox: false,
-                    helper_binary: None,
-                },
-                fake_home.clone(),
-            )
-            .expect("build session confinement");
+            let conf = build_session_box(&SessionBoxInput {
+                tree: &tree,
+                project_root: &repo,
+                data_dir: &data_dir,
+                session_dir: &session,
+                knowledge_ro_dir: &knowledge_ro,
+                process_mark: &ProcessMark::new(&data_dir, "default-layout-test"),
+                step_id: Some("node@1"),
+                config: &cfg,
+                provider_env: &empty_env,
+                secrets: &empty_secrets,
+                approved_judge_paths: &empty,
+                spec_protected_files: &[],
+                writable_tree: true,
+                proxy: None,
+                mcp_socket: None,
+                external_sandbox: false,
+                helper_binary: None,
+                host_paths: &yunta_testkit::host::host_paths(fake_home.clone()),
+            })
+            .expect("build session box");
 
-            let canon_yunta = canonicalize_with_existing_ancestor(&yunta_dir);
-            let canon_data = canonicalize_with_existing_ancestor(&data_dir);
-            let canon_tree = canonicalize_with_existing_ancestor(&tree);
-            let canon_session = canonicalize_with_existing_ancestor(&session);
-            let canon_ro = canonicalize_with_existing_ancestor(&knowledge_ro);
-            let canon_creds = canonicalize_with_existing_ancestor(&cargo_creds);
+            let canon_yunta = canonicalize_best_effort(&yunta_dir);
+            let canon_data = canonicalize_best_effort(&data_dir);
+            let canon_tree = canonicalize_best_effort(&tree);
+            let canon_session = canonicalize_best_effort(&session);
+            let canon_ro = canonicalize_best_effort(&knowledge_ro);
+            let canon_creds = canonicalize_best_effort(&cargo_creds);
 
             // 1. macOS Seatbelt profile ordering: worktree, session_dir, and knowledge_ro MUST
             //    be allowed AFTER `~/.yunta` and `~/.yunta/data` denies in every ReadMode.
@@ -2129,7 +2282,7 @@ mod tests {
                 allow_ro > deny_yunta && allow_ro > deny_data,
                 "mode={mode:?}: knowledge dir must stay readable after .yunta/data denies"
             );
-            let canon_cargo = canonicalize_with_existing_ancestor(&cargo_dir);
+            let canon_cargo = canonicalize_best_effort(&cargo_dir);
             let deny_creds = profile
                 .rfind(&format!(
                     "(deny file-read-data (subpath \"{}\"))",
@@ -2234,29 +2387,27 @@ mod tests {
         std::fs::create_dir_all(&external_repo).unwrap();
 
         let empty_secrets = BTreeMap::new();
-        let canon_repo = canonicalize_with_existing_ancestor(&external_repo);
+        let canon_repo = canonicalize_best_effort(&external_repo);
 
         for mode in [ReadMode::PrivateHome, ReadMode::Allowlist] {
             let mut cfg = Config::default();
-            cfg.permissions.read_mode = mode;
+            cfg.host.read.mode = mode;
 
-            let conf = build_command_confinement_with_home(
-                &CommandConfinementInput {
-                    tree: &external_repo,
-                    project_root: &external_repo,
-                    data_dir: &data_dir,
-                    session_dir: &session,
-                    session_mark: "box-run-ext",
-                    step_id: Some("box@1"),
-                    writable_tree: false,
-                    config: &cfg,
-                    secrets: &empty_secrets,
-                    proxy: None,
-                    external_sandbox: false,
-                    helper_binary: None,
-                },
-                fake_home.clone(),
-            )
+            let conf = build_command_confinement(&CommandConfinementInput {
+                tree: &external_repo,
+                project_root: &external_repo,
+                data_dir: &data_dir,
+                session_dir: &session,
+                process_mark: &ProcessMark::new(&data_dir, "box-run-ext"),
+                step_id: Some("box@1"),
+                writable_tree: false,
+                config: &cfg,
+                secrets: &empty_secrets,
+                proxy: None,
+                external_sandbox: false,
+                helper_binary: None,
+                host_paths: &yunta_testkit::host::host_paths(fake_home.clone()),
+            })
             .expect("build command confinement");
 
             let profile = yunta_sandbox::seatbelt::render_profile(&conf);
@@ -2299,7 +2450,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn keychains_confinement_respects_provider_declaration_gateway_stripping_and_read_deny() {
+    fn the_keychain_opens_only_to_a_cli_whose_credential_is_its_login() {
         let td = tempfile::tempdir().unwrap();
         let fake_home = td.path().join("home");
         let data_dir = fake_home.join(".yunta/data");
@@ -2313,8 +2464,11 @@ mod tests {
         std::fs::create_dir_all(&knowledge_ro).unwrap();
         std::fs::create_dir_all(repo.join(".git")).unwrap();
         std::fs::create_dir_all(&keychains).unwrap();
+        let host_paths = yunta_testkit::host::host_paths(fake_home.clone());
+        let agent = fake_home.join(".local/bin/corp-agent");
+        std::fs::copy(fake_home.join(".local/bin/claude"), &agent).unwrap();
 
-        let canon_kc = canonicalize_with_existing_ancestor(&keychains);
+        let canon_kc = canonicalize_best_effort(&keychains);
         let deny_rule = format!("(deny file-read-data (subpath \"{}\"))", canon_kc.display());
         let allow_rule = format!(
             "(allow file-read-data (subpath \"{}\"))",
@@ -2322,83 +2476,108 @@ mod tests {
         );
         let empty = BTreeSet::new();
         let empty_env = BTreeMap::new();
-        let empty_secrets = BTreeMap::new();
-
-        let render_for = |cfg: &Config, decl: &ProviderDeclaration| {
-            let conf = build_session_confinement_with_home(
-                &SessionConfinementInput {
-                    tree: &tree,
-                    project_root: &repo,
-                    data_dir: &data_dir,
-                    session_dir: &session,
-                    knowledge_ro_dir: &knowledge_ro,
-                    session_mark: "keychains-test",
-                    step_id: Some("node@1"),
-                    config: cfg,
-                    declaration: decl,
-                    program_override: None,
-                    provider_env: &empty_env,
-                    secrets: &empty_secrets,
-                    approved_judge_paths: &empty,
-                    spec_protected_files: &[],
-                    writable_tree: false,
-                    load_person_config: false,
-                    proxy: None,
-                    mcp_socket: None,
-                    external_sandbox: false,
-                    helper_binary: None,
-                },
-                fake_home.clone(),
-            )
-            .expect("build session confinement");
-            yunta_sandbox::seatbelt::render_profile(&conf)
+        let credential = BTreeMap::from([
+            ("ANTHROPIC_API_KEY".to_string(), "corp-key".to_string()),
+            ("OPENAI_API_KEY".to_string(), "corp-key".to_string()),
+        ]);
+        let profile_for = |cfg: &Config,
+                           secrets: &BTreeMap<String, String>,
+                           provider: &str|
+         -> Result<String, Vec<ProviderIssue>> {
+            let input = SessionBoxInput {
+                tree: &tree,
+                project_root: &repo,
+                data_dir: &data_dir,
+                session_dir: &session,
+                knowledge_ro_dir: &knowledge_ro,
+                process_mark: &ProcessMark::new(&data_dir, "keychains-test"),
+                step_id: Some("node@1"),
+                config: cfg,
+                provider_env: &empty_env,
+                secrets,
+                approved_judge_paths: &empty,
+                spec_protected_files: &[],
+                writable_tree: false,
+                proxy: None,
+                mcp_socket: None,
+                external_sandbox: false,
+                helper_binary: None,
+                host_paths: &host_paths,
+            };
+            resolve_for(&input, provider, LoadsPolicy::Run)?;
+            let conf = launch_confinement(&input, provider, LoadsPolicy::Run);
+            Ok(yunta_sandbox::seatbelt::render_profile(&conf))
         };
+        let render_for = |cfg: &Config, secrets: &BTreeMap<String, String>, provider: &str| {
+            profile_for(cfg, secrets, provider)
+                .unwrap_or_else(|issues| panic!("`{provider}` resolves: {issues:?}"))
+        };
+        let no_secrets = BTreeMap::new();
 
-        // 1. Provider explicitly declaring `Library/Keychains` (non-gateway subscription login):
-        //    allowed and NOT re-denied last.
-        let mut kc_decl = ProviderDeclaration::from(KnownCli::Claude);
-        if !kc_decl.readable.iter().any(|p| p == "Library/Keychains") {
-            kc_decl.readable.push("Library/Keychains".to_string());
+        // 1. Claude on its login: the catalog grants the Keychain on macOS, and nothing denies it
+        //    again after that grant. Elsewhere the catalog grants no Keychain.
+        let prof_login = render_for(&Config::default(), &no_secrets, "claude");
+        if cfg!(target_os = "macos") {
+            let allow_pos = prof_login
+                .rfind(&allow_rule)
+                .expect("a CLI on its login reads the Keychain");
+            assert!(
+                !prof_login[allow_pos..].contains(&deny_rule),
+                "Keychains must not be re-denied after the grant:\n{prof_login}"
+            );
+        } else {
+            assert!(prof_login.contains(&deny_rule) && !prof_login.contains(&allow_rule));
         }
-        let prof_sub = render_for(&Config::default(), &kc_decl);
-        let allow_pos = prof_sub
-            .rfind(&allow_rule)
-            .expect("declaring provider must allow Keychains");
-        assert!(
-            !prof_sub[allow_pos..].contains(&deny_rule),
-            "Keychains must not be re-denied after provider allow:\n{prof_sub}"
-        );
 
-        // 2. Explicit `permissions.read.deny: ["~/Library/Keychains"]` overrides provider declaration.
+        // 2. `permissions.read.deny: ["~/Library/Keychains"]` stops a CLI that needs it, and
+        //    keeps it denied for one that does not.
         let mut cfg_deny = Config::default();
         cfg_deny
-            .permissions
-            .read_deny
+            .host
+            .read
+            .deny
             .push("~/Library/Keychains".to_string());
-        let prof_deny = render_for(&cfg_deny, &kc_decl);
-        assert!(
-            prof_deny.contains(&deny_rule) && !prof_deny.contains(&allow_rule),
-            "explicit read.deny must keep Keychains denied even for declaring provider:\n{prof_deny}"
-        );
+        if cfg!(target_os = "macos") {
+            let issues = profile_for(&cfg_deny, &no_secrets, "claude")
+                .expect_err("a denied Keychain stops a CLI on its login");
+            assert!(
+                issues.iter().any(|issue| matches!(
+                    issue,
+                    ProviderIssue::ReadDenyHides { path, .. } if path == "~/Library/Keychains"
+                )),
+                "{issues:?}"
+            );
+        } else {
+            let prof_deny = render_for(&cfg_deny, &no_secrets, "claude");
+            assert!(prof_deny.contains(&deny_rule) && !prof_deny.contains(&allow_rule));
+        }
 
-        // 3. Gateway-stripped declarations (both Claude and Codex) and non-Keychain providers
-        //    keep Keychains strictly denied even in Open mode.
-        let mut gw_claude = kc_decl.clone();
-        gw_claude.readable.retain(|p| p != "Library/Keychains");
-        let mut gw_codex = ProviderDeclaration::from(KnownCli::Codex);
-        gw_codex.readable.retain(|p| p != "Library/Keychains");
-        let mut non_kc_provider = ProviderDeclaration::from(KnownCli::Antigravity);
-        non_kc_provider
-            .readable
-            .retain(|p| p != "Library/Keychains");
+        // 3. A credential that is not the login (Claude's or Codex's API key) and an agent the
+        //    catalog does not name keep the Keychain denied, even under `ReadMode::Open`.
         let mut cfg_open = Config::default();
-        cfg_open.permissions.read_mode = ReadMode::Open;
-        for (label, decl) in [
-            ("gateway-claude", &gw_claude),
-            ("gateway-codex", &gw_codex),
-            ("non-keychain-provider", &non_kc_provider),
+        cfg_open.host.read.mode = ReadMode::Open;
+        let mut cfg_agent = cfg_open.clone();
+        let mut agent_pcfg = cli_provider(KnownCli::Claude);
+        agent_pcfg.cli = None;
+        agent_pcfg.acp = vec![agent.to_string_lossy().into_owned()];
+        cfg_agent
+            .host
+            .providers
+            .insert(ProviderId::parse("corp").unwrap(), agent_pcfg);
+        for (label, cfg, provider) in [
+            (
+                "claude with an API key",
+                with_credential_secret(&cfg_open, KnownCli::Claude, "ANTHROPIC_API_KEY"),
+                "claude",
+            ),
+            (
+                "codex with an API key",
+                with_credential_secret(&cfg_open, KnownCli::Codex, "OPENAI_API_KEY"),
+                "codex",
+            ),
+            ("an agent the catalog does not name", cfg_agent, "corp"),
         ] {
-            let prof = render_for(&cfg_open, decl);
+            let prof = render_for(&cfg, &credential, provider);
             assert!(
                 prof.contains(&deny_rule) && !prof.contains(&allow_rule),
                 "{label} must keep Keychains denied even under ReadMode::Open:\n{prof}"
@@ -2415,23 +2594,98 @@ mod tests {
         std::fs::create_dir_all(&outside).unwrap();
 
         let decl = ProviderDeclaration::from(KnownCli::Claude);
-        ensure_provider_state_dirs_under(&fake_home, &decl);
+        ensure_provider_state_dirs(&fake_home, &decl);
         assert!(fake_home.join(".claude/projects").is_dir());
         assert!(fake_home.join(".claude/debug").is_dir());
         assert!(fake_home.join(".claude/todos").is_dir());
         assert!(fake_home.join(".claude/session-env").is_dir());
-        assert!(!fake_home.join(".claude.json.tmp.*").exists());
+        assert!(!fake_home.join(".claude.json").exists());
 
         #[cfg(unix)]
         {
             let linked_home = td.path().join("linked-home");
             std::fs::create_dir_all(&linked_home).unwrap();
             std::os::unix::fs::symlink(&outside, linked_home.join(".claude")).unwrap();
-            ensure_provider_state_dirs_under(&linked_home, &decl);
+            ensure_provider_state_dirs(&linked_home, &decl);
             assert!(
                 !outside.join("debug").exists(),
                 "precreate_state_dirs must refuse symlink escape out of host_home"
             );
+        }
+    }
+
+    #[test]
+    fn claude_json_is_replaceable_where_the_backend_renames_and_writable_on_bubblewrap() {
+        let td = tempfile::tempdir().unwrap();
+        let home = td.path().join("home");
+        let tree = td.path().join("tree");
+        let data = td.path().join("data");
+        let session = td.path().join("sess");
+        let knowledge = td.path().join("ro");
+        for dir in [&home, &tree, &data, &knowledge] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let cfg = Config::default();
+        let host_paths = yunta_testkit::host::host_paths(home.clone());
+        let (empty_approved, empty_env, empty_secrets) =
+            (BTreeSet::new(), BTreeMap::new(), BTreeMap::new());
+        let build = |external_sandbox: bool| {
+            launch_confinement(
+                &SessionBoxInput {
+                    tree: &tree,
+                    project_root: &tree,
+                    data_dir: &data,
+                    session_dir: &session,
+                    knowledge_ro_dir: &knowledge,
+                    process_mark: &ProcessMark::new(&data, "replaceable-test"),
+                    step_id: Some("node@1"),
+                    writable_tree: true,
+                    approved_judge_paths: &empty_approved,
+                    spec_protected_files: &[],
+                    config: &cfg,
+                    provider_env: &empty_env,
+                    secrets: &empty_secrets,
+                    proxy: None,
+                    mcp_socket: None,
+                    external_sandbox,
+                    helper_binary: None,
+                    host_paths: &host_paths,
+                },
+                "claude",
+                LoadsPolicy::Run,
+            )
+        };
+        let target = home.join(".claude.json");
+        let replaceable = ReplaceableFile {
+            target: target.clone(),
+            temporary: home.join(".claude.json.tmp.*"),
+        };
+
+        // An outer VM or container confines nothing per file, so the rename always lands.
+        let external = build(true);
+        assert_eq!(external.replaceable, vec![replaceable.clone()]);
+        assert!(!external.writable.contains(&target));
+        assert!(
+            yunta_sandbox::confinement::wrap_command(&external, Path::new("/bin/true"), &[])
+                .is_ok(),
+            "the catalog's temporary glob must sit beside its target"
+        );
+
+        let native = build(false);
+        assert!(
+            native
+                .writable
+                .iter()
+                .chain(&native.readable)
+                .all(|p| !p.to_string_lossy().contains('*')),
+            "no wildcard may reach a writable or readable path"
+        );
+        if cfg!(target_os = "linux") {
+            assert!(native.replaceable.is_empty());
+            assert!(native.writable.contains(&target));
+        } else {
+            assert_eq!(native.replaceable, vec![replaceable]);
+            assert!(!native.writable.contains(&target));
         }
     }
 
@@ -2447,8 +2701,8 @@ mod tests {
         std::fs::write(tree.join("proj-guarded/app.yaml"), "v: 1\n").unwrap();
 
         let mut cfg = Config::default();
-        cfg.permissions.org_paths_deny = vec!["org-locked/**".to_string()];
-        cfg.permissions.paths_deny =
+        cfg.run.permissions.org_paths_deny = vec!["org-locked/**".to_string()];
+        cfg.run.permissions.paths_deny =
             vec!["org-locked/**".to_string(), "proj-guarded/**".to_string()];
 
         let approved: BTreeSet<String> = [
@@ -2460,7 +2714,7 @@ mod tests {
         .collect();
 
         let tree = std::fs::canonicalize(&tree).unwrap();
-        let protected = expand_protected_paths_with_judges(&tree, &cfg, &approved);
+        let protected = expand_protected_paths_with_judges(&tree, &cfg.run, &approved);
         assert!(
             protected.iter().any(|p| p == &tree.join(".yunta")),
             ".yunta must stay unconditionally protected despite approval: {protected:?}"
@@ -2497,36 +2751,46 @@ mod tests {
             network_ceiling: yunta_domain::policy::NetworkCeiling::None,
             ..Default::default()
         };
-        let denied_msg = prepare_command_spec_runtime(
+        let Err(LaunchFailure::Refused(denied)) = prepare_command_spec_runtime(
             &session_dir,
-            "tok-open".into(),
+            td.path(),
+            td.path(),
+            td.path(),
+            &yunta_testkit::host::host_paths(td.path().join("home")),
             Some(&spec),
             &cfg,
-            None,
             false,
             Some(&restricted_policy),
             Vec::new(),
         )
         .await
-        .err()
-        .expect("command spec network: [\"open\"] must be refused under network.ceiling: none");
-        assert!(
-            denied_msg.contains("`network: open`"),
-            "command spec network: [\"open\"] must map to NetworkSpec::Open, got: {denied_msg}"
+        else {
+            panic!("command spec network: [\"open\"] must be refused under network.ceiling: none, as an issue the person repairs");
+        };
+        assert_eq!(
+            denied,
+            yunta_domain::launch::LaunchIssue::NetworkCeiling {
+                issue: NetworkCeilingIssue::OpenNetwork,
+            },
+            "command spec network: [\"open\"] must map to NetworkSpec::Open"
         );
 
-        let allowed = prepare_command_spec_runtime(
+        let Ok(allowed) = prepare_command_spec_runtime(
             &session_dir,
-            "tok-open-ok".into(),
+            td.path(),
+            td.path(),
+            td.path(),
+            &yunta_testkit::host::host_paths(td.path().join("home")),
             Some(&spec),
             &cfg,
-            None,
             false,
             None,
             Vec::new(),
         )
         .await
-        .expect("open command spec network should bind proxy without restrictive ceiling");
+        else {
+            panic!("open command spec network should bind proxy without restrictive ceiling");
+        };
         assert!(allowed.proxy.is_some());
     }
 }

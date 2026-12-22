@@ -58,12 +58,13 @@ const LOCAL_BLOB_HMAC_DOMAIN: &[u8] = b"yunta-local-blob-hmac-key";
 /// Builds the real `pg_dump` subprocess executor injected into PostgreSQL [`yunta_store::backend::ControlStore`].
 ///
 /// Subprocess execution stays inside `yunta-server` so `yunta-store` remains subprocess-free.
+/// The binary is looked up in `path_var`, the daemon's executable search path.
 /// Any database password is passed exclusively via `PGPASSWORD` and never appears in `argv` or errors.
 #[must_use]
-pub fn pg_dump_executor() -> PgDumpExecutor {
+pub fn pg_dump_executor(path_var: String) -> PgDumpExecutor {
     Arc::new(
-        |spec: &PgDumpBackupSpec, password: Option<&str>| -> Result<(), StoreError> {
-            let binary = which::which(&spec.program).map_err(|err| {
+        move |spec: &PgDumpBackupSpec, password: Option<&str>| -> Result<(), StoreError> {
+            let binary = which::which_in(&spec.program, Some(&path_var), "/").map_err(|err| {
                 StoreError::Postgres(format!(
                     "`{}` binary not found in PATH: {err}",
                     spec.program

@@ -50,23 +50,51 @@ commands:
 
 A **runner** names a logical role (`builder`, `reviewer`) so workflows stay portable across models. Omitting `model` tracks the provider's automatic default; see [runner configuration](../reference/language.md#runner-configuration-model-and-effort) for explicit pins, `effort: adaptive`, and fallback chains.
 
-### Routing through a local or corporate gateway
+### Corporate TLS root CAs and upstream proxies
 
-When your environment routes Claude Code, Codex, or ACP sessions through a local loopback proxy or corporate gateway, declare it in `~/.yunta/config.yaml` (personal scope) or an organization/machine layer—never in repository `.yunta/config.yaml`:
+When a corporate TLS-inspecting proxy or internal certificate authority signs outbound HTTPS connections, set `network.ca_bundle` and `network.upstream_proxy` in the machine (`/etc/yunta/config.yaml`), organization, or personal (`~/.yunta/config.yaml`) layer—never in repository `.yunta/config.yaml`:
 
 ```yaml
 version: 1
-gateways:
-  corp:
-    url: "http://127.0.0.1:18787"
-    access: private
-    ca_bundle: "/etc/ssl/certs/corp-ca.pem"
-    direct_egress: false
+network:
+  upstream_proxy: "http://proxy.corp.internal:8080"
+  ca_bundle: "/etc/ssl/certs/corp-root-ca.pem"
+```
+
+`network.ca_bundle` is the one trust store of everything Yunta runs, and one bundle holds every root you trust, including the root of a corporate gateway. Every process Yunta launches and every TLS client of the daemon trust the system's roots plus the bundle's:
+
+- **Every process Yunta launches:** Yunta stages the bundle's certificates (`corp-ca.pem`) and a combined OS-root plus corporate bundle (`ca-bundle.pem`) read-only (`0444`) inside each session directory, writing each certificate again so that a private key, a comment, or any other text the file holds never reaches a launched process, and exports `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `GIT_SSL_CAINFO`, `CARGO_HTTP_CAINFO`, and `CODEX_CA_CERTIFICATE` across agent sessions, model discovery, `yunta provider probe`, `yunta doctor --box`, networked command judges, closing checks, and environment seed commands. Each launch reads the bundle its live trusted layers name, so a rotated bundle reaches the next launch.
+- **Every TLS client of the daemon:** Knowledge search (`kind: rag`), webhook delivery, OIDC discovery and JWKS, the built-in model gateway's upstream, the GitHub forge, the S3 blob store, and the PostgreSQL control store trust the bundle the trusted layers name when `yunta daemon start` runs (machine, organization, and personal, or machine and organization under `--listen`). A changed bundle reaches them at the next daemon restart. `yunta migrate --postgres-url` trusts the same roots.
+- **A bundle that does not load:** When a trusted layer does not parse or the bundle does not load, the daemon still starts, so that `yunta check --config` can report the cause, and it trusts nothing in the bundle's place. The forge, webhook deliveries, and knowledge searches fail with the configuration's diagnostic until `yunta daemon restart` finds a bundle it can load, and a daemon that needs a client to start (OIDC, the S3 store, the PostgreSQL store, the built-in gateway) exits with code `1`.
+- **System roots:** The system's roots in the combined file come from the first system roots file the machine has (such as `/etc/ssl/cert.pem` or `/etc/ssl/certs/ca-certificates.crt`); the daemon looks it up once, when it loads the bundle. On a machine with none, the combined file holds the bundle alone, and a launched tool that replaces its own roots with it trusts only the bundle. Every daemon screen says so: `yunta daemon status`, `yunta doctor`, the TUI's daemon screen, the desktop app's Migrations section, and the web app's Daemon page. The same screens say when the daemon has no trust store for its own clients, with the fix, beside each warning the daemon reports.
+- **The bundle file:** It must be a regular PEM file of root certificates outside the repository, outside credential directories, and outside `permissions.read.deny`.
+- **An issuer the roots lack:** When a session fails and neither the CLI nor the egress proxy says why, Yunta checks the certificate of each model host the session reached with a TLS handshake of its own (through `network.upstream_proxy` when the host is public and one is set) against the roots the session was given. A host whose issuer those roots lack fails the session with `untrusted_certificate`, naming the host and the fix: add that issuer to `network.ca_bundle` and retry.
+- **Client-side processes:** Processes that run where no host configuration exists (the CLI, MCP, and TUI against `--server`, the bridges, `yunta worker`, and `yunta login`) trust the system's roots plus the PEM file `YUNTA_CA_CERT` names.
+- **The upstream proxy:** `network.upstream_proxy` must be an `http://` URL with a host. Any other value refuses a provider's launch with `upstream_proxy_invalid` before anything starts, so the launch's public traffic never leaves without the proxy. The issue never shows the value, which may hold the proxy's credential.
+- **Trust-store variables:** Confinement blocks TLS CA trust-store variables (`SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `GIT_SSL_CAINFO`, `CARGO_HTTP_CAINFO`, `CODEX_CA_CERTIFICATE`, `SSL_CERT_DIR`) in `env.pass` so untrusted layers cannot hijack trust anchors. `yunta doctor` warns, without blocking, if `env.pass` still lists them or if ambient `HTTPS_PROXY`/`HTTP_PROXY` is set while `network.upstream_proxy` is unset.
+
+### Routing through a local or corporate gateway
+
+When your environment routes Claude Code, Codex, or ACP sessions through a local loopback proxy or corporate gateway, set the provider's `gateway` in `~/.yunta/config.yaml` (personal scope) or an organization/machine layer—never in repository `.yunta/config.yaml`. The gateway's credential is one of the provider's `secrets`, and its root CA goes in `network.ca_bundle`:
+
+```yaml
+version: 1
+network:
+  ca_bundle: "/etc/ssl/certs/corp-ca.pem"
+secrets:
+  CORP_GATEWAY_TOKEN:
+    env: CORP_GATEWAY_TOKEN
 providers:
   claude:
     cli: claude
-    gateway: corp
+    gateway:
+      url: "http://127.0.0.1:18787"
+      access: private
+    secrets:
+      - ANTHROPIC_AUTH_TOKEN: CORP_GATEWAY_TOKEN
 ```
+
+Because the secret lands in a Claude Code credential variable, the session never sees your own Claude login. With a gateway, Claude's public hosts stay closed unless the provider's `hosts:` lists them. The [configuration reference](../reference/language.md#provider-gateways-and-secrets-providersidgateway-providersidsecrets) lists every gateway key.
 
 Under `loads: person`, gateway-bound Claude profiles pass `--setting-sources user` so untrusted repository `.claude/` settings cannot override gateway routing while personal settings, enterprise managed settings, and Yunta tools stay active. Verify reachability inside the real OS sandbox (without injecting secrets) before starting a run:
 
@@ -84,6 +112,7 @@ Verify configuration, sandbox support, provider availability, and workflow valid
 ```sh
 yunta check --config
 yunta doctor
+yunta provider probe codex
 yunta provider status
 yunta provider models
 yunta check yunta/fix
@@ -92,7 +121,7 @@ yunta check yunta/fix
 | Symptom | First action |
 | --- | --- |
 | Project not initialized | Run `yunta init` at the repository root that owns the workflow. |
-| No provider available | Check `PATH` visible to the daemon and provider CLI sign-in. (`yunta doctor` can exit `1` even when command-only runs work.) |
+| A provider cannot launch | Follow the fix of each issue the preflight and `yunta provider status` name by code, message, and fix (such as `provider_binary_not_found` or `provider_login_missing`): the issues a session would be refused with. `yunta check --config` names the ones an edit to a configuration layer fixes (such as `provider_secret_undeclared` or `read_deny_hides_provider_path`), so a configuration that is right passes on a machine with no CLI installed and no login. The [recovery table](recovery.md#quick-symptom-table) gives the fix for each login and link issue. (`yunta doctor` can exit `1` even when command-only runs work.) |
 | Sandbox unavailable | Review [OS confinement prerequisites](../explanation/security-and-sessions.md). |
 | Gateway unavailable or denied | Confirm the gateway is listening, test `yunta doctor --box --provider <id> -- <cmd>`, and check `yunta check --config` for policy errors. |
 | Unknown runner or command | Match workflow `runner:` and `run:` names to keys under `runners:` and `commands:`. |

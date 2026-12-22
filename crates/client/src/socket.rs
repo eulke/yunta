@@ -893,7 +893,13 @@ fn spawn_local_daemon_process(
     idle_exit: &str,
     working_dir: Option<&Path>,
 ) -> std::io::Result<std::process::Child> {
+    use std::os::unix::process::CommandExt;
+
     let mut cmd = std::process::Command::new(exe);
+    // A group of its own: the terminal sends Ctrl+C, Ctrl+Z and its hangup to the group of the
+    // command that spawned the daemon, and they end or stop that command, not the daemon and
+    // the runs it drives for every client.
+    cmd.process_group(0);
     cmd.args([
         "daemon",
         "start",
@@ -1664,6 +1670,30 @@ mod tests {
             canon.display()
         );
         drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// A socket nothing listens on is a daemon no call reached, so a caller tries no second
+    /// call there; a connection that drops once the request left is one a daemon may have read.
+    #[tokio::test]
+    async fn a_socket_nothing_listens_on_is_a_daemon_no_call_reached() {
+        let missing =
+            std::env::temp_dir().join(format!("yunta-no-daemon-{}.sock", std::process::id()));
+        let err = UnixSocketClient::connect(
+            &missing,
+            "yunta",
+            "test",
+            yunta_protocol::views::RunViewSurface::Cli,
+        )
+        .await
+        .err()
+        .expect("nothing listens on the socket");
+        assert!(crate::reached_no_daemon(&err), "{err:?}");
+        let dropped = ProtocolError::new(
+            ErrorCode::Unavailable,
+            Some("daemon_disconnected"),
+            "daemon closed connection before replying",
+        );
+        assert!(!crate::reached_no_daemon(&dropped));
     }
 
     #[test]

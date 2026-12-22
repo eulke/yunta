@@ -379,7 +379,11 @@ async fn external_gate_refuses_notes_and_crash_at_every_seq_replays_cleanly() {
         "version: 1\nrunners:\n  builder:\n    provider: codex\n    model: gpt-5.3-codex\n",
     )
     .unwrap();
-    let git = yunta_workspace::git::HermeticGit::new(tmp.path().join("git-init")).unwrap();
+    let git = yunta_workspace::git::HermeticGit::new(
+        tmp.path().join("git-init"),
+        &yunta_testkit::host::path_var(),
+    )
+    .unwrap();
     git.run(&proj, &["init", "-b", "main"]).unwrap();
     git.run(&proj, &["add", "."]).unwrap();
     git.run(&proj, &["commit", "-m", "initial"]).unwrap();
@@ -393,6 +397,7 @@ async fn external_gate_refuses_notes_and_crash_at_every_seq_replays_cleanly() {
         forge.clone(),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
     engine.set_provider_factory(
@@ -565,6 +570,7 @@ nodes:
             Arc::new(InMemoryForge::new()),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap();
         recovered.rebuild_projections().unwrap();
@@ -599,7 +605,11 @@ nodes:
 "#,
     )
     .unwrap();
-    let git = HermeticGit::new(tmp.path().join("git-init")).unwrap();
+    let git = HermeticGit::new(
+        tmp.path().join("git-init"),
+        &yunta_testkit::host::path_var(),
+    )
+    .unwrap();
     git.run(&repo, &["init", "-b", "main"]).unwrap();
     git.run(&repo, &["add", "."]).unwrap();
     git.run(&repo, &["commit", "-m", "initial"]).unwrap();
@@ -611,6 +621,7 @@ nodes:
             Arc::new(InMemoryForge::new()),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap()
     };
@@ -755,7 +766,11 @@ async fn hostile_git_config_and_global_hooks_produce_identical_event_log() {
         )
         .unwrap();
         std::fs::write(dir.join("README.md"), "hello\n").unwrap();
-        let git = HermeticGit::new(tmp.path().join("git-init")).unwrap();
+        let git = HermeticGit::new(
+            tmp.path().join("git-init"),
+            &yunta_testkit::host::path_var(),
+        )
+        .unwrap();
         git.run(dir, &["init", "-b", "main"]).unwrap();
         git.run(dir, &["add", "."]).unwrap();
         git.run(dir, &["commit", "-m", "init"]).unwrap();
@@ -786,7 +801,11 @@ async fn hostile_git_config_and_global_hooks_produce_identical_event_log() {
     )
     .unwrap();
 
-    let git_check = HermeticGit::new(tmp.path().join("hermetic-scratch")).unwrap();
+    let git_check = HermeticGit::new(
+        tmp.path().join("hermetic-scratch"),
+        &yunta_testkit::host::path_var(),
+    )
+    .unwrap();
     std::fs::write(hostile_repo.join("check.txt"), "ok\n").unwrap();
     let commit = git_check
         .commit_all(&hostile_repo, "hermetic commit")
@@ -807,8 +826,10 @@ nodes:
     prompt: Do work.
 "#;
     let person_shared = tmp.path().join("person-shared");
+    let home_shared = tmp.path().join("home");
     let run_one = |repo: std::path::PathBuf, data: std::path::PathBuf| {
         let person = person_shared.clone();
+        let home = home_shared.clone();
         async move {
             let engine = Engine::open(
                 repo,
@@ -817,6 +838,7 @@ nodes:
                 Arc::new(InMemoryForge::new()),
                 fixed_clock(),
                 true,
+                yunta_testkit::host::host_paths(home),
             )
             .unwrap();
             engine.set_provider_factory(
@@ -903,6 +925,7 @@ async fn ten_node_noop_workflow_fixed_cost_per_node_stays_fast() {
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
     engine.set_provider_factory(

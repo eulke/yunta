@@ -17,6 +17,10 @@
 //! - `exec_loop`: Real run execution loop (confinement, proxy, workspace leasing, 4-phase delivery judgment, live provider sessions, fallback handover, and parallel task integration).
 //! - `projection`: Pure event-log folding into [`yunta_protocol::views::RunView`], [`yunta_protocol::views::DecisionView`], stats, and receipt verification.
 //! - `target`: Repository identity and write scope shared by preflight, launch and ingestion.
+//! - `refusal`: How an issue that stops a launch refuses a request, with the issue's own code, message and fix.
+//! - `launch_check`: What stops a provider launch, said before one starts by the launch value a session builds: the preflight, `config.check` and `provider.status` report its issues.
+//! - `provider_probe`: `provider.probe`: how one provider would launch on this machine, what its managed settings impose, and the proof of each step, as one typed value.
+//! - `trust`: The daemon's side of the one trust store: the CA bundle a launch or the daemon trusts, and the one constructor of the daemon's HTTP clients.
 //! - `engine`: [`engine::Engine`] orchestrating runs, decisions, notes, forge sync, and recovery.
 
 pub mod backup;
@@ -25,12 +29,16 @@ pub mod engine;
 pub mod environments;
 pub mod exec_loop;
 pub mod knowledge;
+pub mod launch_check;
 pub mod learning;
 pub mod merge_queue;
 pub mod notes;
 pub mod packs;
 pub mod projection;
+pub mod provider_probe;
 pub mod rag;
+pub mod refusal;
 mod target;
 pub mod tools;
+pub mod trust;
 pub mod workflows;

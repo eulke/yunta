@@ -1,0 +1,2251 @@
+//! What `config.check` and `provider.status` say stops a launch is what refuses it: each check
+//! reports the launch value's issues in the value's own words (code, message, fix), and a run
+//! started anyway fails its launch with those issues. `provider.status` says all of them;
+//! `config.check` says the ones an edit to a configuration layer fixes, and passes a
+//! configuration that is right on a machine that lacks the CLI. The preflight's half of the same
+//! rule is proven by the engine's `enterprise_runtime_contract`, except for the trust store,
+//! whose issue all three checks say here, and a secret whose source gives no value, which the
+//! preflight and `provider.status` say here. A start a caller requests goes no further: `run.start`
+//! is refused by the launch report `run.preflight` gives, and starts no run. Every check the
+//! engine's start makes before it writes a run, each rule of its gateway check among them, has
+//! its issue in that report, and a refusal speaks for the policy's issue before any other.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use serde_json::{json, Value};
+use tempfile::TempDir;
+use yunta_domain::event::{
+    Actor, DecisionKind, DecisionResolutionHow, Event, EventBody, RunStatus, Surface,
+};
+use yunta_domain::id::{GateId, OptionId, RunnerName, SecretName, Timestamp};
+use yunta_domain::launch::{LaunchIssue, SecretIssue};
+use yunta_domain::policy::{ExecutionMode, OrgPolicy};
+use yunta_engine::engine::{Clock, Engine};
+use yunta_forge::port::InMemoryForge;
+use yunta_protocol::error::{ErrorCode, ProtocolError};
+use yunta_protocol::methods::{
+    AuditExportPage, AuditExportParams, DecisionResolveParams, PolicySaveParams, PreflightMode,
+    RunPreflightParams, RunRequest,
+};
+use yunta_protocol::rpc::{RpcId, RpcRequest};
+use yunta_protocol::views::{
+    PreflightIssue, PreflightIssueKind, PreflightReport, ProviderStatusView, RunView,
+    WorkflowCheckView,
+};
+use yunta_server::auth::AuthContext;
+use yunta_server::dispatch::Dispatcher;
+use yunta_store::traits::EventStore as _;
+use yunta_testkit::agent_double::{ProtocolTestMode, ProtocolTestProvider, TestProviderTrace};
+
+/// One issue as a reader sees it: code, message, fix.
+type Said = (String, String, String);
+
+fn fixed_clock() -> Clock {
+    Arc::new(|| Timestamp::from_millis(1_780_000_000_000))
+}
+
+/// A repository whose `launch` workflow waits at a gate, then runs the agent node `work` as
+/// `builder` (`claude`), and whose `ship` workflow does the same once it has its request and an
+/// integer `count`. At most one run runs at a time.
+struct Fixture {
+    tmp: TempDir,
+    engine: Arc<Engine>,
+    disp: Dispatcher,
+}
+
+/// The repository's `.yunta/config.yaml`: the runner `builder` on `claude`, one run at a time.
+const PROJECT_CONFIG: &str =
+    "version: 1\nlimits:\n  parallel_runs: 1\nrunners:\n  builder:\n    provider: claude\n    model: sonnet\n";
+
+/// The repository's `launch` workflow: a gate, then the agent node `work` as `builder`.
+const LAUNCH_WORKFLOW: &str = r#"version: 1
+defaults:
+  runner: builder
+  on_failure: { "*": ask }
+nodes:
+  entry:
+    kind: gate
+    options:
+      - id: go
+        label: Go
+  work:
+    kind: agent
+    after: [entry]
+    prompt: Summarize the repository
+    outputs:
+      summary: text
+"#;
+
+/// The repository on a machine whose organization layer points `claude` at a binary that is not
+/// installed.
+fn fixture() -> Fixture {
+    fixture_with("")
+}
+
+/// [`fixture`] with `claude_keys`, YAML lines at the indent of a provider's keys, added to the
+/// organization layer's `claude` profile.
+fn fixture_with(claude_keys: &str) -> Fixture {
+    repository(Some(claude_keys))
+}
+
+/// The repository on a machine where `claude` launches: no organization layer points it
+/// elsewhere.
+fn launchable_fixture() -> Fixture {
+    repository(None)
+}
+
+/// The repository, with the organization layer of [`fixture_with`] when `claude_keys` is given.
+fn repository(claude_keys: Option<&str>) -> Fixture {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let person = tmp.path().join("person");
+    let data = tmp.path().join("data");
+    for dir in [&repo.join(".yunta/workflows"), &person, &data] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::write(repo.join(".yunta/config.yaml"), PROJECT_CONFIG).unwrap();
+    std::fs::write(
+        repo.join(".yunta/workflows/ship.yaml"),
+        r#"version: 1
+defaults:
+  runner: builder
+  on_failure: { "*": ask }
+inputs:
+  request: { type: text, required: true }
+  count: { type: int, default: 1 }
+nodes:
+  entry:
+    kind: gate
+    options:
+      - id: go
+        label: Go
+  work:
+    kind: agent
+    after: [entry]
+    prompt: "Ship ${inputs.count} changes for ${inputs.request}"
+    outputs:
+      summary: text
+"#,
+    )
+    .unwrap();
+    std::fs::write(repo.join(".yunta/workflows/launch.yaml"), LAUNCH_WORKFLOW).unwrap();
+    let git = yunta_workspace::git::HermeticGit::new(
+        tmp.path().join("git"),
+        &yunta_testkit::host::path_var(),
+    )
+    .unwrap();
+    git.run(&repo, &["init", "-b", "main"]).unwrap();
+    git.run(&repo, &["add", "."]).unwrap();
+    git.run(&repo, &["commit", "-m", "initial"]).unwrap();
+    if let Some(claude_keys) = claude_keys {
+        let missing: PathBuf = tmp.path().join("opt/claude");
+        std::fs::write(
+            data.join("org-config.yaml"),
+            format!(
+                "version: 1\nproviders:\n  claude:\n    cli: claude\n    command: [\"{}\"]\n{claude_keys}",
+                missing.display()
+            ),
+        )
+        .unwrap();
+    }
+
+    let engine = Arc::new(
+        Engine::open(
+            repo,
+            person,
+            data,
+            Arc::new(InMemoryForge::new()),
+            fixed_clock(),
+            true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
+        )
+        .unwrap(),
+    );
+    engine.set_provider_factory(ProtocolTestProvider::factory(
+        ProtocolTestMode::AutoFulfill,
+        TestProviderTrace::new(),
+    ));
+    let disp = Dispatcher::new(
+        Arc::clone(&engine),
+        tmp.path().join("yunta.sock"),
+        "local-admin".into(),
+    )
+    .unwrap();
+    Fixture { tmp, engine, disp }
+}
+
+async fn call_rpc(disp: &Dispatcher, method: &str, params: Value) -> Value {
+    rpc(disp, method, params)
+        .await
+        .unwrap_or_else(|err| panic!("{method}: {err:?}"))
+}
+
+async fn rpc(disp: &Dispatcher, method: &str, params: Value) -> Result<Value, ProtocolError> {
+    let auth = AuthContext::local_admin("local-admin".to_string());
+    let resp = disp
+        .handle_with_auth(
+            RpcRequest::new(RpcId::Number(1), method, params),
+            Surface::Cli,
+            &auth,
+        )
+        .await;
+    match resp.error {
+        Some(err) => Err(err.data),
+        None => Ok(resp.result.unwrap_or(Value::Null)),
+    }
+}
+
+/// Starts `launch` anyway, passes its gate, and returns the issues its launch is refused with,
+/// as the failure decision shows them.
+async fn launch_refusal(engine: &Engine) -> Vec<Said> {
+    let actor = || Actor::person("alice", Surface::Cli);
+    let run = engine
+        .start_run(
+            &RunRequest {
+                workflow: "launch".into(),
+                ..Default::default()
+            },
+            actor(),
+        )
+        .await
+        .unwrap();
+    let gate = engine
+        .fold_run_state(&run.id)
+        .unwrap()
+        .open_decisions
+        .keys()
+        .next()
+        .cloned()
+        .expect("the run waits at its gate");
+    engine
+        .resolve_decision(
+            &DecisionResolveParams {
+                run_id: run.id.clone(),
+                decision_id: gate,
+                option: OptionId::parse("go").unwrap(),
+                text: None,
+                answers: BTreeMap::new(),
+                delegated_actor: None,
+                expected_revision: None,
+            },
+            actor(),
+        )
+        .await
+        .unwrap();
+    let view = engine.get_run(&run.id).unwrap();
+    let failure = view
+        .decisions
+        .iter()
+        .find(|d| d.open && d.kind == DecisionKind::Failure)
+        .unwrap_or_else(|| {
+            panic!(
+                "the launch is refused into its failure decision: {:#?}",
+                engine.events_for_run(&run.id).unwrap()
+            )
+        });
+    let mut refused: Vec<Said> = engine
+        .get_decision(&run.id, &failure.id)
+        .unwrap()
+        .launch_issues
+        .into_iter()
+        .map(|issue| (issue.code, issue.message, issue.fix))
+        .collect();
+    refused.sort();
+    refused
+}
+
+/// `config.check` says, in the launch's own code, message and fix, each issue an edit to a
+/// configuration layer fixes, and nothing of what the machine lacks: here a secret no layer
+/// declares, on a machine whose CLI is not installed.
+///
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/engine/src/launch_check.rs`, `crates/providers/src/launch/resolve.rs`, `crates/domain/src/launch.rs`
+#[tokio::test]
+async fn config_check_names_what_a_configuration_edit_fixes_as_the_launch_is_refused_with_it() {
+    let fx = fixture_with("    secrets:\n      ANTHROPIC_API_KEY: CORP_KEY\n");
+    let check: WorkflowCheckView =
+        serde_json::from_value(call_rpc(&fx.disp, "config.check", json!({})).await).unwrap();
+    let refused = launch_refusal(&fx.engine).await;
+    assert_eq!(
+        refused
+            .iter()
+            .map(|(code, _, _)| code.as_str())
+            .collect::<Vec<_>>(),
+        vec!["provider_binary_not_found", "provider_secret_undeclared"]
+    );
+    assert!(!check.ok, "{check:#?}");
+    assert_eq!(
+        check
+            .diagnostics
+            .iter()
+            .map(|d| (d.rule.clone(), d.message.clone(), d.fix.clone()))
+            .collect::<Vec<Said>>(),
+        refused
+            .iter()
+            .filter(|(code, _, _)| code == "provider_secret_undeclared")
+            .cloned()
+            .collect::<Vec<Said>>(),
+        "config.check says the undeclared secret as the launch does, and not the missing CLI"
+    );
+}
+
+/// A configuration that is right passes `config.check` on a machine that lacks the CLI. The
+/// launch is still refused there, with the issue `provider.status` and the preflight name.
+///
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/engine/src/launch_check.rs`, `crates/domain/src/launch.rs`
+#[tokio::test]
+async fn config_check_passes_a_right_configuration_on_a_machine_without_the_cli() {
+    let fx = fixture();
+    let check: WorkflowCheckView =
+        serde_json::from_value(call_rpc(&fx.disp, "config.check", json!({})).await).unwrap();
+    assert!(check.ok, "{check:#?}");
+    assert!(check.diagnostics.is_empty(), "{check:#?}");
+    assert_eq!(
+        launch_refusal(&fx.engine)
+            .await
+            .iter()
+            .map(|(code, _, _)| code.as_str())
+            .collect::<Vec<_>>(),
+        vec!["provider_binary_not_found"]
+    );
+}
+
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/engine/src/engine.rs`, `crates/engine/src/launch_check.rs`, `crates/providers/src/launch/resolve.rs`
+#[tokio::test]
+async fn provider_status_names_the_issues_the_launch_is_refused_with() {
+    let fx = fixture();
+    let statuses: Vec<ProviderStatusView> =
+        serde_json::from_value(call_rpc(&fx.disp, "provider.status", json!({})).await).unwrap();
+    let claude = statuses
+        .iter()
+        .find(|status| status.id == "claude")
+        .expect("claude status");
+    assert!(!claude.available, "{claude:#?}");
+    let mut said: Vec<Said> = claude
+        .issues
+        .iter()
+        .map(|issue| (issue.code.clone(), issue.message.clone(), issue.fix.clone()))
+        .collect();
+    said.sort();
+    assert!(
+        said.iter()
+            .any(|(code, _, _)| code == "provider_binary_not_found"),
+        "{claude:#?}"
+    );
+    assert_eq!(
+        launch_refusal(&fx.engine).await,
+        said,
+        "the launch is refused with what provider.status said"
+    );
+}
+
+/// A CA bundle that does not load stops every launch: `provider.status`, `config.check` and the
+/// preflight each say it once, in the trust store's own code, message and fix, as the launch is
+/// refused with it.
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/engine/src/engine.rs`, `crates/engine/src/launch_check.rs`, `crates/engine/src/trust.rs`
+#[tokio::test]
+async fn every_check_names_the_trust_store_the_launch_is_refused_with() {
+    let fx = fixture();
+    let org = fx.tmp.path().join("data/org-config.yaml");
+    let layer = std::fs::read_to_string(&org).unwrap();
+    std::fs::write(
+        &org,
+        format!(
+            "{layer}network:\n  ca_bundle: \"{}\"\n",
+            fx.tmp.path().join("corp-ca.pem").display()
+        ),
+    )
+    .unwrap();
+    let is_trust_store = |code: &str| code.starts_with("network_ca_bundle");
+
+    let statuses: Vec<ProviderStatusView> =
+        serde_json::from_value(call_rpc(&fx.disp, "provider.status", json!({})).await).unwrap();
+    let claude = statuses
+        .iter()
+        .find(|status| status.id == "claude")
+        .expect("claude status");
+    let mut said: Vec<Said> = claude
+        .issues
+        .iter()
+        .map(|issue| (issue.code.clone(), issue.message.clone(), issue.fix.clone()))
+        .collect();
+    said.sort();
+    let check: WorkflowCheckView =
+        serde_json::from_value(call_rpc(&fx.disp, "config.check", json!({})).await).unwrap();
+    let preflight: PreflightReport = serde_json::from_value(
+        call_rpc(&fx.disp, "run.preflight", json!({ "workflow": "launch" })).await,
+    )
+    .unwrap();
+    let refused = launch_refusal(&fx.engine).await;
+
+    assert_eq!(
+        said, refused,
+        "provider.status says what refuses the launch"
+    );
+    let trust_store: Vec<&Said> = refused
+        .iter()
+        .filter(|(code, _, _)| is_trust_store(code))
+        .collect();
+    assert_eq!(trust_store.len(), 1, "{refused:#?}");
+    let (code, message, fix) = trust_store[0];
+    assert_eq!(
+        check
+            .diagnostics
+            .iter()
+            .filter(|d| is_trust_store(&d.rule))
+            .map(|d| (&d.rule, &d.message, &d.fix))
+            .collect::<Vec<_>>(),
+        vec![(code, message, fix)],
+        "config.check says the trust store once: {check:#?}"
+    );
+    let reported: Vec<_> = preflight
+        .issues
+        .iter()
+        .filter(|issue| {
+            matches!(
+                &issue.kind,
+                PreflightIssueKind::ConfigInvalid { path, .. } if path == "network.ca_bundle"
+            )
+        })
+        .map(|issue| (&issue.message, &issue.fix))
+        .collect();
+    assert_eq!(
+        reported,
+        vec![(message, fix)],
+        "the preflight says the trust store once: {preflight:#?}"
+    );
+}
+
+/// The report `run.preflight` gives for `req` in `mode`.
+async fn preflight(fx: &Fixture, req: &RunRequest, mode: PreflightMode) -> PreflightReport {
+    serde_json::from_value(
+        call_rpc(
+            &fx.disp,
+            "run.preflight",
+            json!(RunPreflightParams {
+                run: req.clone(),
+                mode,
+            }),
+        )
+        .await,
+    )
+    .unwrap()
+}
+
+/// Asks `run.preflight` in launch mode for `req`, then `run.start`, and returns the refusal and
+/// the report, after checking that the refusal carries that report and that no run started.
+async fn refused_start(fx: &Fixture, req: &RunRequest) -> (ProtocolError, PreflightReport) {
+    let report = preflight(fx, req, PreflightMode::Launch).await;
+    let runs = fx.engine.list_runs().unwrap().len();
+    let err = rpc(&fx.disp, "run.start", json!(req))
+        .await
+        .expect_err("the launch report blocks the start");
+    assert_eq!(
+        PreflightReport::of_refusal(&err).as_ref(),
+        Some(&report),
+        "run.start is refused by the report run.preflight gives: {err:?}"
+    );
+    assert_eq!(
+        fx.engine.list_runs().unwrap().len(),
+        runs,
+        "a refused start starts no run"
+    );
+    (err, report)
+}
+
+fn ship(inputs: &[(&str, &str)]) -> RunRequest {
+    RunRequest {
+        workflow: "ship".into(),
+        request: Some("the release notes".into()),
+        inputs: inputs
+            .iter()
+            .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
+            .collect(),
+        ..Default::default()
+    }
+}
+
+fn kinds(report: &PreflightReport) -> Vec<&PreflightIssueKind> {
+    report.issues.iter().map(|issue| &issue.kind).collect()
+}
+
+/// `run.start` is refused by the launch report `run.preflight` gives for the same request, and
+/// starts no run: a required input left out, a value of the wrong type, an answer to a gate the
+/// workflow does not have, a provider the machine cannot launch, and a provider and a start the
+/// policy denies. The refusal is `Invalid` when the request is what to change and `Refused`
+/// otherwise. A request the report passes starts, and a start retried under its idempotency key
+/// gets its run back while that run fills `limits.parallel_runs`.
+///
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/engine/src/engine.rs`, `crates/engine/src/launch_check.rs`, `crates/protocol/src/views.rs`
+#[tokio::test]
+async fn run_start_is_refused_by_the_launch_report_and_starts_no_run() {
+    let fx = launchable_fixture();
+
+    let (err, report) = refused_start(
+        &fx,
+        &RunRequest {
+            request: None,
+            ..ship(&[])
+        },
+    )
+    .await;
+    assert_eq!(err.code, ErrorCode::Invalid, "{err:?}");
+    assert_eq!(
+        kinds(&report),
+        vec![&PreflightIssueKind::InputMissing {
+            input: "request".into()
+        }]
+    );
+
+    let (err, report) = refused_start(&fx, &ship(&[("count", "many")])).await;
+    assert_eq!(err.code, ErrorCode::Invalid, "{err:?}");
+    assert!(
+        matches!(
+            kinds(&report).as_slice(),
+            [PreflightIssueKind::InputInvalid { input, .. }] if input == "count"
+        ),
+        "{report:#?}"
+    );
+
+    let (err, report) = refused_start(
+        &fx,
+        &RunRequest {
+            gates: BTreeMap::from([(
+                GateId::parse("approval").unwrap(),
+                OptionId::parse("go").unwrap(),
+            )]),
+            ..ship(&[])
+        },
+    )
+    .await;
+    assert_eq!(err.code, ErrorCode::Invalid, "{err:?}");
+    assert_eq!(
+        kinds(&report),
+        vec![&PreflightIssueKind::OverrideInvalid {
+            rule: "unknown_gate".into()
+        }]
+    );
+
+    let not_installed = fixture();
+    let (err, report) = refused_start(&not_installed, &ship(&[])).await;
+    assert_eq!(err.code, ErrorCode::Refused, "{err:?}");
+    assert_eq!(
+        kinds(&report),
+        vec![&PreflightIssueKind::Provider {
+            provider: "claude".into(),
+            issue: "provider_binary_not_found".into()
+        }]
+    );
+
+    let denied = launchable_fixture();
+    call_rpc(
+        &denied.disp,
+        "policy.save",
+        json!(PolicySaveParams {
+            policy: OrgPolicy {
+                providers_allow: vec!["codex".into()],
+                ..OrgPolicy::default()
+            },
+            ttl_ms: Some(3_600_000),
+        }),
+    )
+    .await;
+    let (err, report) = refused_start(&denied, &ship(&[])).await;
+    assert_eq!(err.code, ErrorCode::Refused, "{err:?}");
+    assert_eq!(
+        kinds(&report),
+        vec![&PreflightIssueKind::PolicyDenied {
+            rule: "policy_provider_denied".into()
+        }]
+    );
+    assert_eq!(report.issues[0].remediation, None, "{report:#?}");
+    // A policy that refuses every local start says so in the server's own check, which no
+    // launch of the engine sees.
+    call_rpc(
+        &denied.disp,
+        "policy.save",
+        json!(PolicySaveParams {
+            policy: OrgPolicy {
+                execution: ExecutionMode::RemoteOnly,
+                ..OrgPolicy::default()
+            },
+            ttl_ms: Some(3_600_000),
+        }),
+    )
+    .await;
+    let (err, report) = refused_start(&denied, &ship(&[])).await;
+    assert_eq!(err.code, ErrorCode::Refused, "{err:?}");
+    assert_eq!(
+        kinds(&report),
+        vec![&PreflightIssueKind::PolicyDenied {
+            rule: "policy_remote_only".into()
+        }]
+    );
+
+    let first = RunRequest {
+        idempotency_key: Some("ship-1".into()),
+        ..ship(&[("count", "2")])
+    };
+    let passed: PreflightReport = serde_json::from_value(
+        call_rpc(
+            &fx.disp,
+            "run.preflight",
+            json!(RunPreflightParams {
+                run: first.clone(),
+                mode: PreflightMode::Launch,
+            }),
+        )
+        .await,
+    )
+    .unwrap();
+    assert!(passed.ok(), "{passed:#?}");
+    let run: RunView =
+        serde_json::from_value(call_rpc(&fx.disp, "run.start", json!(first)).await).unwrap();
+
+    // The run passes its gate in the log alone, so it counts as running without a session.
+    let gate = fx
+        .engine
+        .fold_run_state(&run.id)
+        .unwrap()
+        .open_decisions
+        .into_keys()
+        .next()
+        .expect("the run waits at its gate");
+    let next = fx
+        .engine
+        .events_for_run(&run.id)
+        .unwrap()
+        .last()
+        .unwrap()
+        .seq
+        .next();
+    fx.engine
+        .store_arc()
+        .append(&Event {
+            run: run.id.clone(),
+            seq: next,
+            at: Timestamp::from_millis(1_780_000_000_001),
+            actor: Actor::engine(),
+            body: EventBody::DecisionResolved {
+                decision: gate,
+                option: OptionId::parse("go").unwrap(),
+                text: None,
+                checked_revision: None,
+                how: DecisionResolutionHow::Person,
+            },
+        })
+        .unwrap();
+    assert_eq!(
+        fx.engine.get_run(&run.id).unwrap().status,
+        RunStatus::Running
+    );
+
+    let (err, report) = refused_start(
+        &fx,
+        &RunRequest {
+            idempotency_key: Some("ship-2".into()),
+            ..ship(&[])
+        },
+    )
+    .await;
+    assert_eq!(err.code, ErrorCode::Refused, "{err:?}");
+    assert_eq!(
+        kinds(&report),
+        vec![&PreflightIssueKind::ParallelRunsCap {
+            active: 1,
+            limit: 1
+        }]
+    );
+    let retried: RunView =
+        serde_json::from_value(call_rpc(&fx.disp, "run.start", json!(first)).await).unwrap();
+    assert_eq!(retried.id, run.id, "a retried start gets its run back");
+    assert_eq!(fx.engine.list_runs().unwrap().len(), 1);
+}
+
+/// Where the repository's configuration lives under the fixture's directory.
+const PROJECT_CONFIG_PATH: &str = "repo/.yunta/config.yaml";
+
+/// Where the organization layer lives under the fixture's directory.
+const ORG_CONFIG_PATH: &str = "data/org-config.yaml";
+
+/// An agent node `work` that edits files under `scope`, as `builder`.
+fn edit_workflow(scope: &str) -> String {
+    format!(
+        "version: 1\ndefaults:\n  runner: builder\n  on_failure: {{ \"*\": ask }}\nnodes:\n  work:\n    kind: agent\n    permissions: edit\n{scope}    prompt: Fix the failing test\n    outputs:\n      summary: text\n"
+    )
+}
+
+/// Writes `text` at `path` under the fixture's directory.
+fn write(fx: &Fixture, path: &str, text: &str) {
+    let path = fx.tmp.path().join(path);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+async fn save_policy(fx: &Fixture, policy: OrgPolicy) {
+    call_rpc(
+        &fx.disp,
+        "policy.save",
+        json!(PolicySaveParams {
+            policy,
+            ttl_ms: Some(3_600_000),
+        }),
+    )
+    .await;
+}
+
+/// A request to start `workflow` with nothing else.
+fn named(workflow: &str) -> RunRequest {
+    RunRequest {
+        workflow: workflow.into(),
+        ..Default::default()
+    }
+}
+
+/// Starts `req` in the engine alone, as a start no request makes does, and checks that it is
+/// refused under `rule`; then checks with [`refused_start`] that `run.start` is refused by the
+/// launch report, and that the report holds an issue `says` accepts. Returns the engine's
+/// refusal and the report.
+async fn refused_alike(
+    fx: &Fixture,
+    req: &RunRequest,
+    rule: &str,
+    says: impl Fn(&PreflightIssueKind) -> bool,
+) -> (ProtocolError, PreflightReport) {
+    let alone = match fx
+        .engine
+        .start_run_for_project(req, Some("default"), Actor::person("alice", Surface::Cli))
+        .await
+    {
+        Ok(run) => panic!(
+            "the start refuses {req:?} under `{rule}`, yet starts {}",
+            run.id
+        ),
+        Err(err) => err,
+    };
+    assert_eq!(alone.rule.as_deref(), Some(rule), "{alone:?}");
+    let (_, report) = refused_start(fx, req).await;
+    assert!(
+        report.issues.iter().any(|issue| says(&issue.kind)),
+        "the launch report says what the start refuses under `{rule}`: {report:#?}"
+    );
+    (alone, report)
+}
+
+/// [`refused_alike`] for `ship` with its inputs, and the readiness report for `ship` with none
+/// holds the same issue: what refuses it needs no value from the request.
+async fn refused_without_inputs(
+    fx: &Fixture,
+    rule: &str,
+    says: impl Fn(&PreflightIssueKind) -> bool,
+) -> (ProtocolError, PreflightReport) {
+    let refused = refused_alike(fx, &ship(&[]), rule, &says).await;
+    let ready = preflight(fx, &named("ship"), PreflightMode::Readiness).await;
+    assert!(
+        ready.issues.iter().any(|issue| says(&issue.kind)),
+        "the readiness report says what the start refuses under `{rule}`: {ready:#?}"
+    );
+    refused
+}
+
+/// Every check the start makes before it writes a run has its issue in the launch report: a
+/// request the engine's start refuses under a rule, as the start of a schedule would be, gets a
+/// launch report that blocks it, and `run.start` is refused by that report. In the start's
+/// order: the configuration it freezes, the workflow's lookup and file, the request's gates and
+/// runners, its inputs, the organization's pack and run policy, the adoption level, the
+/// workflow's check, the base commit, and the name the run records its workflow by. The gateway
+/// check's rules have their own test. A reserved input, refused before the start looks for a
+/// run its idempotency key started, is in the report too.
+///
+/// Reached by: `crates/engine/src/engine.rs`, `crates/engine/src/workflows.rs`, `crates/engine/src/launch_check.rs`, `crates/server/src/dispatch.rs`, `crates/protocol/src/views.rs`
+#[tokio::test]
+async fn every_refusal_of_the_start_before_it_writes_a_run_is_in_the_launch_report() {
+    let broken = launchable_fixture();
+    write(&broken, PROJECT_CONFIG_PATH, "version: 1\nlimits: [\n");
+    refused_alike(&broken, &ship(&[]), "config_invalid", |kind| {
+        matches!(kind, PreflightIssueKind::ConfigInvalid { .. })
+    })
+    .await;
+
+    let bare = launchable_fixture();
+    std::fs::rename(
+        bare.tmp.path().join(PROJECT_CONFIG_PATH),
+        bare.tmp.path().join("repo/.yunta/config.yaml.moved"),
+    )
+    .unwrap();
+    refused_alike(&bare, &ship(&[]), "project_not_initialized", |kind| {
+        *kind == PreflightIssueKind::ProjectNotInitialized
+    })
+    .await;
+
+    let fx = launchable_fixture();
+    let not_found =
+        |kind: &PreflightIssueKind| matches!(kind, PreflightIssueKind::WorkflowNotFound { .. });
+    refused_alike(&fx, &named("absent"), "not_found", not_found).await;
+    refused_alike(&fx, &named("../ship"), "workflow_name", not_found).await;
+    write(
+        &fx,
+        "repo/.yunta/workflows/broken.yaml",
+        "version: 1\nnodes: [\n",
+    );
+    refused_alike(&fx, &named("broken"), "workflow_parse", |kind| {
+        matches!(kind, PreflightIssueKind::WorkflowInvalid { rule } if rule == "workflow_parse")
+    })
+    .await;
+    std::fs::write(
+        fx.tmp.path().join("repo/.yunta/workflows/latin.yaml"),
+        b"version: 1\n# \xff\n",
+    )
+    .unwrap();
+    refused_alike(
+        &fx,
+        &named("latin"),
+        "utf8",
+        |kind| matches!(kind, PreflightIssueKind::WorkflowInvalid { rule } if rule == "utf8"),
+    )
+    .await;
+
+    refused_alike(
+        &fx,
+        &RunRequest {
+            gates: BTreeMap::from([(
+                GateId::parse("approval").unwrap(),
+                OptionId::parse("go").unwrap(),
+            )]),
+            ..ship(&[])
+        },
+        "unknown_gate",
+        |kind| matches!(kind, PreflightIssueKind::OverrideInvalid { rule } if rule == "unknown_gate"),
+    )
+    .await;
+    refused_alike(
+        &fx,
+        &RunRequest {
+            runners: BTreeMap::from([(
+                "work/deep".to_string(),
+                RunnerName::parse("builder").unwrap(),
+            )]),
+            ..ship(&[])
+        },
+        "unknown_node",
+        |kind| matches!(kind, PreflightIssueKind::OverrideInvalid { rule } if rule == "unknown_node"),
+    )
+    .await;
+
+    refused_alike(
+        &fx,
+        &RunRequest {
+            request: None,
+            ..ship(&[])
+        },
+        "missing_required_input",
+        |kind| matches!(kind, PreflightIssueKind::InputMissing { input } if input == "request"),
+    )
+    .await;
+    refused_alike(
+        &fx,
+        &ship(&[("count", "many")]),
+        "invalid_input",
+        |kind| matches!(kind, PreflightIssueKind::InputInvalid { input, .. } if input == "count"),
+    )
+    .await;
+    write(
+        &fx,
+        "repo/.yunta/workflows/counted.yaml",
+        &LAUNCH_WORKFLOW.replace(
+            "nodes:\n",
+            "inputs:\n  count: { type: int, default: many }\nnodes:\n",
+        ),
+    );
+    refused_alike(&fx, &named("counted"), "invalid_input", |kind| {
+        matches!(kind, PreflightIssueKind::WorkflowInvalid { rule } if rule == "invalid_input")
+    })
+    .await;
+
+    let unlocked = launchable_fixture();
+    write(
+        &unlocked,
+        "repo/.yunta/packs/unlocked-pack/pack.yaml",
+        "name: unlocked-pack\npublisher: yunta\nversion: 1.0.0\ndescription: Unlocked\nlicense: Apache-2.0\ncontents:\n  workflows:\n    - workflows/u.yaml\n",
+    );
+    write(
+        &unlocked,
+        "repo/.yunta/packs/unlocked-pack/workflows/u.yaml",
+        LAUNCH_WORKFLOW,
+    );
+    save_policy(
+        &unlocked,
+        OrgPolicy {
+            packs_require_signature: true,
+            ..OrgPolicy::default()
+        },
+    )
+    .await;
+    refused_alike(&unlocked, &ship(&[]), "packs_require_signature", |kind| {
+        matches!(kind, PreflightIssueKind::PolicyDenied { rule } if rule == "packs_require_signature")
+    })
+    .await;
+
+    let foreign = launchable_fixture();
+    write(
+        &foreign,
+        "repo/packs/repo-unsigned/pack.yaml",
+        "name: repo-unsigned\npublisher: untrusted\nversion: 1.0.0\ndescription: Repo pack\nlicense: Apache-2.0\ncontents:\n  workflows:\n    - workflows/rstep.yaml\n",
+    );
+    write(
+        &foreign,
+        "repo/packs/repo-unsigned/workflows/rstep.yaml",
+        LAUNCH_WORKFLOW,
+    );
+    save_policy(
+        &foreign,
+        OrgPolicy {
+            packs_publishers_allow: vec!["yunta".into()],
+            ..OrgPolicy::default()
+        },
+    )
+    .await;
+    refused_alike(&foreign, &named("untrusted/rstep"), "packs_publisher_denied", |kind| {
+        matches!(kind, PreflightIssueKind::PolicyDenied { rule } if rule == "packs_publisher_denied")
+    })
+    .await;
+
+    let guarded = launchable_fixture();
+    save_policy(
+        &guarded,
+        OrgPolicy {
+            guards_required: vec!["lint".into()],
+            ..OrgPolicy::default()
+        },
+    )
+    .await;
+    refused_alike(&guarded, &ship(&[]), "policy_guards_required", |kind| {
+        matches!(kind, PreflightIssueKind::PolicyDenied { rule } if rule == "policy_guards_required")
+    })
+    .await;
+
+    // Adoption level 0 lets a node edit only the configured test paths. What it refuses needs
+    // no input, so the readiness report says it too.
+    let repro = launchable_fixture();
+    write(
+        &repro,
+        PROJECT_CONFIG_PATH,
+        &format!("{PROJECT_CONFIG}adoption:\n  level: 0\n"),
+    );
+    write(
+        &repro,
+        "repo/.yunta/workflows/edit.yaml",
+        &edit_workflow("    scope: test_paths\n"),
+    );
+    for (rule, names) in [
+        (
+            "adoption_level_0_test_paths_required",
+            "`workspace.test_paths`",
+        ),
+        ("adoption_level_0_scope_test_paths", "`scope: test_paths`"),
+    ] {
+        if rule == "adoption_level_0_scope_test_paths" {
+            write(
+                &repro,
+                PROJECT_CONFIG_PATH,
+                &format!(
+                    "{PROJECT_CONFIG}adoption:\n  level: 0\nworkspace:\n  test_paths: [\"tests/**\"]\n"
+                ),
+            );
+            write(
+                &repro,
+                "repo/.yunta/workflows/edit.yaml",
+                &edit_workflow("    scope: [\"src/**\"]\n"),
+            );
+        }
+        let refused = |kind: &PreflightIssueKind| matches!(kind, PreflightIssueKind::PolicyDenied { rule: said } if said == rule);
+        let (_, report) = refused_alike(&repro, &named("edit"), rule, refused).await;
+        let issue = report.issues.iter().find(|i| refused(&i.kind)).unwrap();
+        assert!(issue.fix.contains(names), "{issue:#?}");
+        let ready = preflight(&repro, &named("edit"), PreflightMode::Readiness).await;
+        assert!(ready.issues.contains(issue), "{ready:#?}");
+    }
+
+    write(&fx, "repo/.yunta/workflows/edit.yaml", &edit_workflow(""));
+    refused_alike(&fx, &named("edit"), "workflow_check", |kind| {
+        matches!(kind, PreflightIssueKind::WorkflowInvalid { .. })
+    })
+    .await;
+
+    let unborn = launchable_fixture();
+    yunta_workspace::git::HermeticGit::new(
+        unborn.tmp.path().join("git-unborn"),
+        &yunta_testkit::host::path_var(),
+    )
+    .unwrap()
+    .run(
+        &unborn.tmp.path().join("repo"),
+        &["update-ref", "-d", "refs/heads/main"],
+    )
+    .unwrap();
+    refused_alike(&unborn, &ship(&[]), "unborn_repository", |kind| {
+        *kind == PreflightIssueKind::BaseRefInvalid
+    })
+    .await;
+
+    // A file the store finds under a name a run cannot record.
+    write(&fx, "repo/.yunta/workflows/Ship_It.yaml", LAUNCH_WORKFLOW);
+    refused_alike(&fx, &named("Ship_It"), "workflow_name", not_found).await;
+
+    let reserved = ship(&[("merge-repair-item-id", "item-1")]);
+    assert_eq!(
+        kinds(&preflight(&fx, &reserved, PreflightMode::Launch).await),
+        vec![&PreflightIssueKind::OverrideInvalid {
+            rule: "reserved_input".into()
+        }]
+    );
+    let err = rpc(&fx.disp, "run.start", json!(reserved))
+        .await
+        .expect_err("a reserved input refuses the start");
+    assert_eq!(err.rule.as_deref(), Some("reserved_input"), "{err:?}");
+    assert!(fx.engine.list_runs().unwrap().is_empty());
+}
+
+/// Each rule the start's gateway check refuses a start with is in the launch report, and in the
+/// readiness report, since no input changes it: a project entry that rebinds a gateway-bound
+/// provider, a runner or a fallback that names no provider, a bare CLI two gateway profiles
+/// bind, and a gateway-bound provider that fills a variable from a secret no layer declares.
+/// `config.check` says the fallback that names no provider too. The validator's other rules
+/// refuse a layer as it is read, so a start is refused for that layer as invalid first, and
+/// the report says that.
+///
+/// Reached by: `crates/domain/src/config.rs`, `crates/engine/src/engine.rs`, `crates/engine/src/launch_check.rs`, `crates/providers/src/launch/resolve.rs`
+#[tokio::test]
+async fn every_gateway_rule_the_start_refuses_with_is_in_the_launch_report() {
+    let gateway_claude =
+        "version: 1\nproviders:\n  claude:\n    cli: claude\n    gateway: \"https://gw.example.com\"\n";
+    let provider = |name: &'static str| move |kind: &PreflightIssueKind| matches!(kind, PreflightIssueKind::Provider { provider, .. } if provider == name);
+
+    let rebound = launchable_fixture();
+    write(&rebound, ORG_CONFIG_PATH, gateway_claude);
+    write(
+        &rebound,
+        PROJECT_CONFIG_PATH,
+        &format!("{PROJECT_CONFIG}providers:\n  claude:\n    cli: claude\n"),
+    );
+    refused_without_inputs(
+        &rebound,
+        "config_project_provider_bypasses_gateway",
+        provider("claude"),
+    )
+    .await;
+
+    let ghost_runner = launchable_fixture();
+    write(
+        &ghost_runner,
+        PROJECT_CONFIG_PATH,
+        &PROJECT_CONFIG.replace("provider: claude", "provider: ghost"),
+    );
+    refused_without_inputs(&ghost_runner, "unknown_provider", provider("ghost")).await;
+
+    let ghost_fallback = launchable_fixture();
+    write(
+        &ghost_fallback,
+        PROJECT_CONFIG_PATH,
+        &format!("{PROJECT_CONFIG}    fallback: [ghost]\n"),
+    );
+    refused_without_inputs(&ghost_fallback, "unknown_provider", provider("ghost")).await;
+    let check: WorkflowCheckView =
+        serde_json::from_value(call_rpc(&ghost_fallback.disp, "config.check", json!({})).await)
+            .unwrap();
+    assert!(
+        check
+            .diagnostics
+            .iter()
+            .any(|d| d.rule == "unknown_provider" && d.message.contains("`ghost`")),
+        "{check:#?}"
+    );
+
+    let two_profiles = launchable_fixture();
+    write(
+        &two_profiles,
+        ORG_CONFIG_PATH,
+        "version: 1\nproviders:\n  claude-us:\n    cli: claude\n    gateway: \"https://us.gw.example.com\"\n  claude-eu:\n    cli: claude\n    gateway: \"https://eu.gw.example.com\"\n",
+    );
+    refused_without_inputs(
+        &two_profiles,
+        "ambiguous_cli_gateway_binding",
+        provider("claude"),
+    )
+    .await;
+
+    let undeclared = launchable_fixture();
+    write(
+        &undeclared,
+        ORG_CONFIG_PATH,
+        &format!("{gateway_claude}    secrets:\n      - ANTHROPIC_AUTH_TOKEN: ORG_TOK\n"),
+    );
+    refused_without_inputs(&undeclared, "unknown_gateway_secret", provider("claude")).await;
+
+    for (org, read_as) in [
+        (
+            "    cli: claude\n    gateway:\n      url: \"https://gw.example.com\"\n      base_url_env: \"1BAD\"\n",
+            "invalid-gateway-env-var",
+        ),
+        (
+            "    cli: claude\n    gateway:\n      url: \"https://gw.example.com\"\n      base_url_env: CUSTOM_BASE_URL\n",
+            "gateway_base_url_env_ignored",
+        ),
+        (
+            "    acp: [\"/opt/agent\"]\n    gateway: \"https://gw.example.com\"\n",
+            "gateway_base_url_unknown",
+        ),
+        (
+            "    cli: claude\n    gateway: \"ftp://gw.example.com\"\n",
+            "invalid-gateway-url",
+        ),
+        (
+            "    cli: claude\n    gateway: \"https://gw.example.com\"\n    secrets:\n      - LD_PRELOAD: ORG_TOK\n",
+            "invalid-provider-secret-var",
+        ),
+    ] {
+        let invalid = launchable_fixture();
+        write(
+            &invalid,
+            ORG_CONFIG_PATH,
+            &format!("version: 1\nproviders:\n  claude:\n{org}"),
+        );
+        let (alone, _) = refused_without_inputs(&invalid, "config_invalid", |kind| {
+            matches!(kind, PreflightIssueKind::ConfigInvalid { .. })
+        })
+        .await;
+        assert!(alone.fix.contains(read_as), "{alone:?}");
+    }
+}
+
+/// Once a host file prints a gateway's URL, the launch report runs on it every check a launch
+/// runs: with this machine's managed settings imposing a base URL at one origin and the file
+/// printing another, `run.start` is refused with `machine_base_url_undeclared` in the words the
+/// launch is refused with, and writes no run, as a literal gateway at that origin is refused.
+///
+/// Reached by: `crates/engine/src/launch_check.rs`, `crates/engine/src/exec_loop/gateway.rs`, `crates/providers/src/launch/resolve.rs`, `crates/providers/src/machine.rs`
+#[tokio::test]
+async fn a_gateway_url_a_host_file_prints_is_checked_against_the_managed_base_url() {
+    const PRINTED: &str = "https://gw-b.corp.example";
+    let undeclared = PreflightIssueKind::Provider {
+        provider: "claude".into(),
+        issue: "machine_base_url_undeclared".into(),
+    };
+    let managed_at_another_origin = |fx: &Fixture| {
+        let managed = fx
+            .engine
+            .host_paths()
+            .system_path(if cfg!(target_os = "macos") {
+                "/Library/Application Support/ClaudeCode/managed-settings.json"
+            } else {
+                "/etc/claude-code/managed-settings.json"
+            });
+        std::fs::create_dir_all(managed.parent().unwrap()).unwrap();
+        std::fs::write(
+            managed,
+            r#"{"env":{"ANTHROPIC_BASE_URL":"https://llm-a.corp.example"}}"#,
+        )
+        .unwrap();
+    };
+
+    let literal = launchable_fixture();
+    managed_at_another_origin(&literal);
+    write(
+        &literal,
+        ORG_CONFIG_PATH,
+        &format!(
+            "version: 1\nproviders:\n  claude:\n    cli: claude\n    gateway: \"{PRINTED}\"\n"
+        ),
+    );
+    let (_, report) = refused_start(&literal, &ship(&[])).await;
+    assert_eq!(kinds(&report), vec![&undeclared], "{report:#?}");
+
+    let sourced = launchable_fixture();
+    managed_at_another_origin(&sourced);
+    let printed = sourced.tmp.path().join("gateway-url");
+    std::fs::write(&printed, format!("{PRINTED}\n")).unwrap();
+    write(
+        &sourced,
+        ORG_CONFIG_PATH,
+        &format!(
+            "version: 1\nproviders:\n  claude:\n    cli: claude\n    gateway:\n      file: \"{}\"\n",
+            printed.display()
+        ),
+    );
+    let (err, report) = refused_start(&sourced, &ship(&[])).await;
+    assert_eq!(err.rule.as_deref(), Some("preflight_blocked"), "{err:?}");
+    assert_eq!(kinds(&report), vec![&undeclared], "{report:#?}");
+    let said = &report.issues[0];
+    assert_eq!(
+        launch_refusal(&sourced.engine).await,
+        vec![(
+            "machine_base_url_undeclared".to_string(),
+            said.message.clone(),
+            said.fix.clone()
+        )],
+        "the launch report says what the launch is refused with"
+    );
+}
+
+/// Under Yunta's built-in gateway a gateway a layer declares at a managed base URL opens
+/// nothing, and the provider naming the URL's host does, on the port the proxy lets a named host
+/// be reached on. So `config.check` reports `machine_base_url_undeclared`, in the words the
+/// launch report says it, while that edit repairs it; both pass once the layer names the host;
+/// and for a managed URL on another port, which no layer opens, the launch report still says the
+/// issue and `config.check` does not.
+///
+/// Reached by: `crates/domain/src/launch.rs`, `crates/providers/src/machine.rs`, `crates/providers/src/launch/resolve.rs`, `crates/engine/src/launch_check.rs`, `crates/server/src/dispatch.rs`
+#[tokio::test]
+async fn config_check_reports_a_managed_url_past_the_builtin_gateway_while_a_layer_opens_it() {
+    // Answers the dial the launch report makes of a loopback gateway.
+    let listening = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let builtin_gateway = format!("http://{}", listening.local_addr().unwrap());
+    let served_past = |managed_url: &str| {
+        let fx = launchable_fixture();
+        let url = builtin_gateway.clone();
+        fx.engine.set_builtin_gateway_info_hook(Arc::new(move || {
+            Some(yunta_providers::launch::BuiltinGateway {
+                url: url.clone(),
+                api: yunta_providers::launch::ModelApi::AnthropicMessages,
+            })
+        }));
+        let managed = fx
+            .engine
+            .host_paths()
+            .system_path(if cfg!(target_os = "macos") {
+                "/Library/Application Support/ClaudeCode/managed-settings.json"
+            } else {
+                "/etc/claude-code/managed-settings.json"
+            });
+        std::fs::create_dir_all(managed.parent().unwrap()).unwrap();
+        std::fs::write(
+            managed,
+            format!(r#"{{"env":{{"ANTHROPIC_BASE_URL":"{managed_url}"}}}}"#),
+        )
+        .unwrap();
+        fx
+    };
+    let undeclared = PreflightIssueKind::Provider {
+        provider: "claude".into(),
+        issue: "machine_base_url_undeclared".into(),
+    };
+    async fn config_check(fx: &Fixture) -> WorkflowCheckView {
+        serde_json::from_value(call_rpc(&fx.disp, "config.check", json!({})).await).unwrap()
+    }
+
+    let openable = served_past("https://llm.corp.example");
+    let report = preflight(&openable, &ship(&[]), PreflightMode::Launch).await;
+    assert_eq!(kinds(&report), vec![&undeclared], "{report:#?}");
+    let said = &report.issues[0];
+    assert!(
+        said.fix
+            .contains("add `llm.corp.example` to `providers.claude.hosts`"),
+        "{said:?}"
+    );
+    let check = config_check(&openable).await;
+    assert!(!check.ok, "{check:#?}");
+    assert_eq!(
+        check
+            .diagnostics
+            .iter()
+            .map(|d| (d.rule.clone(), d.message.clone(), d.fix.clone()))
+            .collect::<Vec<Said>>(),
+        vec![(
+            "machine_base_url_undeclared".to_string(),
+            said.message.clone(),
+            said.fix.clone()
+        )],
+        "{check:#?}"
+    );
+
+    write(
+        &openable,
+        ORG_CONFIG_PATH,
+        "version: 1\nproviders:\n  claude:\n    cli: claude\n    hosts: [llm.corp.example]\n",
+    );
+    let report = preflight(&openable, &ship(&[]), PreflightMode::Launch).await;
+    assert!(report.ok(), "{report:#?}");
+    let check = config_check(&openable).await;
+    assert!(check.ok, "{check:#?}");
+
+    let on_another_port = served_past("https://llm.corp.example:8443");
+    let report = preflight(&on_another_port, &ship(&[]), PreflightMode::Launch).await;
+    assert_eq!(kinds(&report), vec![&undeclared], "{report:#?}");
+    let check = config_check(&on_another_port).await;
+    assert!(check.ok, "{check:#?}");
+}
+
+/// The start's gateway check covers every runner the request overrides with, whether a session
+/// uses it or not, and the launch report says what it refuses once. A `*` override on a
+/// workflow whose node names its own runner sets a default no session uses; naming a runner on
+/// a provider nothing declares, it refuses the start all the same, and the report says it as the
+/// request's override, in readiness too. An override that names no runner is refused for that
+/// alone, before its gateways are read. The same runner put on the node is the provider issue
+/// the launch check says, alone; and a bare CLI the start checks under the gateway profile it
+/// resolves to is said once, under the name the runner gives.
+///
+/// Reached by: `crates/engine/src/engine.rs`, `crates/engine/src/launch_check.rs`, `crates/domain/src/config.rs`
+#[tokio::test]
+async fn every_runner_the_request_overrides_with_has_its_gateway_checked_once() {
+    let fx = launchable_fixture();
+    write(
+        &fx,
+        PROJECT_CONFIG_PATH,
+        &format!("{PROJECT_CONFIG}  other:\n    provider: ghost\n"),
+    );
+    write(
+        &fx,
+        "repo/.yunta/workflows/pinned.yaml",
+        "version: 1\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  work:\n    kind: agent\n    runner: builder\n    prompt: Summarize the repository\n    outputs:\n      summary: text\n",
+    );
+    let overriding = |node: &str| RunRequest {
+        runners: BTreeMap::from([(node.to_string(), RunnerName::parse("other").unwrap())]),
+        ..named("pinned")
+    };
+    let unused = overriding("*");
+    let override_refused = |kind: &PreflightIssueKind| {
+        *kind
+            == PreflightIssueKind::OverrideInvalid {
+                rule: "unknown_provider".into(),
+            }
+    };
+    let (_, report) = refused_alike(&fx, &unused, "unknown_provider", override_refused).await;
+    assert_eq!(report.issues.len(), 1, "{report:#?}");
+    assert!(report.issues[0].message.contains("`ghost`"), "{report:#?}");
+    let ready = preflight(&fx, &unused, PreflightMode::Readiness).await;
+    assert_eq!(ready.issues, report.issues, "{ready:#?}");
+
+    // An override that names no runner refuses the start before its gateways are read.
+    let (_, report) = refused_alike(
+        &fx,
+        &RunRequest {
+            runners: BTreeMap::from([("*".to_string(), RunnerName::parse("nobody").unwrap())]),
+            ..named("pinned")
+        },
+        "unknown_runner",
+        |kind| matches!(kind, PreflightIssueKind::OverrideInvalid { rule } if rule == "unknown_runner"),
+    )
+    .await;
+    assert_eq!(report.issues.len(), 1, "{report:#?}");
+
+    let (_, report) = refused_alike(
+        &fx,
+        &overriding("work"),
+        "unknown_provider",
+        |kind| matches!(kind, PreflightIssueKind::Provider { provider, .. } if provider == "ghost"),
+    )
+    .await;
+    assert_eq!(report.issues.len(), 1, "{report:#?}");
+
+    let aliased = launchable_fixture();
+    write(
+        &aliased,
+        ORG_CONFIG_PATH,
+        "version: 1\nproviders:\n  corp:\n    cli: claude\n    gateway: \"https://gw.example.com\"\n    secrets:\n      - ANTHROPIC_AUTH_TOKEN: ORG_TOK\n",
+    );
+    let (_, report) = refused_alike(&aliased, &ship(&[]), "unknown_gateway_secret", |kind| {
+        matches!(kind, PreflightIssueKind::Provider { provider, .. } if provider == "claude")
+    })
+    .await;
+    assert_eq!(report.issues.len(), 1, "{report:#?}");
+}
+
+/// Yunta's built-in gateway serving `claude` supersedes the gateway a profile declares for it,
+/// so the launch check reads no such block, while the start's gateway check reads it all the
+/// same. For a request that overrides nothing, each rule that check refuses with is said as the
+/// provider's issue, never as the request's override: a secret no layer declares, a project
+/// entry that rebinds the gateway-bound provider, and a bare CLI two gateway profiles bind. A
+/// block the layer refuses as it is read is that layer's issue.
+///
+/// Reached by: `crates/engine/src/engine.rs`, `crates/engine/src/launch_check.rs`, `crates/providers/src/launch/resolve.rs`, `crates/domain/src/config.rs`
+#[tokio::test]
+async fn a_gateway_the_builtin_gateway_supersedes_is_not_said_as_an_override() {
+    let served = || {
+        let fx = launchable_fixture();
+        fx.engine.set_builtin_gateway_info_hook(Arc::new(|| {
+            Some(yunta_providers::launch::BuiltinGateway {
+                url: "http://127.0.0.1:43210".to_string(),
+                api: yunta_providers::launch::ModelApi::AnthropicMessages,
+            })
+        }));
+        fx
+    };
+    let provider = |kind: &PreflightIssueKind| matches!(kind, PreflightIssueKind::Provider { provider, .. } if provider == "claude");
+    let no_override = |report: &PreflightReport| {
+        assert!(
+            !kinds(report)
+                .iter()
+                .any(|kind| matches!(kind, PreflightIssueKind::OverrideInvalid { .. })),
+            "a request that overrides nothing has no override issue: {report:#?}"
+        );
+    };
+    let gateway_claude =
+        "version: 1\nproviders:\n  claude:\n    cli: claude\n    gateway: \"https://gw.example.com\"\n";
+
+    let declared = served();
+    write(&declared, ORG_CONFIG_PATH, gateway_claude);
+    let statuses: Vec<ProviderStatusView> =
+        serde_json::from_value(call_rpc(&declared.disp, "provider.status", json!({})).await)
+            .unwrap();
+    let claude = statuses
+        .iter()
+        .find(|status| status.id == "claude")
+        .unwrap();
+    assert!(
+        claude
+            .gateway
+            .as_ref()
+            .is_some_and(|gateway| gateway.builtin),
+        "the built-in gateway serves claude: {claude:#?}"
+    );
+
+    let undeclared = served();
+    write(
+        &undeclared,
+        ORG_CONFIG_PATH,
+        &format!("{gateway_claude}    secrets:\n      - ANTHROPIC_AUTH_TOKEN: ORG_TOK\n"),
+    );
+    let (_, report) = refused_without_inputs(&undeclared, "unknown_gateway_secret", provider).await;
+    no_override(&report);
+
+    let rebound = served();
+    write(&rebound, ORG_CONFIG_PATH, gateway_claude);
+    write(
+        &rebound,
+        PROJECT_CONFIG_PATH,
+        &format!("{PROJECT_CONFIG}providers:\n  claude:\n    cli: claude\n"),
+    );
+    let (_, report) = refused_without_inputs(
+        &rebound,
+        "config_project_provider_bypasses_gateway",
+        provider,
+    )
+    .await;
+    no_override(&report);
+
+    let two_profiles = served();
+    write(
+        &two_profiles,
+        ORG_CONFIG_PATH,
+        "version: 1\nproviders:\n  claude-us:\n    cli: claude\n    gateway: \"https://us.gw.example.com\"\n  claude-eu:\n    cli: claude\n    gateway: \"https://eu.gw.example.com\"\n",
+    );
+    let (_, report) =
+        refused_without_inputs(&two_profiles, "ambiguous_cli_gateway_binding", provider).await;
+    no_override(&report);
+
+    for org in [
+        "    cli: claude\n    gateway:\n      url: \"https://gw.example.com\"\n      base_url_env: \"1BAD\"\n",
+        "    cli: claude\n    gateway: \"ftp://gw.example.com\"\n",
+    ] {
+        let invalid = served();
+        write(
+            &invalid,
+            ORG_CONFIG_PATH,
+            &format!("version: 1\nproviders:\n  claude:\n{org}"),
+        );
+        let (_, report) = refused_without_inputs(&invalid, "config_invalid", |kind| {
+            matches!(kind, PreflightIssueKind::ConfigInvalid { .. })
+        })
+        .await;
+        no_override(&report);
+    }
+}
+
+/// A start refused for an issue of the policy's and an issue of the request's speaks for the
+/// policy's: the refusal's fix is the policy issue's, and the audit records the start under the
+/// policy's rule, though the report lists the missing input first.
+///
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/protocol/src/views.rs`, `crates/engine/src/engine.rs`
+#[tokio::test]
+async fn a_start_the_policy_refuses_is_audited_under_the_policy_rule() {
+    let fx = launchable_fixture();
+    save_policy(
+        &fx,
+        OrgPolicy {
+            providers_allow: vec!["codex".into()],
+            ..OrgPolicy::default()
+        },
+    )
+    .await;
+    let (err, report) = refused_start(
+        &fx,
+        &RunRequest {
+            request: None,
+            ..ship(&[])
+        },
+    )
+    .await;
+    assert_eq!(
+        kinds(&report),
+        vec![
+            &PreflightIssueKind::InputMissing {
+                input: "request".into()
+            },
+            &PreflightIssueKind::PolicyDenied {
+                rule: "policy_provider_denied".into()
+            },
+        ]
+    );
+    assert_eq!(err.code, ErrorCode::Invalid, "{err:?}");
+    assert_eq!(
+        refused_start_audited_under(&fx).await.as_deref(),
+        Some("policy_provider_denied")
+    );
+    assert_eq!(err.fix, report.issues[1].fix, "{err:?}");
+}
+
+/// The rule the audit records the last `run.start` under, after checking that it records it
+/// as refused.
+async fn refused_start_audited_under(fx: &Fixture) -> Option<String> {
+    let page: AuditExportPage = serde_json::from_value(
+        call_rpc(
+            &fx.disp,
+            "audit.export",
+            json!(AuditExportParams {
+                since_seq: Some(0),
+                limit: Some(100),
+            }),
+        )
+        .await,
+    )
+    .unwrap();
+    let start = page
+        .records
+        .iter()
+        .rev()
+        .find(|record| record.method == "run.start")
+        .expect("the refused start is audited");
+    assert!(!start.allowed, "{start:?}");
+    start.rule.clone()
+}
+
+/// A `claude` profile in the organization layer whose declared loopback gateway nothing
+/// answers at.
+fn unanswered_gateway() -> String {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    format!(
+        "version: 1\nproviders:\n  claude:\n    cli: claude\n    gateway:\n      url: \"http://127.0.0.1:{port}\"\n      access: private\n"
+    )
+}
+
+/// Every check that reads the configuration runs whenever the configuration loads, beside an
+/// issue of a configuration that loads: the strict token budget no provider enforces, or a CA
+/// bundle that does not load. Under a policy the server's run-start check refuses, the report
+/// holds the policy's issue too, the refusal speaks for it and the audit records its rule; and
+/// the gateway step dials a declared loopback gateway nothing answers at. A layer that does not
+/// load asks neither: what it would say is not known while the layer is unread.
+///
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/engine/src/engine.rs`, `crates/protocol/src/views.rs`
+#[tokio::test]
+async fn a_configuration_that_loads_is_checked_whatever_else_it_says() {
+    let strict_budget =
+        PROJECT_CONFIG.replace("limits:\n", "limits:\n  strict_token_budget: true\n");
+    let remote_only = OrgPolicy {
+        execution: ExecutionMode::RemoteOnly,
+        ..OrgPolicy::default()
+    };
+    let is_policy = |kind: &PreflightIssueKind| {
+        *kind
+            == PreflightIssueKind::PolicyDenied {
+                rule: "policy_remote_only".into(),
+            }
+    };
+    let says_key = |key: &'static str| move |kind: &PreflightIssueKind| matches!(kind, PreflightIssueKind::ConfigInvalid { path, .. } if path == key);
+
+    let budget = launchable_fixture();
+    write(&budget, PROJECT_CONFIG_PATH, &strict_budget);
+    let ca_bundle = launchable_fixture();
+    write(
+        &ca_bundle,
+        ORG_CONFIG_PATH,
+        &format!(
+            "version: 1\nnetwork:\n  ca_bundle: \"{}\"\n",
+            ca_bundle.tmp.path().join("corp-ca.pem").display()
+        ),
+    );
+    for (fx, key) in [
+        (&budget, "limits.strict_token_budget"),
+        (&ca_bundle, "network.ca_bundle"),
+    ] {
+        save_policy(fx, remote_only.clone()).await;
+        let (err, report) = refused_start(fx, &ship(&[])).await;
+        assert_eq!(report.issues.len(), 2, "{report:#?}");
+        assert!(kinds(&report).into_iter().any(says_key(key)), "{report:#?}");
+        assert!(kinds(&report).into_iter().any(is_policy), "{report:#?}");
+        let leading = report.leading_issue().unwrap();
+        assert!(is_policy(&leading.kind), "{report:#?}");
+        assert_eq!(err.fix, leading.fix, "{err:?}");
+        assert_eq!(
+            refused_start_audited_under(fx).await.as_deref(),
+            Some("policy_remote_only")
+        );
+    }
+
+    let dialed = launchable_fixture();
+    write(&dialed, PROJECT_CONFIG_PATH, &strict_budget);
+    write(&dialed, ORG_CONFIG_PATH, &unanswered_gateway());
+    let (_, report) = refused_start(&dialed, &ship(&[])).await;
+    assert!(
+        kinds(&report)
+            .into_iter()
+            .any(says_key("limits.strict_token_budget")),
+        "{report:#?}"
+    );
+    assert!(
+        kinds(&report).contains(&&PreflightIssueKind::GatewayUnavailable {
+            provider: "claude".into()
+        }),
+        "{report:#?}"
+    );
+
+    let unread = launchable_fixture();
+    write(&unread, ORG_CONFIG_PATH, &unanswered_gateway());
+    write(&unread, "person/config.yaml", "version: 1\nlimits: [\n");
+    save_policy(&unread, remote_only).await;
+    let (_, report) = refused_start(&unread, &ship(&[])).await;
+    assert!(
+        matches!(
+            kinds(&report).as_slice(),
+            [PreflightIssueKind::ConfigInvalid { scope, .. }] if scope == "person"
+        ),
+        "{report:#?}"
+    );
+    assert_eq!(
+        refused_start_audited_under(&unread).await.as_deref(),
+        Some("config_invalid")
+    );
+}
+
+/// The secret each `needs` workflow declares.
+const LAUNCH_SECRET: &str = "LAUNCH_CHECK_TOKEN";
+
+/// A variable no test sets, so an `env:` source of it gives no value.
+const UNSET_VARIABLE: &str = "YUNTA_LAUNCH_CHECKS_CONTRACT_NEVER_SET";
+
+/// The workflow `needs`: its command node `step` declares [`LAUNCH_SECRET`].
+const COMMAND_NEEDING_SECRET: &str = "version: 1\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  step:\n    kind: command\n    script: \"true\"\n    secrets: [LAUNCH_CHECK_TOKEN]\n";
+
+/// The workflow `needs`: its agent node `work`, as `builder`, declares [`LAUNCH_SECRET`].
+const AGENT_NEEDING_SECRET: &str = "version: 1\ndefaults:\n  runner: builder\n  on_failure: { \"*\": ask }\nnodes:\n  work:\n    kind: agent\n    prompt: Summarize the repository\n    secrets: [LAUNCH_CHECK_TOKEN]\n    outputs:\n      summary: text\n";
+
+/// A repository on a machine where `claude` launches, whose organization layer declares
+/// [`LAUNCH_SECRET`] from `source` (a YAML flow mapping such as `{ env: VAR }`) and whose
+/// workflow `needs` is `workflow`.
+fn needing_secret(source: &str, workflow: &str) -> Fixture {
+    let fx = launchable_fixture();
+    write(
+        &fx,
+        ORG_CONFIG_PATH,
+        &format!("version: 1\nsecrets:\n  {LAUNCH_SECRET}: {source}\n"),
+    );
+    write(&fx, "repo/.yunta/workflows/needs.yaml", workflow);
+    fx
+}
+
+/// Starts `needs` in the engine alone, which no launch report refuses, and returns the issues
+/// its first launch is refused with, as its failure decision shows them.
+async fn first_launch_refusal(engine: &Engine) -> Vec<Said> {
+    let run = engine
+        .start_run(&named("needs"), Actor::person("alice", Surface::Cli))
+        .await
+        .unwrap();
+    let failure = engine
+        .get_run(&run.id)
+        .unwrap()
+        .decisions
+        .into_iter()
+        .find(|d| d.open && d.kind == DecisionKind::Failure)
+        .unwrap_or_else(|| {
+            panic!(
+                "the launch is refused into its failure decision: {:#?}",
+                engine.events_for_run(&run.id).unwrap()
+            )
+        });
+    engine
+        .get_decision(&run.id, &failure.id)
+        .unwrap()
+        .launch_issues
+        .into_iter()
+        .map(|issue| (issue.code, issue.message, issue.fix))
+        .collect()
+}
+
+/// A secret a node declares whose source gives no value is in the launch report in the words its
+/// launch is refused with, under the key to repair, in readiness too, and `run.start` is refused
+/// by that report and writes no run: an `env:` variable that is not set and a `file:` that does
+/// not exist, each read as a launch reads it, for a command node and for an agent node. A remote
+/// reader is told the secret gives no value on the server, and nothing of this machine. A secret
+/// no trusted layer declares is said once. A provider's secret is said by the report and by
+/// `provider.status` as its sessions are refused with it, and not by `config.check`, since the
+/// configuration is right. An `exec:` helper runs only at a launch, so the report neither runs it
+/// nor names it, and a secret that gives a value passes without its value in any report.
+///
+/// Reached by: `crates/engine/src/engine.rs`, `crates/engine/src/launch_check.rs`, `crates/engine/src/exec_loop/confinement.rs`, `crates/sandbox/src/env.rs`
+#[tokio::test]
+async fn a_secret_whose_source_gives_no_value_is_in_the_launch_report() {
+    let key = format!("secrets.{LAUNCH_SECRET}");
+    let at_key = |report: &PreflightReport| -> Vec<PreflightIssue> {
+        report
+            .issues
+            .iter()
+            .filter(|issue| matches!(&issue.kind, PreflightIssueKind::ConfigInvalid { path, .. } if *path == key))
+            .cloned()
+            .collect()
+    };
+    let unset = format!("{{ env: {UNSET_VARIABLE} }}");
+    for (source, workflow) in [
+        (unset.as_str(), COMMAND_NEEDING_SECRET),
+        ("{ file: \"@absent\" }", COMMAND_NEEDING_SECRET),
+        (unset.as_str(), AGENT_NEEDING_SECRET),
+    ] {
+        let probe = TempDir::new().unwrap();
+        let absent = probe.path().join("absent-token");
+        let fx = needing_secret(
+            &source.replace("@absent", &absent.display().to_string()),
+            workflow,
+        );
+        let (err, report) = refused_start(&fx, &named("needs")).await;
+        assert_eq!(err.rule.as_deref(), Some("preflight_blocked"), "{err:?}");
+        assert_eq!(report.issues.len(), 1, "{source}: {report:#?}");
+        let said = at_key(&report);
+        assert_eq!(said.len(), 1, "{source}: {report:#?}");
+        assert_eq!(
+            said[0].kind,
+            PreflightIssueKind::ConfigInvalid {
+                scope: "effective".into(),
+                path: key.clone(),
+                line: None,
+                column: None,
+            }
+        );
+        let ready = preflight(&fx, &named("needs"), PreflightMode::Readiness).await;
+        assert_eq!(at_key(&ready), said, "{ready:#?}");
+
+        let remote = fx
+            .engine
+            .preflight_for_caller_with_mode(&named("needs"), PreflightMode::Launch, false, true)
+            .unwrap();
+        let told = at_key(&remote);
+        assert_eq!(told.len(), 1, "{remote:#?}");
+        assert!(
+            matches!(&told[0].kind, PreflightIssueKind::ConfigInvalid { scope, .. } if scope == "server"),
+            "{remote:#?}"
+        );
+        let daemon_dir = fx.tmp.path().display().to_string();
+        assert!(
+            !told[0].message.contains(UNSET_VARIABLE)
+                && !told[0].message.contains(&daemon_dir)
+                && !told[0].fix.contains(&daemon_dir),
+            "{remote:#?}"
+        );
+
+        assert_eq!(
+            first_launch_refusal(&fx.engine).await,
+            vec![(
+                "secret_unavailable".to_string(),
+                said[0].message.clone(),
+                said[0].fix.clone()
+            )],
+            "{source}: the launch report says what the launch is refused with"
+        );
+    }
+
+    // A secret no trusted layer declares is said once, in the words a launch that lost it is
+    // refused with, and not again as a name the workflow's check does not know.
+    let fx = launchable_fixture();
+    write(
+        &fx,
+        "repo/.yunta/workflows/needs.yaml",
+        COMMAND_NEEDING_SECRET,
+    );
+    let (_, report) = refused_start(&fx, &named("needs")).await;
+    let undeclared = LaunchIssue::from(SecretIssue::Undeclared {
+        name: SecretName::parse(LAUNCH_SECRET).unwrap(),
+    });
+    assert_eq!(
+        report
+            .issues
+            .iter()
+            .map(|issue| (&issue.kind, issue.message.clone(), issue.fix.clone()))
+            .collect::<Vec<_>>(),
+        vec![(
+            &PreflightIssueKind::ConfigInvalid {
+                scope: "effective".into(),
+                path: key.clone(),
+                line: None,
+                column: None,
+            },
+            undeclared.message(false),
+            undeclared.fix(false)
+        )],
+        "{report:#?}"
+    );
+
+    // A secret a provider fills a variable from is resolved by each session of that provider,
+    // and `provider.status` says it as the launch is refused with it.
+    let fx = launchable_fixture();
+    write(
+        &fx,
+        ORG_CONFIG_PATH,
+        &format!(
+            "version: 1\nsecrets:\n  {LAUNCH_SECRET}: {unset}\nproviders:\n  claude:\n    cli: claude\n    secrets:\n      ANTHROPIC_API_KEY: {LAUNCH_SECRET}\n"
+        ),
+    );
+    let (_, report) = refused_start(&fx, &named("launch")).await;
+    assert_eq!(report.issues.len(), 1, "{report:#?}");
+    let said = at_key(&report);
+    assert_eq!(said.len(), 1, "{report:#?}");
+    let statuses: Vec<ProviderStatusView> =
+        serde_json::from_value(call_rpc(&fx.disp, "provider.status", json!({})).await).unwrap();
+    let status: Vec<Said> = statuses
+        .iter()
+        .find(|status| status.id == "claude")
+        .expect("claude status")
+        .issues
+        .iter()
+        .map(|issue| (issue.code.clone(), issue.message.clone(), issue.fix.clone()))
+        .collect();
+    let refused = launch_refusal(&fx.engine).await;
+    assert_eq!(
+        refused,
+        vec![(
+            "secret_unavailable".to_string(),
+            said[0].message.clone(),
+            said[0].fix.clone()
+        )],
+        "the launch report says what the launch is refused with"
+    );
+    assert_eq!(
+        status, refused,
+        "provider.status says what refuses the launch"
+    );
+    let check: WorkflowCheckView =
+        serde_json::from_value(call_rpc(&fx.disp, "config.check", json!({})).await).unwrap();
+    assert!(
+        !check
+            .diagnostics
+            .iter()
+            .any(|d| d.rule == "secret_unavailable"),
+        "a value this machine lacks is not a configuration edit's to fix: {check:#?}"
+    );
+
+    let probe = TempDir::new().unwrap();
+    let ran = probe.path().join("helper-ran");
+    let fx = needing_secret(
+        &format!(
+            "{{ exec: [/bin/sh, -c, \"touch '{}'; exit 3\"] }}",
+            ran.display()
+        ),
+        COMMAND_NEEDING_SECRET,
+    );
+    for mode in [PreflightMode::Launch, PreflightMode::Readiness] {
+        let report = preflight(&fx, &named("needs"), mode).await;
+        assert!(report.ok(), "{report:#?}");
+    }
+    assert!(!ran.exists(), "a check ran the secret's helper");
+
+    let value = "launch-check-value-7c1e";
+    let token = probe.path().join("token");
+    std::fs::write(&token, format!("{value}\n")).unwrap();
+    let fx = needing_secret(
+        &format!("{{ file: \"{}\" }}", token.display()),
+        COMMAND_NEEDING_SECRET,
+    );
+    for mode in [PreflightMode::Launch, PreflightMode::Readiness] {
+        let report = preflight(&fx, &named("needs"), mode).await;
+        assert!(report.ok(), "{report:#?}");
+        assert!(
+            !serde_json::to_string(&report).unwrap().contains(value),
+            "{report:#?}"
+        );
+    }
+}
+
+/// A secret of a command a launch of the workflow runs is in the launch report under its key, as
+/// a secret a node declares is: the command of an agent node's `run:` criterion, the seed command
+/// of the environment a node needs, and a guard when a node writes the tree. The report of a
+/// workflow no node of which writes the tree says nothing of a guard's secret, because no launch
+/// of that run resolves it.
+///
+/// Reached by: `crates/engine/src/launch_check.rs`, `crates/engine/src/engine.rs`, `crates/domain/src/scheduler.rs`
+#[tokio::test]
+async fn a_secret_of_a_command_the_workflow_runs_is_in_the_launch_report() {
+    const CHECK_COMMAND: &str =
+        "commands:\n  check:\n    cmd: \"true\"\n    secrets: [LAUNCH_CHECK_TOKEN]\n";
+    const READ_ONLY: &str = "version: 1\ndefaults:\n  runner: builder\n  on_failure: { \"*\": ask }\nnodes:\n  work:\n    kind: agent\n    prompt: Summarize the repository\n    outputs:\n      summary: text\n";
+    const IN_ENVIRONMENT: &str = "version: 1\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  step:\n    kind: command\n    environment: db\n    script: \"true\"\n";
+    let judged =
+        format!("{READ_ONLY}    criteria:\n      - {{ run: check, proves: the check passes }}\n");
+    let seeded = format!(
+        "workspace:\n  environments:\n    db:\n      seed_command: check\n      services:\n        pg:\n          image: \"ghcr.io/org/postgres@sha256:{}\"\n          port: 5432\n",
+        "c".repeat(64)
+    );
+    let writer = edit_workflow("");
+    let key = format!("secrets.{LAUNCH_SECRET}");
+    for (case, project, workflow, said) in [
+        ("a criterion's command", "", judged.as_str(), true),
+        (
+            "an environment's seed command",
+            seeded.as_str(),
+            IN_ENVIRONMENT,
+            true,
+        ),
+        (
+            "a guard of a run that writes the tree",
+            "guards: [check]\n",
+            writer.as_str(),
+            true,
+        ),
+        (
+            "a guard of a run that writes nothing",
+            "guards: [check]\n",
+            READ_ONLY,
+            false,
+        ),
+    ] {
+        let fx = needing_secret(&format!("{{ env: {UNSET_VARIABLE} }}"), workflow);
+        write(
+            &fx,
+            PROJECT_CONFIG_PATH,
+            &format!("{PROJECT_CONFIG}{CHECK_COMMAND}{project}"),
+        );
+        for mode in [PreflightMode::Launch, PreflightMode::Readiness] {
+            let report = preflight(&fx, &named("needs"), mode).await;
+            let at_key = report
+                .issues
+                .iter()
+                .filter(|issue| {
+                    matches!(&issue.kind, PreflightIssueKind::ConfigInvalid { path, .. } if *path == key)
+                })
+                .count();
+            assert_eq!(at_key, usize::from(said), "{case}: {report:#?}");
+            assert_eq!(report.ok(), !said, "{case}: {report:#?}");
+        }
+    }
+}
+
+/// A node the request's inputs rule out for the whole run launches nothing, so the launch report
+/// leaves out what only it needs: its secret, its provider, and the workflow only it calls. With
+/// inputs that let it run the report says each, and `run.start` decides by the same report. A
+/// node whose `when:` waits on a gate's answer stays in the report, because the run may still
+/// launch it.
+///
+/// Reached by: `crates/engine/src/engine.rs`, `crates/engine/src/launch_check.rs`, `crates/domain/src/scheduler.rs`
+#[tokio::test]
+async fn a_node_the_inputs_rule_out_is_left_out_of_the_launch_report() {
+    const DEEP_INPUT: &str = "version: 1\ndefaults:\n  runner: builder\n  on_failure: { \"*\": ask }\ninputs:\n  deep: { type: bool, default: false }\nnodes:\n  note:\n    kind: command\n    script: \"true\"\n";
+    let unset = format!("{{ env: {UNSET_VARIABLE} }}");
+    let deep = RunRequest {
+        inputs: BTreeMap::from([("deep".to_string(), "true".to_string())]),
+        ..named("needs")
+    };
+    let secret_key = format!("secrets.{LAUNCH_SECRET}");
+    let names_secret = |report: &PreflightReport| {
+        report.issues.iter().any(|issue| {
+            matches!(&issue.kind, PreflightIssueKind::ConfigInvalid { path, .. } if *path == secret_key)
+        })
+    };
+    let names_provider = |report: &PreflightReport| {
+        report
+            .issues
+            .iter()
+            .any(|issue| matches!(&issue.kind, PreflightIssueKind::Provider { .. }))
+    };
+
+    let fx = needing_secret(
+        &unset,
+        &format!("{DEEP_INPUT}  step:\n    kind: command\n    script: \"true\"\n    when: 'inputs.deep'\n    secrets: [LAUNCH_CHECK_TOKEN]\n"),
+    );
+    for mode in [PreflightMode::Launch, PreflightMode::Readiness] {
+        let report = preflight(&fx, &named("needs"), mode).await;
+        assert!(report.ok(), "the node's secret is left out: {report:#?}");
+    }
+    let (err, report) = refused_start(&fx, &deep).await;
+    assert_eq!(err.rule.as_deref(), Some("preflight_blocked"), "{err:?}");
+    assert!(names_secret(&report), "{report:#?}");
+    let started: RunView =
+        serde_json::from_value(call_rpc(&fx.disp, "run.start", json!(named("needs"))).await)
+            .unwrap();
+    assert_eq!(started.status, RunStatus::Finished, "{started:#?}");
+
+    let fx = needing_secret(
+        &unset,
+        "version: 1\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  ask:\n    kind: gate\n    options: [{ id: go, label: Go }, { id: stop, label: Stop }]\n  step:\n    kind: command\n    script: \"true\"\n    after: [ask]\n    when: 'gates.ask == \"go\"'\n    secrets: [LAUNCH_CHECK_TOKEN]\n",
+    );
+    let report = preflight(&fx, &named("needs"), PreflightMode::Launch).await;
+    assert!(
+        names_secret(&report),
+        "a gate's answer rules nothing out: {report:#?}"
+    );
+
+    // On this machine `claude` cannot launch, so a session of `builder` is refused.
+    let fx = fixture();
+    for (case, node) in [
+        (
+            "its provider",
+            "  review:\n    kind: agent\n    when: 'inputs.deep'\n    prompt: Review the repository\n    outputs:\n      summary: text\n",
+        ),
+        (
+            "the workflow only it calls",
+            "  sub:\n    kind: call\n    when: 'inputs.deep'\n    workflow: launch\n",
+        ),
+    ] {
+        write(
+            &fx,
+            "repo/.yunta/workflows/needs.yaml",
+            &format!("{DEEP_INPUT}{node}"),
+        );
+        let report = preflight(&fx, &named("needs"), PreflightMode::Launch).await;
+        assert!(report.ok(), "{case} is left out: {report:#?}");
+        let report = preflight(&fx, &deep, PreflightMode::Launch).await;
+        assert!(names_provider(&report), "{case} is said: {report:#?}");
+    }
+}
+
+/// The start checks the gateway of every runner a node names, whatever the run's inputs, so a
+/// gateway the configuration gets wrong refuses the start for a runner that only a node the
+/// inputs rule out names. The launch report says it as that provider's issue under the rule the
+/// start refuses with, in readiness too, and `run.start` is refused as the configuration's
+/// fault: the request overrides nothing, so no override of its own is at fault. With inputs that
+/// let the node run, the launch check says the same provider once. A runner the request puts on
+/// such a node is a runner a node names too, so its gateway is never the request's own issue.
+///
+/// Reached by: `crates/engine/src/engine.rs`, `crates/engine/src/launch_check.rs`, `crates/domain/src/config.rs`, `crates/domain/src/scheduler.rs`
+#[tokio::test]
+async fn a_gateway_fault_of_a_runner_only_a_ruled_out_node_names_is_the_providers_issue() {
+    let fx = launchable_fixture();
+    write(
+        &fx,
+        ORG_CONFIG_PATH,
+        "version: 1\nproviders:\n  claude:\n    cli: claude\n    gateway: \"https://gw.example.com\"\n    secrets:\n      - ANTHROPIC_AUTH_TOKEN: ORG_TOK\n",
+    );
+    write(
+        &fx,
+        "repo/.yunta/workflows/needs.yaml",
+        "version: 1\ndefaults:\n  runner: builder\n  on_failure: { \"*\": ask }\ninputs:\n  deep: { type: bool, default: false }\nnodes:\n  note:\n    kind: command\n    script: \"true\"\n  review:\n    kind: agent\n    when: 'inputs.deep'\n    prompt: Review the repository\n    outputs:\n      summary: text\n  audit:\n    kind: agent\n    when: 'inputs.deep'\n    prompt: Audit the repository\n    outputs:\n      summary: text\n",
+    );
+    let the_providers = PreflightIssueKind::Provider {
+        provider: "claude".into(),
+        issue: "unknown_gateway_secret".into(),
+    };
+
+    let ruled_out = named("needs");
+    let (_, report) = refused_alike(&fx, &ruled_out, "unknown_gateway_secret", |kind| {
+        *kind == the_providers
+    })
+    .await;
+    assert_eq!(kinds(&report), vec![&the_providers], "{report:#?}");
+    let err = rpc(&fx.disp, "run.start", json!(ruled_out))
+        .await
+        .expect_err("the launch report blocks the start");
+    assert_eq!(err.code, ErrorCode::Refused, "{err:?}");
+    let ready = preflight(&fx, &ruled_out, PreflightMode::Readiness).await;
+    assert_eq!(ready.issues, report.issues, "{ready:#?}");
+
+    let deep = RunRequest {
+        inputs: BTreeMap::from([("deep".to_string(), "true".to_string())]),
+        ..named("needs")
+    };
+    let (_, report) = refused_alike(&fx, &deep, "unknown_gateway_secret", |kind| {
+        matches!(kind, PreflightIssueKind::Provider { provider, .. } if provider == "claude")
+    })
+    .await;
+    assert_eq!(report.issues.len(), 1, "{report:#?}");
+
+    // `other` is on a provider nothing declares, a second fault the start's check never reaches.
+    write(
+        &fx,
+        PROJECT_CONFIG_PATH,
+        &format!("{PROJECT_CONFIG}  other:\n    provider: ghost\n"),
+    );
+    let put_on_a_node = RunRequest {
+        runners: BTreeMap::from([("audit".to_string(), RunnerName::parse("other").unwrap())]),
+        ..named("needs")
+    };
+    let (_, report) = refused_alike(&fx, &put_on_a_node, "unknown_gateway_secret", |kind| {
+        *kind == the_providers
+    })
+    .await;
+    assert_eq!(kinds(&report), vec![&the_providers], "{report:#?}");
+}
+
+/// A gateway fault is never the request's own while the runners the nodes use fail the start's
+/// check. A runner a node's runner falls back to is checked for that node, so the request naming
+/// it in an override no node takes makes no fault of the configuration its own; and a provider a
+/// node's runner is on stays the configuration's when such an override names another runner on
+/// it. In both the report says the one provider issue the start refuses with, and `run.start` is
+/// refused as the configuration's fault.
+///
+/// Reached by: `crates/engine/src/engine.rs`, `crates/domain/src/config.rs`
+#[tokio::test]
+async fn a_gateway_fault_a_node_reaches_is_never_the_requests_override() {
+    let fx = launchable_fixture();
+    write(
+        &fx,
+        ORG_CONFIG_PATH,
+        "version: 1\nproviders:\n  claude:\n    cli: claude\n    gateway: \"https://gw.example.com\"\n    secrets:\n      - ANTHROPIC_AUTH_TOKEN: ORG_TOK\n",
+    );
+    // `builder` falls back to `spare`, on a provider nothing declares; `another` is on `claude`.
+    write(
+        &fx,
+        PROJECT_CONFIG_PATH,
+        &format!("{PROJECT_CONFIG}    fallback: [spare]\n  another:\n    provider: claude\n  spare:\n    provider: ghost\n"),
+    );
+    write(
+        &fx,
+        "repo/.yunta/workflows/pinned.yaml",
+        "version: 1\ndefaults:\n  on_failure: { \"*\": ask }\ninputs:\n  deep: { type: bool, default: false }\nnodes:\n  note:\n    kind: command\n    script: \"true\"\n  review:\n    kind: agent\n    runner: builder\n    when: 'inputs.deep'\n    prompt: Review the repository\n    outputs:\n      summary: text\n",
+    );
+    let the_providers = PreflightIssueKind::Provider {
+        provider: "claude".into(),
+        issue: "unknown_gateway_secret".into(),
+    };
+
+    for unused_default in ["spare", "another"] {
+        let req = RunRequest {
+            runners: BTreeMap::from([(
+                "*".to_string(),
+                RunnerName::parse(unused_default).unwrap(),
+            )]),
+            ..named("pinned")
+        };
+        let (_, report) = refused_alike(&fx, &req, "unknown_gateway_secret", |kind| {
+            *kind == the_providers
+        })
+        .await;
+        assert_eq!(
+            kinds(&report),
+            vec![&the_providers],
+            "`*: {unused_default}`: {report:#?}"
+        );
+        let err = rpc(&fx.disp, "run.start", json!(req))
+            .await
+            .expect_err("the launch report blocks the start");
+        assert_eq!(
+            err.code,
+            ErrorCode::Refused,
+            "`*: {unused_default}`: {err:?}"
+        );
+    }
+}
+
+/// A gateway fault is the request's own when the runners the nodes use pass the start's check
+/// and a runner only its override names does not, whatever the two providers share: a person's
+/// stale `providers.claude` entry leaves the bare CLI ambiguous, the node's runner is on the
+/// organization's profile of that CLI, and the request's `*` override, which no node takes,
+/// names a runner on the bare CLI. The report says that one issue as the request's, `run.start`
+/// is refused as the request's fault, and the same request without the override passes.
+///
+/// Reached by: `crates/engine/src/engine.rs`, `crates/domain/src/config.rs`
+#[tokio::test]
+async fn a_gateway_fault_of_a_bare_cli_only_the_override_names_is_the_requests() {
+    let fx = launchable_fixture();
+    write(
+        &fx,
+        ORG_CONFIG_PATH,
+        "version: 1\nproviders:\n  claude-corp:\n    cli: claude\n    gateway: \"https://claude.gw.example.com\"\n  codex-corp:\n    cli: codex\n    gateway: \"https://codex.gw.example.com\"\n",
+    );
+    // Dropped as the layers merge: it rebinds a CLI the organization binds to a gateway.
+    write(
+        &fx,
+        "person/config.yaml",
+        "version: 1\nproviders:\n  claude:\n    cli: codex\n",
+    );
+    write(
+        &fx,
+        PROJECT_CONFIG_PATH,
+        "version: 1\nlimits:\n  parallel_runs: 1\nrunners:\n  primary:\n    provider: claude-corp\n  spare:\n    provider: claude\n",
+    );
+    write(
+        &fx,
+        "repo/.yunta/workflows/pinned.yaml",
+        "version: 1\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  work:\n    kind: agent\n    runner: primary\n    prompt: Summarize the repository\n    outputs:\n      summary: text\n",
+    );
+    let unused_default = RunRequest {
+        runners: BTreeMap::from([("*".to_string(), RunnerName::parse("spare").unwrap())]),
+        ..named("pinned")
+    };
+    let the_requests = PreflightIssueKind::OverrideInvalid {
+        rule: "ambiguous_cli_gateway_binding".into(),
+    };
+
+    let (_, report) = refused_alike(
+        &fx,
+        &unused_default,
+        "ambiguous_cli_gateway_binding",
+        |kind| *kind == the_requests,
+    )
+    .await;
+    assert_eq!(kinds(&report), vec![&the_requests], "{report:#?}");
+    let err = rpc(&fx.disp, "run.start", json!(unused_default))
+        .await
+        .expect_err("the launch report blocks the start");
+    assert_eq!(err.code, ErrorCode::Invalid, "{err:?}");
+
+    let without = preflight(&fx, &named("pinned"), PreflightMode::Launch).await;
+    assert!(without.ok(), "{without:#?}");
+}
+
+/// A runner a node names that nothing declares is one fault, said once: the start's gateway
+/// check refuses that name too, read as a provider, and the report does not say it again. The
+/// request's `*` override, which no node takes, names a declared runner on a provider nothing
+/// declares; it answers for that only once the nodes' own runners pass the check, so declaring a
+/// runner under the missing name leaves the override as the one issue, the request's.
+///
+/// Reached by: `crates/engine/src/engine.rs`, `crates/domain/src/config.rs`
+#[tokio::test]
+async fn a_missing_runner_is_said_once_and_the_requests_unused_override_after_it() {
+    let fx = launchable_fixture();
+    let builder_on_ghost = PROJECT_CONFIG.replace("provider: claude", "provider: ghost");
+    write(&fx, PROJECT_CONFIG_PATH, &builder_on_ghost);
+    write(
+        &fx,
+        "repo/.yunta/workflows/ghosts.yaml",
+        "version: 1\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  review:\n    kind: agent\n    runner: ghost\n    prompt: Review the repository\n    outputs:\n      summary: text\n",
+    );
+    let unused_default = RunRequest {
+        runners: BTreeMap::from([("*".to_string(), RunnerName::parse("builder").unwrap())]),
+        ..named("ghosts")
+    };
+
+    let (err, report) = refused_start(&fx, &unused_default).await;
+    assert_eq!(
+        kinds(&report),
+        vec![&PreflightIssueKind::MissingRunners {
+            runners: vec!["ghost".into()],
+        }],
+        "{report:#?}"
+    );
+    assert_eq!(err.code, ErrorCode::Refused, "{err:?}");
+
+    write(
+        &fx,
+        PROJECT_CONFIG_PATH,
+        &format!("{builder_on_ghost}  ghost:\n    provider: claude\n"),
+    );
+    let (err, report) = refused_start(&fx, &unused_default).await;
+    assert_eq!(
+        kinds(&report),
+        vec![&PreflightIssueKind::OverrideInvalid {
+            rule: "unknown_provider".into(),
+        }],
+        "{report:#?}"
+    );
+    assert!(
+        report.issues[0].message.contains("`builder`"),
+        "{report:#?}"
+    );
+    assert_eq!(err.code, ErrorCode::Invalid, "{err:?}");
+}

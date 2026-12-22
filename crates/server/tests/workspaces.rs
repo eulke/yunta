@@ -24,6 +24,7 @@ fn open(tmp: &TempDir) -> Dispatcher {
         Arc::new(InMemoryForge::new()),
         Arc::new(|| Timestamp::from_millis(1_760_000_000_000)),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
     Dispatcher::new(Arc::new(engine), data.join("daemon.sock"), "admin".into()).unwrap()
@@ -850,4 +851,274 @@ async fn enterprise_workspace_journey_from_team_grants_through_operation_initiat
         rpc_ok(&d, &alice, "workspace.list", json!({})).await["items"][0]["id"],
         "checkout"
     );
+}
+
+/// Detached workspace launches preserve authorization before launch checks, workspace
+/// normalization, target identity, launch-report refusals, and idempotent retries while the
+/// admitted run occupies the only `limits.parallel_runs` slot.
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/server/src/dispatch/work.rs`, `crates/engine/src/engine.rs`.
+#[tokio::test]
+async fn workspace_detached_start_preserves_target_idempotency_and_launch_refusals() {
+    use futures_util::future::BoxFuture;
+    use std::time::Duration;
+    use tokio::sync::{broadcast, Notify};
+    use yunta_domain::event::RunStatus;
+    use yunta_domain::id::RunId;
+    use yunta_protocol::views::{PreflightIssueKind, PreflightReport, SubscriptionEvent};
+    use yunta_providers::declaration::ProviderKind;
+    use yunta_providers::port::{ProviderError, ProviderRuntime, Session, SessionSpec};
+    use yunta_testkit::agent_double::{ProtocolTestMode, ProtocolTestProvider, TestProviderTrace};
+
+    /// Upper bound on waiting for a held provider session or detached run settlement.
+    const WAIT_BOUND: Duration = Duration::from_secs(30);
+
+    #[derive(Clone, Default)]
+    struct Hold {
+        opening: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    struct HeldProvider {
+        hold: Hold,
+        inner: ProtocolTestProvider,
+    }
+
+    impl ProviderRuntime for HeldProvider {
+        fn kind(&self) -> ProviderKind {
+            self.inner.kind()
+        }
+
+        fn open<'a>(&'a self, spec: SessionSpec) -> BoxFuture<'a, Result<Session, ProviderError>> {
+            Box::pin(async move {
+                self.hold.opening.notify_one();
+                self.hold.release.notified().await;
+                self.inner.open(spec).await
+            })
+        }
+    }
+
+    let (tmp, d, _) = fixture().await;
+    let shop_root = tmp.path().join("shop");
+    std::fs::write(
+        shop_root.join(".yunta/config.yaml"),
+        "version: 1\nlimits:\n  parallel_runs: 1\nrunners:\n  builder:\n    provider: claude\n    model: sonnet\n",
+    )
+    .unwrap();
+    std::fs::write(
+        shop_root.join(".yunta/workflows/held.yaml"),
+        r#"version: 1
+defaults:
+  runner: builder
+  on_failure: { "*": ask }
+inputs:
+  ticket: { type: text, required: true }
+nodes:
+  work:
+    kind: agent
+    prompt: "Check ${inputs.ticket}"
+    outputs:
+      summary: text
+"#,
+    )
+    .unwrap();
+
+    let hold = Hold::default();
+    let trace = TestProviderTrace::new();
+    let provider_hold = hold.clone();
+    d.engine().set_provider_factory(Arc::new(move |kind| {
+        Box::new(HeldProvider {
+            hold: provider_hold.clone(),
+            inner: ProtocolTestProvider::new(
+                kind,
+                ProtocolTestMode::AutoFulfill,
+                Arc::clone(&trace),
+            ),
+        })
+    }));
+    let d = Arc::new(d);
+    d.attach_self(&d);
+
+    let alice = user("alice", Role::Runner);
+    let bob = user("bob", Role::Runner);
+
+    let bob_preflight = d
+        .handle_with_auth(
+            RpcRequest::new(
+                RpcId::Number(1),
+                "run.preflight",
+                json!({"project": "shop", "workflow": "held", "mode": "launch"}),
+            ),
+            Surface::Web,
+            &bob,
+        )
+        .await
+        .error
+        .expect("read-only member is refused on run.preflight");
+    assert_eq!(bob_preflight.data.code, ErrorCode::Forbidden);
+    assert!(PreflightReport::of_refusal(&bob_preflight.data).is_none());
+
+    let bob_start = d
+        .handle_with_auth(
+            RpcRequest::new(
+                RpcId::Number(1),
+                "run.start",
+                json!({"project": "shop", "workflow": "held", "return_after_commit": true}),
+            ),
+            Surface::Web,
+            &bob,
+        )
+        .await
+        .error
+        .expect("read-only member is refused on run.start");
+    assert_eq!(bob_start.data.code, ErrorCode::Forbidden);
+    assert!(PreflightReport::of_refusal(&bob_start.data).is_none());
+
+    let preflight: PreflightReport = serde_json::from_value(
+        rpc_ok(
+            &d,
+            &alice,
+            "run.preflight",
+            json!({"project": "shop", "workflow": "held", "mode": "launch"}),
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(
+        preflight
+            .target
+            .as_ref()
+            .and_then(|t| t.workspace.as_deref()),
+        Some("checkout")
+    );
+    assert_eq!(
+        preflight.target.as_ref().map(|t| t.project_id.as_str()),
+        Some("shop")
+    );
+    assert_eq!(
+        preflight.issues.iter().map(|i| &i.kind).collect::<Vec<_>>(),
+        vec![&PreflightIssueKind::InputMissing {
+            input: "ticket".into(),
+        }]
+    );
+
+    let refused = d
+        .handle_with_auth(
+            RpcRequest::new(
+                RpcId::Number(1),
+                "run.start",
+                json!({"project": "shop", "workflow": "held", "return_after_commit": true}),
+            ),
+            Surface::Web,
+            &alice,
+        )
+        .await
+        .error
+        .expect("missing required input refuses detached workspace launch");
+    assert_eq!(refused.data.code, ErrorCode::Invalid);
+    let refused_report =
+        PreflightReport::of_refusal(&refused.data).expect("refusal carries launch report");
+    assert_eq!(refused_report.issues, preflight.issues);
+    assert_eq!(
+        admin(&d, "run.list", json!({"all": true})).await["items"],
+        json!([])
+    );
+    assert_eq!(
+        rpc_ok(&d, &alice, "work.list", json!({})).await["items"],
+        json!([])
+    );
+
+    let mut told = d.subscribe_notifications();
+    let keyed = json!({
+        "project": "shop",
+        "workflow": "held",
+        "inputs": {"ticket": "T-1"},
+        "idempotency_key": "ws-detached-1",
+        "return_after_commit": true
+    });
+    let first = rpc_ok(&d, &alice, "run.start", keyed.clone()).await;
+    assert_eq!(first["status"], "running");
+    assert_eq!(first["sessions"], json!([]));
+    assert_eq!(first["target"]["workspace"], "checkout");
+    assert_eq!(first["target"]["project_id"], "shop");
+    assert!(first["target"]["work_item"].is_string());
+    let run_id = RunId::parse(first["id"].as_str().unwrap()).unwrap();
+
+    tokio::time::timeout(WAIT_BOUND, hold.opening.notified())
+        .await
+        .expect("detached drive opens first node session");
+
+    let blocked = d
+        .handle_with_auth(
+            RpcRequest::new(
+                RpcId::Number(1),
+                "run.start",
+                json!({
+                    "project": "shop",
+                    "workflow": "held",
+                    "inputs": {"ticket": "T-2"},
+                    "idempotency_key": "ws-detached-2",
+                    "return_after_commit": true
+                }),
+            ),
+            Surface::Web,
+            &alice,
+        )
+        .await
+        .error
+        .expect("second workspace run is refused while parallel_runs cap is full");
+    let blocked_report =
+        PreflightReport::of_refusal(&blocked.data).expect("parallel_runs refusal carries report");
+    assert!(blocked_report
+        .issues
+        .iter()
+        .any(|i| matches!(i.kind, PreflightIssueKind::ParallelRunsCap { .. })));
+
+    assert_eq!(
+        rpc(
+            &d,
+            &alice,
+            "run.start",
+            json!({
+                "project": "shop",
+                "workflow": "held",
+                "inputs": {"ticket": "T-changed"},
+                "idempotency_key": "ws-detached-1",
+                "return_after_commit": true
+            }),
+        )
+        .await,
+        Err(ErrorCode::Conflict)
+    );
+
+    let retried = rpc_ok(&d, &alice, "run.start", keyed).await;
+    assert_eq!(retried["id"], first["id"]);
+    assert_eq!(retried["target"]["work_item"], first["target"]["work_item"]);
+
+    hold.release.notify_one();
+    let settled = tokio::time::timeout(WAIT_BOUND, async {
+        loop {
+            let notif = match told.recv().await {
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                received => received.expect("notification stream remains open"),
+            };
+            if let Some(SubscriptionEvent::RunChanged { change, .. }) =
+                SubscriptionEvent::from_notification(&notif)
+            {
+                if change.run_id == run_id && change.snapshot.status != RunStatus::Running {
+                    break change.snapshot;
+                }
+            }
+        }
+    })
+    .await
+    .expect("detached workspace run settles after hold release");
+    assert_eq!(settled.status, RunStatus::Finished);
+
+    let items = rpc_ok(&d, &alice, "work.list", json!({})).await["items"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["run_id"], first["id"]);
+    assert_eq!(items[0]["status"], "finished");
 }

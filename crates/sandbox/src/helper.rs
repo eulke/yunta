@@ -463,16 +463,17 @@ assert s.recv(2) == b"OK"
             let _ = term_tx.send(()).await;
         });
 
-        // Block SIGTERM and SIGALRM before announcing readiness so an early SIGTERM
-        // stays pending for `sigwait` instead of racing `pause`, and SIGALRM bounds
-        // the wait on both Linux and macOS if forwarding fails.
+        // Set the default disposition first because macOS discards an ignored signal even while
+        // it is blocked. Then block SIGTERM and SIGALRM before announcing readiness so an early
+        // SIGTERM stays pending for `sigwait` instead of racing `pause`, and SIGALRM bounds the
+        // wait on both Linux and macOS if forwarding fails.
         let py_code = format!(
             concat!(
                 "import signal, socket, sys\n",
                 "sigs = (signal.SIGTERM, signal.SIGALRM)\n",
-                "signal.pthread_sigmask(signal.SIG_BLOCK, sigs)\n",
                 "signal.signal(signal.SIGTERM, signal.SIG_DFL)\n",
                 "signal.signal(signal.SIGALRM, signal.SIG_DFL)\n",
+                "signal.pthread_sigmask(signal.SIG_BLOCK, sigs)\n",
                 "signal.alarm(10)\n",
                 "with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:\n",
                 "    s.connect({sock:?})\n",

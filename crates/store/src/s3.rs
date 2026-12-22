@@ -134,15 +134,17 @@ impl S3IoRuntime {
             .map_err(|_| StoreError::S3("S3 I/O task terminated without reply".to_string()))?
     }
 
-    fn build_http_client(&self) -> Result<reqwest::Client, StoreError> {
+    fn build_http_client(
+        &self,
+        http: reqwest::ClientBuilder,
+    ) -> Result<reqwest::Client, StoreError> {
         let Some(rt) = self.rt.as_ref() else {
             return Err(StoreError::S3(
                 "S3 I/O runtime already shut down".to_string(),
             ));
         };
         let _guard = rt.enter();
-        reqwest::Client::builder()
-            .timeout(Duration::from_secs(S3_HTTP_TIMEOUT_SECS))
+        http.timeout(Duration::from_secs(S3_HTTP_TIMEOUT_SECS))
             .no_proxy()
             .build()
             .map_err(|e| StoreError::S3(format!("failed to build S3 HTTP client: {e}")))
@@ -166,10 +168,11 @@ pub struct S3BlobStore {
 
 impl S3BlobStore {
     /// Creates a new [`S3BlobStore`] client bound to `config`, validating its endpoint URL.
-    pub fn new(config: S3Config) -> Result<Self, StoreError> {
+    /// `http` is a builder that already trusts the roots of its process.
+    pub fn new(config: S3Config, http: reqwest::ClientBuilder) -> Result<Self, StoreError> {
         validate_s3_config(&config)?;
         let io_rt = Arc::new(S3IoRuntime::new()?);
-        let http = io_rt.build_http_client()?;
+        let http = io_rt.build_http_client(http)?;
         Ok(Self {
             config,
             http,
@@ -960,15 +963,18 @@ mod tests {
 
     #[test]
     fn presigned_urls_emit_standard_aws_sigv4_query_parameters() {
-        let s3 = S3BlobStore::new(S3Config {
-            endpoint: "http://127.0.0.1:9000".to_string(),
-            bucket: "yunta-blobs".to_string(),
-            region: "us-east-1".to_string(),
-            access_key: "AKIAEXAMPLE".to_string(),
-            secret_key: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY".to_string(),
-            session_token: None,
-            force_path_style: true,
-        })
+        let s3 = S3BlobStore::new(
+            S3Config {
+                endpoint: "http://127.0.0.1:9000".to_string(),
+                bucket: "yunta-blobs".to_string(),
+                region: "us-east-1".to_string(),
+                access_key: "AKIAEXAMPLE".to_string(),
+                secret_key: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY".to_string(),
+                session_token: None,
+                force_path_style: true,
+            },
+            reqwest::Client::builder(),
+        )
         .unwrap();
 
         let digest = Digest::of_bytes(b"checkpoint-bundle");

@@ -8,12 +8,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
 
-use crate::config::Config;
+use crate::config::RunConfig;
 use crate::document::{FindingSeverity, TokenTotals};
 use crate::event::{
     CapKind, CriterionVerdict, DeadlineKind, DecisionKind, DecisionOption, Event, EventBody,
     Failure, NoteKey, RunOutcome, RunStatus, RunTarget, StopReason,
 };
+use crate::grant::GrantScope;
 use crate::id::{
     DecisionId, Digest, EnvName, FindingId, GateId, LeaseId, NodePath, OptionId, OutputName,
     ProjectId, RunId, Seq, SessionId, StepId, Timestamp, WorkflowName,
@@ -114,7 +115,12 @@ pub struct RunState {
     pub target: Option<Box<RunTarget>>,
     pub workflow: Option<WorkflowName>,
     pub workflow_digest: Option<Digest>,
-    pub config: Config,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_config_blob: Option<Digest>,
+    /// Whether a remote caller started the run, so no launch of it reads the person layer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remote_caller: bool,
+    pub config: RunConfig,
     pub status: RunStatus,
     pub stop_reason: Option<StopReason>,
     pub outcome: Option<RunOutcome>,
@@ -140,7 +146,9 @@ pub struct RunState {
     #[serde_as(as = "Vec<(_, _)>")]
     pub deadlines: BTreeMap<Seq, (DeadlineKind, Timestamp)>,
     pub tokens: TokenTotals,
-    pub grants: BTreeMap<String, u64>,
+    /// Amounts people granted, by what each raises. Read through [`RunState::granted`].
+    #[serde_as(as = "Vec<(_, _)>")]
+    pub grants: BTreeMap<GrantScope, u64>,
     pub open_findings: BTreeMap<FindingId, FindingSeverity>,
     /// Sequence of the last passing judgment for each candidate. A snapshot
     /// without that evidence must recheck the commit before delivery.
@@ -189,7 +197,9 @@ impl Default for RunState {
             target: None,
             workflow: None,
             workflow_digest: None,
-            config: Config::default(),
+            project_config_blob: None,
+            remote_caller: false,
+            config: RunConfig::default(),
             status: RunStatus::Running,
             stop_reason: None,
             outcome: None,
@@ -304,23 +314,33 @@ impl RunState {
         outstanding
     }
 
-    /// Computes total token cap including any person-granted extensions.
+    /// What people granted of `cap` at `node`: the run's grants of it plus that node's. With no
+    /// node, the run's grants alone. The engine's enforcements add this to the limit they read:
+    /// the run's token budget, a node's visits, deadline and session tokens, the box of a session
+    /// the daemon launches, and the disk ceiling a closing session meets. Not the box of a
+    /// command a worker runs, which takes its limits from the workspace's configuration.
+    #[must_use]
+    pub fn granted(&self, cap: CapKind, node: Option<&NodePath>) -> u64 {
+        self.grants
+            .iter()
+            .filter(|(scope, _)| {
+                scope.cap == cap && scope.node.as_ref().is_none_or(|at| Some(at) == node)
+            })
+            .fold(0, |sum, (_, amount)| sum.saturating_add(*amount))
+    }
+
+    /// The run's weighted-token cap with what people granted the run.
     pub fn effective_token_cap(&self) -> u64 {
-        let extra = self.grants.get("tokens").copied().unwrap_or(0);
         self.config
             .limits
             .weighted_tokens_per_run
-            .saturating_add(extra)
+            .saturating_add(self.granted(CapKind::Tokens, None))
     }
 
-    /// Computes total visit cap including any person-granted extensions.
-    pub fn effective_visits_cap(&self) -> u32 {
-        let extra = self
-            .grants
-            .get("visits")
-            .copied()
-            .and_then(|v| u32::try_from(v).ok())
-            .unwrap_or(0);
+    /// The run's node-visit cap as `node` meets it: the configured cap plus what people granted
+    /// the run and that node.
+    pub fn effective_visits_cap(&self, node: Option<&NodePath>) -> u32 {
+        let extra = u32::try_from(self.granted(CapKind::Visits, node)).unwrap_or(u32::MAX);
         self.config.limits.visits.saturating_add(extra)
     }
 }
@@ -350,6 +370,8 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             target,
             workflow,
             workflow_digest,
+            project_config_blob,
+            remote_caller,
             config,
             base_sha,
             inputs,
@@ -366,6 +388,8 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             state.target = target.clone();
             state.workflow = Some(workflow.clone());
             state.workflow_digest = Some(workflow_digest.clone());
+            state.project_config_blob = project_config_blob.clone();
+            state.remote_caller = *remote_caller;
             state.config = (**config).clone();
             state.base_sha = base_sha.clone();
             state.head_commit = base_sha.clone();
@@ -434,10 +458,16 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             state.active_calls.clear();
             state.writer_lease_held_by = None;
         }
-        EventBody::GrantRecorded { cap, amount } => {
-            let key = cap_key(*cap);
-            let entry = state.grants.entry(key.to_string()).or_insert(0);
+        EventBody::GrantRecorded { cap, amount, node } => {
+            let scope = GrantScope {
+                cap: *cap,
+                node: node.clone(),
+            };
+            let entry = state.grants.entry(scope).or_insert(0);
             *entry = entry.saturating_add(*amount);
+        }
+        EventBody::RunnerRebound { runner, config } => {
+            state.config.runners.insert(runner.clone(), config.clone());
         }
         EventBody::NodeStarted {
             node,
@@ -862,8 +892,9 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
                         node_state.in_flight = is_active_call;
                         node_state.last_failed = None;
                         node_state.consecutive_failures = 0;
+                        // `rebind` swaps the runner's definition, then continues as `retry`.
                         if !is_active_call
-                            && option.as_str() == "retry"
+                            && matches!(option.as_str(), "retry" | "rebind")
                             && node_state.last_visit_was_routed
                         {
                             node_state.owed_by_route = true;
@@ -883,9 +914,7 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
                         if closed.kind == DecisionKind::Cap {
                             node_state.last_failed = None;
                             node_state.consecutive_failures = 0;
-                            if matches!(option.as_str(), "grant" | "retry")
-                                && node_state.last_visit_was_routed
-                            {
+                            if option.as_str() == "grant" && node_state.last_visit_was_routed {
                                 node_state.owed_by_route = true;
                             }
                         }
@@ -1018,20 +1047,6 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
     }
 
     state
-}
-
-/// Stable configuration and grant key of a budget scope.
-pub fn cap_key(cap: CapKind) -> &'static str {
-    match cap {
-        CapKind::Tokens => "tokens",
-        CapKind::SessionTokens => "session_tokens",
-        CapKind::WallTime => "wall_time",
-        CapKind::Visits => "visits",
-        CapKind::Depth => "depth",
-        CapKind::Memory => "memory",
-        CapKind::Processes => "processes",
-        CapKind::Disk => "disk",
-    }
 }
 
 /// Pure helper computing a deterministic [`StepId`] for a node visit step.
@@ -1204,6 +1219,88 @@ mod tests {
         assert!(reset.documents.is_empty());
     }
 
+    /// A grant at one node raises that node's cap and no other; a run grant raises every node's.
+    /// A snapshot that keyed grants by cap name does not parse as a run state.
+    #[test]
+    fn a_node_grant_raises_only_that_node_and_a_snapshot_keying_grants_by_cap_does_not_parse() {
+        let run = RunId::example();
+        let grant = |seq, cap, amount, node: Option<&str>| Event {
+            run: run.clone(),
+            seq: Seq::new(seq).unwrap(),
+            at: Timestamp::from_millis(1),
+            actor: Actor::engine(),
+            body: EventBody::GrantRecorded {
+                cap,
+                amount,
+                node: node.map(|n| NodePath::parse(n).unwrap()),
+            },
+        };
+        let sort = NodePath::parse("sort").unwrap();
+        let other = NodePath::parse("other").unwrap();
+        let mut state = RunState::default();
+        state.config.limits.visits = 10;
+        state.config.limits.weighted_tokens_per_run = 80_000;
+        for event in [
+            grant(1, CapKind::SessionTokens, 20_000, Some("sort")),
+            grant(2, CapKind::SessionTokens, 5, None),
+            grant(3, CapKind::Visits, 3, Some("sort")),
+            grant(4, CapKind::Tokens, 20_000, None),
+        ] {
+            state = fold(state, &event);
+        }
+        assert_eq!(state.granted(CapKind::SessionTokens, Some(&sort)), 20_005);
+        assert_eq!(state.granted(CapKind::SessionTokens, Some(&other)), 5);
+        assert_eq!(state.granted(CapKind::SessionTokens, None), 5);
+        assert_eq!(state.granted(CapKind::WallTime, Some(&sort)), 0);
+        assert_eq!(state.effective_visits_cap(Some(&sort)), 13);
+        assert_eq!(state.effective_visits_cap(Some(&other)), 10);
+        assert_eq!(state.effective_token_cap(), 100_000);
+
+        let mut old = serde_json::to_value(&state).unwrap();
+        old["grants"] = serde_json::json!({ "session_tokens": 20_005 });
+        assert!(serde_json::from_value::<RunState>(old).is_err());
+        let round_tripped: RunState =
+            serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+        assert_eq!(round_tripped, state);
+    }
+
+    /// A rebound runner replaces the frozen definition, so every later launch of it reads the new
+    /// one with no config file in sight.
+    #[test]
+    fn a_rebound_runner_replaces_the_frozen_definition() {
+        let builder = crate::id::RunnerName::parse("builder").unwrap();
+        let mut state = RunState::default();
+        state.config.runners.insert(
+            builder.clone(),
+            crate::config::RunnerConfig {
+                provider: crate::id::ProviderId::parse("claude").unwrap(),
+                model: Some("opus".into()),
+                effort: None,
+                fallback: Vec::new(),
+            },
+        );
+        let rebound = crate::config::RunnerConfig {
+            provider: crate::id::ProviderId::parse("antigravity").unwrap(),
+            model: Some("gemini-4-neon".into()),
+            effort: None,
+            fallback: Vec::new(),
+        };
+        let state = fold(
+            state,
+            &Event {
+                run: RunId::example(),
+                seq: Seq::new(1).unwrap(),
+                at: Timestamp::from_millis(1),
+                actor: Actor::engine(),
+                body: EventBody::RunnerRebound {
+                    runner: builder.clone(),
+                    config: rebound.clone(),
+                },
+            },
+        );
+        assert_eq!(state.config.runners[&builder], rebound);
+    }
+
     #[test]
     fn prior_snapshot_missing_delivery_judgments_fails_deserialization_for_replay_equivalence() {
         let run = RunId::example();
@@ -1259,7 +1356,7 @@ mod tests {
         .unwrap();
         let checked = crate::check::check_workflow(
             wf,
-            &Config::default(),
+            &crate::config::Config::default(),
             &crate::check::CheckContext::default(),
         )
         .unwrap();
@@ -1308,7 +1405,7 @@ mod tests {
                     target: Some(Box::new(prior.clone())),
                     workflow: WorkflowName::parse("ship").unwrap(),
                     workflow_digest: Digest::example(),
-                    config: Box::new(Config::default()),
+                    config: Box::new(RunConfig::default()),
                     base_sha: "abc1234".into(),
                     inputs: BTreeMap::new(),
                     given_gates: BTreeMap::new(),
@@ -1320,6 +1417,8 @@ mod tests {
                     merge_repair_item_id: None,
                     workflow_pack: None,
                     workflow_pack_digest: None,
+                    project_config_blob: None,
+                    remote_caller: false,
                 },
             ),
             ev(

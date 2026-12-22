@@ -469,6 +469,8 @@ mod tests {
                 settles_findings,
                 note_routing,
                 recommended: false,
+                label: None,
+                grant: None,
             }],
             recommendation: None,
             plan: None,
@@ -491,6 +493,8 @@ mod tests {
             resolved_option: None,
             resolved_text: None,
             operation_inputs: Default::default(),
+            launch_issues: Vec::new(),
+            config_drift: None,
         };
         let places = decision_review_places(&decision);
         assert_eq!(places.first().map(String::as_str), Some("overview"));
@@ -578,6 +582,8 @@ mod tests {
                 settles_findings,
                 note_routing,
                 recommended: false,
+                label: None,
+                grant: None,
             }],
             recommendation: None,
             plan: None,
@@ -600,6 +606,8 @@ mod tests {
             resolved_option: None,
             resolved_text: None,
             operation_inputs: Default::default(),
+            launch_issues: Vec::new(),
+            config_drift: None,
         };
 
         let modal = build_confirmation_modal(
@@ -656,6 +664,8 @@ mod tests {
                 settles_findings: BTreeMap::new(),
                 note_routing: Vec::new(),
                 recommended: false,
+                label: None,
+                grant: None,
             }],
             recommendation: None,
             plan: None,
@@ -673,6 +683,8 @@ mod tests {
                 "order-id".to_string(),
                 "SECRET_OPERATION_INPUT_99".to_string(),
             )]),
+            launch_issues: Vec::new(),
+            config_drift: None,
         };
 
         let card = build_decision_card(&decision, None);

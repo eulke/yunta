@@ -1,11 +1,12 @@
 //! Operational method renderers: diagnostics, confined box execution, tokens,
 //! schedules, public events, webhooks, organization policy, and audit export.
 
-use surco_core::{Document, IconKind, TableRow};
-use surco_tokens::Tone;
+use surco_core::{Block, Document, IconKind, KeyValueRow, RichText, TableRow, WrapMode};
+use surco_tokens::{Tone, TypeRole};
 use yunta_protocol::methods::{
-    AuditExportPage, BoxRunResult, DiagnoseBundle, EventsSincePage, PolicyStatusView,
-    ScheduleEntry, ScheduleFireResult, TokenCreatedView, TokenView, WebhookEntry,
+    AuditExportPage, BoxRunResult, DiagnoseBundle, EventsSincePage, PolicyStatusView, ProbeStep,
+    ProbeStepState, ProviderProbeResult, ScheduleEntry, ScheduleFireResult, TokenCreatedView,
+    TokenView, WebhookEntry,
 };
 
 use super::labels::{
@@ -84,6 +85,105 @@ pub fn render_box_run(res: &BoxRunResult) -> Document {
         ));
     }
     doc
+}
+
+/// Renders `provider.probe` (`yunta provider probe`): the CLI, what this machine imposes, the plan
+/// of the launch with each problem on its part's line, the proof step by step, and the verdict.
+#[must_use]
+pub fn render_provider_probe(res: &ProviderProbeResult) -> Document {
+    let mut title = res.cli.name.clone();
+    if let Some(version) = &res.cli.version {
+        title.push(' ');
+        title.push_str(version);
+    }
+    if let Some(path) = &res.cli.path {
+        title.push_str("  ");
+        title.push_str(path);
+    }
+    let mut doc = titled_doc(title);
+    if let Some(machine) = &res.machine {
+        let mut rows: Vec<KeyValueRow> = Vec::new();
+        for (index, file) in machine.files.iter().enumerate() {
+            rows.push(kv(if index == 0 { "managed settings" } else { "" }, file));
+        }
+        for setting in &machine.settings {
+            rows.push(kv(
+                &setting.key,
+                setting.value.as_deref().unwrap_or("set, not shown"),
+            ));
+        }
+        for unreadable in &machine.unreadable {
+            rows.push(KeyValueRow::new(
+                "unreadable",
+                RichText::toned(Tone::Warning, unreadable),
+            ));
+        }
+        let mut blocks = Vec::new();
+        if !rows.is_empty() {
+            blocks.push(kv_block(rows));
+        }
+        blocks.push(note(&machine.note));
+        doc = doc.with(section("This machine", blocks));
+    }
+    let loads = res.plan.loads.as_str();
+    let mut rows: Vec<KeyValueRow> = Vec::new();
+    for line in &res.plan.lines {
+        match &line.problem {
+            Some(problem) => {
+                rows.push(KeyValueRow::new(
+                    line.part.as_str(),
+                    RichText::toned(Tone::Danger, &problem.message),
+                ));
+                rows.push(kv("", format!("fix: {}", problem.fix)));
+            }
+            None => rows.push(kv(
+                line.part.as_str(),
+                match &line.detail {
+                    Some(detail) => format!("{}  {detail}", line.text),
+                    None => line.text.clone(),
+                },
+            )),
+        }
+    }
+    doc = doc.with(section(
+        format!("Plan (loads: {loads})"),
+        vec![kv_block(rows)],
+    ));
+    if !res.proof.is_empty() {
+        doc = doc.with(section(
+            "Proof",
+            res.proof.iter().map(probe_step_block).collect(),
+        ));
+    }
+    let tone = if res.ready() {
+        Tone::Success
+    } else {
+        Tone::Danger
+    };
+    doc.with(Block::Paragraph {
+        role: TypeRole::Body,
+        wrap: WrapMode::Wrap,
+        content: RichText::toned(tone, &res.verdict),
+    })
+}
+
+/// One proof step: passed, failed with what was seen and its fix, or not run with why.
+fn probe_step_block(step: &ProbeStep) -> Block {
+    let (tone, icon) = match step.state {
+        ProbeStepState::Passed => (Tone::Success, IconKind::Check),
+        ProbeStepState::Failed => (Tone::Danger, IconKind::Danger),
+        ProbeStepState::NotRun => (Tone::Muted, IconKind::Minus),
+    };
+    let mut body: Vec<Block> = step.seen.iter().map(prose).collect();
+    if let Some(fix) = &step.fix {
+        body.push(prose(format!("fix: {fix}")));
+    }
+    Block::Callout {
+        tone,
+        icon: Some(icon),
+        title: Some(RichText::toned(tone, &step.text)),
+        body,
+    }
 }
 
 /// Renders one-time created token output (`yunta token create`).

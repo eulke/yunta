@@ -1,5 +1,6 @@
 //! Slack bridge `Parity` test: verifies `/yunta note` writes the exact same
-//! `decision_noted` event as CLI (differing only in `actor.via`), interactive
+//! `decision_noted` event as CLI (differing only in `actor.via`), `/yunta grant`
+//! answers with the sentence the CLI gets for the same grant, interactive
 //! cards carry option buttons within Slack's budget, button clicks resolve
 //! decisions, and unauthorized Slack users are rejected with `Forbidden`.
 
@@ -93,8 +94,18 @@ fn setup_repo() -> (TempDir, Arc<Dispatcher>) {
     std::fs::create_dir_all(&person).unwrap();
     init_slack_project(&project);
     let forge = Arc::new(InMemoryForge::new());
-    let engine =
-        Arc::new(Engine::open(project, person, data.clone(), forge, fixed_clock(), true).unwrap());
+    let engine = Arc::new(
+        Engine::open(
+            project,
+            person,
+            data.clone(),
+            forge,
+            fixed_clock(),
+            true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
+        )
+        .unwrap(),
+    );
     engine.set_provider_factory(
         yunta_testkit::agent_double::ProtocolTestProvider::auto_fulfill_factory(),
     );
@@ -353,6 +364,52 @@ async fn slack_bridge_note_matches_cli_and_enforces_user_allowlist() {
         other => panic!("unexpected bodies: {other:?}"),
     }
 
+    // `/yunta grant` answers the person with what the engine raised, in the words the CLI gets.
+    let cli_granted: yunta_protocol::methods::RunGrantResult = cli_a
+        .call(
+            "run.grant",
+            &yunta_protocol::methods::RunGrantParams {
+                run_id: run_a.id.clone(),
+                cap: yunta_domain::event::CapKind::Visits,
+                amount: "5".into(),
+                node: None,
+                delegated_actor: None,
+            },
+        )
+        .await
+        .unwrap();
+    let grant_text = format!("--run {} grant 5 --cap visits", run_b.id);
+    let grant_form = serde_urlencoded::to_string([
+        ("text", grant_text.as_str()),
+        ("user_id", "U_ALICE"),
+        ("channel_id", "C_PAR"),
+        ("trigger_id", "trig-grant-1"),
+    ])
+    .unwrap();
+    let grant_sig = sign_slack_request(signing_secret, now_secs, grant_form.as_bytes());
+    let grant_resp = http
+        .post(format!("{bridge_url}/slack/commands"))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("x-slack-request-timestamp", now_secs.to_string())
+        .header("x-slack-signature", grant_sig)
+        .body(grant_form)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(grant_resp.status().as_u16(), 200);
+    let grant_json: serde_json::Value = grant_resp.json().await.unwrap();
+    assert_eq!(
+        grant_json["text"].as_str(),
+        Some(
+            format!(
+                "Relayed command for run `{}`.\n{}",
+                run_b.id, cli_granted.granted
+            )
+            .as_str()
+        ),
+        "the reply says what the engine granted"
+    );
+
     // `/yunta decide` without `trigger_id` MUST refuse 1-step resolution (`confirmation_modal_required`).
     let decide_text = format!("--run {} decide approve", run_b.id);
     let decide_form = serde_urlencoded::to_string([
@@ -511,7 +568,12 @@ async fn slack_bridge_http_server_verifies_v0_signature_posts_block_kit_and_hand
     )
     .await
     .unwrap();
-    let api = SlackApiClient::new(&format!("http://{slack_addr}/api"), "xoxb-wire-token").unwrap();
+    let api = SlackApiClient::new(
+        &format!("http://{slack_addr}/api"),
+        "xoxb-wire-token",
+        &yunta_client::http::ClientCaBundle::default(),
+    )
+    .unwrap();
     let clock_ms = Arc::new(AtomicI64::new(jiff::Timestamp::now().as_millisecond()));
     let clock_fn: SlackClock = {
         let c = Arc::clone(&clock_ms);
@@ -1531,8 +1593,18 @@ async fn slack_confirmation_modal_detects_same_build_daemon_restart_via_instance
     drop(disp1);
 
     let forge2 = Arc::new(InMemoryForge::new());
-    let engine2 =
-        Arc::new(Engine::open(project, person, data.clone(), forge2, fixed_clock(), true).unwrap());
+    let engine2 = Arc::new(
+        Engine::open(
+            project,
+            person,
+            data.clone(),
+            forge2,
+            fixed_clock(),
+            true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
+        )
+        .unwrap(),
+    );
     let disp2 =
         Arc::new(Dispatcher::new(engine2, data.join("daemon.sock"), "admin".into()).unwrap());
     disp2
@@ -1613,7 +1685,7 @@ async fn slack_bridge_canonical_event_log_parity_and_bidirectional_web_opened_pl
         sign_slack_request, SlackBridgeConfig, SlackBridgeServer, SLACK_CONFIRM_LOCK_MS,
     };
     use yunta_domain::policy::OrgPolicy;
-    use yunta_protocol::methods::DecisionResolveParams;
+    use yunta_protocol::methods::{DecisionResolveParams, DecisionResolveResult};
     use yunta_testkit::parity::{assert_canonical_event_logs_match, CanonicalizeOptions};
 
     let (_tmp_a, disp_a) = setup_repo();
@@ -1740,7 +1812,7 @@ async fn slack_bridge_canonical_event_log_parity_and_bidirectional_web_opened_pl
         )
         .await
         .unwrap();
-    let _: RunView = cli_a
+    let _: DecisionResolveResult = cli_a
         .call(
             "decision.resolve",
             &DecisionResolveParams {
@@ -2241,7 +2313,14 @@ async fn workspace_intake_confirms_privately_without_posting_to_the_default_chan
             ..Default::default()
         },
         client,
-        Some(SlackApiClient::new(&api_url, "xoxb-private").unwrap()),
+        Some(
+            SlackApiClient::new(
+                &api_url,
+                "xoxb-private",
+                &yunta_client::http::ClientCaBundle::default(),
+            )
+            .unwrap(),
+        ),
         Arc::new(move || now_secs * 1_000),
     )
     .await

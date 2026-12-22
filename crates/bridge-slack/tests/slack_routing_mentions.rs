@@ -107,6 +107,7 @@ fn open_dispatcher(tmp: &TempDir) -> Arc<Dispatcher> {
         Arc::new(InMemoryForge::new()),
         Arc::new(|| Timestamp::from_millis(1_760_000_000_000)),
         true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
     )
     .unwrap();
     Arc::new(Dispatcher::new(Arc::new(engine), data.join("daemon.sock"), "admin".into()).unwrap())
@@ -230,7 +231,14 @@ async fn signed_slack_mentions_reply_privately_resolve_threads_and_hide_private_
             ..Default::default()
         },
         client,
-        Some(SlackApiClient::new(&api_url, "xoxb-private").unwrap()),
+        Some(
+            SlackApiClient::new(
+                &api_url,
+                "xoxb-private",
+                &yunta_client::http::ClientCaBundle::default(),
+            )
+            .unwrap(),
+        ),
         Arc::new(move || now_secs * 1_000),
     )
     .await
@@ -631,7 +639,14 @@ async fn signed_slack_operation_inputs_execute_contract_and_redact_rejections() 
             ..Default::default()
         },
         client,
-        Some(SlackApiClient::new(&api_url, "xoxb-private").unwrap()),
+        Some(
+            SlackApiClient::new(
+                &api_url,
+                "xoxb-private",
+                &yunta_client::http::ClientCaBundle::default(),
+            )
+            .unwrap(),
+        ),
         Arc::new(move || now_secs * 1_000),
     )
     .await
@@ -1239,7 +1254,14 @@ async fn signed_slack_source_continuity_persists_across_initiative_promotion_and
                 ..Default::default()
             },
             client,
-            Some(SlackApiClient::new(&api_url, "xoxb-private").unwrap()),
+            Some(
+                SlackApiClient::new(
+                    &api_url,
+                    "xoxb-private",
+                    &yunta_client::http::ClientCaBundle::default(),
+                )
+                .unwrap(),
+            ),
             Arc::new(move || now_secs * 1_000),
         )
         .await

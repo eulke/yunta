@@ -9,7 +9,8 @@ use std::ops::Range;
 use gpui::{
     canvas, div, prelude::*, px, Bounds, ClipboardItem, Context, ElementInputHandler,
     EntityInputHandler, EventEmitter, FocusHandle, Focusable, KeyDownEvent, MouseButton,
-    MouseDownEvent, Pixels, Point, Render, SharedString, TextRun, UTF16Selection, Window,
+    MouseDownEvent, Pixels, Point, Render, SharedString, Subscription, TextRun, UTF16Selection,
+    Window,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -25,6 +26,9 @@ pub enum TextInputEvent {
     Changed(String),
     Submitted(String),
     Cancelled,
+    /// The focus left the field, carrying the text it holds: the person is done with it for
+    /// now. Not [`Self::Submitted`], which is Enter on a field that submits.
+    Left(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,6 +44,7 @@ pub struct TextInput {
     placeholder: String,
     multiline: bool,
     submit_on_enter: bool,
+    leave_on_outside_press: bool,
     disabled: bool,
     text: String,
     cursor: usize,
@@ -50,6 +55,9 @@ pub struct TextInput {
     redo_stack: Vec<EditSnapshot>,
     last_bounds: Option<Bounds<Pixels>>,
     theme: DesktopTheme,
+    /// Emits [`TextInputEvent::Left`] when the focus leaves the field. A blur listener needs
+    /// the window, so the first render registers it.
+    blur_listener: Option<Subscription>,
 }
 
 impl EventEmitter<TextInputEvent> for TextInput {}
@@ -73,6 +81,7 @@ impl TextInput {
             placeholder: placeholder.into(),
             multiline,
             submit_on_enter: true,
+            leave_on_outside_press: false,
             disabled: false,
             text: String::new(),
             cursor: 0,
@@ -83,6 +92,7 @@ impl TextInput {
             redo_stack: Vec::new(),
             last_bounds: None,
             theme,
+            blur_listener: None,
         }
     }
 
@@ -91,6 +101,14 @@ impl TextInput {
     #[must_use]
     pub fn with_submit_on_enter(mut self, submit_on_enter: bool) -> Self {
         self.submit_on_enter = submit_on_enter;
+        self
+    }
+
+    /// Makes a press anywhere outside the focused field take the focus from it, so the parent
+    /// hears [`TextInputEvent::Left`] whether the person clicks another field or anything else.
+    #[must_use]
+    pub fn with_leave_on_outside_press(mut self) -> Self {
+        self.leave_on_outside_press = true;
         self
     }
 
@@ -846,6 +864,12 @@ impl EntityInputHandler for TextInput {
 
 impl Render for TextInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.blur_listener.is_none() {
+            let focus = self.focus.clone();
+            self.blur_listener = Some(cx.on_blur(&focus, window, |this, _, cx| {
+                cx.emit(TextInputEvent::Left(this.text.clone()));
+            }));
+        }
         let is_focused = self.focus.is_focused(window);
         let theme = self.theme;
         let entity = cx.entity().clone();
@@ -1033,6 +1057,13 @@ impl Render for TextInput {
                     cx.notify();
                 }),
             )
+            .when(self.leave_on_outside_press && is_focused, |field| {
+                field.on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                    if this.focus.is_focused(window) {
+                        window.blur(cx);
+                    }
+                }))
+            })
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_action(cx.listener(|this, _: &EditCut, _, cx| this.cut(cx)))
             .on_action(cx.listener(|this, _: &EditCopy, _, cx| this.copy(cx)))

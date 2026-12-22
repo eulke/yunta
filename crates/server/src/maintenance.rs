@@ -23,6 +23,7 @@ use tokio::sync::broadcast;
 use yunta_domain::event::Surface;
 use yunta_domain::policy::PolicyKeyPair;
 use yunta_engine::engine::{store_error_to_protocol, Clock, Engine, ReceiptBodyRenderer};
+use yunta_engine::trust::DaemonCaBundle;
 use yunta_forge::port::{ForgeFactory, ForgePort};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
@@ -32,11 +33,12 @@ use yunta_protocol::methods::{
 };
 use yunta_protocol::rpc::{RpcNotification, RpcRequest, RpcResponse};
 use yunta_protocol::views::{
-    AppliedMigrationView, DaemonStatusView, MigrationApplyParams, MigrationApplyResult,
-    MigrationDomain, MigrationPlanParams, MigrationPlanView, MigrationRisk, MigrationSeverity,
-    PendingMigrationView,
+    daemon_notices, AppliedMigrationView, DaemonStatusView, MigrationApplyParams,
+    MigrationApplyResult, MigrationDomain, MigrationPlanParams, MigrationPlanView, MigrationRisk,
+    MigrationSeverity, PendingMigrationView,
 };
 use yunta_sandbox::env::SecretRedactor;
+use yunta_sandbox::host_paths::HostPaths;
 use yunta_store::backend::{BlobBackend, ControlStore};
 use yunta_store::blobs::LocalBlobStore;
 use yunta_store::migrations::{
@@ -212,7 +214,10 @@ pub struct DaemonRuntimeConfig {
     pub env_backend_pref: Option<String>,
     pub storage_secrets: Vec<String>,
     pub oidc_verifier: Option<Arc<OidcVerifier>>,
-    pub gateway: Option<(GatewayConfig, Option<Vec<u8>>)>,
+    /// The roots every HTTP client of the daemon trusts (knowledge search, webhooks and the
+    /// built-in gateway's upstream), or why the daemon has none.
+    pub ca_bundle: DaemonCaBundle,
+    pub gateway: Option<GatewayConfig>,
     pub webhook_cfg: WebhookWorkerConfig,
     pub schedule_poll: Duration,
     pub receipt_renderer: Option<ReceiptBodyRenderer>,
@@ -228,6 +233,7 @@ impl Default for DaemonRuntimeConfig {
             env_backend_pref: None,
             storage_secrets: Vec::new(),
             oidc_verifier: None,
+            ca_bundle: DaemonCaBundle::default(),
             gateway: None,
             webhook_cfg: WebhookWorkerConfig::default(),
             schedule_poll: Duration::from_secs(crate::dispatch::DEFAULT_SCHEDULE_POLL_SECS),
@@ -251,11 +257,12 @@ pub fn configure_dispatcher(
         engine.set_receipt_renderer(Arc::clone(renderer));
     }
     if cfg.env_backend_pref.as_deref() != Some("inmemory") {
-        if let Some(endpoint) = yunta_sandbox::compose::ComposeBackend::detect_bollard_endpoint() {
+        if let Some(endpoint) = yunta_sandbox::compose::ComposeBackend::detect_bollard_endpoint(
+            &engine.host_paths().home,
+        ) {
             // best-effort: activate Docker/Podman socket backend when detected on host.
-            let _ = engine.set_compose_backend(yunta_sandbox::compose::ComposeBackend::Bollard {
-                endpoint: Some(endpoint),
-            });
+            let _ = engine
+                .set_compose_backend(yunta_sandbox::compose::ComposeBackend::Bollard { endpoint });
         }
     }
     for secret in &cfg.storage_secrets {
@@ -269,13 +276,14 @@ pub fn configure_dispatcher(
     if let Some(ref verifier) = cfg.oidc_verifier {
         dispatcher.set_oidc_verifier(Arc::clone(verifier));
     }
-    if let Some((ref gw_cfg, ref gw_ca)) = cfg.gateway {
+    engine.rag().set_ca_bundle(cfg.ca_bundle.clone())?;
+    if let Some(ref gw_cfg) = cfg.gateway {
         if !gw_cfg.provider_api_key.is_empty() {
             dispatcher.register_secret(gw_cfg.provider_api_key.clone());
         }
         dispatcher
             .gateway()
-            .configure_with_ca_pem(gw_cfg.clone(), gw_ca.as_deref())?;
+            .configure(gw_cfg.clone(), cfg.ca_bundle.bundle()?)?;
     }
     Ok(())
 }
@@ -410,6 +418,8 @@ pub struct MaintenanceContext {
     pub socket_path: PathBuf,
     pub actor_id: String,
     pub external_sandbox: bool,
+    /// The account the daemon runs as, handed to the engine it opens once migration applies.
+    pub host_paths: HostPaths,
     pub forge: Arc<dyn ForgePort>,
     pub forge_factory: Option<Arc<dyn ForgeFactory>>,
     pub clock: Clock,
@@ -477,7 +487,7 @@ impl MaintenanceRuntime {
 
     fn redactor(&self) -> SecretRedactor {
         let mut secrets = self.ctx.runtime_cfg.storage_secrets.clone();
-        if let Some((ref gw_cfg, _)) = self.ctx.runtime_cfg.gateway {
+        if let Some(ref gw_cfg) = self.ctx.runtime_cfg.gateway {
             if !gw_cfg.provider_api_key.is_empty() {
                 secrets.push(gw_cfg.provider_api_key.clone());
             }
@@ -921,9 +931,11 @@ impl DaemonService {
     ) -> Result<LocalProjectContext, ProtocolError> {
         match self.runtime() {
             DaemonRuntime::Ready(disp) => disp.validate_local_project_root(raw),
-            DaemonRuntime::Maintenance(maint) => {
-                validate_local_project_root_without_store(raw, &maint.ctx.person_dir)
-            }
+            DaemonRuntime::Maintenance(maint) => validate_local_project_root_without_store(
+                raw,
+                &maint.ctx.person_dir,
+                &maint.ctx.host_paths.home,
+            ),
         }
     }
 
@@ -1050,6 +1062,7 @@ impl DaemonService {
                     drop(validate_local_project_root_without_store(
                         raw_root,
                         &maint.ctx.person_dir,
+                        &maint.ctx.host_paths.home,
                     )?);
                 }
                 let (build_id, exe_path, exe_fingerprint) = if auth.remote {
@@ -1088,6 +1101,7 @@ impl DaemonService {
                         maint.ctx.socket_path.display().to_string(),
                     )
                 };
+                let trust = maint.ctx.runtime_cfg.ca_bundle.view(auth.remote);
                 to_val(DaemonStatusView {
                     version: env!("CARGO_PKG_VERSION").to_string(),
                     uptime_secs: maint.started_at.elapsed().as_secs(),
@@ -1102,6 +1116,9 @@ impl DaemonService {
                     active_clients: self.active_clients(),
                     failed_deliveries: 0,
                     maintenance_reason: Some(maint.ctx.reason.clone()),
+                    notices: daemon_notices(&[], &trust),
+                    warnings: Vec::new(),
+                    trust,
                 })
             }
             "daemon.stop" => {
@@ -1147,6 +1164,7 @@ impl DaemonService {
                 if !yunta_engine::workflows::is_unsafe_implicit_init_root(
                     effective_project_root,
                     &maint.ctx.person_dir,
+                    &maint.ctx.host_paths.home,
                 ) {
                     let proj_root = effective_project_root.to_path_buf();
                     if let Ok(Ok(text)) = tokio::task::spawn_blocking(move || {
@@ -1496,6 +1514,7 @@ impl DaemonService {
         let socket_path = maint.ctx.socket_path.clone();
         let actor_id = maint.ctx.actor_id.clone();
         let external_sandbox = maint.ctx.external_sandbox;
+        let host_paths = maint.ctx.host_paths.clone();
         let forge = Arc::clone(&maint.ctx.forge);
         let forge_factory = maint.ctx.forge_factory.clone();
         let clock = Arc::clone(&maint.ctx.clock);
@@ -1523,6 +1542,7 @@ impl DaemonService {
                     forge,
                     clock,
                     external_sandbox,
+                    host_paths,
                 )?);
                 if let Some(factory) = forge_factory {
                     engine.set_forge_factory(factory);
@@ -1554,6 +1574,7 @@ impl DaemonService {
 
         let handles = match dispatcher.spawn_background_workers(
             maint.ctx.runtime_cfg.webhook_cfg.clone(),
+            &maint.ctx.runtime_cfg.ca_bundle,
             maint.ctx.runtime_cfg.schedule_poll,
         ) {
             Ok(h) => h,
@@ -1626,9 +1647,10 @@ pub fn sanitize_items_for_remote(items: &mut Vec<PendingMigrationView>, redactor
 fn validate_local_project_root_without_store(
     raw: &str,
     person_dir: &Path,
+    home: &Path,
 ) -> Result<LocalProjectContext, ProtocolError> {
     let canon = validate_local_project_root_path(raw)?;
-    if yunta_engine::workflows::is_unsafe_implicit_init_root(&canon, person_dir) {
+    if yunta_engine::workflows::is_unsafe_implicit_init_root(&canon, person_dir, home) {
         return Ok(LocalProjectContext::Unregistered(canon));
     }
     if yunta_engine::workflows::is_git_toplevel(&canon) {
