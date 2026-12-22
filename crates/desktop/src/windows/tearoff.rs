@@ -870,6 +870,9 @@ fn render_session_pane(
                 ),
         );
 
+    if let Some(destination) = crate::views::factory_views::run_destination(&run) {
+        col = col.child(div().text_color(theme.ink_muted()).child(destination));
+    }
     col = col.child(
         div()
             .text_size(theme.scaled(13.0))
@@ -891,7 +894,7 @@ fn render_session_pane(
                 .text_color(theme.tone_warning_fg())
                 .child(crate::inbox::stop_summary(run.stop_reason.as_ref())),
         );
-        if s.can_resume() && s.online() {
+        if s.can_control_run(&run.id) && s.online() {
             let conn = connection.clone();
             let id = run.id.clone();
             col = col.child(
@@ -910,6 +913,23 @@ fn render_session_pane(
                         })
                     }),
             );
+        }
+        if s.online() && s.can_prepare_correction(&run) {
+            let conn = connection.clone();
+            let id = run.id.clone();
+            col = col
+                .child(div().text_color(theme.ink_muted()).child(
+                    "Resume keeps this run’s base. Commit the fix before checking a new base.",
+                ))
+                .child(crate::views::factory_views::small_btn(
+                    "session-prepare-correction",
+                    "Prepare correction",
+                    !s.start_in_flight() && !s.init_submitting,
+                    theme,
+                    move |_, _, cx| {
+                        conn.update(cx, |c, cx| c.prepare_correction(Some(id.clone()), cx));
+                    },
+                ));
         }
     }
     for failure in run.failures.iter().rev() {

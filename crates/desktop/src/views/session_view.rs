@@ -80,10 +80,10 @@ impl AgentDockView {
                 let (run_id, can_steer) = {
                     let s = store_for_input.read(cx);
                     let run = s.active_run();
-                    let writable = !s.is_read_only()
-                        && run.is_some_and(|r| {
-                            !matches!(r.status, RunStatus::Finished | RunStatus::Closed)
-                        });
+                    let writable = run.is_some_and(|r| {
+                        s.can_control_run(&r.id)
+                            && !matches!(r.status, RunStatus::Finished | RunStatus::Closed)
+                    });
                     (run.map(|r| r.id.clone()), writable)
                 };
                 if can_steer {
@@ -103,8 +103,9 @@ impl AgentDockView {
         cx.observe(&store, |this, store, cx| {
             let (theme, session_id, draft, disabled, placeholder) = {
                 let s = store.read(cx);
-                let is_readonly = s.is_read_only();
                 let run = s.active_run();
+                let is_readonly =
+                    run.map_or_else(|| s.is_read_only(), |r| !s.can_control_run(&r.id));
                 let finished = run
                     .is_some_and(|r| matches!(r.status, RunStatus::Finished | RunStatus::Closed));
                 let disabled = is_readonly || run.is_none() || finished;
@@ -204,7 +205,8 @@ impl Render for AgentDockView {
                 last_len,
                 expanded,
                 s.focused_pane == FocusedPane::Agent,
-                s.is_read_only(),
+                s.active_run()
+                    .map_or_else(|| s.is_read_only(), |r| !s.can_control_run(&r.id)),
             )
         };
         let can_control = !is_readonly

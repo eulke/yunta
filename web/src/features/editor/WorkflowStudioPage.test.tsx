@@ -43,6 +43,7 @@ afterAll(() => {
 
 afterEach(() => {
   cleanup();
+  window.localStorage.removeItem("yunta.web.workspaceProject");
   window.localStorage.removeItem("yunta.web.activeProject");
   setDomainWasmEngineForTest(null);
   vi.restoreAllMocks();
@@ -387,17 +388,38 @@ describe("WorkflowStudioPage", () => {
     ).toBe(true);
   });
 
-  async function openWorkflow(engine: DomainWasmEngine, role: InitializeResult["role"] = "admin") {
+  async function openWorkflow(
+    engine: DomainWasmEngine,
+    role: InitializeResult["role"] = "admin",
+    access?: "read" | "run",
+  ) {
+    if (access)
+      window.localStorage.setItem(
+        "yunta.web.workspaceProject",
+        JSON.stringify({ activeWorkspace: "shop", activeProject: "api" }),
+      );
     setDomainWasmEngineForTest(engine);
     vi.spyOn(yuntaClient, "initialize").mockResolvedValue({ ...ADMIN_INIT, role });
     vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
+      if (method === "workspace.list")
+        return {
+          items: [
+            {
+              id: "shop",
+              name: "Shop",
+              projects: ["api", "docs"],
+              members: [],
+              project_access: { api: access, docs: "read" },
+            },
+          ],
+        } as never;
       if (method === "daemon.status") return READY_STATUS as never;
       if (method === "config.get") return SAMPLE_CONFIG as never;
       if (method === "workflow.check") return { ok: true, diagnostics: [] } as never;
       if (method === "workflow.get")
         return {
           name: "work",
-          place: { kind: "project" },
+          place: access ? { kind: "other_project", project: "api" } : { kind: "project" },
           revision: "rev-1",
           gates: {},
           inputs: [],
@@ -405,9 +427,27 @@ describe("WorkflowStudioPage", () => {
         } as never;
       return { items: [] } as never;
     });
-    renderStudio("work", {}, new QueryClient({ defaultOptions: { queries: { retry: false } } }));
+    renderStudio(
+      "work",
+      access ? { place: "other:api" } : {},
+      new QueryClient({ defaultOptions: { queries: { retry: false } } }),
+    );
     await screen.findByRole("option", { name: "plan" });
   }
+
+  it("keeps a read-only workspace project inspectable for a runner", async () => {
+    await openWorkflow(makeFakeEngine(), "runner", "read");
+    fireEvent.change(screen.getByLabelText("Select node"), { target: { value: "plan" } });
+    expect(screen.queryByRole("button", { name: /^(Save|Add node|Connect)$/ })).toBeNull();
+    expect(screen.getByText(/Read-only access to shop \/ api/)).toBeTruthy();
+  });
+
+  it("offers only writable destinations in the selected workspace", async () => {
+    await openWorkflow(makeFakeEngine(), "runner", "run");
+    const target = (await screen.findByLabelText("Save destination")) as HTMLSelectElement;
+    expect(Array.from(target.options, (o) => o.value)).toEqual(["other:api"]);
+    expect(target.value).toBe("other:api");
+  });
 
   it("keeps the graph inspectable for viewers without a write path", async () => {
     await openWorkflow(makeFakeEngine(), "viewer");

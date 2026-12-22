@@ -17,7 +17,7 @@ use yunta_domain::id::{DecisionId, Digest, NodePath, OptionId, RunId, SessionId,
 use crate::error::{ErrorCode, ProtocolError};
 use crate::methods::PreflightMode;
 
-pub use yunta_domain::event::Surface as RunViewSurface;
+pub use yunta_domain::event::{RunTarget as RunTargetView, Surface as RunViewSurface};
 
 /// Paged list response carrying an opaque continuation cursor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -44,6 +44,8 @@ pub struct NodeFailureView {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct RunView {
     pub id: RunId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<RunTargetView>,
     pub revision: u64,
     pub workflow: String,
     pub status: RunStatus,
@@ -85,6 +87,13 @@ pub struct RunView {
 }
 
 impl RunView {
+    /// The last delivery judgment only applies to the commit it checks.
+    pub fn current_delivery(&self) -> Option<&DeliveryView> {
+        self.delivery
+            .last()
+            .filter(|d| !self.head_commit.is_empty() && d.commit == self.head_commit)
+    }
+
     /// Usage already reported on open turns and the unspent part of their reservations.
     pub fn pending_tokens(&self) -> (u64, u64) {
         self.sessions
@@ -217,6 +226,9 @@ pub struct DecisionView {
     pub resolved_option: Option<OptionId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_text: Option<String>,
+    /// Server-derived validated inputs for a published operation handoff, shown only to authorized owner approvers.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub operation_inputs: BTreeMap<String, String>,
     /// What stopped the launch of the node's last visit, each with its fix, written for the
     /// reader of this view. Empty unless the visit failed before its CLI started.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1334,6 +1346,7 @@ impl WorkflowInputView {
 #[serde(into = "PreflightReportJson", from = "PreflightReportJson")]
 pub struct PreflightReport {
     pub mode: PreflightMode,
+    pub target: Option<RunTargetView>,
     pub workflow: String,
     pub base_sha: String,
     pub warnings: Vec<String>,
@@ -1351,6 +1364,8 @@ struct PreflightReportJson {
     /// can start filling it in.
     mode: PreflightMode,
     ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target: Option<RunTargetView>,
     workflow: String,
     base_sha: String,
     warnings: Vec<String>,
@@ -1366,6 +1381,7 @@ impl From<PreflightReport> for PreflightReportJson {
         Self {
             ok: report.ok(),
             mode: report.mode,
+            target: report.target,
             workflow: report.workflow,
             base_sha: report.base_sha,
             warnings: report.warnings,
@@ -1380,6 +1396,7 @@ impl From<PreflightReportJson> for PreflightReport {
     fn from(json: PreflightReportJson) -> Self {
         Self {
             mode: json.mode,
+            target: json.target,
             workflow: json.workflow,
             base_sha: json.base_sha,
             warnings: json.warnings,
@@ -1548,6 +1565,7 @@ mod tests {
             .collect();
         PreflightReport {
             mode,
+            target: None,
             workflow: "fix".into(),
             base_sha: "abc".into(),
             warnings: vec!["pinned starter model".into()],
@@ -1608,6 +1626,30 @@ mod tests {
                 "a report without a mode is not a report"
             );
         }
+
+        let mut targeted = report(PreflightMode::Launch, &[]);
+        targeted.target = Some(RunTargetView {
+            project_id: "payments".into(),
+            repository_id: yunta_domain::id::ProjectId::example(),
+            repository: Some("acme/api".into()),
+            workspace: Some("ops".into()),
+            work_item: Some("wi-1".into()),
+            read_mode: None,
+            read_paths: Vec::new(),
+            knowledge_sources: Vec::new(),
+            writable_paths: vec!["src/**".into()],
+            dynamic_scope: false,
+            protected_paths: Vec::new(),
+            delivery_conditions: Vec::new(),
+            changed_paths: Vec::new(),
+            rejected_paths: Vec::new(),
+        });
+        let wire = serde_json::to_value(&targeted).unwrap();
+        assert_eq!(wire["target"]["project_id"], "payments");
+        assert_eq!(wire["target"]["workspace"], "ops");
+        assert_eq!(wire["target"]["work_item"], "wi-1");
+        let read: PreflightReport = serde_json::from_value(wire).unwrap();
+        assert_eq!(read, targeted);
     }
 
     /// The JSON says `ok` from the issues, and a JSON whose `ok` contradicts them reads as the

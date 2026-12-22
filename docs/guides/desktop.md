@@ -2,7 +2,7 @@
 
 Open `yunta-desktop` to see **Inbox**. **Needs you** counts decisions you can answer and unexpected stops you can address. A decision that covers a stop counts once. Read-only reviews and completed runs stay available below the actionable items. Opening an alert or dismissing it leaves the count unchanged.
 
-For a sample workspace that needs no connection, open `yunta-desktop --preview`.
+**Inbox** covers all projects you can see on the connected daemon. Choosing a workspace filters the **Sessions** dock and sets the destination for new work. Check the workspace and project on each review and its confirmation sheet. An item stays visible when you can read it but lack permission to act. Choose **Workspaces** to check project access.
 
 For a first local run, choose **Practice locally**. Copy `yunta practice --dry-run` into a terminal, inspect the destination, then run `yunta practice` and confirm. Use the same local daemon as the app. Refresh **Inbox**, open the README check and try **Check again**. Open the replacement decision, accept it, then choose **Verify receipt** on the finished run. The [practice guide](../tutorial.md#practice-in-a-new-folder) also shows how to use an explicit destination.
 
@@ -52,7 +52,9 @@ Use **Cmd** on macOS and **Ctrl** on Linux and Windows for the shortcuts below.
 4. If the run changes, a stale confirmation closes. Review the current revision before choosing again. During a disconnect, the app keeps the last known count and your drafts. Reconnect before signing.
 5. Press **Cmd+Shift+O** to move the active tab to its own window. Closing that window returns the tab and cancels any pending confirmation there.
 
-A failed check shows the recorded attempts and available exit codes. Retry uses the same commit. If the files need to change, [stop and check the corrected commit](../tutorial.md#recover-from-a-failed-command). Select a finished run and press **Cmd+Shift+V** to [verify its receipt](../tutorial.md#verify-the-receipt) against the connected daemon.
+A failed check shows the recorded attempts and available exit codes. **Retry** and **Resume this run** use the same base commit. To [check a fix on a new commit](../tutorial.md#recover-from-a-failed-command), stop the original run and commit your changes. Open the stopped run and choose **Prepare correction**. Review the inputs and choose **Start correction**. The new run links to the original and keeps its workflow, project and workspace. You need run access in that workspace.
+
+**Back to new run** restores your ordinary draft. To return to the correction draft, choose **Prepare correction** on the same stopped run. A successful start clears only the submitted draft. Select a finished run and press **Cmd+Shift+V** to [verify its receipt](../tutorial.md#verify-the-receipt) against the connected daemon.
 
 ## Failure and cap decisions
 
@@ -84,7 +86,7 @@ On a local macOS or Linux worktree, open a login shell with **Ctrl+backtick** or
 
 ## Start or edit work
 
-Choose **New run** or press **Cmd+N** or **Ctrl+N**. Choose a workflow chip or type its name. Required inputs show directly below **Request**, and optional ones group under **Workflow Inputs**, which you can show or hide.
+Choose **New run** or press **Cmd+N** or **Ctrl+N**. If you use workspaces, choose the workspace and target project first. The form loads that project's workflows and checks readiness there. Choose a workflow chip or type its name. Required inputs show directly below **Request**, and optional ones group under **Workflow Inputs**, which you can show or hide.
 
 The form holds the request and one text for each input you set to something other than its default. When you leave a field or pick a choice, its text is trimmed. A text that is then empty, or equal to the input's default, holds nothing: the field shows the default again and no request carries it, so the workflow applies its default as written. Closing the form or switching daemon leaves the field you are in the same way. Leaving a field whose text changed, or picking a choice, runs the readiness check again with what the form holds; typing alone does not. When a report shows that the form holds something other than what it asked with, such as a text that turns out to be the input's default, the check runs again by itself, unless you are typing in a field.
 
@@ -92,9 +94,9 @@ The form holds the request and one text for each input you set to something othe
 - The status reads `not checked` when the form holds no check for its workflow: while you type a workflow name, until you leave the field; after a check the daemon could not answer; and on a daemon you come back to while its start is still in flight. The line beside **Start Run** says what to do, such as **Recheck Preflight**.
 - A missing or invalid input shows under its field in the engine's words, such as ``input `count` expects an integer``. Other blockers show as cards with their fix. An unreachable provider gateway links to **Providers**, which displays each profile's gateway origin, access class, and status badge. A launch the organization's policy refuses shows the policy's fix and offers no provider check.
 - **Start Run** is enabled only when the last check found nothing to fix in what the form holds and nothing is in flight; the line beside it says why it waits.
-- While a start is in flight the form holds still until the daemon answers: its fields, choices and workflow chips take nothing, **Recheck Preflight** sends nothing, and no check runs. You can close the form, or switch daemon, and come back to it still held. The daemon answers once the run exists or the start is refused, not when the run ends: a started run opens while it runs, follows what the daemon says of it, and clears the request and the inputs of the workflow it started, on the daemon it started on. When the daemon refuses the start, its blockers become the form's and the focus moves to the first field they name. Any other failure shows its words and frees the form. An answer counts for the daemon you are on when it arrives: back on the daemon the start went to, it does what it does had you never left. On another daemon it changes nothing there, a started run still clears its draft on the daemon it started on, and that daemon's form checks again when you are back on it.
+- The form pauses while the daemon checks and records the start. You can close the form or switch daemons. If you stay on the same destination, a successful start opens the run as soon as it exists. If the daemon refuses the start, the form shows the reason and focuses the first field that needs attention.
 - A `bool` input shows `true` and `false` side by side. With a default, that one starts chosen; with none, neither is, and one click answers either. With a choice focused, the Left and Right arrows pick the value before or after.
-- What you set stays while the app runs, apart for each daemon: closing the form, or switching workflow or daemon and back, shows it again. The request is one text across workflows, and each workflow keeps its own inputs.
+- While the app runs, each daemon, workspace and project has a separate draft. Switching destinations and back restores the request and each workflow's inputs, then checks readiness again. A successful start clears the request and that workflow's inputs only at the destination you submitted.
 
 Use **Recheck Preflight** after resolving a reported readiness problem. Open Settings with **Cmd+,** or **Ctrl+,** to inspect scopes and preview project edits. Saving project configuration requires administrator access.
 

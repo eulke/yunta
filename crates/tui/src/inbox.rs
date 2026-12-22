@@ -6,7 +6,7 @@ use yunta_domain::id::{DecisionId, RunId};
 use yunta_protocol::methods::Method;
 use yunta_protocol::views::{DecisionSummaryView, DecisionView, RunView, VerifyReport};
 
-use crate::intent::fuzzy_rank;
+use crate::intent::fuzzy_rank_fields;
 use crate::state::TuiApp;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -141,18 +141,8 @@ impl TuiApp {
             .count();
         let query = self.run_filter.as_str().trim();
         if !query.is_empty() {
-            let hits = fuzzy_rank(query, &rows, |row| {
-                let run = row.run;
-                format!(
-                    "{} {} {} {} {} {} {}",
-                    run.id,
-                    run.project.as_deref().unwrap_or(""),
-                    run.workflow,
-                    run.request.as_deref().unwrap_or(""),
-                    run.status.as_str(),
-                    row.decision.map_or("", |d| d.id.as_str()),
-                    row.decision.map_or("", |d| d.node.as_str())
-                )
+            let hits = fuzzy_rank_fields(query, &rows, |row| {
+                crate::state::run_search_fields(row.run, row.decision)
             });
             rows = hits
                 .into_iter()

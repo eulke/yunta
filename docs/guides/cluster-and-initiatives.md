@@ -6,6 +6,61 @@ A checkout change may need an API update before the storefront can use it. Defin
 
 Start with a [team server](server.md) and [shared storage](metrics-rag-and-learning.md). For an existing cluster, go straight to [defining an initiative](#multi-repository-initiatives-and-adoption-level-3).
 
+## Request work from another team
+
+An initiative coordinates projects that the starter can run. Start one with `yunta initiative start rollout --workspace checkout` to require that workspace for every stage. Without a workspace flag, each project needs a single eligible workspace on a managed server. Pass `--work-item <work-id>` to continue an existing durable work item into an initiative so prior investigation runs, stage runs, PRs, and receipts keep one identity. Each stage gets its own run ID. The server checks the stored starter's grants before it launches a dependent stage.
+
+For a private dependency, publish an operation from the owning [workspace](workspace-and-knowledge.md). For example, add the following entry to the `operations` array of the Payments workspace, which includes the registered `ledger` project. Install the `check-order` workflow there first, and optionally declare kebab-case scalar `inputs` and `outputs`:
+
+```json
+{"name":"reconcile","project":"ledger","workflow":"check-order","consumers":["checkout"],"inputs":["order-id"],"outputs":["ledger-ref"]}
+```
+
+Publishing an operation rejects missing required workflow inputs and any undeclared or unsupported non-scalar `inputs` or `outputs`.
+
+1. In Checkout, run `yunta work submit checkout "Check order 42" --operation reconcile --input order-id=42 --project shop --workflow review --key order-42`. The request text and declared scalar inputs go to Payments as untrusted external input. Leave out the project and workflow for a standalone request.
+2. In Payments, inspect the quoted operation inputs in **Work → Work items** or with `yunta work show <work-id>`. A different person with approval access accepts or declines the request (`yunta work respond <work-id> accept` or `decline`).
+3. Payments reviews those quoted inputs on `yunta decide <run-id>` (or in the TUI) before approving the untrusted input gate to run its own workflow. The server re-checks that the operation is still published on approval; if Payments unpublishes it while the gate is open, the approver can still close the run. Checkout sees only the safe status and declared `outputs`. The private project, workflow, run ID, PR, and artifacts stay with Payments.
+4. When the owner run finishes, confirm the Checkout run with `yunta work respond <work-id> start`. A stopped, closed, revoked, or declined request cannot release the dependent run.
+
+### Inspect work history and related deliveries
+
+Run `yunta work show <id>` with a work item ID, run ID, or initiative ID to inspect its chronological history (revisions, approvals, PRs, and receipts), linked runs across investigations, stages, and retries, and the routing and live grant explanation visible to your account.
+
+Consumer and owner views stay strictly separated: querying a private owner run ID from the consumer audience returns no match.
+
+### Published operations as Initiative DAG stages
+
+An initiative can include a published operation directly as a DAG stage without granting the initiative starter access to the owning repository or revealing the owner's workflow:
+
+```json
+{
+  "id": "order-rollout",
+  "description": "Reconcile payment before updating storefront",
+  "stages": [
+    {
+      "id": "pay",
+      "project_id": "shop",
+      "operation": "reconcile",
+      "inputs": { "order-id": "42", "request": "Reconcile order 42" }
+    },
+    {
+      "id": "storefront",
+      "project_id": "shop",
+      "workflow": "review",
+      "after": ["pay"],
+      "inputs": { "request": "Ship ref ${stages.pay.outputs.ledger-ref}" }
+    }
+  ]
+}
+```
+
+- On an operation stage, `project_id` names the consumer project in the starter's workspace; omit `workflow`.
+- `yunta initiative check` and `yunta initiative define` validate declared operation `inputs`, `outputs`, and downstream `${stages.<id>.outputs.<name>}` references, while rejecting private `${stages.<id>.merge_sha|pr_url|head_sha}` references on operation stages.
+- When an operation stage starts, the server creates one handoff work item per stage attempt. A different user with approval access in the owning workspace inspects the quoted operation inputs with `yunta work show <handoff-id>` (and on `yunta decide <run-id>` or in the TUI before approving the untrusted input gate), then accepts or declines with `yunta work respond <handoff-id> accept` or `yunta work respond <handoff-id> decline`.
+- On owner success, the server re-checks that the operation is still published, exports only declared scalar `outputs`, renders downstream `${stages.<id>.outputs.<name>}` inputs, re-checks the starter's live grants, and launches downstream stages automatically.
+- On decline, owner run close, missing declared outputs, or live revocation, the stage fails without launching downstream stages. Run `yunta initiative resume <id>` to retry failed stages on a new attempt without duplicating completed stages.
+
 ## Active-Passive Control Plane and WFQ scheduling
 
 - **Leader election (`pg_try_advisory_lock`)**: one Active Leader serializes `public_events.position`, `learning_events.signal_seq`, and forge operations while Standby instances promote automatically via `run_snapshots` within the 15-second failover budget without duplicating event positions.
@@ -46,9 +101,11 @@ In cluster deployments, `K8sEnvManager` constructs typed Kubernetes API resource
 CLI commands:
 
 ```bash
-yunta initiative check rollout.json
-yunta initiative define rollout.json
-yunta initiative start oidc-rollout
+yunta work list --workspace checkout
+yunta work show <work-id-or-run-id-or-initiative-id>
+yunta initiative check rollout.json --workspace checkout
+yunta initiative define rollout.json --workspace checkout
+yunta initiative start oidc-rollout --workspace checkout --work-item <work-id>
 yunta initiative list
 yunta initiative pause oidc-rollout
 yunta initiative resume oidc-rollout
@@ -56,4 +113,4 @@ yunta initiative abort oidc-rollout
 yunta deployment status --env production --sha <merge-sha> --outcome deployed
 ```
 
-[Review a queued PR](environments-and-merge-queue.md) · [Recover an interrupted run](recovery.md)
+[Organize workspaces](workspace-and-knowledge.md) · [Review a queued PR](environments-and-merge-queue.md) · [Recover an interrupted run](recovery.md)

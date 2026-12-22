@@ -3,6 +3,7 @@
 
 mod args;
 mod ops;
+mod organizations;
 mod platform;
 mod runs;
 
@@ -24,9 +25,10 @@ pub use self::ops::{
 };
 #[cfg(unix)]
 pub use self::ops::{BridgeTarget, DaemonStartArgs};
+pub use self::organizations::{OrganizationAction, TeamAction};
 pub use self::platform::{
     AdoptionAction, DeploymentAction, IngestAction, InitiativeAction, KnowledgeAction,
-    LearningAction, MergeQueueAction, MetricsAction, WorkspaceAction,
+    LearningAction, MergeQueueAction, MetricsAction, WorkAction, WorkspaceAction,
 };
 #[cfg(unix)]
 pub use self::runs::PracticeArgs;
@@ -124,6 +126,19 @@ pub enum Command {
     Project {
         #[command(subcommand)]
         action: ProjectAction,
+    },
+
+    /// Manage organizations and project ownership.
+    #[command(visible_alias = "org")]
+    Organization {
+        #[command(subcommand)]
+        action: OrganizationAction,
+    },
+
+    /// Manage teams and member directories.
+    Team {
+        #[command(subcommand)]
+        action: TeamAction,
     },
 
     /// Create a workflow from a skeleton.
@@ -459,7 +474,13 @@ pub enum Command {
         document: Option<String>,
     },
 
-    /// Preview workspace branch and worktree naming.
+    /// Submit and track work across teams.
+    Work {
+        #[command(subcommand)]
+        action: WorkAction,
+    },
+
+    /// Manage workspaces and preview Git names.
     Workspace {
         #[command(subcommand)]
         action: WorkspaceAction,

@@ -10,8 +10,17 @@ Assume the team connects the project, installs the starter pack, and authorizes 
 
 1. Comment `/yunta run yunta/fix` on the issue—you do not need to repeat the description.
 2. The bridge submits the title, body, labels, issue identity, and reply destination. Yunta verifies source, actor, and project policy (untrusted external reports can pause for human approval before any agent starts).
-3. When a decision arrives, open the review link to inspect the diff. If delegated actions are enabled, you can resolve offered options directly from the issue—for example, `/yunta decide revise Cap delay at 30 seconds and test attempt 64`.
-4. The linked run preserves one unified history, returning updates and receipts to the issue even when a teammate reviews in the [browser](web.md).
+3. If the server manages workspaces, open **Inbox** in [Yunta](web.md) to review decisions or stopped runs. The relay keeps run details and receipts out of public comments.
+4. On a server without workspaces, open the review link in the issue. If delegated actions are enabled, you can reply with `/yunta decide revise Cap delay at 30 seconds and test attempt 64`.
+5. Open the run to verify its receipt. Check that the verdict covers the commit you intend to ship.
+
+## Check an unconfirmed request
+
+If the channel gives no confirmation, check **Work → Work items → History** before repeating a workspace request. The history links the request to its runs and receipts. You can also use `yunta work show <work-id>`. If a correction starts a separate run, its history identifies the stopped run it corrects.
+
+In Slack, use `/yunta status <work-id>` in the original channel. The private reply points you to **Inbox** for a stopped run or to the request history if you cannot inspect the run. A timeout can leave the result unknown. Check whether Yunta already lists the request before you send it again.
+
+On a server without workspaces, check **Work → Runs**. If a comment or transition fails, open the run to see which action Yunta records.
 
 ## What travels with a request?
 
@@ -19,11 +28,90 @@ Assume the team connects the project, installs the starter pack, and authorizes 
 | --- | --- | --- |
 | GitHub issue | `/yunta run yunta/fix` | Repository, issue number, title, body, issue type, labels, and reply destination. |
 | Jira ticket | `/yunta run yunta/fix` | Site, issue key, summary, description, issue type, labels, and reply destination. |
-| Slack channel | `/yunta run yunta/fix Cap webhook retry backoff at 30s` | Brief from the slash command plus channel and thread reply target. |
+| Slack channel | `/yunta run yunta/fix Cap webhook retry backoff at 30s` | Brief from the command, Slack team, channel, user and delivery identifier. |
 
 On GitHub and Jira, an explicit prompt **replaces** the body or description for this request. Omit it to reuse the original. The default workflow request combines title and body. Labels can guide routing. The bridges do not copy the entire comment history.
 
-In Slack, put the essential request in the slash command. Yunta does not fetch the channel backlog. An authorized reply in the linked thread can steer a live session. Channel-level slash commands target the latest active run in that channel or an explicit `--run <id>` reference. Use a decision card button, a thread message shortcut, or the slash command's confirmation dialog for a decision. A plain thread message cannot approve a change.
+In Slack, put the essential request in the slash command. Yunta does not fetch the channel backlog.
+
+## Choose a project from Slack
+
+In a channel connected to a Yunta workspace, replies are visible only to you. The Slack team and channel identify the workspace. Your access and the installed workflow determine which projects you can choose.
+
+1. Send `/yunta run yunta/fix Cap webhook retry backoff at 30s`. To name a destination, use `/yunta run yunta/fix --workspace store --project checkout Cap webhook retry backoff at 30s`.
+2. You can also mention `@yunta` in a bound channel—for example, `@yunta Cap webhook retry backoff at 30s`, `@yunta workflows`, `@yunta diagnose webhook retries stall`, or `@yunta status` inside an existing thread. The bridge forwards the signed Slack context to the server and replies privately so decisions and project names stay out of public channel messages.
+3. If several projects qualify, use the work ID in the reply and choose one with `/yunta select <work-id> checkout`. A project name in the request can prompt a suggestion. You still choose the project. A missing or inaccessible destination stops the request.
+4. Check the workspace, project, workflow and write scope in the private reply. Use `/yunta start <work-id>` to start the run.
+5. Check progress with `/yunta status <work-id>`, `@yunta status` in the originating thread, or `/yunta --run <run-id> status` in the same channel. When Slack supplies a thread, status lookup resolves your persisted request privately across restarts, including after you continue the request into an initiative. Supply its ID if the thread contains several requests.
+
+To inspect workflows you can run in a workspace or ask for a read-only routing suggestion before submitting work, use the CLI or Slack commands:
+
+```sh
+yunta workspace workflows store
+yunta work diagnose store "Webhook retries stall in checkout"
+```
+
+In Slack, `/yunta workflows` and `/yunta diagnose <request>` return the same caller-filtered results privately. Diagnosis is read-only and never starts a run, creates a work item, or requests approval on its own—you still review and confirm any destination explicitly.
+
+- **Deterministic by default:** Ranks suggestions locally using only workspace metadata your account can access (authorized projects, installed workflows, matching automation rules, bounded `README.md` headings respecting `permissions_paths_deny`, and workspace knowledge IDs).
+- **Explicit model opt-in:** Model-assisted ranking requires both `YUNTA_DIAGNOSIS_MODEL` on the server and an enabled [model gateway](organizations.md#key-through-gateway-and-jwks) configured for Anthropic Messages (policy provider `claude`) or OpenAI Responses or Chat Completions (policy provider `codex`).
+- **Policy limits and fallback:** Enforces the active signed organization policy (valid bundle, `providers_allow`, `models_allow`, `network_ceiling`, and `network_hosts_deny`), redacts and bounds outbound candidate metadata, and rechecks live grants and workflows before replying. Diagnosis falls back deterministically whenever opt-in is absent, the gateway path is unsupported, spend or per-run token ceilings are configured, or the upstream is unavailable.
+
+## Route work with workspace automations
+
+Unscoped server administrators and owners of the workspace's organization can define optional `automations` rules on a [workspace](workspace-and-knowledge.md) to map `slack`, `github`, and `jira` triggers to a member project and an installed workflow:
+
+```json
+{
+  "id": "gh-checkout-bugs",
+  "source": "github",
+  "pattern": "*retry*",
+  "project": "checkout",
+  "workflow": "yunta/fix",
+  "enabled": true,
+  "conditions": {
+    "repository": "acme/checkout",
+    "labels": ["bug"],
+    "issue_type": "Issue"
+  }
+}
+```
+
+Optional `conditions` narrow when a rule matches:
+
+- `slack`: a `channel_id` bound to the workspace.
+- `github`: `repository` (`owner/repo`), required `labels`, and `issue_type`.
+- `jira`: `issue_key_prefix`, `site_id`, required `labels`, and `issue_type`.
+
+The bridge forwards the signed origin and issue context while the server evaluates rules centrally:
+
+- An explicit permitted destination always takes priority over automation rules.
+- A denied explicit destination or a rule matching an unauthorized project fails closed and never redirects to another project or reveals private repositories.
+- Conflicting matching rules never pick arbitrarily; Slack requests ask you to select among authorized projects, and issue ingestion refuses ambiguous matches until narrowed.
+- Only unscoped server administrators and owners of the workspace's organization can view and edit `automations`. Delegated workspace administrators cannot see or change them (see [authority boundaries](organizations.md#authority-boundaries)).
+- Matched issue automations run through the same actor identity mapping, preflight checks, untrusted-content approval gate, deduplication, and idempotency checks as direct ingestion, recording the matched rule, workspace, and source in the run's immutable inputs.
+
+Because omitting `--project`, `--workflow`, or `--trigger-label` uses bridge defaults (`default`, `yunta/bugfix-repro`, and `ai-ready`), pass explicit empty values when using centralized workspace automations—and omit `--trigger-status` on Jira. Set each bridge's webhook secret and optional platform configuration through environment variables (`YUNTA_GITHUB_WEBHOOK_SECRET`, `YUNTA_GITHUB_REPO`, `GITHUB_TOKEN`; or `YUNTA_JIRA_WEBHOOK_SECRET`, `YUNTA_JIRA_URL`, `YUNTA_JIRA_EMAIL`, `YUNTA_JIRA_API_TOKEN`) or pass the corresponding flags shown below:
+
+```sh
+# GitHub
+yunta --server https://yunta.example --token "$YUNTA_TOKEN" bridge github \
+  --project "" --workflow "" --trigger-label ""
+
+# Jira (omit --trigger-status)
+yunta --server https://yunta.example --token "$YUNTA_TOKEN" bridge jira \
+  --project "" --workflow "" --trigger-label ""
+```
+
+Use an unscoped `bridge_relay` token (omit `--project` on `yunta token create`) when one bridge routes across multiple projects.
+
+For work another team owns, ask for an operation they publish to your workspace, such as `/yunta request reconcile --input order-id="ORD 42" Check the totals for order 42`. Repeat `--input KEY=VALUE` for each declared input and quote values that contain spaces or `=`. Slack replies never echo raw input values; the owning team reviews the request and its inputs in Yunta. You can track the request with its work ID without access to their project.
+
+If your own workflow depends on that operation, use `/yunta run yunta/fix --project checkout --operation reconcile --input order-id="ORD 42" Check order 42`. Pass `--input` only when targeting an operation. When the owning team's run finishes, check the request status and confirm your own run with `/yunta start <work-id>`.
+
+Open Yunta for live instructions and decisions. The bridge skips public updates, message shortcuts and thread replies while the server manages workspaces.
+
+On a server without workspace configuration, the bridge starts runs directly. A channel command targets the latest active run or an explicit `--run <id>`. An authorized reply in the linked thread can steer a live session. Use a decision card, a thread message shortcut or the confirmation dialog for decisions.
 
 ## Continue a run
 
@@ -36,7 +124,7 @@ In Slack, put the essential request in the slash command. Yunta does not fetch t
 
 Run the bridge as a separate process. It needs a reachable [server](server.md), a `bridge_relay` service token, credentials for the host platform and a route to a project with the chosen workflow. The commands below bind a local listener. Expose its callback paths through your HTTPS ingress and probe `GET /healthz` before sending an event.
 
-On the server, an administrator can create a scoped token for the relay. Store the result securely as `YUNTA_TOKEN` in the bridge environment. Use a separate token for each bridge and substitute the registered project ID for `default`.
+On the server, an administrator can create a scoped token for the relay. Store the result securely as `YUNTA_TOKEN` in the bridge environment. Use a separate token for each bridge, substitute the registered project ID for `default`, or omit `--project` when routing across multiple projects with workspace automations.
 
 ```sh
 yunta token create issue-bridge --role bridge_relay --project default
@@ -54,7 +142,7 @@ Send issue and issue-comment webhooks to `POST /webhook`. The listener verifies 
 
 Post `/yunta note <anchor> <text>` on one line in its own comment. If the comment spans multiple lines, the bridge leaves the original text in GitHub and replies **Note not added**. To keep the line breaks, copy the note into **Add note** in the linked review. To try again in GitHub, post a new single-line comment. Edits to an existing comment do not trigger another attempt.
 
-On the pull request, compare the commit in **Yunta verification** with the head you intend to review. A pending result means the run has no current verdict for that commit. A reviewer’s approval does not count as a check. If a command fails, inspect the step, attempt and available exit code. Open the decision to see the evidence and current choices. A mapped reviewer with permission can also use the decision ID in the suggested reply. Open the receipt link after the run finishes to check what it delivers.
+If the bridge posts a pull request update, compare the commit in **Yunta verification** with the head you intend to review. A pending result means the run has no current verdict for that commit. A reviewer’s approval does not count as a check. If a command fails, inspect the step, attempt and available exit code. Open the decision to see the evidence and current choices. A mapped reviewer with permission can also use the decision ID in the suggested reply. Open the receipt link after the run finishes to check what it delivers.
 
 ```bash
 yunta --server https://yunta.example --token "$YUNTA_TOKEN" bridge github \
@@ -70,7 +158,7 @@ yunta --server https://yunta.example --token "$YUNTA_TOKEN" bridge github \
 
 Send Jira issue and comment events to `POST /webhook`. Use a shared webhook secret or the supported Connect JWT verification. Configure the organization groups that can supply trusted content. The bridge can post formatted comments, PR links and configured issue transitions.
 
-Follow the issue comment to the open decision, stopped run or final receipt. If Jira denies a transition, the comment stays on the issue. Check the bridge log for the issue key and transition ID, confirm which transitions the service account can perform from the current status and move the issue manually if needed. Replaying a recorded comment leaves the issue status alone.
+If Jira receives a run update, follow the issue comment to the open decision, stopped run, or final receipt. If Jira denies a transition, the comment stays on the issue. Check the bridge log for the issue key and transition ID, confirm which transitions the service account can perform from the current status and move the issue manually if needed. Replaying a recorded comment leaves the issue status alone.
 
 ```bash
 yunta --server https://yunta.example --token "$YUNTA_TOKEN" bridge jira \
@@ -86,7 +174,9 @@ yunta --server https://yunta.example --token "$YUNTA_TOKEN" bridge jira \
 
 ## Connect Slack
 
-Configure the slash command at `/slack/commands`, event subscriptions at `/slack/events` and interactions at `/slack/interactions`. The receiver checks Slack signatures and timestamps. Configure allowed users before treating commands as internal. Give the bot access to the channel where it posts decisions.
+Configure the slash command at `/slack/commands`, event subscriptions at `/slack/events` and interactions at `/slack/interactions`. The receiver checks Slack signatures and timestamps. Configure allowed users before treating commands as internal.
+
+For private workspace commands, add the Slack team ID and channel ID to the workspace. Set a channel project if the channel has a default destination. Associate each Slack user ID with a member and grant access to the relevant projects. The bot's default channel and project do not grant access. For direct runs on a server without workspace configuration, give the bot access to the channel where it posts decisions.
 
 ```bash
 yunta --server https://yunta.example --token "$YUNTA_TOKEN" bridge slack \
@@ -98,7 +188,7 @@ yunta --server https://yunta.example --token "$YUNTA_TOKEN" bridge slack \
   --channel C0123456789
 ```
 
-A failure card shows the step and the last available attempt for that step. Open the review to check the current choices. If another person acts first, the thread shows the recorded decision. Check the receipt separately to see what the run verifies. If Slack cannot acknowledge a post, check the thread before sending it again.
+On a server without workspaces, a failure card shows the step and its last available attempt. Open the review to check the current choices. If another person acts first, the thread shows the recorded decision. Check the receipt separately to see what the run verifies. If Slack cannot acknowledge a post, check the thread before sending it again.
 
 ## Check the round trip
 
@@ -113,4 +203,4 @@ yunta events ack github-bridge 42
 
 For push delivery, use `yunta webhook set <name> <url> <secret>`. Verify the HMAC-SHA256 signature over `{timestamp_ms}.{body}`. Check `/healthz` and `/metrics` for exhausted deliveries.
 
-[Route a custom work item](ingestion-and-adoption.md) · [Follow a run through the protocol](../reference/protocol.md)
+[Manage organizations and access](organizations.md) · [Route a custom work item](ingestion-and-adoption.md) · [Follow a run through the protocol](../reference/protocol.md)

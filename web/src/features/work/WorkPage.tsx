@@ -3,7 +3,6 @@ import {
   AlertTriangle,
   Archive,
   ArrowUpRight,
-  GitBranch,
   MoreHorizontal,
   Play,
   RefreshCw,
@@ -16,6 +15,7 @@ import {
 import { ContextMenu, DropdownMenu } from "radix-ui";
 import { lazy, Suspense, useMemo, useRef, useState } from "react";
 import { ConfirmModal } from "../../components/ConfirmModal";
+import { RunTarget } from "../../components/RunTarget";
 import {
   EmptyState,
   ErrorBanner,
@@ -49,22 +49,25 @@ import {
   useProviders,
   useRunMutations,
   useRuns,
+  useWorkspaceAccess,
 } from "../../protocol/queries";
 import { InitiativesTab } from "./InitiativesTab";
 import { MergeQueueTab } from "./MergeQueueTab";
+import { WorkItems } from "./WorkItems";
 
 const LazyStartRunDialog = lazy(async () => {
   const mod = await import("./StartRunDialog");
   return { default: mod.StartRunDialog };
 });
 
-export type WorkTab = "runs" | "queue" | "initiatives";
+export type WorkTab = "runs" | "items" | "queue" | "initiatives";
 export type RunStatusFilter = "active" | "waiting" | "stopped" | "all";
 
 export interface WorkSearchParams {
   tab?: WorkTab;
   status?: RunStatusFilter;
   workflow?: string;
+  initiative?: string;
   q?: string;
 }
 
@@ -75,16 +78,19 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
   const queryText = search.q ?? "";
   const workflowFilter = search.workflow ?? "";
 
-  const { activeProject } = useActiveProject();
+  const { activeProject, activeWorkspace } = useActiveProject();
   const { initQuery, maintenanceReason, workspaceReady } = useMaintenanceState();
   const policyQuery = usePolicyStatus(workspaceReady);
   const providersQuery = useProviders(workspaceReady);
-  const runsQuery = useRuns(statusFilter === "all", workspaceReady, activeProject);
+  const runsQuery = useRuns(statusFilter === "all", workspaceReady, activeProject, activeWorkspace);
   const mutations = useRunMutations();
   const connected = useOptionalRealtimeConnectionState() === "connected";
 
-  const canRun = hasMinimumRole(initQuery.data?.role, "runner");
-  const canApprove = hasMinimumRole(initQuery.data?.role, "approver");
+  const access = useWorkspaceAccess(workspaceReady);
+  const runner = hasMinimumRole(initQuery.data?.role, "runner");
+  const canRun = runner && access.canStart;
+  const canApprove =
+    hasMinimumRole(initQuery.data?.role, "approver") && access.canApproveActiveProject;
   const canAdmin = hasMinimumRole(initQuery.data?.role, "admin");
   const immutableRetention = policyQuery.data?.policy.immutable_run_retention ?? false;
 
@@ -128,7 +134,7 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
       if (workflowFilter && run.workflow !== workflowFilter) return false;
       if (q) {
         const hay =
-          `${run.id} ${shortRunId(run.id)} ${run.workflow} ${run.project ?? ""} ${run.request ?? ""} ${run.branch ?? ""}`.toLowerCase();
+          `${run.id} ${shortRunId(run.id)} ${run.workflow} ${run.target?.project_id ?? run.project ?? ""} ${run.target?.repository ?? ""} ${run.target?.workspace ?? ""} ${run.target?.work_item ?? ""} ${run.request ?? ""} ${run.branch ?? ""}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -206,7 +212,7 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <p className="text-caption font-medium uppercase tracking-wider text-ink-muted">
-            Workspace
+            {activeWorkspace ?? "Projects"}
           </p>
           <h1 className="mt-1 text-title1 text-ink-primary">Work</h1>
         </div>
@@ -221,8 +227,8 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
                 immutableRetention
                   ? "Disabled by organization immutable run retention policy"
                   : activeProject
-                    ? "Cleanup operates workspace-wide; switch Active project to Default workspace to clean up runs"
-                    : "Preview and clean up closed or finished runs across the workspace"
+                    ? "Leave the workspace and switch to Default project to clean up runs across projects"
+                    : "Preview and clean up closed or finished runs across all projects"
               }
               onClick={() => openPruneDialog(false)}
             >
@@ -243,11 +249,12 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
       <div
         role="tablist"
         aria-label="Work sections"
-        className="mt-5 flex items-center gap-1 border-b border-border-subtle"
+        className="mt-5 flex items-center gap-1 overflow-x-auto whitespace-nowrap border-b border-border-subtle"
       >
         {(
           [
             ["runs", "Runs"],
+            ["items", "Work items"],
             ["queue", "Merge Queue"],
             ["initiatives", "Initiatives"],
           ] as const
@@ -272,10 +279,12 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
       <div className="mt-5">
         {maintenanceReason ? (
           <MaintenanceNotice reason={maintenanceReason} />
+        ) : tab === "items" ? (
+          <WorkItems canRun={runner} />
         ) : tab === "queue" ? (
           <MergeQueueTab />
         ) : tab === "initiatives" ? (
-          <InitiativesTab />
+          <InitiativesTab initiativeId={search.initiative} />
         ) : (
           <div className="space-y-4">
             {/* Filter bar synced to URL */}
@@ -744,8 +753,8 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
             mutations.pruneRuns.reset();
           }
         }}
-        title="Clean up runs (workspace-wide)"
-        description="Workspace-wide operation: previewed directly from the daemon before deleting eligible run records, worktrees, or blobs across your accessible workspace scope."
+        title="Clean up runs (all projects)"
+        description="This operation covers all projects. Review the daemon preview before deleting eligible run records, worktrees, or blobs across your accessible workspace scope."
         confirmLabel={
           prunePreview
             ? `Delete ${prunePreview.deleted_runs.length} ${prunePreview.deleted_runs.length === 1 ? "run" : "runs"}`
@@ -827,7 +836,10 @@ function RunListRow({
   onClose: () => void;
   onDelete: () => void;
 }) {
-  const openDecision = run.decisions.find((d) => d.open);
+  const offered = canApprove
+    ? run.decisions.find((d) => d.open && d.can_resolve !== false)
+    : undefined;
+  const openDecision = offered ?? run.decisions.find((d) => d.open);
   const stopReasonText = formatStopReason(run.stop_reason);
 
   const renderMenuItems = (ItemComp: typeof DropdownMenu.Item | typeof ContextMenu.Item) => (
@@ -851,7 +863,7 @@ function RunListRow({
             className="flex items-center gap-2 rounded-sm px-2.5 py-1.5 text-label text-ink-primary outline-none hover:bg-ctrl-highlight"
           >
             <ArrowUpRight className="h-3.5 w-3.5 text-tone-warning-fg" />
-            Decide
+            {offered ? "Decide" : "View decision"}
           </Link>
         </ItemComp>
       ) : null}
@@ -937,7 +949,7 @@ function RunListRow({
             <div className="min-w-0 flex-1 space-y-1">
               <div className="flex flex-wrap items-center gap-2">
                 <TonePill tone={runStatusTone(run.status)}>
-                  {run.status === "waiting" ? "Needs you" : run.status}
+                  {run.status === "waiting" ? (offered ? "Needs you" : "Waiting") : run.status}
                 </TonePill>
                 <Link
                   to="/runs/$runId"
@@ -947,15 +959,10 @@ function RunListRow({
                   {shortRunId(run.id)}
                 </Link>
                 <span className="text-label text-ink-body">{run.workflow}</span>
-                {run.branch ? (
-                  <span className="inline-flex items-center gap-1 font-mono text-caption text-ink-muted">
-                    <GitBranch className="h-3 w-3" />
-                    {run.branch}
-                  </span>
-                ) : null}
                 {run.outcome ? <TonePill tone="success">{run.outcome}</TonePill> : null}
               </div>
 
+              <RunTarget target={run.target} branch={run.branch} project={run.project} compact />
               {run.request ? (
                 <p className="truncate text-body text-ink-body">{run.request}</p>
               ) : null}
@@ -998,7 +1005,7 @@ function RunListRow({
                   params={{ runId: run.id, decisionId: openDecision.id }}
                   className="inline-flex items-center gap-1 rounded-sm bg-ctrl-primary-bg px-2.5 py-1 text-label font-medium text-ctrl-primary-ink hover:bg-ctrl-primary-highlight"
                 >
-                  Decide
+                  {offered ? "Decide" : "View decision"}
                 </Link>
               ) : (
                 <Link

@@ -232,6 +232,8 @@ nodes:
     let run = engine
         .start_run(
             &RunRequest {
+                workspace: None,
+                work_item: None,
                 workflow: "cmd-wf".into(),
                 request: None,
                 inputs: BTreeMap::new(),
@@ -290,6 +292,7 @@ nodes:
             at: Timestamp::from_millis(1_760_000_000_500),
             actor: yunta_domain::event::Actor::engine(),
             body: EventBody::RunCreated {
+                target: None,
                 project: yunta_domain::id::ProjectId::example(),
                 workflow: yunta_domain::id::WorkflowName::parse("agent-wf").unwrap(),
                 workflow_digest: yunta_domain::id::Digest::of_bytes(b"agent-wf"),
@@ -416,6 +419,7 @@ nodes:
     // Finalize `sess_run_id` with a persisted receipt blob: `run.receipt` and `run.verify` hide
     // the origin a host source gave from a remote caller and keep it for a local one.
     let receipt_obj = yunta_domain::document::Receipt {
+        target: None,
         pending_usage: Default::default(),
         run: sess_run_id.clone(),
         through: seq1.next().next(),
@@ -545,6 +549,8 @@ nodes:
             "run.preflight",
             json!(RunPreflightParams {
                 run: RunRequest {
+                    workspace: None,
+                    work_item: None,
                     workflow: "agent-wf".into(),
                     request: None,
                     inputs: BTreeMap::new(),
@@ -771,6 +777,8 @@ nodes:
             "run.preflight",
             json!(RunPreflightParams {
                 run: RunRequest {
+                    workspace: None,
+                    work_item: None,
                     workflow: "agent-wf".into(),
                     request: None,
                     inputs: BTreeMap::new(),
@@ -808,6 +816,8 @@ nodes:
         &local_admin,
         "run.start",
         json!(RunRequest {
+            workspace: None,
+            work_item: None,
             workflow: "agent-wf".into(),
             request: None,
             inputs: BTreeMap::new(),
@@ -831,6 +841,8 @@ nodes:
         &local_admin,
         "run.start",
         json!(RunRequest {
+            workspace: None,
+            work_item: None,
             workflow: "agent-wf".into(),
             request: None,
             inputs: BTreeMap::new(),
@@ -861,6 +873,8 @@ nodes:
         &local_admin,
         "run.start",
         json!(RunRequest {
+            workspace: None,
+            work_item: None,
             workflow: "agent-wf".into(),
             request: None,
             inputs: BTreeMap::new(),
@@ -892,6 +906,8 @@ nodes:
         &local_admin,
         "run.start",
         json!(RunRequest {
+            workspace: None,
+            work_item: None,
             workflow: "agent-wf".into(),
             request: None,
             inputs: BTreeMap::new(),
@@ -1020,6 +1036,7 @@ async fn a_remote_reader_keeps_literal_gateway_origins_and_no_launch_issue_detai
         GatewayAccess::Public,
     );
     let receipt = yunta_domain::document::Receipt {
+        target: None,
         pending_usage: Default::default(),
         run: run_id.clone(),
         through: yunta_domain::id::Seq::new(5).unwrap(),
@@ -1047,6 +1064,7 @@ async fn a_remote_reader_keeps_literal_gateway_origins_and_no_launch_issue_detai
         .unwrap();
     let bodies = vec![
         EventBody::RunCreated {
+            target: None,
             project: yunta_domain::id::ProjectId::example(),
             workflow: yunta_domain::id::WorkflowName::parse("agent-wf").unwrap(),
             workflow_digest: yunta_domain::id::Digest::of_bytes(b"agent-wf"),

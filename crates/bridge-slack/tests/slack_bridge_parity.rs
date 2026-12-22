@@ -64,13 +64,8 @@ fn fixed_clock() -> Clock {
     Arc::new(|| Timestamp::from_millis(1_700_000_000_000))
 }
 
-fn setup_repo() -> (TempDir, Arc<Dispatcher>) {
-    let tmp = TempDir::new().expect("tempdir");
-    let project = tmp.path().join("project");
-    let person = tmp.path().join("person");
-    let data = tmp.path().join("data");
+fn init_slack_project(project: &std::path::Path) {
     std::fs::create_dir_all(project.join(".yunta/workflows")).unwrap();
-    std::fs::create_dir_all(&person).unwrap();
     std::fs::write(project.join("README.md"), "hello\n").unwrap();
     std::fs::write(project.join(".yunta/config.yaml"), SLACK_CFG).unwrap();
     std::fs::write(project.join(".yunta/workflows/review.yaml"), SLACK_WF).unwrap();
@@ -83,13 +78,21 @@ fn setup_repo() -> (TempDir, Arc<Dispatcher>) {
         &["commit", "-m", "init"][..],
     ] {
         let st = std::process::Command::new("git")
-            .current_dir(&project)
+            .current_dir(project)
             .args(args)
             .status()
             .unwrap();
         assert!(st.success());
     }
+}
 
+fn setup_repo() -> (TempDir, Arc<Dispatcher>) {
+    let tmp = TempDir::new().expect("tempdir");
+    let project = tmp.path().join("project");
+    let person = tmp.path().join("person");
+    let data = tmp.path().join("data");
+    std::fs::create_dir_all(&person).unwrap();
+    init_slack_project(&project);
     let forge = Arc::new(InMemoryForge::new());
     let engine = Arc::new(
         Engine::open(
@@ -146,6 +149,8 @@ async fn slack_bridge_note_matches_cli_and_enforces_user_allowlist() {
         .token;
 
     let req = RunRequest {
+        workspace: None,
+        work_item: None,
         workflow: "review".into(),
         request: Some("Add feature".into()),
         inputs: BTreeMap::new(),
@@ -634,18 +639,39 @@ async fn slack_bridge_http_server_verifies_v0_signature_posts_block_kit_and_hand
     // 3. Signed form-encoded `/yunta run review` starts run and poller posts Block Kit decision card.
     let cmd_form = "command=%2Fyunta&text=run+review+Ship+from+Slack&user_id=U_ALICE&channel_id=C_OPS&trigger_id=trig-1";
     let cmd_sig = sign_slack_request(signing_secret, now_secs, cmd_form.as_bytes());
-    let cmd_resp = http
-        .post(format!("{bridge_url}/slack/commands"))
-        .header("content-type", "application/x-www-form-urlencoded")
-        .header("x-slack-request-timestamp", now_secs.to_string())
-        .header("x-slack-signature", cmd_sig)
-        .body(cmd_form.as_bytes().to_vec())
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(cmd_resp.status().as_u16(), 200);
-    let cmd_json: serde_json::Value = cmd_resp.json().await.unwrap();
+    let submit = async || {
+        let reply = http
+            .post(format!("{bridge_url}/slack/commands"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .header("x-slack-request-timestamp", now_secs.to_string())
+            .header("x-slack-signature", &cmd_sig)
+            .body(cmd_form.as_bytes().to_vec())
+            .send()
+            .await
+            .unwrap();
+        let status = reply.status();
+        let result: serde_json::Value = reply.json().await.unwrap();
+        assert_eq!(status.as_u16(), 200, "{result}");
+        result
+    };
+    let cmd_json = submit().await;
     let run_id_str = cmd_json["run_id"].as_str().unwrap().to_string();
+    assert_eq!(submit().await, cmd_json, "Slack retries must reuse the run");
+    assert_eq!(disp.engine().list_runs().unwrap().len(), 1);
+    let introductions = posted
+        .lock()
+        .await
+        .iter()
+        .filter(|message| {
+            message["text"]
+                .as_str()
+                .is_some_and(|text| text.starts_with("Started Yunta run"))
+        })
+        .count();
+    assert_eq!(
+        introductions, 1,
+        "Slack retries must not post another introduction"
+    );
 
     // Wait reactively for Block Kit decision card containing `actions` buttons + gate_link URL.
     let card_msg = tokio::time::timeout(Duration::from_secs(5), async {
@@ -1470,6 +1496,8 @@ async fn slack_confirmation_modal_detects_same_build_daemon_restart_via_instance
         .engine()
         .start_run(
             &RunRequest {
+                workspace: None,
+                work_item: None,
                 workflow: "review".into(),
                 request: None,
                 inputs: BTreeMap::new(),
@@ -1746,6 +1774,8 @@ async fn slack_bridge_canonical_event_log_parity_and_bidirectional_web_opened_pl
         .token;
 
     let req = RunRequest {
+        workspace: None,
+        work_item: None,
         workflow: "review".into(),
         request: Some("Slack canonical parity".into()),
         inputs: BTreeMap::new(),
@@ -2208,4 +2238,301 @@ async fn slack_bridge_canonical_event_log_parity_and_bidirectional_web_opened_pl
     bridge_srv.stop().await;
     srv_a.stop().await;
     srv_b.stop().await;
+}
+
+/// A signed Slack request can only select a project the sender can run in the
+/// bound team and channel. Every follow-up checks that same origin again.
+/// Reached by: `crates/server/src/dispatch/work.rs`, `crates/domain/src/workspaces.rs`
+#[tokio::test]
+async fn workspace_intake_confirms_privately_without_posting_to_the_default_channel() {
+    use serde_json::{json, Value};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    use yunta_bridge_slack::SlackApiClient;
+    use yunta_protocol::methods::EventsSinceParams;
+    use yunta_protocol::rpc::{RpcId, RpcRequest};
+    use yunta_server::auth::AuthContext;
+
+    let (tmp, disp) = setup_repo();
+    let admin = AuthContext::local_admin("admin".into());
+    let configure = async |method: &str, params: Value| {
+        let reply = disp
+            .handle_with_auth(
+                RpcRequest::new(RpcId::Number(1), method, params),
+                Surface::Cli,
+                &admin,
+            )
+            .await;
+        assert!(reply.error.is_none(), "{method} failed: {:?}", reply.error);
+    };
+    let token = disp
+        .tokens()
+        .create(&TokenCreateParams {
+            name: "slack-workspaces".into(),
+            role: Role::BridgeRelay,
+            project: None,
+            purpose: TokenPurpose::Service,
+            expires_at_ms: None,
+        })
+        .unwrap()
+        .token;
+    let remote = RemoteServer::bind("127.0.0.1:0".parse().unwrap(), disp.clone())
+        .await
+        .unwrap();
+    let client = HttpClient::connect(
+        &remote.local_addr().to_string(),
+        &token,
+        "slack-workspaces",
+        "0.1.0",
+        Surface::Bridge,
+    )
+    .await
+    .unwrap();
+
+    let public_posts = Arc::new(AtomicUsize::new(0));
+    let counter = public_posts.clone();
+    let api = axum::Router::new().route(
+        "/api/chat.postMessage",
+        axum::routing::post(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            async { axum::Json(json!({"ok": true, "ts":"1700000000.000100"})) }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_url = format!("http://{}/api", listener.local_addr().unwrap());
+    let api_task = tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+    let secret = "slack-workspace-secret";
+    let now_secs = 1_700_000_000;
+    let bridge = SlackBridgeServer::bind_with_clock(
+        SlackBridgeConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            signing_secret: secret.into(),
+            default_channel: "C_BROADCAST".into(),
+            default_workflow: "review".into(),
+            poll_interval: Duration::from_millis(20),
+            ..Default::default()
+        },
+        client,
+        Some(
+            SlackApiClient::new(
+                &api_url,
+                "xoxb-private",
+                &yunta_client::http::ClientCaBundle::default(),
+            )
+            .unwrap(),
+        ),
+        Arc::new(move || now_secs * 1_000),
+    )
+    .await
+    .unwrap();
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let command =
+        async |team: &str, channel: &str, user: &str, trigger: &str, thread: &str, text: &str| {
+            let body = serde_urlencoded::to_string([
+                ("team_id", team),
+                ("channel_id", channel),
+                ("user_id", user),
+                ("trigger_id", trigger),
+                ("thread_ts", thread),
+                ("text", text),
+            ])
+            .unwrap();
+            let signature = sign_slack_request(secret, now_secs, body.as_bytes());
+            let reply: Value = http
+                .post(format!("http://{}/slack/commands", bridge.local_addr()))
+                .header("content-type", "application/x-www-form-urlencoded")
+                .header("x-slack-request-timestamp", now_secs.to_string())
+                .header("x-slack-signature", signature)
+                .body(body)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(reply["response_type"], "ephemeral", "{reply}");
+            assert_eq!(reply["mrkdwn"], false);
+            reply["text"].as_str().unwrap().to_string()
+        };
+    let alice =
+        async |trigger: &str, text: &str| command("T1", "C1", "U1", trigger, "", text).await;
+    let denied = alice("before", "run review --project restricted Check totals").await;
+    assert!(denied.contains("unavailable"));
+    assert!(!denied.contains("restricted"));
+    for name in ["billing", "restricted"] {
+        let path = tmp.path().join(name);
+        init_slack_project(&path);
+        configure("project.add", json!({ "name": name, "path": path })).await;
+    }
+    configure(
+        "workspace.save",
+        json!({"workspace":{
+            "id":"store","name":"Store","projects":["default","billing","restricted"],
+            "channels":[{"team_id":"T1","channel_id":"C1"}],
+            "members":[
+                {"subject":"alice","slack_user_id":"U1","project":"default","access":"run"},
+                {"subject":"alice","slack_user_id":"U1","project":"billing","access":"run"},
+                {"subject":"bob","slack_user_id":"U2","project":"default","access":"run"}
+            ]
+        }}),
+    )
+    .await;
+    configure("workspace.save", json!({"workspace":{
+        "id":"finance","name":"Finance","projects":["restricted"],
+        "members":[{"subject":"owner","project":"restricted","access":"approve"}],
+        "operations":[{"name":"reconcile","project":"restricted","workflow":"review","consumers":["store"]}]
+    }})).await;
+
+    let thread = "1700000000.000101";
+    let submit = "run review --workspace store Check billing totals";
+    let choices = command("T1", "C1", "U1", "submit", thread, submit).await;
+    assert!(
+        choices.contains("billing") && choices.contains("default"),
+        "{choices}"
+    );
+    assert!(!choices.contains("restricted"));
+    assert!(
+        choices.contains("mentions billing") && !choices.contains("/yunta start"),
+        "{choices}"
+    );
+    assert_eq!(
+        command("T1", "C1", "U1", "submit", thread, submit).await,
+        choices
+    );
+    let id = choices
+        .split_once("/yunta select ")
+        .unwrap()
+        .1
+        .split_whitespace()
+        .next()
+        .unwrap();
+    assert_eq!(
+        alice("invalid", "run review --project restricted Check totals").await,
+        denied
+    );
+    assert_eq!(
+        alice("wrong", "run review --workspace finance Check totals").await,
+        denied
+    );
+    assert_eq!(command("T2", "C1", "U1", "team", "", submit).await, denied);
+    assert_eq!(
+        command("T1", "C2", "U1", "channel", "", submit).await,
+        denied
+    );
+    assert_eq!(
+        command(
+            "T1",
+            "C1",
+            "U2",
+            "user",
+            "",
+            &format!("select {id} default")
+        )
+        .await,
+        denied
+    );
+    assert_eq!(
+        alice("hidden", &format!("select {id} restricted")).await,
+        denied
+    );
+
+    let ready = alice("pick", &format!("select {id} default")).await;
+    assert!(ready.contains(&format!("/yunta start {id}")), "{ready}");
+    assert!(
+        ready.contains("Local repository") && ready.contains("Write scope"),
+        "{ready}"
+    );
+    assert!(!ready.contains(tmp.path().to_str().unwrap()));
+    let explicit = alice("explicit", "run --project billing review Check invoices").await;
+    assert!(
+        explicit.contains("billing") && explicit.contains("/yunta start"),
+        "{explicit}"
+    );
+    let handoff = alice("request", "request reconcile Check the totals").await;
+    assert!(handoff.contains("owning team"), "{handoff}");
+    assert!(!handoff.contains("restricted"));
+    let combined = alice(
+        "combined",
+        "run review --project default --operation reconcile Check totals",
+    )
+    .await;
+    assert!(
+        combined.contains("owning team") && combined.contains("default"),
+        "{combined}"
+    );
+    assert!(!combined.contains("restricted") && !combined.contains("/yunta start"));
+    let dependent = combined.split_once("/yunta status ").unwrap().1;
+    assert_eq!(
+        alice("too-early", &format!("start {dependent}")).await,
+        denied
+    );
+    configure("work.respond", json!({"id":dependent,"action":"decline"})).await;
+    let declined = alice("declined", &format!("status {dependent}")).await;
+    assert!(declined.contains("declined") && !declined.contains("restricted"));
+    assert!(disp.engine().list_runs().unwrap().is_empty());
+
+    let started = alice("start", &format!("start {id}")).await;
+    assert_eq!(alice("start", &format!("start {id}")).await, started);
+    let runs = disp.engine().list_runs().unwrap();
+    assert_eq!(runs.len(), 1, "{started}");
+    let run_id = &runs[0].id;
+    assert!(started.contains(run_id.as_str()), "{started}");
+    let events = disp.engine().events_for_run(run_id).unwrap();
+    assert_eq!(events[0].actor.id, "alice");
+    assert_eq!(events[0].actor.via, Surface::Bridge);
+    assert!(events[0].actor.relayed_by.is_some());
+    let target = runs[0].target.as_ref().unwrap();
+    assert_eq!(target.workspace.as_deref(), Some("store"));
+    assert_eq!(target.project_id, "default");
+    assert_eq!(target.work_item.as_deref(), Some(id));
+    let status = alice("status", &format!("--run {run_id} status")).await;
+    assert!(status.contains(run_id.as_str()), "{status}");
+    assert_eq!(
+        command("T1", "C1", "U1", "thread", thread, "status").await,
+        status
+    );
+    assert_eq!(
+        command("T1", "C1", "U2", "other", "", &format!("status {id}")).await,
+        denied
+    );
+    assert!(!alice("ambiguous", "status").await.contains(run_id.as_str()));
+    let second = command("T1", "C1", "U1", "second", thread, submit).await;
+    assert_ne!(second, choices);
+    let ambiguous = command("T1", "C1", "U1", "ambiguous", thread, "status").await;
+    assert!(ambiguous.contains("<work-id>") && !ambiguous.contains(id));
+    assert!(alice("stop", &format!("--run {run_id} stop"))
+        .await
+        .contains("Open Yunta"));
+    assert_eq!(
+        disp.engine().get_run(run_id).unwrap().status,
+        yunta_domain::event::RunStatus::Waiting
+    );
+
+    let cursor = disp
+        .outbox()
+        .record_checked("run_stopped", run_id.clone(), json!({}))
+        .unwrap();
+    let reader = EventsSinceParams {
+        since: None,
+        reader: Some("bridge-slack".into()),
+        limit: None,
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut tick = tokio::time::interval(Duration::from_millis(20));
+        loop {
+            let page = disp.outbox().since(&reader).unwrap();
+            if page.events.is_empty() && page.next_cursor >= cursor {
+                break;
+            }
+            tick.tick().await;
+        }
+    })
+    .await
+    .expect("the bridge acknowledges scoped events");
+    assert_eq!(public_posts.load(Ordering::SeqCst), 0);
+    bridge.stop().await;
+    remote.stop().await;
+    api_task.abort();
 }

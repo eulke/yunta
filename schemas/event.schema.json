@@ -670,6 +670,16 @@
                 "null"
               ]
             },
+            "target": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RunTarget"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "work_item_fingerprint": {
               "default": null,
               "type": [
@@ -5504,6 +5514,110 @@
       ],
       "type": "string"
     },
+    "RunTarget": {
+      "description": "The destination selected before launch, with observed paths supplied by replay.\nNot a delivery guarantee: `changed_paths` and `rejected_paths` record tree-audit\nobservations, while delivery is determined by `RunView.outcome` and `Receipt.delivered_commit`.",
+      "properties": {
+        "changed_paths": {
+          "description": "Paths observed by tree audits, including edits that do not reach delivery.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "delivery_conditions": {
+          "description": "Declared delivery gates, guards, invariants, and publication targets across reachable workflows.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "dynamic_scope": {
+          "description": "Tasks or run-relative scopes select additional paths during execution.",
+          "type": "boolean"
+        },
+        "knowledge_sources": {
+          "description": "Knowledge and RAG source identifiers authorized for reachable workflows.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "project_id": {
+          "description": "Registration key used for routing and authorization.",
+          "type": "string"
+        },
+        "protected_paths": {
+          "description": "Repository-relative patterns protected from writes by engine, organization, or project policy.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "read_mode": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ReadMode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Host read confinement policy active for this run."
+        },
+        "read_paths": {
+          "description": "Repository file or glob paths declared as workflow read context.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "rejected_paths": {
+          "description": "Observed paths rejected as out of scope or protected during execution.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "repository": {
+          "description": "Display name only. Local repositories have no public remote name.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "repository_id": {
+          "$ref": "#/$defs/ProjectId",
+          "description": "Stable digest of the repository origin, independent of the registration key."
+        },
+        "work_item": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "workspace": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "writable_paths": {
+          "description": "Declared write patterns across reachable workflows, before protected-path checks.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "project_id",
+        "repository_id",
+        "writable_paths",
+        "dynamic_scope",
+        "changed_paths"
+      ],
+      "type": "object"
+    },
     "RunnerConfig": {
       "description": "Named runner mapping to a provider, optional model pin (`None` means provider automatic default),\noptional reasoning effort, and fallback chain.",
       "properties": {
@@ -6340,6 +6454,8 @@
         "datadog",
         "snyk",
         "zendesk",
+        "slack",
+        "workspace",
         "schedule"
       ],
       "type": "string"

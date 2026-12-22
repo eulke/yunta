@@ -149,6 +149,8 @@ nodes:
             fingerprint: WorkItemEnvelope::github_fingerprint("acme", "app", 1),
             idempotency_key: "review-1".into(),
             target: WorkItemTarget {
+                workspace: None,
+                work_item: None,
                 project_id: "default".into(),
                 workflow: "review".into(),
                 priority: WorkItemPriority::Normal,
@@ -172,7 +174,9 @@ nodes:
     let route = yunta_engine::engine::ResolvedIngestionRoute {
         project_id: "default".into(),
         workflow: "review".into(),
-        input_map: [("review".into(), "payload.title".into())].into(),
+        inputs: yunta_domain::ingestion::IngestionInputBindings::Expressions(
+            [("review".into(), "payload.title".into())].into(),
+        ),
     };
     let submit = |params: IngestionSubmitParams| {
         let route = route.clone();
@@ -218,6 +222,8 @@ async fn fifty_concurrent_webhooks_meet_150ms_p95_budget_and_deduplicate() {
                 fingerprint: WorkItemEnvelope::github_fingerprint("acme", "app", idx as u64),
                 idempotency_key: format!("gh-evt-{idx}"),
                 target: WorkItemTarget {
+                    workspace: None,
+                    work_item: None,
                     project_id: "default".into(),
                     workflow: "fast".into(),
                     priority: WorkItemPriority::Normal,
@@ -326,6 +332,8 @@ async fn fifty_concurrent_webhooks_meet_150ms_p95_budget_and_deduplicate() {
                 fingerprint: WorkItemEnvelope::github_fingerprint("acme", "app", 9999),
                 idempotency_key: format!("gh-dup-{i}"),
                 target: WorkItemTarget {
+                    workspace: None,
+                    work_item: None,
                     project_id: "default".into(),
                     workflow: "fast".into(),
                     priority: WorkItemPriority::Normal,
@@ -656,6 +664,8 @@ async fn packs_require_signature_and_adoption_levels_0_to_1_enforce_policy_ceili
         fingerprint: WorkItemEnvelope::github_fingerprint("acme", "app", 999),
         idempotency_key: "gh-999".into(),
         target: WorkItemTarget {
+            workspace: None,
+            work_item: None,
             project_id: "default".into(),
             workflow: "fast".into(),
             priority: WorkItemPriority::Normal,
@@ -734,6 +744,8 @@ async fn packs_require_signature_and_adoption_levels_0_to_1_enforce_policy_ceili
         fingerprint: WorkItemEnvelope::github_fingerprint("acme", "app", 1000),
         idempotency_key: "gh-1000".into(),
         target: WorkItemTarget {
+            workspace: None,
+            work_item: None,
             project_id: "payments".into(),
             workflow: "fast".into(),
             priority: WorkItemPriority::Normal,

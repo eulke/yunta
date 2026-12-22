@@ -11,7 +11,9 @@ use yunta_render::views::{run_status_label, run_status_tone};
 use crate::geometry::{hard_wrap_tokens, pad_to_width, truncate_to_width};
 use crate::state::{TuiApp, WorkTab};
 use crate::theme::TuiTheme;
-use crate::views::{render_canonical_dag_lines, render_cockpit_header, render_status_bar};
+use crate::views::{
+    compact_target, render_canonical_dag_lines, render_cockpit_header, render_status_bar,
+};
 
 /// Minimum terminal columns for side-by-side Runs list and preview (`>= 80`).
 const SIDE_SPLIT_MIN_COLS: u16 = 80;
@@ -107,7 +109,10 @@ pub(crate) fn render_inbox(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, 
             "{cursor} {}  {label}  {}  {}",
             run.id.short_id(),
             run.workflow,
-            run.project.as_deref().unwrap_or("")
+            run.target
+                .as_ref()
+                .map(compact_target)
+                .unwrap_or_else(|| run.project.clone().unwrap_or_default())
         );
         body_lines.push(Line::from(Span::styled(
             pad_to_width(&title, inner_w, theme.ellipsis()),
@@ -346,8 +351,14 @@ fn render_runs_list_pane(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme:
     } else {
         let selected_id = app.selected_run().map(|r| &r.id);
         let mut last_group: Option<&'static str> = None;
+        let can_resolve = app.can(yunta_protocol::methods::Method::DecisionResolve);
         for run in visible {
             let group = match run.status {
+                RunStatus::Waiting
+                    if !can_resolve || yunta_render::views::decisions_read_only(run) =>
+                {
+                    "Read only"
+                }
                 RunStatus::Waiting => "Needs you",
                 RunStatus::Running => "Running",
                 RunStatus::Stopped => "Stopped",
@@ -369,7 +380,10 @@ fn render_runs_list_pane(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme:
             } else {
                 " "
             };
-            let row_text = if inner_w >= 40 {
+            let row_text = if let Some(target) = &run.target {
+                let dest = compact_target(target);
+                format!("{cursor} {}  {}  {dest}", run.id.short_id(), run.workflow)
+            } else if inner_w >= 40 {
                 format!(
                     "{cursor} {}  {:13}  rev {}",
                     run.id.short_id(),
@@ -431,6 +445,34 @@ fn render_run_preview_pane(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, them
         theme.primary(),
     )));
 
+    if let Some(target) = &run.target {
+        lines.extend(super::target_lines(target, inner_w, theme));
+        if !target.changed_paths.is_empty() || !target.rejected_paths.is_empty() {
+            let delivered = run.outcome == Some(yunta_domain::event::RunOutcome::Delivered);
+            let mut summary = format!(
+                "Audited paths ({}): {}",
+                if delivered {
+                    "observed"
+                } else {
+                    "not delivered"
+                },
+                target.changed_paths.len()
+            );
+            if !target.rejected_paths.is_empty() {
+                summary.push_str(&format!(", {} rejected", target.rejected_paths.len()));
+            }
+            for wrapped in hard_wrap_tokens(&summary, inner_w) {
+                lines.push(Line::from(Span::styled(
+                    wrapped,
+                    if target.rejected_paths.is_empty() {
+                        theme.muted()
+                    } else {
+                        theme.tone(Tone::Warning)
+                    },
+                )));
+            }
+        }
+    }
     if let Some(req) = &run.request {
         for wrapped in hard_wrap_tokens(req, inner_w) {
             lines.push(Line::from(Span::styled(wrapped, theme.body())));

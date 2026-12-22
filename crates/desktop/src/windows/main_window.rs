@@ -490,7 +490,7 @@ impl MainWindow {
         let target_still_deletable = {
             let s = self.store.read(cx);
             s.active_daemon.id == *armed_daemon
-                && !s.is_read_only()
+                && s.can_delete_run(expected)
                 && s.runs.iter().any(|r| {
                     &r.id == expected
                         && matches!(
@@ -1046,8 +1046,33 @@ impl MainWindow {
         let s = self.store.read(cx);
         let theme = s.theme;
         let width = s.left_dock_px;
-        let runs = s.runs.clone();
-        let projects = s.projects.clone();
+        let active = s.workspace_picker.active();
+        let mut runs = s.runs.clone();
+        let mut projects = s.projects.clone();
+        if let Some(workspace) = active {
+            projects.retain(|p| workspace.projects.contains(&p.name));
+            runs.retain(|run| {
+                if let Some(id) = run
+                    .target
+                    .as_ref()
+                    .and_then(|target| target.workspace.as_ref())
+                {
+                    id == &workspace.id
+                } else {
+                    run.project
+                        .as_ref()
+                        .is_some_and(|p| workspace.projects.contains(p))
+                }
+            });
+        }
+        let picker_label = active
+            .map(|w| w.name.clone())
+            .unwrap_or_else(|| "Workspaces".into());
+        let show_picker = s.maintenance_reason.is_none()
+            && (s.workspace_picker.can_manage
+                || !s.workspace_picker.items.is_empty()
+                || s.workspace_admin
+                    .has_any_management_scope(s.connected_role, false));
         let active_session_id = s.active_session_id.clone();
         let files = s
             .file_trees
@@ -1056,13 +1081,10 @@ impl MainWindow {
             .unwrap_or_default();
         let active_file = s.active_session().and_then(|sess| sess.open_file.clone());
         let ctx_menu_run = s.context_menu_run.clone();
-        let is_readonly = s.is_read_only();
-
         let render_run_row = |run: &RunView,
                               sessions_list: gpui::Div,
                               active_session_id: &str,
                               ctx_menu_run: &Option<yunta_domain::id::RunId>,
-                              is_readonly: bool,
                               cx: &mut Context<Self>|
          -> gpui::Div {
             let rid = run.id.clone();
@@ -1148,6 +1170,8 @@ impl MainWindow {
             );
 
             if show_ctx {
+                let is_readonly = !self.store.read(cx).can_control_run(&run.id);
+                let can_delete = self.store.read(cx).can_delete_run(&run.id);
                 let rid_tear = rid.clone();
                 let rid_stop = rid.clone();
                 let rid_resume = rid.clone();
@@ -1339,7 +1363,7 @@ impl MainWindow {
                                                 .id(SharedString::from(format!(
                                                     "ctx-delete-confirm-{rid_str}"
                                                 )))
-                                                .when(!is_readonly && unlocked, |el| {
+                                                .when(can_delete && unlocked, |el| {
                                                     el.cursor_pointer().hover(|st| {
                                                         st.bg(theme.control_highlight())
                                                     })
@@ -1352,7 +1376,7 @@ impl MainWindow {
                                                 .text_size(
                                                     theme.type_px(surco_tokens::TypeRole::Caption),
                                                 )
-                                                .text_color(if !is_readonly && unlocked {
+                                                .text_color(if can_delete && unlocked {
                                                     theme.tone_danger_fg()
                                                 } else {
                                                     theme.ink_disabled()
@@ -1362,7 +1386,7 @@ impl MainWindow {
                                                 } else {
                                                     "Wait 0.4s..."
                                                 })
-                                                .when(!is_readonly && unlocked, |el| {
+                                                .when(can_delete && unlocked, |el| {
                                                     el.on_click(cx.listener(
                                                         move |this, _, _, cx| {
                                                             this.try_confirm_delete_run(
@@ -1379,20 +1403,20 @@ impl MainWindow {
                                 menu.child(
                                     div()
                                         .id(SharedString::from(format!("ctx-delete-{rid_str}")))
-                                        .when(!is_readonly, |el| {
+                                        .when(can_delete, |el| {
                                             el.cursor_pointer()
                                                 .hover(|st| st.bg(theme.control_highlight()))
                                         })
                                         .px(theme.space(surco_tokens::Space::Sm))
                                         .py(theme.space(surco_tokens::Space::Xs))
                                         .text_size(theme.scaled(12.0))
-                                        .text_color(if is_readonly {
+                                        .text_color(if !can_delete {
                                             theme.ink_disabled()
                                         } else {
                                             theme.tone_danger_fg()
                                         })
                                         .child("Delete Run...")
-                                        .when(!is_readonly, |el| {
+                                        .when(can_delete, |el| {
                                             el.on_click(cx.listener(move |this, _, _, cx| {
                                                 this.arm_delete_run(rid_delete.clone(), cx);
                                             }))
@@ -1433,14 +1457,8 @@ impl MainWindow {
                         .child(SharedString::from(format!("▾ {}", proj.name))),
                 );
                 for run in proj_runs {
-                    sessions_list = render_run_row(
-                        run,
-                        sessions_list,
-                        &active_session_id,
-                        &ctx_menu_run,
-                        is_readonly,
-                        cx,
-                    );
+                    sessions_list =
+                        render_run_row(run, sessions_list, &active_session_id, &ctx_menu_run, cx);
                 }
             }
             if !unmatched.is_empty() {
@@ -1458,14 +1476,8 @@ impl MainWindow {
                     );
                 }
                 for run in unmatched {
-                    sessions_list = render_run_row(
-                        run,
-                        sessions_list,
-                        &active_session_id,
-                        &ctx_menu_run,
-                        is_readonly,
-                        cx,
-                    );
+                    sessions_list =
+                        render_run_row(run, sessions_list, &active_session_id, &ctx_menu_run, cx);
                 }
             }
         }
@@ -1624,6 +1636,33 @@ impl MainWindow {
                     }
                 }
             }))
+            .when(show_picker, |dock| {
+                dock.child(
+                    div()
+                        .id("workspace-switcher")
+                        .flex()
+                        .flex_row()
+                        .justify_between()
+                        .items_center()
+                        .px(theme.space(Space::Md))
+                        .h(theme.scaled(30.0))
+                        .text_size(theme.type_px(TypeRole::Caption))
+                        .text_color(theme.ink_primary())
+                        .cursor_pointer()
+                        .hover(|st| st.bg(theme.control_highlight()))
+                        .child(SharedString::from(picker_label))
+                        .child("⌄")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.store.update(cx, |s, cx| {
+                                s.open_factory_tab(FactorySection::Workspaces);
+                                cx.notify();
+                            });
+                            this.connection.update(cx, |c, cx| {
+                                c.hydrate_factory_section(FactorySection::Workspaces, cx)
+                            });
+                        })),
+                )
+            })
             .child(
                 div()
                     .flex()

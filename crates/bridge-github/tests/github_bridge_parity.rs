@@ -164,6 +164,8 @@ async fn github_bridge_note_matches_cli_event_and_syncs_pull_request() {
         .token;
 
     let req = RunRequest {
+        workspace: None,
+        work_item: None,
         workflow: "ship".into(),
         request: Some("Add feature".into()),
         inputs: BTreeMap::new(),
@@ -1433,6 +1435,8 @@ async fn github_bridge_full_lifecycle_matches_cli_canonical_event_log_byte_for_b
         .token;
 
     let req = RunRequest {
+        workspace: None,
+        work_item: None,
         workflow: "ship".into(),
         request: Some("Canonical GitHub bridge parity".into()),
         inputs: BTreeMap::new(),

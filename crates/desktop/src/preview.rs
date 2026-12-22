@@ -21,6 +21,13 @@ use yunta_domain::merge_queue::{MergeQueueItem, MergeQueueItemState, MergeQueueM
 use yunta_domain::metrics::{
     EconomicsMetrics, FlowMetrics, HarnessHealthMetrics, MetricsSummaryView, QualityReworkMetrics,
 };
+use yunta_domain::routing::{
+    AutomationConditions, AutomationRule, AutomationSource, WorkspaceWorkflowEntry,
+};
+use yunta_domain::workspaces::{
+    Access, Channel, Member, Operation, OperationContract, Organization, Team, WorkHistoryEntry,
+    WorkItem, WorkRunSummary, WorkStatus, Workspace,
+};
 use yunta_protocol::methods::MergeQueueStatusView;
 use yunta_protocol::views::{
     BaseCriterionView, ConfigSourceView, DecisionMenuEntry, DecisionSummaryView, DecisionView,
@@ -37,6 +44,11 @@ use crate::workspace::{
 /// Complete offline preview bundle populated when `--preview` is active.
 pub struct PreviewDataset {
     pub projects: Vec<ProjectEntry>,
+    pub organizations: Vec<Organization>,
+    pub teams: Vec<Team>,
+    pub workspaces: Vec<Workspace>,
+    pub workspace_workflows: BTreeMap<String, Vec<WorkspaceWorkflowEntry>>,
+    pub work_items: Vec<WorkItem>,
     pub runs: Vec<RunView>,
     pub workflows: Vec<WorkflowSummaryView>,
     pub workflow_sources: Vec<WorkflowSourceView>,
@@ -78,6 +90,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
     let task_webhook = TaskId::parse("webhook-dedupe").unwrap_or_else(|_| TaskId::example());
 
     let waiting_run = RunView {
+        target: None,
         id: run_pay.clone(),
         revision: 4,
         workflow: "fragua".to_string(),
@@ -207,6 +220,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
     };
 
     let running_run = RunView {
+        target: None,
         id: run_api.clone(),
         revision: 2,
         workflow: "fragua".to_string(),
@@ -552,6 +566,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
         }),
         resolved_option: None,
         resolved_text: None,
+        operation_inputs: BTreeMap::new(),
         launch_issues: Vec::new(),
         config_drift: None,
     };
@@ -806,35 +821,91 @@ nodes:
         }],
     };
 
-    let initiatives = vec![InitiativeView {
-        id: "q4-payment-resilience".to_string(),
-        description: "Roll out bounded retry policies and webhook deduplication across services."
-            .to_string(),
-        state: InitiativeState::Running,
-        stages: vec![
-            InitiativeStageRuntime {
-                id: "payments-core".to_string(),
-                project_id: "payments-api".to_string(),
-                workflow: "fragua".to_string(),
-                status: InitiativeStageStatus::Running,
-                run_id: Some(run_pay.as_str().to_string()),
-                pr_url: None,
-                head_sha: None,
-                merge_sha: None,
-            },
-            InitiativeStageRuntime {
-                id: "edge-gateway".to_string(),
-                project_id: "auth-svc".to_string(),
-                workflow: "fragua".to_string(),
-                status: InitiativeStageStatus::Pending,
-                run_id: None,
-                pr_url: None,
-                head_sha: None,
-                merge_sha: None,
-            },
-        ],
-        updated_at_ms: 1_734_000_000_000,
-    }];
+    let initiatives = vec![
+        InitiativeView {
+            id: "q4-payment-resilience".to_string(),
+            description:
+                "Roll out bounded retry policies and webhook deduplication across services."
+                    .to_string(),
+            state: InitiativeState::Running,
+            stages: vec![
+                InitiativeStageRuntime {
+                    id: "payments-core".to_string(),
+                    project_id: "payments-api".to_string(),
+                    workflow: "fragua".to_string(),
+                    operation: None,
+                    status: InitiativeStageStatus::Running,
+                    attempt: 1,
+                    run_id: Some(run_pay.as_str().to_string()),
+                    work_item_id: None,
+                    operation_status: None,
+                    pr_url: None,
+                    head_sha: None,
+                    merge_sha: None,
+                    outputs: BTreeMap::new(),
+                    failure_reason: None,
+                },
+                InitiativeStageRuntime {
+                    id: "edge-gateway".to_string(),
+                    project_id: "auth-svc".to_string(),
+                    workflow: "fragua".to_string(),
+                    operation: None,
+                    status: InitiativeStageStatus::Pending,
+                    attempt: 1,
+                    run_id: None,
+                    work_item_id: None,
+                    operation_status: None,
+                    pr_url: None,
+                    head_sha: None,
+                    merge_sha: None,
+                    outputs: BTreeMap::new(),
+                    failure_reason: None,
+                },
+            ],
+            updated_at_ms: 1_734_000_000_000,
+        },
+        InitiativeView {
+            id: "checkout-audit-rollout".to_string(),
+            description: "Request security-audit from Engineering, then roll out checkout changes."
+                .to_string(),
+            state: InitiativeState::Defined,
+            stages: vec![
+                InitiativeStageRuntime {
+                    id: "audit".to_string(),
+                    project_id: "payments-api".to_string(),
+                    workflow: String::new(),
+                    operation: Some("security-audit".to_string()),
+                    status: InitiativeStageStatus::Pending,
+                    attempt: 1,
+                    run_id: None,
+                    work_item_id: None,
+                    operation_status: None,
+                    pr_url: None,
+                    head_sha: None,
+                    merge_sha: None,
+                    outputs: BTreeMap::new(),
+                    failure_reason: None,
+                },
+                InitiativeStageRuntime {
+                    id: "rollout".to_string(),
+                    project_id: "payments-api".to_string(),
+                    workflow: "fragua".to_string(),
+                    operation: None,
+                    status: InitiativeStageStatus::Pending,
+                    attempt: 1,
+                    run_id: None,
+                    work_item_id: None,
+                    operation_status: None,
+                    pr_url: None,
+                    head_sha: None,
+                    merge_sha: None,
+                    outputs: BTreeMap::new(),
+                    failure_reason: None,
+                },
+            ],
+            updated_at_ms: 1_734_000_000_000,
+        },
+    ];
 
     let packs = vec![PackSummary {
         name: "fragua".to_string(),
@@ -914,6 +985,354 @@ nodes:
         items: Vec::new(),
     };
 
+    let organizations = vec![Organization {
+        id: "acme-eng".to_string(),
+        name: "Acme Engineering".to_string(),
+        revision: 2,
+        owners: vec!["alice".to_string()],
+        projects: vec!["payments-api".to_string(), "auth-svc".to_string()],
+    }];
+
+    let teams = vec![
+        Team {
+            id: "payments-core".to_string(),
+            name: "Payments Core".to_string(),
+            revision: 1,
+            organization: "acme-eng".to_string(),
+            members: vec!["alice".to_string(), "bob".to_string()],
+            projects: vec!["payments-api".to_string()],
+        },
+        Team {
+            id: "platform-sec".to_string(),
+            name: "Platform Security".to_string(),
+            revision: 1,
+            organization: "acme-eng".to_string(),
+            members: vec!["carol".to_string()],
+            projects: vec!["auth-svc".to_string()],
+        },
+    ];
+
+    let workspaces = vec![
+        Workspace {
+            id: "engineering".to_string(),
+            name: "Engineering".to_string(),
+            revision: 3,
+            organization: Some("acme-eng".to_string()),
+            administrators: vec!["alice".to_string()],
+            can_manage: Some(true),
+            can_configure: Some(true),
+            project_access: Some(BTreeMap::from([
+                ("payments-api".to_string(), Access::Approve),
+                ("auth-svc".to_string(), Access::Approve),
+            ])),
+            projects: vec!["payments-api".to_string(), "auth-svc".to_string()],
+            members: vec![
+                Member {
+                    subject: "alice".to_string(),
+                    slack_user_id: Some("U01ALICE".to_string()),
+                    project: "payments-api".to_string(),
+                    access: Access::Approve,
+                },
+                Member {
+                    subject: "group:platform".to_string(),
+                    slack_user_id: None,
+                    project: "auth-svc".to_string(),
+                    access: Access::Run,
+                },
+                Member {
+                    subject: "team:payments-core".to_string(),
+                    slack_user_id: None,
+                    project: "payments-api".to_string(),
+                    access: Access::Run,
+                },
+            ],
+            channels: vec![Channel {
+                team_id: "T01ACME".to_string(),
+                channel_id: "C01ENG".to_string(),
+                project: Some("payments-api".to_string()),
+            }],
+            knowledge: vec![
+                "org-security-handbook".to_string(),
+                "payments-runbooks".to_string(),
+            ],
+            operations: vec![Operation {
+                name: "security-audit".to_string(),
+                project: "auth-svc".to_string(),
+                workflow: "fragua".to_string(),
+                consumers: vec!["checkout".to_string()],
+                inputs: vec!["service".to_string()],
+                outputs: vec!["audit-report".to_string()],
+            }],
+            automations: vec![AutomationRule {
+                id: "gh-retry-bugs".to_string(),
+                source: AutomationSource::Github,
+                pattern: "label:retry-bug".to_string(),
+                project: "payments-api".to_string(),
+                workflow: "fragua".to_string(),
+                enabled: true,
+                conditions: AutomationConditions::default(),
+            }],
+            available_operations: Vec::new(),
+            available_contracts: Vec::new(),
+        },
+        Workspace {
+            id: "checkout".to_string(),
+            name: "Checkout".to_string(),
+            revision: 1,
+            organization: Some("acme-eng".to_string()),
+            administrators: vec!["bob".to_string()],
+            can_manage: Some(true),
+            can_configure: Some(true),
+            project_access: Some(BTreeMap::from([("payments-api".to_string(), Access::Run)])),
+            projects: vec!["payments-api".to_string()],
+            members: vec![Member {
+                subject: "team:payments-core".to_string(),
+                slack_user_id: None,
+                project: "payments-api".to_string(),
+                access: Access::Run,
+            }],
+            channels: Vec::new(),
+            knowledge: vec!["payments-runbooks".to_string()],
+            operations: Vec::new(),
+            automations: Vec::new(),
+            available_operations: vec!["security-audit".to_string()],
+            available_contracts: vec![OperationContract {
+                name: "security-audit".to_string(),
+                inputs: vec!["service".to_string()],
+                outputs: vec!["audit-report".to_string()],
+            }],
+        },
+    ];
+
+    let mut workspace_workflows = BTreeMap::new();
+    workspace_workflows.insert(
+        "engineering".to_string(),
+        vec![
+            WorkspaceWorkflowEntry {
+                project: "payments-api".to_string(),
+                workflow: "fragua".to_string(),
+                description: "Plan, gate review, task implementation, and verification."
+                    .to_string(),
+                access: Access::Approve,
+                can_run: true,
+            },
+            WorkspaceWorkflowEntry {
+                project: "auth-svc".to_string(),
+                workflow: "fragua".to_string(),
+                description: "Security and middleware workflow for auth-svc.".to_string(),
+                access: Access::Run,
+                can_run: true,
+            },
+        ],
+    );
+    workspace_workflows.insert(
+        "checkout".to_string(),
+        vec![WorkspaceWorkflowEntry {
+            project: "payments-api".to_string(),
+            workflow: "fragua".to_string(),
+            description: "Checkout retry and settlement workflow.".to_string(),
+            access: Access::Run,
+            can_run: true,
+        }],
+    );
+
+    let work_items = vec![
+        WorkItem {
+            id: "wi-101".to_string(),
+            suggested_project: Some("payments-api".to_string()),
+            preview: None,
+            initiative_id: Some("q4-payment-resilience".to_string()),
+            source: Some(yunta_domain::ingestion::WorkItemSource::Slack),
+            workspace: "engineering".to_string(),
+            request: "Harden payments-api retry backoff ceiling and verify webhook deduplication"
+                .to_string(),
+            workflow: "fragua".to_string(),
+            project: None,
+            operation: None,
+            choices: vec!["payments-api".to_string(), "auth-svc".to_string()],
+            actor: "alice".to_string(),
+            status: WorkStatus::NeedsSelection,
+            run_id: None,
+            can_respond: true,
+            operation_inputs: BTreeMap::new(),
+            outputs: BTreeMap::new(),
+            history: vec![WorkHistoryEntry {
+                revision: 1,
+                status: WorkStatus::NeedsSelection,
+                kind: "submit".to_string(),
+                at_ms: None,
+                actor: Some("alice".to_string()),
+                summary: Some("Multiple eligible projects matched; select one target.".to_string()),
+                project: None,
+                workflow: Some("fragua".to_string()),
+                operation: None,
+                stage_id: None,
+                run_id: None,
+                initiative_id: None,
+                catalog_revision: Some(3),
+            }],
+            runs: Vec::new(),
+            explanation: None,
+        },
+        WorkItem {
+            id: "wi-102".to_string(),
+            suggested_project: None,
+            preview: None,
+            initiative_id: None,
+            source: None,
+            workspace: "checkout".to_string(),
+            request: "Review Stripe webhook idempotency index before rollout".to_string(),
+            workflow: "fragua".to_string(),
+            project: Some("payments-api".to_string()),
+            operation: None,
+            choices: vec!["payments-api".to_string()],
+            actor: "alice".to_string(),
+            status: WorkStatus::Ready,
+            run_id: None,
+            can_respond: true,
+            operation_inputs: BTreeMap::new(),
+            outputs: BTreeMap::new(),
+            history: vec![
+                WorkHistoryEntry {
+                    revision: 1,
+                    status: WorkStatus::NeedsSelection,
+                    kind: "submit".to_string(),
+                    at_ms: None,
+                    actor: Some("alice".to_string()),
+                    summary: None,
+                    project: None,
+                    workflow: Some("fragua".to_string()),
+                    operation: None,
+                    stage_id: None,
+                    run_id: None,
+                    initiative_id: None,
+                    catalog_revision: Some(1),
+                },
+                WorkHistoryEntry {
+                    revision: 2,
+                    status: WorkStatus::Ready,
+                    kind: "select".to_string(),
+                    at_ms: None,
+                    actor: Some("alice".to_string()),
+                    project: Some("payments-api".to_string()),
+                    workflow: Some("fragua".to_string()),
+                    operation: None,
+                    stage_id: None,
+                    run_id: None,
+                    initiative_id: None,
+                    catalog_revision: Some(1),
+                    summary: Some("Target project confirmed as payments-api.".to_string()),
+                },
+            ],
+            runs: Vec::new(),
+            explanation: None,
+        },
+        WorkItem {
+            id: "wi-103".to_string(),
+            suggested_project: None,
+            preview: None,
+            initiative_id: None,
+            source: None,
+            workspace: "engineering".to_string(),
+            request: "Run security-audit on auth-svc token refresh headers for Checkout"
+                .to_string(),
+            workflow: "fragua".to_string(),
+            project: Some("auth-svc".to_string()),
+            operation: Some("security-audit".to_string()),
+            choices: Vec::new(),
+            actor: "bob".to_string(),
+            status: WorkStatus::Requested,
+            run_id: None,
+            can_respond: true,
+            operation_inputs: BTreeMap::from([("service".to_string(), "payments-api".to_string())]),
+            outputs: BTreeMap::new(),
+            history: vec![WorkHistoryEntry {
+                revision: 1,
+                status: WorkStatus::Requested,
+                kind: "operation_requested".to_string(),
+                at_ms: None,
+                actor: Some("bob".to_string()),
+                project: Some("auth-svc".to_string()),
+                workflow: Some("fragua".to_string()),
+                operation: Some("security-audit".to_string()),
+                stage_id: None,
+                run_id: None,
+                initiative_id: None,
+                catalog_revision: Some(3),
+                summary: Some("Requested operation `security-audit` from checkout.".to_string()),
+            }],
+            runs: Vec::new(),
+            explanation: None,
+        },
+        WorkItem {
+            id: "wi-104".to_string(),
+            suggested_project: None,
+            preview: None,
+            initiative_id: Some("q4-payment-resilience".to_string()),
+            source: Some(yunta_domain::ingestion::WorkItemSource::Github),
+            workspace: "engineering".to_string(),
+            request: "PAY-142: Idempotent payment retry and webhook deduplication".to_string(),
+            workflow: "fragua".to_string(),
+            project: Some("payments-api".to_string()),
+            operation: None,
+            choices: Vec::new(),
+            actor: "alice".to_string(),
+            status: WorkStatus::Running,
+            run_id: Some(run_pay.clone()),
+            can_respond: false,
+            operation_inputs: BTreeMap::new(),
+            outputs: BTreeMap::new(),
+            history: vec![
+                WorkHistoryEntry {
+                    revision: 1,
+                    status: WorkStatus::Ready,
+                    kind: "submit".to_string(),
+                    at_ms: None,
+                    actor: Some("alice".to_string()),
+                    project: Some("payments-api".to_string()),
+                    workflow: Some("fragua".to_string()),
+                    operation: None,
+                    stage_id: None,
+                    run_id: None,
+                    initiative_id: Some("q4-payment-resilience".to_string()),
+                    catalog_revision: Some(3),
+                    summary: None,
+                },
+                WorkHistoryEntry {
+                    revision: 2,
+                    status: WorkStatus::Running,
+                    kind: "start".to_string(),
+                    at_ms: None,
+                    actor: Some("alice".to_string()),
+                    project: Some("payments-api".to_string()),
+                    workflow: Some("fragua".to_string()),
+                    operation: None,
+                    stage_id: None,
+                    run_id: Some(run_pay.clone()),
+                    initiative_id: Some("q4-payment-resilience".to_string()),
+                    catalog_revision: Some(3),
+                    summary: Some(format!("Started run {}", run_pay.short_id())),
+                },
+            ],
+            runs: vec![WorkRunSummary {
+                run_id: run_pay.clone(),
+                project: "payments-api".to_string(),
+                workflow: "fragua".to_string(),
+                status: RunStatus::Waiting,
+                outcome: None,
+                relation: Some("primary".to_string()),
+                stage_id: None,
+                attempt: Some(1),
+                pr_url: None,
+                pr_number: None,
+                merge_sha: None,
+                receipt: None,
+                verified: None,
+            }],
+            explanation: None,
+        },
+    ];
+
     PreviewDataset {
         projects: vec![
             ProjectEntry {
@@ -925,6 +1344,11 @@ nodes:
                 path: "/tmp/yunta-preview/auth-svc".to_string(),
             },
         ],
+        organizations,
+        teams,
+        workspaces,
+        workspace_workflows,
+        work_items,
         runs: vec![waiting_run, running_run],
         workflows: vec![WorkflowSummaryView {
             name: "fragua".to_string(),

@@ -46,6 +46,9 @@ const MAX_MIGRATION_SHEET_PREVIEW_LINES: usize = 32;
 /// Top inset matching the unified titlebar height (`38px`, scaled with active UI zoom).
 const SHEET_TOP_INSET_PX: f32 = 38.0;
 
+/// Maximum scrollable height in logical pixels for read-only operation inputs in the Layer 2 modal (`160px`).
+const CONFIRMATION_OPERATION_INPUTS_MAX_HEIGHT_PX: f32 = 160.0;
+
 /// What the field says while empty on an option that takes adjustment instructions.
 const ADJUSTMENT_PLACEHOLDER: &str = "Optional adjustment note for the next revision...";
 
@@ -744,11 +747,12 @@ impl Render for ConfirmationSheet {
             dec_open,
             unanswered_req,
             proof_files,
+            operation_inputs,
         ) = {
             let s = self.store.read(cx);
             let arm = s.armed_confirmation.clone();
             let mig_arm = s.armed_migration_confirmation.clone();
-            let (dec_open, unanswered, proofs) = arm
+            let (dec_open, unanswered, proofs, op_inputs) = arm
                 .as_ref()
                 .map(|a| {
                     let dec = s.loaded_decisions.get(&a.decision_id);
@@ -761,9 +765,15 @@ impl Render for ConfirmationSheet {
                     let pfiles: std::collections::BTreeSet<String> = dec
                         .map(|d| d.proof_files.keys().cloned().collect())
                         .unwrap_or_default();
-                    (open, req, pfiles)
+                    let inputs = dec.map(|d| d.operation_inputs.clone()).unwrap_or_default();
+                    (open, req, pfiles, inputs)
                 })
-                .unwrap_or((true, Vec::new(), std::collections::BTreeSet::new()));
+                .unwrap_or((
+                    true,
+                    Vec::new(),
+                    std::collections::BTreeSet::new(),
+                    BTreeMap::new(),
+                ));
             (
                 s.theme,
                 arm,
@@ -777,6 +787,7 @@ impl Render for ConfirmationSheet {
                 dec_open,
                 unanswered,
                 proofs,
+                op_inputs,
             )
         };
         let Some(arm) = arm_opt.filter(|a| a.source_window == self.origin) else {
@@ -1086,6 +1097,23 @@ impl Render for ConfirmationSheet {
                 )
         });
 
+        let operation_inputs_block = crate::views::render_operation_inputs_card(
+            &format!("confirm-op-inputs-{}", arm.decision_id),
+            "OPERATION INPUTS",
+            Some("Authoritative external operation inputs for this decision."),
+            &operation_inputs,
+            CONFIRMATION_OPERATION_INPUTS_MAX_HEIGHT_PX,
+            &theme,
+        );
+
+        let destination = self
+            .store
+            .read(cx)
+            .runs
+            .iter()
+            .find(|run| run.id == arm.run_id)
+            .and_then(crate::views::factory_views::run_destination)
+            .map(|destination| div().text_color(theme.ink_muted()).child(destination));
         let signature_line = format!(
             "Desktop · {} · Run revision {}",
             daemon_label,
@@ -1183,6 +1211,7 @@ impl Render for ConfirmationSheet {
                             .flex()
                             .flex_col()
                             .gap(theme.space(Space::Xs))
+                            .children(destination)
                             .children(round_badge)
                             .children(to_node_row)
                             .child(
@@ -1204,6 +1233,7 @@ impl Render for ConfirmationSheet {
                                     ))),
                             )
                             .children(note_routing_block)
+                            .children(operation_inputs_block)
                             .children(unopened_rows)
                             .children(unanswered_row)
                             .children(block_notice)

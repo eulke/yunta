@@ -21,6 +21,8 @@ import {
   type SetStateAction,
   useCallback,
   useContext,
+  useEffect,
+  useMemo,
   useState,
 } from "react";
 import type { PreflightIssue, RunRequest, WorkflowInputView } from "../../protocol/generated";
@@ -84,6 +86,11 @@ export function afterStart(draft: StartDraft, workflow: string): StartDraft {
   return { ...draft, request: "", inputs: others };
 }
 
+/** Isolates a start form's draft and in-flight state per workspace and project pair. */
+export function draftScopeKey(project: string | null, workspace: string | null = null): string {
+  return JSON.stringify([workspace || null, project || null]);
+}
+
 /**
  * What the form sends for `workflow`, the same in `run.preflight` and `run.start`: the request text
  * and each text the form holds for an input. A default is never in it.
@@ -92,6 +99,7 @@ export function requestFor(
   draft: StartDraft,
   workflow: string,
   project: string | null,
+  workspace: string | null = null,
 ): RunRequest {
   const inputs = draft.inputs[workflow] ?? {};
   return {
@@ -99,6 +107,7 @@ export function requestFor(
     request: draft.request || null,
     ...(Object.keys(inputs).length > 0 ? { inputs: { ...inputs } } : {}),
     ...(project ? { project } : {}),
+    ...(workspace ? { workspace } : {}),
   };
 }
 
@@ -160,16 +169,27 @@ export function startFormFields(declared: ReadonlyArray<WorkflowInputView>): Sta
 
 type Drafts = Readonly<Record<string, StartDraft>>;
 
-const StartDrafts = createContext<readonly [Drafts, Dispatch<SetStateAction<Drafts>>] | null>(null);
-
-/** Keeps what every start form holds, per project, while the app runs. */
-export function StartDraftsProvider({ children }: { children: ReactNode }) {
-  const drafts = useState<Drafts>({});
-  return <StartDrafts.Provider value={drafts}>{children}</StartDrafts.Provider>;
+interface StartDraftsState {
+  readonly actor: string | null;
+  readonly drafts: Drafts;
 }
 
-/** What the start form holds for `project`, and the one way to change it. */
-export function useStartDraft(project: string | null): {
+const StartDrafts = createContext<
+  readonly [StartDraftsState, Dispatch<SetStateAction<StartDraftsState>>] | null
+>(null);
+
+/** Keeps what every start form holds, per workspace and project, while the app runs. */
+export function StartDraftsProvider({ children }: { children: ReactNode }) {
+  const state = useState<StartDraftsState>({ actor: null, drafts: {} });
+  return <StartDrafts.Provider value={state}>{children}</StartDrafts.Provider>;
+}
+
+/** What the start form holds for `workspace` and `project`, and the one way to change it. */
+export function useStartDraft(
+  project: string | null,
+  workspace: string | null = null,
+  actorId?: string | null,
+): {
   draft: StartDraft;
   update: (change: (draft: StartDraft) => StartDraft) => void;
 } {
@@ -177,24 +197,59 @@ export function useStartDraft(project: string | null): {
   if (!held) {
     throw new Error("the start form needs a StartDraftsProvider above it");
   }
-  const [drafts, setDrafts] = held;
-  const key = project ?? "";
+  const [state, setState] = held;
+  const normalizedActor = actorId?.trim() || null;
+  const actorChanged =
+    normalizedActor !== null && state.actor !== null && state.actor !== normalizedActor;
+
+  useEffect(() => {
+    if (!normalizedActor) {
+      return;
+    }
+    setState((prev) => {
+      if (prev.actor === normalizedActor) {
+        return prev;
+      }
+      if (prev.actor === null) {
+        return { ...prev, actor: normalizedActor };
+      }
+      return { actor: normalizedActor, drafts: {} };
+    });
+  }, [normalizedActor, setState]);
+
+  const key = draftScopeKey(project, workspace);
   const update = useCallback(
     (change: (draft: StartDraft) => StartDraft) =>
-      setDrafts((prev) => ({ ...prev, [key]: change(prev[key] ?? EMPTY_DRAFT) })),
-    [key, setDrafts],
+      setState((prev) => {
+        const reset =
+          normalizedActor !== null && prev.actor !== null && prev.actor !== normalizedActor;
+        const baseDrafts = reset ? {} : prev.drafts;
+        return {
+          actor: normalizedActor ?? prev.actor,
+          drafts: { ...baseDrafts, [key]: change(baseDrafts[key] ?? EMPTY_DRAFT) },
+        };
+      }),
+    [key, normalizedActor, setState],
   );
-  return { draft: drafts[key] ?? EMPTY_DRAFT, update };
+  const draft = actorChanged ? EMPTY_DRAFT : (state.drafts[key] ?? EMPTY_DRAFT);
+  return useMemo(() => ({ draft, update }), [draft, update]);
 }
 
 /**
- * Whether a `run.start` a start form of `project` sent is still in flight, whichever form sent it:
- * one that closed meanwhile, or one under the form asking.
+ * Whether a `run.start` a start form of `workspace` and `project` sent is still in flight,
+ * whichever form sent it: one that closed meanwhile, or one under the form asking.
  */
-export function useStartInFlight(project: string | null): boolean {
-  const projects = useMutationState({
+export function useStartInFlight(project: string | null, workspace: string | null = null): boolean {
+  const targetProject = project || null;
+  const targetWorkspace = workspace || null;
+  const matches = useMutationState({
     filters: { mutationKey: mutationKeys.startRun, status: "pending" },
-    select: (mutation) => (mutation.state.variables as RunRequest | undefined)?.project ?? null,
+    select: (mutation) => {
+      const vars = mutation.state.variables as RunRequest | undefined;
+      return (
+        (vars?.project ?? null) === targetProject && (vars?.workspace ?? null) === targetWorkspace
+      );
+    },
   });
-  return projects.includes(project || null);
+  return matches.some(Boolean);
 }

@@ -1,6 +1,6 @@
 //! Canonical event-log comparison for cross-surface parity tests.
 //!
-//! Normalizes only run-scoped identifiers (`RunId`, `DecisionId`, `SessionId`,
+//! Normalizes local repository digests and run identifiers (`RunId`, `DecisionId`, `SessionId`,
 //! `LeaseId`, git commit SHAs, worktree prefixes, log-hash receipts, and
 //! judgment timings) using consistent first-appearance placeholders
 //! (`<RUN_1>`, `<DEC_1>`, `<COMMIT_1>`, `<WORKTREE_1>`, ...), while keeping
@@ -80,6 +80,7 @@ impl PlaceholderTable {
 struct Canonicalizer {
     opts: CanonicalizeOptions,
     runs: PlaceholderTable,
+    repositories: PlaceholderTable,
     decisions: PlaceholderTable,
     sessions: PlaceholderTable,
     leases: PlaceholderTable,
@@ -95,6 +96,7 @@ impl Canonicalizer {
         Self {
             opts,
             runs: PlaceholderTable::new("RUN"),
+            repositories: PlaceholderTable::new("REPO"),
             decisions: PlaceholderTable::new("DEC"),
             sessions: PlaceholderTable::new("SESS"),
             leases: PlaceholderTable::new("LEASE"),
@@ -149,6 +151,21 @@ impl Canonicalizer {
             .unwrap_or("")
             .to_string();
 
+        if kind == "run_created"
+            && obj
+                .get("target")
+                .is_some_and(|target| target.get("repository").is_none())
+        {
+            if let Some(Value::String(id)) = obj.get_mut("project") {
+                *id = self.repositories.map(id);
+            }
+            if let Some(Value::String(id)) = obj
+                .get_mut("target")
+                .and_then(|t| t.get_mut("repository_id"))
+            {
+                *id = self.repositories.map(id);
+            }
+        }
         if let Some(val) = obj.get_mut("decision") {
             if let Some(raw) = val.as_str() {
                 *val = Value::String(self.decisions.map(raw));
@@ -376,6 +393,25 @@ mod tests {
                 text: Some(Digest::of_bytes(text.as_bytes())),
             },
         }
+    }
+
+    #[test]
+    fn local_repository_placeholders_preserve_registration_and_identity_mismatches() {
+        let mut canon = Canonicalizer::new(CanonicalizeOptions::default());
+        let mut body = serde_json::json!({
+            "kind": "run_created",
+            "project": "first",
+            "target": {"repository_id": "second", "project_id": "api"}
+        });
+        canon.canonicalize_body(&mut body);
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "kind": "run_created",
+                "project": "<REPO_1>",
+                "target": {"repository_id": "<REPO_2>", "project_id": "api"}
+            })
+        );
     }
 
     #[test]

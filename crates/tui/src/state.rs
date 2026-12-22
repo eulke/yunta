@@ -32,7 +32,7 @@ use crate::editor::{
     enrich_config_daemon_diagnostics, enrich_workflow_daemon_diagnostics, EditorOutcome,
     EditorRequest, EditorTarget,
 };
-use crate::intent::{fuzzy_rank, Effect, News, SettingsScope, TextEditBuffer};
+use crate::intent::{fuzzy_rank, fuzzy_rank_fields, Effect, News, SettingsScope, TextEditBuffer};
 use crate::plan_review_state::{PlanPlaceKind, PlanReviewState, MIN_FULL_COLS, MIN_FULL_ROWS};
 pub use crate::secondary_state::{
     EditorRecoveryState, HealthMetricRow, HealthState, KnowledgeState, KnowledgeTab,
@@ -549,7 +549,33 @@ impl UpdateOutcome {
 struct Correction {
     source: RunId,
     workflow: String,
+    project: Option<String>,
+    workspace: Option<String>,
     previous_form: StartFormState,
+}
+
+pub(crate) fn run_search_fields<'a>(
+    run: &'a RunView,
+    decision: Option<&'a yunta_protocol::views::DecisionSummaryView>,
+) -> [&'a str; 12] {
+    let target = run.target.as_ref();
+    [
+        run.id.as_str(),
+        run.id.short_id(),
+        &run.workflow,
+        run.request.as_deref().unwrap_or(""),
+        run.status.as_str(),
+        target.map_or_else(
+            || run.project.as_deref().unwrap_or(""),
+            |t| t.project_id.as_str(),
+        ),
+        target.and_then(|t| t.workspace.as_deref()).unwrap_or(""),
+        target.and_then(|t| t.repository.as_deref()).unwrap_or(""),
+        target.map_or("", |t| t.repository_id.as_str()),
+        target.and_then(|t| t.work_item.as_deref()).unwrap_or(""),
+        decision.map_or("", |d| d.id.as_str()),
+        decision.map_or("", |d| d.node.as_str()),
+    ]
 }
 
 /// Complete native Ratatui TUI application state machine.
@@ -974,15 +1000,7 @@ impl TuiApp {
         if query.is_empty() {
             return base;
         }
-        let ranked = fuzzy_rank(query, &base, |r| {
-            format!(
-                "{} {} {} {}",
-                r.id.as_str(),
-                r.id.short_id(),
-                r.workflow,
-                r.request.as_deref().unwrap_or("")
-            )
-        });
+        let ranked = fuzzy_rank_fields(query, &base, |run| run_search_fields(run, None));
         ranked
             .into_iter()
             .filter_map(|idx| base.get(idx).copied())
@@ -5148,8 +5166,14 @@ impl TuiApp {
     }
 
     fn form_request(&self) -> RunRequest {
-        self.start_form
-            .request_for(self.start_workflow().unwrap_or_default())
+        let mut run = self
+            .start_form
+            .request_for(self.start_workflow().unwrap_or_default());
+        if let Some(correction) = &self.correction {
+            run.project.clone_from(&correction.project);
+            run.workspace.clone_from(&correction.workspace);
+        }
+        run
     }
 
     /// Asks `run.preflight` in readiness mode with what the form holds, unless a `run.start` is
@@ -5567,19 +5591,24 @@ impl TuiApp {
         self.start_form.preflight_seq = previous_form.preflight_seq;
         self.start_form.selected_workflow = Some(run.workflow.clone());
         self.start_form.request = run.request.clone().unwrap_or_default();
-        let outcome = self.open_start_form();
         self.correction = Some(Correction {
             source: run.id.clone(),
             workflow: run.workflow.clone(),
+            project: run.project.clone(),
+            workspace: run.target.as_ref().and_then(|t| t.workspace.clone()),
             previous_form,
         });
-        outcome
+        self.prepare_start_form()
     }
 
     /// Opens the start form, which asks again; a form left while its `run.start` is in flight
     /// opens as it was left, still held.
     fn open_start_form(&mut self) -> UpdateOutcome {
         self.restore_start_form();
+        self.prepare_start_form()
+    }
+
+    fn prepare_start_form(&mut self) -> UpdateOutcome {
         self.screen = ScreenId::StartForm;
         if self.start_form.starting.is_some() {
             return UpdateOutcome::handled(Vec::new());
@@ -7150,6 +7179,7 @@ pub fn seeded_app() -> TuiApp {
     dec_seeded.run = run_waiting_id.clone();
 
     let run_waiting = RunView {
+        target: None,
         id: run_waiting_id.clone(),
         revision: 4,
         workflow: "fragua".into(),
@@ -7231,6 +7261,7 @@ pub fn seeded_app() -> TuiApp {
     };
 
     let run_running = RunView {
+        target: None,
         id: run_running_id.clone(),
         revision: 3,
         workflow: "bugfix-repro".into(),
@@ -7270,6 +7301,7 @@ pub fn seeded_app() -> TuiApp {
     };
 
     let run_stopped = RunView {
+        target: None,
         id: run_stopped_id,
         revision: 2,
         workflow: "test-coverage".into(),

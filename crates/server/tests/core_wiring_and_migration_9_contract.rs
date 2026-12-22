@@ -3071,6 +3071,7 @@ nodes:
             at: Timestamp::from_millis(FIXED_NOW_MS),
             actor: Actor::person("alice", Surface::Cli),
             body: EventBody::RunCreated {
+                target: None,
                 project: yunta_domain::id::ProjectId::example(),
                 workflow: yunta_domain::id::WorkflowName::parse("two-node").unwrap(),
                 workflow_digest: wf_blob,
@@ -3763,6 +3764,7 @@ nodes:
             at: Timestamp::from_millis(FIXED_NOW_MS + 10),
             actor: Actor::engine(),
             body: EventBody::RunCreated {
+                target: None,
                 project: yunta_domain::id::ProjectId::from_origin("default"),
                 workflow: yunta_domain::id::WorkflowName::parse("wf-cmd").unwrap(),
                 workflow_digest: wf_digest,
@@ -4053,6 +4055,7 @@ contents:
             at: Timestamp::from_millis(FIXED_NOW_MS + 20),
             actor: Actor::person("alice", Surface::Cli),
             body: EventBody::RunCreated {
+                target: None,
                 project: yunta_domain::id::ProjectId::from_origin("default"),
                 workflow: yunta_domain::id::WorkflowName::parse("wf-gate").unwrap(),
                 workflow_digest: gate_digest,
@@ -7061,6 +7064,8 @@ nodes:
         fingerprint: "shared-fp-cross-tenant".into(),
         idempotency_key: "idem-shared-fp-default".into(),
         target: yunta_domain::ingestion::WorkItemTarget {
+            workspace: None,
+            work_item: None,
             project_id: "default".into(),
             workflow: "wf-gate".into(),
             priority: yunta_domain::ingestion::WorkItemPriority::Normal,
@@ -8456,6 +8461,7 @@ nodes:
             id: "s1".into(),
             project_id: "default".into(),
             workflow: "wf-deliver".into(),
+            operation: None,
             wait_for: StageWaitFor::Merged,
             after: Vec::new(),
             inputs: BTreeMap::new(),
@@ -8466,7 +8472,10 @@ nodes:
         &disp,
         &admin,
         "initiative.define",
-        json!(InitiativeDefineParams { spec: init_spec }),
+        json!(InitiativeDefineParams {
+            spec: init_spec,
+            workspace: None,
+        }),
     )
     .await;
     let _: Value = rpc_ok(
@@ -10634,12 +10643,14 @@ nodes:
                             id: "s1".into(),
                             project_id: "default".into(),
                             workflow: "wf-gate".into(),
+                            operation: None,
                             after: Vec::new(),
                             inputs: BTreeMap::new(),
                             wait_for: StageWaitFor::Merged,
                             on_upstream_no_changes: UpstreamNoChangesPolicy::Skip,
                         }],
                     },
+                    workspace: None,
                 }),
             )
             .await;

@@ -44,6 +44,12 @@ pub struct PracticeArgs {
 /// Arguments for `yunta run`.
 #[derive(Debug, Default, Clone, Args)]
 pub struct RunArgs {
+    /// Select a product workspace for the target project.
+    #[arg(long, requires = "project")]
+    pub workspace: Option<String>,
+    /// Run in this registered project.
+    #[arg(long)]
+    pub project: Option<String>,
     /// Workflow name or `publisher/workflow` ref.
     pub workflow: String,
     /// Optional work request prompt.
@@ -60,7 +66,7 @@ pub struct RunArgs {
     /// Git ref to use as the run base commit.
     #[arg(long, value_name = "REF")]
     pub base: Option<String>,
-    /// Link this launch to a stopped run of this workflow in this project.
+    /// Use the stopped run's project and workspace to start a correction of the same workflow.
     #[arg(long, value_name = "RUN_ID")]
     pub corrects: Option<yunta_domain::id::RunId>,
     /// Include uncommitted working tree changes.

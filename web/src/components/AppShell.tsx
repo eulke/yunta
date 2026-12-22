@@ -5,11 +5,13 @@ import {
   AlertTriangle,
   BookOpen,
   Boxes,
+  Building2,
   Cpu,
   FileCode2,
   GitBranch,
   Inbox,
   Keyboard,
+  Layers,
   MoreHorizontal,
   Search,
   Server,
@@ -20,7 +22,7 @@ import { DropdownMenu } from "radix-ui";
 import { lazy, type ReactNode, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import yuntaLogo from "../brand/yunta.svg?no-inline";
 import { Interruption } from "../features/inbox/Interruption";
-import { inboxFor } from "../features/inbox/inbox";
+import { useInbox } from "../features/inbox/useInbox";
 import { SetupReturn } from "../features/work/SetupReturn";
 import { parseProjectEntry, useActiveProject } from "../lib/project";
 import { useTheme } from "../lib/theme";
@@ -37,7 +39,6 @@ import {
   useInitialize,
   useProjects,
   useRealtime,
-  useRuns,
 } from "../protocol/queries";
 import { ConfirmModal } from "./ConfirmModal";
 import { SessionRequiredScreen } from "./SessionRequiredScreen";
@@ -54,9 +55,15 @@ const LazyStartRunDialog = lazy(async () => {
   return { default: mod.StartRunDialog };
 });
 
+const LazyWorkspacePicker = lazy(async () => {
+  const mod = await import("./WorkspacePicker");
+  return { default: mod.WorkspacePicker };
+});
+
 const PRIMARY_NAV = [
   { to: "/inbox", label: "Inbox", icon: Inbox },
   { to: "/work", label: "Work", icon: GitBranch },
+  { to: "/workspace", label: "Workspace", icon: Layers },
   { to: "/editor", label: "Studio", icon: FileCode2 },
   { to: "/health", label: "Health", icon: Activity },
   { to: "/knowledge", label: "Knowledge", icon: BookOpen },
@@ -74,9 +81,11 @@ export function AppShell({ children }: { children: ReactNode }) {
       ? (daemonStatusQuery.data.maintenance_reason ?? null)
       : (initQuery.data?.maintenance_reason ?? null);
   const workspaceReady = initQuery.isSuccess && !authError && !maintenanceReason;
-  const { activeProject, setActiveProject, checkSwitchGuard } = useActiveProject();
+  const { activeProject, activeWorkspace, setActiveProject, checkSwitchGuard } = useActiveProject();
+  const [pickerOpen, setPickerOpen] = useState(false);
   const [pendingProjectSwitch, setPendingProjectSwitch] = useState<{
     next: string | null;
+    workspace: string | null;
     message: string;
   } | null>(null);
   const projectsQuery = useProjects(workspaceReady);
@@ -87,7 +96,24 @@ export function AppShell({ children }: { children: ReactNode }) {
         .filter((entry) => entry.id.length > 0),
     [projectsQuery.data?.items],
   );
-  const activeRunsQuery = useRuns(false, workspaceReady, activeProject);
+  const {
+    access,
+    unavailable,
+    runs: activeRunsQuery,
+    actionable,
+    count: waitingDecisionCount,
+  } = useInbox(workspaceReady, false);
+  const { workspace, canStart } = access;
+  const projectOptions = activeWorkspace
+    ? access.readableProjects
+    : registeredProjects.map(({ id }) => id).filter((id) => id !== "default");
+  const selectProject = (next: string | null, workspace: string | null) => {
+    setPickerOpen(false);
+    if (next === activeProject && workspace === activeWorkspace) return;
+    const warning = checkSwitchGuard();
+    if (warning) setPendingProjectSwitch({ next, workspace, message: warning });
+    else setActiveProject(next, workspace);
+  };
   const { cycleTheme, theme, notificationsEnabled } = useTheme();
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [startRunOpen, setStartRunOpen] = useState(false);
@@ -120,14 +146,17 @@ export function AppShell({ children }: { children: ReactNode }) {
       void queryClient.invalidateQueries({ queryKey: ["metricsSummary"] });
       void queryClient.invalidateQueries({ queryKey: ["metricsFlaky"] });
       void queryClient.invalidateQueries({ queryKey: queryKeys.projects });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.organizations });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.teams });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.workspaces });
+      void queryClient.invalidateQueries({ queryKey: ["workspaceWorkflows"] });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.workItems });
+      void queryClient.invalidateQueries({ queryKey: ["workItemDetail"] });
       void queryClient.invalidateQueries({ queryKey: queryKeys.policyStatus });
       void queryClient.invalidateQueries({ queryKey: queryKeys.providers });
       void queryClient.invalidateQueries({ queryKey: queryKeys.providerModels });
     }
   }, [maintenanceReason, queryClient]);
-
-  const { actionable } = inboxFor(activeRunsQuery.data?.items ?? [], initQuery.data?.role);
-  const waitingDecisionCount = actionable.length;
 
   useEffect(() => {
     if (notificationsEnabled && waitingDecisionCount > 0) {
@@ -207,19 +236,19 @@ export function AppShell({ children }: { children: ReactNode }) {
 
   return (
     <div className="min-h-dvh bg-surface-canvas text-ink-body flex flex-col">
-      <header className="sticky top-0 z-30 h-[52px] shrink-0 border-b border-border-subtle bg-surface-base px-4 md:px-6 flex items-center justify-between gap-3">
+      <header className="sticky top-0 z-30 h-[52px] shrink-0 border-b border-border-subtle bg-surface-base px-2 sm:px-4 md:px-6 flex items-center justify-between gap-1 sm:gap-3">
         <div className="flex items-center gap-5 min-w-0">
           <Link to="/inbox" className="shrink-0 hover:opacity-90">
             <img src={yuntaLogo} alt="Yunta" width="92" height="24" />
           </Link>
 
           {!isFocusRoute ? (
-            <nav aria-label="Primary" className="hidden md:flex items-center gap-1">
+            <nav aria-label="Primary" className="hidden lg:flex items-center gap-1">
               {PRIMARY_NAV.map((item) => {
                 const active =
                   pathname === item.to ||
                   (item.to === "/work" &&
-                    (pathname.startsWith("/runs") || pathname.startsWith("/work"))) ||
+                    (pathname.startsWith("/runs") || pathname.startsWith("/work/"))) ||
                   (item.to === "/editor" && pathname.startsWith("/editor"));
                 return (
                   <Link
@@ -246,35 +275,42 @@ export function AppShell({ children }: { children: ReactNode }) {
 
         <div className="flex min-w-0 items-center gap-1 sm:gap-2">
           <Interruption
-            key={`${initQuery.data?.actor_id}:${activeProject}`}
+            key={JSON.stringify([initQuery.data?.actor_id, activeWorkspace, activeProject])}
             cases={actionable}
-            live={workspaceReady && connectionState === "connected" && !activeRunsQuery.isError}
+            live={
+              workspaceReady &&
+              !unavailable &&
+              connectionState === "connected" &&
+              !activeRunsQuery.isError
+            }
           />
-          {registeredProjects.length > 0 || activeProject ? (
+          {workspaceReady ? (
+            <button
+              type="button"
+              aria-label={workspace ? `Workspaces, active ${workspace.name}` : "Workspaces"}
+              aria-haspopup="dialog"
+              onClick={() => setPickerOpen(true)}
+              className="inline-flex min-w-0 shrink-0 max-w-40 items-center gap-1.5 rounded-sm px-2 py-1 text-label text-ink-primary hover:bg-ctrl-highlight cursor-pointer"
+            >
+              <Layers className="h-4 w-4 shrink-0" />
+              <span className="hidden sm:block truncate">{workspace?.name ?? "Workspaces"}</span>
+            </button>
+          ) : null}
+          {projectOptions.length > 0 || activeProject ? (
             <select
               aria-label="Active project"
               value={activeProject ?? ""}
-              onChange={(e) => {
-                const next = e.target.value || null;
-                if (next === activeProject) {
-                  return;
-                }
-                const warning = checkSwitchGuard();
-                if (warning) {
-                  setPendingProjectSwitch({ next, message: warning });
-                } else {
-                  setActiveProject(next);
-                }
-              }}
-              className="max-w-[140px] sm:max-w-[180px] rounded-sm border border-border-default bg-surface-subtle px-2 py-1 text-caption text-ink-primary truncate cursor-pointer"
+              onChange={(e) => selectProject(e.target.value || null, activeWorkspace)}
+              disabled={unavailable}
+              className="min-w-0 max-w-28 sm:max-w-44 rounded-sm border border-border-default bg-surface-subtle px-2 py-1 text-caption text-ink-primary truncate cursor-pointer"
             >
-              <option value="">Default workspace</option>
-              {activeProject && !registeredProjects.some((p) => p.id === activeProject) ? (
-                <option value={activeProject}>{activeProject}</option>
+              {!activeWorkspace ? <option value="">Default project</option> : null}
+              {activeProject && !projectOptions.includes(activeProject) ? (
+                <option value={activeProject}>{unavailable ? "Unavailable" : activeProject}</option>
               ) : null}
-              {registeredProjects.map((proj) => (
-                <option key={proj.id} value={proj.id}>
-                  {proj.id}
+              {projectOptions.map((project) => (
+                <option key={project} value={project}>
+                  {project}
                 </option>
               ))}
             </select>
@@ -287,8 +323,8 @@ export function AppShell({ children }: { children: ReactNode }) {
             className="inline-flex items-center gap-2 rounded-sm border border-border-default bg-surface-subtle px-2.5 py-1 text-caption text-ink-muted hover:bg-ctrl-highlight hover:text-ink-primary cursor-pointer"
           >
             <Search className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">Jump to…</span>
-            <kbd className="hidden sm:inline font-mono text-caption text-ink-muted">⌘K</kbd>
+            <span className="hidden xl:inline">Jump to…</span>
+            <kbd className="hidden xl:inline font-mono text-caption text-ink-muted">⌘K</kbd>
           </button>
 
           <span
@@ -327,6 +363,12 @@ export function AppShell({ children }: { children: ReactNode }) {
                 sideOffset={6}
                 className="z-50 min-w-[200px] rounded-md border border-border-default bg-surface-overlay p-1 shadow-md"
               >
+                <MenuLink to="/workspace" icon={<Layers className="h-4 w-4" />}>
+                  Workspace
+                </MenuLink>
+                <MenuLink to="/settings/organization" icon={<Building2 className="h-4 w-4" />}>
+                  Organizations &amp; teams
+                </MenuLink>
                 <MenuLink to="/editor" icon={<FileCode2 className="h-4 w-4" />}>
                   Workflows
                 </MenuLink>
@@ -394,27 +436,40 @@ export function AppShell({ children }: { children: ReactNode }) {
         </div>
       ) : null}
 
-      {initQuery.data?.actor_id && !isReadOnly ? (
+      {initQuery.data?.actor_id && !isReadOnly && !unavailable ? (
         <SetupReturn
-          key={JSON.stringify([initQuery.data.actor_id, activeProject])}
+          key={JSON.stringify([initQuery.data.actor_id, activeWorkspace, activeProject])}
           actor={initQuery.data.actor_id}
+          workspace={activeWorkspace}
           project={activeProject ?? null}
         />
       ) : null}
-      <div className={`flex-1 min-w-0 ${isFocusRoute ? "" : "pb-16 md:pb-8"}`}>{children}</div>
+      {unavailable && workspaceReady && !access.isLoading ? (
+        <div role="alert" className="bg-tone-warning-bg py-2 px-4 text-label text-tone-warning-fg">
+          The selected workspace or project is unavailable.{" "}
+          <button
+            type="button"
+            className="underline cursor-pointer"
+            onClick={() => setPickerOpen(true)}
+          >
+            Choose a workspace
+          </button>
+        </div>
+      ) : null}
 
-      {/* Mobile bottom navigation (< 768px): Inbox · Work · Health · Knowledge · More */}
+      <div className={`flex-1 min-w-0 ${isFocusRoute ? "" : "pb-16 lg:pb-8"}`}>{children}</div>
+
       {!isFocusRoute ? (
         <nav
           aria-label="Mobile navigation"
-          className="fixed bottom-0 left-0 right-0 z-30 flex md:hidden items-center justify-around border-t border-border-subtle bg-surface-base px-1 py-1.5"
+          className="fixed bottom-0 left-0 right-0 z-30 flex lg:hidden items-center justify-around border-t border-border-subtle bg-surface-base px-1 py-1.5"
         >
-          {[PRIMARY_NAV[0], PRIMARY_NAV[1], PRIMARY_NAV[3], PRIMARY_NAV[4]].map((item) => {
+          {[PRIMARY_NAV[0], PRIMARY_NAV[1], PRIMARY_NAV[4], PRIMARY_NAV[5]].map((item) => {
             const Icon = item.icon;
             const active =
               pathname === item.to ||
               (item.to === "/work" &&
-                (pathname.startsWith("/runs") || pathname.startsWith("/work")));
+                (pathname.startsWith("/runs") || pathname.startsWith("/work/")));
             return (
               <Link
                 key={item.to}
@@ -442,12 +497,18 @@ export function AppShell({ children }: { children: ReactNode }) {
         </nav>
       ) : null}
 
+      {pickerOpen && workspaceReady ? (
+        <Suspense fallback={null}>
+          <LazyWorkspacePicker onClose={() => setPickerOpen(false)} onSelect={selectProject} />
+        </Suspense>
+      ) : null}
+
       {paletteOpen ? (
         <Suspense fallback={null}>
           <LazyCommandPalette
             open={paletteOpen}
             onOpenChange={setPaletteOpen}
-            {...(hasMinimumRole(role, "runner") && !maintenanceReason
+            {...(hasMinimumRole(role, "runner") && canStart && !maintenanceReason
               ? { onOpenStartRun: () => setStartRunOpen(true) }
               : {})}
           />
@@ -476,7 +537,7 @@ export function AppShell({ children }: { children: ReactNode }) {
         confirmTone="danger"
         onConfirm={() => {
           if (pendingProjectSwitch) {
-            setActiveProject(pendingProjectSwitch.next);
+            setActiveProject(pendingProjectSwitch.next, pendingProjectSwitch.workspace);
             setPendingProjectSwitch(null);
           }
         }}

@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use yunta_domain::event::{RunStatus, StopReason};
 use yunta_domain::id::{DecisionId, Digest, RunId};
+use yunta_domain::workspaces::Access;
 use yunta_protocol::methods::Method;
 use yunta_protocol::views::{RunView, VerifyReport};
 
@@ -111,18 +112,11 @@ impl DesktopStore {
 
     pub fn can_answer_decision(&self, id: &DecisionId) -> bool {
         self.can_answer()
-            && !self
-                .open_decisions
-                .values()
-                .flatten()
-                .any(|summary| &summary.id == id && summary.can_resolve == Some(false))
-    }
-
-    pub fn can_resume(&self) -> bool {
-        !self.is_read_only()
-            && self
-                .connected_role
-                .is_some_and(|role| role.can_invoke(Method::RunResume))
+            && self.open_decisions.iter().all(|(run, decisions)| {
+                decisions.iter().filter(|d| &d.id == id).all(|summary| {
+                    summary.can_resolve != Some(false) && self.project_allows(run, Access::Approve)
+                })
+            })
     }
 
     /// The last-known count remains visible while disconnected. Actions require a live read.
@@ -131,6 +125,7 @@ impl DesktopStore {
         if self.can_answer() {
             for (run, summary) in self.all_open_decisions() {
                 if summary.can_resolve == Some(false)
+                    || !self.project_allows(&run, Access::Approve)
                     || self
                         .loaded_decisions
                         .get(&summary.id)
@@ -145,14 +140,13 @@ impl DesktopStore {
                 targets.push(InboxTarget::Decision(run, summary.id));
             }
         }
-        if self.can_resume() {
-            for run in &self.runs {
-                if run.status == RunStatus::Stopped
-                    && !matches!(run.stop_reason, None | Some(StopReason::Person))
-                    && !self.open_decisions.contains_key(&run.id)
-                {
-                    targets.push(InboxTarget::Run(run.id.clone()));
-                }
+        for run in &self.runs {
+            if run.status == RunStatus::Stopped
+                && !matches!(run.stop_reason, None | Some(StopReason::Person))
+                && !self.open_decisions.contains_key(&run.id)
+                && self.can_control_run(&run.id)
+            {
+                targets.push(InboxTarget::Run(run.id.clone()));
             }
         }
         targets

@@ -274,6 +274,13 @@ nodes:
             .await;
         let data = &preview["error"]["data"];
         assert_eq!(data["failure"], attempts[1], "{preview}");
+        let target = &read["result"]["structuredContent"]["target"];
+        assert!(target.is_object(), "{read}");
+        assert_eq!(&data["target"], target, "{preview}");
+        assert!(preview["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(target["project_id"].as_str().unwrap()));
         assert!(data["consequences"].to_string().contains("same commit"));
         let change = client
             .call_tool(
@@ -336,6 +343,8 @@ nodes:
         let seeded = engine
             .start_run(
                 &RunRequest {
+                    workspace: None,
+                    work_item: None,
                     workflow: "gated".into(),
                     request: Some("Seed stdio MCP test".into()),
                     gates: Default::default(),
@@ -935,6 +944,13 @@ nodes:
             "{read_only}"
         );
         assert_eq!(snapshot["failures"][1]["exit_code"], 7, "{read_only}");
+        assert!(
+            read_only["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("read only"),
+            "{read_only}"
+        );
         let refusal = viewer_mcp.call_tool(json!("viewer-preview"), "decision_resolve", json!({
             "run_id": waiting["id"], "decision_id": waiting["decisions"][0]["id"], "option":"retry"
         })).await;

@@ -34,7 +34,7 @@ Check that the workflow and repository match your intent. Then ask the assistant
 
 ## Review the same run
 
-Ask the assistant for the status of that run, or open it in the [web app](web.md) with `yunta open <run-id>`. Use the same server and project. When a decision is ready, inspect the diff and the checks before you choose a route.
+Ask the assistant for the status of that run, or open it in the [web app](web.md) with `yunta open <run-id>`. Use the same server and project. Check the destination in `run_get`. Inspect the diff, checks, and any quoted operation inputs before you choose a route. If `can_resolve` is false, ask an authorized approver to review the decision.
 
 ## Review a failure with your assistant
 
@@ -44,7 +44,9 @@ For local practice, run `yunta practice --failure` from a terminal and approve t
 
 The practice check exits with status 7 twice. A successful tool call means the assistant can read the result. The run still needs a decision. Retry uses the same commit. If the check needs a new commit, stop this attempt and [start a corrected run](../tutorial.md).
 
-The first `decision_resolve` call omits `confirmation_token`. Its `-32002` response contains the consequences, review revision and a single-use token. Check the option, input and consequences before you approve. The assistant repeats the same request with the token only after you agree.
+For a workspace correction, ask the assistant to read the stopped run with `run_get`. Use the same workflow, project, and workspace for `run_preflight` and `run_start`. Pass the stopped run ID as `corrects` only to `run_start`. Omit `work_item` so Yunta assigns a new one.
+
+The first `decision_resolve` call omits `confirmation_token`. Its `-32002` response contains the consequences, review revision and a single-use token. Check the destination, option, input, and consequences before you approve. The assistant repeats the same request with the token only after you agree.
 
 If another reviewer adds a note, ask the assistant to reread the decision and show the updated preview. A different option needs a separate preview. A closed decision needs no further confirmation. Read `run_get` to see what happened. When a receipt exists, ask the assistant to call `run_verify` and report `ok` and any reasons for failure.
 

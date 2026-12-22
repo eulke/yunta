@@ -226,7 +226,7 @@ fn verification(run: &RunView) -> String {
     if head.is_empty() {
         return "No candidate commit recorded.".into();
     }
-    match run.delivery.last().filter(|d| d.commit == *head) {
+    match run.current_delivery() {
         Some(d) if d.failed_checks > 0 || !d.passed => format!(
             "failed on `{head}` ({} passed, {} failed)",
             d.passed_checks, d.failed_checks

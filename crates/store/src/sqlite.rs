@@ -5024,6 +5024,7 @@ mod tests {
                 at: Timestamp::from_millis(1000),
                 actor: Actor::engine(),
                 body: EventBody::RunCreated {
+                    target: None,
                     project: ProjectId::example(),
                     workflow: WorkflowName::example(),
                     workflow_digest: wf_digest.clone(),
@@ -5198,6 +5199,7 @@ mod tests {
             at: Timestamp::from_millis(1_700_000_000_000),
             actor: Actor::person("alice", yunta_domain::event::Surface::Bridge),
             body: EventBody::RunCreated {
+                target: None,
                 project: ProjectId::example(),
                 workflow: WorkflowName::example(),
                 workflow_digest: Digest::of_bytes(b"wf"),
@@ -5328,6 +5330,7 @@ mod tests {
                 at,
                 actor: Actor::engine(),
                 body: EventBody::RunCreated {
+                    target: None,
                     project: ProjectId::example(),
                     workflow: WorkflowName::example(),
                     workflow_digest: Digest::of_bytes(b"wf"),
@@ -5397,6 +5400,7 @@ mod tests {
                 at,
                 actor: Actor::engine(),
                 body: EventBody::RunCreated {
+                    target: None,
                     project: ProjectId::example(),
                     workflow: WorkflowName::parse("fragua").unwrap(),
                     workflow_digest: Digest::of_bytes(b"wf"),
@@ -5509,6 +5513,7 @@ mod tests {
                 at,
                 actor: Actor::person("alice", yunta_domain::event::Surface::Cli),
                 body: EventBody::RunCreated {
+                    target: None,
                     project: ProjectId::example(),
                     workflow: WorkflowName::parse("fragua").unwrap(),
                     workflow_digest: Digest::of_bytes(b"wf"),
@@ -5540,6 +5545,7 @@ mod tests {
                 at,
                 actor: Actor::person("bob", yunta_domain::event::Surface::Cli),
                 body: EventBody::RunCreated {
+                    target: None,
                     project: ProjectId::example(),
                     workflow: WorkflowName::parse("fragua").unwrap(),
                     workflow_digest: Digest::of_bytes(b"wf"),
@@ -5672,6 +5678,7 @@ mod tests {
             let at = Timestamp::from_millis(1_760_000_000_000);
             for (seq, body) in [
                 EventBody::RunCreated {
+                    target: None,
                     project: ProjectId::example(),
                     workflow: WorkflowName::parse("fragua").unwrap(),
                     workflow_digest: Digest::of_bytes(b"wf"),
@@ -5758,6 +5765,7 @@ mod tests {
                 at,
                 actor: Actor::person("alice", yunta_domain::event::Surface::Cli),
                 body: EventBody::RunCreated {
+                    target: None,
                     project: ProjectId::example(),
                     workflow: WorkflowName::parse("demo").unwrap(),
                     workflow_digest: wf_digest.clone(),

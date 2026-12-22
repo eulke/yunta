@@ -11,7 +11,7 @@ import { Button, ModalDialog, TonePill } from "../../components/ui";
 import { useActiveProject } from "../../lib/project";
 import { hasMinimumRole } from "../../protocol/client";
 import type { WorkflowPlace } from "../../protocol/generated";
-import { useMaintenanceState, useWorkflows } from "../../protocol/queries";
+import { useMaintenanceState, useWorkflows, useWorkspaceAccess } from "../../protocol/queries";
 
 function formatPlace(place: WorkflowPlace): string {
   if (place.kind === "other_project") return `project:${place.project}`;
@@ -25,11 +25,14 @@ function encodePlaceParam(place: WorkflowPlace): string {
 
 export function WorkflowsListPage() {
   const navigate = useNavigate();
-  const { activeProject } = useActiveProject();
+  const { activeProject: project } = useActiveProject();
+  const activeProject = project === "default" ? null : project;
   const { initQuery, maintenanceReason, workspaceReady } = useMaintenanceState();
-  const workflowsQuery = useWorkflows(workspaceReady, activeProject);
+  const workflowsQuery = useWorkflows(workspaceReady, project);
   const workflows = workflowsQuery.data?.items ?? [];
-  const canCreate = hasMinimumRole(initQuery.data?.role, "runner") && !maintenanceReason;
+  const access = useWorkspaceAccess(workspaceReady);
+  const canCreate =
+    access.canStart && hasMinimumRole(initQuery.data?.role, "runner") && !maintenanceReason;
 
   const [createOpen, setCreateOpen] = useState(false);
   const [newName, setNewName] = useState("");
@@ -90,8 +93,8 @@ export function WorkflowsListPage() {
                         <TonePill tone="info">{formatPlace(wf.place)}</TonePill>
                       </div>
                       <p className="text-caption text-ink-muted">
-                        Switch Active project to Default workspace to inspect pack-provided
-                        workflows in Studio.
+                        Switch Active project to Default project to inspect pack-provided workflows
+                        in Studio.
                       </p>
                     </div>
                   </div>
@@ -125,7 +128,7 @@ export function WorkflowsListPage() {
       )}
 
       <ModalDialog
-        open={createOpen}
+        open={createOpen && canCreate}
         onOpenChange={setCreateOpen}
         title="New workflow"
         description="Choose a short lowercase identifier (letters, digits, hyphens)."
@@ -135,7 +138,7 @@ export function WorkflowsListPage() {
           onSubmit={(e) => {
             e.preventDefault();
             const cleaned = newName.trim().replace(/[^a-zA-Z0-9_-]/g, "-");
-            if (!cleaned) return;
+            if (!cleaned || !canCreate) return;
             setCreateOpen(false);
             setNewName("");
             void navigate({

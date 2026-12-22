@@ -47,6 +47,7 @@ import {
   useRuns,
   useWorkflowMutations,
   useWorkflowSource,
+  useWorkspaceAccess,
 } from "../../protocol/queries";
 import { type InspectorDraft, NodeInspector, pendingName } from "./NodeInspector";
 import { dependencyCycle } from "./studioLayout";
@@ -135,7 +136,8 @@ export function WorkflowStudioPage({
 }) {
   const navigate = useNavigate();
   const qc = useQueryClient();
-  const { activeProject } = useActiveProject();
+  const { activeProject: project, activeWorkspace } = useActiveProject();
+  const activeProject = project === "default" ? null : project;
   const isPackWorkflow = workflowName.includes("/");
   const requestedPlace = useMemo(
     () => (isPackWorkflow ? undefined : search.place ? decodeSavePlace(search.place) : undefined),
@@ -144,11 +146,11 @@ export function WorkflowStudioPage({
   const { initQuery, maintenanceReason, workspaceReady } = useMaintenanceState();
   const sourceQuery = useWorkflowSource(workflowName, requestedPlace, workspaceReady);
   const projectsQuery = useProjects(workspaceReady);
-  const runsQuery = useRuns(true, workspaceReady, activeProject);
+  const runsQuery = useRuns(true, workspaceReady, project, activeWorkspace);
   const overlayRunQuery = useRun(search.run ?? "", workspaceReady);
   const mutations = useWorkflowMutations();
 
-  const canEdit = hasMinimumRole(initQuery.data?.role, "runner") && !isPackWorkflow;
+  const access = useWorkspaceAccess(workspaceReady);
 
   const [wasmEngine, setWasmEngine] = useState<DomainWasmEngine | null>(null);
   const [wasmError, setWasmError] = useState<string | null>(null);
@@ -181,6 +183,10 @@ export function WorkflowStudioPage({
       : savePlace.kind === "project"
         ? null
         : activeProject;
+  const destination = savePlace.kind === "other_project" ? savePlace.project : "default";
+  const writable =
+    !activeWorkspace || (savePlace.kind !== "person" && access.canRunProject(destination));
+  const canEdit = hasMinimumRole(initQuery.data?.role, "runner") && !isPackWorkflow && writable;
   const effectiveConfigQuery = useConfig(undefined, workspaceReady, checkProject);
   const effectiveConfig: Config | null =
     effectiveConfigQuery.data && !isConfigSourceView(effectiveConfigQuery.data)
@@ -806,11 +812,11 @@ export function WorkflowStudioPage({
 
   const isDirty = yamlText !== loadedSource || pending !== null;
   useEffect(() => {
-    if (!isDirty || !canEdit) return;
+    if (!isDirty) return;
     const warn = (event: BeforeUnloadEvent) => event.preventDefault();
     window.addEventListener("beforeunload", warn);
     return () => window.removeEventListener("beforeunload", warn);
-  }, [canEdit, isDirty]);
+  }, [isDirty]);
   useProjectSwitchGuard(
     isDirty,
     "You have unsaved workflow edits. Switching projects may affect validation and save defaults.",
@@ -1106,9 +1112,11 @@ export function WorkflowStudioPage({
   const matchingRuns = (runsQuery.data?.items ?? []).filter(
     (r) => r.workflow === workflowName || r.workflow.endsWith(`/${workflowName}`),
   );
-  const otherProjects = (projectsQuery.data?.items ?? [])
-    .map((entry) => parseProjectEntry(entry).id)
-    .filter((id) => id.length > 0);
+  const otherProjects = activeWorkspace
+    ? access.runnableProjects.filter((id) => id !== "default")
+    : (projectsQuery.data?.items ?? [])
+        .map((entry) => parseProjectEntry(entry).id)
+        .filter((id) => id.length > 0);
 
   return (
     <main className="studio-page flex h-[calc(100dvh-52px)] flex-col overflow-auto bg-surface-canvas">
@@ -1342,8 +1350,12 @@ export function WorkflowStudioPage({
                 }}
                 className="max-w-[12rem] rounded-sm border border-border-default bg-surface-base px-2 py-1 text-caption text-ink-primary disabled:opacity-60"
               >
-                <option value="project">This project</option>
-                <option value="person">Personal layer</option>
+                {!activeWorkspace || access.canRunProject("default") ? (
+                  <option value="project">
+                    {activeWorkspace ? "Project: default" : "This project"}
+                  </option>
+                ) : null}
+                {!activeWorkspace ? <option value="person">Personal layer</option> : null}
                 {otherProjects.map((proj) => (
                   <option key={proj} value={`other:${proj}`}>
                     Project: {proj}
@@ -1378,11 +1390,23 @@ export function WorkflowStudioPage({
           className="shrink-0 border-b border-border-subtle bg-surface-subtle px-4 py-1.5 text-caption text-ink-muted"
         >
           Pack-provided workflows are read-only in Studio
-          {activeProject ? " and resolve from the default workspace" : ""}. Copy the YAML into a new
+          {activeProject ? " and resolve from the default project" : ""}. Copy the YAML into a new
           project or personal workflow to customize it.
         </div>
       ) : null}
 
+      {activeWorkspace && !isPackWorkflow && !canEdit && !access.isLoading ? (
+        <div
+          role="status"
+          className="shrink-0 border-b border-border-subtle bg-surface-subtle px-4 py-1.5 text-caption text-ink-muted"
+        >
+          Read-only access to {activeWorkspace} / {destination}.{" "}
+          {isDirty ? "Your unsaved changes stay in this tab. " : ""}
+          <Link className="underline" to="/workspace">
+            Check project access
+          </Link>
+        </div>
+      ) : null}
       {effectiveConfigQuery.isError || daemonCheckError ? (
         <div
           role="alert"

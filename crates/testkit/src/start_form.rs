@@ -195,6 +195,7 @@ impl StartFormScript {
     ) -> PreflightReport {
         PreflightReport {
             mode,
+            target: None,
             workflow: workflow.to_string(),
             base_sha: BASE_SHA.to_string(),
             warnings: Vec::new(),

@@ -140,6 +140,8 @@ nodes:
     let run = engine
         .start_run(
             &RunRequest {
+                workspace: None,
+                work_item: None,
                 workflow: "env-cmd".into(),
                 request: None,
                 inputs: BTreeMap::new(),
@@ -338,6 +340,8 @@ async fn https_rag_http_and_mcp_streamable_http_with_oidc_groups_and_offline_rep
     let run = engine
         .start_run(
             &RunRequest {
+                workspace: None,
+                work_item: None,
                 workflow: "gate".into(),
                 request: None,
                 inputs: BTreeMap::new(),
@@ -658,6 +662,7 @@ async fn real_sql_median_flaky_counts_project_metrics_opt_out_and_learning_git_c
             at: Timestamp::from_millis(1_750_000_000_000),
             actor: Actor::engine(),
             body: EventBody::RunCreated {
+                target: None,
                 project: ProjectId::example(),
                 workflow: WorkflowName::parse("fragua").unwrap(),
                 workflow_digest: Digest::of_bytes(b"wf"),
@@ -1257,6 +1262,8 @@ nodes:
     let lvl0_err = engine
         .start_run(
             &RunRequest {
+                workspace: None,
+                work_item: None,
                 workflow: "edit-broad".into(),
                 request: None,
                 inputs: BTreeMap::new(),
@@ -1300,6 +1307,8 @@ nodes:
                     fingerprint: WorkItemEnvelope::github_fingerprint("acme", "app", 42),
                     idempotency_key: "route-42".into(),
                     target: WorkItemTarget {
+                        workspace: None,
+                        work_item: None,
                         project_id: String::new(),
                         workflow: String::new(),
                         priority: WorkItemPriority::Normal,
@@ -1345,6 +1354,8 @@ nodes:
     let stripped_run = engine
         .start_run(
             &RunRequest {
+                workspace: None,
+                work_item: None,
                 workflow: "routed-wf".into(),
                 request: None,
                 inputs: BTreeMap::new(),
@@ -1407,6 +1418,8 @@ nodes:
     let sig_err = engine
         .start_run(
             &RunRequest {
+                workspace: None,
+                work_item: None,
                 workflow: "routed-wf".into(),
                 request: None,
                 inputs: BTreeMap::new(),
@@ -1430,6 +1443,8 @@ nodes:
     let ok_run = engine
         .start_run(
             &RunRequest {
+                workspace: None,
+                work_item: None,
                 workflow: "routed-wf".into(),
                 request: None,
                 inputs: BTreeMap::new(),
@@ -1808,6 +1823,8 @@ async fn security_and_runtime_hardening_invariants_hold_end_to_end() {
                     fingerprint: WorkItemEnvelope::github_fingerprint("acme", "app", 999),
                     idempotency_key: "untrusted-999".into(),
                     target: WorkItemTarget {
+                        workspace: None,
+                        work_item: None,
                         project_id: "default".into(),
                         workflow: "simple".into(),
                         priority: WorkItemPriority::Normal,
@@ -1970,6 +1987,8 @@ async fn security_and_runtime_hardening_invariants_hold_end_to_end() {
         .call::<_, Value>(
             "run.start",
             &RunRequest {
+                workspace: None,
+                work_item: None,
                 workflow: "simple".into(),
                 request: None,
                 inputs: BTreeMap::new(),
@@ -2297,6 +2316,8 @@ nodes:
         let _ = eng
             .start_run(
                 &RunRequest {
+                    workspace: None,
+                    work_item: None,
                     workflow: wf.into(),
                     request: None,
                     inputs: BTreeMap::new(),

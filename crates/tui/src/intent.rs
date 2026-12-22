@@ -528,6 +528,7 @@ impl Effect {
                 limit: Some(50),
             }),
             Self::SyncKnowledge { source_id } => to_json(KnowledgeSyncParams {
+                project_id: None,
                 source_id: source_id.clone(),
             }),
             Self::DismissLearningProposal { proposal_id } => to_json(LearningDismissParams {
@@ -1282,6 +1283,16 @@ thread_local! {
 /// preserving original order when `query` is empty and breaking ties by index.
 #[must_use]
 pub fn fuzzy_rank<T>(query: &str, items: &[T], text_of: impl Fn(&T) -> String) -> Vec<usize> {
+    fuzzy_rank_fields(query, items, |item| [text_of(item)])
+}
+
+/// Each word matches within one field. A query can combine a workspace and a step,
+/// but a workflow name cannot pick up stray letters from a repository digest.
+pub(crate) fn fuzzy_rank_fields<'a, T, S: AsRef<str>, const N: usize>(
+    query: &str,
+    items: &'a [T],
+    fields_of: impl Fn(&'a T) -> [S; N],
+) -> Vec<usize> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
         return (0..items.len()).collect();
@@ -1292,10 +1303,21 @@ pub fn fuzzy_rank<T>(query: &str, items: &[T], text_of: impl Fn(&T) -> String) -
         let mut matcher = cell.borrow_mut();
         let mut buf = Vec::new();
         for (idx, item) in items.iter().enumerate() {
-            buf.clear();
-            let hay = text_of(item);
-            let utf32 = Utf32Str::new(&hay, &mut buf);
-            if let Some(score) = pattern.score(utf32, &mut matcher) {
+            let fields = fields_of(item);
+            let score = pattern.atoms.iter().try_fold(0_u32, |sum, atom| {
+                let mut best = None;
+                for field in &fields {
+                    buf.clear();
+                    let text = Utf32Str::new(field.as_ref(), &mut buf);
+                    let score = atom.score(text, &mut matcher);
+                    if atom.negative && score.is_none() {
+                        return None;
+                    }
+                    best = best.max(score);
+                }
+                best.map(|value| sum + u32::from(value))
+            });
+            if let Some(score) = score {
                 scored.push((score, idx));
             }
         }

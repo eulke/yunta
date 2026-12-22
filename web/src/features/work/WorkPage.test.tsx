@@ -144,6 +144,34 @@ const options = (select: HTMLElement) =>
     .getAllByRole("option")
     .map((option) => (option as HTMLOptionElement).value);
 
+describe("Work decisions", () => {
+  const restricted = {
+    id: "private",
+    node: "review",
+    open: true,
+    note_count: 0,
+    kind: "gate" as const,
+    can_resolve: false,
+  };
+  const renderPending = (decisions: RunView["decisions"]) =>
+    renderWork(() => {
+      throw new Error("Unexpected grant");
+    }, [{ ...STOPPED_RUN, status: "waiting", decisions }]);
+  it("links to a read-only review without asking the reader to act", async () => {
+    renderPending([restricted]);
+    expect(await screen.findByRole("link", { name: "View decision" })).toBeTruthy();
+    expect(screen.queryByText("Needs you")).toBeNull();
+    expect(screen.queryByText("Decide")).toBeNull();
+  });
+
+  it("links directly to the first decision the operator can resolve", async () => {
+    renderPending([restricted, { ...restricted, id: "allowed", can_resolve: true }]);
+    const link = await screen.findByRole("link", { name: "Decide" });
+    expect(link.getAttribute("href")).toContain("/decisions/allowed");
+    expect(screen.getByText("Needs you")).toBeTruthy();
+  });
+});
+
 describe("the grant dialog on the work page", () => {
   it("offers every cap, a node of the run where a node's cap can rise, and sends the amount as text", async () => {
     const { grants } = renderWork((asked) => ({

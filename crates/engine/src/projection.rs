@@ -554,6 +554,7 @@ pub fn project_run_view(
     let tasks = tasks_map.into_values().collect();
 
     RunView {
+        target: state.run_target(),
         id: run_id.clone(),
         revision: state.last_seq,
         workflow: state
@@ -588,7 +589,9 @@ pub fn project_run_view(
         }),
         work_item_fingerprint: state.work_item_fingerprint,
         project: state
-            .spend_project
+            .target
+            .map(|target| target.project_id)
+            .or(state.spend_project)
             .or_else(|| state.project.map(|p| p.as_str().to_string())),
     }
 }
@@ -2804,6 +2807,7 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
             previous_round,
             resolved_option,
             resolved_text,
+            operation_inputs: BTreeMap::new(),
             launch_issues,
             config_drift: None,
         },
@@ -2963,6 +2967,10 @@ pub fn verify_run_receipt<B: BlobStore>(
     if prefix.is_empty() {
         reasons.push("receipt covers zero events".to_string());
     } else {
+        let observed = prefix.iter().copied().fold(RunState::default(), fold);
+        if receipt.target != observed.run_target() {
+            reasons.push("receipt target differs from the run history".to_string());
+        }
         let log_json = serde_json::to_vec(&prefix).unwrap_or_default();
         let expected_digest = format!("sha256:{}", sha256_hex(&log_json));
         if receipt.log_digest.as_str() != expected_digest {
@@ -3889,6 +3897,7 @@ nodes:
         let log_json = serde_json::to_vec(&vec![&call_ev]).unwrap();
         let log_digest = Digest::parse(format!("sha256:{}", sha256_hex(&log_json))).unwrap();
         let receipt = Receipt {
+            target: None,
             pending_usage: Default::default(),
             run: run_id.clone(),
             through: Seq::new(1).unwrap(),

@@ -1002,11 +1002,7 @@ nodes:
   await expect(draft).toBeInViewport();
   await page.goto(`${BASE_URL}/inbox`, { waitUntil: "networkidle" });
   await page.getByRole("link", { name: "Resume private note" }).click();
-  await expect(draft).toHaveValue(text);
-  await expect(draft).toBeFocused();
-  expect(await draft.evaluate((el) => (el as HTMLInputElement).selectionDirection)).toBe(
-    "backward",
-  );
+  await assertDraft();
   await page
     .getByRole("button", { name: /approve/i })
     .first()

@@ -1,7 +1,8 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { AlertTriangle, Check, ChevronRight, Lock, Wrench } from "lucide-react";
-import { type ReactNode, useEffect, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
+import { RunTarget } from "../../components/RunTarget";
 import { ErrorBanner, LoadingSkeleton } from "../../components/StateNotice";
 import { Button, ModalDialog, TonePill } from "../../components/ui";
 import { useActiveProject } from "../../lib/project";
@@ -25,10 +26,12 @@ import {
   useRunMutations,
   useRunPreflight,
   useWorkflows,
+  useWorkspaceAccess,
 } from "../../protocol/queries";
 import { type SetupDraft, setupKey } from "./SetupReturn";
 import {
   afterStart,
+  draftScopeKey,
   issueField,
   needsValue,
   REQUEST_FIELD,
@@ -96,6 +99,10 @@ function formatConfigInvalidLocation(
  */
 function startWithheld(state: {
   maintenance: boolean;
+  checkingAccess: boolean;
+  accessDenied: boolean;
+  readOnly: boolean;
+  mismatchedTarget: boolean;
   workflow: string;
   starting: boolean;
   initializing: boolean;
@@ -104,6 +111,10 @@ function startWithheld(state: {
   report: PreflightReport | undefined;
 }): string | null {
   if (state.maintenance) return "The daemon is in maintenance mode.";
+  if (state.checkingAccess) return "Checking access…";
+  if (state.accessDenied)
+    return "Run access is unavailable for the selected workspace and project.";
+  if (state.readOnly) return "Read-only session; runner role required to start a run.";
   if (!state.workflow) return "Choose a workflow to start.";
   if (state.starting)
     return "Starting the run; the form holds still until the run exists or the daemon refuses it.";
@@ -111,6 +122,8 @@ function startWithheld(state: {
   if (state.editPending) return "Leave the field to check what it holds.";
   if (state.checkFailed) return "The readiness check failed; retry it above.";
   if (!state.report) return "Checking workflow readiness…";
+  if (state.mismatchedTarget)
+    return "The preview does not match the selected workspace, project or repository.";
   if (!state.report.ok) return "Resolve what the report above names to start.";
   return null;
 }
@@ -130,19 +143,29 @@ export function StartRunDialog({
 }) {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
-  const { activeProject: selectedProject } = useActiveProject();
-  const activeProject = correction?.project ?? selectedProject;
+  const { activeProject: selectedProject, activeWorkspace: selectedWorkspace } = useActiveProject();
   const [requestKey] = useState(() => (correction ? crypto.randomUUID() : undefined));
   const { initQuery, maintenanceReason } = useMaintenanceState(open);
   const role = initQuery.data?.role;
+  const actorId = initQuery.data?.actor_id;
   const isReadOnly = isReadOnlyRole(role) || !hasMinimumRole(role, "runner");
   const isAdmin = hasMinimumRole(role, "admin");
-  const dialogActive = open && !isReadOnly && !maintenanceReason;
+  const access = useWorkspaceAccess(open && !maintenanceReason, { run: correction });
+  const { activeWorkspace, activeProject } = access;
+  const checkingAccess =
+    open &&
+    !maintenanceReason &&
+    (initQuery.isLoading || (Boolean(activeWorkspace) && access.isLoading));
+  const accessDenied = open && !maintenanceReason && !checkingAccess && !access.canStart;
+  const readOnlyDenied =
+    open && !maintenanceReason && !checkingAccess && access.canStart && isReadOnly;
+  const dialogActive = open && access.canStart && !isReadOnly && !maintenanceReason;
 
   const workflowsQuery = useWorkflows(dialogActive, activeProject);
   const { startRun } = useRunMutations();
   const initProjectMutation = useProjectInitMutation();
-  const projectDraft = useStartDraft(activeProject);
+  const draftScope = draftScopeKey(activeProject, activeWorkspace);
+  const projectDraft = useStartDraft(activeProject, activeWorkspace, actorId);
   const [separateDraft, updateSeparate] = useState<StartDraft>(
     () =>
       resume?.draft ?? {
@@ -154,19 +177,28 @@ export function StartRunDialog({
   const { draft, update } =
     correction || resume ? { draft: separateDraft, update: updateSeparate } : projectDraft;
 
-  const workflows = workflowsQuery.data?.items ?? [];
+  const workflows = dialogActive ? (workflowsQuery.data?.items ?? []) : [];
   const workflow =
     correction?.workflow ??
     (workflows.find((summary) => summary.name === draft.workflow) ?? workflows[0])?.name ??
     "";
-  const run = requestFor(draft, workflow, activeProject);
-  const starting = useStartInFlight(activeProject);
+  const run = requestFor(draft, workflow, activeProject, activeWorkspace);
+  const starting = useStartInFlight(activeProject, activeWorkspace);
   const preflightQuery = useRunPreflight(run, dialogActive && workflow.length > 0, !starting);
   const [askAlways, setAskAlways] = useState(resume?.askAlways ?? false);
   const [initSuccessNotice, setInitSuccessNotice] = useState<string | null>(null);
-  const [editing, setEditing] = useState<{ field: string; text: string } | null>(null);
+  const [editing, setEditing] = useState<{
+    scope: string;
+    workflow: string;
+    field: string;
+    text: string;
+  } | null>(null);
   const [optionalOpen, setOptionalOpen] = useState<Record<string, boolean>>(resume?.optional ?? {});
   const [focusField, setFocusField] = useState<string | null>(null);
+  const lastPreflightScopeRef = useRef(draftScope);
+  if (dialogActive && !preflightQuery.isPlaceholderData && preflightQuery.data !== undefined) {
+    lastPreflightScopeRef.current = draftScope;
+  }
 
   const projectConfigQuery = useConfig(
     "project",
@@ -177,17 +209,38 @@ export function StartRunDialog({
     ? projectConfigQuery.data
     : null;
   const uninitWithoutWorkflows =
+    dialogActive &&
     workflowsQuery.isSuccess &&
     workflows.length === 0 &&
     projectConfigView !== null &&
     (projectConfigView.revision ?? null) === null;
 
-  const latest = preflightQuery.data;
+  const latest =
+    dialogActive &&
+    preflightQuery.data !== undefined &&
+    (!preflightQuery.isPlaceholderData || lastPreflightScopeRef.current === draftScope)
+      ? preflightQuery.data
+      : undefined;
   const declared = latest?.workflow === workflow ? (latest.inputs ?? []) : [];
   const report =
-    preflightQuery.isFetching || preflightQuery.isPlaceholderData || preflightQuery.isError
+    !dialogActive ||
+    preflightQuery.isFetching ||
+    preflightQuery.isPlaceholderData ||
+    preflightQuery.isError
       ? undefined
       : latest;
+  const mismatchedTarget = Boolean(
+    report?.ok &&
+      ((activeWorkspace &&
+        (report.target?.workspace !== activeWorkspace ||
+          report.target.project_id !== activeProject)) ||
+        (correction &&
+          ((report.target?.workspace ?? null) !== activeWorkspace ||
+            (correction.target?.repository_id &&
+              report.target?.repository_id !== correction.target.repository_id)))),
+  );
+  const displayedTarget =
+    report?.target ?? (!preflightQuery.isError && !mismatchedTarget ? latest?.target : null);
   const issues = report?.issues ?? [];
   const layout = startFormFields(declared);
   const issueAt = (field: string): string | null =>
@@ -211,8 +264,14 @@ export function StartRunDialog({
       resetStartRun();
       resetInitProject();
       setInitSuccessNotice(null);
+      setEditing(null);
     }
   }, [open, resetStartRun, resetInitProject]);
+
+  const activeEditing =
+    dialogActive && editing && editing.scope === draftScope && editing.workflow === workflow
+      ? editing
+      : null;
 
   const mutationBusy = starting || initProjectMutation.isPending;
 
@@ -238,12 +297,17 @@ export function StartRunDialog({
     return input ? shownInput(draft, workflow, input) : "";
   };
   const textOf = (field: string): string =>
-    editing?.field === field ? editing.text : committedText(field);
-  const editPending = editing !== null && editing.text !== committedText(editing.field);
+    activeEditing?.field === field ? activeEditing.text : committedText(field);
+  const editPending =
+    activeEditing !== null && activeEditing.text !== committedText(activeEditing.field);
 
-  const edit = (field: string, text: string) => setEditing({ field, text });
+  const edit = (field: string, text: string) =>
+    setEditing({ scope: draftScope, workflow, field, text });
   const commit = (field: string, text: string) => {
     setEditing(null);
+    if (!dialogActive) {
+      return;
+    }
     if (field === REQUEST_FIELD) {
       update((held) => withRequest(held, text));
       return;
@@ -259,8 +323,8 @@ export function StartRunDialog({
     if (mutationBusy) {
       return;
     }
-    if (editing) {
-      commit(editing.field, editing.text);
+    if (activeEditing) {
+      commit(activeEditing.field, activeEditing.text);
     }
     if (resume) pauseSetup();
     else onOpenChange(false);
@@ -268,6 +332,10 @@ export function StartRunDialog({
 
   const withheld = startWithheld({
     maintenance: Boolean(maintenanceReason),
+    checkingAccess,
+    accessDenied,
+    readOnly: readOnlyDenied,
+    mismatchedTarget,
     workflow,
     starting,
     initializing: initProjectMutation.isPending,
@@ -276,22 +344,23 @@ export function StartRunDialog({
     report,
   });
 
+  const optionalKey = `${draftScope}::${workflow}`;
   const optionalHeld = layout.optional.some(
     (input) => draft.inputs[workflow]?.[input.name] !== undefined,
   );
   const optionalNamed = layout.optional.some((input) => issueAt(input.name) !== null);
-  const optionalExpanded = (optionalOpen[workflow] ?? optionalHeld) || optionalNamed;
+  const optionalExpanded = (optionalOpen[optionalKey] ?? optionalHeld) || optionalNamed;
 
-  const key = setupKey(initQuery.data?.actor_id, selectedProject);
+  const key = setupKey(initQuery.data?.actor_id, selectedProject, selectedWorkspace);
   const pauseSetup = () => {
     if (initQuery.data?.actor_id) {
-      const input = editing ? inputNamed(editing.field) : undefined;
-      const pending = !editing
+      const input = activeEditing ? inputNamed(activeEditing.field) : undefined;
+      const pending = !activeEditing
         ? draft
-        : editing.field === REQUEST_FIELD
-          ? withRequest(draft, editing.text)
+        : activeEditing.field === REQUEST_FIELD
+          ? withRequest(draft, activeEditing.text)
           : input
-            ? withInput(draft, workflow, input, editing.text)
+            ? withInput(draft, workflow, input, activeEditing.text)
             : draft;
       queryClient.setQueryData<SetupDraft>(key, {
         draft: { ...pending, workflow },
@@ -327,7 +396,7 @@ export function StartRunDialog({
     pauseSetup();
     if (exists) {
       if (workflowName.includes("/")) {
-        if (activeProject) {
+        if (activeProject && activeProject !== "default") {
           void navigate({ to: "/editor" });
           return;
         }
@@ -341,12 +410,12 @@ export function StartRunDialog({
           placeParam = `other:${summary.place.project}`;
         } else if (summary.place.kind === "person") {
           placeParam = "person";
-        } else if (activeProject) {
+        } else if (activeProject && activeProject !== "default") {
           placeParam = `other:${activeProject}`;
         } else {
           placeParam = "project";
         }
-      } else if (activeProject) {
+      } else if (activeProject && activeProject !== "default") {
         placeParam = `other:${activeProject}`;
       }
       void navigate({
@@ -388,7 +457,7 @@ export function StartRunDialog({
     }
     const asked = run;
     // What the answer does to the form holds even once this dialog is gone, since every form of
-    // the project holds still until it lands; what it does to this dialog runs while it is open.
+    // the scope holds still until it lands; what it does to this dialog runs while it is open.
     void startRun
       .mutateAsync(
         {
@@ -485,7 +554,7 @@ export function StartRunDialog({
       title={correction ? "Run a correction" : "Start a run"}
       description={
         correction
-          ? `Check ${correction.workflow} on the current project base. Commit the correction before starting. The original run stays stopped. Review the inputs for this new run.`
+          ? `Check ${correction.workflow} on the latest base in ${[activeWorkspace, activeProject].filter(Boolean).join(" / ") || "the default project"}. Commit the correction before starting. The original run stays stopped. Review the inputs for this new run.`
           : "Launch a workflow on the current repository."
       }
       maxWidthClass="max-w-[38rem]"
@@ -544,65 +613,167 @@ export function StartRunDialog({
           </div>
         ) : null}
 
+        {accessDenied ? (
+          <p role="alert" className="text-body text-tone-danger-fg">
+            Run access is unavailable for the selected workspace and project.
+          </p>
+        ) : null}
+        {readOnlyDenied ? (
+          <p role="alert" className="text-body text-tone-danger-fg">
+            Read-only session; runner role required to start a run.
+          </p>
+        ) : null}
+        {mismatchedTarget ? (
+          <p role="alert" className="text-body text-tone-danger-fg">
+            The preview does not match the selected workspace, project or repository. Choose the
+            target again.
+          </p>
+        ) : null}
+        {displayedTarget ? (
+          <RunTarget target={displayedTarget} />
+        ) : (
+          <p className="text-label text-ink-muted">
+            {activeWorkspace ? `${activeWorkspace} / ` : ""}Project {activeProject ?? "default"}
+          </p>
+        )}
+
         {initProjectMutation.isError ? <ErrorBanner error={initProjectMutation.error} /> : null}
 
-        <div>
-          <label htmlFor="start-workflow" className="block text-label text-ink-primary">
-            Workflow
-          </label>
-          <select
-            id="start-workflow"
-            value={workflow}
-            disabled={
-              !!correction || Boolean(maintenanceReason) || workflowsQuery.isLoading || mutationBusy
-            }
-            onChange={(e) => {
-              if (mutationBusy) return;
-              const next = e.target.value;
-              setEditing(null);
-              update((held) => ({ ...held, workflow: next }));
-              startRun.reset();
-              setInitSuccessNotice(null);
-            }}
-            className="mt-1.5 w-full rounded-sm border border-border-default bg-surface-base px-2.5 py-2 text-body text-ink-primary focus:border-border-focus focus:outline-none disabled:opacity-60"
-          >
-            {workflows.length === 0 ? (
-              <option value="">
-                {workflowsQuery.isLoading ? "Loading workflows…" : "No workflows available"}
-              </option>
-            ) : (
-              workflows.map((wf) => (
-                <option key={`${wf.name}:${JSON.stringify(wf.place)}`} value={wf.name}>
-                  {wf.description ? `${wf.name} — ${wf.description}` : wf.name}
-                </option>
-              ))
-            )}
-          </select>
-        </div>
+        {dialogActive ? (
+          <>
+            <div>
+              <label htmlFor="start-workflow" className="block text-label text-ink-primary">
+                Workflow
+              </label>
+              <select
+                id="start-workflow"
+                value={workflow}
+                disabled={!!correction || workflowsQuery.isLoading || mutationBusy}
+                onChange={(e) => {
+                  if (mutationBusy) return;
+                  const next = e.target.value;
+                  setEditing(null);
+                  update((held) => ({ ...held, workflow: next }));
+                  startRun.reset();
+                  setInitSuccessNotice(null);
+                }}
+                className="mt-1.5 w-full rounded-sm border border-border-default bg-surface-base px-2.5 py-2 text-body text-ink-primary focus:border-border-focus focus:outline-none disabled:opacity-60"
+              >
+                {workflows.length === 0 ? (
+                  <option value="">
+                    {workflowsQuery.isLoading ? "Loading workflows…" : "No workflows available"}
+                  </option>
+                ) : (
+                  workflows.map((wf) => (
+                    <option key={`${wf.name}:${JSON.stringify(wf.place)}`} value={wf.name}>
+                      {wf.description ? `${wf.name} — ${wf.description}` : wf.name}
+                    </option>
+                  ))
+                )}
+              </select>
+            </div>
 
-        {workflowsQuery.isError ? (
-          <ErrorBanner error={workflowsQuery.error} onRetry={() => void workflowsQuery.refetch()} />
-        ) : null}
+            {workflowsQuery.isError ? (
+              <ErrorBanner
+                error={workflowsQuery.error}
+                onRetry={() => void workflowsQuery.refetch()}
+              />
+            ) : null}
 
-        {!maintenanceReason && !workflow && workflowsQuery.isSuccess ? (
-          projectConfigQuery.isError ? (
-            <ErrorBanner
-              error={projectConfigQuery.error}
-              onRetry={() => void projectConfigQuery.refetch()}
-            />
-          ) : uninitWithoutWorkflows ? (
-            <div
-              role="alert"
-              aria-label="Preflight checks"
-              className="space-y-3 rounded-md border border-tone-warning-border bg-tone-warning-bg/50 p-3.5 text-body text-ink-primary"
-            >
-              <div className="flex items-center gap-2 text-label font-medium text-tone-warning-fg">
-                <AlertTriangle className="h-4 w-4 shrink-0" />
-                <span>Initialize this repository before starting a run</span>
+            {!workflow && workflowsQuery.isSuccess ? (
+              projectConfigQuery.isError ? (
+                <ErrorBanner
+                  error={projectConfigQuery.error}
+                  onRetry={() => void projectConfigQuery.refetch()}
+                />
+              ) : uninitWithoutWorkflows ? (
+                <div
+                  role="alert"
+                  aria-label="Preflight checks"
+                  className="space-y-3 rounded-md border border-tone-warning-border bg-tone-warning-bg/50 p-3.5 text-body text-ink-primary"
+                >
+                  <div className="flex items-center gap-2 text-label font-medium text-tone-warning-fg">
+                    <AlertTriangle className="h-4 w-4 shrink-0" />
+                    <span>Initialize this repository before starting a run</span>
+                  </div>
+                  <ProjectSetupCard
+                    message="Repository is not initialized (missing `.yunta/config.yaml` and no starter workflows installed)."
+                    secondaryMessages={[]}
+                    isAdmin={isAdmin}
+                    initPreview={initPreviewQuery.data}
+                    initPreviewLoading={initPreviewQuery.isLoading}
+                    initPreviewError={initPreviewQuery.isError ? initPreviewQuery.error : null}
+                    onRetryInitPreview={() => void initPreviewQuery.refetch()}
+                    initPending={initProjectMutation.isPending}
+                    onInitProject={handleInitProject}
+                    onOpenSettings={closeAndOpenSettings}
+                  />
+                </div>
+              ) : projectConfigQuery.isSuccess ? (
+                <div
+                  role="status"
+                  className="space-y-2 rounded-md border border-border-subtle bg-surface-subtle p-3.5 text-caption text-ink-muted"
+                >
+                  <p className="text-body text-ink-primary">
+                    No workflows are available in this repository yet.
+                  </p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => closeAndOpenWorkflow("", false)}
+                    >
+                      Open Workflow Studio
+                    </Button>
+                    <Button variant="secondary" size="sm" onClick={closeAndOpenPacks}>
+                      Open Packs
+                    </Button>
+                  </div>
+                </div>
+              ) : projectConfigQuery.isLoading ? (
+                <div role="status" className="text-caption text-ink-muted">
+                  Checking project configuration…
+                </div>
+              ) : null
+            ) : null}
+
+            {workflow ? (
+              <div role="status" className="space-y-1.5">
+                {report ? (
+                  <p
+                    className={`flex items-center gap-2 text-caption ${report.ok && !mismatchedTarget ? "text-tone-success-fg" : "text-tone-warning-fg"}`}
+                  >
+                    {report.ok && !mismatchedTarget ? (
+                      <Check className="h-3.5 w-3.5 shrink-0" />
+                    ) : (
+                      <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                    )}
+                    <span>{`Status: ${PREFLIGHT_STATUS[report.mode][report.ok && !mismatchedTarget ? "ok" : "blocked"]}`}</span>
+                  </p>
+                ) : preflightQuery.isError ? null : (
+                  <p className="text-caption text-ink-muted">Checking workflow readiness…</p>
+                )}
+                {report && report.warnings.length > 0 ? (
+                  <ul className="space-y-1 rounded-sm border border-tone-warning-border bg-tone-warning-bg/40 p-2.5 text-caption text-tone-warning-fg">
+                    {report.warnings.map((warning) => (
+                      <li key={warning}>{warning}</li>
+                    ))}
+                  </ul>
+                ) : null}
               </div>
-              <ProjectSetupCard
-                message="Repository is not initialized (missing `.yunta/config.yaml` and no starter workflows installed)."
-                secondaryMessages={[]}
+            ) : null}
+
+            {workflow && preflightQuery.isError ? (
+              <ErrorBanner
+                error={preflightQuery.error}
+                onRetry={() => void preflightQuery.refetch()}
+                action={buildErrorAction(preflightQuery.error)}
+              />
+            ) : null}
+
+            {workflow && blockers.length > 0 ? (
+              <PreflightNotice
+                issues={blockers}
                 isAdmin={isAdmin}
                 initPreview={initPreviewQuery.data}
                 initPreviewLoading={initPreviewQuery.isLoading}
@@ -611,159 +782,91 @@ export function StartRunDialog({
                 initPending={initProjectMutation.isPending}
                 onInitProject={handleInitProject}
                 onOpenSettings={closeAndOpenSettings}
+                onOpenDaemon={closeAndOpenDaemon}
+                onOpenProviders={closeAndOpenProviders}
+                onOpenWorkflow={closeAndOpenWorkflow}
               />
-            </div>
-          ) : projectConfigQuery.isSuccess ? (
-            <div
-              role="status"
-              className="space-y-2 rounded-md border border-border-subtle bg-surface-subtle p-3.5 text-caption text-ink-muted"
-            >
-              <p className="text-body text-ink-primary">
-                No workflows are available in this repository yet.
-              </p>
-              <div className="flex flex-wrap items-center gap-2">
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  onClick={() => closeAndOpenWorkflow("", false)}
+            ) : null}
+
+            <div>
+              <label htmlFor={REQUEST_FIELD_ID} className="block text-label text-ink-primary">
+                Request
+                {layout.requestNeeded ? (
+                  <span className="ml-1 text-tone-danger-fg" aria-hidden="true">
+                    *
+                  </span>
+                ) : layout.requestOptional ? (
+                  <span className="ml-1.5 text-ink-muted font-normal">(optional)</span>
+                ) : null}
+              </label>
+              <textarea
+                id={REQUEST_FIELD_ID}
+                rows={4}
+                value={textOf(REQUEST_FIELD)}
+                disabled={mutationBusy}
+                aria-required={layout.requestNeeded}
+                {...fieldAria(REQUEST_FIELD_ID, false, requestIssue)}
+                onFocus={(e) => edit(REQUEST_FIELD, e.currentTarget.value)}
+                onChange={(e) => edit(REQUEST_FIELD, e.target.value)}
+                onBlur={(e) => commit(REQUEST_FIELD, e.currentTarget.value)}
+                placeholder={layout.requestPlaceholder}
+                className="mt-1.5 w-full rounded-sm border border-border-default bg-surface-base px-3 py-2 text-body text-ink-primary placeholder:text-ink-muted focus:border-border-focus focus:outline-none disabled:opacity-60 aria-invalid:border-tone-danger-border"
+              />
+              {requestIssue ? (
+                <p
+                  id={`${REQUEST_FIELD_ID}-issue`}
+                  className="mt-1 text-caption text-tone-danger-fg"
                 >
-                  Open Workflow Studio
-                </Button>
-                <Button variant="secondary" size="sm" onClick={closeAndOpenPacks}>
-                  Open Packs
-                </Button>
-              </div>
+                  {requestIssue}
+                </p>
+              ) : null}
             </div>
-          ) : projectConfigQuery.isLoading ? (
-            <div role="status" className="text-caption text-ink-muted">
-              Checking project configuration…
-            </div>
-          ) : null
-        ) : null}
 
-        {!maintenanceReason && workflow ? (
-          <div role="status" className="space-y-1.5">
-            {report ? (
-              <p
-                className={`flex items-center gap-2 text-caption ${report.ok ? "text-tone-success-fg" : "text-tone-warning-fg"}`}
-              >
-                {report.ok ? (
-                  <Check className="h-3.5 w-3.5 shrink-0" />
-                ) : (
-                  <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-                )}
-                <span>{`Status: ${PREFLIGHT_STATUS[report.mode][report.ok ? "ok" : "blocked"]}`}</span>
-              </p>
-            ) : preflightQuery.isError ? null : (
-              <p className="text-caption text-ink-muted">Checking workflow readiness…</p>
-            )}
-            {report && report.warnings.length > 0 ? (
-              <ul className="space-y-1 rounded-sm border border-tone-warning-border bg-tone-warning-bg/40 p-2.5 text-caption text-tone-warning-fg">
-                {report.warnings.map((warning) => (
-                  <li key={warning}>{warning}</li>
+            {layout.needed.length > 0 ? (
+              <div className="space-y-3">
+                {layout.needed.map((input) => (
+                  <StartInputField key={input.name} {...fieldProps(input)} />
                 ))}
-              </ul>
+              </div>
             ) : null}
-          </div>
-        ) : null}
 
-        {!maintenanceReason && workflow && preflightQuery.isError ? (
-          <ErrorBanner
-            error={preflightQuery.error}
-            onRetry={() => void preflightQuery.refetch()}
-            action={buildErrorAction(preflightQuery.error)}
-          />
-        ) : null}
-
-        {!maintenanceReason && workflow && blockers.length > 0 ? (
-          <PreflightNotice
-            issues={blockers}
-            isAdmin={isAdmin}
-            initPreview={initPreviewQuery.data}
-            initPreviewLoading={initPreviewQuery.isLoading}
-            initPreviewError={initPreviewQuery.isError ? initPreviewQuery.error : null}
-            onRetryInitPreview={() => void initPreviewQuery.refetch()}
-            initPending={initProjectMutation.isPending}
-            onInitProject={handleInitProject}
-            onOpenSettings={closeAndOpenSettings}
-            onOpenDaemon={closeAndOpenDaemon}
-            onOpenProviders={closeAndOpenProviders}
-            onOpenWorkflow={closeAndOpenWorkflow}
-          />
-        ) : null}
-
-        <div>
-          <label htmlFor={REQUEST_FIELD_ID} className="block text-label text-ink-primary">
-            Request
-            {layout.requestNeeded ? (
-              <span className="ml-1 text-tone-danger-fg" aria-hidden="true">
-                *
-              </span>
-            ) : layout.requestOptional ? (
-              <span className="ml-1.5 text-ink-muted font-normal">(optional)</span>
+            {layout.optional.length > 0 ? (
+              <details
+                open={optionalExpanded}
+                onToggle={(e) => {
+                  const isOpen = e.currentTarget.open;
+                  setOptionalOpen((prev) => ({ ...prev, [optionalKey]: isOpen }));
+                }}
+                className="rounded-sm border border-border-subtle bg-surface-subtle/50 p-3"
+              >
+                <summary className="inline-flex items-center gap-1.5 cursor-pointer text-label text-ink-primary select-none">
+                  <ChevronRight
+                    className={`h-3.5 w-3.5 transition-transform ${optionalExpanded ? "rotate-90" : ""}`}
+                  />
+                  <span>Workflow inputs ({layout.optional.length})</span>
+                </summary>
+                <div className="mt-3 space-y-3">
+                  {layout.optional.map((input) => (
+                    <StartInputField key={input.name} {...fieldProps(input)} />
+                  ))}
+                </div>
+              </details>
             ) : null}
-          </label>
-          <textarea
-            id={REQUEST_FIELD_ID}
-            rows={4}
-            value={textOf(REQUEST_FIELD)}
-            disabled={mutationBusy}
-            aria-required={layout.requestNeeded}
-            {...fieldAria(REQUEST_FIELD_ID, false, requestIssue)}
-            onFocus={(e) => edit(REQUEST_FIELD, e.currentTarget.value)}
-            onChange={(e) => edit(REQUEST_FIELD, e.target.value)}
-            onBlur={(e) => commit(REQUEST_FIELD, e.currentTarget.value)}
-            placeholder={layout.requestPlaceholder}
-            className="mt-1.5 w-full rounded-sm border border-border-default bg-surface-base px-3 py-2 text-body text-ink-primary placeholder:text-ink-muted focus:border-border-focus focus:outline-none disabled:opacity-60 aria-invalid:border-tone-danger-border"
-          />
-          {requestIssue ? (
-            <p id={`${REQUEST_FIELD_ID}-issue`} className="mt-1 text-caption text-tone-danger-fg">
-              {requestIssue}
-            </p>
-          ) : null}
-        </div>
 
-        {layout.needed.length > 0 ? (
-          <div className="space-y-3">
-            {layout.needed.map((input) => (
-              <StartInputField key={input.name} {...fieldProps(input)} />
-            ))}
-          </div>
-        ) : null}
-
-        {layout.optional.length > 0 ? (
-          <details
-            open={optionalExpanded}
-            onToggle={(e) => {
-              const isOpen = e.currentTarget.open;
-              setOptionalOpen((prev) => ({ ...prev, [workflow]: isOpen }));
-            }}
-            className="rounded-sm border border-border-subtle bg-surface-subtle/50 p-3"
-          >
-            <summary className="inline-flex items-center gap-1.5 cursor-pointer text-label text-ink-primary select-none">
-              <ChevronRight
-                className={`h-3.5 w-3.5 transition-transform ${optionalExpanded ? "rotate-90" : ""}`}
+            <label className="flex items-center gap-2 text-body text-ink-body cursor-pointer">
+              <input
+                type="checkbox"
+                checked={askAlways}
+                disabled={mutationBusy}
+                onChange={(e) => setAskAlways(e.target.checked)}
+                className="h-4 w-4 rounded-xs border-border-default accent-ctrl-primary-bg"
               />
-              <span>Workflow inputs ({layout.optional.length})</span>
-            </summary>
-            <div className="mt-3 space-y-3">
-              {layout.optional.map((input) => (
-                <StartInputField key={input.name} {...fieldProps(input)} />
-              ))}
-            </div>
-          </details>
+              <span>Pause at every human gate</span>
+            </label>
+          </>
+        ) : checkingAccess ? (
+          <LoadingSkeleton rows={2} label="Checking access" />
         ) : null}
-
-        <label className="flex items-center gap-2 text-body text-ink-body cursor-pointer">
-          <input
-            type="checkbox"
-            checked={askAlways}
-            disabled={mutationBusy}
-            onChange={(e) => setAskAlways(e.target.checked)}
-            className="h-4 w-4 rounded-xs border-border-default accent-ctrl-primary-bg"
-          />
-          <span>Pause at every human gate</span>
-        </label>
       </form>
     </ModalDialog>
   );

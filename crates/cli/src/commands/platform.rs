@@ -7,11 +7,109 @@ use yunta_protocol::methods::Method;
 use super::{CliOutput, CommandCtx};
 use crate::cli::{
     AdoptionAction, DeploymentAction, IngestAction, InitiativeAction, KnowledgeAction,
-    LearningAction, MergeQueueAction, WorkspaceAction,
+    LearningAction, MergeQueueAction, WorkAction, WorkspaceAction,
 };
+
+pub(super) async fn handle_work(ctx: &CommandCtx<'_>, action: WorkAction) -> CliOutput {
+    match action {
+        WorkAction::List { workspace, target } => {
+            ctx.exec(
+                Method::WorkList,
+                json!({ "workspace": workspace, "target": target }),
+            )
+            .await
+        }
+        WorkAction::Show { target, workspace } => {
+            ctx.exec(
+                Method::WorkList,
+                json!({ "target": target, "workspace": workspace }),
+            )
+            .await
+        }
+        WorkAction::Submit {
+            workspace,
+            workflow,
+            project,
+            request,
+            operation,
+            inputs,
+            key,
+        } => {
+            let mut parsed_inputs = std::collections::BTreeMap::new();
+            for raw in inputs {
+                let Some((k, v)) = raw.split_once('=') else {
+                    return CliOutput::err(
+                        format!(
+                            "yunta work submit: invalid --input `{raw}` (expected KEY=VALUE)\n"
+                        ),
+                        2,
+                    );
+                };
+                parsed_inputs.insert(k.to_string(), v.to_string());
+            }
+            ctx.exec(
+                Method::WorkSubmit,
+                json!({
+                    "workspace": workspace,
+                    "project": project,
+                    "workflow": workflow.unwrap_or_default(),
+                    "request": request,
+                    "operation": operation,
+                    "inputs": parsed_inputs,
+                    "idempotency_key": key,
+                }),
+            )
+            .await
+        }
+        WorkAction::Respond {
+            id,
+            action,
+            project,
+        } => {
+            ctx.exec(
+                Method::WorkRespond,
+                json!({ "id": id, "action": action, "project": project }),
+            )
+            .await
+        }
+        WorkAction::Diagnose {
+            workspace,
+            request,
+            project,
+            workflow,
+        } => super::routing::handle_work_diagnose(ctx, workspace, request, project, workflow).await,
+    }
+}
 
 pub(super) async fn handle_workspace(ctx: &CommandCtx<'_>, action: WorkspaceAction) -> CliOutput {
     match action {
+        WorkspaceAction::List => ctx.exec(Method::WorkspaceList, json!({})).await,
+        WorkspaceAction::Enabled => ctx.exec(Method::WorkspaceEnabled, json!({})).await,
+        WorkspaceAction::Workflows { workspace } => {
+            super::routing::handle_workspace_workflows(ctx, workspace).await
+        }
+        WorkspaceAction::Remove { id, revision } => {
+            ctx.exec(
+                Method::WorkspaceRemove,
+                json!({"id":id,"revision":revision}),
+            )
+            .await
+        }
+        WorkspaceAction::Save { file } => {
+            let raw = match tokio::fs::read(&file).await {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    return CliOutput::err(format!("Cannot read {}. {e}\n", file.display()), 1)
+                }
+            };
+            let workspace =
+                match serde_json::from_slice::<yunta_domain::workspaces::Workspace>(&raw) {
+                    Ok(w) => w,
+                    Err(e) => return CliOutput::err(format!("Invalid workspace. {e}\n"), 2),
+                };
+            ctx.exec(Method::WorkspaceSave, json!({"workspace":workspace}))
+                .await
+        }
         WorkspaceAction::Preview {
             template,
             fallback,
@@ -91,7 +189,10 @@ pub(super) async fn handle_ingest(ctx: &CommandCtx<'_>, action: IngestAction) ->
 
 pub(super) async fn handle_knowledge(ctx: &CommandCtx<'_>, action: KnowledgeAction) -> CliOutput {
     match action {
-        KnowledgeAction::Sources => ctx.exec(Method::KnowledgeSources, json!({})).await,
+        KnowledgeAction::Sources { project } => {
+            ctx.exec(Method::KnowledgeSources, json!({"project_id":project}))
+                .await
+        }
         KnowledgeAction::Resolve { project, budget } => {
             ctx.exec(
                 Method::KnowledgeResolve,
@@ -135,9 +236,12 @@ pub(super) async fn handle_knowledge(ctx: &CommandCtx<'_>, action: KnowledgeActi
             )
             .await
         }
-        KnowledgeAction::Sync { source } => {
-            ctx.exec(Method::KnowledgeSync, json!({ "source_id": source }))
-                .await
+        KnowledgeAction::Sync { source, project } => {
+            ctx.exec(
+                Method::KnowledgeSync,
+                json!({ "source_id": source,"project_id":project }),
+            )
+            .await
         }
     }
 }
@@ -231,7 +335,14 @@ pub(super) async fn handle_merge_queue(
 pub(super) async fn handle_initiative(ctx: &CommandCtx<'_>, action: InitiativeAction) -> CliOutput {
     match action {
         InitiativeAction::List => ctx.exec(Method::InitiativeList, json!({})).await,
-        InitiativeAction::Define { ref spec } | InitiativeAction::Check { ref spec } => {
+        InitiativeAction::Define {
+            ref spec,
+            ref workspace,
+        }
+        | InitiativeAction::Check {
+            ref spec,
+            ref workspace,
+        } => {
             let is_define = matches!(action, InitiativeAction::Define { .. });
             let label = if is_define { "define" } else { "check" };
             let raw = match tokio::fs::read_to_string(spec).await {
@@ -260,10 +371,19 @@ pub(super) async fn handle_initiative(ctx: &CommandCtx<'_>, action: InitiativeAc
             } else {
                 Method::InitiativeCheck
             };
-            ctx.exec(method, json!({ "spec": parsed })).await
+            ctx.exec(method, json!({ "spec": parsed, "workspace": workspace }))
+                .await
         }
-        InitiativeAction::Start { id } => {
-            ctx.exec(Method::InitiativeStart, json!({ "id": id })).await
+        InitiativeAction::Start {
+            id,
+            workspace,
+            work_item,
+        } => {
+            ctx.exec(
+                Method::InitiativeStart,
+                json!({ "id": id, "workspace": workspace, "work_item": work_item }),
+            )
+            .await
         }
         InitiativeAction::Get { id } => ctx.exec(Method::InitiativeGet, json!({ "id": id })).await,
         InitiativeAction::Pause { id } => {

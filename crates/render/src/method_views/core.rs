@@ -385,7 +385,9 @@ pub fn render_decision_list(items: &[DecisionSummaryView]) -> Document {
     let rows = items
         .iter()
         .map(|d| {
-            let (state, tone) = if d.open {
+            let (state, tone) = if d.open && d.can_resolve == Some(false) {
+                ("open (read only)".to_string(), Tone::Muted)
+            } else if d.open {
                 ("open".to_string(), Tone::Warning)
             } else {
                 let opt = d

@@ -12,7 +12,7 @@ use crate::config::RunConfig;
 use crate::document::{FindingSeverity, TokenTotals};
 use crate::event::{
     CapKind, CriterionVerdict, DeadlineKind, DecisionKind, DecisionOption, Event, EventBody,
-    Failure, NoteKey, RunOutcome, RunStatus, StopReason,
+    Failure, NoteKey, RunOutcome, RunStatus, RunTarget, StopReason,
 };
 use crate::grant::GrantScope;
 use crate::id::{
@@ -113,6 +113,8 @@ pub struct RunState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub corrects: Option<RunId>,
     pub project: Option<ProjectId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<Box<RunTarget>>,
     pub workflow: Option<WorkflowName>,
     pub workflow_digest: Option<Digest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -195,6 +197,7 @@ impl Default for RunState {
             run_id: None,
             corrects: None,
             project: None,
+            target: None,
             workflow: None,
             workflow_digest: None,
             project_config_blob: None,
@@ -243,6 +246,13 @@ impl Default for RunState {
 }
 
 impl RunState {
+    /// Replays the destination even when the project registration or its remote changes.
+    pub fn run_target(&self) -> Option<RunTarget> {
+        let mut target = self.target.as_deref()?.clone();
+        target.changed_paths = self.changed_paths.iter().cloned().collect();
+        Some(target)
+    }
+
     fn invalidate_delivery(&mut self) {
         self.delivery_judgments.clear();
         for frame in self.active_calls.values_mut() {
@@ -338,6 +348,17 @@ impl RunState {
     }
 }
 
+fn record_rejected_paths<'a>(dst: &mut Vec<String>, paths: impl IntoIterator<Item = &'a str>) {
+    let mut set: BTreeSet<String> = dst.iter().cloned().collect();
+    let prev = set.len();
+    for path in paths {
+        set.insert(path.to_owned());
+    }
+    if set.len() != prev {
+        *dst = set.into_iter().collect();
+    }
+}
+
 /// Pure left fold of one [`Event`] onto [`RunState`].
 pub fn fold(mut state: RunState, event: &Event) -> RunState {
     if state.status.is_final() {
@@ -350,6 +371,7 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
         EventBody::RunCorrectionLinked { original } => state.corrects = Some(original.clone()),
         EventBody::RunCreated {
             project,
+            target,
             workflow,
             workflow_digest,
             project_config_blob,
@@ -367,6 +389,7 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             ..
         } => {
             state.project = Some(project.clone());
+            state.target = target.clone();
             state.workflow = Some(workflow.clone());
             state.workflow_digest = Some(workflow_digest.clone());
             state.project_config_blob = project_config_blob.clone();
@@ -508,6 +531,19 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             entry.in_flight = false;
             entry.last_failed = Some(failure.clone());
             entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+            if let Some(target) = state.target.as_deref_mut() {
+                if let Failure::Scope { paths } = failure {
+                    record_rejected_paths(
+                        &mut target.rejected_paths,
+                        paths.iter().map(String::as_str),
+                    );
+                } else if let Failure::Protected { paths } = failure {
+                    record_rejected_paths(
+                        &mut target.rejected_paths,
+                        paths.iter().map(|(path, _)| path.as_str()),
+                    );
+                }
+            }
             if let Some(at) = retry_at {
                 state
                     .deadlines
@@ -691,9 +727,19 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
         EventBody::ScopeDecided { .. } => {}
         // These facts can change walk membership without a new commit or
         // a new visit to a gate that approves delivery checks.
-        EventBody::TreeAudited { changed_paths, .. } => {
+        EventBody::TreeAudited {
+            changed_paths,
+            out_of_scope,
+            ..
+        } => {
             let previous = state.changed_paths.len();
             state.changed_paths.extend(changed_paths.iter().cloned());
+            if let Some(target) = state.target.as_deref_mut() {
+                record_rejected_paths(
+                    &mut target.rejected_paths,
+                    out_of_scope.iter().map(String::as_str),
+                );
+            }
             if state.changed_paths.len() != previous {
                 state.invalidate_delivery();
             }
@@ -1327,5 +1373,98 @@ mod tests {
             crate::scheduler::next(&st_round_tripped, &checked),
             "replayed state and fresh snapshot must schedule identical steps"
         );
+    }
+
+    #[test]
+    fn prior_run_target_deserializes_and_replay_tracks_observed_and_rejected_paths() {
+        let prior_json = serde_json::json!({
+            "project_id": "payments",
+            "repository_id": ProjectId::example().as_str(),
+            "repository": "acme/api",
+            "writable_paths": ["src/**"],
+            "dynamic_scope": false,
+            "changed_paths": []
+        });
+        let prior: RunTarget = serde_json::from_value(prior_json).expect("prior target");
+        assert!(prior.read_mode.is_none());
+        assert!(prior.read_paths.is_empty());
+        assert!(prior.knowledge_sources.is_empty());
+        assert!(prior.protected_paths.is_empty());
+        assert!(prior.delivery_conditions.is_empty());
+        assert!(prior.rejected_paths.is_empty());
+
+        let run = RunId::example();
+        let ev = |seq, body| Event {
+            run: run.clone(),
+            seq: Seq::new(seq).unwrap(),
+            at: Timestamp::from_millis(i64::try_from(seq).unwrap_or(1)),
+            actor: Actor::engine(),
+            body,
+        };
+        let events = [
+            ev(
+                1,
+                EventBody::RunCreated {
+                    project: prior.repository_id.clone(),
+                    target: Some(Box::new(prior.clone())),
+                    workflow: WorkflowName::parse("ship").unwrap(),
+                    workflow_digest: Digest::example(),
+                    config: Box::new(RunConfig::default()),
+                    base_sha: "abc1234".into(),
+                    inputs: BTreeMap::new(),
+                    given_gates: BTreeMap::new(),
+                    work_item_fingerprint: None,
+                    effective_level: None,
+                    spend_project: Some("payments".into()),
+                    ask_always: false,
+                    runner_overrides: BTreeMap::new(),
+                    merge_repair_item_id: None,
+                    workflow_pack: None,
+                    workflow_pack_digest: None,
+                    project_config_blob: None,
+                    remote_caller: false,
+                },
+            ),
+            ev(
+                2,
+                EventBody::TreeAudited {
+                    node: NodePath::parse("edit").unwrap(),
+                    changed_paths: vec!["src/lib.rs".into(), "outside.txt".into()],
+                    out_of_scope: vec!["outside.txt".into()],
+                    silencers: Vec::new(),
+                },
+            ),
+            ev(
+                3,
+                EventBody::NodeFailed {
+                    node: NodePath::parse("edit").unwrap(),
+                    visit: 1,
+                    failure: Failure::Protected {
+                        paths: vec![("secrets/prod.env".into(), "protected path".into())],
+                    },
+                    retry_at: None,
+                },
+            ),
+        ];
+
+        let before_finish = events.iter().fold(RunState::default(), fold);
+        let target_before = before_finish.run_target().expect("replayed target");
+        assert_eq!(target_before.changed_paths, ["outside.txt", "src/lib.rs"]);
+        assert_eq!(
+            target_before.rejected_paths,
+            ["outside.txt", "secrets/prod.env"]
+        );
+
+        let finished = fold(
+            before_finish,
+            &ev(
+                4,
+                EventBody::RunFinished {
+                    outcome: RunOutcome::NoChanges,
+                    receipt: Digest::example(),
+                },
+            ),
+        );
+        assert_eq!(finished.run_target(), Some(target_before));
     }
 }

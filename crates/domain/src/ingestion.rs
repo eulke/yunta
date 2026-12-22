@@ -36,6 +36,8 @@ pub enum WorkItemSource {
     Datadog,
     Snyk,
     Zendesk,
+    Slack,
+    Workspace,
     Schedule,
 }
 
@@ -49,6 +51,8 @@ impl WorkItemSource {
             Self::Sentry => "sentry",
             Self::Datadog => "datadog",
             Self::Snyk => "snyk",
+            Self::Slack => "slack",
+            Self::Workspace => "workspace",
             Self::Zendesk => "zendesk",
             Self::Schedule => "schedule",
         }
@@ -170,6 +174,10 @@ pub enum WorkItemPriority {
 /// Target project, workflow, and scheduling priority for an ingested work item.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WorkItemTarget {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_item: Option<String>,
     pub project_id: String,
     pub workflow: String,
     #[serde(default)]
@@ -229,6 +237,24 @@ pub struct WorkItemEnvelope {
     pub callback: Option<WorkItemCallback>,
 }
 
+/// Workflow input bindings overlaid onto a [`WorkItemEnvelope`]'s implicit metadata
+/// (`request`, `work_item_id`, `work_item_source`, `work_item_title`, `issue_type`,
+/// `work_item_labels`, and `artifact_*`).
+///
+/// Keeps unrendered routing-rule expressions distinct from already-rendered literal
+/// values so user-approved inputs never trigger envelope expression substitution.
+/// Not a workflow's declared `inputs:` schema.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IngestionInputBindings {
+    /// Routing-rule `input_map` expressions (`payload.title`, `payload.body_markdown`,
+    /// `payload.issue_type`, `external_id`, `fingerprint`, or fallback constant)
+    /// evaluated against the [`WorkItemEnvelope`].
+    Expressions(BTreeMap<String, String>),
+    /// Already-rendered literal values (such as owner-approved operation inputs or
+    /// automation trace metadata) inserted verbatim without expression substitution.
+    Literals(BTreeMap<String, String>),
+}
+
 impl WorkItemEnvelope {
     /// Builds the canonical GitHub Issue deduplication fingerprint (`github:<owner>/<repo>#<number>`).
     #[must_use]
@@ -272,11 +298,11 @@ impl WorkItemEnvelope {
     }
 
     /// Maps this envelope deterministically into workflow `inputs` (`request` defaults to
-    /// `title + "\n\n" + body_markdown`, plus any `input_map` bindings and artifact digests).
+    /// `title + "\n\n" + body_markdown`, plus artifact digests and the typed `bindings`).
     #[must_use]
     pub fn to_workflow_inputs(
         &self,
-        input_map: &BTreeMap<String, String>,
+        bindings: &IngestionInputBindings,
     ) -> BTreeMap<String, String> {
         let mut inputs = BTreeMap::new();
         let request = if self.payload.body_markdown.trim().is_empty() {
@@ -307,16 +333,25 @@ impl WorkItemEnvelope {
                 art.blob_digest.as_str().to_string(),
             );
         }
-        for (dest_key, source_expr) in input_map {
-            let val = match source_expr.as_str() {
-                "payload.title" => self.payload.title.clone(),
-                "payload.body_markdown" => self.payload.body_markdown.clone(),
-                "payload.issue_type" => self.payload.issue_type.clone().unwrap_or_default(),
-                "external_id" => self.external_id.clone(),
-                "fingerprint" => self.fingerprint.clone(),
-                literal => literal.to_string(),
-            };
-            inputs.insert(dest_key.clone(), val);
+        match bindings {
+            IngestionInputBindings::Expressions(expr_map) => {
+                for (dest_key, source_expr) in expr_map {
+                    let val = match source_expr.as_str() {
+                        "payload.title" => self.payload.title.clone(),
+                        "payload.body_markdown" => self.payload.body_markdown.clone(),
+                        "payload.issue_type" => self.payload.issue_type.clone().unwrap_or_default(),
+                        "external_id" => self.external_id.clone(),
+                        "fingerprint" => self.fingerprint.clone(),
+                        literal => literal.to_string(),
+                    };
+                    inputs.insert(dest_key.clone(), val);
+                }
+            }
+            IngestionInputBindings::Literals(literals) => {
+                for (dest_key, literal) in literals {
+                    inputs.insert(dest_key.clone(), literal.clone());
+                }
+            }
         }
         inputs
     }
@@ -528,5 +563,110 @@ mod tests {
             AdoptionLevel::GuardedUnproven
         );
         assert_eq!(effective_adoption_level(3, 3, 0), AdoptionLevel::ReproOnly);
+    }
+
+    #[test]
+    fn workflow_inputs_keep_literal_bindings_distinct_from_routing_expressions() {
+        let env = WorkItemEnvelope {
+            source: WorkItemSource::Workspace,
+            external_id: "work-123".into(),
+            fingerprint: "workspace:work-123:payments".into(),
+            idempotency_key: "key-123".into(),
+            target: WorkItemTarget {
+                workspace: Some("payments".into()),
+                work_item: Some("work-123".into()),
+                project_id: "vault".into(),
+                workflow: "check-order".into(),
+                priority: WorkItemPriority::Normal,
+            },
+            trigger_actor: WorkItemTriggerActor::default(),
+            content_trust: ContentTrust::ExternalUntrusted,
+            payload: WorkItemPayload {
+                title: "Check this order".into(),
+                body_markdown: "Details".into(),
+                issue_type: Some("Incident".into()),
+                labels: vec!["urgent".into()],
+                acceptance_criteria: Vec::new(),
+                artifacts: Vec::new(),
+            },
+            callback: None,
+        };
+
+        let raw_map: BTreeMap<String, String> = [
+            ("a-title".into(), "payload.title".into()),
+            ("b-body".into(), "payload.body_markdown".into()),
+            ("c-type".into(), "payload.issue_type".into()),
+            ("d-ext".into(), "external_id".into()),
+            ("e-fp".into(), "fingerprint".into()),
+            ("f-plain".into(), "ORD-42".into()),
+        ]
+        .into();
+
+        let rendered_literals =
+            env.to_workflow_inputs(&IngestionInputBindings::Literals(raw_map.clone()));
+        assert_eq!(
+            rendered_literals.get("a-title").map(String::as_str),
+            Some("payload.title")
+        );
+        assert_eq!(
+            rendered_literals.get("b-body").map(String::as_str),
+            Some("payload.body_markdown")
+        );
+        assert_eq!(
+            rendered_literals.get("c-type").map(String::as_str),
+            Some("payload.issue_type")
+        );
+        assert_eq!(
+            rendered_literals.get("d-ext").map(String::as_str),
+            Some("external_id")
+        );
+        assert_eq!(
+            rendered_literals.get("e-fp").map(String::as_str),
+            Some("fingerprint")
+        );
+        assert_eq!(
+            rendered_literals.get("f-plain").map(String::as_str),
+            Some("ORD-42")
+        );
+        assert_eq!(
+            rendered_literals.get("request").map(String::as_str),
+            Some("Check this order\n\nDetails")
+        );
+        assert_eq!(
+            rendered_literals.get("work_item_id").map(String::as_str),
+            Some("work-123")
+        );
+        assert_eq!(
+            rendered_literals
+                .get("work_item_source")
+                .map(String::as_str),
+            Some("workspace")
+        );
+
+        let rendered_exprs = env.to_workflow_inputs(&IngestionInputBindings::Expressions(raw_map));
+        assert_eq!(
+            rendered_exprs.get("a-title").map(String::as_str),
+            Some("Check this order")
+        );
+        assert_eq!(
+            rendered_exprs.get("b-body").map(String::as_str),
+            Some("Details")
+        );
+        assert_eq!(
+            rendered_exprs.get("c-type").map(String::as_str),
+            Some("Incident")
+        );
+        assert_eq!(
+            rendered_exprs.get("d-ext").map(String::as_str),
+            Some("work-123")
+        );
+        assert_eq!(
+            rendered_exprs.get("e-fp").map(String::as_str),
+            Some("workspace:work-123:payments")
+        );
+        assert_eq!(
+            rendered_exprs.get("f-plain").map(String::as_str),
+            Some("ORD-42")
+        );
     }
 }

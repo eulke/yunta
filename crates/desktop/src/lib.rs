@@ -15,6 +15,7 @@
 //! - `views`: IME `TextInput`, virtualized Agent voice stream, Raycast `Cmd+K` switcher, Layer 2 confirmation sheet, 7-place Plan Review & Diff desk, 120fps Workflow Canvas, and on-demand control-plane views.
 //! - `windows`: Focus-first 5-dock main workstation window and true multi-window tear-off manager.
 //! - `workspace`: Shared reactive `DesktopStore` preserving continuity, canonical tear-offs, and confirmation safety gates.
+//! - `workspaces_model`: Wire models, validation, delegated permission evaluation, and UI state for workspace administration and the Work Items inbox.
 
 pub mod actions;
 pub mod connection;
@@ -28,6 +29,7 @@ pub mod tray;
 pub mod views;
 pub mod windows;
 pub mod workspace;
+pub mod workspaces_model;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -55,6 +57,16 @@ pub use workspace::{
     DiffViewMode, EditorTab, FactorySection, FocusedPane, OperationalState, PaletteCommand,
     PaletteGroup, PaletteItem, PaletteTarget, PlanPlace, SessionContinuity, TabKind,
     TearOffToggleOutcome, WindowOrigin, WorkSubtab,
+};
+pub use workspaces_model::{
+    effective_project_access, format_operation_inputs_for_display, operation_contract,
+    runnable_projects, sanitize_operation_input_text, AdminEditorMode, AutomationRule,
+    DisplayOperationInput, InitiativeEditorDraft, InitiativePanelState, Operation,
+    OperationContract, Organization, OrganizationEditorDraft, OrganizationListResult, Team,
+    TeamEditorDraft, TeamListResult, WorkDiagnoseResult, WorkDiagnosisSuggestion, WorkHistoryEntry,
+    WorkInboxState, WorkItem, WorkRunSummary, WorkSubmitDraft, Workspace, WorkspaceAdminState,
+    WorkspaceAdminTab, WorkspaceEditorDraft, WorkspaceListResult, WorkspaceWorkflowEntry,
+    WorkspaceWorkflowsResult,
 };
 
 /// Minimum window width enforced by the OS window manager (`728px` Focus Frame floor).

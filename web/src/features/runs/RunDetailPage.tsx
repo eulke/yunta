@@ -6,7 +6,6 @@ import {
   CheckCircle2,
   Copy,
   Download,
-  GitBranch,
   OctagonX,
   Play,
   RefreshCw,
@@ -15,6 +14,7 @@ import {
 } from "lucide-react";
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { ConfirmModal } from "../../components/ConfirmModal";
+import { RunTarget } from "../../components/RunTarget";
 import {
   EmptyState,
   ErrorBanner,
@@ -37,6 +37,7 @@ import {
   useVoiceMessages,
   useWorkflowGraph,
   useWorkflows,
+  useWorkspaceAccess,
 } from "../../protocol/queries";
 
 export type RunDetailTab = "map" | "logs" | "receipt" | "events";
@@ -106,7 +107,8 @@ export function RunDetailPage({ runId, tab }: { runId: string; tab: RunDetailTab
   const voiceMessages = useVoiceMessages(runId);
   const mutations = useRunMutations();
 
-  const canRun = hasMinimumRole(initQuery.data?.role, "runner");
+  const access = useWorkspaceAccess(workspaceReady, { run });
+  const canRun = access.canStart && hasMinimumRole(initQuery.data?.role, "runner");
   const [copiedId, setCopiedId] = useState(false);
   const [correcting, setCorrecting] = useState(false);
   const [stopping, setStopping] = useState(false);
@@ -155,7 +157,9 @@ export function RunDetailPage({ runId, tab }: { runId: string; tab: RunDetailTab
   }
 
   const pending = run.decisions.filter((d) => d.open);
-  const openDecision = pending[0];
+  const canApprove =
+    access.canApproveActiveProject && hasMinimumRole(initQuery.data?.role, "approver");
+  const openDecision = (canApprove && pending.find((d) => d.can_resolve !== false)) || pending[0];
   const measured = run.sessions.flatMap((s) =>
     s.accounting ? [{ session: s, totals: s.accounting }] : [],
   );
@@ -214,7 +218,7 @@ export function RunDetailPage({ runId, tab }: { runId: string; tab: RunDetailTab
                 className="text-label text-ink-muted"
                 title={
                   isSecondaryPackWorkflow
-                    ? "Pack-provided workflows can only be opened in Studio from the default workspace."
+                    ? "Pack-provided workflows can only be opened in Studio from the default project."
                     : workflowsQuery.isFetched
                       ? "Workflow source is not available in this project."
                       : "Resolving workflow location…"
@@ -223,17 +227,13 @@ export function RunDetailPage({ runId, tab }: { runId: string; tab: RunDetailTab
                 {run.workflow}
               </span>
             )}
-            {run.branch ? (
-              <span className="inline-flex items-center gap-1 font-mono text-caption text-ink-muted">
-                <GitBranch className="h-3 w-3" />
-                {run.branch}
-              </span>
-            ) : null}
           </div>
 
           <h1 className="text-title1 text-ink-primary">
             {run.request?.trim() || `Run ${shortRunId(run.id)}`}
           </h1>
+
+          <RunTarget target={run.target} branch={run.branch} project={run.project} />
 
           <div className="flex flex-wrap items-center gap-3 text-caption text-ink-muted tabular-nums">
             <span className="font-mono">ID: {run.id}</span>

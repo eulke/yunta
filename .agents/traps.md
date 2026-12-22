@@ -18,4 +18,4 @@ Right: Only backtick repository paths that currently exist in git, and name plan
 ### The start form drops an `Enter` pressed while its check is in flight
 Paths: `crates/tui/src/views/start_form.rs`, `crates/cli/tests/tui_pty_gate.rs`
 Wrong: A PTY script presses `Enter` as soon as the start form paints the workflow; on a busy machine the readiness check is still in flight, nothing starts, and the script waits for a run that never comes.
-Right: Wait for `Readiness: ready` on the screen before pressing `Enter`.
+Right: Wait for `Status: ready for inputs` on the screen before pressing `Enter`.

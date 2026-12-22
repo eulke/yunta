@@ -68,6 +68,7 @@ fn argv(items: &[&str]) -> Vec<String> {
 
 fn sample_run_view(status: RunStatus) -> RunView {
     RunView {
+        target: None,
         id: RunId::example(),
         revision: 2,
         workflow: "yunta/fix".into(),
@@ -880,6 +881,68 @@ async fn status_node_filters_node_and_follow_waits_for_settlement() {
     .await;
     assert_eq!(missing.exit_code, 1);
     assert!(missing.stderr.contains("nope"));
+}
+
+fn payments_target() -> yunta_protocol::views::RunTargetView {
+    serde_json::from_value(json!({
+        "project_id": "ledger",
+        "repository_id": yunta_domain::id::ProjectId::example(),
+        "repository": "acme/payments",
+        "workspace": "payments",
+        "work_item": "order-42",
+        "writable_paths": ["src/**"],
+        "dynamic_scope": false,
+        "changed_paths": [],
+    }))
+    .expect("recorded workspace target")
+}
+
+/// A correction checks and starts the original workflow in the same workspace. The daemon
+/// assigns the new work item only at launch.
+/// Reached by: `crates/cli/src/commands/runs.rs`, `crates/cli/src/cli/runs.rs`
+#[tokio::test]
+async fn correcting_a_run_keeps_its_route_through_preflight_and_launch() {
+    let mut original = sample_run_view(RunStatus::Stopped);
+    original.project = Some("ledger".into());
+    original.target = Some(payments_target());
+    for explicit in [false, true] {
+        let mut arguments = vec![
+            "run",
+            "yunta/fix",
+            "--detach",
+            "--corrects",
+            original.id.as_str(),
+        ];
+        let mut responses = Vec::new();
+        if explicit {
+            arguments.extend(["--workspace", "payments", "--project", "ledger"]);
+        } else {
+            responses.push(Ok(json!(original)));
+        }
+        responses.extend([
+            Ok(json!({})),
+            Ok(json!(sample_run_view(RunStatus::Running))),
+        ]);
+        let tx = RecordingTransport::with_responses(responses);
+        let result = run_cli_with_context(&argv(&arguments), &tx, StreamContext::non_tty()).await;
+        assert_eq!(result.exit_code, 0, "{}", result.stderr);
+        let calls = tx.recorded();
+        let launches: Vec<_> = calls
+            .iter()
+            .filter(|(method, _)| matches!(method, Method::RunPreflight | Method::RunStart))
+            .collect();
+        assert_eq!(launches.len(), 2);
+        for (method, params) in launches {
+            assert_eq!(params["project"], "ledger", "{method:?}: {params}");
+            assert_eq!(params["workspace"], "payments", "{method:?}: {params}");
+            assert!(params.get("work_item").is_none());
+            if *method == Method::RunStart {
+                assert_eq!(params["corrects"], original.id.as_str());
+            } else {
+                assert!(params.get("corrects").is_none());
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -2228,6 +2291,7 @@ async fn a_blocked_preflight_and_a_refused_start_exit_with_whose_fix_it_is() {
             })
             .collect();
         PreflightReport {
+            target: None,
             mode: PreflightMode::Launch,
             workflow: "yunta/fix".into(),
             base_sha: "abc1234".into(),
@@ -2523,6 +2587,485 @@ async fn doctor_box_provider_and_gateway_status_readiness() {
             .contains("gateway\tcodex-broken\tdeclared\tinvalid\tunavailable"),
         "expected invalid gateway with no origin to render `unavailable`, got: {}",
         out_doc.stdout
+    );
+}
+
+#[tokio::test]
+async fn workspace_work_and_initiative_cli_normal_output_shows_named_values_and_keeps_json_tsv() {
+    use std::collections::BTreeMap;
+    use yunta_domain::initiative::{
+        InitiativeStageRuntime, InitiativeStageStatus, InitiativeState, InitiativeView,
+    };
+    use yunta_domain::routing::{
+        DiagnosisMode, WorkDiagnoseResult, WorkDiagnosisSuggestion, WorkspaceWorkflowEntry,
+        WorkspaceWorkflowsResult,
+    };
+    use yunta_domain::workspaces::{
+        Access, OperationContract, WorkExplanation, WorkHistoryEntry, WorkItem, WorkStatus,
+        Workspace, WorkspaceListResult,
+    };
+    use yunta_protocol::views::Page;
+
+    let ws_list = serde_json::to_value(WorkspaceListResult {
+        items: vec![Workspace {
+            id: "checkout".into(),
+            name: "Checkout".into(),
+            revision: 2,
+            organization: Some("acme".into()),
+            projects: vec!["shop".into()],
+            available_operations: vec!["reconcile".into()],
+            available_contracts: vec![OperationContract {
+                name: "reconcile".into(),
+                inputs: vec!["order-id".into()],
+                outputs: vec!["ledger-ref".into()],
+            }],
+            can_manage: Some(false),
+            can_configure: Some(false),
+            project_access: Some(BTreeMap::from([("shop".into(), Access::Run)])),
+            ..Default::default()
+        }],
+        can_manage: false,
+    })
+    .unwrap();
+    let wf_list = serde_json::to_value(WorkspaceWorkflowsResult {
+        workspace: "checkout".into(),
+        items: vec![WorkspaceWorkflowEntry {
+            project: "shop".into(),
+            workflow: "yunta/fix".into(),
+            description: "Fix checkout regressions".into(),
+            access: Access::Run,
+            can_run: true,
+        }],
+    })
+    .unwrap();
+    let diag = serde_json::to_value(WorkDiagnoseResult {
+        workspace: "checkout".into(),
+        mode: DiagnosisMode::Deterministic,
+        read_only: true,
+        requires_confirmation: true,
+        suggestions: vec![WorkDiagnosisSuggestion {
+            project: "shop".into(),
+            workflow: "yunta/fix".into(),
+            reason: "request mentions project `shop`".into(),
+            score: 80,
+            matched_rule: Some("rule-shop".into()),
+        }],
+        summary: Some("Review and confirm before starting a run.".into()),
+    })
+    .unwrap();
+    let work_show = serde_json::to_value(Page {
+        items: vec![WorkItem {
+            id: "work-item-42".into(),
+            suggested_project: None,
+            preview: None,
+            initiative_id: Some("rollout-1".into()),
+            source: None,
+            workspace: "checkout".into(),
+            request: "Reconcile order 42".into(),
+            workflow: String::new(),
+            project: Some("shop".into()),
+            operation: Some("reconcile".into()),
+            choices: vec![],
+            actor: "alice".into(),
+            status: WorkStatus::Finished,
+            run_id: None,
+            can_respond: false,
+            operation_inputs: BTreeMap::new(),
+            outputs: BTreeMap::from([("ledger-ref".into(), "LEDGER-42".into())]),
+            history: vec![WorkHistoryEntry {
+                revision: 1,
+                status: WorkStatus::Requested,
+                kind: "submitted".into(),
+                at_ms: Some(1_700_000_000_000),
+                actor: Some("alice".into()),
+                summary: Some("Submitted published operation `reconcile`.".into()),
+                project: Some("shop".into()),
+                workflow: None,
+                operation: Some("reconcile".into()),
+                stage_id: Some("pay".into()),
+                run_id: None,
+                initiative_id: Some("rollout-1".into()),
+                catalog_revision: Some(2),
+            }],
+            runs: vec![],
+            explanation: Some(WorkExplanation {
+                audience: "requester".into(),
+                origin: "Submitted from CLI.".into(),
+                decision: "Dispatched published operation `reconcile`.".into(),
+                current_access: Some(Access::Run),
+                catalog_revision: Some(2),
+                revision: Some(1),
+                granted_projects: vec!["shop".into()],
+            }),
+        }],
+        next_cursor: None,
+    })
+    .unwrap();
+    let initiative = serde_json::to_value(InitiativeView {
+        id: "rollout-1".into(),
+        description: "Cross-workspace rollout".into(),
+        state: InitiativeState::Running,
+        stages: vec![InitiativeStageRuntime {
+            id: "pay".into(),
+            project_id: "shop".into(),
+            workflow: String::new(),
+            operation: Some("reconcile".into()),
+            status: InitiativeStageStatus::Running,
+            attempt: 1,
+            run_id: None,
+            work_item_id: Some("work-item-42".into()),
+            operation_status: Some(WorkStatus::Requested),
+            pr_url: None,
+            head_sha: None,
+            merge_sha: None,
+            outputs: BTreeMap::new(),
+            failure_reason: None,
+        }],
+        updated_at_ms: 1_700_000_000_000,
+    })
+    .unwrap();
+
+    // Normal non-TTY CLI output renders named values instead of generic counts.
+    let tx = RecordingTransport::with_responses(vec![
+        Ok(ws_list.clone()),
+        Ok(wf_list),
+        Ok(diag),
+        Ok(work_show),
+        Ok(initiative),
+    ]);
+    let out_ws =
+        run_cli_with_context(&argv(&["workspace", "list"]), &tx, StreamContext::non_tty()).await;
+    assert_eq!(out_ws.exit_code, 0);
+    assert!(!out_ws.stdout.contains("1 items"), "{}", out_ws.stdout);
+    assert!(out_ws.stdout.contains("checkout"), "{}", out_ws.stdout);
+    assert!(out_ws.stdout.contains("shop (run)"), "{}", out_ws.stdout);
+    assert!(out_ws.stdout.contains("reconcile"), "{}", out_ws.stdout);
+
+    let out_wf = run_cli_with_context(
+        &argv(&["workspace", "workflows", "checkout"]),
+        &tx,
+        StreamContext::non_tty(),
+    )
+    .await;
+    assert_eq!(out_wf.exit_code, 0);
+    assert!(!out_wf.stdout.contains("1 items"), "{}", out_wf.stdout);
+    assert!(out_wf.stdout.contains("yunta/fix"), "{}", out_wf.stdout);
+    assert!(
+        out_wf.stdout.contains("Fix checkout regressions"),
+        "{}",
+        out_wf.stdout
+    );
+
+    let out_diag = run_cli_with_context(
+        &argv(&["work", "diagnose", "checkout", "Fix shop"]),
+        &tx,
+        StreamContext::non_tty(),
+    )
+    .await;
+    assert_eq!(out_diag.exit_code, 0);
+    assert!(!out_diag.stdout.contains("1 items"), "{}", out_diag.stdout);
+    assert!(out_diag.stdout.contains("rule-shop"), "{}", out_diag.stdout);
+    assert!(
+        out_diag.stdout.contains("request mentions project `shop`"),
+        "{}",
+        out_diag.stdout
+    );
+
+    let out_show = run_cli_with_context(
+        &argv(&["work", "show", "work-item-42"]),
+        &tx,
+        StreamContext::non_tty(),
+    )
+    .await;
+    assert_eq!(out_show.exit_code, 0);
+    assert!(!out_show.stdout.contains("1 items"), "{}", out_show.stdout);
+    assert!(out_show.stdout.contains("LEDGER-42"), "{}", out_show.stdout);
+    assert!(
+        out_show.stdout.contains("Submitted from CLI."),
+        "{}",
+        out_show.stdout
+    );
+
+    let out_init = run_cli_with_context(
+        &argv(&["initiative", "get", "rollout-1"]),
+        &tx,
+        StreamContext::non_tty(),
+    )
+    .await;
+    assert_eq!(out_init.exit_code, 0);
+    assert!(
+        out_init.stdout.contains("operation: reconcile"),
+        "{}",
+        out_init.stdout
+    );
+    assert!(
+        out_init.stdout.contains("running (operation: requested)"),
+        "{}",
+        out_init.stdout
+    );
+
+    // `--json` and `--tsv` contracts remain intact.
+    let tx_fmt = RecordingTransport::with_responses(vec![Ok(ws_list.clone()), Ok(ws_list)]);
+    let out_json = run_cli_with_context(
+        &argv(&["--json", "workspace", "list"]),
+        &tx_fmt,
+        StreamContext::non_tty(),
+    )
+    .await;
+    assert_eq!(out_json.exit_code, 0);
+    let parsed: Value = serde_json::from_str(&out_json.stdout).expect("valid JSON");
+    assert_eq!(parsed["items"][0]["id"], "checkout");
+
+    let out_tsv = run_cli_with_context(
+        &argv(&["--tsv", "workspace", "list"]),
+        &tx_fmt,
+        StreamContext::non_tty(),
+    )
+    .await;
+    assert_eq!(out_tsv.exit_code, 0);
+    assert!(out_tsv.stdout.contains("checkout\t"), "{}", out_tsv.stdout);
+}
+
+#[tokio::test]
+async fn cli_work_show_and_decide_render_quoted_operation_inputs_when_present_and_omit_when_absent()
+{
+    use std::collections::BTreeMap;
+    use yunta_domain::event::DecisionKind;
+    use yunta_domain::id::{DecisionId, NodePath, OptionId, RunId};
+    use yunta_domain::workspaces::{Access, WorkExplanation, WorkItem, WorkStatus};
+    use yunta_protocol::views::{DecisionMenuEntry, DecisionSummaryView, DecisionView, Page};
+
+    let long_tail = "CLI_LONG_TAIL_99";
+    let long_val = format!("CLI_HEAD_{}_{long_tail}", "a".repeat(160));
+    let inputs = BTreeMap::from([
+        ("order-id".to_string(), "42".to_string()),
+        (
+            "note".to_string(),
+            "line1\n\x1b[31mspoof\x1b[0m\u{202e}x".to_string(),
+        ),
+        ("memo".to_string(), long_val),
+    ]);
+
+    let make_work_show = |op_inputs: BTreeMap<String, String>| {
+        serde_json::to_value(Page {
+            items: vec![WorkItem {
+                id: "work-handoff-7".into(),
+                suggested_project: None,
+                preview: None,
+                initiative_id: Some("rollout-pay".into()),
+                source: None,
+                workspace: "payments".into(),
+                request: "Reconcile order 42".into(),
+                workflow: "check-order".into(),
+                project: Some("ledger".into()),
+                operation: Some("reconcile".into()),
+                choices: vec![],
+                actor: "alice".into(),
+                status: WorkStatus::Requested,
+                run_id: None,
+                can_respond: true,
+                operation_inputs: op_inputs,
+                outputs: BTreeMap::new(),
+                history: vec![],
+                runs: vec![],
+                explanation: Some(WorkExplanation {
+                    audience: "owner".into(),
+                    origin: "Submitted from workspace `checkout`.".into(),
+                    decision: "Awaiting owner approval.".into(),
+                    current_access: Some(Access::Approve),
+                    catalog_revision: Some(2),
+                    revision: Some(1),
+                    granted_projects: vec!["ledger".into()],
+                }),
+            }],
+            next_cursor: None,
+        })
+        .unwrap()
+    };
+
+    let run_id = RunId::from_parts(100, 9);
+    let dec_id = DecisionId::from_parts(100, 10);
+    let mut run = sample_run_view(RunStatus::Waiting);
+    run.id = run_id.clone();
+    run.project = Some("ledger".into());
+    run.target = Some(payments_target());
+    run.decisions.push(DecisionSummaryView {
+        id: dec_id.clone(),
+        kind: DecisionKind::Gate,
+        node: NodePath::parse("untrusted-entry").unwrap(),
+        open: true,
+        can_resolve: Some(true),
+        note_count: 0,
+        resolved_option: None,
+        expires_at: None,
+    });
+    let dec_list = serde_json::to_value(Page {
+        items: run.decisions.clone(),
+        next_cursor: None,
+    })
+    .unwrap();
+    let make_dec_view = |op_inputs: BTreeMap<String, String>| {
+        serde_json::to_value(DecisionView {
+            id: dec_id.clone(),
+            run: run_id.clone(),
+            kind: DecisionKind::Gate,
+            node: NodePath::parse("untrusted-entry").unwrap(),
+            open: true,
+            question: "Approve untrusted external input before opening any agent session?".into(),
+            menu: vec![DecisionMenuEntry {
+                option: OptionId::parse("approve").unwrap(),
+                offered: true,
+                not_offered_reason: None,
+                to_node: None,
+                next_round: None,
+                max_rounds: None,
+                next_nodes: vec![],
+                next_task_count: None,
+                settles_findings: BTreeMap::new(),
+                note_routing: vec![],
+                recommended: false,
+                label: None,
+                grant: None,
+            }],
+            recommendation: None,
+            plan: None,
+            questions: None,
+            document_deliverers: BTreeMap::new(),
+            base_criteria: vec![],
+            proof_files: BTreeMap::new(),
+            diff_files: BTreeMap::new(),
+            findings: vec![],
+            notes: vec![],
+            previous_round: None,
+            resolved_option: None,
+            resolved_text: None,
+            operation_inputs: op_inputs,
+            launch_issues: Vec::new(),
+            config_drift: None,
+        })
+        .unwrap()
+    };
+
+    let mut read_only = run.clone();
+    read_only.decisions[0].can_resolve = Some(false);
+    let list = surco_markdown::page(&yunta_render::views::render_run_list(std::slice::from_ref(
+        &read_only,
+    )));
+    assert!(
+        list.contains("read only") && !list.contains("needs you"),
+        "{list}"
+    );
+    let decisions = surco_markdown::page(&yunta_render::method_views::render_decision_list(
+        &read_only.decisions,
+    ));
+    assert!(decisions.contains("open (read only)"), "{decisions}");
+    let tx = RecordingTransport::with_responses(vec![
+        Ok(make_work_show(inputs.clone())),
+        Ok(make_work_show(BTreeMap::new())),
+        Ok(dec_list.clone()),
+        Ok(make_dec_view(inputs)),
+        Ok(json!(run)),
+        Ok(dec_list),
+        Ok(make_dec_view(BTreeMap::new())),
+        Ok(json!(read_only)),
+    ]);
+
+    let show_present = run_cli_with_context(
+        &argv(&["work", "show", "work-handoff-7"]),
+        &tx,
+        StreamContext::non_tty(),
+    )
+    .await;
+    assert_eq!(show_present.exit_code, 0);
+    let show_joined: String = show_present.stdout.lines().map(str::trim).collect();
+    assert!(
+        show_present.stdout.contains("Operation inputs"),
+        "{}",
+        show_present.stdout
+    );
+    assert!(
+        !show_present.stdout.contains('\x1b'),
+        "{}",
+        show_present.stdout
+    );
+    assert!(
+        show_joined.contains("order-id = \"42\""),
+        "{}",
+        show_present.stdout
+    );
+    assert!(
+        show_joined.contains("note = \"line1\\n\\u{1b}[31mspoof\\u{1b}[0m\\u{202e}x\""),
+        "{}",
+        show_present.stdout
+    );
+    assert!(show_joined.contains(long_tail), "{}", show_present.stdout);
+
+    let show_absent = run_cli_with_context(
+        &argv(&["work", "show", "work-handoff-7"]),
+        &tx,
+        StreamContext::non_tty(),
+    )
+    .await;
+    assert_eq!(show_absent.exit_code, 0);
+    assert!(
+        !show_absent.stdout.contains("Operation inputs"),
+        "{}",
+        show_absent.stdout
+    );
+
+    let dec_present = run_cli_with_context(
+        &argv(&["decide", run_id.as_str()]),
+        &tx,
+        StreamContext::non_tty(),
+    )
+    .await;
+    assert_eq!(dec_present.exit_code, 0);
+    assert!(
+        dec_present
+            .stdout
+            .contains("payments / ledger (acme/payments) [order-42]"),
+        "{}",
+        dec_present.stdout
+    );
+    let dec_joined: String = dec_present.stdout.lines().map(str::trim).collect();
+    assert!(
+        dec_present.stdout.contains("Operation inputs"),
+        "{}",
+        dec_present.stdout
+    );
+    assert!(
+        !dec_present.stdout.contains('\x1b'),
+        "{}",
+        dec_present.stdout
+    );
+    assert!(
+        dec_joined.contains("order-id = \"42\""),
+        "{}",
+        dec_present.stdout
+    );
+    assert!(
+        dec_joined.contains("note = \"line1\\n\\u{1b}[31mspoof\\u{1b}[0m\\u{202e}x\""),
+        "{}",
+        dec_present.stdout
+    );
+    assert!(dec_joined.contains(long_tail), "{}", dec_present.stdout);
+
+    let dec_absent = run_cli_with_context(
+        &argv(&["decide", run_id.as_str()]),
+        &tx,
+        StreamContext::non_tty(),
+    )
+    .await;
+    assert_eq!(dec_absent.exit_code, 0);
+    assert!(
+        dec_absent.stdout.contains("Read only") && !dec_absent.stdout.contains("yunta decide"),
+        "{}",
+        dec_absent.stdout
+    );
+    assert!(
+        !dec_absent.stdout.contains("Operation inputs"),
+        "{}",
+        dec_absent.stdout
     );
 }
 

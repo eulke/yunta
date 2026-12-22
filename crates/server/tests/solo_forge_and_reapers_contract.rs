@@ -582,6 +582,7 @@ async fn solo_capabilities_lazy_signing_key_dynamic_pr_base_shutdown_reaper_and_
             at: Timestamp::from_millis(1_750_000_000_000),
             actor: Actor::person("dev", Surface::Cli),
             body: EventBody::RunCreated {
+                target: None,
                 project: ProjectId::from_origin("default"),
                 workflow: WorkflowName::parse("check").unwrap(),
                 workflow_digest: wf_digest,

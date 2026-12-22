@@ -20,6 +20,7 @@ import {
   usePolicyStatus,
   useProjects,
   useRuns,
+  useWorkspaceAccess,
 } from "../../protocol/queries";
 import { EChartsBox, type EChartsOption } from "./EChartsBox";
 import {
@@ -47,7 +48,7 @@ const ALL_PROJECTS_SENTINEL = "*";
 export function HealthPage({ search }: { search: HealthSearchParams }) {
   const navigate = useNavigate();
   const { tokens } = useTheme();
-  const { activeProject, setActiveProject } = useActiveProject();
+  const { activeProject, activeWorkspace, setActiveProject } = useActiveProject();
   const [tableView, setTableView] = useState(false);
 
   const range: HealthRange = search.range ?? "30d";
@@ -68,6 +69,7 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
   );
 
   const { maintenanceReason, workspaceReady } = useMaintenanceState();
+  const access = useWorkspaceAccess(workspaceReady);
   const policyQuery = usePolicyStatus(workspaceReady);
   const projectsQuery = useProjects(workspaceReady);
   const metricsParams = useMemo(
@@ -154,7 +156,11 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
     status: "active" | "waiting" | "stopped" | "all",
     project?: string | null,
   ) => {
-    setActiveProject(project ? project : null);
+    if (project !== activeProject) {
+      const workspace =
+        project && access.readableProjects.includes(project) ? activeWorkspace : null;
+      setActiveProject(project ?? null, workspace);
+    }
     void navigate({
       to: "/work",
       search: {
@@ -520,6 +526,12 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
             Run metrics
           </p>
           <h1 className="mt-1 text-title1 text-ink-primary">Health</h1>
+          {activeWorkspace ? (
+            <p className="mt-1 max-w-md text-label text-ink-muted">
+              Project metrics include all accessible workspaces. Opening a project in{" "}
+              {access.workspace?.name ?? activeWorkspace} keeps Work filtered to that workspace.
+            </p>
+          ) : null}
         </div>
 
         {!metricsDisabled ? (

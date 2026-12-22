@@ -9,9 +9,16 @@ yunta open <run-id>
 
 ## Navigate the workspace
 
-- **Inbox** shows decisions you can resolve, cases for another operator, stopped runs and receipts. Choose **Getting started** for [local practice](../tutorial.md#practice-in-a-new-folder), an existing repository or a team connection. **Start run** checks prerequisites and keeps input drafts separate for each workflow and project.
+Use the header to [create a workspace](workspace-and-knowledge.md), change its projects, or switch to another product. Choose **Workspace** in the navigation bar (or **Overview** inside the workspace picker) to open the workspace hub for the active product:
+
+- **Overview & Projects:** Inspect the linked organization, delegated workspace administrators, team project ownership (for visibility only; effective access comes from workspace grants), your effective project access (`read`, `run`, or `approve`), and installed workflows per project with links to Workflow Studio.
+- **Knowledge & Members:** Review attached knowledge sources (with a link to **Knowledge** for search and learning proposals), delegated workspace administrators, and project grants for users, teams (`team:<id>`), and identity groups (`group:<name>`). Delegated workspace administrators update only members and Slack channels; they cannot elevate their own access, view or edit automations, or remove the workspace.
+- **Operations & Automations:** View published operations with declared input/output contracts and operations shared by other workspaces. Unscoped server administrators and owners of the workspace's organization view and edit Slack, GitHub, and Jira [workspace automations](bridges.md#route-work-with-workspace-automations); automations stay hidden from delegated workspace administrators and regular members.
+- **Organizations & Teams:** Open **Settings → Organization** (or **Organizations & teams** in the workspace picker) to manage [organizations and teams](organizations.md). Solo and local use does not require them. Unscoped server administrators create or remove organizations and assign registered projects. Saving the first organization or workspace activates workspace project grants server-wide while the server-wide signed policy stays in effect. Organization owners update their organization's name and owners and manage its teams and workspaces.
+- **Inbox** counts decisions, unexpected stops and team requests that need your action in the selected workspace and project. Choose **Review request** to inspect the exact inputs and destination before accepting. Use **History** to check an earlier answer. Cases that need someone else's approval stay under **Waiting for an operator**. Choose **Getting started** for [local practice](../tutorial.md#practice-in-a-new-folder), an existing repository or a team connection. **Start run** checks prerequisites and keeps input drafts separate for each actor, workspace, project and workflow.
 - **Project switcher:** On multi-repository daemons, use the header selector to scope runs, workflows, settings, packs, merge queue, knowledge, and Health metrics to one project.
-- **Work → Runs:** Inspect active and past runs, follow live voice output, send steering messages, verify receipts, and read the event trail behind any decision.
+- **Work → Runs & Work items:** Inspect active and past runs, submit standalone or local-continuation requests (including declared operation inputs), open any work item's **History** drawer for revisions, linked runs, and delivery receipts, continue an existing request into a defined initiative, or run read-only **Diagnose request** before confirming any destination (diagnosis never starts a run automatically). Owning teams inspect requester-submitted operation inputs read-only in the **History** drawer and in the review dialog before choosing **Accept and run**.
+- **Work → Initiatives:** Define and validate multi-repository [initiatives](cluster-and-initiatives.md#published-operations-as-initiative-dag-stages) combining workflow and published operation stages, wire declared `${stages.<id>.outputs.<name>}` values into downstream inputs, start standalone or from an existing work item, and inspect stage deliveries and outputs.
 
 ## Start a run
 
@@ -22,7 +29,7 @@ Choose **Start run** and pick a workflow. The form holds the request and a text 
 - **Start run** is offered only when the last report found nothing to fix in what the form holds. Otherwise it stays in the Tab order, marked unavailable, and the line beside it says why; a screen reader announces that line each time it changes. When the daemon refuses a start, its report replaces the form's and focus moves to the first field it names, or stays on **Start run** when it names none.
 - While a start is in flight the form holds still until the daemon answers: its fields, choices, workflow and **Pause at every human gate** take nothing, it sends no check, and it stays open. A start form opened from another page meanwhile holds still the same way. The daemon answers once the run exists or the start is refused, not when the run ends: a started run opens its page while it runs, and the page follows it.
 - A `bool` input shows `true` and `false` side by side. With a default, that one starts chosen; with none, neither is, and one click answers either.
-- What you set stays while the app runs, apart for each project: closing the form, with **Escape** too, or switching workflow and back shows it again, a field you were still typing in included. The request is one text across workflows, and each workflow keeps its own inputs. A started run clears the request and the inputs of the workflow it started.
+- What you set stays while the app runs, apart for each workspace and project: closing the form, with **Escape** too, or switching workflow and back shows it again, a field you were still typing in included. The request is one text across workflows, and each workflow keeps its own inputs. A started run clears the request and the inputs of the workflow it started. When workspace run access is unavailable, the form withholds **Start run** and hides drafts until access is available.
 - A launch the organization's policy refuses shows the policy's fix and offers no provider check.
 
 ## Review changes in Decision Desk
@@ -35,6 +42,8 @@ Decision Desk places changed files and proof artifacts under **Places** on the l
 2. Write concrete revision feedback—for example, *“Cap backoff at 30 seconds and cover attempt 64 overflow.”*—and choose **Keep note**. Saving a note keeps the decision open.
 3. Inspect each option's destination before clicking (here, **Adjust** routes to `revise` while **Approve** continues to `ship`).
 4. Review the confirmation sheet and confirm. If another actor resolves or updates the decision while you read, reload to inspect the live revision.
+
+When a decision asks an owning team to authorize a published operation, **The change** and the confirmation sheet display the requester-submitted operation inputs read-only with control characters escaped.
 
 Use **Copy link** to share a deep link preserving `?place=` and `?lines=` (recipients still authenticate with their own permissions).
 
@@ -49,14 +58,14 @@ If you leave the start dialog to fix a prerequisite, choose **Recheck and contin
 1. Choose **Review failures** when a different run needs help. The alert leaves your current editor open.
 2. Check the project, workflow, step, attempts and exit code. If details are missing, refresh them before you confirm.
 3. **Retry step** uses the same base. **Stop run** ends this attempt. To check a new commit, stop the run, commit the fix and choose **Prepare correction**.
-4. Review the inputs and start the correction. When it finishes, choose **Verify receipt**. The original run keeps its history.
+4. Review the inputs and start the correction. The original workspace, project and workflow stay fixed even when you open the run from another project. A correction gets a new work item. If the repository or workspace changes, start a separate run. When the correction finishes, choose **Verify receipt**. **Work → Work items → History** links the correction to its source and shows delivery checks by commit.
 5. Choose **Back to my work** to return to the open review and its text selection.
 
 [Practice with a missing file](../tutorial.md#recover-from-a-failed-command)
 
 ## Compare periods in Health
 
-Select a project and a period. Health compares runs that start in adjacent periods of equal length. Each boundary belongs to the later period. Open **Inspect** to check the current runs. The delivery rate and median duration use finished runs. Cost per run includes all starts. A change in pricing basis, limited history or missing permissions can leave a comparison unavailable.
+Select a project and a period. Project metrics cover all accessible workspaces. Opening a project in the selected workspace keeps **Work** filtered to that workspace. Health compares runs that start in adjacent periods of equal length. Each boundary belongs to the later period. Open **Inspect** to check the current runs. The delivery rate and median duration use finished runs. Cost per run includes all starts. A change in pricing basis, limited history or missing permissions can leave a comparison unavailable.
 
 ## Failure and cap decisions
 
@@ -79,6 +88,8 @@ Each option's button carries the engine's label, such as **apply the new runner 
 To raise a stopped run's cap without a decision, choose **Grant cap…** on its row under **Work → Runs**. Pick any cap, and for a cap a node holds pick a node of the run or leave **the whole run**; the token budget is the run's alone, so it asks for no node. Type the amount in the cap's notation, such as `10m` or `20,000`. The engine's refusal shows under the field, and after a grant the page shows the engine's answer beside the run's short id, such as `granted node sort 10m more of wall time`, until you open the dialog again or leave the page.
 
 ## Edit a workflow in Studio
+
+Open a workflow from **Workspace → Projects** to inspect that project's copy. Within a workspace, the save menu offers destinations where you have run access. Readers can inspect the graph and YAML. If access changes during editing, your unsaved work stays in the tab.
 
 Choose **Studio** and open a workflow. Gray edges represent `after` ordering; royal-blue branches show revision routes to standby steps.
 

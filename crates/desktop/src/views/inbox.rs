@@ -7,7 +7,7 @@ use yunta_domain::event::{DecisionKind, RunStatus};
 use yunta_protocol::methods::Method;
 use yunta_protocol::views::RunView;
 
-use super::factory_views::{primary_btn, small_btn};
+use super::factory_views::{primary_btn, run_destination, small_btn};
 use crate::actions::PRIMARY_MOD_LABEL;
 use crate::connection::DaemonConnection;
 use crate::inbox::{attempt_summary, stop_summary, InboxTarget, ReceiptCheck};
@@ -71,10 +71,13 @@ pub fn render(
         "Nothing needs your action".to_string()
     };
     let local = !s.active_daemon.is_remote && !s.active_daemon.is_preview && cfg!(unix);
+    let has_workspaces = !s.workspace_picker.items.is_empty() || s.workspace_picker.can_manage;
     let access = s.connected_role.map_or_else(
         || "Checking access".into(),
         |role| {
-            let permission = if s.can_answer() {
+            let permission = if !s.workspace_picker.items.is_empty() {
+                "All accessible projects"
+            } else if s.can_answer() {
                 "Review and answer"
             } else if s.is_read_only() {
                 "Read only"
@@ -109,12 +112,16 @@ pub fn render(
                 .flex()
                 .flex_wrap()
                 .gap(t.space(Space::Sm))
-                .when(s.can_start_run(), |row| {
+                .when(s.can_open_start_form(), |row| {
                     let store = store.clone();
                     let connection = connection.clone();
                     row.child(primary_btn(
                         "inbox-new-run",
-                        "New run",
+                        if s.start_correction.is_some() {
+                            "Continue correction"
+                        } else {
+                            "New run"
+                        },
                         s.online(),
                         t,
                         move |_, _, cx| {
@@ -124,6 +131,25 @@ pub fn render(
                             });
                             connection.update(cx, |c, cx| {
                                 c.hydrate_factory_section(FactorySection::StartRun, cx)
+                            });
+                        },
+                    ))
+                })
+                .when(has_workspaces, |row| {
+                    let store = store.clone();
+                    let connection = connection.clone();
+                    row.child(small_btn(
+                        "inbox-workspaces",
+                        "Workspaces",
+                        s.online(),
+                        t,
+                        move |_, _, cx| {
+                            store.update(cx, |s, cx| {
+                                s.open_factory_tab(FactorySection::Workspaces);
+                                cx.notify();
+                            });
+                            connection.update(cx, |c, cx| {
+                                c.hydrate_factory_section(FactorySection::Workspaces, cx)
                             });
                         },
                     ))
@@ -207,8 +233,11 @@ pub fn render(
             continue;
         };
         let mut meta = vec![];
-        if let Some(project) = &run.project {
-            meta.push(project.clone());
+        if let Some(destination) = run_destination(run) {
+            meta.push(destination);
+        }
+        if let Some(original) = &run.corrects {
+            meta.push(format!("Corrects r/{}", original.short_id()));
         }
         meta.push(run.workflow.clone());
         meta.push(format!("r/{}", run.id.short_id()));
@@ -324,7 +353,9 @@ pub fn render(
                             })
                             .child(if index < count {
                                 "Needs you  ›"
-                            } else if matches!(target, InboxTarget::Decision(..)) {
+                            } else if matches!(target, InboxTarget::Decision(..))
+                                || (run.status == RunStatus::Stopped && !s.can_control_run(&run.id))
+                            {
                                 "View only  ›"
                             } else {
                                 "Open  ›"

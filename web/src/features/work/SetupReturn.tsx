@@ -2,7 +2,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { lazy, Suspense, useState } from "react";
 import { Button } from "../../components/ui";
 import type { RunView } from "../../protocol/generated";
-import { queryKeys } from "../../protocol/queries";
+import { queryKeys, runDestination } from "../../protocol/queries";
 import { requestFor, type StartDraft } from "./startRunForm";
 
 const StartRunDialog = lazy(async () => ({
@@ -16,13 +16,25 @@ export type SetupDraft = {
   correction: RunView | undefined;
   optional: Record<string, boolean>;
 };
-export function setupKey(actor: string | undefined, project: string | null | undefined) {
-  return ["pendingRunSetup", actor, project ?? null] as const;
+export function setupKey(
+  actor: string | undefined,
+  project: string | null | undefined,
+  workspace: string | null = null,
+) {
+  return ["pendingRunSetup", actor, workspace, project ?? null] as const;
 }
 
-export function SetupReturn({ actor, project }: { actor: string; project: string | null }) {
+export function SetupReturn({
+  actor,
+  project,
+  workspace = null,
+}: {
+  actor: string;
+  project: string | null;
+  workspace?: string | null;
+}) {
   const client = useQueryClient();
-  const key = setupKey(actor, project);
+  const key = setupKey(actor, project, workspace);
   const { data } = useQuery<SetupDraft | null>({
     queryKey: key,
     enabled: false,
@@ -32,9 +44,17 @@ export function SetupReturn({ actor, project }: { actor: string; project: string
   const [open, setOpen] = useState(false);
   if (!data) return null;
   const resume = () => {
+    const destination = data.correction
+      ? runDestination(data.correction)
+      : { activeProject: project, activeWorkspace: workspace };
     void client.invalidateQueries({
       queryKey: queryKeys.preflight(
-        requestFor(data.draft, data.workflow, data.correction?.project ?? project),
+        requestFor(
+          data.draft,
+          data.workflow,
+          destination.activeProject,
+          destination.activeWorkspace,
+        ),
       ),
       refetchType: "none",
     });

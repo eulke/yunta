@@ -14,16 +14,16 @@ import { Button } from "../../components/ui";
 import { useDecisionDraft } from "../../lib/drafts";
 import { formatRelativeExpiry, formatStopReason, shortRunId } from "../../lib/format";
 import { useActiveProject } from "../../lib/project";
-import { hasMinimumRole } from "../../protocol/client";
-import type { RunView } from "../../protocol/generated";
-import {
-  useMaintenanceState,
-  useOptionalRealtimeConnectionState,
-  useRuns,
-} from "../../protocol/queries";
+import type { RunView, WorkItem } from "../../protocol/generated";
+import { useMaintenanceState, useOptionalRealtimeConnectionState } from "../../protocol/queries";
 import { GettingStarted } from "./GettingStarted";
-import { caseTitle, type InboxCase, inboxFor } from "./inbox";
+import { caseTitle, type InboxCase } from "./inbox";
 
+import { useInbox } from "./useInbox";
+
+const WorkItemList = lazy(async () => ({
+  default: (await import("../work/WorkItems")).WorkItemList,
+}));
 const StartRunDialog = lazy(async () => ({
   default: (await import("../work/StartRunDialog")).StartRunDialog,
 }));
@@ -98,7 +98,12 @@ function CaseList({
                 )}
                 <div className="min-w-0 space-y-1.5 [overflow-wrap:anywhere]">
                   <p className="flex flex-wrap gap-x-2 text-caption text-ink-muted">
-                    <span>{run.project}</span>
+                    <span>
+                      {[run.target?.workspace, run.target?.project_id ?? run.project]
+                        .filter(Boolean)
+                        .join(" / ")}
+                    </span>
+                    {run.target?.work_item ? <span>Work item {run.target.work_item}</span> : null}
                     <span>{run.workflow}</span>
                     <Link
                       to="/runs/$runId"
@@ -202,7 +207,10 @@ function RunList({
               <div className="min-w-0 flex-1 [overflow-wrap:anywhere]">
                 <p className="text-ink-primary">{run.request?.trim() || run.workflow}</p>
                 <p className="text-caption text-ink-muted">
-                  {run.project} · {shortRunId(run.id)} ·{" "}
+                  {[run.target?.workspace, run.target?.project_id ?? run.project]
+                    .filter(Boolean)
+                    .join(" / ")}{" "}
+                  · {shortRunId(run.id)} ·{" "}
                   {formatStopReason(run.stop_reason) ??
                     run.outcome?.replaceAll("_", " ") ??
                     run.status}
@@ -219,34 +227,53 @@ function RunList({
 }
 
 export function InboxPage() {
+  const { initQuery } = useMaintenanceState();
+  const { activeWorkspace, activeProject } = useActiveProject();
+  return (
+    <ScopedInbox key={JSON.stringify([initQuery.data?.actor_id, activeWorkspace, activeProject])} />
+  );
+}
+
+function ScopedInbox() {
   const { initQuery, maintenanceReason, workspaceReady } = useMaintenanceState();
-  const { activeProject } = useActiveProject();
-  const runs = useRuns(true, workspaceReady, activeProject);
+  const {
+    access,
+    unavailable,
+    runs,
+    data,
+    mayRun,
+    count,
+    requests,
+    requestQuery,
+    actionable,
+    observing,
+    paused,
+    running,
+    receipts,
+  } = useInbox(workspaceReady, true);
   const connection = useOptionalRealtimeConnectionState();
   const [reviewing, setReviewing] = useState<InboxCase | null>(null);
   const [start, setStart] = useState(false);
+  const [response, setResponse] = useState<WorkItem | null>(null);
   const [guide, setGuide] = useState(false);
-  const role = initQuery.data?.role;
-  const mayRun = hasMinimumRole(role, "runner") && workspaceReady;
-  const data = runs.data?.items ?? [];
-  const { actionable, observing, paused, running, receipts } = inboxFor(data, role);
-  const ready = !maintenanceReason && !!runs.data;
+  const ready = workspaceReady && !unavailable && !!runs.data;
+  const hasWork = data.length > 0 || requests.length > 0;
   return (
     <main className="mx-auto w-full max-w-4xl px-4 py-6 md:px-9 md:py-9">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h1 className="text-title1 text-ink-primary">Inbox</h1>
-          {ready && !runs.isError ? (
+          {ready && !runs.isError && !requestQuery?.isError && !requestQuery?.isLoading ? (
             <p role="status" className="mt-1 text-body text-ink-muted">
-              {actionable.length
-                ? `${actionable.length} ${actionable.length === 1 ? "case needs" : "cases need"} your attention`
+              {count
+                ? `${count} ${count === 1 ? "case needs" : "cases need"} your attention`
                 : "Nothing needs your action"}
               {paused.length ? ` · ${paused.length} stopped` : ""}
             </p>
           ) : null}
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          {data.length ? (
+          {hasWork ? (
             <Button variant="ghost" onClick={() => setGuide(!guide)} aria-expanded={guide}>
               Getting started
             </Button>
@@ -261,13 +288,31 @@ export function InboxPage() {
       </div>
       {maintenanceReason ? (
         <MaintenanceNotice reason={maintenanceReason} />
-      ) : runs.isLoading ? (
+      ) : runs.isLoading || access.isLoading ? (
         <LoadingSkeleton rows={3} label="Loading Inbox" />
       ) : null}
-      {runs.isError ? <ErrorBanner error={runs.error} onRetry={() => void runs.refetch()} /> : null}
+      {requestQuery?.isError ? (
+        <ErrorBanner error={requestQuery.error} onRetry={() => void requestQuery.refetch()} />
+      ) : null}
+      {runs.isError && !unavailable ? (
+        <ErrorBanner error={runs.error} onRetry={() => void runs.refetch()} />
+      ) : null}
       {ready ? (
         <>
-          {!data.length || guide ? (
+          {access.activeWorkspace && !mayRun ? (
+            <p className="mt-4 text-label text-ink-muted">
+              Read-only access to {access.activeWorkspace} / {access.activeProject}.{" "}
+              <Link className="text-tone-accent-fg underline" to="/workspace">
+                Check project access
+              </Link>
+            </p>
+          ) : null}
+          {(!hasWork &&
+            !requestQuery?.isLoading &&
+            !requestQuery?.isError &&
+            !runs.isError &&
+            !access.activeWorkspace) ||
+          guide ? (
             <GettingStarted canRun={mayRun} start={() => setStart(true)} />
           ) : null}
           <CaseList
@@ -276,6 +321,44 @@ export function InboxPage() {
             items={actionable}
             review={setReviewing}
           />
+          {response ? (
+            <p role="status" className="mt-4 flex flex-wrap items-center gap-2 text-label">
+              {response.run_id ? (
+                <>
+                  Request started{" "}
+                  <Link
+                    to="/runs/$runId"
+                    params={{ runId: response.run_id }}
+                    className={actionClass}
+                  >
+                    Run {shortRunId(response.run_id)} →
+                  </Link>
+                </>
+              ) : response.status === "declined" ? (
+                "Request declined"
+              ) : (
+                `Project selected · ${response.project}`
+              )}
+              <Button variant="ghost" size="sm" onClick={() => setResponse(null)}>
+                Dismiss
+              </Button>
+            </p>
+          ) : null}
+          {requests.length ? (
+            <section className="mt-8 space-y-3" aria-label="Team requests">
+              <h2 className="text-title3 text-ink-primary">
+                Team requests <span className="text-ink-muted tabular-nums">{requests.length}</span>
+              </h2>
+              <Suspense fallback={<LoadingSkeleton rows={1} label="Loading requests" />}>
+                <WorkItemList
+                  onRespond={setResponse}
+                  items={requests}
+                  canSubmitWork={mayRun}
+                  activeWorkspace={access.activeWorkspace}
+                />
+              </Suspense>
+            </section>
+          ) : null}
           <CaseList
             actorId={initQuery.data?.actor_id}
             title="Waiting for an operator"
@@ -302,7 +385,7 @@ export function InboxPage() {
             cases={actionable.filter((c) => c.decision?.kind === "failure")}
             choose={setReviewing}
             close={() => setReviewing(null)}
-            live={workspaceReady && connection === "connected" && !runs.isError}
+            live={ready && connection === "connected" && !runs.isError}
           />
         </Suspense>
       ) : null}

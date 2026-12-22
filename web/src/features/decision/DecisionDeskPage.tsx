@@ -1,6 +1,6 @@
 import { Link, useNavigate } from "@tanstack/react-router";
 import { ArrowLeft, Check, Copy, PanelLeftClose, PanelLeftOpen } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { CodeDiffViewer } from "../../components/CodeDiffViewer";
 import { ErrorBanner, LoadingSkeleton, MaintenanceNotice } from "../../components/StateNotice";
 import { Button, EvidenceDrawer, TonePill } from "../../components/ui";
@@ -27,6 +27,7 @@ import {
   useRun,
   useRunEvents,
   useRunTopicSubscription,
+  useWorkspaceAccess,
 } from "../../protocol/queries";
 import { failureDetail } from "../inbox/inbox";
 import { DecisionBar } from "./DecisionBar";
@@ -107,7 +108,10 @@ export function DecisionDeskPage({
   useRunTopicSubscription(workspaceReady ? runId : undefined, false, runQuery.data?.revision);
 
   const actorId = initQuery.data?.actor_id;
+  const access = useWorkspaceAccess(workspaceReady, { run: runQuery.data });
   const canApprove =
+    !!runQuery.data &&
+    access.canApproveActiveProject &&
     hasMinimumRole(initQuery.data?.role, "approver") &&
     runQuery.data?.decisions.find((item) => item.id === decisionId)?.can_resolve !== false;
   const signingIssue =
@@ -213,13 +217,14 @@ export function DecisionDeskPage({
   ]);
 
   const focused = useRef("");
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (confirmOpen) {
       focused.current = "";
       return;
     }
     if (
       !saved ||
+      !canApprove ||
       focused.current === draft.key ||
       !decision?.open ||
       !saved.selection ||
@@ -233,7 +238,7 @@ export function DecisionDeskPage({
     const { start, end, direction } = saved.selection;
     field.focus({ preventScroll: true });
     field.setSelectionRange(start, end, direction);
-  }, [activePlaceId, decision?.open, draft.key, confirmOpen, saved, selectedRange]);
+  }, [activePlaceId, canApprove, decision?.open, draft.key, confirmOpen, saved, selectedRange]);
 
   // Reset reading scroll whenever the active place changes unless an explicit line range is targeted.
   const hasExplicitRangeRef = useRef(Boolean(search.lines));
@@ -616,11 +621,16 @@ export function DecisionDeskPage({
               <span className="font-mono">{shortRunId(runId)}</span>
             </Link>
             <span className="text-caption text-ink-muted">·</span>
+            {run?.target?.workspace ? (
+              <span className="break-all text-caption text-ink-muted">
+                {run.target.workspace} / {run.target.project_id}
+              </span>
+            ) : null}
             <span className="text-label text-ink-primary">{run?.workflow ?? "workflow"}</span>
             <span className="text-caption text-ink-muted">·</span>
             <span className="font-mono text-caption text-ink-muted">{decision.node}</span>
             <TonePill tone={decision.open ? "warning" : "success"}>
-              {decision.open ? "Needs you" : "Resolved"}
+              {decision.open ? (canApprove ? "Needs you" : "Waiting for an approver") : "Resolved"}
             </TonePill>
             {decision.previous_round ? <TonePill tone="info">Round 2+</TonePill> : null}
           </div>

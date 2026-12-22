@@ -8,10 +8,10 @@ import type { RunView } from "../../protocol/generated";
 import {
   useDecision,
   useDecisionMutations,
-  useInitialize,
   useRun,
   useRunTopicSubscription,
   useRunVerify,
+  useWorkspaceAccess,
 } from "../../protocol/queries";
 import { caseTitle, failureDetail, type InboxCase, recoveryEffect } from "./inbox";
 
@@ -52,13 +52,14 @@ function Incident({ item, live, close, choose, cases }: Parameters<typeof CaseDi
   const decision = useDecision({ run_id: id, decision_id: open?.id ?? "" }, !!open);
   const { resolveDecision } = useDecisionMutations();
   const verification = useRunVerify(id, verify && !!run.receipt);
-  const role = useInitialize().data?.role;
+  const { role, canApproveActiveProject, canStart } = useWorkspaceAccess(true, { run });
+  const eligible =
+    canApproveActiveProject && hasMinimumRole(role, "approver") && open?.can_resolve !== false;
   const busy = resolveDecision.isPending;
   const stale = pending && (pending.revision !== run.revision || pending.id !== open?.id);
   const allowed =
-    open?.can_resolve !== false &&
+    eligible &&
     live &&
-    hasMinimumRole(role, "approver") &&
     !!current.data &&
     !current.isError &&
     !decision.isError &&
@@ -113,7 +114,14 @@ function Incident({ item, live, close, choose, cases }: Parameters<typeof CaseDi
               ? "Review a failed step"
               : "Run update"
       }
-      description={[run.project, run.workflow, shortRunId(id)].filter(Boolean).join(" · ")}
+      description={[
+        run.target?.workspace,
+        run.target?.project_id ?? run.project,
+        run.workflow,
+        shortRunId(id),
+      ]
+        .filter(Boolean)
+        .join(" · ")}
       footer={
         <>
           <Button variant="secondary" disabled={busy} onClick={close}>
@@ -151,7 +159,7 @@ function Incident({ item, live, close, choose, cases }: Parameters<typeof CaseDi
             {decision.isError ? (
               <ErrorBanner error={decision.error} onRetry={() => void decision.refetch()} />
             ) : null}
-            {open.can_resolve === false ? (
+            {!eligible ? (
               <p role="status">An eligible approver must decide. You can still inspect the run.</p>
             ) : null}
             {decision.data ? <p>{decision.data.question}</p> : null}
@@ -203,7 +211,7 @@ function Incident({ item, live, close, choose, cases }: Parameters<typeof CaseDi
         ) : run.status === "stopped" ? (
           <>
             <p>{formatStopReason(run.stop_reason)}. Open the run to inspect recovery options.</p>
-            {hasMinimumRole(role, "runner") ? (
+            {canStart && hasMinimumRole(role, "runner") ? (
               <Button disabled={!live || current.isError} onClick={() => setCorrection(true)}>
                 Prepare correction
               </Button>

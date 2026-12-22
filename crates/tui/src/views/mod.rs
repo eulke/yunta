@@ -17,8 +17,11 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::{Frame, Terminal};
 use surco_term::render_graph;
 use surco_tokens::Tone;
-use yunta_protocol::views::WorkflowGraphView;
-use yunta_render::views::workflow_graph_to_spec;
+use yunta_protocol::views::{RunTargetView, WorkflowGraphView};
+use yunta_render::views::{
+    run_delivery_conditions_label, run_protected_label, run_read_context_label, run_scope_label,
+    run_target_label, workflow_graph_to_spec,
+};
 
 use crate::geometry::{display_width, hard_wrap_tokens, pad_to_width, truncate_to_width};
 use crate::plan_review_state::{MIN_FULL_COLS, MIN_FULL_ROWS};
@@ -27,9 +30,40 @@ use crate::theme::TuiTheme;
 
 pub(crate) use palette::keymap_max_scroll;
 
+fn compact_target(target: &RunTargetView) -> String {
+    match &target.workspace {
+        Some(ws) => format!("{ws}/{}", target.project_id),
+        None => target.project_id.clone(),
+    }
+}
+
 /// Narrowest width of the floating `Space` which-key overlay box, so short menus keep one
 /// steady shape; the box widens to its longest entry.
 const WHICH_KEY_WIDTH: u16 = 34;
+
+fn target_lines(target: &RunTargetView, width: usize, theme: &TuiTheme) -> Vec<Line<'static>> {
+    let mut rows = vec![(run_target_label(target), theme.tone(Tone::Accent))];
+    if let Some(read_ctx) = run_read_context_label(target) {
+        rows.push((format!("Read context: {read_ctx}"), theme.muted()));
+    }
+    rows.push((
+        format!("Write scope: {}", run_scope_label(target)),
+        theme.body(),
+    ));
+    if let Some(protected) = run_protected_label(target) {
+        rows.push((format!("Protected: {protected}"), theme.muted()));
+    }
+    if let Some(delivery) = run_delivery_conditions_label(target) {
+        rows.push((format!("Delivery: {delivery}"), theme.muted()));
+    }
+    let mut lines = Vec::new();
+    for (text, style) in rows {
+        for chunk in hard_wrap_tokens(&text, width) {
+            lines.push(Line::from(Span::styled(chunk, style)));
+        }
+    }
+    lines
+}
 
 /// Renders the entire active screen, overlays, and pinned status chrome into `frame`.
 pub fn render_frame(frame: &mut Frame<'_>, app: &mut TuiApp, theme: &TuiTheme) {

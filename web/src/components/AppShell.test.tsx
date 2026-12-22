@@ -11,6 +11,7 @@ import {
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DecisionDeskPage } from "../features/decision/DecisionDeskPage";
+import { InboxPage } from "../features/inbox/InboxPage";
 import { KnowledgePage } from "../features/knowledge/KnowledgePage";
 import { RunDetailPage } from "../features/runs/RunDetailPage";
 import { InitiativesTab } from "../features/work/InitiativesTab";
@@ -43,9 +44,10 @@ afterEach(() => {
   cleanup();
   vi.useRealTimers();
   vi.restoreAllMocks();
+  window.localStorage.clear();
 });
 
-function renderAppShell(queryClient: QueryClient, initialPath = "/inbox") {
+function renderAppShell(queryClient: QueryClient, initialPath = "/inbox", inbox = false) {
   (globalThis as unknown as { WebSocket: typeof IdleMockWebSocket }).WebSocket = IdleMockWebSocket;
 
   const rootRoute = createRootRoute({
@@ -58,7 +60,7 @@ function renderAppShell(queryClient: QueryClient, initialPath = "/inbox") {
   const inboxRoute = createRoute({
     getParentRoute: () => rootRoute,
     path: "/inbox",
-    component: () => <div>Inbox workspace body</div>,
+    component: () => (inbox ? <InboxPage /> : <div>Inbox workspace body</div>),
   });
   const daemonRoute = createRoute({
     getParentRoute: () => rootRoute,
@@ -367,5 +369,203 @@ describe("AppShell maintenance gating and auth retry", () => {
       expect(callSpy).toHaveBeenCalledWith("run.list", { all: false, project: "payments-api" });
     });
     window.localStorage.removeItem("yunta.web.activeProject");
+  });
+
+  it("keeps shared projects scoped, counts only actionable work and reacts to a grant change", async () => {
+    window.localStorage.setItem(
+      "yunta.web.workspaceProject",
+      JSON.stringify({ activeWorkspace: "shop", activeProject: "api" }),
+    );
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue({ ...ADMIN_INIT, role: "approver" });
+    let readOnly = false;
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "workspace.list")
+        return {
+          can_manage: false,
+          items: [
+            {
+              id: "shop",
+              name: "Shop",
+              projects: ["api"],
+              project_access: { api: readOnly ? "read" : "approve" },
+              members: [],
+            },
+          ],
+        } as never;
+      if (method === "project.list") return { items: [] } as never;
+      if (method === "run.list")
+        return {
+          items: ["shop", "other"].map((workspace) => ({
+            id: workspace,
+            project: "api",
+            target: { project_id: "api", workspace },
+            revision: 1,
+            workflow: "ship",
+            status: "waiting",
+            request: `Review ${workspace}`,
+            decisions: [
+              { id: "gate", open: true, node: "release", kind: "gate", can_resolve: true },
+            ],
+            findings: [],
+          })),
+        } as never;
+      if (method === "work.list")
+        return {
+          items: [
+            {
+              id: "pending",
+              workspace: "shop",
+              project: "api",
+              actor: "bob",
+              request: "Ship this change",
+              status: "requested",
+              workflow: "ship",
+              can_respond: !readOnly,
+            },
+            {
+              id: "another",
+              workspace: "shop",
+              project: "api",
+              actor: "bob",
+              request: "Someone else's task",
+              status: "requested",
+              workflow: "ship",
+              can_respond: false,
+            },
+            {
+              id: "other-project",
+              workspace: "shop",
+              project: "docs",
+              actor: "bob",
+              request: "Unrelated request",
+              status: "ready",
+              workflow: "ship",
+              can_respond: true,
+            },
+          ],
+        } as never;
+      return { items: [] } as never;
+    });
+    renderAppShell(queryClient, "/inbox", true);
+    expect(await screen.findByText("Review shop")).toBeTruthy();
+    expect(screen.queryByText("Review other")).toBeNull();
+    expect(await screen.findByText("Ship this change")).toBeTruthy();
+    expect(screen.queryByText("Someone else's task")).toBeNull();
+    expect(screen.queryByText("Unrelated request")).toBeNull();
+    expect(screen.getByText("2 cases need your attention")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Start run" })).toBeTruthy();
+    readOnly = true;
+    await act(async () => {
+      await queryClient.invalidateQueries();
+    });
+    expect(await screen.findByText("Waiting for an operator", { exact: false })).toBeTruthy();
+    expect(screen.queryByText("Ship this change")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Start run" })).toBeNull();
+    expect(screen.queryByText("Review other")).toBeNull();
+  });
+
+  it("keeps the workspace and project together across reloads and handles lost access without switching targets", async () => {
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(ADMIN_INIT);
+    let authorized = true;
+    const list = vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "project.list")
+        return { items: ["api=/repos/api", "tools=/repos/tools"] } as never;
+      if (method === "workspace.list")
+        return {
+          can_manage: false,
+          items: authorized
+            ? [
+                {
+                  id: "payments",
+                  name: "Payments",
+                  projects: ["api"],
+                  members: [{ subject: "alice", access: "read", project: "api" }],
+                },
+              ]
+            : [],
+        } as never;
+      if (method === "workspace.workflows") return { workspace: "payments", items: [] } as never;
+      if (method === "run.list") return { items: [] } as never;
+      return {} as never;
+    });
+    renderAppShell(new QueryClient());
+    fireEvent.click(await screen.findByRole("button", { name: "Workspaces" }));
+    const open = await screen.findByRole("button", { name: "Open api in Payments" });
+    expect(screen.queryByRole("button", { name: "New workspace" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Edit Payments" })).toBeNull();
+    expect(screen.getByText("read")).toBeTruthy();
+    fireEvent.click(open);
+    const project = await screen.findByLabelText<HTMLSelectElement>("Active project");
+    expect(Array.from(project.options, (option) => option.value)).toEqual(["api"]);
+    await waitFor(() =>
+      expect(list).toHaveBeenCalledWith("run.list", { all: false, project: "api" }),
+    );
+    cleanup();
+    renderAppShell(new QueryClient());
+    expect(await screen.findByRole("button", { name: "Workspaces, active Payments" })).toBeTruthy();
+    expect(screen.getByLabelText<HTMLSelectElement>("Active project").value).toBe("api");
+    cleanup();
+    authorized = false;
+    list.mockClear();
+    renderAppShell(new QueryClient());
+    expect(await screen.findByText(/selected workspace or project is unavailable/i)).toBeTruthy();
+    expect(screen.getByLabelText<HTMLSelectElement>("Active project").disabled).toBe(true);
+    expect(list).not.toHaveBeenCalledWith("run.list", expect.anything());
+    fireEvent.click(screen.getByRole("button", { name: "Choose a workspace" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Leave workspace" }));
+    await waitFor(() => expect(list).toHaveBeenCalledWith("run.list", { all: false }));
+  });
+
+  it("starts multi-project initiatives within the active workspace", async () => {
+    window.localStorage.setItem(
+      "yunta.web.workspaceProject",
+      JSON.stringify({ activeWorkspace: "shop", activeProject: "api" }),
+    );
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(ADMIN_INIT);
+    const call = vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "workspace.list")
+        return {
+          can_manage: true,
+          items: [
+            {
+              id: "shop",
+              name: "Shop",
+              projects: ["api"],
+              can_manage: true,
+              can_configure: true,
+              project_access: { api: "approve" },
+            },
+          ],
+        } as never;
+      if (method === "initiative.list")
+        return {
+          initiatives: [
+            {
+              id: "checkout",
+              state: "defined",
+              description: "Update checkout",
+              updated_at_ms: 1,
+              stages: [],
+            },
+          ],
+        } as never;
+      if (method === "initiative.start") return {} as never;
+      throw new Error(`Unexpected ${method}`);
+    });
+    render(
+      <ActiveProjectProvider>
+        <QueryClientProvider client={new QueryClient()}>
+          <InitiativesTab />
+        </QueryClientProvider>
+      </ActiveProjectProvider>,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Start" }));
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith("initiative.start", { id: "checkout", workspace: "shop" }),
+    );
   });
 });

@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { expect, test } from "@playwright/test";
 import {
+  buildIsolatedEnv,
   type DaemonHandle,
   initGitRepo,
   makeShortTmpDir,
@@ -19,6 +20,110 @@ function commitAll(repoDir: string, message: string): void {
 }
 
 test.describe("Guided Onboarding & Maintenance Migrations", () => {
+  test("creates a workspace across registered projects and starts the selected repository after reload", async ({
+    page,
+  }) => {
+    test.skip(
+      !fs.existsSync(YUNTA_BIN) || !fs.existsSync(path.join(WEB_DIST, "index.html")),
+      "Requires compiled yunta binary and built target/web-dist bundle",
+    );
+    const root = makeShortTmpDir("yunta-scope-");
+    const repoDir = path.join(root, "primary");
+    const options = {
+      repoDir,
+      homeDir: path.join(root, "home"),
+      sockPath: path.join(root, "s.sock"),
+      logPath: path.join(root, "daemon.log"),
+    };
+    let daemon: DaemonHandle | null = null;
+    try {
+      for (const repo of ["primary", "api", "frontend"]) {
+        const cwd = path.join(root, repo);
+        initGitRepo(cwd);
+        fs.mkdirSync(path.join(cwd, ".yunta/workflows"), { recursive: true });
+        fs.writeFileSync(path.join(cwd, ".yunta/config.yaml"), "project:\n  base: main\n");
+        fs.writeFileSync(
+          path.join(cwd, ".yunta/workflows/review.yaml"),
+          [
+            "version: 1",
+            "description: Review this project",
+            "defaults:",
+            '  on_failure: { "*": ask }',
+            "nodes:",
+            "  review:",
+            "    kind: gate",
+            "    ask: always",
+            "    options:",
+            "      - { id: ok, label: Approve }",
+            "",
+          ].join("\n"),
+        );
+        commitAll(cwd, "add review workflow");
+      }
+      daemon = (await startLocalDaemon(options)).handle;
+      for (const project of ["api", "frontend"]) {
+        execFileSync(
+          YUNTA_BIN,
+          ["--socket", daemon.sockPath, "project", "add", project, path.join(root, project)],
+          {
+            cwd: repoDir,
+            env: buildIsolatedEnv(daemon),
+            stdio: "pipe",
+          },
+        );
+      }
+      const errors: string[] = [];
+      page.on("pageerror", (error) => errors.push(error.message));
+      await page.goto(mintLocalOpenUrl(daemon));
+      await page.getByRole("button", { name: "Workspaces", exact: true }).click();
+      await page.getByRole("button", { name: "New workspace" }).click();
+      const editor = page.getByRole("dialog", { name: "New workspace" });
+      await editor.getByLabel("Name", { exact: true }).fill("Shop");
+      await editor.getByRole("checkbox", { name: "api" }).check();
+      await editor.getByRole("checkbox", { name: "frontend" }).check();
+      await editor.getByRole("button", { name: "Create workspace" }).click();
+      await page.getByRole("button", { name: "Open api in Shop" }).click();
+      const project = page.getByLabel("Active project");
+      await expect(project).toHaveValue("api");
+      await expect(project.locator("option")).toHaveText(["api", "frontend"]);
+      await project.selectOption("frontend");
+      await page.reload();
+      await expect(page.getByRole("button", { name: "Workspaces, active Shop" })).toBeVisible();
+      await expect(project).toHaveValue("frontend");
+      await page.getByRole("link", { name: "Work", exact: true }).click();
+      await page.getByRole("tab", { name: "Work items" }).click();
+      await page.getByRole("button", { name: "New work item" }).click();
+      const request = page.getByRole("dialog", { name: "New work item" });
+      await request.getByLabel("Target project").selectOption("");
+      await request.getByLabel("Local workflow").fill("review");
+      await request.getByLabel("Request", { exact: true }).fill("Review cart changes");
+      await request.getByRole("button", { name: "Submit request" }).click();
+      await expect(page.getByRole("button", { name: "Select api" })).toBeVisible();
+      await page.getByRole("button", { name: "Select frontend" }).click();
+      await page.getByRole("button", { name: "Review and start" }).click();
+      const itemReview = page.getByRole("dialog", { name: "Review work item" });
+      await expect(itemReview.getByText("frontend", { exact: true })).toBeVisible();
+      await itemReview.getByRole("button", { name: "Cancel" }).click();
+      await page.getByRole("tab", { name: "Runs", exact: true }).click();
+      await page.getByRole("button", { name: "Start run" }).click();
+      const review = page.getByRole("dialog", { name: "Start a run" });
+      await expect(review.getByText("frontend", { exact: true })).toBeVisible();
+      await expect(review.getByText("shop", { exact: true })).toBeVisible();
+      await expect(review.getByText(/Writable paths/)).toBeVisible();
+      await review.getByRole("button", { name: "Start run" }).click();
+      await expect(page).toHaveURL(/\/runs\/[0-9A-Z]+/, { timeout: 15_000 });
+      await expect(page.getByRole("main").getByText("frontend", { exact: true })).toBeVisible();
+      await expect(page.getByRole("main").getByText("shop", { exact: true })).toBeVisible();
+      expect(
+        await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth),
+      ).toBeLessThanOrEqual(1);
+      expect(errors).toEqual([]);
+    } finally {
+      await stopLocalDaemon(daemon);
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   test("initializes an uninitialized repository inline from Start Run with zero hardcoded models and starts a run", async ({
     page,
   }) => {

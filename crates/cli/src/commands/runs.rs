@@ -139,7 +139,30 @@ pub(super) async fn handle_run(ctx: &CommandCtx<'_>, args: RunArgs) -> CliOutput
         .collect();
     let ask_always = matches!(args.ask, Some(AskArg::Always));
 
+    let mut project = args.project;
+    let mut workspace = args.workspace;
+    if let Some(original) = args.corrects.as_ref().filter(|_| workspace.is_none()) {
+        let value = match ctx
+            .invoke(Method::RunGet, json!({"run_id": original}))
+            .await
+        {
+            Ok(value) => value,
+            Err(err) => return ctx.render_error(&err),
+        };
+        let Some(source) =
+            run_from_result(Method::RunGet, &value).filter(|run| &run.id == original)
+        else {
+            return ctx.render_error(&ProtocolError::internal(
+                "Cannot identify the stopped run. Inspect it with yunta status before correcting it.",
+            ));
+        };
+        project = project.or(source.project);
+        workspace = source.target.and_then(|target| target.workspace);
+    }
+
     let mut req = json!({
+        "workspace": workspace,
+        "project": project,
         "workflow": args.workflow,
         "request": args.request,
         "inputs": inputs,
@@ -917,6 +940,15 @@ async fn describe_decision(ctx: &CommandCtx<'_>, method: Method, value: Value) -
         .await
         .ok()
         .and_then(|v| serde_json::from_value::<RunView>(v).ok());
+    if let Some(target) = snapshot.as_ref().and_then(|run| {
+        run.target
+            .as_ref()
+            .map(yunta_render::views::run_target_label)
+            .or_else(|| run.project.clone())
+    }) {
+        out.stdout
+            .insert_str(0, &format!("Target {}\n", target.escape_debug()));
+    }
     let summary = snapshot
         .as_ref()
         .and_then(|run| run.decisions.iter().find(|d| d.id == decision.id));
@@ -946,9 +978,10 @@ async fn describe_decision(ctx: &CommandCtx<'_>, method: Method, value: Value) -
                 attempt.node,
                 attempt.kind.as_str()
             ));
+        } else {
+            out.stdout
+                .push_str("Details unavailable. Inspect the step before choosing.\n");
         }
-        out.stdout
-            .push_str("Details unavailable. Inspect the step before choosing.\n");
         if may_answer && offered("retry") {
             out.stdout.push_str("Retry repeats the step on the same commit. To use a fix, commit it and start a new run.\n");
         }
@@ -965,6 +998,10 @@ async fn describe_decision(ctx: &CommandCtx<'_>, method: Method, value: Value) -
             ));
         }
     } else {
+        if decision.open && summary.is_some_and(|d| d.open) {
+            out.stdout
+                .push_str("Read only. Ask an authorized approver to review this decision.\n");
+        }
         out.stdout
             .push_str(&format!("Inspect the run with yunta status {id}\n"));
     }
@@ -1469,6 +1506,7 @@ mod tests {
             previous_round: None,
             resolved_option: None,
             resolved_text: None,
+            operation_inputs: BTreeMap::new(),
             launch_issues: Vec::new(),
             config_drift: None,
         }

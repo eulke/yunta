@@ -12,7 +12,7 @@ When stdout or stdin is redirected, `--json`, `--tsv`, or `--no-tui` is supplied
 
 | Where you are | What to do |
 | --- | --- |
-| Inbox | Use `j` and `k` to select a case. Type `/` to filter by project, run, step or decision. Press `Enter` to inspect the selected case, `m` for its run map or `v` on a receipt to verify it. |
+| Inbox | Use `j` and `k` to select a case. Type `/` to filter by workspace, project, repository, work item, run, step, or decision. Combine terms with spaces. Press `Enter` to inspect the selected case, `m` for its run map or `v` on a receipt to verify it. |
 | Start | Choose a workflow with `j` and `k`, then move between fields with `Tab` (or `j`/`k`). Press `i` to edit a text field and `Enter` or `Esc` to leave it. On a `bool` or `enum` input, `Left` and `Right` pick a choice and `Space` moves to the next one. Press `Enter` to start once the hints offer `Enter start`. |
 | Work | Press `1` for runs, `2` for the queue or `6` for initiatives. Use `/` to filter runs and `Enter` to inspect one. |
 | Run detail | Press `1` for the map, `2` for live output, `3` for the receipt or `4` for events. Press `d` to decide. Use `Esc` to return to the list. |
@@ -23,7 +23,7 @@ From the runs list, press `t` for the Inbox. Use `3` for packs, `4` for Health a
 
 If a step fails, open **Failure review** to see the attempts and any recorded exit status. Retry repeats the step on the same commit. Stop keeps the history. On the map, `x` asks to stop an active run and `u` asks to resume a stopped run. Press `Enter` to confirm or `Esc` to cancel.
 
-To use a committed fix, open the stopped run in the same project and press `C`. The form keeps the original workflow and request. Review the new base, choose any inputs and gate settings, then press `Enter` to start a separate run. Press `Esc` to return without launching. From a shell, use `yunta run <workflow> --corrects <stopped-run-id>`.
+To use a committed fix, open the stopped run in the same project and press `C`. The form keeps the original workflow, request, project, and workspace. Check the destination and write scope. Review the new base, choose any inputs and gate settings, then press `Enter` to start a separate run. Press `Esc` to return without launching. From a shell, use `yunta run <workflow> --corrects <stopped-run-id>`. The command looks up the original project and workspace. A workspace correction gets a new work item.
 
 The same key can do different things on another screen. Press `?` for the active shortcuts.
 
@@ -48,6 +48,8 @@ For a blocked start (including an unreachable provider gateway, which offers `[P
 - Pressing `Ctrl+Z` on POSIX terminals suspends the TUI cleanly (`SIGTSTP`), restores normal shell mode, and re-enters raw mode and alternate screen on `fg` (`SIGCONT`).
 
 ## Leaving inline notes and confirming decisions
+
+Check the destination in the review header. If the decision includes **Operation inputs**, inspect each quoted value before you approve. For a **Read only** decision, ask an authorized approver to review it.
 
 Press `n` in Plan Review to start a note.
 

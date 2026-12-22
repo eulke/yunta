@@ -5,11 +5,13 @@
 //! semantics.
 
 mod ops;
+mod organizations;
 mod platform;
 #[cfg(unix)]
 mod practice;
 #[cfg(unix)]
 pub use self::practice::prepare_practice;
+mod routing;
 mod runs;
 #[cfg(test)]
 mod tests;
@@ -405,6 +407,12 @@ pub const fn cli_command_for_method(method: Method) -> Option<&'static str> {
         Method::ProjectAdd => Some("project add"),
         Method::ProjectRemove => Some("project remove"),
         Method::ProjectGet => Some("project show"),
+        Method::OrganizationList => Some("organization list"),
+        Method::OrganizationSave => Some("organization save"),
+        Method::OrganizationRemove => Some("organization remove"),
+        Method::TeamList => Some("team list"),
+        Method::TeamSave => Some("team save"),
+        Method::TeamRemove => Some("team remove"),
         Method::WorkflowList => Some("list"),
         Method::WorkflowGet => Some("show"),
         Method::WorkflowCheck => Some("check"),
@@ -471,7 +479,16 @@ pub const fn cli_command_for_method(method: Method) -> Option<&'static str> {
         Method::PolicyStatus => Some("policy status"),
         Method::PolicySave => Some("policy save"),
         Method::AuditExport => Some("audit export"),
+        Method::WorkspaceList => Some("workspace list"),
+        Method::WorkspaceEnabled => Some("workspace enabled"),
+        Method::WorkspaceSave => Some("workspace save"),
+        Method::WorkspaceRemove => Some("workspace remove"),
+        Method::WorkList => Some("work list"),
+        Method::WorkSubmit => Some("work submit"),
+        Method::WorkRespond => Some("work respond"),
         Method::WorkspacePreview => Some("workspace preview"),
+        Method::WorkspaceWorkflows => Some("workspace workflows"),
+        Method::WorkDiagnose => Some("work diagnose"),
         Method::KnowledgeSources => Some("knowledge sources"),
         Method::KnowledgeResolve => Some("knowledge resolve"),
         Method::KnowledgeSearch => Some("knowledge search"),
@@ -679,6 +696,8 @@ pub async fn execute_parsed(
             .await
         }
         Command::Project { action } => workflows::handle_project(&ctx, action).await,
+        Command::Organization { action } => organizations::handle_organization(&ctx, action).await,
+        Command::Team { action } => organizations::handle_team(&ctx, action).await,
         Command::New {
             workflow,
             shape,
@@ -873,6 +892,7 @@ pub async fn execute_parsed(
             ctx.exec(Method::DocumentShape, json!({ "kind": document }))
                 .await
         }
+        Command::Work {action}=>platform::handle_work(&ctx,action).await,
         Command::Workspace { action } => platform::handle_workspace(&ctx, action).await,
         Command::Ingest { action } => platform::handle_ingest(&ctx, action).await,
         Command::Knowledge { action } => platform::handle_knowledge(&ctx, action).await,
@@ -1276,6 +1296,41 @@ fn format_tsv_output(method: Method, val: &Value) -> Option<String> {
             for entry in page.items {
                 let (name, path) = entry.split_once('=').unwrap_or((entry.as_str(), ""));
                 out.push_str(&tsv_line(&[name.to_string(), path.to_string()]));
+            }
+            Some(out)
+        }
+        Method::OrganizationList => {
+            let res =
+                serde_json::from_value::<yunta_domain::organizations::OrganizationListResult>(
+                    val.clone(),
+                )
+                .ok()?;
+            let mut out = String::new();
+            for org in res.items {
+                out.push_str(&tsv_line(&[
+                    org.id,
+                    org.name,
+                    org.revision.to_string(),
+                    org.owners.join(","),
+                    org.projects.join(","),
+                ]));
+            }
+            Some(out)
+        }
+        Method::TeamList => {
+            let res =
+                serde_json::from_value::<yunta_domain::organizations::TeamListResult>(val.clone())
+                    .ok()?;
+            let mut out = String::new();
+            for team in res.items {
+                out.push_str(&tsv_line(&[
+                    team.id,
+                    team.name,
+                    team.organization,
+                    team.revision.to_string(),
+                    team.members.join(","),
+                    team.projects.join(","),
+                ]));
             }
             Some(out)
         }

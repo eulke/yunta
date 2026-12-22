@@ -40,7 +40,13 @@ function compareCases(a: InboxCase, b: InboxCase) {
   return deadline || started(a) - started(b) || a.key.localeCompare(b.key);
 }
 
-export function inboxFor(runs: readonly RunView[], role: Role | undefined) {
+export function inboxFor(
+  runs: readonly RunView[],
+  role: Role | undefined,
+  access?: { canStart: boolean; canApproveActiveProject: boolean },
+) {
+  const canRun = hasMinimumRole(role, "runner") && (access?.canStart ?? true);
+  const canApprove = hasMinimumRole(role, "approver") && (access?.canApproveActiveProject ?? true);
   const actionable: InboxCase[] = [],
     observing: InboxCase[] = [],
     paused: RunView[] = [],
@@ -59,20 +65,14 @@ export function inboxFor(runs: readonly RunView[], role: Role | undefined) {
         paused.push(run);
         continue;
       }
-      const canResume = hasMinimumRole(
-        role,
-        run.stop_reason.kind === "cap" ? "approver" : "runner",
-      );
+      const canResume = run.stop_reason.kind === "cap" ? canApprove : canRun;
       (canResume ? actionable : observing).push({ key: `${run.id}:stop:${run.revision}`, run });
       continue;
     }
     const pending = run.decisions.filter((d) => d.open);
     for (const decision of pending) {
       const item = { run, decision, key: `${run.id}:${decision.id}` };
-      (hasMinimumRole(role, "approver") && decision.can_resolve !== false
-        ? actionable
-        : observing
-      ).push(item);
+      (canApprove && decision.can_resolve !== false ? actionable : observing).push(item);
     }
     if (!pending.length) running.push(run);
   }

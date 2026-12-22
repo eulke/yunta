@@ -7072,11 +7072,13 @@ version = "0.1.1"
 dependencies = [
  "axum",
  "backon",
+ "clap",
  "jiff 1.1.1",
  "reqwest",
  "serde",
  "serde_json",
  "serde_urlencoded",
+ "shlex",
  "slack-blocks",
  "surco-markdown",
  "tempfile",
