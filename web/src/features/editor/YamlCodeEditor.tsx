@@ -193,6 +193,7 @@ export function YamlCodeEditor({
     });
 
     const view = new EditorView({ state, parent: host });
+    view.scrollDOM.tabIndex = 0;
     viewRef.current = view;
 
     return () => {

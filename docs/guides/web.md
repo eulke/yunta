@@ -75,7 +75,11 @@ If you leave the start dialog to fix a prerequisite, choose **Recheck and contin
 
 ## Compare periods in Health
 
-Select a project and a period. Project metrics cover all accessible workspaces. Opening a project in the selected workspace keeps **Runs** filtered to that workspace. Health compares runs that start in adjacent periods of equal length. Each boundary belongs to the later period. Open **Inspect** to check the current runs. The delivery rate and median duration use finished runs. Cost per run includes all starts. A change in pricing basis, limited history or missing permissions can leave a comparison unavailable.
+Choose a project and period. Health compares runs that start in adjacent periods of equal length. Each boundary belongs to the later period. Dates label the ends of rolling 24-hour intervals in UTC. Project metrics cover all accessible workspaces. Opening a project in **Runs** keeps it filtered to the selected workspace.
+
+Choose a workflow and select a metric to chart it. In **Volume**, switch between daily and weekly counts for longer periods. Use the arrow keys on the chart or choose **Table**, then open a date to inspect the runs behind the value. **Previous period** toggles the comparison. **Needs intervention** narrows the list to waiting and stopped runs.
+
+Delivery rate and median duration use finished runs. The daemon reports median duration for a whole project period. Rework counts runs that visit a step more than once. Cost trends use $3 per million weighted tokens and include every start in the cost per delivery. **System snapshot** shows the daemon’s totals and pricing for all workflows, along with safety and flaky test data. Retention, permissions and missing run details can limit trends. A change in pricing basis can prevent a comparison of the daemon’s cost figures.
 
 ## Failure and cap decisions
 
@@ -99,18 +103,15 @@ To raise a stopped run's cap without a decision, choose **Grant cap…** on its 
 
 ## Edit a workflow in Studio
 
-Open a workflow from **Workspace → Projects** to inspect that project's copy. Within a workspace, the save menu offers destinations where you have run access. Readers can inspect the graph and YAML. If access changes during editing, your unsaved work stays in the tab.
+In **Studio**, search by name or description and filter by source. Select a workflow to preview its map or YAML, then choose **Open in Studio**. **Workspace → Projects** opens the selected project's copy. Pack workflows and projects with read access open read-only. Within a workspace the save menu offers projects where you have run access. If access changes during editing, your unsaved work stays in the tab.
 
-Choose **Studio** and open a workflow. Gray edges represent `after` ordering; royal-blue branches show revision routes to standby steps.
+![Workflow Studio shows the workflow graph, standby revision branch and inspector.](../assets/studio.png)
 
-![Workflow Studio shows the workflow graph, standby revision branch, and live Properties, YAML, and Run inspector.](../assets/studio.png)
-
-- Select any node to inspect **Properties**, switch to **YAML** to edit text directly, or use **Overlay run** to compare a live execution against the graph.
-- Select **Connect** to link steps. In **Properties**, check **Runs after** and **Runs before**. Use **Edit option** for gate choices and **Add failure route** for recovery.
-- Turn on **Focus connections** to emphasize the selected step and its neighbors. Turn it off to see the entire graph again.
-- **Apply** keeps pending changes in your draft. **Cancel** discards the pending edit. If the saved revision changes, use **Download YAML** before you reconcile the two copies.
-- Studio checks the workflow instantly in the browser via `yunta-domain-wasm` and confirms with the daemon before showing **Valid**.
-- Canvas edits and YAML text edits share one undo/redo stack and preserve YAML comments and key ordering. Pack-provided workflows open read-only; project saves enforce compare-and-swap revisions so concurrent edits never overwrite silently.
+- Select a step on the canvas or in the node menu. Gray edges show `after` ordering. Blue branches show revision routes to standby steps. Turn on **Focus connections** and choose **Fit related** to frame the step and its neighbors. Open the link count to follow a connection. **Canvas only** and **Expand inspector** give either pane more space.
+- Use **Add node** to insert a step. In **Properties**, choose **Runs after** or **Runs before**, select another step and choose **Connect**. Edit gate options and failure routes on the same panel.
+- **Apply** writes a pending field to the draft. **Cancel** drops that edit. Switch to **YAML** for direct edits. Both views share undo and redo. Canvas edits preserve comments and key ordering.
+- **Changes** compares the draft with the last load or save. **Download YAML** keeps a local copy of the applied draft. When you leave with unsaved edits, choose **Cancel** to stay in Studio or **Discard and leave** to drop them. If the saved revision changes, download your work before reloading and reconciling the two copies.
+- Studio checks the workflow in the browser using `yunta-domain-wasm` and confirms with the daemon before showing **Valid**. **Trace** overlays a matching run on the graph and links to its details.
 
 [Write a workflow from scratch](writing-workflows.md) · [Share a workflow pack](writing-packs.md)
 

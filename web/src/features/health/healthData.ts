@@ -26,6 +26,7 @@ export interface RepoDeliveryBreakdown {
   waiting: number;
   running: number;
   stopped: number;
+  noChanges: number;
   failed: number;
   reroutes: number;
   weightedTokens: number;
@@ -37,6 +38,7 @@ export interface OutcomeCounts {
   waiting: number;
   running: number;
   stopped: number;
+  noChanges: number;
   failed: number;
   finished: number;
 }
@@ -51,11 +53,7 @@ export interface HealthDerivedData {
   byRepo: RepoDeliveryBreakdown[];
   contributors: RunView[];
   denied: Set<string>;
-  dailySeries: Array<{
-    day: string;
-    total: number;
-    delivered: number;
-  }>;
+
   flow: FlowMetrics | null;
   quality: QualityReworkMetrics | null;
   harness: HarnessHealthMetrics | null;
@@ -69,7 +67,7 @@ export function extractProjectName(run: RunView): string {
   return proj && proj.length > 0 ? proj : "default";
 }
 
-function isDeliveredRun(run: RunView): boolean {
+export function isDeliveredRun(run: RunView): boolean {
   return (run.status === "finished" || run.status === "closed") && run.outcome === "delivered";
 }
 
@@ -83,16 +81,8 @@ function isStoppedOrCancelledRun(run: RunView): boolean {
   return false;
 }
 
-function isFinishedRun(run: RunView): boolean {
+export function isFinishedRun(run: RunView): boolean {
   return run.status === "finished" || Boolean(run.outcome);
-}
-
-function dayKeyFromMs(epochMs: number): string {
-  const d = new Date(epochMs);
-  const y = d.getUTCFullYear();
-  const m = String(d.getUTCMonth() + 1).padStart(2, "0");
-  const day = String(d.getUTCDate()).padStart(2, "0");
-  return `${y}-${m}-${day}`;
 }
 
 /**
@@ -100,7 +90,7 @@ function dayKeyFromMs(epochMs: number): string {
  * guaranteeing exact arithmetic invariants across all ranges and project filters:
  * - `delivered <= total`
  * - `sum(byRepo.delivered) === outcomes.delivered`
- * - `delivered + waiting + running + stopped + failed === total`
+ * - `delivered + noChanges + waiting + running + stopped + failed === total`
  */
 export function buildHealthData(args: {
   summary: MetricsSummaryView | undefined;
@@ -122,6 +112,7 @@ export function buildHealthData(args: {
   const end = args.summary?.window?.until_ms ?? Infinity;
   const denied = new Set(args.denied);
   if (args.summary?.window) {
+    if (!args.summary.harness_health) denied.add("harness_health");
     if (!args.summary.flow) denied.add("flow");
     if (!args.summary.economics) denied.add("economics");
     if (!args.summary.quality_rework) denied.add("quality_rework");
@@ -168,6 +159,7 @@ export function buildHealthData(args: {
         waiting: 0,
         running: 0,
         stopped: 0,
+        noChanges: 0,
         failed: 0,
         reroutes: 0,
         weightedTokens: 0,
@@ -186,6 +178,8 @@ export function buildHealthData(args: {
     }
     if (isDeliveredRun(run)) {
       bucket.delivered += 1;
+    } else if (run.outcome === "no_changes") {
+      bucket.noChanges += 1;
     } else if (run.status === "waiting") {
       bucket.waiting += 1;
     } else if (run.status === "running") {
@@ -208,49 +202,55 @@ export function buildHealthData(args: {
 
   const runsAvailable = args.runsAvailable ?? true;
   const usingRunFilter =
-    !denied.has("flow") && runsAvailable && (Boolean(selectedRepo) || args.runs.length > 0);
+    !denied.has("flow") &&
+    runsAvailable &&
+    (Boolean(args.summary?.window) || Boolean(selectedRepo) || args.runs.length > 0);
   let outcomes: OutcomeCounts;
   if (usingRunFilter) {
     let delivered = 0;
     let waiting = 0;
     let running = 0;
     let stopped = 0;
+    let noChanges = 0;
     let failed = 0;
     for (const row of byRepo) {
       delivered += row.delivered;
       waiting += row.waiting;
       running += row.running;
       stopped += row.stopped;
+      noChanges += row.noChanges;
       failed += row.failed;
     }
-    const total = delivered + waiting + running + stopped + failed;
+    const total = delivered + noChanges + waiting + running + stopped + failed;
     outcomes = {
       total,
       delivered: Math.min(delivered, total),
       waiting,
       running,
       stopped,
+      noChanges,
       failed,
       finished: Math.min(finishedCount, total),
     };
-  } else if (args.summary?.flow) {
+  } else if (args.summary?.flow && !denied.has("flow")) {
     const f = args.summary.flow;
     const delivered = Math.min(f.delivered_runs, f.total_runs);
     const waiting = Math.min(f.waiting_runs, Math.max(0, f.total_runs - delivered));
     const running = Math.min(f.running_runs, Math.max(0, f.total_runs - delivered - waiting));
     const finished = Math.min(f.finished_runs, f.total_runs);
-    const failedFinished = Math.max(
+    const noChanges = Math.max(
       0,
       Math.min(finished - delivered, f.total_runs - delivered - waiting - running),
     );
-    const stopped = Math.max(0, f.total_runs - delivered - waiting - running - failedFinished);
+    const stopped = Math.max(0, f.total_runs - delivered - waiting - running - noChanges);
     outcomes = {
       total: f.total_runs,
       delivered,
       waiting,
       running,
       stopped,
-      failed: failedFinished,
+      failed: 0,
+      noChanges,
       finished,
     };
     // Omit per-project breakdown when run details are unavailable rather than fabricating a project bucket.
@@ -262,32 +262,10 @@ export function buildHealthData(args: {
       running: 0,
       stopped: 0,
       failed: 0,
+      noChanges: 0,
       finished: 0,
     };
   }
-
-  const dayBuckets = new Map<string, { total: number; delivered: number }>();
-  for (const run of filteredRuns) {
-    const ts = decodeUlidTimestampMs(run.id) ?? nowMs;
-    const key = dayKeyFromMs(ts);
-    let bucket = dayBuckets.get(key);
-    if (!bucket) {
-      bucket = { total: 0, delivered: 0 };
-      dayBuckets.set(key, bucket);
-    }
-    bucket.total += 1;
-    if (isDeliveredRun(run)) {
-      bucket.delivered += 1;
-    }
-  }
-
-  const dailySeries = Array.from(dayBuckets.entries())
-    .sort(([a], [b]) => a.localeCompare(b))
-    .map(([day, entry]) => ({
-      day,
-      total: entry.total,
-      delivered: entry.delivered,
-    }));
 
   const flakyTests = denied.has("quality_rework")
     ? []
@@ -295,9 +273,9 @@ export function buildHealthData(args: {
       ? args.flakyTests.filter((t) => t.project_id === selectedRepo)
       : [...args.flakyTests];
 
-  const outcomesAvailable = usingRunFilter || Boolean(args.summary?.flow);
-  // Preserve populated summary quadrants whenever runs exist in the window OR run details are unavailable.
-  const includeSummaryQuadrants = outcomes.total > 0 || !runsAvailable;
+  const outcomesAvailable = usingRunFilter || (!denied.has("flow") && Boolean(args.summary?.flow));
+  const includeSummaryQuadrants =
+    Boolean(args.summary?.window) || outcomes.total > 0 || !runsAvailable || denied.has("flow");
   return {
     range: args.range,
     days,
@@ -308,11 +286,20 @@ export function buildHealthData(args: {
     byRepo,
     contributors: filteredRuns,
     denied,
-    dailySeries,
-    flow: includeSummaryQuadrants ? (args.summary?.flow ?? null) : null,
-    quality: includeSummaryQuadrants ? (args.summary?.quality_rework ?? null) : null,
-    harness: includeSummaryQuadrants ? (args.summary?.harness_health ?? null) : null,
-    economics: includeSummaryQuadrants ? (args.summary?.economics ?? null) : null,
+
+    flow: includeSummaryQuadrants && !denied.has("flow") ? (args.summary?.flow ?? null) : null,
+    quality:
+      includeSummaryQuadrants && !denied.has("quality_rework")
+        ? (args.summary?.quality_rework ?? null)
+        : null,
+    harness:
+      includeSummaryQuadrants && !denied.has("harness_health")
+        ? (args.summary?.harness_health ?? null)
+        : null,
+    economics:
+      includeSummaryQuadrants && !denied.has("economics")
+        ? (args.summary?.economics ?? null)
+        : null,
     flakyTests,
     usingRunFilter,
   };

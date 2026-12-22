@@ -1,0 +1,501 @@
+.health-report,
+.health-runs {
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  color: var(--s-ink-body);
+  overflow-wrap: anywhere;
+}
+.health-report {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  width: 100%;
+  max-width: 1190px;
+  margin: auto;
+  padding: 26px clamp(16px, 3.4vw, 46px) 44px;
+}
+.health-report > * {
+  min-width: 0;
+}
+.health-report h1 {
+  font-size: 26px;
+  font-weight: 630;
+  line-height: 1.25;
+  letter-spacing: -0.8px;
+  color: var(--s-ink-primary);
+}
+.health-report :is(h2, h3) {
+  font-size: 15px;
+  font-weight: 550;
+  letter-spacing: -0.2px;
+  color: var(--s-ink-primary);
+}
+.health-report :is(p, .health-row > span) {
+  color: var(--s-ink-muted);
+  font-size: 12px;
+}
+.health-report select,
+.health-runs select {
+  height: 36px;
+  max-width: min(215px, 50vw);
+  padding: 0 10px;
+  border: 1px solid var(--s-border-default);
+  border-radius: 7px;
+  color: var(--s-ink-primary);
+  background: var(--s-surface-base);
+  cursor: pointer;
+}
+.health-report :is(button, summary, select):enabled,
+.health-report summary,
+.health-runs :where(button):enabled {
+  cursor: pointer;
+}
+.health-report :is(button, select, summary, input, a):focus-visible,
+.health-runs :is(button, a):focus-visible {
+  outline: 2px solid var(--s-border-focus);
+  outline-offset: 2px;
+}
+.health-row,
+.health-actions,
+.health-readout,
+.health-stepper {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.health-row {
+  justify-content: space-between;
+}
+.health-row > button,
+.health-work button,
+.health-row > a,
+.health-table button,
+.health-readout button,
+.health-grid button,
+.health-runs > button {
+  color: var(--s-tone-accent-fg);
+  font-size: 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 24px;
+  text-align: left;
+}
+.health-header > button {
+  color: var(--s-ink-body);
+  padding-inline: 6px;
+}
+.health-tabs {
+  display: flex;
+  gap: 15px;
+  border-bottom: 1px solid var(--s-border-subtle);
+  flex-wrap: wrap;
+}
+.health-tabs button {
+  padding: 6px 4px 10px;
+  color: var(--s-ink-body);
+  border-bottom: 2px solid transparent;
+}
+.health-tabs button[aria-pressed="true"] {
+  color: var(--s-tone-accent-fg);
+  border-color: currentColor;
+  font-weight: 550;
+}
+.health-filter {
+  gap: 11px;
+}
+.health-filter select {
+  font-size: 12px;
+}
+.health-segment {
+  display: flex;
+  background: var(--s-surface-subtle);
+  padding: 3px;
+  border-radius: 8px;
+}
+.health-segment button {
+  padding: 4px 9px;
+  font-size: 12px;
+  min-width: 41px;
+  color: var(--s-ink-muted);
+  border-radius: 6px;
+}
+.health-segment button[aria-pressed="true"] {
+  color: var(--s-ink-primary);
+  font-weight: 550;
+  background: var(--s-surface-base);
+  box-shadow: var(--s-shadow-sm);
+}
+.health-cards,
+.health-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(0, 1fr));
+  gap: 10px;
+}
+.health-cards button,
+.health-grid section,
+.health-plot,
+.health-table {
+  border: 1px solid var(--s-border-subtle);
+  border-radius: 10px;
+  background: var(--s-surface-base);
+}
+.health-cards button {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  align-content: flex-start;
+  text-align: left;
+  gap: 5px 10px;
+  padding: 14px clamp(10px, 1.35vw, 19px);
+  color: var(--s-ink-primary);
+}
+:is(.health-cards, .health-results, .health-tabs, .health-segment) :where(button:hover) {
+  background: var(--s-ctrl-highlight);
+}
+.health-cards button[aria-pressed="true"] {
+  border-color: var(--s-tone-accent-fg);
+  box-shadow: 0 0 0 1px inset var(--s-tone-accent-fg);
+  background: color-mix(in srgb, var(--s-tone-accent-bg) 64%, var(--s-surface-base));
+}
+.health-cards :where(button) > :where(span:first-child) {
+  flex-basis: 100%;
+  font-size: 12px;
+  color: var(--s-ink-body);
+  font-weight: 550;
+}
+.health-cards strong {
+  font-size: clamp(20px, 2.4vw, 29px);
+  letter-spacing: -0.6px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+.health-cards small {
+  flex-basis: 100%;
+  color: var(--s-ink-muted);
+  font-size: 12px;
+}
+.health-change {
+  color: var(--s-ink-muted);
+  font-size: 12px;
+  font-weight: 550;
+}
+.health-change[data-trend="better"] {
+  color: var(--s-tone-success-fg);
+}
+.health-change[data-trend="worse"] {
+  color: var(--s-tone-danger-fg);
+}
+.health-plot {
+  display: flex;
+  flex-direction: column;
+  padding: 15px 19px 13px;
+  gap: 14px;
+}
+.health-plot :where(.health-actions) button {
+  font-size: 12px;
+  min-height: 32px;
+}
+.health-plot .health-actions button[aria-pressed] {
+  display: inline-flex;
+  gap: 5px;
+  align-items: center;
+  padding: 4px 6px;
+  border-radius: 5px;
+  min-height: 25px;
+  color: var(--s-ink-muted);
+}
+.health-plot .health-actions button[aria-pressed="true"] {
+  background: var(--s-tone-accent-bg);
+  color: var(--s-tone-accent-fg);
+}
+.health-chart,
+.health-no-series {
+  position: relative;
+  height: 182px;
+}
+.health-no-series {
+  display: grid;
+  place-content: center;
+}
+.health-slider {
+  position: absolute;
+}
+.health-slider div {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  border-left: 1px dashed var(--s-tone-accent-border);
+}
+.health-slider input {
+  position: absolute;
+  inset: 0 -8px;
+  width: calc(100% + 16px);
+  height: 100%;
+  opacity: 0;
+  cursor: crosshair;
+  touch-action: pan-y;
+}
+.health-chart:has(:focus-visible) {
+  outline: 2px solid var(--s-border-focus);
+  outline-offset: 4px;
+}
+.health-stepper {
+  justify-content: center;
+}
+.health-stepper :is(button, select) {
+  min-height: 44px;
+  min-width: 44px;
+}
+.health-readout {
+  gap: 12px 22px;
+  color: var(--s-ink-body);
+  font-size: 12px;
+}
+.health-readout > span {
+  display: inline-flex;
+  gap: 7px;
+  align-items: center;
+}
+.health-readout i {
+  width: 16px;
+  border-top: 2px solid var(--s-dataviz-0);
+}
+.health-readout i.prior {
+  border-top: 2px dashed var(--s-ink-muted);
+}
+.health-readout button {
+  margin-left: auto;
+}
+.health-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 13px;
+}
+.health-grid section {
+  padding: 15px;
+}
+.health-grid h3 {
+  padding-bottom: 6px;
+}
+.health-grid dl > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 0;
+  min-height: 37px;
+  align-items: center;
+}
+.health-grid dt {
+  color: var(--s-ink-muted);
+}
+.health-grid dl > div + div {
+  border-top: 1px solid var(--s-border-subtle);
+}
+.health-table {
+  overflow: auto;
+  max-width: 100%;
+}
+.health-table table {
+  width: 100%;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.health-table :is(th, td) {
+  text-align: right;
+  padding: 11px 14px;
+  font-weight: 400;
+}
+.health-table tr > :first-child {
+  text-align: left;
+}
+.health-table thead th {
+  background: var(--s-surface-subtle);
+  font-weight: 550;
+}
+.health-table tbody tr {
+  border-top: 1px solid var(--s-border-subtle);
+}
+.health-table tbody tr:hover,
+.health-table tr[aria-current="date"] {
+  background: var(--s-tone-accent-bg);
+}
+.health-table small {
+  display: block;
+  font-size: 12px;
+  margin-top: 4px;
+  color: var(--s-ink-muted);
+}
+.health-plot table {
+  table-layout: fixed;
+  white-space: normal;
+}
+.health-plot table th:first-child {
+  width: 36%;
+}
+.health-results {
+  border-block: 1px solid var(--s-border-subtle);
+  padding: 17px 0;
+  font-size: 12px;
+}
+.health-bar {
+  display: flex;
+  height: 10px;
+  border-radius: 3px;
+  overflow: hidden;
+  margin: 13px 0;
+}
+.health-results button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 25px;
+  margin-right: 8px;
+}
+.health-results i {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+}
+.health-runs {
+  display: grid;
+  gap: 12px;
+}
+.health-runs li {
+  border-bottom: 1px solid var(--s-border-subtle);
+}
+.health-runs li a {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding-block: 10px;
+}
+.health-runs :where(li) a:hover {
+  color: var(--s-tone-accent-fg);
+}
+.health-runs li span:first-child {
+  flex: 1;
+}
+.health-runs small {
+  display: block;
+  font-size: 12px;
+  color: var(--s-ink-muted);
+}
+@media (max-width: 850px) {
+  .health-report {
+    padding: 19px 20px 32px;
+    gap: 15px;
+  }
+  .health-cards {
+    gap: 7px;
+  }
+  .health-cards button {
+    gap: 3px;
+    padding: 10px 11px;
+  }
+  .health-cards strong {
+    flex-basis: 100%;
+  }
+  .health-cards small {
+    display: none;
+  }
+  .health-plot {
+    padding: 12px 13px;
+  }
+  .health-table :is(th, td) {
+    padding: 9px 10px;
+  }
+}
+@media (max-width: 665px) {
+  .health-report {
+    gap: 14px;
+    padding: 16px 13px 30px;
+  }
+  .health-report h1 {
+    font-size: 23px;
+  }
+  .health-header > button {
+    flex-basis: 100%;
+    margin-right: auto;
+  }
+  .health-header select {
+    margin-left: auto;
+  }
+  .health-filter select {
+    max-width: 136px;
+  }
+  .health-tabs {
+    gap: 8px;
+  }
+  .health-tabs button {
+    padding: 4px 2px 7px;
+    font-size: 12px;
+    min-height: 36px;
+  }
+  .health-cards {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .health-cards button {
+    gap: 2px 7px;
+  }
+  .health-cards :where(button) > :where(span:first-child) {
+    font-size: 11px;
+  }
+  .health-cards strong {
+    font-size: 19px;
+    flex-basis: auto;
+  }
+  .health-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .health-plot {
+    gap: 11px;
+    padding: 11px;
+  }
+  .health-plot :where(.health-actions) button {
+    padding-inline: 6px;
+  }
+  .health-chart,
+  .health-no-series {
+    height: 157px;
+  }
+  .health-readout {
+    gap: 6px 15px;
+  }
+  .health-readout button {
+    margin-left: 0;
+    min-height: 36px;
+  }
+  .health-table th:first-child {
+    position: sticky;
+    left: 0;
+    background: var(--s-surface-base);
+    border-right: 1px solid var(--s-border-subtle);
+    max-width: 36vw;
+    overflow-wrap: anywhere;
+    white-space: normal;
+  }
+  .health-plot .health-table :is(th, td) {
+    padding: 10px 7px;
+  }
+}
+@media (max-width: 365px) {
+  .health-cards strong {
+    font-size: 18px;
+    flex-basis: 100%;
+  }
+  .health-tabs {
+    gap: 6px;
+  }
+  .health-tabs button {
+    font-size: 11px;
+  }
+}
+.health-row > button:hover,
+.health-row > a:hover,
+.health-grid button:hover,
+.health-readout button:hover,
+.health-table button:hover,
+.health-runs > button:hover {
+  text-decoration: underline;
+}

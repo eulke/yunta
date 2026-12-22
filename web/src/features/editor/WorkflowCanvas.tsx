@@ -17,6 +17,7 @@ import {
   Position,
   ReactFlow,
   useReactFlow,
+  useViewport,
 } from "@xyflow/react";
 import {
   AlertCircle,
@@ -115,7 +116,8 @@ const WorkflowNodeCard = memo(function WorkflowNodeCard({
         borderWidth: hasFaults || selected ? "1.5px" : "1px",
         boxShadow: selected ? `0 0 0 2px ${tokens.borders.focus}44` : tokens.shadows.sm,
       }}
-      className="relative rounded-md text-left transition-shadow"
+      className="studio-step relative rounded-md text-left transition-shadow"
+      title={node.id}
     >
       <Handle
         type="target"
@@ -143,6 +145,9 @@ const WorkflowNodeCard = memo(function WorkflowNodeCard({
         </span>
       ) : null}
 
+      <span className="studio-compact-id" aria-hidden="true">
+        {node.id}
+      </span>
       {/* Header */}
       <div className="flex items-center justify-between gap-2 px-3 py-2">
         <div className="flex items-center gap-2 min-w-0">
@@ -196,7 +201,7 @@ const WorkflowNodeCard = memo(function WorkflowNodeCard({
           {node.options.map((opt) => (
             <div
               key={opt.id}
-              className="relative flex items-center justify-between px-3 min-h-7 text-caption"
+              className="studio-port-row relative flex items-center justify-between px-3 min-h-7 text-caption"
             >
               <span className="truncate text-ink-muted">{opt.label}</span>
               <span className="font-mono text-ink-primary">{opt.id}</span>
@@ -218,7 +223,7 @@ const WorkflowNodeCard = memo(function WorkflowNodeCard({
 
       {/* Optional live run overlay footer */}
       {runStatus ? (
-        <div className="flex items-center justify-between border-t border-border-subtle px-3 py-1 text-caption font-mono">
+        <div className="studio-run-state flex items-center justify-between border-t border-border-subtle px-3 py-1 text-caption font-mono">
           <span style={{ color: runStatusColor }}>{runStatus}</span>
           {typeof runVisits === "number" ? (
             <span className="text-ink-muted">×{runVisits}</span>
@@ -310,9 +315,11 @@ const WorkflowEdge = memo(function WorkflowEdge({
           : tokens.tones.accent.fg
         : style === "dotted"
           ? tokens.tones.warning.fg
-          : tokens.ink.muted;
+          : style === "arrow"
+            ? tokens.ink.primary
+            : tokens.ink.muted;
 
-  const strokeWidth = selected ? 2.5 : style === "thick" ? 2.5 : 1.5;
+  const strokeWidth = selected || style === "thick" ? 2.5 : style === "arrow" ? 2 : 1.5;
   const strokeDasharray = style === "dotted" || role === "loop_back" ? "5 4" : undefined;
 
   return (
@@ -328,7 +335,7 @@ const WorkflowEdge = memo(function WorkflowEdge({
           opacity: style === "open" && !selected && !visited ? 0.72 : 1,
         }}
       />
-      {label ? (
+      {label && label !== "after" ? (
         <EdgeLabelRenderer>
           <div
             style={{
@@ -370,7 +377,7 @@ interface WorkflowCanvasProps extends StudioLayoutInput {
   focusRequest: CanvasFocusRequest | null;
   readOnly?: boolean;
   onSelectNode: (nodeId: string | null) => void;
-  onConnectNodes: (from: string, to: string, sourceHandle?: string | null) => void;
+  onConnectNodes?: (from: string, to: string, sourceHandle?: string | null) => void;
 }
 
 /**
@@ -389,6 +396,14 @@ function CanvasViewportSync({
   reducedMotion: boolean;
 }) {
   const { getNodes, getNodesBounds, setViewport } = useReactFlow<StudioFlowNode, StudioFlowEdge>();
+  const { zoom } = useViewport();
+  useEffect(() => {
+    const root = containerRef.current;
+    if (!root) return;
+    root.classList.toggle("studio-overview", zoom < 0.86);
+    root.style.setProperty("--studio-label-size", `${Math.min(38, 12 / zoom)}px`);
+    root.style.setProperty("--studio-port-size", `${Math.min(76, 26 / zoom)}px`);
+  }, [zoom, containerRef]);
   const fittedSigRef = useRef<string | null>(null);
   const lastFocusNonceRef = useRef<number>(-1);
 
@@ -408,7 +423,9 @@ function CanvasViewportSync({
         const requested = focusRequest && lastFocusNonceRef.current !== focusRequest.nonce;
         if (!requested && fittedSigRef.current === signature) return;
         // Controlled graphs can report uninitialized nodes even after measurement. Check the bounds directly.
-        const bounds = getNodesBounds(requested ? focusRequest.ids : getNodes());
+        const items = getNodes();
+        const targets = focusRequest?.ids.filter((id) => items.some((n) => n.id === id));
+        const bounds = getNodesBounds(targets?.length ? targets : items);
         if (!bounds.width || !bounds.height) return;
         fittedSigRef.current = signature;
         if (requested) lastFocusNonceRef.current = focusRequest.nonce;
@@ -417,8 +434,8 @@ function CanvasViewportSync({
           width,
           height,
           0.01,
-          requested ? 1.15 : 1.05,
-          0.22,
+          requested ? 1.1 : 1.05,
+          "5%",
         );
         void setViewport(viewport, { duration: requested && !reducedMotion ? 180 : 0 });
       });
@@ -522,11 +539,11 @@ function CanvasView({
     if (readOnly || !conn.source || !conn.target || conn.source === conn.target) {
       return;
     }
-    onConnectNodes(conn.source, conn.target, conn.sourceHandle);
+    onConnectNodes?.(conn.source, conn.target, conn.sourceHandle);
   };
 
   return (
-    <div ref={containerRef} className="relative h-full w-full bg-surface-canvas">
+    <div ref={containerRef} className="studio-map relative h-full w-full bg-surface-canvas">
       <ReactFlow
         nodes={nodes}
         edges={styledEdges}
@@ -544,6 +561,17 @@ function CanvasView({
           }
         }}
         onPaneClick={() => onSelectNode(null)}
+        onKeyDownCapture={(event) => {
+          const node =
+            event.target instanceof HTMLElement &&
+            event.target.matches(".react-flow__node-workflowNode")
+              ? event.target.dataset.id
+              : null;
+          if (node && (event.key === "Enter" || event.key === " ")) {
+            event.preventDefault();
+            onSelectNode(node);
+          }
+        }}
         onConnect={handleConnect}
         proOptions={{ hideAttribution: true }}
       >
@@ -584,8 +612,9 @@ function CanvasView({
         />
       </ReactFlow>
 
+      {!readOnly && <div className="studio-hint">Drag between ports or use Runs after</div>}
       {/* Edge semantics legend (top-left, clear of bottom-left zoom controls) */}
-      <div className="pointer-events-none absolute top-3 left-3 hidden sm:flex items-center gap-3 rounded-sm border border-border-subtle bg-surface-base/90 px-2.5 py-1 text-caption text-ink-muted">
+      <div className="studio-legend pointer-events-none absolute top-3 left-3 hidden sm:flex items-center gap-3 rounded-sm border border-border-subtle bg-surface-base/90 px-2.5 py-1 text-caption text-ink-muted">
         <span className="inline-flex items-center gap-1.5">
           <span className="inline-block h-[2px] w-4 bg-ink-primary" />
           reads

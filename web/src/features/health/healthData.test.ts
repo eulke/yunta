@@ -7,6 +7,8 @@ import {
   decodeUlidTimestampMs,
 } from "./healthData";
 
+import { contributes, DAY_MS, delta, intervals, totals } from "./healthHistory";
+
 const CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
 function ulidFromMs(ms: number, suffix: string): string {
@@ -111,6 +113,7 @@ describe("buildHealthData arithmetic invariants", () => {
       expect(data.outcomes.delivered).toBeLessThanOrEqual(data.outcomes.total);
       expect(
         data.outcomes.delivered +
+          data.outcomes.noChanges +
           data.outcomes.waiting +
           data.outcomes.running +
           data.outcomes.stopped +
@@ -332,5 +335,83 @@ describe("Health periods", () => {
     expect(comparePeriods(sparse, sample(0, 4000, 1600), 0, 100)?.map((row) => row.name)).toEqual([
       "Runs",
     ]);
+  });
+});
+
+describe("Run history", () => {
+  it("keeps the leading partial week and assigns boundary starts to exactly one interval", () => {
+    const end = Date.UTC(2026, 0, 1, 15, 30);
+    const starts = [-31, -30, -28, -7, -1, 0];
+    const runs = starts.map((day) =>
+      makeRun({
+        id: ulidFromMs(end + day * DAY_MS, "A"),
+        status: "running",
+      }),
+    );
+    const weeks = intervals(runs, end, 30, 7, "total", new Set(), null);
+    expect(weeks.map((row) => row.value)).toEqual([1, 1, 0, 0, 2]);
+    expect(weeks.flatMap((week) => week.runs)).toEqual(runs.slice(1, -1));
+    expect(weeks[0]?.start).toBe(end - 30 * DAY_MS);
+    expect(weeks[0]?.end).toBe(weeks[1]?.start);
+    expect(weeks.at(-1)?.end).toBe(end);
+  });
+
+  it("uses finished outcomes for delivery, all starts for spend and one run for multiple repeats", () => {
+    const delivered = makeRun({ id: "done", status: "closed", outcome: "delivered" });
+    const waiting = makeRun({
+      id: "gate",
+      status: "waiting",
+      route: {
+        nodes: [{ path: "review", kind: "gate", status: "waiting", in_walk: true, visits: 4 }],
+      },
+    });
+    const rows = [
+      delivered,
+      waiting,
+      makeRun({ id: "empty", status: "finished", outcome: "no_changes" }),
+    ];
+    const stats = totals(rows, new Set());
+    expect(stats).toMatchObject({
+      finished: 2,
+      delivered: 1,
+      rate: 50,
+      tokens: 5100,
+      repeated: 1,
+      extra: 3,
+      waiting: 1,
+    });
+    expect(stats.unit).toBeCloseTo(1.53);
+    expect(rows.filter((r) => contributes("rate", r)).map((r) => r.id)).toEqual(["done", "empty"]);
+    expect(rows.filter((r) => contributes("extra", r))).toEqual([waiting]);
+    expect(totals(rows, new Set(["quality_rework", "economics"]))).toMatchObject({
+      repeat: null,
+      extra: null,
+      open: null,
+      unit: null,
+      cost: null,
+      tokens: null,
+      avg: null,
+      cache: null,
+    });
+    expect(totals([waiting], new Set())).toMatchObject({ rate: null, unit: null, median: null });
+    expect(delta("rate", 75, 50)).toEqual({ label: "↑ 25.0 pp", direction: 25 });
+    expect(delta("cost", 2, 0).direction).toBe(0);
+  });
+
+  it("keeps successful no-change outcomes separate from failures and respects hidden groups", () => {
+    const nowMs = 1_750_000_000_000;
+    const data = buildHealthData({
+      summary: undefined,
+      denied: ["economics", "quality_rework"],
+      runs: [
+        makeRun({ id: ulidFromMs(nowMs - 1, "A"), status: "finished", outcome: "no_changes" }),
+      ],
+      flakyTests: [],
+      range: "7d",
+      repo: null,
+      nowMs,
+    });
+    expect(data.outcomes).toMatchObject({ total: 1, finished: 1, noChanges: 1, failed: 0 });
+    expect(data.byRepo[0]?.weightedTokens).toBe(0);
   });
 });

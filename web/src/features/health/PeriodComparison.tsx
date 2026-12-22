@@ -1,6 +1,3 @@
-import { Link } from "@tanstack/react-router";
-import { useState } from "react";
-import { formatTokens, shortRunId } from "../../lib/format";
 import type { MetricsSummaryView } from "../../protocol/generated";
 import { comparePeriods, type HealthDerivedData } from "./healthData";
 
@@ -23,16 +20,15 @@ export function PeriodComparison({
   loading: boolean;
   retry: (() => void) | undefined;
 }) {
-  const [expanded, setExpanded] = useState(false);
   const rows = previous ? comparePeriods(summary, previous, from, split) : null;
   const dt = (value: number) =>
     new Date(value).toLocaleDateString(undefined, {
+      timeZone: "UTC",
       month: "short",
       day: "numeric",
       year: "numeric",
     });
   const basis = summary.economics?.cost_basis;
-  const runs = data.contributors;
   const partial = summary.window?.since_ms != null && summary.window.since_ms > split;
   const limited = previous?.window?.since_ms != null && previous.window.since_ms > from;
   const metricsOnly = !summary.window || !previous?.window;
@@ -43,7 +39,7 @@ export function PeriodComparison({
       </h2>
       <p className="mt-1 text-label text-ink-muted">
         Runs started {dt(summary.window?.since_ms ?? split)} – {dt(until)} · Through{" "}
-        {new Date(until).toLocaleTimeString()}
+        {new Date(until).toLocaleTimeString(undefined, { timeZone: "UTC" })} UTC
       </p>
       {rows ? (
         <>
@@ -122,49 +118,6 @@ export function PeriodComparison({
             ? " The pricing basis differs between periods."
             : null}
         </p>
-      ) : null}
-      {runs.length > 0 ? (
-        <details className="mt-3 text-label">
-          <summary className="cursor-pointer text-tone-accent-fg">
-            Inspect {runs.length} current {runs.length === 1 ? "run" : "runs"}
-          </summary>
-          {summary.flow && runs.length !== summary.flow.total_runs ? (
-            <p role="status" className="mt-2">
-              The summary includes {summary.flow.total_runs} runs. The visible list covers a
-              different set.
-            </p>
-          ) : null}
-          <ul className="mt-2 divide-y divide-border-subtle">
-            {runs.slice(0, expanded ? runs.length : 8).map((run) => (
-              <li key={run.id}>
-                <Link
-                  to="/runs/$runId"
-                  params={{ runId: run.id }}
-                  className="flex min-h-11 items-center justify-between gap-3 py-2 hover:text-tone-accent-fg"
-                >
-                  <span className="min-w-0 [overflow-wrap:anywhere]">
-                    {run.workflow} · {shortRunId(run.id)}
-                  </span>
-                  <span className="text-right text-caption">
-                    {run.outcome ?? run.status}
-                    {data.denied.has("economics")
-                      ? null
-                      : ` · ${formatTokens(run.usage.weighted_tokens)} weighted`}
-                  </span>
-                </Link>
-              </li>
-            ))}
-          </ul>
-          {runs.length > 8 ? (
-            <button
-              className="min-h-10 text-tone-accent-fg"
-              type="button"
-              onClick={() => setExpanded(!expanded)}
-            >
-              {expanded ? "Show fewer" : "Show all runs"}
-            </button>
-          ) : null}
-        </details>
       ) : null}
     </section>
   );

@@ -1,44 +1,29 @@
-import { BarChart, LineChart, ScatterChart } from "echarts/charts";
-import { GridComponent, LegendComponent, TooltipComponent } from "echarts/components";
+import { BarChart, LineChart } from "echarts/charts";
+import { GridComponent } from "echarts/components";
 import * as echarts from "echarts/core";
 import { SVGRenderer } from "echarts/renderers";
 import { useEffect, useRef } from "react";
 
-echarts.use([
-  BarChart,
-  LineChart,
-  ScatterChart,
-  GridComponent,
-  LegendComponent,
-  TooltipComponent,
-  SVGRenderer,
-]);
+echarts.use([BarChart, LineChart, GridComponent, SVGRenderer]);
 
 export type EChartsOption = echarts.ComposeOption<
   | import("echarts/charts").BarSeriesOption
   | import("echarts/charts").LineSeriesOption
-  | import("echarts/charts").ScatterSeriesOption
   | import("echarts/components").GridComponentOption
-  | import("echarts/components").LegendComponentOption
-  | import("echarts/components").TooltipComponentOption
 >;
 
 export interface EChartsBoxProps {
   option: EChartsOption;
-  height?: number;
   ariaLabel: string;
-  onPointClick?: (params: { name: string; seriesName: string; dataIndex: number }) => void;
 }
 
 /**
  * Tree-shaken SVG-rendered ECharts host sized with ResizeObserver and cleanly
  * disposed on unmount. Uses only Surco theme tokens passed via `option`.
  */
-export function EChartsBox({ option, height = 220, ariaLabel, onPointClick }: EChartsBoxProps) {
+export function EChartsBox({ option, ariaLabel }: EChartsBoxProps) {
   const hostRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<echarts.ECharts | null>(null);
-  const clickHandlerRef = useRef(onPointClick);
-  clickHandlerRef.current = onPointClick;
 
   useEffect(() => {
     const el = hostRef.current;
@@ -51,13 +36,6 @@ export function EChartsBox({ option, height = 220, ariaLabel, onPointClick }: EC
     try {
       chart = echarts.init(el, undefined, { renderer: "svg" });
       chartRef.current = chart;
-      chart.on("click", (params) => {
-        clickHandlerRef.current?.({
-          name: typeof params.name === "string" ? params.name : "",
-          seriesName: typeof params.seriesName === "string" ? params.seriesName : "",
-          dataIndex: typeof params.dataIndex === "number" ? params.dataIndex : 0,
-        });
-      });
     } catch {
       return;
     }
@@ -83,13 +61,5 @@ export function EChartsBox({ option, height = 220, ariaLabel, onPointClick }: EC
     chart.setOption(option, { notMerge: true, lazyUpdate: true });
   }, [option]);
 
-  return (
-    <div
-      ref={hostRef}
-      role="img"
-      aria-label={ariaLabel}
-      style={{ height: `${height}px` }}
-      className={`w-full ${onPointClick ? "cursor-pointer" : ""}`}
-    />
-  );
+  return <div ref={hostRef} role="img" aria-label={ariaLabel} className="h-full w-full" />;
 }

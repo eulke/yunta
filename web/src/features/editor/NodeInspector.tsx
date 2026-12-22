@@ -1,5 +1,5 @@
 import { ArrowDown, ArrowUp, Link2, Plus, Trash2, X } from "lucide-react";
-import { useState } from "react";
+import { useId, useState } from "react";
 import { ConfirmModal } from "../../components/ConfirmModal";
 import { Button, TonePill } from "../../components/ui";
 import type {
@@ -68,6 +68,42 @@ function nodeOptions(peers: string[], placeholder: string) {
   );
 }
 
+function EditChoice({
+  title,
+  label,
+  detail,
+  disabled,
+  edit,
+}: {
+  title: string;
+  label: string;
+  detail: string;
+  disabled: boolean;
+  edit: () => void;
+}) {
+  const description = useId();
+  return (
+    <div className="relative min-w-0 grow p-2">
+      <button
+        className="block font-mono text-caption after:absolute after:inset-0"
+        disabled={disabled}
+        type="button"
+        aria-label={title}
+        aria-describedby={description}
+        onClick={edit}
+      >
+        {label}
+        <span id={description} className="sr-only">
+          {detail}
+        </span>
+      </button>
+      <span aria-hidden="true" className="block text-ink-muted">
+        {detail}
+      </span>
+    </div>
+  );
+}
+
 function Connections({
   node,
   peers,
@@ -95,40 +131,52 @@ function Connections({
   const cycle = target && dependencyCycle(edges, from, to);
 
   return (
-    <section className="space-y-2">
-      <div className="flex gap-1">
+    <section className="studio-deps space-y-2">
+      <div className="studio-direction">
         {[false, true].map((direction) => (
           <Button
             key={String(direction)}
             variant={before === direction ? "secondary" : "ghost"}
             size="sm"
+            aria-label={direction ? "Runs before" : "Runs after"}
             aria-pressed={before === direction}
             onClick={() => {
               setBefore(direction);
               setTarget("");
             }}
           >
-            {direction ? "Runs before" : "Runs after"}
+            {direction ? "Runs before" : "Runs after"}{" "}
+            <span
+              aria-hidden="true"
+              data-count={
+                edges.filter((e) => e.kind === "after" && (direction ? e.from : e.to) === node.id)
+                  .length
+              }
+            />
           </Button>
         ))}
       </div>
-      {after.map((edge) => (
-        <div key={edge.id} className="flex items-center justify-between">
-          <Button size="sm" variant="ghost" onClick={() => onSelect(other(edge))}>
-            {other(edge)}
-          </Button>
-          {!readOnly && (
-            <Button
-              size="sm"
-              variant="ghost"
-              aria-label={`Disconnect ${other(edge)}`}
-              onClick={() => apply({ op: "disconnect", from: edge.from, to: edge.to })}
-            >
-              <X size={16} />
-            </Button>
-          )}
+      {after.length > 0 && (
+        <div className="studio-pills">
+          {after.map((edge) => (
+            <div key={edge.id}>
+              <Button size="sm" variant="ghost" onClick={() => onSelect(other(edge))}>
+                {other(edge)}
+              </Button>
+              {!readOnly && (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  aria-label={`Disconnect ${other(edge)}`}
+                  onClick={() => apply({ op: "disconnect", from: edge.from, to: edge.to })}
+                >
+                  <X size={16} />
+                </Button>
+              )}
+            </div>
+          ))}
         </div>
-      ))}
+      )}
       {!readOnly && candidates.length > 0 && (
         <div className="flex gap-2">
           <select
@@ -155,7 +203,7 @@ function Connections({
         </p>
       )}
       {reads.length > 0 && (
-        <div className="flex flex-wrap items-center gap-1">
+        <div className="studio-reads flex flex-wrap items-center gap-1">
           <span className="text-ink-muted">{before ? "Read by" : "Reads"}</span>
           {reads.map((edge) => (
             <Button size="sm" variant="ghost" key={edge.id} onClick={() => onSelect(other(edge))}>
@@ -380,6 +428,18 @@ export function NodeInspector({
   const blocked = !!pendingName(draft);
   const properties = (
     <StudioProperties
+      connections={
+        node && (
+          <Connections
+            node={node}
+            peers={peers}
+            edges={edges}
+            readOnly={readOnly || blocked}
+            apply={apply}
+            onSelect={onSelect}
+          />
+        )
+      }
       node={node}
       peers={peers}
       properties={node ? (node.properties ?? []) : rootProperties}
@@ -409,8 +469,10 @@ export function NodeInspector({
         </>
       ) : (
         <>
-          <div className="flex gap-2 items-center">
-            <TonePill tone="info">{node.kind}</TonePill>
+          <div className="studio-kind flex gap-2 items-center">
+            <code>
+              {node.kind.charAt(0).toUpperCase() + node.kind.slice(1).replaceAll("_", " ")}
+            </code>
             {node.standby && <TonePill tone="warning">standby</TonePill>}
             <span className="text-caption text-ink-muted grow">
               Lines {node.start_line}–{node.end_line}
@@ -486,14 +548,6 @@ export function NodeInspector({
             </form>
           )}
           {properties}
-          <Connections
-            node={node}
-            peers={peers}
-            edges={edges}
-            readOnly={readOnly || blocked}
-            apply={apply}
-            onSelect={onSelect}
-          />
           {node.kind === "gate" && (
             <section className="space-y-2">
               <div className="flex items-center justify-between">
@@ -513,20 +567,13 @@ export function NodeInspector({
               {node.options.map((opt, i) => (
                 <div key={opt.id}>
                   <div className="flex items-center rounded-sm border border-border-subtle">
-                    <button
-                      className="min-w-0 grow p-2 text-left"
+                    <EditChoice
+                      title={`Edit option ${opt.id}`}
+                      label={opt.id}
+                      detail={`${opt.label}${opt.to ? ` → ${opt.to}` : " · Continue"}${opt.max !== undefined ? ` · max ${opt.max}` : ""}`}
                       disabled={readOnly || blocked}
-                      type="button"
-                      aria-label={`Edit option ${opt.id}`}
-                      onClick={() => setEdit({ kind: "option", original: opt })}
-                    >
-                      <span className="block text-ink-primary">{opt.label}</span>
-                      <span className="font-mono text-caption text-ink-muted">
-                        {opt.id}
-                        {opt.to && ` → ${opt.to}`}
-                        {opt.max !== undefined && ` · max ${opt.max}`}
-                      </span>
-                    </button>
+                      edit={() => setEdit({ kind: "option", original: opt })}
+                    />
                     {!readOnly && (
                       <>
                         {[-1, 1].map((step) => (
@@ -560,6 +607,15 @@ export function NodeInspector({
                       </>
                     )}
                   </div>
+                  {opt.to && (
+                    <button
+                      type="button"
+                      className="studio-target"
+                      onClick={() => onSelect(opt.to as string)}
+                    >
+                      Inspect {opt.to} →
+                    </button>
+                  )}
                   {edit?.kind === "option" && edit.original?.id === opt.id && (
                     <OptionForm {...{ node, peers, apply, cancel }} original={opt} />
                   )}
@@ -590,20 +646,19 @@ export function NodeInspector({
                 key={route.pattern}
                 className="flex items-center rounded-sm border border-border-subtle"
               >
-                <button
-                  className="grow p-2 text-left"
-                  type="button"
+                <EditChoice
+                  title={`Edit route ${route.pattern}`}
+                  label={route.pattern}
                   disabled={blocked || readOnly}
-                  aria-label={`Edit route ${route.pattern}`}
-                  onClick={() => setEdit({ kind: "failure", original: route })}
-                >
-                  <code>{route.pattern}</code>{" "}
-                  {route.action === "ask"
-                    ? "Ask"
-                    : route.action === "retry"
-                      ? `Retry ${route.max}`
-                      : `→ ${route.target} · max ${route.max}`}
-                </button>
+                  edit={() => setEdit({ kind: "failure", original: route })}
+                  detail={
+                    route.action === "ask"
+                      ? "Ask"
+                      : route.action === "retry"
+                        ? `Retry ${route.max}`
+                        : `→ ${route.target} · max ${route.max}`
+                  }
+                />
                 {!readOnly && (
                   <Button
                     size="sm"

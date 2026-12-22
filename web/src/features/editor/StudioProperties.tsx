@@ -1,4 +1,5 @@
 import { X } from "lucide-react";
+import type { ReactNode } from "react";
 import { Button } from "../../components/ui";
 import type { WasmGraphNode, WorkflowEditOp } from "../../lib/domainWasm";
 
@@ -52,6 +53,7 @@ export type PropertyDraft = { kind: "property"; key: string; value: string };
 export type ApplyEdit = (edit: WorkflowEditOp, then?: WorkflowEditOp) => boolean;
 
 export function StudioProperties({
+  connections,
   node,
   properties,
   peers,
@@ -60,6 +62,7 @@ export function StudioProperties({
   setDraft,
   apply,
 }: {
+  connections: ReactNode;
   node: WasmGraphNode | null;
   properties: [string, string | null][];
   peers: string[];
@@ -72,7 +75,8 @@ export function StudioProperties({
   const keys = new Map(properties);
   const first = mainFields[node?.kind ?? ""] ?? [];
   const existing = properties.filter(([, value]) => value !== null).map(([key]) => key);
-  const shown = [...new Set([...first.filter((key) => existing.includes(key)), ...existing])];
+  const primary = first.filter((key) => existing.includes(key));
+  const remaining = existing.filter((key) => !primary.includes(key));
   const absent = properties.filter(([, value]) => value === null).map(([key]) => key);
   const adding = draft && absent.includes(draft.key) ? draft.key : null;
   const field = (key: string) => {
@@ -195,27 +199,33 @@ export function StudioProperties({
   };
 
   return (
-    <section className="space-y-3">
-      {shown.map(field)}
-      {!readOnly && absent.length > 0 && (
-        <select
-          aria-label="Add property"
-          disabled={!!draft}
-          value={adding ?? ""}
-          onChange={(event) => {
-            const key = event.target.value;
-            setDraft(key ? { kind: "property", key, value: "" } : null);
-          }}
-        >
-          <option value="">Add property…</option>
-          {absent.map((key) => (
-            <option key={key} value={key}>
-              {propertyName(key)}
-            </option>
-          ))}
-        </select>
+    <>
+      {primary.length > 0 && (
+        <section className="studio-primary space-y-3">{primary.map(field)}</section>
       )}
-      {adding && field(adding)}
-    </section>
+      {connections}
+      <section className="space-y-3">
+        {remaining.map(field)}
+        {!readOnly && absent.length > 0 && (
+          <select
+            aria-label="Add property"
+            disabled={!!draft}
+            value={adding ?? ""}
+            onChange={(event) => {
+              const key = event.target.value;
+              setDraft(key ? { kind: "property", key, value: "" } : null);
+            }}
+          >
+            <option value="">Add property…</option>
+            {absent.map((key) => (
+              <option key={key} value={key}>
+                {propertyName(key)}
+              </option>
+            ))}
+          </select>
+        )}
+        {adding && field(adding)}
+      </section>
+    </>
   );
 }

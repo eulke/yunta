@@ -242,7 +242,7 @@ export function focusConnections(
   const nodes = flow.nodes.map((n) =>
     n.type === "standbyGroup" || visible.has(n.id)
       ? n
-      : { ...n, style: { ...n.style, opacity: 0.32 } },
+      : { ...n, className: "studio-distant", style: { ...n.style, opacity: 0.72 } },
   );
   return { nodes, edges };
 }
