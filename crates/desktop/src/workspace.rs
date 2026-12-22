@@ -540,12 +540,56 @@ pub struct ProjectEntry {
     pub path: String,
 }
 
+/// Server-wide access notice shown before saving a new workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceCreationNotice {
+    /// Confirmed unmanaged server: saving creates the first workspace and enables checks server-wide.
+    FirstWorkspace,
+    /// Empty catalog with unavailable server state: warn conditionally without assuming server state.
+    PossibleFirstWorkspace,
+    /// Empty catalog on a server where project access checks remain active.
+    ManagedEmpty,
+    /// One or more workspaces exist in the catalog.
+    Managed,
+}
+
+impl WorkspaceCreationNotice {
+    /// Returns the prominent warning shown before saving when server-wide checks may turn on.
+    #[must_use]
+    pub const fn warning_banner(self) -> Option<&'static str> {
+        match self {
+            Self::FirstWorkspace => Some(
+                "The first workspace enables project access checks across the entire server, including unassigned projects. Removing the last workspace leaves these checks active.",
+            ),
+            Self::PossibleFirstWorkspace => Some(
+                "If this is the server's first workspace, saving enables project access checks across the entire server, including unassigned projects. Removing the last workspace leaves these checks active.",
+            ),
+            Self::ManagedEmpty | Self::Managed => None,
+        }
+    }
+
+    /// Returns the guidance shown under the workspace name field during creation.
+    #[must_use]
+    pub const fn creation_hint(self) -> &'static str {
+        match self {
+            Self::ManagedEmpty => {
+                "Project access checks remain active across the server. Choose registered projects. New workspaces start with administrator access; grant team access in the web app or CLI."
+            }
+            Self::FirstWorkspace | Self::PossibleFirstWorkspace | Self::Managed => {
+                "Choose registered projects. New workspaces start with administrator access; grant team access in the web app or CLI."
+            }
+        }
+    }
+}
+
 /// Product workspace selection shared by the sessions dock and the Start Run form.
 #[derive(Debug, Clone, Default)]
 pub struct WorkspacePicker {
     pub items: Vec<Workspace>,
     pub workflows: Vec<WorkflowSummaryView>,
     pub can_manage: bool,
+    /// Server-reported `workspace.enabled` state when available (`None` if unavailable).
+    pub access_checks_enabled: Option<bool>,
     pub selected: Option<String>,
     pub project: Option<String>,
     pub draft: Option<Workspace>,
@@ -554,6 +598,19 @@ pub struct WorkspacePicker {
 }
 
 impl WorkspacePicker {
+    /// Classifies which access notice applies before saving a new workspace.
+    #[must_use]
+    pub fn creation_notice(&self) -> WorkspaceCreationNotice {
+        if !self.items.is_empty() {
+            return WorkspaceCreationNotice::Managed;
+        }
+        match self.access_checks_enabled {
+            Some(false) => WorkspaceCreationNotice::FirstWorkspace,
+            Some(true) => WorkspaceCreationNotice::ManagedEmpty,
+            None => WorkspaceCreationNotice::PossibleFirstWorkspace,
+        }
+    }
+
     pub fn active(&self) -> Option<&Workspace> {
         let id = self.selected.as_ref()?;
         self.items.iter().find(|w| &w.id == id)
@@ -1466,6 +1523,7 @@ impl DesktopStore {
         self.projects = data.projects;
         self.workspace_picker = WorkspacePicker {
             can_manage: true,
+            access_checks_enabled: Some(true),
             items: vec![Workspace {
                 name: "Engineering".into(),
                 id: "engineering".into(),
@@ -3092,9 +3150,18 @@ impl DesktopStore {
         true
     }
 
-    pub fn apply_workspace_list(&mut self, list: WorkspaceListResult) {
+    pub fn apply_workspace_list(
+        &mut self,
+        list: WorkspaceListResult,
+        access_checks_enabled: Option<bool>,
+    ) {
         self.workspace_picker.items = list.items;
         self.workspace_picker.can_manage = list.can_manage;
+        self.workspace_picker.access_checks_enabled = if self.workspace_picker.items.is_empty() {
+            access_checks_enabled
+        } else {
+            Some(true)
+        };
         if !list.can_manage {
             self.workspace_picker.draft = None;
         }

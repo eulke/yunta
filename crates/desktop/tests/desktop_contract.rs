@@ -8117,3 +8117,348 @@ fn providers_view_renders_gateway_metadata_and_gateway_unavailable_preflight(
         )));
     });
 }
+
+#[test]
+fn workspace_creation_notice_distinguishes_first_managed_empty_and_unknown_states() {
+    use yunta_desktop::workspace::{WorkspaceCreationNotice, WorkspacePicker};
+    use yunta_domain::workspaces::{Workspace, WorkspaceListResult};
+
+    let mut picker = WorkspacePicker {
+        can_manage: true,
+        access_checks_enabled: Some(false),
+        ..Default::default()
+    };
+    assert_eq!(
+        picker.creation_notice(),
+        WorkspaceCreationNotice::FirstWorkspace
+    );
+    let first_warning = picker
+        .creation_notice()
+        .warning_banner()
+        .expect("first workspace must warn before saving");
+    assert!(first_warning.contains("entire server"));
+    assert!(first_warning.contains("unassigned projects"));
+    assert!(first_warning.contains("Removing the last workspace leaves these checks active"));
+    assert!(picker
+        .creation_notice()
+        .creation_hint()
+        .contains("web app or CLI"));
+
+    picker.access_checks_enabled = Some(true);
+    assert_eq!(
+        picker.creation_notice(),
+        WorkspaceCreationNotice::ManagedEmpty
+    );
+    assert_eq!(picker.creation_notice().warning_banner(), None);
+    assert!(picker
+        .creation_notice()
+        .creation_hint()
+        .contains("remain active across the server"));
+    assert!(picker
+        .creation_notice()
+        .creation_hint()
+        .contains("web app or CLI"));
+
+    picker.access_checks_enabled = None;
+    assert_eq!(
+        picker.creation_notice(),
+        WorkspaceCreationNotice::PossibleFirstWorkspace
+    );
+    let conditional_warning = picker
+        .creation_notice()
+        .warning_banner()
+        .expect("unavailable state must warn conditionally");
+    assert!(conditional_warning.starts_with("If this is the server's first workspace"));
+    assert!(conditional_warning.contains("entire server"));
+    assert!(conditional_warning.contains("unassigned projects"));
+    assert!(conditional_warning.contains("Removing the last workspace leaves these checks active"));
+
+    picker.items.push(Workspace {
+        id: "payments".into(),
+        name: "Payments".into(),
+        projects: vec!["api".into()],
+        ..Default::default()
+    });
+    assert_eq!(picker.creation_notice(), WorkspaceCreationNotice::Managed);
+    assert_eq!(picker.creation_notice().warning_banner(), None);
+    assert!(picker
+        .creation_notice()
+        .creation_hint()
+        .contains("web app or CLI"));
+
+    let preview_opt = DaemonOption {
+        id: "preview".to_string(),
+        label: "preview".to_string(),
+        is_remote: false,
+        is_preview: true,
+    };
+    let mut store = DesktopStore::new(
+        preview_opt.clone(),
+        vec![preview_opt],
+        PersistedWorkspaceGeometry::default(),
+        None,
+    );
+    assert_eq!(
+        store.workspace_picker.creation_notice(),
+        WorkspaceCreationNotice::Managed
+    );
+    store.apply_workspace_list(
+        WorkspaceListResult {
+            items: Vec::new(),
+            can_manage: true,
+        },
+        Some(true),
+    );
+    assert_eq!(
+        store.workspace_picker.creation_notice(),
+        WorkspaceCreationNotice::ManagedEmpty
+    );
+    store.apply_workspace_list(
+        WorkspaceListResult {
+            items: Vec::new(),
+            can_manage: true,
+        },
+        None,
+    );
+    assert_eq!(
+        store.workspace_picker.creation_notice(),
+        WorkspaceCreationNotice::PossibleFirstWorkspace
+    );
+    store.apply_workspace_list(
+        WorkspaceListResult {
+            items: vec![Workspace {
+                id: "core".into(),
+                name: "Core".into(),
+                projects: vec!["api".into()],
+                ..Default::default()
+            }],
+            can_manage: true,
+        },
+        None,
+    );
+    assert_eq!(store.workspace_picker.access_checks_enabled, Some(true));
+    assert_eq!(
+        store.workspace_picker.creation_notice(),
+        WorkspaceCreationNotice::Managed
+    );
+}
+
+#[gpui::test]
+fn workspace_creation_view_syncs_server_enabled_state_and_renders_all_notice_modes(
+    cx: &mut TestAppContext,
+) {
+    use gpui::VisualTestContext;
+    use std::sync::Mutex;
+    use yunta_desktop::connection::DesktopTransport;
+    use yunta_desktop::workspace::{FactorySection, WorkspaceCreationNotice};
+    use yunta_protocol::error::{ErrorCode, ProtocolError};
+    use yunta_protocol::methods::Role;
+    use yunta_protocol::views::{DaemonStatusView, MigrationPlanView, PreflightReport};
+
+    #[derive(Clone, Copy)]
+    enum EnabledMode {
+        False,
+        True,
+        Unavailable,
+    }
+
+    struct WorkspaceNoticeTransport {
+        enabled_mode: Arc<Mutex<EnabledMode>>,
+        saved: Arc<Mutex<Vec<Value>>>,
+        notify: Arc<tokio::sync::Notify>,
+    }
+
+    impl DesktopTransport for WorkspaceNoticeTransport {
+        fn connected_role(&self) -> Option<Role> {
+            Some(Role::Admin)
+        }
+
+        fn invoke(
+            &self,
+            method: Method,
+            params: Value,
+        ) -> futures_util::future::BoxFuture<'static, Result<Value, ProtocolError>> {
+            let enabled_mode = *self.enabled_mode.lock().unwrap();
+            let saved = Arc::clone(&self.saved);
+            let notify = Arc::clone(&self.notify);
+            Box::pin(async move {
+                notify.notify_waiters();
+                match method {
+                    Method::DaemonStatus => Ok(serde_json::to_value(DaemonStatusView {
+                        version: "0.0.0-test".into(),
+                        uptime_secs: 10,
+                        sandbox_backend: "seatbelt".into(),
+                        live_runs: 0,
+                        waiting_runs: 0,
+                        socket_path: "/tmp/yunta.sock".into(),
+                        build_id: None,
+                        exe_path: None,
+                        exe_fingerprint: None,
+                        instance_id: None,
+                        active_clients: 1,
+                        failed_deliveries: 0,
+                        maintenance_reason: None,
+                    })
+                    .unwrap()),
+                    Method::MigrationPlan => Ok(serde_json::to_value(MigrationPlanView {
+                        ready: true,
+                        maintenance_mode: false,
+                        schema_version: 8,
+                        supported_schema_version: 8,
+                        projection_version: 1,
+                        supported_projection_version: 1,
+                        items: Vec::new(),
+                    })
+                    .unwrap()),
+                    Method::WorkflowList => Ok(json!({ "items": [], "next_cursor": null })),
+                    Method::ProjectList => Ok(json!({ "items": ["api=/test/api"] })),
+                    Method::WorkspaceList => {
+                        let items = saved.lock().unwrap().clone();
+                        Ok(json!({ "items": items, "can_manage": true }))
+                    }
+                    Method::WorkspaceEnabled => match enabled_mode {
+                        EnabledMode::False => Ok(json!(false)),
+                        EnabledMode::True => Ok(json!(true)),
+                        EnabledMode::Unavailable => Err(ProtocolError::new(
+                            ErrorCode::Internal,
+                            None,
+                            "workspace.enabled unavailable",
+                        )),
+                    },
+                    Method::WorkspaceSave => {
+                        let ws = params["workspace"].clone();
+                        saved.lock().unwrap().push(ws.clone());
+                        Ok(ws)
+                    }
+                    Method::RunPreflight => Ok(serde_json::to_value(PreflightReport {
+                        target: None,
+                        ok: true,
+                        workflow: "yunta/fix".into(),
+                        base_sha: "abc123".into(),
+                        errors: Vec::new(),
+                        warnings: Vec::new(),
+                        issues: Vec::new(),
+                        project_initialized: true,
+                        inputs: Vec::new(),
+                    })
+                    .unwrap()),
+                    Method::RunList | Method::DecisionList => {
+                        Ok(json!({ "items": [], "next_cursor": null }))
+                    }
+                    _ => Ok(json!({ "ok": true })),
+                }
+            })
+        }
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let enabled_mode = Arc::new(Mutex::new(EnabledMode::False));
+    let saved = Arc::new(Mutex::new(Vec::new()));
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let transport = Arc::new(WorkspaceNoticeTransport {
+        enabled_mode: Arc::clone(&enabled_mode),
+        saved: Arc::clone(&saved),
+        notify: Arc::clone(&notify),
+    });
+
+    let live_opt = DaemonOption {
+        id: "local:/tmp/yunta-workspace-notice.sock".to_string(),
+        label: "local".to_string(),
+        is_remote: false,
+        is_preview: false,
+    };
+    let (store, connection) = cx.update(|cx| {
+        let store = cx.new(|_| {
+            DesktopStore::new(
+                live_opt.clone(),
+                vec![live_opt],
+                PersistedWorkspaceGeometry::default(),
+                None,
+            )
+        });
+        let conn =
+            cx.new(|cx| DaemonConnection::new(transport, rt.handle().clone(), store.clone(), cx));
+        (store, conn)
+    });
+
+    let main_handle =
+        cx.add_window(|window, cx| MainWindow::new(store.clone(), connection.clone(), window, cx));
+    let mut main_cx = VisualTestContext::from_window(main_handle.into(), cx);
+
+    let wait_until =
+        |main_cx: &mut VisualTestContext, cond: &dyn Fn(&DesktopStore) -> bool, label: &str| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                main_cx.run_until_parked();
+                if store.read_with(main_cx, |s, _| cond(s)) {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "timed out waiting for {label}");
+                let n = Arc::clone(&notify);
+                let _ = rt.block_on(async move {
+                    tokio::time::timeout(Duration::from_millis(25), n.notified()).await
+                });
+            }
+        };
+
+    // 1. Fresh unmanaged server (`workspace.enabled == false`) -> FirstWorkspace warning.
+    wait_until(
+        &mut main_cx,
+        &|s| {
+            s.workspace_picker.can_manage
+                && s.workspace_picker.creation_notice() == WorkspaceCreationNotice::FirstWorkspace
+        },
+        "initial unmanaged workspace state",
+    );
+    store.update(&mut main_cx, |s, cx| {
+        s.open_factory_tab(FactorySection::StartRun);
+        s.workspace_picker.draft = Some(yunta_domain::workspaces::Workspace {
+            name: "Payments".into(),
+            projects: vec!["api".into()],
+            ..Default::default()
+        });
+        cx.notify();
+    });
+    main_cx.run_until_parked();
+
+    // 2. Empty catalog already in managed mode (`workspace.enabled == true`) -> ManagedEmpty.
+    *enabled_mode.lock().unwrap() = EnabledMode::True;
+    connection.update(&mut main_cx, |c, cx| {
+        c.refresh_workspace_access_state(cx);
+    });
+    wait_until(
+        &mut main_cx,
+        &|s| s.workspace_picker.creation_notice() == WorkspaceCreationNotice::ManagedEmpty,
+        "managed empty workspace state",
+    );
+    main_cx.run_until_parked();
+
+    // 3. Unavailable `workspace.enabled` -> PossibleFirstWorkspace conditional warning.
+    *enabled_mode.lock().unwrap() = EnabledMode::Unavailable;
+    connection.update(&mut main_cx, |c, cx| {
+        c.refresh_workspace_access_state(cx);
+    });
+    wait_until(
+        &mut main_cx,
+        &|s| {
+            s.workspace_picker.creation_notice() == WorkspaceCreationNotice::PossibleFirstWorkspace
+        },
+        "unavailable workspace.enabled state",
+    );
+    main_cx.run_until_parked();
+
+    // 4. Saving transitions directly to Managed with access checks known active.
+    connection.update(&mut main_cx, |c, cx| c.create_workspace(cx));
+    wait_until(
+        &mut main_cx,
+        &|s| {
+            s.workspace_picker.selected.as_deref() == Some("payments")
+                && s.workspace_picker.access_checks_enabled == Some(true)
+                && s.workspace_picker.creation_notice() == WorkspaceCreationNotice::Managed
+        },
+        "workspace creation sets managed state",
+    );
+}

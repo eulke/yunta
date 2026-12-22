@@ -1476,6 +1476,22 @@ impl DaemonConnection {
                                 .ok()
                                 .and_then(|v| serde_json::from_value::<WorkspaceListResult>(v).ok())
                         };
+                    let workspace_access_enabled = if workspaces
+                        .as_ref()
+                        .is_some_and(|list| !list.items.is_empty())
+                    {
+                        Some(true)
+                    } else if workspaces.as_ref().is_some_and(|list| list.can_manage)
+                        && eff_role.is_none_or(|r| r.can_invoke(Method::WorkspaceEnabled))
+                    {
+                        transport
+                            .invoke(Method::WorkspaceEnabled, json!({}))
+                            .await
+                            .ok()
+                            .and_then(|v| serde_json::from_value::<bool>(v).ok())
+                    } else {
+                        None
+                    };
                     let project_workflows = if let Some(project) = selected_project.filter(|id| {
                         workspaces
                             .as_ref()
@@ -1530,6 +1546,7 @@ impl DaemonConnection {
                         workflows,
                         projects,
                         workspaces,
+                        workspace_access_enabled,
                         project_workflows,
                         daemon_status,
                         migration_plan,
@@ -1589,6 +1606,7 @@ impl DaemonConnection {
                         workflows,
                         projects,
                         workspaces,
+                        workspace_access_enabled,
                         project_workflows,
                         daemon_status,
                         migration_plan,
@@ -1609,10 +1627,13 @@ impl DaemonConnection {
                             apply_migration_plan_fetch(s, migration_plan);
                         }
                         s.workflows = workflows;
-                        s.apply_workspace_list(workspaces.unwrap_or(WorkspaceListResult {
-                            items: Vec::new(),
-                            can_manage: false,
-                        }));
+                        s.apply_workspace_list(
+                            workspaces.unwrap_or(WorkspaceListResult {
+                                items: Vec::new(),
+                                can_manage: false,
+                            }),
+                            workspace_access_enabled,
+                        );
                         s.workspace_picker.workflows = project_workflows;
                         if s.start_run_workflow.trim().is_empty() {
                             if let Some(first) = s.start_workflows().first() {
@@ -2910,6 +2931,51 @@ impl DaemonConnection {
         }
     }
 
+    /// Refreshes whether server-wide workspace access checks are active before creating a workspace.
+    pub fn refresh_workspace_access_state(&self, cx: &mut Context<Self>) {
+        let s = self.store.read(cx);
+        if s.active_daemon.is_preview
+            || s.active_daemon.is_unconfigured()
+            || !s.is_admin()
+            || !s.workspace_picker.can_manage
+            || !s.workspace_picker.items.is_empty()
+            || s.maintenance_reason.is_some()
+        {
+            return;
+        }
+        let transport = Arc::clone(&self.transport);
+        let expected_gen = transport.current_generation();
+        let runtime = self.runtime.clone();
+        let epoch_ref = Arc::clone(&self.epoch);
+        let req_epoch = epoch_ref.load(Ordering::Acquire);
+        cx.spawn(async move |entity, cx| {
+            let enabled = runtime
+                .spawn(async move {
+                    transport
+                        .invoke_for_generation(expected_gen, Method::WorkspaceEnabled, json!({}))
+                        .await
+                        .ok()
+                        .and_then(|v| serde_json::from_value::<bool>(v).ok())
+                })
+                .await
+                .ok()
+                .flatten();
+            if epoch_ref.load(Ordering::Acquire) != req_epoch {
+                return;
+            }
+            // best-effort: a closed desktop window no longer needs the notice state update.
+            let _ = entity.update(cx, |conn, cx| {
+                conn.store.update(cx, |s, cx| {
+                    if s.workspace_picker.items.is_empty() {
+                        s.workspace_picker.access_checks_enabled = enabled;
+                        cx.notify();
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
     /// Creates a workspace on the selected daemon.
     pub fn create_workspace(&self, cx: &mut Context<Self>) {
         let s = self.store.read(cx);
@@ -2976,6 +3042,7 @@ impl DaemonConnection {
                             let id = workspace.id.clone();
                             s.workspace_picker.items.retain(|item| item.id != id);
                             s.workspace_picker.items.push(workspace);
+                            s.workspace_picker.access_checks_enabled = Some(true);
                             Some(id)
                         }
                         Err(message) => {
@@ -5805,6 +5872,7 @@ enum RefreshOutcome {
         workflows: Vec<WorkflowSummaryView>,
         projects: Vec<String>,
         workspaces: Option<WorkspaceListResult>,
+        workspace_access_enabled: Option<bool>,
         project_workflows: Vec<WorkflowSummaryView>,
         daemon_status: Option<DaemonStatusView>,
         migration_plan: MigrationPlanFetch,

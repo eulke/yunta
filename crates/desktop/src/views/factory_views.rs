@@ -879,7 +879,15 @@ impl FactoryWorkspaceView {
                 )),
         );
 
-        if !can_start && maintenance_reason.is_none() {
+        let creating_workspace = {
+            let s = self.store.read(cx);
+            s.workspace_picker.draft.is_some()
+                && s.workspace_picker.can_manage
+                && s.is_admin()
+                && s.maintenance_reason.is_none()
+        };
+
+        if !can_start && !creating_workspace && maintenance_reason.is_none() {
             let role_msg = if !connected_role_known && !is_read_only {
                 "Connecting to daemon and checking role permissions..."
             } else {
@@ -899,7 +907,7 @@ impl FactoryWorkspaceView {
         }
 
         col = col.child(self.workspace_picker(theme, cx));
-        if self.store.read(cx).workspace_picker.draft.is_some() {
+        if creating_workspace {
             return col.into_any_element();
         }
 

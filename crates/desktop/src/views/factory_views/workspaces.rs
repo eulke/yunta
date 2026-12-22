@@ -24,8 +24,24 @@ pub(super) fn destination(target: &RunTargetView) -> String {
 
 fn hint(text: impl Into<SharedString>, theme: &DesktopTheme) -> Div {
     div()
+        .w_full()
+        .min_w_0()
         .text_size(theme.type_px(TypeRole::Caption))
         .text_color(theme.ink_muted())
+        .child(text.into())
+}
+
+fn warning_banner(text: impl Into<SharedString>, theme: &DesktopTheme) -> Div {
+    div()
+        .w_full()
+        .min_w_0()
+        .p(theme.space(Space::Sm))
+        .rounded(theme.radius(RadiusStep::Sm))
+        .bg(theme.tone_warning_bg())
+        .border_1()
+        .border_color(theme.tone_warning_fg())
+        .text_size(theme.type_px(TypeRole::Label))
+        .text_color(theme.tone_warning_fg())
         .child(text.into())
 }
 
@@ -48,9 +64,14 @@ impl FactoryWorkspaceView {
             .border_color(theme.border_subtle());
 
         if let Some(draft) = picker.draft.as_ref().filter(|_| can_manage) {
-            card = card.child(section_label("NEW WORKSPACE", theme))
+            let notice = picker.creation_notice();
+            card = card.child(section_label("NEW WORKSPACE", theme));
+            if let Some(warning) = notice.warning_banner() {
+                card = card.child(warning_banner(warning, theme));
+            }
+            card = card
                 .child(self.workspace_name_input.clone())
-                .child(hint("Choose registered projects. Only administrators have access until you assign members.", theme));
+                .child(hint(notice.creation_hint(), theme));
             let mut choices = div()
                 .flex()
                 .flex_row()
@@ -141,11 +162,16 @@ impl FactoryWorkspaceView {
                 enabled,
                 theme,
                 cx.listener(|this, _, window, cx| {
-                    this.store.update(cx, |s, cx| {
+                    let should_refresh_access = this.store.update(cx, |s, cx| {
                         s.workspace_picker.draft = Some(Workspace::default());
                         s.workspace_picker.error = None;
                         cx.notify();
+                        s.workspace_picker.items.is_empty() && !s.active_daemon.is_preview
                     });
+                    if should_refresh_access {
+                        this.connection
+                            .update(cx, |c, cx| c.refresh_workspace_access_state(cx));
+                    }
                     this.workspace_name_input.focus_handle(cx).focus(window, cx);
                 }),
             ));
