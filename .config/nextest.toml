@@ -15,6 +15,5 @@ failure-output = "immediate-final"
 # Unix it asks the test to stop and kills it ten seconds later, on Windows
 # it kills it at once. A test that hangs then fails by name instead of
 # holding its job to the job's limit. The slowest test takes well under a
-# minute on a hosted runner, so five minutes stops no test that is still
-# doing its work.
+# minute on a hosted runner, and five minutes is several times that.
 slow-timeout = { period = "60s", terminate-after = 5 }
