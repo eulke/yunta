@@ -5,6 +5,11 @@ name: Release
 # The GitHub release is the single source of truth; downstream channels
 # (GHCR container images, Homebrew tap, install.sh verification) consume its
 # built archives and never recompile from source.
+#
+# The account runs at most five macOS jobs at once, and a release runs at most
+# four: the two macOS targets of `build-unix`, the macOS `build-desktop`, and
+# the macOS job of `canary` run side by side after `plan`; `update-tap` and the
+# macOS `install` start only after `release`, which waits for all four.
 on:
   workflow_dispatch:
 
@@ -78,6 +83,17 @@ jobs:
     needs: plan
     if: needs.plan.outputs.publish == 'true'
     uses: ./.github/workflows/audit.yml # zizmor: ignore[self-repository]
+
+  # The newest provider CLIs launch through this commit's `yunta` before anything
+  # publishes. A repository with no provider secrets skips each provider, the
+  # canary's summary in this run says so, and the release publishes.
+  canary:
+    needs: plan
+    if: needs.plan.outputs.publish == 'true'
+    uses: ./.github/workflows/canary.yml # zizmor: ignore[self-repository]
+    secrets:
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
 
   build-web:
     needs: plan
@@ -350,7 +366,7 @@ jobs:
           if-no-files-found: error
 
   release:
-    needs: [plan, audit, build-unix, build-windows, build-desktop, build-schemas-and-sbom]
+    needs: [plan, audit, canary, build-unix, build-windows, build-desktop, build-schemas-and-sbom]
     if: needs.plan.outputs.publish == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10

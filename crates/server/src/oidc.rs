@@ -198,7 +198,6 @@ struct CachedJwks {
     discovered_at_ms: i64,
     keys: Vec<Jwk>,
     fetched_at_ms: i64,
-    static_keys: bool,
 }
 
 /// External OIDC bearer JWT verifier backed by `jsonwebtoken` with cached JWKS fetching.
@@ -226,37 +225,6 @@ impl OidcVerifier {
             config,
             http,
             cache: RwLock::new(CachedJwks::default()),
-            refresh_lock: tokio::sync::Mutex::new(()),
-        })
-    }
-
-    /// Creates an [`OidcVerifier`] backed by a static in-memory JWK set (for deterministic tests).
-    pub fn with_static_jwks(
-        config: OidcConfig,
-        keys: Vec<Jwk>,
-        ca_bundle: &CaBundle,
-    ) -> Result<Self, ProtocolError> {
-        let allow_loopback = issuer_is_loopback(&config.issuer);
-        let allow_private_issuer = issuer_is_private_literal(&config.issuer);
-        let issuer_host_name = issuer_host(&config.issuer);
-        let http = build_oidc_http_client(
-            ca_bundle,
-            allow_loopback,
-            issuer_host_name,
-            allow_private_issuer,
-        )?;
-        Ok(Self {
-            config,
-            http,
-            cache: RwLock::new(CachedJwks {
-                jwks_uri: None,
-                authorization_endpoint: None,
-                token_endpoint: None,
-                discovered_at_ms: i64::MAX / 2,
-                keys,
-                fetched_at_ms: i64::MAX / 2,
-                static_keys: true,
-            }),
             refresh_lock: tokio::sync::Mutex::new(()),
         })
     }
@@ -290,8 +258,7 @@ impl OidcVerifier {
     ) -> Result<OidcBrowserEndpoints, ProtocolError> {
         {
             let guard = self.cache.read().await;
-            let fresh = guard.static_keys
-                || now_ms.saturating_sub(guard.discovered_at_ms) < JWKS_CACHE_TTL_MS;
+            let fresh = now_ms.saturating_sub(guard.discovered_at_ms) < JWKS_CACHE_TTL_MS;
             if fresh {
                 if let (Some(auth), Some(tok)) = (
                     guard.authorization_endpoint.as_ref(),
@@ -602,13 +569,12 @@ impl OidcVerifier {
     ) -> Result<Vec<Jwk>, ProtocolError> {
         let (cached_keys, needs_refresh, can_refresh) = {
             let guard = self.cache.read().await;
-            let expired = !guard.static_keys
-                && (guard.keys.is_empty()
-                    || now_ms.saturating_sub(guard.fetched_at_ms) >= JWKS_CACHE_TTL_MS);
+            let expired = guard.keys.is_empty()
+                || now_ms.saturating_sub(guard.fetched_at_ms) >= JWKS_CACHE_TTL_MS;
             let matched = filter_keys(&guard.keys, kid);
-            let unknown_kid = !guard.static_keys && kid.is_some() && matched.is_empty();
-            let cooldown_ok = !guard.static_keys
-                && now_ms.saturating_sub(guard.fetched_at_ms) >= JWKS_REFRESH_COOLDOWN_MS;
+            let unknown_kid = kid.is_some() && matched.is_empty();
+            let cooldown_ok =
+                now_ms.saturating_sub(guard.fetched_at_ms) >= JWKS_REFRESH_COOLDOWN_MS;
             (matched, expired || unknown_kid, expired || cooldown_ok)
         };
 
@@ -636,9 +602,6 @@ impl OidcVerifier {
         let _refresh_guard = self.refresh_lock.lock().await;
         let cached_jwks_uri = {
             let guard = self.cache.read().await;
-            if guard.static_keys {
-                return Ok(());
-            }
             let expired = guard.keys.is_empty()
                 || now_ms.saturating_sub(guard.fetched_at_ms) >= JWKS_CACHE_TTL_MS;
             let matched = filter_keys(&guard.keys, kid);

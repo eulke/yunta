@@ -10,10 +10,13 @@ Check `yunta status <run-id> --json` before taking recovery actions. A **waiting
 | Schema or projection blocks startup | Run `yunta migrate --check`, back up the store, then `yunta migrate --apply`. |
 | Preflight, `yunta provider status`, or a failure decision reports `protected_symlink_escape` | A file the provider must not change (such as `~/.claude/settings.json`) is a symbolic link inside a directory the CLI writes, which the sandbox cannot keep read-only. Replace the link with a regular copy of the file it points to. |
 | Session fails on a symlinked protected path in the repository | Replace symlinked protected files (`CLAUDE.md`) with regular copies or move them outside the writable root. |
-| Preflight, `yunta check --config`, or a failure decision reports `read_deny_hides_provider_path` | Remove or narrow the `permissions.read.deny` entry that hides the provider's binary, toolchain directory, or the login it uses. |
+| Preflight, `yunta check --config`, or a failure decision reports `read_deny_hides_provider_path` | Remove or narrow the `permissions.read.deny` entry that hides the provider's binary, toolchain directory (including `~/.codex/packages`), or the login it uses. An entry may use `*` only in its last component; a layer with any other pattern does not parse, and the diagnostic names the entry. |
+| Preflight, `yunta provider status`, or a failure decision reports `codex_login_in_keyring` | Codex keeps its login in the operating system's keyring, which no confined session reaches. Set `cli_auth_credentials_store = "file"` in `~/.codex/config.toml` and run `codex login`, give the provider a secret in `OPENAI_API_KEY`, or set `providers.<id>.loads: person`. |
+| Preflight, `yunta provider status`, or a failure decision reports `login_file_not_shareable` | On Linux, `bwrap` cannot let Codex replace `~/.codex/auth.json` when it refreshes the login, so a Codex session under `loads: run` cannot use that login. Give the provider a secret in `OPENAI_API_KEY`, or set `providers.<id>.loads: person`, which runs Codex in your own `~/.codex`. |
 | Preflight, `yunta provider status`, or a failure decision reports `login_file_outside_cli_home`, `login_file_hard_linked`, or `login_file_not_writable` | `~/.codex/auth.json` must be Codex's own writable file with one name, directly in `~/.codex`. Replace a link to a file elsewhere with the file itself (or link `~/.codex` as a whole), remove the file's other hard links, or make it writable by the account Yunta runs as. Or give the provider a secret in `OPENAI_API_KEY`, which links no login. |
 | Preflight, `yunta provider status`, or a failure decision reports `login_lock_not_regular` | Remove the lock the issue names (`~/.codex/auth.lock` or `~/.codex/auth.json.lock`); Codex creates it again as a regular file. |
 | Preflight, `yunta provider status`, or a failure decision reports `codex_config_unreadable` | Make `~/.codex/config.toml` a readable UTF-8 TOML file within the size Yunta reads, or remove it, which means Codex's default login store. |
+| Preflight, a provider probe, or a failure decision reports `machine_base_url_undeclared` | This machine's managed settings send the CLI's model traffic to a base URL no gateway declares. Declare it as the provider's gateway, as the fix shows, with `access: private` for a loopback or private address. |
 | Preflight, a provider probe, or a failure decision reports `machine_base_url_unusable` | This machine's managed settings impose a base URL Yunta cannot open. Ask the administrator to set it to an `http://` or `https://` URL with no user name, password, or query, then declare a gateway that opens it. |
 | A runner's account runs out of quota or refuses its credential | The run waits on the node's failure decision. Restore access and answer `retry`, or change the runner in your configuration and answer `rebind` (see [Change a live run](#change-a-live-run)). |
 | Gate waits on review | Run `yunta decide <run-id>` (resuming does not answer an open gate). |
@@ -73,7 +76,7 @@ yunta resume <run-id>
 
 `yunta grant` raises the run's token budget. `--cap` names another cap, and `--node <node>` raises it at that node only: `yunta grant <run-id> 20000 --cap session_tokens --node sort`. The run's token budget belongs to the run and takes no node.
 
-- **Amounts:** The amount takes the notation your configuration takes for the same limit: a whole number of weighted tokens, visits, or processes (`20000`), a duration of wall time (`10m`, `1h 30m`), or a size of memory or disk (`512MiB`, `2GiB`, or a bare number of bytes). `yunta grant <run-id> 10m --cap wall_time --node sort` prints `granted node sort 10m more of wall time`; `600000` for wall time is refused, because a duration needs its unit.
+- **Amounts:** The amount takes the notation your configuration takes for the same limit: a whole number of weighted tokens, visits, or processes (`20000`), a duration of wall time (`10m`, `1h 30m`), or a size of memory or disk (`512MiB`, `2GiB`, or a bare number of bytes). `yunta grant <run-id> 10m --cap wall_time --node sort` prints `granted node sort 10m more of wall time`; `600000` for wall time is refused, because a duration needs its unit. Quote an amount that holds a space, such as `'1h 30m'`, so the shell passes it as one argument.
 - **Only existing limits:** A grant adds to a limit the run has and never sets one. A cap the run does not limit, such as a token budget of `0` or wall time at a node with no `timeout` and no session wall limit, is refused, because there is nothing to raise.
 
 Pass `--runner <alternate-runner>` to `yunta resume` to continue an interrupted visit on another configured runner over the intact worktree with a deterministic Handover Digest, preserving all completed tasks and worktree changes.
@@ -125,6 +128,7 @@ builder failed: the provider account's quota is exhausted
 - **What the answer prints:** Each runner the engine recorded, `from -> to`, read from the run's log. A configuration edited again after the decision showed it prints what was applied, not what was shown.
 - **Checks:** A new definition must pass the organization policy and gateway checks a start applies, and its provider must be one the run's start knew. With nothing to apply, or a definition the checks refuse, the answer says why and the decision stays open.
 - **Other changes:** When other keys or the workflow changed too, the decision lists them. A live run keeps what it started with, and a new run takes them. Replay reads the recorded definitions, never your files.
+- **Limits:** The decision names only the runners the failed node reaches through its fallbacks, so a change to another runner is neither shown nor applied. Its heading names the file that defines the first runner that changed, even when two files changed runners. A node that names no runner takes the run's first runner by name, so a fallback that `rebind` adds under a name that sorts first becomes the runner of those nodes.
 - **Terminal review:** In `yunta tui`, the review reads the decision again when you return to the terminal window, so an edit made elsewhere shows there (see [Failure and cap decisions](tui.md#failure-and-cap-decisions)).
 
 ### Grant more on a cap decision
@@ -147,6 +151,7 @@ sort stopped: 30m 1s of wall time, over its cap of 30m
 
 - **Where a grant goes:** A grant of the run's token budget goes to the run. A grant of `session_tokens`, `wall_time`, `memory`, `processes`, `disk`, or `visits` goes to the node that stopped, and the retry runs under the raised limit.
 - **Organization ceiling:** The ceiling still wins. A run whose token budget is 80,000 under a ceiling of 90,000 is offered `grant the run 10,000 more`, a typed amount over that room is refused, and a run already at the ceiling sees `grant` withheld with the reason.
+- **A grant raises a limit:** A grant adds to a limit and never sets one, so a grant of a cap the run does not limit where the grant applies is refused with `grant_no_limit`.
 
 ## Live backups, restore, and diagnostics
 
@@ -178,7 +183,10 @@ yunta provider probe claude --loads person
 
 - **What it shows:** The CLI and its version, what this machine's managed settings impose on it, and the plan part by part (home, credential, route, trust).
 - **What it proves:** The CLI starts inside the sandbox; the login is found, or the organization's credential helper works in the box a session gets, with the session's network; the CLI's handshake answers; and each host it reaches answers through the session's exit with a trusted certificate. Each problem and each failed step carries its fix.
-- **Exit code:** `0` when the provider is ready, `1` when it is not. `--turn` also sends one turn, which spends tokens. `yunta doctor` gives one line per provider and points here.
+- **Exit code:** `0` when the provider is ready, `1` when it is not, with the answer on standard error, as every command that exits non-zero prints it. `--turn` also sends one turn, which spends tokens.
+- **On a screen:** In `yunta tui`, press `p` on a provider in Providers (`7`). The desktop app and the web app offer **Probe** on each provider's card. None of them sends a turn.
+- **A refused launch:** When a problem refuses the launch, the probe shows the problems and what the machine imposes, and proves no step. It still says when the CLI does not start inside the sandbox.
+- **`yunta doctor`:** It gives one line per provider, with the provider's verdict and its first problem, and points here. It exits `0` while one provider's CLI is installed, even when another provider cannot launch.
 
 ## Probe the OS confinement box directly
 

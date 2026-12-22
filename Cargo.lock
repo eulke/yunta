@@ -7238,7 +7238,6 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
- "yunta-contract",
  "yunta-domain",
  "yunta-providers",
  "yunta-sandbox",

@@ -971,6 +971,13 @@ fn write_claude_managed_settings(machine: &CodexMachine, json: &str) -> PathBuf 
         });
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
     std::fs::write(&file, json).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        // A managed file counts only when neither its group nor others can write it, and a
+        // umask of 0002 would leave this one writable by its group.
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
     file
 }
 

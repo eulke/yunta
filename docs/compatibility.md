@@ -12,7 +12,7 @@ Every compatibility promise is enforced by an automated test suite in CI:
 | A client and a daemon using the same integer protocol version (`protocol_version = 1`) interoperate cleanly, ignoring unknown additive fields and surfacing explicit `incompatible` errors when versions differ. | `TransportContract` across Unix socket, HTTP, and browser client framing (`crates/client`, `crates/server`) |
 | Workflow and configuration YAML documents declaring `version: 1` remain valid and statically checkable. | Bundled pack and `version: 1` workflow corpus (`crates/engine/tests/replay_corpus.rs`, `cargo xtask packs`) |
 | SQLite and PostgreSQL stores migrate forward cleanly without losing events or projections. | Forward migration suites in `crates/store` |
-| Every provider CLI has an explicit supported version range checked at preflight. | `ProviderDeclaration` version ranges (`crates/providers`) and `cargo xtask canary` |
+| Every provider CLI has an explicit supported version range checked at preflight. | `ProviderDeclaration` version ranges (`crates/providers`) |
 | Command-line flags and subcommands preserve their meaning across minor and patch releases. | CLI `--help` stability checks (`crates/cli`) |
 
 ## Protocol and schema versioning
@@ -25,6 +25,8 @@ Every compatibility promise is enforced by an automated test suite in CI:
 ## Provider CLI version matrix
 
 Preflight checks verify the installed provider CLI version before opening a confined session. Versions below the supported floor fail preflight with an actionable upgrade message; versions above the tested range log a warning while continuing.
+
+The [canary workflow](../.github/workflows/canary.yml) installs the newest Claude Code and Codex from their authors' own installers, nightly and before every release, and launches each through the built `yunta` on Linux and macOS with one turn (`yunta provider probe <id> --turn`). A release publishes only when every provider whose API key the repository holds answers ready; [CONTRIBUTING](../CONTRIBUTING.md#ci-and-releases) says when it runs and which secrets it needs.
 
 | Provider | Binary | Supported range | Transport | Confinement |
 |---|---|---|---|---|

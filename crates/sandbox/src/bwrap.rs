@@ -7,6 +7,11 @@
 //! socket covers (`--tmpfs` over `/run`, `/tmp`, `/var/tmp`, `/dev/shm`), and
 //! PID namespace teardown (`--unshare-pid`, `--die-with-parent`).
 //!
+//! One predicate says when a box needs `yunta sandbox-helper`: environment endpoints, pinned
+//! loopback endpoints, or a proxy on a Unix socket. Such a box with no `helper_binary` is
+//! refused with what needed the helper, because built without it the box would run with no
+//! proxy and no forward, and nothing would say why.
+//!
 //! It refuses a non-empty `replaceable` with a typed error, and
 //! `SandboxBackend::replaces_files` says so before launching. A rename over a
 //! bind-mounted file fails with `EBUSY`, and neither mount rules nor Landlock match
@@ -37,13 +42,28 @@ pub enum DevProcMode {
     BindHostDev,
 }
 
+/// What of `confinement` reaches the host from inside `--unshare-net` only through
+/// `yunta sandbox-helper`, in the words a refusal names it with. Empty when the box needs no
+/// helper.
+fn helper_needs(confinement: &Confinement) -> Vec<&'static str> {
+    let mut needs = Vec::new();
+    if !confinement.env_endpoints.is_empty() {
+        needs.push("ephemeral environment endpoints");
+    }
+    if !confinement.pinned_loopback.is_empty() {
+        needs.push("pinned loopback endpoints");
+    }
+    if matches!(
+        confinement.network,
+        Network::Proxy(ProxyEndpoint::UnixSocket { .. })
+    ) {
+        needs.push("the egress proxy's Unix socket");
+    }
+    needs
+}
+
 fn needs_helper(confinement: &Confinement) -> bool {
-    !confinement.env_endpoints.is_empty()
-        || !confinement.pinned_loopback.is_empty()
-        || matches!(
-            confinement.network,
-            Network::Proxy(ProxyEndpoint::UnixSocket { .. })
-        )
+    !helper_needs(confinement).is_empty()
 }
 
 /// Bubblewrap encodes a signal as 128 plus its Linux number. The network
@@ -584,38 +604,37 @@ pub fn wrap_with_bin(
         }
         _ => None,
     };
-    if (!confinement.env_endpoints.is_empty() || !confinement.pinned_loopback.is_empty())
-        && confinement.helper_binary.is_none()
-    {
-        return Err(SandboxError::Unavailable {
-            backend: "bwrap",
-            reason: "ephemeral environment or pinned loopback endpoints inside `--unshare-net` require `sandbox-helper`"
-                .to_string(),
-            remediation: "ensure the `yunta` binary is resolvable as `helper_binary` before running confined commands".to_string(),
-        });
-    }
-    if let Some(helper_bin) = &confinement.helper_binary {
-        if needs_helper(confinement) {
-            bwrap_args.push(path_str(helper_bin));
-            bwrap_args.push("sandbox-helper".to_string());
-            if let Some((socket_path, token)) = proxy_unix {
-                let canon_sock = canonicalize_best_effort(socket_path);
-                bwrap_args.push("--proxy-socket".to_string());
-                bwrap_args.push(path_str(&canon_sock));
-                bwrap_args.push("--proxy-token".to_string());
-                bwrap_args.push(token.clone());
-            }
-            for ep in &confinement.env_endpoints {
-                let canon_sock = canonicalize_best_effort(&ep.socket_path);
-                bwrap_args.push("--env-endpoint".to_string());
-                bwrap_args.push(format!("{}={}", ep.service, path_str(&canon_sock)));
-            }
-            for (port, canon_sock) in &pinned_forwards {
-                bwrap_args.push("--loopback-forward".to_string());
-                bwrap_args.push(format!("{port}={}", path_str(canon_sock)));
-            }
-            bwrap_args.push("--".to_string());
+    let needs = helper_needs(confinement);
+    if !needs.is_empty() {
+        let Some(helper_bin) = &confinement.helper_binary else {
+            return Err(SandboxError::Unavailable {
+                backend: "bwrap",
+                reason: format!(
+                    "the box names no `helper_binary`, and only `yunta sandbox-helper` carries {} inside `--unshare-net`",
+                    needs.join(", ")
+                ),
+                remediation: "ensure the `yunta` binary is resolvable as `helper_binary` before running confined commands".to_string(),
+            });
+        };
+        bwrap_args.push(path_str(helper_bin));
+        bwrap_args.push("sandbox-helper".to_string());
+        if let Some((socket_path, token)) = proxy_unix {
+            let canon_sock = canonicalize_best_effort(socket_path);
+            bwrap_args.push("--proxy-socket".to_string());
+            bwrap_args.push(path_str(&canon_sock));
+            bwrap_args.push("--proxy-token".to_string());
+            bwrap_args.push(token.clone());
         }
+        for ep in &confinement.env_endpoints {
+            let canon_sock = canonicalize_best_effort(&ep.socket_path);
+            bwrap_args.push("--env-endpoint".to_string());
+            bwrap_args.push(format!("{}={}", ep.service, path_str(&canon_sock)));
+        }
+        for (port, canon_sock) in &pinned_forwards {
+            bwrap_args.push("--loopback-forward".to_string());
+            bwrap_args.push(format!("{port}={}", path_str(canon_sock)));
+        }
+        bwrap_args.push("--".to_string());
     }
 
     bwrap_args.push(path_str(program));
@@ -2031,6 +2050,93 @@ mod tests {
                 }
             ),
             "expected Unavailable(bwrap), got {err:?}"
+        );
+    }
+
+    /// A box whose only network is the egress proxy on a Unix socket reaches that proxy only
+    /// through `yunta sandbox-helper`: with no helper binary it is refused with the reason,
+    /// never run with no proxy, and with one the helper carries the socket.
+    #[test]
+    fn wrap_with_bin_refuses_a_proxy_socket_without_helper_binary() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let tree = tmp.path().join("tree");
+        let sock = tmp.path().join("proxy.sock");
+        let helper = tmp.path().join("yunta");
+        std::fs::create_dir_all(&tree).expect("mkdir tree");
+        std::fs::write(&sock, "").expect("touch sock");
+        std::fs::write(&helper, "").expect("touch helper");
+
+        let proxied = Confinement {
+            tree: tree.clone(),
+            writable: vec![tree.clone()],
+            protected: Vec::new(),
+            unreadable: Vec::new(),
+            readable: vec![tree.clone()],
+            network: Network::Proxy(ProxyEndpoint::UnixSocket {
+                socket_path: sock.clone(),
+                token: "proxy-token".to_string(),
+            }),
+            sockets: Vec::new(),
+            env_endpoints: Vec::new(),
+            env: BTreeMap::new(),
+            limits: ResourceLimits::default(),
+            loopback_ipc: false,
+            denied_loopback_ports: Vec::new(),
+            pinned_loopback: Vec::new(),
+            readonly_file_overlays: Vec::new(),
+            replaceable: Vec::new(),
+            external: false,
+            helper_binary: None,
+            session_dir: None,
+            cache_templates: None,
+            marker_dir: None,
+        };
+        let wrap = |conf: &Confinement| {
+            wrap_with_bin(
+                conf,
+                Path::new("/bin/sh"),
+                &[],
+                DevProcMode::FreshDevProc,
+                PathBuf::from("/usr/bin/bwrap"),
+            )
+        };
+
+        let err =
+            wrap(&proxied).expect_err("a proxy socket without helper_binary must fail closed");
+        let SandboxError::Unavailable {
+            backend: "bwrap",
+            reason,
+            ..
+        } = &err
+        else {
+            panic!("expected Unavailable(bwrap), got {err:?}");
+        };
+        assert!(
+            reason.contains("the egress proxy's Unix socket"),
+            "the refusal names what needed the helper: {reason}"
+        );
+
+        let wrapped = wrap(&Confinement {
+            helper_binary: Some(helper.clone()),
+            ..proxied
+        })
+        .expect("a proxy socket with a helper binary wraps");
+        let canon_helper = path_str(&std::fs::canonicalize(&helper).unwrap());
+        let canon_sock = path_str(&std::fs::canonicalize(&sock).unwrap());
+        assert!(wrapped
+            .args
+            .windows(2)
+            .any(|w| w[0] == path_str(&helper) && w[1] == "sandbox-helper"));
+        assert!(wrapped.args.windows(4).any(|w| w[0] == "--proxy-socket"
+            && w[1] == canon_sock
+            && w[2] == "--proxy-token"
+            && w[3] == "proxy-token"));
+        assert!(
+            wrapped
+                .args
+                .windows(3)
+                .any(|w| w[0] == "--ro-bind" && w[1] == canon_helper && w[2] == canon_helper),
+            "the helper binary is mounted read-only"
         );
     }
 

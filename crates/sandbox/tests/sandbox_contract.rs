@@ -1552,4 +1552,104 @@ mod unix_contract {
             "PERSON_CONFIG"
         );
     }
+
+    /// The `yunta` binary this workspace's build put above this test binary, which `bwrap` runs
+    /// as `yunta sandbox-helper`. Cargo's layout puts the test binary a few directories below
+    /// the profile directory that holds it.
+    #[cfg(target_os = "linux")]
+    fn built_yunta() -> PathBuf {
+        let exe = std::env::current_exe().unwrap();
+        exe.ancestors()
+            .skip(1)
+            .map(|dir| dir.join("yunta"))
+            .find(|candidate| candidate.is_file())
+            .unwrap_or_else(|| {
+                panic!(
+                    "no `yunta` binary above {}: run `cargo build --bin yunta --locked` first",
+                    exe.display()
+                )
+            })
+    }
+
+    /// A pinned loopback endpoint is the one host loopback port a box with its network
+    /// isolated reaches: the process inside connects to the forward's port and talks to the
+    /// listener on the host's Unix socket behind it, through `yunta sandbox-helper`, and a
+    /// connection to another loopback port the host listens on fails.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn bubblewrap_loopback_forward_reaches_the_host_socket_and_no_other_loopback_port() {
+        let root = TempDir::new().unwrap();
+        let tree = root.path().join("work");
+        let sess = root.path().join("sess");
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::create_dir_all(&sess).unwrap();
+
+        let gateway_sock = sess.join("gateway.sock");
+        let gateway = UnixListener::bind(&gateway_sock).unwrap();
+        let gateway_task = tokio::spawn(async move {
+            let (mut conn, _) = gateway.accept().await.unwrap();
+            let mut ping = [0u8; 4];
+            conn.read_exact(&mut ping).await.unwrap();
+            conn.write_all(b"PONG").await.unwrap();
+            ping
+        });
+        let other = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let other_port = other.local_addr().unwrap().port();
+        // Negative control: the host reaches that port, so a failure inside is the sandbox's.
+        TcpStream::connect(("127.0.0.1", other_port))
+            .await
+            .expect("the host reaches its own loopback listener");
+        // Free on the host now; the helper binds it inside the box's own network namespace.
+        let forward_port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+
+        let mut conf = base_confinement(
+            &tree,
+            vec![tree.clone(), sess.clone()],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Network::None,
+            Vec::new(),
+            "contract-forward",
+            &sess,
+        );
+        conf.pinned_loopback = vec![yunta_sandbox::confinement::PinnedLoopbackEndpoint {
+            port: forward_port,
+            socket_path: Some(gateway_sock),
+        }];
+        conf.helper_binary = Some(built_yunta());
+
+        let script = format!(
+            r#"python3 -c '
+import socket, sys
+s = socket.create_connection(("127.0.0.1", {forward_port}), 2)
+s.sendall(b"PING")
+reply = b""
+while len(reply) < 4:
+    chunk = s.recv(4 - len(reply))
+    if not chunk:
+        break
+    reply += chunk
+if reply != b"PONG":
+    sys.exit("the forward answered %r" % reply)
+try:
+    socket.create_connection(("127.0.0.1", {other_port}), 2)
+except OSError:
+    pass
+else:
+    sys.exit("reached another loopback port of the host")
+'"#
+        );
+        let (ok, out, err) = run_sh(&conf, &script, "contract-forward").await;
+        assert!(
+            ok,
+            "the forward reaches the host socket and no other port: {out}{err}"
+        );
+        assert_eq!(&gateway_task.await.unwrap(), b"PING");
+        drop(other);
+    }
 }

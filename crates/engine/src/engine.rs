@@ -6380,7 +6380,7 @@ impl Engine {
                             .to_string()
                     } else {
                         format!(
-                            "fix `{}` (`{}`) or run `yunta config check`",
+                            "fix `{}` (`{}`) or run `yunta check --config`",
                             sanitized.path, sanitized.rule
                         )
                     }
