@@ -60,6 +60,47 @@ macro_rules! dispatch_store {
 }
 
 impl ControlStore {
+    /// Returns the current source allowlist for the recorded workspace and project.
+    /// A removed binding permits no sources, including on a resumed run.
+    pub fn workspace_knowledge(
+        &self,
+        workspace: &str,
+        project: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        #[derive(serde::Deserialize)]
+        struct Catalog {
+            items: Vec<yunta_domain::workspaces::Workspace>,
+        }
+        let Some((_, body)) = self.workspace_head("catalog")? else {
+            return Ok(Vec::new());
+        };
+        let catalog: Catalog = serde_json::from_str(&body)?;
+        Ok(catalog
+            .items
+            .into_iter()
+            .find(|w| w.id == workspace && w.projects.iter().any(|p| p == project))
+            .map(|w| w.knowledge)
+            .unwrap_or_default())
+    }
+
+    pub fn workspace_head(&self, stream: &str) -> Result<Option<(i64, String)>, StoreError> {
+        dispatch_store!(self, workspace_head(stream))
+    }
+
+    pub fn workspace_items(&self) -> Result<Vec<String>, StoreError> {
+        dispatch_store!(self, workspace_items())
+    }
+
+    /// The stream primary key admits a single writer per revision across control plane replicas.
+    pub fn append_workspace_event(
+        &self,
+        stream: &str,
+        revision: i64,
+        body: &str,
+    ) -> Result<bool, StoreError> {
+        dispatch_store!(self, append_workspace_event(stream, revision, body))
+    }
+
     /// Opens a local SQLite control store at `path`.
     pub fn open_sqlite(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         Ok(Self::Sqlite(SqliteStore::open(path)?))

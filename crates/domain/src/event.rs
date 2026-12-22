@@ -802,12 +802,56 @@ pub struct CallInputDocument {
     pub origin_seq: Option<u64>,
 }
 
+/// The destination selected before launch, with observed paths supplied by replay.
+/// Not a delivery guarantee: `changed_paths` and `rejected_paths` record tree-audit
+/// observations, while delivery is determined by `RunView.outcome` and `Receipt.delivered_commit`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RunTarget {
+    /// Registration key used for routing and authorization.
+    pub project_id: String,
+    /// Stable digest of the repository origin, independent of the registration key.
+    pub repository_id: ProjectId,
+    /// Display name only. Local repositories have no public remote name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_item: Option<String>,
+    /// Host read confinement policy active for this run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_mode: Option<crate::config::ReadMode>,
+    /// Repository file or glob paths declared as workflow read context.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read_paths: Vec<String>,
+    /// Knowledge and RAG source identifiers authorized for reachable workflows.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub knowledge_sources: Vec<String>,
+    /// Declared write patterns across reachable workflows, before protected-path checks.
+    pub writable_paths: Vec<String>,
+    /// Tasks or run-relative scopes select additional paths during execution.
+    pub dynamic_scope: bool,
+    /// Repository-relative patterns protected from writes by engine, organization, or project policy.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub protected_paths: Vec<String>,
+    /// Declared delivery gates, guards, invariants, and publication targets across reachable workflows.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delivery_conditions: Vec<String>,
+    /// Paths observed by tree audits, including edits that do not reach delivery.
+    pub changed_paths: Vec<String>,
+    /// Observed paths rejected as out of scope or protected during execution.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rejected_paths: Vec<String>,
+}
+
 /// Closed set of run event bodies stored in the append-only log.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum EventBody {
     RunCreated {
         project: ProjectId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<Box<RunTarget>>,
         workflow: WorkflowName,
         workflow_digest: Digest,
         config: Box<RunConfig>,
@@ -1479,12 +1523,16 @@ impl EventBody {
         }
     }
 
-    /// Takes out of this event what a remote reader may not see of a launch: an origin a host
-    /// command printed, the paths, command output and source detail of an issue that stopped
-    /// it, and the gateway host a host command printed that a session's certificate cause names.
-    /// The issue keeps the code, message and fix written for a remote reader.
+    /// Takes out of this event what a remote reader may not see: an origin a host command
+    /// printed, the paths, command output and source detail of an issue that stopped a launch,
+    /// the gateway host a host command printed that a session's certificate cause names, and
+    /// unredacted repository URLs or unsafe remote names in historical `run_created` config.
+    /// An issue keeps the code, message and fix written for a remote reader.
     pub fn redact_launch_for_remote(&mut self) {
         match self {
+            Self::RunCreated { config, .. } => {
+                **config = config.redacted_for_wire();
+            }
             Self::SessionOpened { launch, .. } => *launch = launch.redacted_for_remote(),
             Self::NodeFailed {
                 failure: Failure::LaunchRefused { issues },
@@ -1683,6 +1731,78 @@ mod tests {
             );
             assert!(cause.fix().unwrap().contains("network.ca_bundle"));
         }
+    }
+
+    /// A remote reader sees redacted repository metadata for historical `run_created` events:
+    /// query markers and unsafe remote paths disappear while valid repository and remote names
+    /// stay intact.
+    #[test]
+    fn a_remote_reader_redacts_historical_run_created_repository_metadata() {
+        let mut unsafe_cfg = RunConfig::default();
+        unsafe_cfg.forge.repo =
+            Some("https://example.invalid/team/review.git?hint=PRIVATE_FIXTURE".to_string());
+        unsafe_cfg.forge.remote = "/private/local/remote".to_string();
+
+        let mut body = EventBody::RunCreated {
+            project: ProjectId::from_origin("example.invalid/team/review"),
+            target: None,
+            workflow: WorkflowName::parse("ci").unwrap(),
+            workflow_digest: Digest::example(),
+            config: Box::new(unsafe_cfg),
+            base_sha: "0000000000000000000000000000000000000000".to_string(),
+            inputs: BTreeMap::new(),
+            given_gates: BTreeMap::new(),
+            work_item_fingerprint: None,
+            effective_level: None,
+            spend_project: None,
+            ask_always: false,
+            runner_overrides: BTreeMap::new(),
+            merge_repair_item_id: None,
+            workflow_pack: None,
+            workflow_pack_digest: None,
+            project_config_blob: None,
+            remote_caller: false,
+        };
+        body.redact_launch_for_remote();
+        let EventBody::RunCreated { config, .. } = body else {
+            panic!("the event keeps its kind");
+        };
+        let encoded = serde_json::to_string(&config).unwrap();
+        assert!(!encoded.contains("PRIVATE_FIXTURE"), "{encoded}");
+        assert!(!encoded.contains("/private/local/remote"), "{encoded}");
+        assert_eq!(config.forge.repo.as_deref(), Some("team/review"));
+        assert_eq!(config.forge.remote, "<redacted>");
+
+        let mut safe_cfg = RunConfig::default();
+        safe_cfg.forge.repo =
+            Some("https://example.invalid/team/review.git?hint=PRIVATE_FIXTURE".to_string());
+        safe_cfg.forge.remote = "origin".to_string();
+        let mut safe_body = EventBody::RunCreated {
+            project: ProjectId::from_origin("example.invalid/team/review"),
+            target: None,
+            workflow: WorkflowName::parse("ci").unwrap(),
+            workflow_digest: Digest::example(),
+            config: Box::new(safe_cfg),
+            base_sha: "0000000000000000000000000000000000000000".to_string(),
+            inputs: BTreeMap::new(),
+            given_gates: BTreeMap::new(),
+            work_item_fingerprint: None,
+            effective_level: None,
+            spend_project: None,
+            ask_always: false,
+            runner_overrides: BTreeMap::new(),
+            merge_repair_item_id: None,
+            workflow_pack: None,
+            workflow_pack_digest: None,
+            project_config_blob: None,
+            remote_caller: false,
+        };
+        safe_body.redact_launch_for_remote();
+        let EventBody::RunCreated { config, .. } = safe_body else {
+            panic!("the event keeps its kind");
+        };
+        assert_eq!(config.forge.repo.as_deref(), Some("team/review"));
+        assert_eq!(config.forge.remote, "origin");
     }
 
     #[test]

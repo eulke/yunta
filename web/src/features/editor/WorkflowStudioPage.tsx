@@ -133,7 +133,8 @@ export function WorkflowStudioPage({
 }) {
   const navigate = useNavigate();
   const qc = useQueryClient();
-  const { activeProject } = useActiveProject();
+  const { activeProject: project, activeWorkspace } = useActiveProject();
+  const activeProject = project === "default" ? null : project;
   const isPackWorkflow = workflowName.includes("/");
   const requestedPlace = useMemo(
     () => (isPackWorkflow ? undefined : search.place ? decodeSavePlace(search.place) : undefined),
@@ -142,7 +143,7 @@ export function WorkflowStudioPage({
   const { initQuery, maintenanceReason, workspaceReady } = useMaintenanceState();
   const sourceQuery = useWorkflowSource(workflowName, requestedPlace, workspaceReady);
   const projectsQuery = useProjects(workspaceReady);
-  const runsQuery = useRuns(true, workspaceReady, activeProject);
+  const runsQuery = useRuns(true, workspaceReady, project, activeWorkspace);
   const overlayRunQuery = useRun(search.run ?? "", workspaceReady);
   const mutations = useWorkflowMutations();
 
@@ -1308,7 +1309,7 @@ export function WorkflowStudioPage({
           className="shrink-0 border-b border-border-subtle bg-surface-subtle px-4 py-1.5 text-caption text-ink-muted"
         >
           Pack-provided workflows are read-only in Studio
-          {activeProject ? " and resolve from the default workspace" : ""}. Copy the YAML into a new
+          {activeProject ? " and resolve from the default project" : ""}. Copy the YAML into a new
           project or personal workflow to customize it.
         </div>
       ) : null}

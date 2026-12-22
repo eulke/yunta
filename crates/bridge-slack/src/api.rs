@@ -104,6 +104,36 @@ impl SlackApiClient {
             .to_string())
     }
 
+    /// Posts a private ephemeral message visible only to `user` via `chat.postEphemeral`
+    /// and returns Slack's `message_ts` when supplied.
+    pub async fn post_ephemeral(
+        &self,
+        channel: &str,
+        user: &str,
+        thread_ts: Option<&str>,
+        text: &str,
+    ) -> Result<String, ProtocolError> {
+        let payload = {
+            let mut body = json!({
+                "channel": channel,
+                "user": user,
+                "text": text,
+            });
+            if let Some(ts) = thread_ts.filter(|s| !s.trim().is_empty()) {
+                if let Some(obj) = body.as_object_mut() {
+                    obj.insert("thread_ts".to_string(), json!(ts));
+                }
+            }
+            body
+        };
+        let body = self.post_api_json("chat.postEphemeral", &payload).await?;
+        Ok(body
+            .get("message_ts")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string())
+    }
+
     /// Opens a Block Kit confirmation modal via `views.open` and returns the
     /// created Slack view identifier when supplied by Slack.
     pub async fn open_view(&self, trigger_id: &str, view: &Value) -> Result<String, ProtocolError> {

@@ -1043,6 +1043,7 @@ async fn audit_regressions_questions_menu_readonly_guard_live_staleness_and_inpu
         diff_files: BTreeMap::new(),
         proof_files: BTreeMap::new(),
         notes: Vec::new(),
+        operation_inputs: BTreeMap::new(),
         questions: Some(QuestionsDocument {
             questions: vec![QuestionItem {
                 id: TaskId::parse("target-env").unwrap(),
@@ -3776,6 +3777,7 @@ async fn gpui_project_not_initialized_preflight_init_transition_and_overview_non
                         if !is_init {
                             Ok(serde_json::to_value(PreflightReport {
                                 mode: yunta_protocol::methods::PreflightMode::Readiness,
+                                target: None,
                                 workflow: wf,
                                 base_sha: "abc1234".to_string(),
                                 warnings: Vec::new(),
@@ -3804,6 +3806,7 @@ async fn gpui_project_not_initialized_preflight_init_transition_and_overview_non
                         } else {
                             Ok(serde_json::to_value(PreflightReport {
                                 mode: yunta_protocol::methods::PreflightMode::Readiness,
+                                target: None,
                                 workflow: wf,
                                 base_sha: "abc1234".to_string(),
                                 warnings: Vec::new(),
@@ -4219,6 +4222,7 @@ async fn gpui_start_run_live_typing_preflight_invalidation_double_click_guard_an
                         if fail_not_init.load(Ordering::Acquire) {
                             return Ok(serde_json::to_value(PreflightReport {
                                 mode: yunta_protocol::methods::PreflightMode::Readiness,
+                                target: None,
                                 workflow: wf,
                                 base_sha: "abc1234".to_string(),
                                 warnings: Vec::new(),
@@ -4235,6 +4239,7 @@ async fn gpui_start_run_live_typing_preflight_invalidation_double_click_guard_an
                         }
                         Ok(serde_json::to_value(PreflightReport {
                             mode: yunta_protocol::methods::PreflightMode::Readiness,
+                            target: None,
                             workflow: wf,
                             base_sha: "abc1234".to_string(),
                             warnings: Vec::new(),
@@ -5073,6 +5078,7 @@ async fn gpui_live_push_preserves_dirty_settings_draft_and_avoids_preflight_spam
                     .unwrap()),
                     Method::RunPreflight => Ok(serde_json::to_value(PreflightReport {
                         mode: yunta_protocol::methods::PreflightMode::Readiness,
+                        target: None,
                         workflow: params["workflow"]
                             .as_str()
                             .unwrap_or("yunta/fix")
@@ -5448,6 +5454,7 @@ async fn gpui_maintenance_recovery_checks_start_run_again_and_hydrates_backgroun
                     })),
                     Method::RunPreflight => Ok(serde_json::to_value(PreflightReport {
                         mode: yunta_protocol::methods::PreflightMode::Readiness,
+                        target: None,
                         workflow: params["workflow"]
                             .as_str()
                             .unwrap_or("yunta/fix")
@@ -6239,6 +6246,7 @@ fn gpui_steer_rollback_run_delete_resync_and_decision_mark_opened_hold(cx: &mut 
                                     passage_status: None,
                                 }],
                                 questions: None,
+                                operation_inputs: std::collections::BTreeMap::new(),
                             }))
                         }
                     }
@@ -7259,6 +7267,7 @@ fn a_refusal_after_a_daemon_switch_asks_for_the_focus_again() {
         store.start_draft_mut().workflow = "ship".to_string();
         store.take_start_report(PreflightReport {
             mode: yunta_protocol::methods::PreflightMode::Launch,
+            target: None,
             workflow: "ship".to_string(),
             base_sha: "abc".to_string(),
             warnings: Vec::new(),
@@ -7392,6 +7401,7 @@ fn providers_view_renders_gateway_metadata_and_gateway_unavailable_preflight(
                     }
                     Method::RunPreflight => Ok(serde_json::to_value(PreflightReport {
                         mode: yunta_protocol::methods::PreflightMode::Readiness,
+                        target: None,
                         workflow: "ship".to_string(),
                         base_sha: "abc123".to_string(),
                         warnings: Vec::new(),
@@ -10409,4 +10419,654 @@ mod start_form_script {
         }
         assert!(failed.is_empty(), "failed cases:\n{}", failed.join("\n"));
     }
+}
+
+#[test]
+fn workspace_creation_notice_distinguishes_first_managed_empty_and_unknown_states() {
+    use yunta_desktop::workspace::{WorkspaceCreationNotice, WorkspacePicker};
+    use yunta_domain::workspaces::{Workspace, WorkspaceListResult};
+
+    let mut picker = WorkspacePicker {
+        can_manage: true,
+        access_checks_enabled: Some(false),
+        ..Default::default()
+    };
+    assert_eq!(
+        picker.creation_notice(),
+        WorkspaceCreationNotice::FirstWorkspace
+    );
+    let first_warning = picker
+        .creation_notice()
+        .warning_banner()
+        .expect("first workspace must warn before saving");
+    assert!(first_warning.contains("first organization or workspace"));
+    assert!(first_warning.contains("entire server"));
+    assert!(first_warning.contains("unassigned projects"));
+    assert!(first_warning.contains("Removing the last record keeps these checks active"));
+    assert!(picker
+        .creation_notice()
+        .creation_hint()
+        .contains("Workspaces"));
+
+    picker.access_checks_enabled = Some(true);
+    assert_eq!(
+        picker.creation_notice(),
+        WorkspaceCreationNotice::ManagedEmpty
+    );
+    assert_eq!(picker.creation_notice().warning_banner(), None);
+    assert!(picker
+        .creation_notice()
+        .creation_hint()
+        .contains("remain active across the server"));
+    assert!(picker
+        .creation_notice()
+        .creation_hint()
+        .contains("Workspaces"));
+
+    picker.access_checks_enabled = None;
+    assert_eq!(
+        picker.creation_notice(),
+        WorkspaceCreationNotice::PossibleFirstWorkspace
+    );
+    let conditional_warning = picker
+        .creation_notice()
+        .warning_banner()
+        .expect("unavailable state must warn conditionally");
+    assert!(
+        conditional_warning.starts_with("If this is the server's first organization or workspace")
+    );
+    assert!(conditional_warning.contains("entire server"));
+    assert!(conditional_warning.contains("unassigned projects"));
+    assert!(conditional_warning.contains("Removing the last record keeps these checks active"));
+
+    picker.items.push(Workspace {
+        id: "payments".into(),
+        name: "Payments".into(),
+        projects: vec!["api".into()],
+        ..Default::default()
+    });
+    assert_eq!(picker.creation_notice(), WorkspaceCreationNotice::Managed);
+    assert_eq!(picker.creation_notice().warning_banner(), None);
+    assert!(picker
+        .creation_notice()
+        .creation_hint()
+        .contains("Workspaces"));
+
+    let preview_opt = DaemonOption {
+        id: "preview".to_string(),
+        label: "preview".to_string(),
+        is_remote: false,
+        is_preview: true,
+    };
+    let mut store = DesktopStore::new(
+        preview_opt.clone(),
+        vec![preview_opt],
+        PersistedWorkspaceGeometry::default(),
+        None,
+    );
+    assert_eq!(
+        store.workspace_picker.creation_notice(),
+        WorkspaceCreationNotice::Managed
+    );
+    store.apply_workspace_list(
+        WorkspaceListResult {
+            items: Vec::new(),
+            can_manage: true,
+        },
+        Some(true),
+    );
+    assert_eq!(
+        store.workspace_picker.creation_notice(),
+        WorkspaceCreationNotice::ManagedEmpty
+    );
+    store.apply_workspace_list(
+        WorkspaceListResult {
+            items: Vec::new(),
+            can_manage: true,
+        },
+        None,
+    );
+    assert_eq!(
+        store.workspace_picker.creation_notice(),
+        WorkspaceCreationNotice::PossibleFirstWorkspace
+    );
+    store.apply_workspace_list(
+        WorkspaceListResult {
+            items: vec![Workspace {
+                id: "core".into(),
+                name: "Core".into(),
+                projects: vec!["api".into()],
+                ..Default::default()
+            }],
+            can_manage: true,
+        },
+        None,
+    );
+    assert_eq!(store.workspace_picker.access_checks_enabled, Some(true));
+    assert_eq!(
+        store.workspace_picker.creation_notice(),
+        WorkspaceCreationNotice::Managed
+    );
+}
+
+#[gpui::test]
+fn workspace_creation_view_syncs_server_enabled_state_and_renders_all_notice_modes(
+    cx: &mut TestAppContext,
+) {
+    use gpui::VisualTestContext;
+    use std::sync::Mutex;
+    use yunta_desktop::connection::DesktopTransport;
+    use yunta_desktop::workspace::{FactorySection, WorkspaceCreationNotice};
+    use yunta_protocol::error::{ErrorCode, ProtocolError};
+    use yunta_protocol::methods::Role;
+    use yunta_protocol::views::{DaemonStatusView, MigrationPlanView, PreflightReport};
+
+    #[derive(Clone, Copy)]
+    enum EnabledMode {
+        False,
+        True,
+        Unavailable,
+    }
+
+    struct WorkspaceNoticeTransport {
+        enabled_mode: Arc<Mutex<EnabledMode>>,
+        saved: Arc<Mutex<Vec<Value>>>,
+        notify: Arc<tokio::sync::Notify>,
+    }
+
+    impl DesktopTransport for WorkspaceNoticeTransport {
+        fn connected_role(&self) -> Option<Role> {
+            Some(Role::Admin)
+        }
+
+        fn invoke<'a>(
+            &'a self,
+            method: Method,
+            params: Value,
+        ) -> futures_util::future::BoxFuture<'a, Result<Value, ProtocolError>> {
+            let enabled_mode = *self.enabled_mode.lock().unwrap();
+            let saved = Arc::clone(&self.saved);
+            let notify = Arc::clone(&self.notify);
+            Box::pin(async move {
+                notify.notify_waiters();
+                match method {
+                    Method::DaemonStatus => Ok(serde_json::to_value(DaemonStatusView {
+                        version: "0.0.0-test".into(),
+                        uptime_secs: 10,
+                        sandbox_backend: "seatbelt".into(),
+                        live_runs: 0,
+                        waiting_runs: 0,
+                        socket_path: "/tmp/yunta.sock".into(),
+                        build_id: None,
+                        exe_path: None,
+                        exe_fingerprint: None,
+                        instance_id: None,
+                        active_clients: 1,
+                        failed_deliveries: 0,
+                        maintenance_reason: None,
+                        warnings: Vec::new(),
+                        trust: Default::default(),
+                        notices: Vec::new(),
+                    })
+                    .unwrap()),
+                    Method::MigrationPlan => Ok(serde_json::to_value(MigrationPlanView {
+                        ready: true,
+                        maintenance_mode: false,
+                        schema_version: 8,
+                        supported_schema_version: 8,
+                        projection_version: 1,
+                        supported_projection_version: 1,
+                        items: Vec::new(),
+                    })
+                    .unwrap()),
+                    Method::WorkflowList => Ok(json!({ "items": [], "next_cursor": null })),
+                    Method::ProjectList => Ok(json!({ "items": ["api=/test/api"] })),
+                    Method::WorkspaceList => {
+                        let items = saved.lock().unwrap().clone();
+                        Ok(json!({ "items": items, "can_manage": true }))
+                    }
+                    Method::WorkspaceEnabled => match enabled_mode {
+                        EnabledMode::False => Ok(json!(false)),
+                        EnabledMode::True => Ok(json!(true)),
+                        EnabledMode::Unavailable => Err(ProtocolError::new(
+                            ErrorCode::Internal,
+                            None,
+                            "workspace.enabled unavailable",
+                        )),
+                    },
+                    Method::WorkspaceSave => {
+                        let ws = params["workspace"].clone();
+                        saved.lock().unwrap().push(ws.clone());
+                        Ok(ws)
+                    }
+                    Method::RunPreflight => Ok(serde_json::to_value(PreflightReport {
+                        mode: yunta_protocol::methods::PreflightMode::Readiness,
+                        target: None,
+                        workflow: "yunta/fix".into(),
+                        base_sha: "abc123".into(),
+                        warnings: Vec::new(),
+                        issues: Vec::new(),
+                        project_initialized: true,
+                        inputs: Vec::new(),
+                    })
+                    .unwrap()),
+                    Method::RunList | Method::DecisionList => {
+                        Ok(json!({ "items": [], "next_cursor": null }))
+                    }
+                    _ => Ok(json!({ "ok": true })),
+                }
+            })
+        }
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let enabled_mode = Arc::new(Mutex::new(EnabledMode::False));
+    let saved = Arc::new(Mutex::new(Vec::new()));
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let transport = Arc::new(WorkspaceNoticeTransport {
+        enabled_mode: Arc::clone(&enabled_mode),
+        saved: Arc::clone(&saved),
+        notify: Arc::clone(&notify),
+    });
+
+    let live_opt = DaemonOption {
+        id: "local:/tmp/yunta-workspace-notice.sock".to_string(),
+        label: "local".to_string(),
+        is_remote: false,
+        is_preview: false,
+    };
+    let (store, connection) = cx.update(|cx| {
+        let store = cx.new(|_| {
+            DesktopStore::new(
+                live_opt.clone(),
+                vec![live_opt],
+                PersistedWorkspaceGeometry::default(),
+                None,
+            )
+        });
+        let conn =
+            cx.new(|cx| DaemonConnection::new(transport, rt.handle().clone(), store.clone(), cx));
+        (store, conn)
+    });
+
+    let main_handle =
+        cx.add_window(|window, cx| MainWindow::new(store.clone(), connection.clone(), window, cx));
+    let mut main_cx = VisualTestContext::from_window(main_handle.into(), cx);
+
+    let wait_until =
+        |main_cx: &mut VisualTestContext, cond: &dyn Fn(&DesktopStore) -> bool, label: &str| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                main_cx.run_until_parked();
+                if store.read_with(main_cx, |s, _| cond(s)) {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "timed out waiting for {label}");
+                let n = Arc::clone(&notify);
+                let _ = rt.block_on(async move {
+                    tokio::time::timeout(Duration::from_millis(25), n.notified()).await
+                });
+            }
+        };
+
+    // 1. Fresh unmanaged server (`workspace.enabled == false`) -> FirstWorkspace warning.
+    wait_until(
+        &mut main_cx,
+        &|s| {
+            s.workspace_picker.can_manage
+                && s.workspace_picker.creation_notice() == WorkspaceCreationNotice::FirstWorkspace
+        },
+        "initial unmanaged workspace state",
+    );
+    store.update(&mut main_cx, |s, cx| {
+        s.open_factory_tab(FactorySection::StartRun);
+        s.workspace_picker.draft = Some(yunta_domain::workspaces::Workspace {
+            name: "Payments".into(),
+            projects: vec!["api".into()],
+            ..Default::default()
+        });
+        cx.notify();
+    });
+    main_cx.run_until_parked();
+
+    // 2. Empty catalog already in managed mode (`workspace.enabled == true`) -> ManagedEmpty.
+    *enabled_mode.lock().unwrap() = EnabledMode::True;
+    connection.update(&mut main_cx, |c, cx| {
+        c.refresh_workspace_access_state(cx);
+    });
+    wait_until(
+        &mut main_cx,
+        &|s| s.workspace_picker.creation_notice() == WorkspaceCreationNotice::ManagedEmpty,
+        "managed empty workspace state",
+    );
+    main_cx.run_until_parked();
+
+    // 3. Unavailable `workspace.enabled` -> PossibleFirstWorkspace conditional warning.
+    *enabled_mode.lock().unwrap() = EnabledMode::Unavailable;
+    connection.update(&mut main_cx, |c, cx| {
+        c.refresh_workspace_access_state(cx);
+    });
+    wait_until(
+        &mut main_cx,
+        &|s| {
+            s.workspace_picker.creation_notice() == WorkspaceCreationNotice::PossibleFirstWorkspace
+        },
+        "unavailable workspace.enabled state",
+    );
+    main_cx.run_until_parked();
+
+    // 4. Saving transitions directly to Managed with access checks known active.
+    connection.update(&mut main_cx, |c, cx| c.create_workspace(cx));
+    wait_until(
+        &mut main_cx,
+        &|s| {
+            s.workspace_picker.selected.as_deref() == Some("payments")
+                && s.workspace_picker.access_checks_enabled == Some(true)
+                && s.workspace_picker.creation_notice() == WorkspaceCreationNotice::Managed
+        },
+        "workspace creation sets managed state",
+    );
+}
+
+#[gpui::test]
+fn start_run_workspace_selection_targets_preflight_launch_and_daemon_switch(
+    cx: &mut TestAppContext,
+) {
+    use gpui::VisualTestContext;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    use yunta_desktop::connection::DesktopTransport;
+    use yunta_desktop::workspace::FactorySection;
+    use yunta_protocol::error::ProtocolError;
+    use yunta_protocol::methods::{PreflightMode, Role, RunPreflightParams};
+    use yunta_protocol::views::{DaemonStatusView, MigrationPlanView, PreflightReport};
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let recorded: Arc<Mutex<Vec<(Method, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let run_counter = Arc::new(AtomicUsize::new(0));
+
+    struct WorkspaceTargetTransport {
+        recorded: Arc<Mutex<Vec<(Method, Value)>>>,
+        notify: Arc<tokio::sync::Notify>,
+        run_counter: Arc<AtomicUsize>,
+    }
+
+    impl DesktopTransport for WorkspaceTargetTransport {
+        fn connected_role(&self) -> Option<Role> {
+            Some(Role::Admin)
+        }
+
+        fn invoke<'a>(
+            &'a self,
+            method: Method,
+            params: Value,
+        ) -> futures_util::future::BoxFuture<'a, Result<Value, ProtocolError>> {
+            let recorded = Arc::clone(&self.recorded);
+            let notify = Arc::clone(&self.notify);
+            let run_counter = Arc::clone(&self.run_counter);
+            Box::pin(async move {
+                recorded.lock().unwrap().push((method, params.clone()));
+                notify.notify_waiters();
+                match method {
+                    Method::DaemonStatus => Ok(serde_json::to_value(DaemonStatusView {
+                        version: "0.1.0".into(),
+                        uptime_secs: 10,
+                        sandbox_backend: "seatbelt".into(),
+                        live_runs: 0,
+                        waiting_runs: 0,
+                        socket_path: "/tmp/yunta.sock".into(),
+                        build_id: None,
+                        exe_path: None,
+                        exe_fingerprint: None,
+                        instance_id: None,
+                        active_clients: 1,
+                        failed_deliveries: 0,
+                        maintenance_reason: None,
+                        warnings: Vec::new(),
+                        trust: Default::default(),
+                        notices: Vec::new(),
+                    })
+                    .unwrap()),
+                    Method::MigrationPlan => Ok(serde_json::to_value(MigrationPlanView {
+                        ready: true,
+                        maintenance_mode: false,
+                        schema_version: 8,
+                        supported_schema_version: 8,
+                        projection_version: 1,
+                        supported_projection_version: 1,
+                        items: Vec::new(),
+                    })
+                    .unwrap()),
+                    Method::WorkflowList => Ok(json!({
+                        "items": [{
+                            "name": "yunta/fix",
+                            "place": { "kind": "project" },
+                            "description": "Fix a bug",
+                            "node_count": 4
+                        }],
+                        "next_cursor": null
+                    })),
+                    Method::RunPreflight => {
+                        let parsed: RunPreflightParams =
+                            serde_json::from_value(params.clone()).unwrap();
+                        assert_eq!(
+                            parsed.mode,
+                            PreflightMode::Readiness,
+                            "Desktop run.preflight must send mode=readiness"
+                        );
+                        Ok(serde_json::to_value(PreflightReport {
+                            mode: PreflightMode::Readiness,
+                            target: None,
+                            workflow: parsed.run.workflow,
+                            base_sha: "abc1234".into(),
+                            warnings: Vec::new(),
+                            issues: Vec::new(),
+                            project_initialized: true,
+                            inputs: Vec::new(),
+                        })
+                        .unwrap())
+                    }
+                    Method::RunStart => {
+                        let idx = run_counter.fetch_add(1, Ordering::SeqCst) + 1;
+                        let wf = params["workflow"].as_str().unwrap_or("yunta/fix");
+                        let req = params["request"].as_str().map(ToString::to_string);
+                        let mut rv = yunta_desktop::preview::build_preview_dataset()
+                            .runs
+                            .into_iter()
+                            .next()
+                            .expect("sample run");
+                        rv.workflow = wf.to_string();
+                        rv.request = req;
+                        rv.revision = idx as u64;
+                        Ok(serde_json::to_value(rv).unwrap())
+                    }
+                    Method::WorkspaceSave => {
+                        let mut ws: yunta_domain::workspaces::Workspace =
+                            serde_json::from_value(params["workspace"].clone()).unwrap();
+                        ws.revision += 1;
+                        ws.can_manage = Some(true);
+                        ws.can_configure = Some(true);
+                        ws.project_access = Some(
+                            ws.projects
+                                .iter()
+                                .map(|p| (p.clone(), yunta_domain::workspaces::Access::Approve))
+                                .collect(),
+                        );
+                        Ok(serde_json::to_value(ws).unwrap())
+                    }
+                    Method::WorkspaceList => {
+                        let saved = recorded
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .filter(|(method, _)| *method == Method::WorkspaceSave)
+                            .map(|(_, params)| {
+                                let mut ws: yunta_domain::workspaces::Workspace =
+                                    serde_json::from_value(params["workspace"].clone()).unwrap();
+                                ws.can_manage = Some(true);
+                                ws.can_configure = Some(true);
+                                ws.project_access = Some(
+                                    ws.projects
+                                        .iter()
+                                        .map(|p| {
+                                            (p.clone(), yunta_domain::workspaces::Access::Approve)
+                                        })
+                                        .collect(),
+                                );
+                                serde_json::to_value(ws).unwrap()
+                            })
+                            .collect::<Vec<_>>();
+                        Ok(json!({ "items": saved, "can_manage": true }))
+                    }
+                    Method::ProjectList => {
+                        Ok(json!({ "items": ["api=/test/api", "docs=/test/docs"] }))
+                    }
+                    Method::RunList | Method::DecisionList => {
+                        Ok(json!({ "items": [], "next_cursor": null }))
+                    }
+                    _ => Ok(json!({ "ok": true })),
+                }
+            })
+        }
+    }
+
+    let transport = Arc::new(WorkspaceTargetTransport {
+        recorded: Arc::clone(&recorded),
+        notify: Arc::clone(&notify),
+        run_counter: Arc::clone(&run_counter),
+    });
+
+    let live_opt = DaemonOption {
+        id: "local:/tmp/yunta-workspace-target.sock".to_string(),
+        label: "local".to_string(),
+        is_remote: false,
+        is_preview: false,
+    };
+    let (store, connection) = cx.update(|cx| {
+        let store = cx.new(|_| {
+            DesktopStore::new(
+                live_opt.clone(),
+                vec![live_opt],
+                PersistedWorkspaceGeometry::default(),
+                None,
+            )
+        });
+        let conn =
+            cx.new(|cx| DaemonConnection::new(transport, rt.handle().clone(), store.clone(), cx));
+        (store, conn)
+    });
+
+    let main_handle =
+        cx.add_window(|window, cx| MainWindow::new(store.clone(), connection.clone(), window, cx));
+    let mut main_cx = VisualTestContext::from_window(main_handle.into(), cx);
+
+    let wait_until =
+        |main_cx: &mut VisualTestContext, cond: &dyn Fn(&DesktopStore) -> bool, label: &str| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                main_cx.run_until_parked();
+                if store.read_with(main_cx, |s, _| cond(s)) {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "timed out waiting for {label}");
+                let n = Arc::clone(&notify);
+                let _ = rt.block_on(async move {
+                    tokio::time::timeout(Duration::from_millis(25), n.notified()).await
+                });
+            }
+        };
+
+    wait_until(
+        &mut main_cx,
+        &|s| s.connected_role == Some(Role::Admin) && s.workspace_picker.can_manage,
+        "initial connection and workspace permissions",
+    );
+
+    let factory_view = main_handle
+        .read_with(&main_cx, |win, _| win.factory_view.clone())
+        .unwrap();
+
+    store.update(&mut main_cx, |s, cx| {
+        assert!(s.workspace_picker.can_manage);
+        s.open_factory_tab(FactorySection::StartRun);
+        s.workspace_picker.draft = Some(yunta_domain::workspaces::Workspace {
+            name: "Payments Team".into(),
+            projects: s.projects.iter().map(|p| p.name.clone()).collect(),
+            ..Default::default()
+        });
+        cx.notify();
+    });
+    connection.update(&mut main_cx, |c, cx| c.create_workspace(cx));
+    wait_until(
+        &mut main_cx,
+        &|s| s.workspace_picker.selected.as_deref() == Some("payments-team"),
+        "workspace creation",
+    );
+    store.read_with(&main_cx, |s, _| {
+        assert!(!s.can_start_run());
+        assert!(s.start_preflight.is_none());
+        assert_eq!(s.workspace_picker.project, None);
+    });
+    connection.update(&mut main_cx, |c, cx| {
+        c.select_workspace(Some("payments-team".into()), Some("api".into()), cx)
+    });
+    wait_until(
+        &mut main_cx,
+        &|s| {
+            s.start_offered()
+                && s.start_preflight
+                    .as_ref()
+                    .is_some_and(|report| report.ok() && report.workflow == "yunta/fix")
+        },
+        "selected project's readiness check",
+    );
+    let before = run_counter.load(Ordering::SeqCst);
+    factory_view.update(&mut main_cx, |fv, cx| fv.trigger_start_run(cx));
+    wait_until(
+        &mut main_cx,
+        &|s| !s.start_in_flight() && run_counter.load(Ordering::SeqCst) > before,
+        "project-specific launch",
+    );
+    {
+        let calls = recorded.lock().unwrap();
+        assert!(calls
+            .iter()
+            .any(|(m, p)| *m == Method::WorkflowList && p["project"] == "api"));
+        for method in [Method::RunPreflight, Method::RunStart] {
+            let params = &calls.iter().rev().find(|(m, _)| *m == method).unwrap().1;
+            assert_eq!(params["workspace"], "payments-team");
+            assert_eq!(params["project"], "api");
+        }
+    }
+
+    let next_daemon = DaemonOption {
+        id: "local:/tmp/yunta-other.sock".to_string(),
+        label: "other".to_string(),
+        is_remote: false,
+        is_preview: false,
+    };
+    store.update(&mut main_cx, |s, cx| {
+        let _ = s.apply_daemon_switched(next_daemon);
+        cx.notify();
+    });
+    main_cx.run_until_parked();
+    store.read_with(&main_cx, |s, _| {
+        assert!(s.start_draft().inputs.is_empty());
+        assert!(s.workspace_picker.selected.is_none());
+        assert!(s.workspace_picker.items.is_empty());
+        assert!(!s.start_run_optional_inputs_expanded);
+    });
+    assert_eq!(
+        factory_view.read_with(&main_cx, |fv, _| fv.start_input_entity_count()),
+        0,
+        "daemon switch must clear managed custom Start Run TextInput entities"
+    );
 }

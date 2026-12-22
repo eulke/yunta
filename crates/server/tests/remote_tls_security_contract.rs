@@ -875,6 +875,7 @@ fn seed_live_run(disp: &Arc<Dispatcher>, nonce: u128) -> String {
             at: yunta_domain::id::Timestamp::from_millis(1_700_000_000_000),
             actor: yunta_domain::event::Actor::engine(),
             body: yunta_domain::event::EventBody::RunCreated {
+                target: None,
                 project: yunta_domain::id::ProjectId::example(),
                 workflow: yunta_domain::id::WorkflowName::parse("ship").unwrap(),
                 workflow_digest: yunta_domain::id::Digest::of_bytes(b"ship"),
@@ -1852,6 +1853,7 @@ async fn wss_client_tls13_mtls_receives_unified_push_empty_decisions_and_initiat
             id: "stage-a".to_string(),
             project_id: "default".to_string(),
             workflow: "wss-push-wf".to_string(),
+            operation: None,
             after: Vec::new(),
             inputs: std::collections::BTreeMap::new(),
             wait_for: yunta_domain::initiative::StageWaitFor::PrOpened,

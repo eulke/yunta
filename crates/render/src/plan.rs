@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use surco_core::{Block, CodeLine, CodeLineRole, Document, RichText};
+use surco_core::{Block, CodeLine, CodeLineRole, Document, ListItem, RichText};
 use surco_tokens::Tone;
 use syn::visit::{self, Visit};
 use yunta_domain::document::{
@@ -938,6 +938,92 @@ fn numbered_code_to_block(code: &NumberedCode) -> Block {
     }
 }
 
+fn is_unsafe_operation_input_format_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Safely quotes an untrusted published-operation input string as a single-line
+/// literal so operators can inspect exact values including quotes, whitespace,
+/// control characters, ANSI escapes, and bidi overrides without terminal spoofing.
+#[must_use]
+pub fn quote_operation_input(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().saturating_add(2));
+    out.push('"');
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\0' => out.push_str("\\0"),
+            c if c.is_control() || is_unsafe_operation_input_format_char(c) => {
+                out.push_str(&format!("\\u{{{:x}}}", u32::from(c)));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Formats an operation input key verbatim when it is a plain identifier token
+/// or safely quoted when it is empty or contains whitespace or special characters.
+#[must_use]
+pub fn format_operation_input_key(key: &str) -> String {
+    if !key.is_empty()
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        key.to_string()
+    } else {
+        quote_operation_input(key)
+    }
+}
+
+/// Formats one exact operation input key/value pair (`key = "value"`).
+#[must_use]
+pub fn format_operation_input_entry(key: &str, value: &str) -> String {
+    format!(
+        "{} = {}",
+        format_operation_input_key(key),
+        quote_operation_input(value)
+    )
+}
+
+#[must_use]
+pub(crate) fn build_operation_inputs_block(inputs: &BTreeMap<String, String>) -> Block {
+    let items = inputs
+        .iter()
+        .map(|(key, value)| {
+            ListItem::new(
+                RichText::new()
+                    .push_code(format_operation_input_key(key))
+                    .push_plain(" = ")
+                    .push_code(quote_operation_input(value)),
+            )
+        })
+        .collect();
+    section(
+        "Operation inputs",
+        vec![
+            note("Untrusted inputs supplied by the caller; review exact values before approving."),
+            Block::List {
+                ordered: false,
+                items,
+            },
+        ],
+    )
+}
+
 /// Renders a [`DecisionView`] as a complete semantic [`Document`] following the
 /// Plan Review order (`the change`, numbered tasks, `decided for you`, `out of
 /// scope`, `risks`, `findings`, `your notes`, and `options`).
@@ -952,6 +1038,10 @@ pub fn render_decision(view: &DecisionView) -> Document {
         view.node.as_str()
     ))
     .with(prose(&view.question));
+
+    if !view.operation_inputs.is_empty() {
+        doc = doc.with(build_operation_inputs_block(&view.operation_inputs));
+    }
 
     if !view.launch_issues.is_empty() {
         doc = doc.with(build_launch_issues_block(&view.launch_issues));
@@ -1879,6 +1969,14 @@ pub fn format_confirm_consequences_with_answers(
             ));
         }
     }
+    if !view.operation_inputs.is_empty() {
+        for (key, value) in &view.operation_inputs {
+            lines.push(format!(
+                "Operation input: {}",
+                format_operation_input_entry(key, value)
+            ));
+        }
+    }
     if !unopened_places.is_empty() {
         let label = if unopened_places.len() == 1 {
             "Unopened place"
@@ -2129,6 +2227,172 @@ def test_payload():
         assert!(
             !finding_relates_to_task(&mk("change:t2:src/auth.rs"), &task1),
             "must not false-positive when location explicitly targets another task id"
+        );
+    }
+
+    #[test]
+    fn quote_operation_input_escapes_control_ansi_bidi_and_preserves_boundaries() {
+        assert_eq!(quote_operation_input("42"), "\"42\"");
+        assert_eq!(quote_operation_input(""), "\"\"");
+        assert_eq!(quote_operation_input(" 42 "), "\" 42 \"");
+        assert_eq!(quote_operation_input("a\"b\\c"), "\"a\\\"b\\\\c\"");
+
+        let untrusted = "ok\n\r\t\0\x08\x1b[31mFAKE\x1b[0m\u{202e}spoof\u{2066}";
+        let quoted = quote_operation_input(untrusted);
+        assert_eq!(
+            quoted,
+            "\"ok\\n\\r\\t\\0\\u{8}\\u{1b}[31mFAKE\\u{1b}[0m\\u{202e}spoof\\u{2066}\""
+        );
+        assert!(!quoted.chars().any(|c| c.is_control()));
+        assert!(!quoted.contains('\x1b'));
+        assert!(!quoted.contains('\u{202e}'));
+
+        assert_eq!(format_operation_input_key("order-id"), "order-id");
+        assert_eq!(format_operation_input_key("bad\nkey"), "\"bad\\nkey\"");
+        assert_eq!(format_operation_input_key(""), "\"\"");
+    }
+
+    #[test]
+    fn render_decision_shows_unclipped_quoted_operation_inputs_when_present_and_omits_when_absent()
+    {
+        use surco_cli::{ColorDepth, GlyphSet, Terminal};
+        use surco_tokens::Theme;
+        use yunta_domain::event::DecisionKind;
+        use yunta_domain::id::{DecisionId, NodePath, OptionId, RunId};
+
+        let long_tail = "END_SENTINEL_987654321";
+        let long_value = format!("START_{}_{long_tail}", "x".repeat(180));
+        let mut inputs = BTreeMap::new();
+        inputs.insert("order-id".to_string(), "42".to_string());
+        inputs.insert(
+            "note".to_string(),
+            "check\n\x1b[31mFAKE\x1b[0m\u{202e}tail".to_string(),
+        );
+        inputs.insert("payload".to_string(), long_value.clone());
+
+        let view = DecisionView {
+            id: DecisionId::example(),
+            run: RunId::example(),
+            kind: DecisionKind::Gate,
+            node: NodePath::parse("untrusted-entry").unwrap(),
+            open: true,
+            question: "Approve untrusted external input before opening any agent session?".into(),
+            menu: vec![DecisionMenuEntry {
+                option: OptionId::parse("approve").unwrap(),
+                offered: true,
+                not_offered_reason: None,
+                to_node: None,
+                next_round: None,
+                max_rounds: None,
+                next_nodes: Vec::new(),
+                next_task_count: None,
+                settles_findings: BTreeMap::new(),
+                note_routing: Vec::new(),
+                recommended: false,
+                label: None,
+                grant: None,
+            }],
+            recommendation: None,
+            plan: None,
+            questions: None,
+            document_deliverers: BTreeMap::new(),
+            base_criteria: Vec::new(),
+            proof_files: BTreeMap::new(),
+            diff_files: BTreeMap::new(),
+            findings: Vec::new(),
+            notes: Vec::new(),
+            previous_round: None,
+            resolved_option: None,
+            resolved_text: None,
+            operation_inputs: inputs,
+            launch_issues: Vec::new(),
+            config_drift: None,
+        };
+
+        let doc = render_decision(&view);
+        let term =
+            Terminal::new(80, Theme::dark(), ColorDepth::Plain, GlyphSet::Ascii, false).draw(&doc);
+        let md = surco_markdown::page(&doc);
+
+        let inputs_pos = term
+            .find("Operation inputs")
+            .expect("Operation inputs heading must render");
+        let options_pos = term.find("options").expect("options heading must render");
+        assert!(
+            inputs_pos < options_pos,
+            "Operation inputs must appear before approval options:\n{term}"
+        );
+        assert!(!term.contains('\x1b'), "raw ESC must not appear:\n{term}");
+        assert!(
+            !term.contains('\u{202e}'),
+            "raw bidi RLO must not appear:\n{term}"
+        );
+        assert!(!md.contains('\x1b'), "raw ESC must not appear in md:\n{md}");
+
+        let term_joined: String = term.lines().map(str::trim).collect();
+        for needle in [
+            "order-id = \"42\"",
+            "note = \"check\\n\\u{1b}[31mFAKE\\u{1b}[0m\\u{202e}tail\"",
+            long_tail,
+            &format!("\"{long_value}\""),
+        ] {
+            assert!(
+                term_joined.contains(needle),
+                "missing `{needle}` in wrapped terminal output:\n{term}"
+            );
+        }
+        for md_needle in [
+            "`order-id` = `\"42\"`",
+            "`note` = `\"check\\n\\u{1b}[31mFAKE\\u{1b}[0m\\u{202e}tail\"`",
+            &format!("`payload` = `\"{long_value}\"`"),
+        ] {
+            assert!(
+                md.contains(md_needle),
+                "missing `{md_needle}` in markdown output:\n{md}"
+            );
+        }
+
+        let consequences = format_confirm_consequences_with_answers(
+            1,
+            &view.menu[0],
+            &view,
+            &[],
+            None,
+            ChosenBy::Id,
+        );
+        assert!(consequences
+            .iter()
+            .any(|line| line.contains("order-id = \"42\"")));
+        assert!(consequences
+            .iter()
+            .any(|line| line.contains("\\u{1b}[31mFAKE\\u{1b}[0m")));
+        assert!(consequences.iter().any(|line| line.contains(long_tail)));
+
+        let mut empty_view = view;
+        empty_view.operation_inputs.clear();
+        let empty_doc = render_decision(&empty_view);
+        let empty_term =
+            Terminal::new(80, Theme::dark(), ColorDepth::Plain, GlyphSet::Ascii, false)
+                .draw(&empty_doc);
+        let empty_md = surco_markdown::page(&empty_doc);
+        assert!(
+            !empty_term.contains("Operation inputs"),
+            "empty operation_inputs must not render section:\n{empty_term}"
+        );
+        assert!(!empty_md.contains("Operation inputs"), "{empty_md}");
+        let empty_consequences = format_confirm_consequences_with_answers(
+            1,
+            &empty_view.menu[0],
+            &empty_view,
+            &[],
+            None,
+            ChosenBy::Id,
+        );
+        assert!(
+            !empty_consequences
+                .iter()
+                .any(|line| line.contains("Operation input:")),
+            "{empty_consequences:?}"
         );
     }
 }

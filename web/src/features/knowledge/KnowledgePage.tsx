@@ -69,13 +69,23 @@ function proposalTone(
 }
 
 export function KnowledgePage({ search }: { search: KnowledgeSearchParams }) {
+  const { activeProject } = useActiveProject();
+  return <ProjectKnowledge key={activeProject} search={search} activeProject={activeProject} />;
+}
+
+function ProjectKnowledge({
+  search,
+  activeProject,
+}: {
+  search: KnowledgeSearchParams;
+  activeProject: string | null;
+}) {
   const navigate = useNavigate();
   const activeTab: KnowledgeTab = search.tab ?? "sources";
-  const { activeProject } = useActiveProject();
 
   const { initQuery, maintenanceReason, workspaceReady } = useMaintenanceState();
   const policyQuery = usePolicyStatus(workspaceReady);
-  const sourcesQuery = useKnowledgeSources(workspaceReady);
+  const sourcesQuery = useKnowledgeSources(workspaceReady, activeProject);
   const learningPolicyOff = policyQuery.data?.policy.learning_allowed === false;
   const proposalsQuery = useLearningProposals(workspaceReady && !learningPolicyOff);
   const signalsQuery = useLearningSignals(workspaceReady && !learningPolicyOff);
@@ -135,13 +145,19 @@ export function KnowledgePage({ search }: { search: KnowledgeSearchParams }) {
 
   const handleSync = (sourceId?: string) => {
     setSyncMessage(null);
-    mutations.sync.mutate(sourceId ? { source_id: sourceId } : {}, {
-      onSuccess: (res) => {
-        setSyncMessage(
-          `Synced ${res.synced.length} ${res.synced.length === 1 ? "source" : "sources"}.`,
-        );
+    mutations.sync.mutate(
+      {
+        ...(sourceId ? { source_id: sourceId } : {}),
+        ...(activeProject ? { project_id: activeProject } : {}),
       },
-    });
+      {
+        onSuccess: (res) => {
+          setSyncMessage(
+            `Synced ${res.synced.length} ${res.synced.length === 1 ? "source" : "sources"}.`,
+          );
+        },
+      },
+    );
   };
 
   return (

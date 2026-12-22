@@ -9,9 +9,16 @@ yunta open <run-id>
 
 ## Navigate the workspace
 
+Use the header to [create a workspace](workspace-and-knowledge.md), change its projects, or switch to another product. Choose **Workspace** in the navigation bar (or **Overview** inside the workspace picker) to open the workspace hub for the active product:
+
+- **Overview & Projects:** Inspect the linked organization, delegated workspace administrators, team project ownership (for visibility only; effective access comes from workspace grants), your effective project access (`read`, `run`, or `approve`), and installed workflows per project with links to Workflow Studio.
+- **Knowledge & Members:** Review attached knowledge sources (with a link to **Knowledge** for search and learning proposals), delegated workspace administrators, and project grants for users, teams (`team:<id>`), and identity groups (`group:<name>`). Delegated workspace administrators update only members and Slack channels; they cannot elevate their own access, view or edit automations, or remove the workspace.
+- **Operations & Automations:** View published operations with declared input/output contracts and operations shared by other workspaces. Unscoped server administrators and owners of the workspace's organization view and edit Slack, GitHub, and Jira [workspace automations](bridges.md#route-work-with-workspace-automations); automations stay hidden from delegated workspace administrators and regular members.
+- **Organizations & Teams:** Open **Settings → Organization** (or **Organizations & teams** in the workspace picker) to manage [organizations and teams](organizations.md). Solo and local use does not require them. Unscoped server administrators create or remove organizations and assign registered projects. Saving the first organization or workspace activates workspace project grants server-wide while the server-wide signed policy stays in effect. Organization owners update their organization's name and owners and manage its teams and workspaces.
 - **Today:** Lists every open decision waiting on a human. Choose **Start run** to [start a run](#start-a-run) from a form.
 - **Project switcher:** On multi-repository daemons, use the header selector to scope runs, workflows, settings, packs, merge queue, knowledge, and Health metrics to one project.
-- **Work → Runs:** Inspect active and past runs, follow live voice output, send steering messages, verify receipts, and read the event trail behind any decision.
+- **Work → Runs & Work items:** Inspect active and past runs, submit standalone or local-continuation requests (including declared operation inputs), open any work item's **History** drawer for revisions, linked runs, and delivery receipts, continue an existing request into a defined initiative, or run read-only **Diagnose request** before confirming any destination (diagnosis never starts a run automatically). Owning teams inspect requester-submitted operation inputs read-only in the **History** drawer and in the review dialog before choosing **Accept and run**.
+- **Work → Initiatives:** Define and validate multi-repository [initiatives](cluster-and-initiatives.md#published-operations-as-initiative-dag-stages) combining workflow and published operation stages, wire declared `${stages.<id>.outputs.<name>}` values into downstream inputs, start standalone or from an existing work item, and inspect stage deliveries and outputs.
 
 ## Start a run
 
@@ -22,7 +29,7 @@ Choose **Start run** and pick a workflow. The form holds the request and a text 
 - **Start run** is offered only when the last report found nothing to fix in what the form holds. Otherwise it stays in the Tab order, marked unavailable, and the line beside it says why; a screen reader announces that line each time it changes. When the daemon refuses a start, its report replaces the form's and focus moves to the first field it names, or stays on **Start run** when it names none.
 - While a start is in flight the form holds still until the daemon answers: its fields, choices, workflow and **Pause at every human gate** take nothing, it sends no check, and it stays open. A start form opened from another page meanwhile holds still the same way. The daemon answers once the run exists or the start is refused, not when the run ends: a started run opens its page while it runs, and the page follows it.
 - A `bool` input shows `true` and `false` side by side. With a default, that one starts chosen; with none, neither is, and one click answers either.
-- What you set stays while the app runs, apart for each project: closing the form, with **Escape** too, or switching workflow and back shows it again, a field you were still typing in included. The request is one text across workflows, and each workflow keeps its own inputs. A started run clears the request and the inputs of the workflow it started.
+- What you set stays while the app runs, apart for each workspace and project: closing the form, with **Escape** too, or switching workflow and back shows it again, a field you were still typing in included. The request is one text across workflows, and each workflow keeps its own inputs. A started run clears the request and the inputs of the workflow it started. When workspace run access is unavailable, the form withholds **Start run** and hides drafts until access is available.
 - A launch the organization's policy refuses shows the policy's fix and offers no provider check.
 
 ## Review changes in Decision Desk
@@ -35,6 +42,8 @@ Decision Desk places changed files and proof artifacts under **Places** on the l
 2. Write concrete revision feedback—for example, *“Cap backoff at 30 seconds and cover attempt 64 overflow.”*—and choose **Keep note**. Saving a note keeps the decision open.
 3. Inspect each option's destination before clicking (here, **Adjust** routes to `revise` while **Approve** continues to `ship`).
 4. Review the confirmation sheet and confirm. If another actor resolves or updates the decision while you read, reload to inspect the live revision.
+
+When a decision asks an owning team to authorize a published operation, **The change** and the confirmation sheet display the requester-submitted operation inputs read-only with control characters escaped.
 
 Use **Copy link** to share a deep link preserving `?place=` and `?lines=` (recipients still authenticate with their own permissions).
 

@@ -149,6 +149,7 @@ mod tests {
             let mut log = Self(Vec::new());
             log.push(EventBody::RunCreated {
                 project: ProjectId::example(),
+                target: None,
                 workflow: WorkflowName::parse("build").unwrap(),
                 workflow_digest: Digest::of_bytes(b"build"),
                 config: Box::new(config),

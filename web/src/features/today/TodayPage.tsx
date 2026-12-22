@@ -1,6 +1,7 @@
 import { Link } from "@tanstack/react-router";
 import { ArrowRight, MessageSquare, Play } from "lucide-react";
 import { lazy, Suspense, useState } from "react";
+import { RunTarget } from "../../components/RunTarget";
 import {
   EmptyState,
   ErrorBanner,
@@ -17,7 +18,7 @@ import {
 import { useActiveProject } from "../../lib/project";
 import { hasMinimumRole } from "../../protocol/client";
 import type { DecisionSummaryView, RunView } from "../../protocol/generated";
-import { useMaintenanceState, useRuns } from "../../protocol/queries";
+import { useMaintenanceState, useRuns, useWorkspaceAccess } from "../../protocol/queries";
 
 const LazyStartRunDialog = lazy(async () => {
   const mod = await import("../work/StartRunDialog");
@@ -33,11 +34,13 @@ const MAX_TODAY_DECISIONS = 3;
 
 export function TodayPage() {
   const { initQuery, maintenanceReason, workspaceReady } = useMaintenanceState();
-  const { activeProject } = useActiveProject();
-  const runsQuery = useRuns(true, workspaceReady, activeProject);
+  const { activeProject, activeWorkspace } = useActiveProject();
+  const runsQuery = useRuns(true, workspaceReady, activeProject, activeWorkspace);
   const [startOpen, setStartOpen] = useState(false);
 
-  const canStart = hasMinimumRole(initQuery.data?.role, "runner") && !maintenanceReason;
+  const access = useWorkspaceAccess(workspaceReady);
+  const canStart =
+    access.canStart && hasMinimumRole(initQuery.data?.role, "runner") && !maintenanceReason;
   const allRuns = runsQuery.data?.items ?? [];
   const activeRuns = allRuns.filter(
     (r) => r.status === "waiting" || r.status === "running" || r.status === "stopped",
@@ -138,12 +141,6 @@ export function TodayPage() {
 
                         <div className="flex flex-wrap items-center gap-2 pl-6 font-mono text-caption text-ink-muted">
                           <span>{shortRunId(run.id)}</span>
-                          {run.branch ? (
-                            <>
-                              <span>·</span>
-                              <span>{run.branch}</span>
-                            </>
-                          ) : null}
                           <span>·</span>
                           <span>{run.workflow}</span>
                           <span>·</span>
@@ -160,6 +157,15 @@ export function TodayPage() {
                               <span>{formatRelativeExpiry(decision.expires_at)}</span>
                             </>
                           ) : null}
+                        </div>
+
+                        <div className="pl-6">
+                          <RunTarget
+                            target={run.target}
+                            branch={run.branch}
+                            project={run.project}
+                            compact
+                          />
                         </div>
 
                         {run.tasks.length > 0 ||
@@ -291,6 +297,12 @@ export function TodayPage() {
                     <TonePill tone="success">delivered</TonePill>
                     <span className="text-caption text-ink-muted">{run.workflow}</span>
                   </div>
+                  <RunTarget
+                    target={run.target}
+                    branch={run.branch}
+                    project={run.project}
+                    compact
+                  />
                   {run.request ? (
                     <p className="mt-0.5 truncate text-body text-ink-body">{run.request}</p>
                   ) : null}

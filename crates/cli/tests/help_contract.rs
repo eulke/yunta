@@ -363,6 +363,7 @@ fn evolution_protocol_methods_and_views_have_full_cross_surface_schema_and_sdk_p
     }])
     .unwrap();
     let preflight_val = serde_json::to_value(PreflightReport {
+        target: None,
         mode: yunta_protocol::methods::PreflightMode::Launch,
         workflow: "demo".into(),
         base_sha: String::new(),

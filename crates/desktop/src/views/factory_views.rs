@@ -6,6 +6,11 @@
 //! `PolicyOff` notices and `ReadOnly` / non-Admin mutation locks) and renders
 //! Health telemetry with GPU `PathBuilder` charts paired with a tabular toggle.
 
+mod initiatives;
+mod work_items;
+mod workspace_admin;
+mod workspaces;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
@@ -66,6 +71,14 @@ pub enum PendingDestructiveAction {
     AbortInitiative(String),
     /// Overwrites a conflicting configuration scope with the current draft.
     OverwriteConfig(ConfigScope),
+    /// Removes a workspace by ID and revision.
+    RemoveWorkspace { id: String, revision: u64 },
+    /// Removes an organization by ID and revision.
+    RemoveOrganization { id: String, revision: u64 },
+    /// Removes a team by ID and revision.
+    RemoveTeam { id: String, revision: u64 },
+    /// Declines an incoming team operation Work Item.
+    DeclineWorkItem(String),
 }
 
 /// Stateful GPUI entity rendering all eight on-demand factory control-plane views.
@@ -76,6 +89,7 @@ pub struct FactoryWorkspaceView {
     origin: WindowOrigin,
     active_section: FactorySection,
     focus: FocusHandle,
+    workspace_name_input: Entity<TextInput>,
     start_workflow_input: Entity<TextInput>,
     start_request_input: Entity<TextInput>,
     /// The field of each text input of the workflow the form shows, by workflow and input.
@@ -90,6 +104,13 @@ pub struct FactoryWorkspaceView {
     applied_start_focus: u64,
     knowledge_search_input: Entity<TextInput>,
     settings_input: Entity<TextInput>,
+    work_workflow_input: Entity<TextInput>,
+    work_request_input: Entity<TextInput>,
+    work_op_inputs: BTreeMap<String, Entity<TextInput>>,
+    init_inputs: BTreeMap<String, Entity<TextInput>>,
+    last_work_workflow: String,
+    last_work_request: String,
+    ws_admin_inputs: BTreeMap<String, Entity<TextInput>>,
     last_settings_scope: ConfigScope,
     last_settings_yaml: String,
     last_daemon_id: String,
@@ -111,6 +132,27 @@ impl FactoryWorkspaceView {
         cx: &mut Context<Self>,
     ) -> Self {
         let theme = store.read(cx).theme;
+        let workspace_name_input = cx.new(|cx| TextInput::new("Workspace name", false, theme, cx));
+        cx.subscribe(&workspace_name_input, |this, _, event, cx| match event {
+            TextInputEvent::Changed(text) => this.store.update(cx, |s, cx| {
+                if let Some(draft) = &mut s.workspace_picker.draft {
+                    draft.name = text.clone();
+                    s.workspace_picker.error = None;
+                    cx.notify();
+                }
+            }),
+            TextInputEvent::Submitted(_) => {
+                this.connection.update(cx, |c, cx| c.create_workspace(cx))
+            }
+            TextInputEvent::Cancelled => this.store.update(cx, |s, cx| {
+                if !s.workspace_picker.saving {
+                    s.workspace_picker.draft = None;
+                    cx.notify();
+                }
+            }),
+            TextInputEvent::Left(_) => {}
+        })
+        .detach();
         let start_workflow_input = cx.new(|cx| {
             TextInput::new(
                 "Workflow name (Enter to check preflight)...",
@@ -140,6 +182,19 @@ impl FactoryWorkspaceView {
         });
         let settings_input = cx.new(|cx| {
             TextInput::new("YAML configuration...", true, theme, cx).with_submit_on_enter(false)
+        });
+        let work_workflow_input = cx.new(|cx| {
+            TextInput::new("Workflow name (e.g. fragua)...", false, theme, cx)
+                .with_submit_on_enter(false)
+        });
+        let work_request_input = cx.new(|cx| {
+            TextInput::new(
+                "Describe the request for this work item...",
+                true,
+                theme,
+                cx,
+            )
+            .with_submit_on_enter(false)
         });
 
         let conn_wf = connection.clone();
@@ -228,6 +283,33 @@ impl FactoryWorkspaceView {
         })
         .detach();
 
+        let store_wi_wf = store.clone();
+        cx.subscribe(&work_workflow_input, move |this, _, event, cx| {
+            if let TextInputEvent::Changed(text) = event {
+                this.last_work_workflow = text.clone();
+                store_wi_wf.update(cx, |s, cx| {
+                    s.work_inbox.submit_draft.workflow = text.clone();
+                    s.work_inbox.submit_draft.error = None;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+
+        let store_wi_req = store.clone();
+        cx.subscribe(&work_request_input, move |this, _, event, cx| {
+            if let TextInputEvent::Changed(text) = event {
+                this.last_work_request = text.clone();
+                store_wi_req.update(cx, |s, cx| {
+                    s.work_inbox.submit_draft.request = text.clone();
+                    s.work_inbox.submit_draft.error = None;
+                    s.work_inbox.invalidate_diagnose();
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+
         cx.observe(&store, |this, store, cx| {
             let (theme, daemon_id) = {
                 let s = store.read(cx);
@@ -243,11 +325,30 @@ impl FactoryWorkspaceView {
                 this.start_choice_focus.clear();
                 this.last_start_inputs.clear();
                 this.last_settings_yaml.clear();
+                this.last_work_workflow.clear();
+                this.last_work_request.clear();
+                this.work_op_inputs.clear();
+                this.init_inputs.clear();
+                this.ws_admin_inputs.clear();
                 this.knowledge_search_input.update(cx, |i, cx| i.clear(cx));
                 this.start_workflow_input.update(cx, |i, cx| i.clear(cx));
                 this.start_request_input.update(cx, |i, cx| i.clear(cx));
                 this.settings_input.update(cx, |i, cx| i.clear(cx));
+                this.work_workflow_input.update(cx, |i, cx| i.clear(cx));
+                this.work_request_input.update(cx, |i, cx| i.clear(cx));
             }
+            let picker = &store.read(cx).workspace_picker;
+            let name = picker
+                .draft
+                .as_ref()
+                .map(|w| w.name.clone())
+                .unwrap_or_default();
+            let saving = picker.saving;
+            this.workspace_name_input.update(cx, |i, cx| {
+                i.set_theme(theme);
+                i.set_disabled(saving, None);
+                i.set_text(name, cx);
+            });
             this.start_workflow_input
                 .update(cx, |i, _| i.set_theme(theme));
             this.start_request_input
@@ -257,6 +358,9 @@ impl FactoryWorkspaceView {
             this.settings_input.update(cx, |i, _| i.set_theme(theme));
             this.sync_settings_input(cx);
             this.sync_start_run_inputs(cx);
+            this.sync_workspace_admin_inputs(cx);
+            this.sync_work_inbox_inputs(cx);
+            this.sync_initiative_inputs(cx);
             this.prune_stale_destructive_arm(cx);
             cx.notify();
         })
@@ -275,6 +379,7 @@ impl FactoryWorkspaceView {
             origin: WindowOrigin::Main,
             active_section: FactorySection::Work,
             focus: cx.focus_handle(),
+            workspace_name_input,
             start_workflow_input,
             start_request_input,
             start_input_entities: BTreeMap::new(),
@@ -285,6 +390,13 @@ impl FactoryWorkspaceView {
             applied_start_focus,
             knowledge_search_input,
             settings_input,
+            work_workflow_input,
+            work_request_input,
+            work_op_inputs: BTreeMap::new(),
+            init_inputs: BTreeMap::new(),
+            last_work_workflow: String::new(),
+            last_work_request: String::new(),
+            ws_admin_inputs: BTreeMap::new(),
             last_settings_scope: ConfigScope::Project,
             last_settings_yaml: String::new(),
             last_daemon_id: initial_daemon_id,
@@ -316,6 +428,11 @@ impl FactoryWorkspaceView {
             self.sync_settings_input(cx);
         } else if section == FactorySection::StartRun {
             self.sync_start_run_inputs(cx);
+        } else if section == FactorySection::Workspaces {
+            self.sync_workspace_admin_inputs(cx);
+        } else if section == FactorySection::Work {
+            self.sync_work_inbox_inputs(cx);
+            self.sync_initiative_inputs(cx);
         }
     }
 
@@ -536,6 +653,61 @@ impl FactoryWorkspaceView {
                         .get(scope)
                         .is_some_and(|e| !e.read_only && e.conflict_notice.is_some())
             }
+            PendingDestructiveAction::RemoveWorkspace { id, revision } => {
+                self.active_section == FactorySection::Workspaces
+                    && s.workspace_admin.active_tab
+                        == crate::workspaces_model::WorkspaceAdminTab::Workspaces
+                    && s.workspace_admin.workspaces.iter().any(|w| {
+                        &w.id == id
+                            && w.revision == *revision
+                            && s.workspace_admin.can_manage_workspace(
+                                w,
+                                s.connected_role,
+                                s.maintenance_reason.is_some(),
+                            )
+                    })
+            }
+            PendingDestructiveAction::RemoveOrganization { id, revision } => {
+                self.active_section == FactorySection::Workspaces
+                    && s.workspace_admin.active_tab
+                        == crate::workspaces_model::WorkspaceAdminTab::Organizations
+                    && s.workspace_admin.organizations.iter().any(|o| {
+                        &o.id == id
+                            && o.revision == *revision
+                            && s.workspace_admin.can_manage_organization(
+                                o,
+                                s.connected_role,
+                                s.maintenance_reason.is_some(),
+                            )
+                    })
+            }
+            PendingDestructiveAction::RemoveTeam { id, revision } => {
+                self.active_section == FactorySection::Workspaces
+                    && s.workspace_admin.active_tab
+                        == crate::workspaces_model::WorkspaceAdminTab::Teams
+                    && s.workspace_admin.teams.iter().any(|t| {
+                        &t.id == id
+                            && t.revision == *revision
+                            && s.workspace_admin.can_manage_team(
+                                t,
+                                s.connected_role,
+                                s.maintenance_reason.is_some(),
+                            )
+                    })
+            }
+            PendingDestructiveAction::DeclineWorkItem(item_id) => {
+                self.active_section == FactorySection::Work
+                    && s.work_subtab == WorkSubtab::WorkItems
+                    && crate::workspaces_model::WorkInboxState::role_can_mutate(
+                        s.connected_role,
+                        s.maintenance_reason.is_some(),
+                    )
+                    && s.work_inbox.items.iter().any(|item| {
+                        &item.id == item_id
+                            && item.can_respond
+                            && item.status == yunta_domain::workspaces::WorkStatus::Requested
+                    })
+            }
         }
     }
 
@@ -609,6 +781,28 @@ impl FactoryWorkspaceView {
                         c.save_config_scope(scope, draft, expected_rev, cx)
                     });
                 }
+            }
+            PendingDestructiveAction::RemoveWorkspace { id, revision } => {
+                self.connection
+                    .update(cx, |c, cx| c.remove_workspace(id, revision, cx));
+            }
+            PendingDestructiveAction::RemoveOrganization { id, revision } => {
+                self.connection
+                    .update(cx, |c, cx| c.remove_organization(id, revision, cx));
+            }
+            PendingDestructiveAction::RemoveTeam { id, revision } => {
+                self.connection
+                    .update(cx, |c, cx| c.remove_team(id, revision, cx));
+            }
+            PendingDestructiveAction::DeclineWorkItem(item_id) => {
+                self.connection.update(cx, |c, cx| {
+                    c.respond_work_item(
+                        item_id,
+                        yunta_domain::workspaces::WorkAction::Decline,
+                        None,
+                        cx,
+                    )
+                });
             }
         }
         cx.notify();
@@ -825,7 +1019,7 @@ impl FactoryWorkspaceView {
             let active_wf = s.effective_start_workflow();
             (
                 start_form_lines(s),
-                s.workflows.clone(),
+                s.start_workflows().to_vec(),
                 active_wf.clone(),
                 s.start_declared_inputs(&active_wf).to_vec(),
                 s.start_run_error.clone(),
@@ -889,6 +1083,13 @@ impl FactoryWorkspaceView {
                 )),
         );
 
+        let creating_workspace = {
+            let s = self.store.read(cx);
+            s.workspace_picker.draft.is_some()
+                && s.workspace_admin
+                    .can_create_unbound_workspace(s.connected_role, s.maintenance_reason.is_some())
+        };
+
         for line in &lines {
             match line.kind {
                 StartLineKind::Notice => {
@@ -928,6 +1129,11 @@ impl FactoryWorkspaceView {
                 }
                 _ => {}
             }
+        }
+
+        col = col.child(self.workspace_picker(theme, cx));
+        if creating_workspace {
+            return col.into_any_element();
         }
 
         // Workflow selector pills + custom workflow input
@@ -1794,14 +2000,23 @@ impl FactoryWorkspaceView {
     }
 
     fn render_work(&self, theme: &DesktopTheme, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let (subtab, status_filter, runs, merge_queue, initiatives, is_readonly) = {
+        let (
+            subtab,
+            status_filter,
+            work_items_count,
+            runs,
+            merge_queue,
+            initiatives_count,
+            is_readonly,
+        ) = {
             let s = self.store.read(cx);
             (
                 s.work_subtab,
                 s.work_status_filter,
+                s.work_inbox.items.len(),
                 s.runs.clone(),
                 s.merge_queue.clone(),
-                s.initiatives.clone(),
+                s.initiatives.len(),
                 s.is_read_only(),
             )
         };
@@ -1817,6 +2032,11 @@ impl FactoryWorkspaceView {
             .border_color(theme.border_subtle())
             .children(
                 [
+                    (
+                        WorkSubtab::WorkItems,
+                        "work-items",
+                        format!("Work Items ({work_items_count})"),
+                    ),
                     (WorkSubtab::Runs, "runs", format!("Runs ({})", runs.len())),
                     (
                         WorkSubtab::MergeQueue,
@@ -1829,7 +2049,7 @@ impl FactoryWorkspaceView {
                     (
                         WorkSubtab::Initiatives,
                         "initiatives",
-                        format!("Initiatives ({})", initiatives.len()),
+                        format!("Initiatives ({initiatives_count})"),
                     ),
                 ]
                 .into_iter()
@@ -1861,11 +2081,16 @@ impl FactoryWorkspaceView {
                                 s.work_subtab = tab;
                                 cx.notify();
                             });
+                            if tab == WorkSubtab::WorkItems {
+                                this.connection
+                                    .update(cx, |c, cx| c.load_work_items(None, cx));
+                            }
                         }))
                 }),
             );
 
         let content: gpui::AnyElement = match subtab {
+            WorkSubtab::WorkItems => self.render_work_items(theme, cx),
             WorkSubtab::Runs => {
                 let filters: [(Option<RunStatus>, &str); 5] = [
                     (None, "All"),
@@ -1959,6 +2184,17 @@ impl FactoryWorkspaceView {
                             .clone()
                             .unwrap_or_else(|| format!("{} run", run.workflow));
                         let branch = run.branch.clone().unwrap_or_else(|| "detached".to_string());
+                        let target = run
+                            .target
+                            .as_ref()
+                            .map(|target| {
+                                format!(
+                                    "{} | {} audited paths | ",
+                                    workspaces::destination(target),
+                                    target.changed_paths.len()
+                                )
+                            })
+                            .unwrap_or_default();
                         let is_running_or_waiting =
                             matches!(run.status, RunStatus::Running | RunStatus::Waiting);
                         let is_stopped = run.status == RunStatus::Stopped;
@@ -2039,7 +2275,7 @@ impl FactoryWorkspaceView {
                                                 )
                                                 .text_color(theme.ink_muted())
                                                 .child(SharedString::from(format!(
-                                                    "{} | branch {} | {}",
+                                                    "{target}{} | branch {} | {}",
                                                     format_run_status(run.status),
                                                     branch,
                                                     crate::workspace::format_run_progress(&run)
@@ -2382,213 +2618,7 @@ impl FactoryWorkspaceView {
                 }
                 mq_col.into_any_element()
             }
-            WorkSubtab::Initiatives => {
-                let mut init_col = div()
-                    .flex()
-                    .flex_col()
-                    .gap(theme.space(surco_tokens::Space::Md));
-                if initiatives.is_empty() {
-                    init_col = init_col.child(
-                        div()
-                            .text_size(theme.scaled(12.5))
-                            .text_color(theme.ink_muted())
-                            .child("No multi-repository initiatives active."),
-                    );
-                }
-                for init in initiatives {
-                    let id_resume = init.id.clone();
-                    let id_abort = init.id.clone();
-                    let state_str = format_initiative_state(init.state);
-                    init_col = init_col.child(
-                        div()
-                            .p(theme.space(surco_tokens::Space::Md))
-                            .rounded(theme.radius(surco_tokens::RadiusStep::Sm))
-                            .bg(theme.surface_raised())
-                            .border_1()
-                            .border_color(theme.border_subtle())
-                            .flex()
-                            .flex_col()
-                            .gap(theme.space(surco_tokens::Space::Sm))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(theme.space(surco_tokens::Space::Xxs))
-                                            .child(
-                                                div()
-                                                    .font_family(mono_font_family())
-                                                    .text_size(theme.scaled(12.5))
-                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                    .text_color(theme.ink_primary())
-                                                    .child(SharedString::from(format!(
-                                                        "{} [{}]",
-                                                        init.id, state_str
-                                                    ))),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(theme.scaled(12.0))
-                                                    .text_color(theme.ink_body())
-                                                    .child(SharedString::from(init.description)),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .gap(theme.space(surco_tokens::Space::Xs))
-                                            .child(small_btn(
-                                                &format!("init-resume-{}", init.id),
-                                                "Resume",
-                                                !is_readonly,
-                                                theme,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    this.connection.update(cx, |c, cx| {
-                                                        c.initiative_action(
-                                                            Method::InitiativeResume,
-                                                            id_resume.clone(),
-                                                            cx,
-                                                        )
-                                                    });
-                                                }),
-                                            ))
-                                            .when(
-                                                self.armed_state_for(
-                                                    &PendingDestructiveAction::AbortInitiative(
-                                                        id_abort.clone(),
-                                                    ),
-                                                )
-                                                .is_none(),
-                                                |row| {
-                                                    let action_arm =
-                                                        PendingDestructiveAction::AbortInitiative(
-                                                            id_abort.clone(),
-                                                        );
-                                                    row.child(small_btn(
-                                                        &format!("init-abort-{}", init.id),
-                                                        "Abort",
-                                                        !is_readonly,
-                                                        theme,
-                                                        cx.listener(move |this, _, _, cx| {
-                                                            this.arm_destructive(
-                                                                action_arm.clone(),
-                                                                cx,
-                                                            );
-                                                        }),
-                                                    ))
-                                                },
-                                            )
-                                            .when_some(
-                                                self.armed_state_for(
-                                                    &PendingDestructiveAction::AbortInitiative(
-                                                        id_abort.clone(),
-                                                    ),
-                                                ),
-                                                |row, unlocked| {
-                                                    let action_confirm =
-                                                        PendingDestructiveAction::AbortInitiative(
-                                                            id_abort.clone(),
-                                                        );
-                                                    row.child(small_btn(
-                                                        &format!("init-abort-cancel-{}", init.id),
-                                                        "Cancel",
-                                                        true,
-                                                        theme,
-                                                        cx.listener(|this, _, _, cx| {
-                                                            this.disarm_destructive();
-                                                            cx.notify();
-                                                        }),
-                                                    ))
-                                                    .child(small_btn(
-                                                        &format!("init-abort-confirm-{}", init.id),
-                                                        if unlocked {
-                                                            "Confirm Abort"
-                                                        } else {
-                                                            "Wait 0.4s..."
-                                                        },
-                                                        !is_readonly && unlocked,
-                                                        theme,
-                                                        cx.listener(move |this, _, _, cx| {
-                                                            this.try_confirm_destructive(
-                                                                &action_confirm,
-                                                                Instant::now(),
-                                                                cx,
-                                                            );
-                                                        }),
-                                                    ))
-                                                },
-                                            ),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .flex_wrap()
-                                    .gap(theme.space(surco_tokens::Space::Sm))
-                                    .children(init.stages.into_iter().map(|st| {
-                                        let st_col = match st.status {
-                                            InitiativeStageStatus::Succeeded => {
-                                                theme.tone_success_fg()
-                                            }
-                                            InitiativeStageStatus::Running => theme.tone_info_fg(),
-                                            InitiativeStageStatus::Failed
-                                            | InitiativeStageStatus::MergedNeedsCompensation => {
-                                                theme.tone_danger_fg()
-                                            }
-                                            InitiativeStageStatus::Pending
-                                            | InitiativeStageStatus::NoChanges
-                                            | InitiativeStageStatus::Skipped => theme.ink_muted(),
-                                        };
-                                        let run_jump = st.run_id.clone();
-                                        let mut chip = div()
-                                            .id(SharedString::from(format!(
-                                                "init-stage-{}-{}",
-                                                init.id, st.id
-                                            )))
-                                            .px(theme.space(surco_tokens::Space::Sm))
-                                            .py(theme.space(surco_tokens::Space::Xs))
-                                            .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
-                                            .bg(theme.surface_base())
-                                            .border_1()
-                                            .border_color(theme.border_subtle())
-                                            .font_family(mono_font_family())
-                                            .text_size(
-                                                theme.type_px(surco_tokens::TypeRole::Caption),
-                                            )
-                                            .text_color(st_col)
-                                            .child(SharedString::from(format!(
-                                                "{} ({}) : {}",
-                                                st.id,
-                                                st.project_id,
-                                                format_stage_status(st.status)
-                                            )));
-                                        if let Some(rid) = run_jump {
-                                            chip = chip.cursor_pointer().on_click(cx.listener(
-                                                move |this, _, _, cx| {
-                                                    this.store.update(cx, |s, cx| {
-                                                        s.switch_session(&rid);
-                                                        cx.notify();
-                                                    });
-                                                    this.connection.update(cx, |c, cx| {
-                                                        c.sync_active_session_data(cx)
-                                                    });
-                                                },
-                                            ));
-                                        }
-                                        chip
-                                    })),
-                            ),
-                    );
-                }
-                init_col.into_any_element()
-            }
+            WorkSubtab::Initiatives => self.render_initiatives(theme, cx),
         };
 
         div()
@@ -4561,6 +4591,12 @@ pub fn start_form_lines(s: &DesktopStore) -> Vec<StartLine> {
 
     let workflow = s.effective_start_workflow();
     let mut lines = Vec::new();
+    let role_can_start = !s.is_read_only()
+        && s.connected_role
+            .is_some_and(|r| r.can_invoke(Method::RunStart));
+    let creating_workspace = s.workspace_picker.draft.is_some()
+        && s.workspace_admin
+            .can_create_unbound_workspace(s.connected_role, s.maintenance_reason.is_some());
     if let Some(reason) = &s.maintenance_reason {
         lines.push(StartLine::new(
             Kind::BlockerHeading,
@@ -4575,8 +4611,12 @@ pub fn start_form_lines(s: &DesktopStore) -> Vec<StartLine> {
             Kind::Remedy(RemediationAction::RunMigrate),
             "Open Migrations",
         ));
-    } else if !s.can_start_run() {
-        lines.push(StartLine::new(Kind::Notice, start_role_notice(s)));
+    } else if !role_can_start {
+        if !creating_workspace && s.workspace_picker.allows_run() {
+            lines.push(StartLine::new(Kind::Notice, start_role_notice(s)));
+        }
+    } else if !s.workspace_picker.allows_run() || s.workspace_picker.draft.is_some() {
+        // The workspace picker card shows destination guidance or the creation draft.
     } else {
         let status = if s.start_run_preflight_loading {
             "checking"
@@ -4687,8 +4727,17 @@ fn start_caption(s: &DesktopStore, workflow: &str) -> String {
         return "Daemon is in Maintenance Mode; open Migrations to apply blocking migrations."
             .to_string();
     }
-    if !s.can_start_run() {
+    let role_can_start = !s.is_read_only()
+        && s.connected_role
+            .is_some_and(|r| r.can_invoke(Method::RunStart));
+    if !role_can_start {
         return start_role_notice(s).to_string();
+    }
+    if s.workspace_picker.draft.is_some() {
+        return "Finish creating the workspace or cancel to start a run.".to_string();
+    }
+    if !s.workspace_picker.allows_run() {
+        return "Select a runnable workspace project before starting.".to_string();
     }
     if s.start_in_flight() {
         return "Starting the run; the form holds still until the run exists or the daemon refuses it."
@@ -4818,6 +4867,7 @@ impl Render for FactoryWorkspaceView {
         let body = match self.active_section {
             FactorySection::StartRun => self.render_start_run(&theme, cx),
             FactorySection::Work => self.render_work(&theme, cx),
+            FactorySection::Workspaces => self.render_workspaces_admin(&theme, cx),
             FactorySection::Health => self.render_health(&theme, cx),
             FactorySection::Knowledge => self.render_knowledge(&theme, cx),
             FactorySection::Settings => self.render_settings(&theme, cx),

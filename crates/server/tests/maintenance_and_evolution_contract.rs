@@ -136,6 +136,7 @@ fn build_drifted_maintenance_context(
                 at: Timestamp::from_millis(1_760_000_000_001),
                 actor: Actor::person("alice", Surface::Cli),
                 body: EventBody::RunCreated {
+                    target: None,
                     project: ProjectId::example(),
                     workflow: WorkflowName::parse("gateflow").unwrap(),
                     workflow_digest: Digest::of_bytes(b"wf"),
@@ -268,6 +269,8 @@ async fn maintenance_mode_preserves_live_unix_and_ws_pushes_cookies_local_web_bu
         .call::<_, RunView>(
             "run.start",
             &RunRequest {
+                workspace: None,
+                work_item: None,
                 workflow: "gateflow".into(),
                 request: None,
                 inputs: BTreeMap::new(),
@@ -533,6 +536,8 @@ async fn maintenance_mode_preserves_live_unix_and_ws_pushes_cookies_local_web_bu
         .call(
             "run.start",
             &RunRequest {
+                workspace: None,
+                work_item: None,
                 workflow: "gateflow".into(),
                 request: None,
                 inputs: BTreeMap::new(),
@@ -948,6 +953,8 @@ async fn remote_http_maintenance_endpoints_role_negotiation_and_person_migration
         .engine()
         .start_run_for_project(
             &RunRequest {
+                workspace: None,
+                work_item: None,
                 workflow: "gateflow".into(),
                 request: None,
                 inputs: BTreeMap::new(),
@@ -1019,6 +1026,8 @@ async fn engine_fold_run_state_recovers_from_stale_and_corrupt_run_snapshots() {
     let run = engine
         .start_run(
             &RunRequest {
+                workspace: None,
+                work_item: None,
                 workflow: "gateflow".into(),
                 request: None,
                 inputs: BTreeMap::new(),

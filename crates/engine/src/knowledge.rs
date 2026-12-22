@@ -106,6 +106,23 @@ impl KnowledgeRegistry {
         Ok(())
     }
 
+    /// Select sources before reading documents or fetching mirrors. A scoped session
+    /// owns its catalog and cache, so concurrent work never changes another session's scope.
+    pub fn scoped(&self, allowed: impl Fn(&str) -> bool) -> Result<Self, ProtocolError> {
+        let registry = Self::new(self.project_root.clone(), self.mirrors_root.clone());
+        let sources = self
+            .merged_specs()?
+            .into_iter()
+            .filter(|(key, _)| allowed(key))
+            .collect();
+        *registry.org_catalog.lock().map_err(|_| lock_err())? = sources;
+        registry.allow_local_git_paths.store(
+            self.allow_local_git_paths.load(Ordering::SeqCst),
+            Ordering::SeqCst,
+        );
+        Ok(registry)
+    }
+
     /// Returns all merged knowledge sources in deterministic `SourceId` order.
     pub fn sources(&self) -> Result<Vec<KnowledgeSourceSpec>, ProtocolError> {
         let merged = self.merged_specs()?;

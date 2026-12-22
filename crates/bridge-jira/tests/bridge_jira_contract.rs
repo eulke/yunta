@@ -1036,6 +1036,7 @@ fn jira_truncation_closes_open_code_fence_so_adf_preserves_clickable_gatelink() 
         previous_round: None,
         resolved_option: None,
         resolved_text: None,
+        operation_inputs: BTreeMap::new(),
         launch_issues: Vec::new(),
         config_drift: None,
     };
@@ -1356,6 +1357,8 @@ nodes:
         .token;
 
     let start_req = RunRequest {
+        workspace: None,
+        work_item: None,
         workflow: "jira-parity".into(),
         request: Some("Jira canonical parity".into()),
         inputs: BTreeMap::new(),

@@ -23,7 +23,19 @@ use yunta_domain::learning::{
 use yunta_domain::merge_queue::{MergeQueueEventRecord, MergeQueueItem, MergeQueueMode};
 use yunta_domain::metrics::{FlakyTestRecord, MetricsSummaryView};
 use yunta_domain::naming::{NamingContext, ResolvedWorkspaceNames, WorkspaceNamingConfig};
+use yunta_domain::organizations::{
+    Organization, OrganizationListResult, OrganizationRemoveParams, OrganizationSaveParams, Team,
+    TeamListParams, TeamListResult, TeamRemoveParams, TeamSaveParams,
+};
 use yunta_domain::policy::{OrgPolicy, SignedPolicyBundle};
+use yunta_domain::routing::{
+    WorkDiagnoseParams, WorkDiagnoseResult, WorkspaceWorkflowsParams, WorkspaceWorkflowsResult,
+};
+
+use yunta_domain::workspaces::{
+    WorkItem, WorkListParams, WorkRespondParams, WorkSubmitParams, Workspace, WorkspaceListResult,
+    WorkspaceRemoveParams, WorkspaceSaveParams,
+};
 
 use crate::error::ErrorCode;
 use crate::views::{
@@ -110,6 +122,12 @@ impl Role {
                     | Method::EventsSince
                     | Method::EventsAck
                     | Method::RunSync
+                    | Method::WorkRespond
+                    | Method::WorkSubmit
+                    | Method::WorkList
+                    | Method::WorkDiagnose
+                    | Method::WorkspaceEnabled
+                    | Method::WorkspaceWorkflows
                     | Method::RunGet
                     | Method::RunList
                     | Method::RunReceipt
@@ -167,6 +185,20 @@ pub enum Method {
     ProjectRemove,
     #[serde(rename = "project.get")]
     ProjectGet,
+
+    // Organizations and teams
+    #[serde(rename = "organization.list")]
+    OrganizationList,
+    #[serde(rename = "organization.save")]
+    OrganizationSave,
+    #[serde(rename = "organization.remove")]
+    OrganizationRemove,
+    #[serde(rename = "team.list")]
+    TeamList,
+    #[serde(rename = "team.save")]
+    TeamSave,
+    #[serde(rename = "team.remove")]
+    TeamRemove,
 
     // Workflows
     #[serde(rename = "workflow.list")]
@@ -325,6 +357,24 @@ pub enum Method {
     // Workspace naming and federated knowledge
     #[serde(rename = "workspace.preview")]
     WorkspacePreview,
+    #[serde(rename = "workspace.workflows")]
+    WorkspaceWorkflows,
+    #[serde(rename = "work.diagnose")]
+    WorkDiagnose,
+    #[serde(rename = "work.respond")]
+    WorkRespond,
+    #[serde(rename = "work.submit")]
+    WorkSubmit,
+    #[serde(rename = "work.list")]
+    WorkList,
+    #[serde(rename = "workspace.remove")]
+    WorkspaceRemove,
+    #[serde(rename = "workspace.save")]
+    WorkspaceSave,
+    #[serde(rename = "workspace.enabled")]
+    WorkspaceEnabled,
+    #[serde(rename = "workspace.list")]
+    WorkspaceList,
     #[serde(rename = "knowledge.sources")]
     KnowledgeSources,
     #[serde(rename = "knowledge.resolve")]
@@ -432,6 +482,12 @@ impl Method {
         Self::ProjectAdd,
         Self::ProjectRemove,
         Self::ProjectGet,
+        Self::OrganizationList,
+        Self::OrganizationSave,
+        Self::OrganizationRemove,
+        Self::TeamList,
+        Self::TeamSave,
+        Self::TeamRemove,
         Self::WorkflowList,
         Self::WorkflowGet,
         Self::WorkflowCheck,
@@ -499,6 +555,15 @@ impl Method {
         Self::PolicySave,
         Self::AuditExport,
         Self::WorkspacePreview,
+        Self::WorkspaceWorkflows,
+        Self::WorkDiagnose,
+        Self::WorkRespond,
+        Self::WorkSubmit,
+        Self::WorkList,
+        Self::WorkspaceRemove,
+        Self::WorkspaceSave,
+        Self::WorkspaceEnabled,
+        Self::WorkspaceList,
         Self::KnowledgeSources,
         Self::KnowledgeResolve,
         Self::KnowledgeSearch,
@@ -559,6 +624,12 @@ impl Method {
             Self::ProjectAdd => "project.add",
             Self::ProjectRemove => "project.remove",
             Self::ProjectGet => "project.get",
+            Self::OrganizationList => "organization.list",
+            Self::OrganizationSave => "organization.save",
+            Self::OrganizationRemove => "organization.remove",
+            Self::TeamList => "team.list",
+            Self::TeamSave => "team.save",
+            Self::TeamRemove => "team.remove",
             Self::WorkflowList => "workflow.list",
             Self::WorkflowGet => "workflow.get",
             Self::WorkflowCheck => "workflow.check",
@@ -625,7 +696,16 @@ impl Method {
             Self::PolicyStatus => "policy.status",
             Self::PolicySave => "policy.save",
             Self::AuditExport => "audit.export",
+            Self::WorkspaceList => "workspace.list",
+            Self::WorkspaceEnabled => "workspace.enabled",
+            Self::WorkspaceSave => "workspace.save",
+            Self::WorkspaceRemove => "workspace.remove",
+            Self::WorkList => "work.list",
+            Self::WorkSubmit => "work.submit",
+            Self::WorkRespond => "work.respond",
             Self::WorkspacePreview => "workspace.preview",
+            Self::WorkspaceWorkflows => "workspace.workflows",
+            Self::WorkDiagnose => "work.diagnose",
             Self::KnowledgeSources => "knowledge.sources",
             Self::KnowledgeResolve => "knowledge.resolve",
             Self::KnowledgeSearch => "knowledge.search",
@@ -702,6 +782,13 @@ impl Method {
             | Self::Unsubscribe
             | Self::ProjectList
             | Self::ProjectGet
+            | Self::OrganizationList
+            | Self::OrganizationSave
+            | Self::TeamList
+            | Self::TeamSave
+            | Self::TeamRemove
+            | Self::WorkspaceSave
+            | Self::WorkspaceRemove
             | Self::WorkflowList
             | Self::WorkflowGet
             | Self::WorkflowCheck
@@ -730,6 +817,11 @@ impl Method {
             | Self::WebhookList
             | Self::PolicyStatus
             | Self::WorkspacePreview
+            | Self::WorkspaceWorkflows
+            | Self::WorkDiagnose
+            | Self::WorkList
+            | Self::WorkspaceEnabled
+            | Self::WorkspaceList
             | Self::KnowledgeSources
             | Self::KnowledgeResolve
             | Self::KnowledgeSearch
@@ -758,6 +850,8 @@ impl Method {
             | Self::ScheduleFire
             | Self::EventsAck
             | Self::IngestionSubmit
+            | Self::WorkRespond
+            | Self::WorkSubmit
             | Self::MergeQueueEnqueue
             | Self::MergeQueuePause
             | Self::MergeQueueResume
@@ -775,6 +869,7 @@ impl Method {
             Self::ProjectInit
             | Self::ProjectAdd
             | Self::ProjectRemove
+            | Self::OrganizationRemove
             | Self::ConfigSave
             | Self::RunDelete
             | Self::RunPrune
@@ -828,6 +923,12 @@ impl Method {
         match self {
             Self::ProjectAdd
             | Self::ProjectRemove
+            | Self::OrganizationSave
+            | Self::OrganizationRemove
+            | Self::TeamSave
+            | Self::TeamRemove
+            | Self::WorkspaceRemove
+            | Self::WorkspaceSave
             | Self::PackAdd
             | Self::PackUpdate
             | Self::DaemonRestart
@@ -853,6 +954,8 @@ impl Method {
             | Self::ProjectInit
             | Self::ProjectList
             | Self::ProjectGet
+            | Self::OrganizationList
+            | Self::TeamList
             | Self::WorkflowList
             | Self::WorkflowGet
             | Self::WorkflowCheck
@@ -906,12 +1009,19 @@ impl Method {
             | Self::EventsAck
             | Self::PolicyStatus
             | Self::WorkspacePreview
+            | Self::WorkspaceWorkflows
+            | Self::WorkDiagnose
+            | Self::WorkList
+            | Self::WorkspaceEnabled
+            | Self::WorkspaceList
             | Self::KnowledgeSources
             | Self::KnowledgeResolve
             | Self::KnowledgeSearch
             | Self::KnowledgeGet
             | Self::KnowledgeSync
             | Self::IngestionSubmit
+            | Self::WorkRespond
+            | Self::WorkSubmit
             | Self::AdoptionStatus
             | Self::AdoptionPromote
             | Self::MetricsSummary
@@ -1000,6 +1110,10 @@ pub struct SubscribeResult {
 /// started alike. Not the params of `run.start`: those add how the start answers.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RunRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_item: Option<String>,
     pub workflow: String,
     #[serde(default)]
     pub request: Option<String>,
@@ -1957,6 +2071,24 @@ fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
             (schema_val::<ProjectParams>(), schema_val::<AckResult>())
         }
         Method::ProjectList => (schema_val::<EmptyParams>(), schema_val::<Page<String>>()),
+        Method::OrganizationList => (
+            schema_val::<EmptyParams>(),
+            schema_val::<OrganizationListResult>(),
+        ),
+        Method::OrganizationSave => (
+            schema_val::<OrganizationSaveParams>(),
+            schema_val::<Organization>(),
+        ),
+        Method::OrganizationRemove => (
+            schema_val::<OrganizationRemoveParams>(),
+            schema_val::<AckResult>(),
+        ),
+        Method::TeamList => (
+            schema_val::<TeamListParams>(),
+            schema_val::<TeamListResult>(),
+        ),
+        Method::TeamSave => (schema_val::<TeamSaveParams>(), schema_val::<Team>()),
+        Method::TeamRemove => (schema_val::<TeamRemoveParams>(), schema_val::<AckResult>()),
         Method::WorkflowList => (
             schema_val::<WorkflowListParams>(),
             schema_val::<Page<WorkflowSummaryView>>(),
@@ -2136,12 +2268,39 @@ fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
             schema_val::<AuditExportParams>(),
             schema_val::<AuditExportPage>(),
         ),
+        Method::WorkspaceList => (
+            schema_val::<EmptyParams>(),
+            schema_val::<WorkspaceListResult>(),
+        ),
+        Method::WorkspaceEnabled => (schema_val::<EmptyParams>(), schema_val::<bool>()),
+        Method::WorkspaceSave => (
+            schema_val::<WorkspaceSaveParams>(),
+            schema_val::<Workspace>(),
+        ),
+        Method::WorkspaceRemove => (
+            schema_val::<WorkspaceRemoveParams>(),
+            schema_val::<AckResult>(),
+        ),
+        Method::WorkList => (
+            schema_val::<WorkListParams>(),
+            schema_val::<Page<WorkItem>>(),
+        ),
+        Method::WorkSubmit => (schema_val::<WorkSubmitParams>(), schema_val::<WorkItem>()),
+        Method::WorkRespond => (schema_val::<WorkRespondParams>(), schema_val::<WorkItem>()),
         Method::WorkspacePreview => (
             schema_val::<WorkspacePreviewParams>(),
             schema_val::<ResolvedWorkspaceNames>(),
         ),
+        Method::WorkspaceWorkflows => (
+            schema_val::<WorkspaceWorkflowsParams>(),
+            schema_val::<WorkspaceWorkflowsResult>(),
+        ),
+        Method::WorkDiagnose => (
+            schema_val::<WorkDiagnoseParams>(),
+            schema_val::<WorkDiagnoseResult>(),
+        ),
         Method::KnowledgeSources => (
-            schema_val::<EmptyParams>(),
+            schema_val::<KnowledgeSourcesParams>(),
             schema_val::<KnowledgeSourcesResult>(),
         ),
         Method::KnowledgeResolve => (
@@ -2241,7 +2400,7 @@ fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
             schema_val::<InitiativeCheckResult>(),
         ),
         Method::InitiativeStart => (
-            schema_val::<InitiativeIdParams>(),
+            schema_val::<InitiativeStartParams>(),
             schema_val::<InitiativeView>(),
         ),
         Method::InitiativeGet => (
@@ -2606,6 +2765,13 @@ pub struct WorkspacePreviewParams {
     pub existing_worktrees: Vec<String>,
 }
 
+/// Select the project whose federated sources the caller can browse.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct KnowledgeSourcesParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+}
+
 /// Result of `knowledge.sources`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct KnowledgeSourcesResult {
@@ -2695,6 +2861,8 @@ pub struct KnowledgeGetResult {
 /// Parameters for `knowledge.sync`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct KnowledgeSyncParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
     #[serde(default)]
     pub source_id: Option<String>,
 }
@@ -2885,6 +3053,8 @@ pub struct MergeQueueVerifyResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct InitiativeDefineParams {
     pub spec: InitiativeSpec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
 }
 
 /// Result of `initiative.check`.
@@ -2892,6 +3062,17 @@ pub struct InitiativeDefineParams {
 pub struct InitiativeCheckResult {
     pub ok: bool,
     pub errors: Vec<String>,
+}
+
+/// Launch an initiative in one workspace, or resolve each stage from its project grants.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct InitiativeStartParams {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    /// Existing work item to continue into this initiative while preserving work identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_item: Option<String>,
 }
 
 /// Parameters targeting one initiative by `id`.

@@ -1102,17 +1102,27 @@ async fn dispatch_github_event_inner(
             if issue_body.contains(GITHUB_BRIDGE_MARKER) {
                 return Ok(json!({ "ok": true, "ignored": "bridge_marker" }));
             }
-            let trigger_matched = match payload.action.as_str() {
-                "labeled" => payload
-                    .label
-                    .as_ref()
-                    .is_some_and(|l| l.name.eq_ignore_ascii_case(&state.config.trigger_label)),
-                "opened" => issue
-                    .labels
-                    .iter()
-                    .any(|l| l.name.eq_ignore_ascii_case(&state.config.trigger_label)),
-                _ => false,
-            };
+            let server_routed_issue = state.config.trigger_label.trim().is_empty()
+                && matches!(payload.action.as_str(), "opened" | "labeled")
+                && matches!(
+                    state
+                        .client
+                        .call::<_, bool>("workspace.enabled", &json!({}))
+                        .await,
+                    Ok(true)
+                );
+            let trigger_matched = server_routed_issue
+                || match payload.action.as_str() {
+                    "labeled" => payload
+                        .label
+                        .as_ref()
+                        .is_some_and(|l| l.name.eq_ignore_ascii_case(&state.config.trigger_label)),
+                    "opened" => issue
+                        .labels
+                        .iter()
+                        .any(|l| l.name.eq_ignore_ascii_case(&state.config.trigger_label)),
+                    _ => false,
+                };
             if !trigger_matched {
                 return Ok(json!({ "ok": true, "ignored": "untriggered_issue_action" }));
             }
@@ -1131,6 +1141,8 @@ async fn dispatch_github_event_inner(
                 fingerprint: WorkItemEnvelope::github_fingerprint(owner, repo, issue.number),
                 idempotency_key: format!("github:{external_id}:{delivery_suffix}"),
                 target: WorkItemTarget {
+                    workspace: None,
+                    work_item: None,
                     project_id: state.config.default_project_id.clone(),
                     workflow: state.config.default_workflow.clone(),
                     priority: WorkItemPriority::default(),
@@ -1225,6 +1237,8 @@ async fn dispatch_github_event_inner(
                     fingerprint: WorkItemEnvelope::github_fingerprint(owner, repo, issue.number),
                     idempotency_key: format!("github:{external_id}:{event_suffix}"),
                     target: WorkItemTarget {
+                        workspace: None,
+                        work_item: None,
                         project_id: state.config.default_project_id.clone(),
                         workflow: wf,
                         priority: WorkItemPriority::default(),
@@ -1370,6 +1384,7 @@ mod tests {
 
     fn make_github_run_view(id: &RunId, status: RunStatus, issue: u64) -> RunView {
         RunView {
+            target: None,
             id: id.clone(),
             revision: 1,
             workflow: "fix".into(),

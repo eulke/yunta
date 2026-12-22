@@ -76,6 +76,8 @@ pub(super) async fn handle_run(ctx: &CommandCtx<'_>, args: RunArgs) -> CliOutput
     let ask_always = matches!(args.ask, Some(AskArg::Always));
 
     let req = json!({
+        "workspace": args.workspace,
+        "project":args.project,
         "workflow": args.workflow,
         "request": args.request,
         "inputs": inputs,
@@ -1318,6 +1320,7 @@ mod tests {
             previous_round: None,
             resolved_option: None,
             resolved_text: None,
+            operation_inputs: BTreeMap::new(),
             launch_issues: Vec::new(),
             config_drift: None,
         }

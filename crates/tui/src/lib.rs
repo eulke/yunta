@@ -86,6 +86,45 @@ mod tests {
     }
 
     #[test]
+    fn run_target_is_searchable_and_shows_scope_and_audited_paths_at_small_sizes() {
+        let mut app = seeded_app();
+        let target = yunta_protocol::views::RunTargetView {
+            project_id: "api".into(),
+            repository_id: yunta_domain::id::ProjectId::example(),
+            repository: Some("acme/api".into()),
+            workspace: Some("billing".into()),
+            work_item: Some("PAY-42".into()),
+            read_mode: Some(yunta_domain::config::ReadMode::PrivateHome),
+            read_paths: vec!["docs/**".into()],
+            knowledge_sources: vec!["handbook".into()],
+            writable_paths: vec!["src/**".into()],
+            dynamic_scope: false,
+            protected_paths: vec![".yunta".into(), "secrets/**".into()],
+            delivery_conditions: vec!["guard:check".into(), "gate:review (always)".into()],
+            changed_paths: vec!["src/invoice.rs".into()],
+            rejected_paths: vec!["secrets/key.pem".into()],
+        };
+        let run = app.runs.first_mut().unwrap();
+        run.target = Some(target);
+        app.active_run = Some(run.clone());
+        app.run_filter.set("PAY-42");
+        assert_eq!(app.visible_runs().len(), 1);
+        app.screen = ScreenId::RunMap;
+        app.run_detail_tab = RunDetailTab::Receipt;
+        for theme in [TuiTheme::plain_ascii(), TuiTheme::plain_unicode()] {
+            let text = assert_exact_grid_geometry(&mut app, 60, 24, &theme);
+            assert!(text.contains("billing / api (acme/api) [PAY-42]"), "{text}");
+            assert!(text.contains("Read context: docs/**"), "{text}");
+            assert!(text.contains("Write scope: src/**"), "{text}");
+            assert!(text.contains("Protected: .yunta, secrets/**"), "{text}");
+            assert!(text.contains("Delivery: guard:check"), "{text}");
+            assert!(text.contains("not delivered"), "{text}");
+            assert!(text.contains("src/invoice.rs"), "{text}");
+            assert!(text.contains("secrets/key.pem"), "{text}");
+        }
+    }
+
+    #[test]
     fn exact_unicode_width_geometry_holds_at_60x24_80x24_and_120x35_across_core_screens() {
         let sizes = [(60_u16, 24_u16), (80_u16, 24_u16), (120_u16, 35_u16)];
         let theme = TuiTheme::plain_unicode();
@@ -1607,6 +1646,7 @@ nodes:
             let pre_follow = app.apply_news(News::PreflightLoaded {
                 request_id: open_req_id,
                 report: PreflightReport {
+                    target: None,
                     workflow: "fragua".into(),
                     base_sha: "abc1234".into(),
                     mode: yunta_protocol::methods::PreflightMode::Readiness,
@@ -1704,6 +1744,7 @@ nodes:
             let _ = app.apply_news(News::PreflightLoaded {
                 request_id: asked_again,
                 report: PreflightReport {
+                    target: None,
                     workflow: "fragua".into(),
                     base_sha: "abc1234".into(),
                     mode: yunta_protocol::methods::PreflightMode::Readiness,
@@ -1758,6 +1799,7 @@ nodes:
             let _ = app.apply_news(News::PreflightLoaded {
                 request_id: open_req_id,
                 report: PreflightReport {
+                    target: None,
                     workflow: "fragua".into(),
                     base_sha: "abc1234".into(),
                     mode: yunta_protocol::methods::PreflightMode::Readiness,
@@ -1776,6 +1818,7 @@ nodes:
             let _ = app.apply_news(News::PreflightLoaded {
                 request_id: post_init_req_id,
                 report: PreflightReport {
+                    target: None,
                     workflow: "fragua".into(),
                     base_sha: "abc1234".into(),
                     mode: yunta_protocol::methods::PreflightMode::Readiness,
@@ -1830,6 +1873,7 @@ nodes:
             let follow = app.apply_news(News::PreflightLoaded {
                 request_id: req_id,
                 report: PreflightReport {
+                    target: None,
                     workflow: "fragua".into(),
                     base_sha: "abc".into(),
                     mode: yunta_protocol::methods::PreflightMode::Readiness,
@@ -1988,6 +2032,7 @@ nodes:
         let _ = admin_app.apply_news(News::PreflightLoaded {
             request_id: seq_redacted,
             report: PreflightReport {
+                target: None,
                 workflow: "fragua".into(),
                 base_sha: "abc".into(),
                 mode: yunta_protocol::methods::PreflightMode::Readiness,
@@ -2041,6 +2086,7 @@ nodes:
         let _ = admin_app.apply_news(News::PreflightLoaded {
             request_id: seq_person,
             report: PreflightReport {
+                target: None,
                 workflow: "fragua".into(),
                 base_sha: "abc".into(),
                 mode: yunta_protocol::methods::PreflightMode::Readiness,
@@ -2775,6 +2821,7 @@ nodes:
         let _ = app.apply_news(News::PreflightLoaded {
             request_id: seq,
             report: PreflightReport {
+                target: None,
                 workflow: "fragua".into(),
                 base_sha: String::new(),
                 project_initialized: true,
@@ -2996,6 +3043,7 @@ nodes:
             is_request: name == "request",
         };
         let ready = |workflow: &str, inputs: Vec<WorkflowInputView>| PreflightReport {
+            target: None,
             workflow: workflow.into(),
             base_sha: "abc1234".into(),
             mode: PreflightMode::Readiness,
@@ -3191,6 +3239,7 @@ nodes:
         let _ = gw_app.apply_news(News::PreflightLoaded {
             request_id: gw_app.start_form.preflight_seq,
             report: PreflightReport {
+                target: None,
                 workflow: "ship".into(),
                 base_sha: "abc1234".into(),
                 mode: yunta_protocol::methods::PreflightMode::Readiness,
@@ -3215,6 +3264,138 @@ nodes:
         assert!(
             gw_start_txt.contains("[P] Check Providers"),
             "TUI StartForm must render [P] Check Providers for GatewayUnavailable:\n{gw_start_txt}"
+        );
+    }
+
+    #[test]
+    fn tui_plan_review_renders_quoted_operation_inputs_gates_long_confirm_and_omits_when_absent() {
+        use std::collections::BTreeMap;
+        use yunta_domain::event::DecisionKind;
+        use yunta_domain::id::{DecisionId, NodePath, OptionId, RunId};
+        use yunta_protocol::views::{DecisionMenuEntry, DecisionView};
+
+        let long_tail = "TUI_TAIL_MARKER_77";
+        let long_val = format!("TUI_HEAD_{}_{long_tail}", "q".repeat(260));
+        let mut inputs = BTreeMap::new();
+        inputs.insert("order-id".to_string(), "42".to_string());
+        inputs.insert(
+            "note".to_string(),
+            "line1\n\x1b[31mspoof\x1b[0m\u{202e}x".to_string(),
+        );
+        inputs.insert("memo".to_string(), long_val);
+
+        let dec = DecisionView {
+            id: DecisionId::example(),
+            run: RunId::example(),
+            kind: DecisionKind::Gate,
+            node: NodePath::parse("untrusted-entry").unwrap(),
+            open: true,
+            question: "Approve untrusted external input before opening any agent session?".into(),
+            menu: vec![
+                DecisionMenuEntry {
+                    option: OptionId::parse("approve").unwrap(),
+                    offered: true,
+                    not_offered_reason: None,
+                    to_node: None,
+                    next_round: None,
+                    max_rounds: None,
+                    next_nodes: Vec::new(),
+                    next_task_count: None,
+                    settles_findings: BTreeMap::new(),
+                    note_routing: Vec::new(),
+                    recommended: false,
+                    label: None,
+                    grant: None,
+                },
+                DecisionMenuEntry {
+                    option: OptionId::parse("deny").unwrap(),
+                    offered: true,
+                    not_offered_reason: None,
+                    to_node: None,
+                    next_round: None,
+                    max_rounds: None,
+                    next_nodes: Vec::new(),
+                    next_task_count: None,
+                    settles_findings: BTreeMap::new(),
+                    note_routing: Vec::new(),
+                    recommended: false,
+                    label: None,
+                    grant: None,
+                },
+            ],
+            recommendation: None,
+            plan: None,
+            questions: None,
+            document_deliverers: BTreeMap::new(),
+            base_criteria: Vec::new(),
+            proof_files: BTreeMap::new(),
+            diff_files: BTreeMap::new(),
+            findings: Vec::new(),
+            notes: Vec::new(),
+            previous_round: None,
+            resolved_option: None,
+            resolved_text: None,
+            operation_inputs: inputs,
+            launch_issues: Vec::new(),
+            config_drift: None,
+        };
+
+        let mut app = seeded_app();
+        app.screen = ScreenId::PlanReview;
+        app.plan_review = Some(PlanReviewState::new(dec.clone(), 1, (100, 32)));
+        let uni = TuiTheme::plain_unicode();
+        let rendered = assert_exact_grid_geometry(&mut app, 100, 32, &uni);
+        let joined: String = rendered.lines().map(str::trim).collect();
+        assert!(
+            rendered.contains("Operation inputs (untrusted)"),
+            "TUI must show Operation inputs heading:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("operation inputs"),
+            "TUI place title should reflect operation inputs:\n{rendered}"
+        );
+        assert!(
+            !rendered.contains('\x1b') && !rendered.contains('\u{202e}'),
+            "raw control/bidi bytes must not appear:\n{rendered}"
+        );
+        assert!(
+            joined.contains("order-id = \"42\""),
+            "exact quoted order-id must render:\n{rendered}"
+        );
+        assert!(
+            joined.contains("\\u{1b}[31mspoof\\u{1b}[0m") && joined.contains("\\u{202e}x"),
+            "escaped control/bidi characters must be visible rather than silently stripped:\n{rendered}"
+        );
+        assert!(
+            joined.contains(long_tail),
+            "long operation input value must wrap without clipping:\n{rendered}"
+        );
+
+        let pr = app.plan_review.as_mut().unwrap();
+        assert!(pr.arm_option(1));
+        assert!(
+            !pr.confirm.as_ref().unwrap().read_all,
+            "long operation input disclosures must require scrolling before confirmation"
+        );
+        assert!(pr.commit_confirm(false, true, true).is_none());
+
+        let mut mutated = dec.clone();
+        mutated
+            .operation_inputs
+            .insert("order-id".to_string(), "999".to_string());
+        pr.refresh_preserving_draft(mutated, 1);
+        assert!(
+            pr.confirm.is_none(),
+            "changing operation_inputs on refresh must disarm armed confirmation"
+        );
+
+        let mut empty_dec = dec;
+        empty_dec.operation_inputs.clear();
+        app.plan_review = Some(PlanReviewState::new(empty_dec, 1, (100, 32)));
+        let empty_rendered = assert_exact_grid_geometry(&mut app, 100, 32, &uni);
+        assert!(
+            !empty_rendered.contains("Operation inputs"),
+            "empty operation_inputs must not render section in TUI:\n{empty_rendered}"
         );
     }
 

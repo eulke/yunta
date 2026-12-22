@@ -520,6 +520,7 @@ impl Effect {
                 limit: Some(50),
             }),
             Self::SyncKnowledge { source_id } => to_json(KnowledgeSyncParams {
+                project_id: None,
                 source_id: source_id.clone(),
             }),
             Self::DismissLearningProposal { proposal_id } => to_json(LearningDismissParams {

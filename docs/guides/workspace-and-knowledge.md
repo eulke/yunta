@@ -1,4 +1,71 @@
-# Name branches and worktrees
+# Organize projects in a workspace
+
+A workspace groups registered projects around a product. A project can appear in several workspaces without copying its repository or history. Each run writes to one project. A Git worktree isolates its checkout.
+
+A personal daemon can run directly in the current repository. Skip workspace setup if you only need [Git naming](#name-branches-and-worktrees).
+
+## Create a workspace
+
+**Plan access before the first save.** Saving the first organization or workspace activates project access checks across the entire server, including unassigned projects. Remote members lose access to projects without grants. Keep an unscoped administrator available during setup. Removing the last record keeps these checks active.
+
+1. Register each project on the server. For example, run `yunta project add shop /srv/shop` and `yunta project add mobile /srv/mobile`.
+2. Open **Workspaces** on Desktop (or **New workspace** in the web header). Enter a name and a stable ID such as `checkout`. Select both projects.
+3. Add members and their access to each project (individual subjects, `group:<id>`, or `team:<id>`), assign an organization or delegated administrators as needed, choose [knowledge sources](knowledge-sources.md), bind [Slack channels](bridges.md), and declare published operations or automations.
+4. Choose **Create workspace**. Switch projects in the workspace picker and open **Work** to check what each person can see.
+
+On Desktop, open **Workspaces** to manage **Workspaces**, **Organizations**, and **Teams**, or switch to **Advanced JSON** to validate and edit raw definitions. Desktop enforces your server scope:
+
+- Server administrators manage organizations, teams, and workspaces across the server.
+- Organization owners update their organization's name and owners, plus teams and workspaces bound to that organization.
+- Delegated workspace administrators update members and Slack channels on their workspace without deleting it.
+- Starting runs requires an effective project grant (`project_access`), separate from administration rights.
+
+For a repeatable setup, save a workspace as `checkout.json` and run `yunta workspace save checkout.json`. This example grants Alice access to run workflows on the shop and read the mobile project.
+
+```json
+{
+	"id": "checkout",
+	"name": "Checkout",
+	"projects": ["shop", "mobile"],
+	"members": [
+		{"subject": "alice", "project": "shop", "access": "run", "slack_user_id": "U42"},
+		{"subject": "alice", "project": "mobile", "access": "read"},
+		{"subject": "group:checkout", "project": "mobile", "access": "run"}
+	],
+	"channels": [{"team_id": "T1", "channel_id": "C1", "project": "shop"}]
+}
+```
+
+Use the subject from the authenticated session. Prefix an identity provider group with `group:`. A Slack user maps to an individual subject within the bound team. Slack uses individual grants. Give each team with Slack user mappings its own workspace.
+
+Use `yunta workspace list --json` to read the saved object and include its current `revision` in the next save. If another administrator saves first, reload the object before editing. Remove operation references before deleting a consumer with `yunta workspace remove checkout --revision <revision>`. Remove all workspace references before changing a project's registration.
+
+## Resolve and confirm a request
+
+Choose **Work → Work Items** on Desktop or web, or submit from the CLI. The following example assumes the projects offer a workflow named `review`.
+
+```sh
+yunta work submit checkout "Review mobile totals" --workflow review --key order-42
+yunta work list --workspace checkout
+yunta work respond <work-id> select --project mobile
+yunta work respond <work-id> start
+```
+
+On Desktop, open **Work → Work Items** to handle requests:
+
+1. Filter by workspace or choose **New work item** to submit a local workflow or a published team operation with any declared inputs.
+2. Choose **Diagnose target** to preview matching projects and workflows without starting a run.
+3. Select an item to inspect its history and linked runs, select a project, confirm preflight before starting or accepting/declining a handoff, or continue it into a defined initiative. When an owning team receives a published operation request, Desktop shows the server-supplied operation inputs read-only in the work item detail, before **Accept and run**, and in decision review before approving a pending external data gate.
+
+Open **Work → Initiatives** to define and check initiatives with local or published-operation stages, reference public `${stages.<id>.outputs.<key>}` values, start an initiative standalone or from a work item, and track stage status and exported outputs.
+
+Use the same key and request to retry a submission. A request can wait for a project before any run exists. Select only when Yunta offers choices. A project name in the request can suggest one visible choice. You still confirm the target. An explicit project outside your grants stops the request.
+
+To start directly, run `yunta run review "Check totals" --workspace checkout --project shop`. Check the repository, workflow and write scope at preflight. Dynamic scope means that task planning or execution determines additional paths. The run and receipt retain the original target and show observed changes. Local repositories use a stable digest without exposing a machine path.
+
+For work in multiple repositories, [coordinate an initiative or request another team's help](cluster-and-initiatives.md#request-work-from-another-team).
+
+## Name branches and worktrees
 
 Give a branch the same ticket key your team uses in [Jira or GitHub](bridges.md). A run keeps its ID even if someone renames its branch. For shared project instructions, see [knowledge sources](knowledge-sources.md).
 

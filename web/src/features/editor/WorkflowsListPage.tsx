@@ -25,9 +25,10 @@ function encodePlaceParam(place: WorkflowPlace): string {
 
 export function WorkflowsListPage() {
   const navigate = useNavigate();
-  const { activeProject } = useActiveProject();
+  const { activeProject: project } = useActiveProject();
+  const activeProject = project === "default" ? null : project;
   const { initQuery, maintenanceReason, workspaceReady } = useMaintenanceState();
-  const workflowsQuery = useWorkflows(workspaceReady, activeProject);
+  const workflowsQuery = useWorkflows(workspaceReady, project);
   const workflows = workflowsQuery.data?.items ?? [];
   const canCreate = hasMinimumRole(initQuery.data?.role, "runner") && !maintenanceReason;
 
@@ -90,8 +91,8 @@ export function WorkflowsListPage() {
                         <TonePill tone="info">{formatPlace(wf.place)}</TonePill>
                       </div>
                       <p className="text-caption text-ink-muted">
-                        Switch Active project to Default workspace to inspect pack-provided
-                        workflows in Studio.
+                        Switch Active project to Default project to inspect pack-provided workflows
+                        in Studio.
                       </p>
                     </div>
                   </div>

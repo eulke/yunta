@@ -17,9 +17,10 @@ use yunta_protocol::methods::{
 };
 
 use super::labels::{
-    adoption_level_label, deployment_outcome_label, initiative_stage_label, initiative_state_label,
-    knowledge_kind_label, knowledge_mode_label, learning_proposal_status_label,
-    learning_signal_label, merge_queue_mode_label,
+    adoption_level_label, deployment_outcome_label, initiative_stage_label, initiative_stage_tone,
+    initiative_state_label, knowledge_kind_label, knowledge_mode_label,
+    learning_proposal_status_label, learning_signal_label, merge_queue_mode_label,
+    work_status_label,
 };
 use super::truncate_preview;
 use crate::blocks::{
@@ -539,32 +540,77 @@ pub fn render_merge_queue_verify(res: &MergeQueueVerifyResult) -> Document {
 /// Renders one multi-repository initiative (`yunta initiative get|start|pause|resume|define`).
 #[must_use]
 pub fn render_initiative(view: &InitiativeView) -> Document {
-    let mut doc = titled_doc(format!("Initiative {}", view.id)).with(kv_block(vec![
-        kv("state", initiative_state_label(view.state)),
-        kv("description", &view.description),
-    ]));
-    if !view.stages.is_empty() {
-        let rows = view
-            .stages
-            .iter()
-            .map(|s| {
-                TableRow::new(vec![
-                    cell_strong(&s.id),
-                    cell_plain(&s.project_id),
-                    cell_plain(&s.workflow),
-                    cell_plain(initiative_stage_label(s.status)),
-                ])
-            })
-            .collect();
-        doc = doc.with(table_block(
-            vec![
-                col_left("Stage"),
-                col_left("Project"),
-                col_left("Workflow"),
-                col_left("Status"),
-            ],
-            rows,
-        ));
+    let mut facts = vec![kv("state", initiative_state_label(view.state))];
+    if !view.description.trim().is_empty() {
+        facts.push(kv("description", &view.description));
+    }
+    let mut doc = titled_doc(format!("Initiative {}", view.id)).with(kv_block(facts));
+    if view.stages.is_empty() {
+        return doc.with(prose("No stages defined."));
+    }
+    let rows = view
+        .stages
+        .iter()
+        .map(|s| {
+            let target = match s
+                .operation
+                .as_deref()
+                .map(str::trim)
+                .filter(|o| !o.is_empty())
+            {
+                Some(op) => format!("operation: {op}"),
+                None if !s.workflow.trim().is_empty() => s.workflow.clone(),
+                None => "-".to_string(),
+            };
+            let status = match s.operation_status {
+                Some(op_status) => format!(
+                    "{} (operation: {})",
+                    initiative_stage_label(s.status),
+                    work_status_label(op_status)
+                ),
+                None => initiative_stage_label(s.status).to_string(),
+            };
+            TableRow::new(vec![
+                cell_strong(&s.id),
+                cell_plain(&s.project_id),
+                cell_plain(target),
+                cell_toned(initiative_stage_tone(s.status), status),
+            ])
+        })
+        .collect();
+    doc = doc.with(table_block(
+        vec![
+            col_left("Stage"),
+            col_left("Project"),
+            col_left("Workflow / Operation"),
+            col_left("Status"),
+        ],
+        rows,
+    ));
+
+    let mut details = Vec::new();
+    for s in &view.stages {
+        if let Some(run_id) = s.run_id.as_deref().filter(|v| !v.is_empty()) {
+            details.push(kv_code(format!("{} run", s.id), run_id));
+        }
+        if let Some(work_id) = s.work_item_id.as_deref().filter(|v| !v.is_empty()) {
+            details.push(kv_code(format!("{} work item", s.id), work_id));
+        }
+        if let Some(pr_url) = s.pr_url.as_deref().filter(|v| !v.is_empty()) {
+            details.push(kv_code(format!("{} pull request", s.id), pr_url));
+        }
+        if let Some(merge_sha) = s.merge_sha.as_deref().filter(|v| !v.is_empty()) {
+            details.push(kv_code(format!("{} merge sha", s.id), merge_sha));
+        }
+        for (k, v) in &s.outputs {
+            details.push(kv_code(format!("{} output {k}", s.id), v));
+        }
+        if let Some(reason) = s.failure_reason.as_deref().filter(|v| !v.trim().is_empty()) {
+            details.push(kv(format!("{} failure", s.id), reason));
+        }
+    }
+    if !details.is_empty() {
+        doc = doc.with(section("Stage details", vec![kv_block(details)]));
     }
     doc
 }

@@ -332,8 +332,45 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::UnixListener;
 
+    /// Serializes the two loopback-port tests so an ephemeral bind cannot claim
+    /// the probed fixed port before `run_sandbox_helper` binds it.
+    static LOOPBACK_PORT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// Probes a free `127.0.0.1` TCP port inside a short-lived child process so
+    /// the probe socket never lives in the test runner's descriptor table, where
+    /// a concurrent sibling subprocess spawn can transiently inherit it across
+    /// `fork`/`posix_spawn` before `exec` closes `FD_CLOEXEC` descriptors.
+    async fn reserve_free_loopback_port() -> Result<u16, String> {
+        let output = tokio::process::Command::new("python3")
+            .args([
+                "-c",
+                concat!(
+                    "import socket\n",
+                    "with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:\n",
+                    "    s.bind(('127.0.0.1', 0))\n",
+                    "    print(s.getsockname()[1])\n",
+                ),
+            ])
+            .output()
+            .await
+            .map_err(|e| format!("failed to spawn loopback port probe: {e}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "loopback port probe failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+        let stdout = String::from_utf8(output.stdout)
+            .map_err(|e| format!("loopback port probe stdout is not UTF-8: {e}"))?;
+        stdout
+            .trim()
+            .parse()
+            .map_err(|e| format!("invalid probed loopback port `{stdout}`: {e}"))
+    }
+
     #[tokio::test]
     async fn env_endpoint_bridge_exposes_loopback_port_and_forwards_to_unix_socket() {
+        let _port_guard = LOOPBACK_PORT_LOCK.lock().await;
         let tmp = TempDir::new().unwrap();
         let sock_path = tmp.path().join("db.sock");
         let listener = UnixListener::bind(&sock_path).unwrap();
@@ -368,6 +405,7 @@ assert s.recv(2) == b"OK"
 
     #[tokio::test]
     async fn loopback_forward_binds_fixed_port_and_bridges_to_unix_socket() {
+        let _port_guard = LOOPBACK_PORT_LOCK.lock().await;
         let tmp = TempDir::new().unwrap();
         let sock_path = tmp.path().join("gw.sock");
         let listener = UnixListener::bind(&sock_path).unwrap();
@@ -377,9 +415,7 @@ assert s.recv(2) == b"OK"
             conn.read_exact(&mut buf).await.unwrap();
             conn.write_all(b"PONG").await.unwrap();
         });
-        let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = probe.local_addr().unwrap().port();
-        drop(probe);
+        let port = reserve_free_loopback_port().await.unwrap();
 
         let script = format!(
             "python3 -c 'import socket; s=socket.create_connection((\"127.0.0.1\", {port})); s.sendall(b\"PING\"); assert s.recv(4)==b\"PONG\"'"
@@ -427,22 +463,27 @@ assert s.recv(2) == b"OK"
             let _ = term_tx.send(()).await;
         });
 
-        // The child blocks SIGTERM before it reports ready and takes it with `sigwait`, so the
-        // signal stays pending whenever it arrives. The default disposition is set first because
-        // macOS discards an ignored signal even while it is blocked. A handler followed by
-        // `signal.pause()` loses a signal that lands after the interpreter's last signal check
-        // and before the system call: the handler's flag is set, nothing wakes `pause`, and the
-        // child waits forever.
+        // Set the default disposition first because macOS discards an ignored signal even while
+        // it is blocked. Then block SIGTERM and SIGALRM before announcing readiness so an early
+        // SIGTERM stays pending for `sigwait` instead of racing `pause`, and SIGALRM bounds the
+        // wait on both Linux and macOS if forwarding fails.
         let py_code = format!(
-            "import signal, socket, sys\n\
-             signal.signal(signal.SIGTERM, signal.SIG_DFL)\n\
-             signal.pthread_sigmask(signal.SIG_BLOCK, {{signal.SIGTERM}})\n\
-             s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n\
-             s.connect({sock:?})\n\
-             s.close()\n\
-             signal.sigwait({{signal.SIGTERM}})\n\
-             open({marker:?}, \"w\").write(\"TERM\")\n\
-             sys.exit(42)",
+            concat!(
+                "import signal, socket, sys\n",
+                "sigs = (signal.SIGTERM, signal.SIGALRM)\n",
+                "signal.signal(signal.SIGTERM, signal.SIG_DFL)\n",
+                "signal.signal(signal.SIGALRM, signal.SIG_DFL)\n",
+                "signal.pthread_sigmask(signal.SIG_BLOCK, sigs)\n",
+                "signal.alarm(10)\n",
+                "with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:\n",
+                "    s.connect({sock:?})\n",
+                "if signal.sigwait(sigs) != signal.SIGTERM:\n",
+                "    sys.exit(124)\n",
+                "signal.alarm(0)\n",
+                "with open({marker:?}, \"w\") as f:\n",
+                "    f.write(\"TERM\")\n",
+                "sys.exit(42)\n",
+            ),
             marker = term_marker.to_string_lossy(),
             sock = ready_sock.to_string_lossy(),
         );

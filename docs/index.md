@@ -43,7 +43,7 @@ An issue asks to cap exponential webhook retry delays at **30 seconds (`30000 ms
 - [Workflow gallery and recipes](gallery.md) — Compare starter workflows, explore Fragua's three depths, and reuse proven patterns.
 - [Write and test a workflow](guides/writing-workflows.md) — Author a multi-phase YAML workflow, trace each node, and run local verification.
 - [Share workflow packs](guides/writing-packs.md) — Bundle workflows, prompts, and skills with capability manifests and lockfile audits.
-- [Name branches and worktrees](guides/workspace-and-knowledge.md) — Preview ticket-key naming templates and collision handling before a run.
+- [Organize projects in a workspace](guides/workspace-and-knowledge.md) — Grant team access, confirm requests and preview Git names.
 
 ## Clients and integrations
 

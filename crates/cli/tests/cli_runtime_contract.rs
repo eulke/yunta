@@ -1293,6 +1293,8 @@ nodes:
         let recorded_run = engine
             .start_run(
                 &RunRequest {
+                    workspace: None,
+                    work_item: None,
                     workflow: "gated".into(),
                     request: Some("Recorded topology test".into()),
                     gates: Default::default(),
@@ -1539,6 +1541,8 @@ nodes:
         let pol_run = pol_engine
             .start_run(
                 &RunRequest {
+                    workspace: None,
+                    work_item: None,
                     workflow: "gated".into(),
                     request: Some("Policy protected run".into()),
                     gates: Default::default(),
@@ -1675,6 +1679,8 @@ nodes:
             let _ = engine
                 .start_run(
                     &RunRequest {
+                        workspace: None,
+                        work_item: None,
                         workflow: "gated".into(),
                         request: Some(format!("Run #{i} for pipe test")),
                         gates: Default::default(),
@@ -1732,6 +1738,8 @@ nodes:
             eng_bg
                 .start_run(
                     &RunRequest {
+                        workspace: None,
+                        work_item: None,
                         workflow: "slow".into(),
                         request: Some("Observe SIGINT".into()),
                         gates: Default::default(),

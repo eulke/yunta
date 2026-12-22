@@ -22,9 +22,9 @@ use yunta_protocol::views::DecisionView;
 use yunta_render::plan::{
     author_note_label, build_change_code_highlighted, build_proof_code_highlighted,
     finding_relates_to_task, format_confirm_amount_prompt, format_confirm_footer_status,
-    format_confirm_footer_title, format_confirm_note_prompt, format_menu_entry, option_label,
-    runner_change_line, ChosenBy, CodeRow, ConfirmFooterStatus, InlineNote, NoteHighlight,
-    NumberedCode,
+    format_confirm_footer_title, format_confirm_note_prompt, format_menu_entry,
+    format_operation_input_entry, option_label, runner_change_line, ChosenBy, CodeRow,
+    ConfirmFooterStatus, InlineNote, NoteHighlight, NumberedCode,
 };
 
 use crate::geometry::{
@@ -595,6 +595,28 @@ fn build_the_change_lines(
         }
         if let Some(kept) = &drift.kept {
             push_wrapped(&mut lines, kept, width, theme.muted());
+        }
+    }
+
+    if !dec.operation_inputs.is_empty() {
+        lines.push(Line::default());
+        lines.push(Line::from(Span::styled(
+            "Operation inputs (untrusted)",
+            theme.tone(Tone::Warning),
+        )));
+        push_wrapped(
+            &mut lines,
+            "Review exact quoted values before approving.",
+            width,
+            theme.muted(),
+        );
+        for (key, value) in &dec.operation_inputs {
+            push_wrapped(
+                &mut lines,
+                &format_operation_input_entry(key, value),
+                width,
+                theme.body(),
+            );
         }
     }
 

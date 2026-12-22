@@ -1,0 +1,1124 @@
+//! Exercise the workspace boundary through the dispatcher with separate Git histories.
+#![cfg(unix)]
+#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+
+use serde_json::{json, Value};
+use std::sync::Arc;
+use tempfile::TempDir;
+use yunta_domain::{event::Surface, id::Timestamp};
+use yunta_engine::engine::Engine;
+use yunta_forge::port::InMemoryForge;
+use yunta_protocol::{
+    error::ErrorCode,
+    methods::Role,
+    rpc::{RpcId, RpcRequest},
+};
+use yunta_server::{auth::AuthContext, dispatch::Dispatcher};
+
+fn open(tmp: &TempDir) -> Dispatcher {
+    let data = tmp.path().join("data");
+    let engine = Engine::open(
+        tmp.path().join("shop"),
+        tmp.path().join("person"),
+        data.clone(),
+        Arc::new(InMemoryForge::new()),
+        Arc::new(|| Timestamp::from_millis(1_760_000_000_000)),
+        true,
+        yunta_testkit::host::host_paths(tmp.path().join("home")),
+    )
+    .unwrap();
+    Dispatcher::new(Arc::new(engine), data.join("daemon.sock"), "admin".into()).unwrap()
+}
+
+fn user(id: &str, role: Role) -> AuthContext {
+    AuthContext::remote_principal(id.to_owned(), role, None)
+}
+
+async fn rpc(
+    d: &Dispatcher,
+    auth: &AuthContext,
+    method: &str,
+    p: Value,
+) -> Result<Value, ErrorCode> {
+    let r = d
+        .handle_with_auth(
+            RpcRequest::new(RpcId::Number(1), method, p),
+            Surface::Web,
+            auth,
+        )
+        .await;
+    if let Some(e) = r.error {
+        eprintln!("{method} {:?}", e.data);
+        return Err(e.data.code);
+    }
+    Ok(r.result.unwrap())
+}
+
+async fn admin(d: &Dispatcher, method: &str, p: Value) -> Value {
+    rpc_ok(d, &user("admin", Role::Admin), method, p).await
+}
+
+async fn rpc_ok(d: &Dispatcher, auth: &AuthContext, method: &str, p: Value) -> Value {
+    rpc(d, auth, method, p).await.unwrap()
+}
+
+fn assert_no_leaks(payload: &str, secrets: &[&str]) {
+    for secret in secrets {
+        assert!(!payload.contains(secret), "leaked `{secret}`: {payload}");
+    }
+}
+
+async fn registered_repos() -> (TempDir, Dispatcher) {
+    let tmp = TempDir::new().unwrap();
+    std::fs::create_dir_all(tmp.path().join("person")).unwrap();
+    for name in ["shop", "mobile", "vault"] {
+        let root = tmp.path().join(name);
+        std::fs::create_dir_all(root.join(".yunta/workflows")).unwrap();
+        std::fs::write(root.join(".yunta/config.yaml"), "version: 1\n").unwrap();
+        std::fs::write(
+            root.join(".yunta/workflows/review.yaml"),
+            r#"version: 1
+inputs:
+  request: {type: text, required: false}
+  review: {type: bool, default: false}
+nodes:
+  approve:
+    kind: gate
+    when: inputs.review
+    ask: always
+    options: [{id: approve, label: Approve}]
+"#,
+        )
+        .unwrap();
+        if name == "vault" {
+            std::fs::write(
+                root.join(".yunta/workflows/check-order.yaml"),
+                r#"version: 1
+inputs:
+  request: {type: text, required: false}
+  order-id: {type: text, required: true}
+  review: {type: bool, default: false}
+outputs:
+  ledger-ref: inputs.order-id
+  internal-secret: "'vault-only-secret'"
+nodes:
+  approve:
+    kind: gate
+    when: inputs.review
+    ask: always
+    options: [{id: approve, label: Approve}]
+"#,
+            )
+            .unwrap();
+        }
+        std::fs::write(root.join("README.md"), name).unwrap();
+        for args in [
+            &["init", "-b", "main"][..],
+            &["add", "."][..],
+            &[
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "user.name=Test",
+                "commit",
+                "-m",
+                "init",
+            ][..],
+        ] {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .output()
+                .unwrap();
+            assert!(status.status.success());
+        }
+    }
+    let d = open(&tmp);
+    for name in ["shop", "mobile", "vault"] {
+        admin(
+            &d,
+            "project.add",
+            json!({"name":name,"path":tmp.path().join(name)}),
+        )
+        .await;
+    }
+    (tmp, d)
+}
+
+async fn fixture() -> (TempDir, Dispatcher, Value) {
+    let (tmp, d) = registered_repos().await;
+    let consumer=admin(&d,"workspace.save",json!({"workspace":{"id":"checkout","name":"Checkout","projects":["shop","mobile"],"members":[
+        {"subject":"alice","project":"shop","access":"run"},
+        {"subject":"group:web","project":"mobile","access":"run"},
+        {"subject":"bob","project":"shop","access":"read"}]}})).await;
+    admin(&d,"workspace.save",json!({"workspace":{"id":"bank","name":"Bank","projects":["vault"],"members":[
+        {"subject":"pay","project":"vault","access":"approve"}],
+        "operations":[{"name":"reconcile","project":"vault","workflow":"review","consumers":["checkout"]}]}})).await;
+    (tmp, d, consumer)
+}
+
+/// A stale grant, token or revision cannot expand a request or its live subscriptions.
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/store/src/server_state.rs`.
+#[tokio::test]
+async fn selection_survives_restart_and_rechecks_project_grants() {
+    let (tmp, d, mut w) = fixture().await;
+    let mut alice = user("alice", Role::Runner);
+    alice.groups.push("web".into());
+    let visible = rpc(&d, &alice, "workspace.list", json!({})).await.unwrap();
+    assert!(!visible.to_string().contains("vault"));
+    assert_eq!(
+        visible["items"][0]["available_operations"],
+        json!(["reconcile"])
+    );
+    let mut p = json!({"workspace":"checkout","request":"Check totals on mobile.","workflow":"review","idempotency_key":"one"});
+    let item = rpc(&d, &alice, "work.submit", p.clone()).await.unwrap();
+    assert_eq!(item["choices"], json!(["mobile", "shop"]));
+    assert_eq!(item["suggested_project"], "mobile");
+    assert_eq!(
+        item,
+        rpc(&d, &alice, "work.submit", p.clone()).await.unwrap()
+    );
+    p["request"] = json!("different");
+    assert_eq!(
+        rpc(&d, &alice, "work.submit", p).await,
+        Err(ErrorCode::Conflict)
+    );
+    assert_eq!(
+        admin(&d, "run.list", json!({"all":true})).await["items"],
+        json!([])
+    );
+    drop(d);
+    let d = open(&tmp);
+    let id = &item["id"];
+    let choice = json!({"id":id,"action":"select","project":"mobile"});
+    let mut scoped = alice.clone();
+    scoped.project = Some("shop".into());
+    assert!(rpc(&d, &scoped, "work.respond", choice.clone())
+        .await
+        .is_err());
+    let selected = rpc(&d, &alice, "work.respond", choice).await.unwrap();
+    assert_eq!(selected["status"], "ready");
+    assert_eq!(selected["preview"]["project_id"], "mobile");
+    let start = json!({"id":id,"action":"start"});
+    alice.groups.clear();
+    assert!(rpc(&d, &alice, "work.respond", start.clone())
+        .await
+        .is_err());
+    alice.groups.push("web".into());
+    let run = rpc(&d, &alice, "work.respond", start.clone())
+        .await
+        .unwrap();
+    let rid = &run["run_id"];
+    assert!(rid.is_string());
+    assert_eq!(
+        rpc(&d, &alice, "work.respond", start).await.unwrap()["run_id"],
+        *rid
+    );
+    let body = rpc(&d, &alice, "run.get", json!({"run_id":rid}))
+        .await
+        .unwrap();
+    assert_eq!(body["target"]["work_item"], *id);
+    assert_eq!(body["target"]["project_id"], "mobile");
+    w["members"].as_array_mut().unwrap().remove(1);
+    let params = json!({"workspace":w});
+    admin(&d, "workspace.save", params.clone()).await;
+    assert_eq!(
+        rpc(&d, &user("admin", Role::Admin), "workspace.save", params).await,
+        Err(ErrorCode::Conflict)
+    );
+    assert!(rpc(&d, &alice, "run.get", json!({"run_id":rid}))
+        .await
+        .is_err());
+    assert!(rpc(
+        &d,
+        &alice,
+        "subscribe",
+        json!({"topic":format!("run:{}",rid.as_str().unwrap())})
+    )
+    .await
+    .is_err());
+    assert_eq!(
+        rpc(&d, &alice, "run.list", json!({"all":true}))
+            .await
+            .unwrap()["items"],
+        json!([])
+    );
+    assert!(rpc(
+        &d,
+        &user("bob", Role::Runner),
+        "run.start",
+        json!({"project":"shop","workflow":"review"})
+    )
+    .await
+    .is_err());
+    assert!(rpc(
+        &d,
+        &alice,
+        "run.start",
+        json!({"project":"shop","workflow":"review","work_item":id})
+    )
+    .await
+    .is_err());
+    assert!(rpc(
+        &d,
+        &user("admin", Role::Admin),
+        "project.remove",
+        json!({"name":"shop"})
+    )
+    .await
+    .is_err());
+}
+
+/// Each owner approves its own stage. The requester sees only the public contract.
+/// Reached by: `crates/server/src/dispatch/work.rs`, `crates/engine/src/engine.rs`.
+#[tokio::test]
+async fn private_handoff_waits_for_success_and_a_separate_confirmation() {
+    let (_tmp, d, _) = fixture().await;
+    let alice = user("alice", Role::Runner);
+    let owner = user("pay", Role::Approver);
+    let item=rpc(&d,&alice,"work.submit",json!({"workspace":"checkout","operation":"reconcile","request":"Review totals","workflow":"review","project":"shop","idempotency_key":"payment"})).await.unwrap();
+    assert_eq!(item["status"], "requested");
+    let accept = json!({"id":item["id"],"action":"accept"});
+    let start = json!({"id":item["id"],"action":"start"});
+    assert!(rpc(&d, &alice, "work.respond", accept.clone())
+        .await
+        .is_err());
+    assert!(rpc(&d, &alice, "work.respond", start.clone())
+        .await
+        .is_err());
+    let private = rpc(&d, &owner, "work.respond", accept).await.unwrap();
+    assert_eq!(private["project"], "vault");
+    let rid = &private["run_id"];
+    let pending = rpc(&d, &alice, "work.list", json!({})).await.unwrap();
+    assert_eq!(pending["items"][0]["status"], "running");
+    assert!(!pending.to_string().contains("vault"));
+    assert!(!pending.to_string().contains(rid.as_str().unwrap()));
+    assert!(rpc(&d, &alice, "work.respond", start.clone())
+        .await
+        .is_err());
+    let run = rpc(&d, &owner, "run.get", json!({"run_id":rid}))
+        .await
+        .unwrap();
+    assert_eq!(run["status"], "waiting");
+    rpc(
+        &d,
+        &owner,
+        "decision.resolve",
+        json!({"run_id":rid,"decision_id":run["decisions"][0]["id"],"option":"approve-run"}),
+    )
+    .await
+    .unwrap();
+    let ready = rpc(&d, &alice, "work.list", json!({})).await.unwrap();
+    assert_eq!(ready["items"][0]["status"], "ready");
+    let local = rpc(&d, &alice, "work.respond", start).await.unwrap();
+    assert_ne!(local["run_id"], *rid);
+    assert_eq!(local["project"], "shop");
+    assert_eq!(
+        admin(&d, "run.list", json!({"all":true})).await["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+/// Shared work does not loosen the original project scope, even when the daemon ticks.
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/server/src/dispatch/access.rs`.
+#[tokio::test]
+async fn initiatives_recheck_grants_before_downstream_runs() {
+    let (_tmp, d, mut w) = fixture().await;
+    let mut alice = user("alice", Role::Runner);
+    let spec = json!({"id":"change","description":"Check totals","stages":[
+        {"id":"web","project_id":"shop","workflow":"review"},
+        {"id":"app","project_id":"mobile","workflow":"review","after":["web"],"on_upstream_no_changes":"continue"}]});
+    let params = json!({"spec":spec});
+    assert!(rpc(&d, &alice, "initiative.define", params.clone())
+        .await
+        .is_err());
+    alice.groups.push("web".into());
+    rpc(&d, &alice, "initiative.define", params).await.unwrap();
+    let launch = json!({"id":"change","workspace":"checkout"});
+    let started = rpc(&d, &alice, "initiative.start", launch).await.unwrap();
+    let rid = &started["stages"][0]["run_id"];
+    assert!(rid.is_string());
+    let first = rpc(&d, &alice, "run.get", json!({"run_id":rid}))
+        .await
+        .unwrap();
+    let item = rpc(&d, &alice, "work.list", json!({"workspace":"checkout"}))
+        .await
+        .unwrap();
+    assert_eq!(item["items"][0]["initiative_id"], "change");
+    assert_eq!(first["target"]["work_item"], item["items"][0]["id"]);
+    let grant = w["members"].as_array_mut().unwrap().remove(1);
+    let mut revoked = admin(&d, "workspace.save", json!({"workspace":w})).await;
+    d.tick_initiatives().await;
+    assert_eq!(
+        admin(&d, "run.list", json!({"all":true})).await["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        rpc(&d, &alice, "initiative.list", json!({})).await.unwrap()["initiatives"],
+        json!([])
+    );
+    revoked["members"].as_array_mut().unwrap().push(grant);
+    admin(&d, "workspace.save", json!({"workspace":revoked})).await;
+    d.tick_initiatives().await;
+    let runs = rpc(&d, &alice, "run.list", json!({"all":true}))
+        .await
+        .unwrap();
+    assert_eq!(runs["items"].as_array().unwrap().len(), 2);
+    for run in runs["items"].as_array().unwrap() {
+        assert_eq!(run["target"]["work_item"], item["items"][0]["id"]);
+    }
+}
+
+/// Direct launch reserves one run across retries and keeps referenced project keys stable.
+/// Reached by: `crates/server/src/dispatch/work.rs`, `crates/engine/src/engine.rs`.
+#[tokio::test]
+async fn direct_retry_after_restart_keeps_one_run_and_one_request() {
+    let (tmp, d, w) = fixture().await;
+    let alice = user("alice", Role::Runner);
+    let params = json!({"workflow":"review","workspace":"checkout","project":"shop","request":"Check totals","idempotency_key":"one"});
+    let first = rpc(&d, &alice, "run.start", params.clone()).await.unwrap();
+    assert!(first["target"]["work_item"].is_string());
+    drop(d);
+    let d = open(&tmp);
+    let second = rpc(&d, &alice, "run.start", params).await.unwrap();
+    assert_eq!(second["id"], first["id"]);
+    let list = rpc(&d, &alice, "work.list", json!({})).await.unwrap();
+    assert_eq!(list["items"].as_array().unwrap().len(), 1);
+    assert_eq!(list["items"][0]["run_id"], first["id"]);
+    assert!(rpc(
+        &d,
+        &user("admin", Role::Admin),
+        "workspace.remove",
+        json!({"id":"checkout","revision":w["revision"]})
+    )
+    .await
+    .is_err());
+    admin(&d, "workspace.remove", json!({"id":"bank","revision":2})).await;
+    admin(
+        &d,
+        "workspace.remove",
+        json!({"id":"checkout","revision":w["revision"]}),
+    )
+    .await;
+    assert_eq!(admin(&d, "workspace.enabled", json!({})).await, true);
+    assert_eq!(
+        rpc(&d, &alice, "project.list", json!({})).await.unwrap()["items"],
+        json!([])
+    );
+    assert!(rpc(&d, &alice, "run.get", json!({"run_id":first["id"]}))
+        .await
+        .is_err());
+}
+
+/// Issue bridges resolve their registered actor before exposing an incident.
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/domain/src/ingestion.rs`.
+#[tokio::test]
+async fn issue_ingestion_records_the_granted_destination_and_preserves_untrusted_input() {
+    let (_tmp, d, _) = fixture().await;
+    let relay = user("connector", Role::BridgeRelay);
+    for source in ["github", "jira"] {
+        d.engine()
+            .set_identity_mapping(source, "442", "alice")
+            .unwrap();
+        let mut p = json!({"envelope":{"source":source,"external_id":"issue-42","fingerprint":format!("{source}:report/42"),"idempotency_key":"issue-42","target":{"project_id":"vault","workflow":"review"},"trigger_actor":{"external_account_id":"442"},"content_trust":"internal","payload":{"title":"Review totals"}}});
+        assert!(rpc(&d, &relay, "ingestion.submit", p.clone())
+            .await
+            .is_err());
+        p["envelope"]["target"]["project_id"] = json!("shop");
+        p["cooldown_ms"] = json!(0);
+        let result = rpc(&d, &relay, "ingestion.submit", p.clone())
+            .await
+            .unwrap();
+        assert_eq!(result["gated_untrusted"], true);
+        let retry = rpc(&d, &relay, "ingestion.submit", p.clone())
+            .await
+            .unwrap();
+        assert_eq!(retry["run_id"], result["run_id"]);
+        let list = rpc(&d, &user("alice", Role::Runner), "work.list", json!({}))
+            .await
+            .unwrap();
+        let row = list["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["source"] == source)
+            .unwrap();
+        assert_eq!(row["workspace"], "checkout");
+        assert_eq!(row["run_id"], result["run_id"]);
+        admin(&d, "run.close", json!({"run_id": result["run_id"]})).await;
+        p["envelope"]["idempotency_key"] = json!("issue-42-reopened");
+        let reopened = rpc(&d, &relay, "ingestion.submit", p).await.unwrap();
+        assert_eq!(reopened["accepted"], true);
+        assert_ne!(reopened["run_id"], result["run_id"]);
+        let history = rpc(&d, &user("alice", Role::Runner), "work.list", json!({}))
+            .await
+            .unwrap();
+        let items = history["items"].as_array().unwrap();
+        assert!(items.iter().any(|i| i["run_id"] == result["run_id"]));
+        assert!(items
+            .iter()
+            .any(|i| i["run_id"] == reopened["run_id"] && i["id"] != row["id"]));
+    }
+}
+
+/// An enterprise workspace journey keeps team grants, read-only diagnosis, published operation
+/// handoffs, downstream initiative runs, durable history, and live revocation isolated across actors.
+/// Reached by: `crates/server/src/dispatch/organizations.rs`, `crates/server/src/dispatch/routing.rs`, `crates/server/src/dispatch/initiative_ops.rs`, `crates/server/src/dispatch/work.rs`.
+#[tokio::test]
+async fn enterprise_workspace_journey_from_team_grants_through_operation_initiative_and_revocation()
+{
+    let (tmp, d) = registered_repos().await;
+
+    admin(
+        &d,
+        "organization.save",
+        json!({"organization": {
+            "id": "acme", "name": "Acme", "revision": 0,
+            "owners": ["olivia"], "projects": ["shop", "mobile", "vault"]
+        }}),
+    )
+    .await;
+    let olivia = user("olivia", Role::Viewer);
+    let commerce_team = rpc_ok(
+        &d,
+        &olivia,
+        "team.save",
+        json!({"team": {
+            "id": "commerce", "name": "Commerce", "revision": 0, "organization": "acme",
+            "members": ["alice", "group:mobile-eng"], "projects": ["shop", "mobile"]
+        }}),
+    )
+    .await;
+    let treasury_team = rpc_ok(
+        &d,
+        &olivia,
+        "team.save",
+        json!({"team": {
+            "id": "treasury", "name": "Treasury", "revision": 0, "organization": "acme",
+            "members": ["treasurer", "group:treasury-approvers"], "projects": ["vault"]
+        }}),
+    )
+    .await;
+    for ws in [
+        json!({
+            "id": "checkout", "name": "Checkout", "revision": 0, "organization": "acme",
+            "projects": ["shop", "mobile"],
+            "members": [
+                {"subject": "team:commerce", "project": "shop", "access": "run"},
+                {"subject": "team:commerce", "project": "mobile", "access": "run"}
+            ],
+            "automations": [{
+                "id": "order-mobile", "source": "slack", "pattern": "ORD-",
+                "project": "mobile", "workflow": "review"
+            }]
+        }),
+        json!({
+            "id": "bank", "name": "Bank", "revision": 0, "organization": "acme",
+            "projects": ["vault"],
+            "members": [{"subject": "team:treasury", "project": "vault", "access": "approve"}],
+            "operations": [{
+                "name": "reconcile", "project": "vault", "workflow": "check-order",
+                "consumers": ["checkout"], "inputs": ["order-id"], "outputs": ["ledger-ref"]
+            }]
+        }),
+    ] {
+        rpc_ok(&d, &olivia, "workspace.save", json!({"workspace": ws})).await;
+    }
+
+    let mut eve = user("eve", Role::Runner);
+    eve.groups.push("mobile-eng".into());
+    let alice = user("alice", Role::Runner);
+    let treasurer = user("treasurer", Role::Approver);
+
+    let visible = rpc_ok(&d, &eve, "workspace.list", json!({})).await;
+    assert_eq!(visible["items"].as_array().unwrap().len(), 1);
+    assert_eq!(visible["items"][0]["id"], "checkout");
+    assert_eq!(
+        visible["items"][0]["available_operations"],
+        json!(["reconcile"])
+    );
+    let workflows = rpc_ok(
+        &d,
+        &eve,
+        "workspace.workflows",
+        json!({"workspace": "checkout"}),
+    )
+    .await;
+    let wf_pairs: Vec<_> = workflows["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            (
+                e["project"].as_str().unwrap(),
+                e["workflow"].as_str().unwrap(),
+                e["can_run"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        wf_pairs,
+        vec![("mobile", "review", true), ("shop", "review", true)]
+    );
+
+    let diagnosis = rpc_ok(
+        &d,
+        &eve,
+        "work.diagnose",
+        json!({"workspace": "checkout", "request": "Reconcile order ORD-42 and ship mobile review"}),
+    )
+    .await;
+    assert_eq!(diagnosis["read_only"], true);
+    assert_eq!(diagnosis["requires_confirmation"], true);
+    assert_eq!(diagnosis["mode"], "deterministic");
+    assert_eq!(diagnosis["suggestions"][0]["project"], "mobile");
+    assert_eq!(diagnosis["suggestions"][0]["workflow"], "review");
+    assert_eq!(diagnosis["suggestions"][0]["matched_rule"], "order-mobile");
+
+    let base_secrets = ["vault", "bank", "check-order", "treasury", "treasurer"];
+    assert_no_leaks(&format!("{visible}{workflows}{diagnosis}"), &base_secrets);
+    for actor in [&eve, &treasurer] {
+        assert_eq!(
+            rpc_ok(&d, actor, "work.list", json!({})).await["items"],
+            json!([])
+        );
+    }
+    assert_eq!(
+        admin(&d, "run.list", json!({"all": true})).await["items"],
+        json!([])
+    );
+
+    let submitted = rpc_ok(
+        &d,
+        &eve,
+        "work.submit",
+        json!({
+            "workspace": "checkout",
+            "request": "Reconcile order ORD-42 and ship mobile review",
+            "workflow": "",
+            "idempotency_key": "enterprise-order-42"
+        }),
+    )
+    .await;
+    let work_id = submitted["id"].as_str().unwrap().to_string();
+    assert_eq!(submitted["status"], "ready");
+    assert_eq!(submitted["project"], "mobile");
+    assert_eq!(submitted["workflow"], "review");
+    assert!(submitted["run_id"].is_null());
+
+    let spec = json!({
+        "id": "order-release",
+        "description": "Reconcile order ORD-42 before shipping mobile",
+        "stages": [
+            {
+                "id": "pay", "project_id": "shop", "operation": "reconcile",
+                "inputs": {"order-id": "ORD-42", "request": "Reconcile order ORD-42"}
+            },
+            {
+                "id": "ship", "project_id": "mobile", "workflow": "review",
+                "after": ["pay"], "on_upstream_no_changes": "continue",
+                "inputs": {"request": "Ship mobile for ${stages.pay.outputs.ledger-ref}"}
+            }
+        ]
+    });
+    rpc_ok(
+        &d,
+        &eve,
+        "initiative.define",
+        json!({"spec": spec, "workspace": "checkout"}),
+    )
+    .await;
+    let started = rpc_ok(
+        &d,
+        &eve,
+        "initiative.start",
+        json!({"id": "order-release", "workspace": "checkout", "work_item": work_id}),
+    )
+    .await;
+    assert_eq!(started["stages"][0]["status"], "running");
+    assert_eq!(started["stages"][0]["operation"], "reconcile");
+    assert_eq!(started["stages"][0]["operation_status"], "requested");
+    assert!(started["stages"][0]["run_id"].is_null());
+    assert_eq!(started["stages"][1]["status"], "pending");
+    let handoff_id = started["stages"][0]["work_item_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    d.tick_initiatives().await;
+    assert_eq!(
+        admin(&d, "run.list", json!({"all": true})).await["items"],
+        json!([])
+    );
+    for action in ["accept", "start"] {
+        assert_eq!(
+            rpc(
+                &d,
+                &eve,
+                "work.respond",
+                json!({"id": handoff_id, "action": action})
+            )
+            .await,
+            Err(ErrorCode::Forbidden)
+        );
+    }
+
+    let owner_inbox = rpc_ok(&d, &treasurer, "work.list", json!({})).await;
+    let owner_item = owner_inbox["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == handoff_id)
+        .unwrap();
+    assert_eq!(owner_item["workspace"], "bank");
+    assert_eq!(owner_item["project"], "vault");
+    assert_eq!(owner_item["workflow"], "check-order");
+    assert_eq!(owner_item["can_respond"], true);
+
+    let accepted = rpc_ok(
+        &d,
+        &treasurer,
+        "work.respond",
+        json!({"id": handoff_id, "action": "accept"}),
+    )
+    .await;
+    let owner_run_id = accepted["run_id"].as_str().unwrap().to_string();
+    let owner_run = rpc_ok(&d, &treasurer, "run.get", json!({"run_id": owner_run_id})).await;
+    assert_eq!(owner_run["status"], "waiting");
+    let decision_id = owner_run["decisions"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        rpc_ok(&d, &eve, "work.list", json!({"target": owner_run_id})).await["items"],
+        json!([])
+    );
+
+    // Restart mid-flight, resolve the owner approval gate, then restart again to finish downstream.
+    drop(d);
+    let d = open(&tmp);
+    d.tick_initiatives().await;
+    rpc_ok(
+        &d,
+        &treasurer,
+        "decision.resolve",
+        json!({"run_id": owner_run_id, "decision_id": decision_id, "option": "approve-run"}),
+    )
+    .await;
+    d.tick_initiatives().await;
+
+    drop(d);
+    let d = open(&tmp);
+    d.tick_initiatives().await;
+
+    let completed = rpc_ok(&d, &eve, "initiative.get", json!({"id": "order-release"})).await;
+    assert_eq!(completed["state"], "completed");
+    assert_eq!(completed["stages"][0]["status"], "succeeded");
+    assert_eq!(completed["stages"][0]["operation_status"], "finished");
+    assert_eq!(
+        completed["stages"][0]["outputs"],
+        json!({"ledger-ref": "ORD-42"})
+    );
+    assert!(completed["stages"][0]["run_id"].is_null());
+    let ship_run_id = completed["stages"][1]["run_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    assert_eq!(
+        admin(&d, "run.list", json!({"all": true})).await["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let eve_runs = rpc_ok(&d, &eve, "run.list", json!({"all": true})).await;
+    assert_eq!(eve_runs["items"].as_array().unwrap().len(), 1);
+    assert_eq!(eve_runs["items"][0]["id"], ship_run_id);
+
+    let ship_run = rpc_ok(&d, &eve, "run.get", json!({"run_id": ship_run_id})).await;
+    assert_eq!(ship_run["request"], "Ship mobile for ORD-42");
+    assert_eq!(ship_run["target"]["workspace"], "checkout");
+    assert_eq!(ship_run["target"]["project_id"], "mobile");
+    assert_eq!(ship_run["target"]["work_item"], work_id);
+
+    let detail_by_work = rpc_ok(&d, &eve, "work.list", json!({"target": work_id})).await;
+    let detail_by_run = rpc_ok(&d, &eve, "work.list", json!({"target": ship_run_id})).await;
+    assert_eq!(detail_by_work["items"].as_array().unwrap().len(), 1);
+    assert_eq!(detail_by_run["items"].as_array().unwrap().len(), 1);
+    assert_eq!(detail_by_run["items"][0]["id"], work_id);
+    let item = &detail_by_work["items"][0];
+    assert_eq!(item["id"], work_id);
+    assert_eq!(item["initiative_id"], "order-release");
+    assert_eq!(item["status"], "finished");
+    assert_eq!(item["explanation"]["audience"], "requester");
+    assert_eq!(item["runs"].as_array().unwrap().len(), 1);
+    assert_eq!(item["runs"][0]["run_id"], ship_run_id);
+    assert_eq!(item["runs"][0]["project"], "mobile");
+    assert_eq!(item["runs"][0]["stage_id"], "ship");
+    let kinds: Vec<_> = item["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["kind"].as_str())
+        .collect();
+    for expected in [
+        "submitted",
+        "initiative_started",
+        "operation_requested",
+        "operation_accepted",
+        "operation_succeeded",
+        "stage_started",
+        "run_finished",
+    ] {
+        assert!(
+            kinds.contains(&expected),
+            "missing `{expected}` in {kinds:?}"
+        );
+    }
+
+    assert_no_leaks(
+        &format!("{completed}{detail_by_work}{ship_run}{eve_runs}"),
+        &[
+            "vault",
+            "bank",
+            "check-order",
+            "treasury",
+            "treasurer",
+            "vault-only-secret",
+            owner_run_id.as_str(),
+        ],
+    );
+
+    for (mut team, members) in [
+        (commerce_team, json!(["alice"])),
+        (treasury_team, json!(["group:treasury-approvers"])),
+    ] {
+        team["members"] = members;
+        rpc_ok(&d, &olivia, "team.save", json!({"team": team})).await;
+    }
+
+    for (method, params) in [
+        ("workspace.workflows", json!({"workspace": "checkout"})),
+        (
+            "work.diagnose",
+            json!({"workspace": "checkout", "request": "Ship mobile"}),
+        ),
+        (
+            "work.submit",
+            json!({
+                "workspace": "checkout", "operation": "reconcile",
+                "request": "Reconcile after revoke", "workflow": "",
+                "idempotency_key": "after-revoke", "inputs": {"order-id": "ORD-43"}
+            }),
+        ),
+        (
+            "run.start",
+            json!({"workspace": "checkout", "project": "mobile", "workflow": "review"}),
+        ),
+        ("run.get", json!({"run_id": ship_run_id})),
+    ] {
+        assert_eq!(
+            rpc(&d, &eve, method, params).await,
+            Err(ErrorCode::Forbidden)
+        );
+    }
+    for (actor, method, params, key) in [
+        (&eve, "workspace.list", json!({}), "items"),
+        (&eve, "work.list", json!({"target": work_id}), "items"),
+        (&eve, "initiative.list", json!({}), "initiatives"),
+        (&treasurer, "workspace.list", json!({}), "items"),
+        (
+            &treasurer,
+            "work.list",
+            json!({"target": owner_run_id}),
+            "items",
+        ),
+    ] {
+        assert_eq!(rpc_ok(&d, actor, method, params).await[key], json!([]));
+    }
+    assert_eq!(
+        rpc(&d, &treasurer, "run.get", json!({"run_id": owner_run_id})).await,
+        Err(ErrorCode::Forbidden)
+    );
+    assert_eq!(
+        rpc_ok(&d, &alice, "workspace.list", json!({})).await["items"][0]["id"],
+        "checkout"
+    );
+}
+
+/// Detached workspace launches preserve authorization before launch checks, workspace
+/// normalization, target identity, launch-report refusals, and idempotent retries while the
+/// admitted run occupies the only `limits.parallel_runs` slot.
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/server/src/dispatch/work.rs`, `crates/engine/src/engine.rs`.
+#[tokio::test]
+async fn workspace_detached_start_preserves_target_idempotency_and_launch_refusals() {
+    use futures_util::future::BoxFuture;
+    use std::time::Duration;
+    use tokio::sync::{broadcast, Notify};
+    use yunta_domain::event::RunStatus;
+    use yunta_domain::id::RunId;
+    use yunta_protocol::views::{PreflightIssueKind, PreflightReport, SubscriptionEvent};
+    use yunta_providers::declaration::ProviderKind;
+    use yunta_providers::port::{ProviderError, ProviderRuntime, Session, SessionSpec};
+    use yunta_testkit::agent_double::{ProtocolTestMode, ProtocolTestProvider, TestProviderTrace};
+
+    /// Upper bound on waiting for a held provider session or detached run settlement.
+    const WAIT_BOUND: Duration = Duration::from_secs(30);
+
+    #[derive(Clone, Default)]
+    struct Hold {
+        opening: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    struct HeldProvider {
+        hold: Hold,
+        inner: ProtocolTestProvider,
+    }
+
+    impl ProviderRuntime for HeldProvider {
+        fn kind(&self) -> ProviderKind {
+            self.inner.kind()
+        }
+
+        fn open<'a>(&'a self, spec: SessionSpec) -> BoxFuture<'a, Result<Session, ProviderError>> {
+            Box::pin(async move {
+                self.hold.opening.notify_one();
+                self.hold.release.notified().await;
+                self.inner.open(spec).await
+            })
+        }
+    }
+
+    let (tmp, d, _) = fixture().await;
+    let shop_root = tmp.path().join("shop");
+    std::fs::write(
+        shop_root.join(".yunta/config.yaml"),
+        "version: 1\nlimits:\n  parallel_runs: 1\nrunners:\n  builder:\n    provider: claude\n    model: sonnet\n",
+    )
+    .unwrap();
+    std::fs::write(
+        shop_root.join(".yunta/workflows/held.yaml"),
+        r#"version: 1
+defaults:
+  runner: builder
+  on_failure: { "*": ask }
+inputs:
+  ticket: { type: text, required: true }
+nodes:
+  work:
+    kind: agent
+    prompt: "Check ${inputs.ticket}"
+    outputs:
+      summary: text
+"#,
+    )
+    .unwrap();
+
+    let hold = Hold::default();
+    let trace = TestProviderTrace::new();
+    let provider_hold = hold.clone();
+    d.engine().set_provider_factory(Arc::new(move |kind| {
+        Box::new(HeldProvider {
+            hold: provider_hold.clone(),
+            inner: ProtocolTestProvider::new(
+                kind,
+                ProtocolTestMode::AutoFulfill,
+                Arc::clone(&trace),
+            ),
+        })
+    }));
+    let d = Arc::new(d);
+    d.attach_self(&d);
+
+    let alice = user("alice", Role::Runner);
+    let bob = user("bob", Role::Runner);
+
+    let bob_preflight = d
+        .handle_with_auth(
+            RpcRequest::new(
+                RpcId::Number(1),
+                "run.preflight",
+                json!({"project": "shop", "workflow": "held", "mode": "launch"}),
+            ),
+            Surface::Web,
+            &bob,
+        )
+        .await
+        .error
+        .expect("read-only member is refused on run.preflight");
+    assert_eq!(bob_preflight.data.code, ErrorCode::Forbidden);
+    assert!(PreflightReport::of_refusal(&bob_preflight.data).is_none());
+
+    let bob_start = d
+        .handle_with_auth(
+            RpcRequest::new(
+                RpcId::Number(1),
+                "run.start",
+                json!({"project": "shop", "workflow": "held", "return_after_commit": true}),
+            ),
+            Surface::Web,
+            &bob,
+        )
+        .await
+        .error
+        .expect("read-only member is refused on run.start");
+    assert_eq!(bob_start.data.code, ErrorCode::Forbidden);
+    assert!(PreflightReport::of_refusal(&bob_start.data).is_none());
+
+    let preflight: PreflightReport = serde_json::from_value(
+        rpc_ok(
+            &d,
+            &alice,
+            "run.preflight",
+            json!({"project": "shop", "workflow": "held", "mode": "launch"}),
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(
+        preflight
+            .target
+            .as_ref()
+            .and_then(|t| t.workspace.as_deref()),
+        Some("checkout")
+    );
+    assert_eq!(
+        preflight.target.as_ref().map(|t| t.project_id.as_str()),
+        Some("shop")
+    );
+    assert_eq!(
+        preflight.issues.iter().map(|i| &i.kind).collect::<Vec<_>>(),
+        vec![&PreflightIssueKind::InputMissing {
+            input: "ticket".into(),
+        }]
+    );
+
+    let refused = d
+        .handle_with_auth(
+            RpcRequest::new(
+                RpcId::Number(1),
+                "run.start",
+                json!({"project": "shop", "workflow": "held", "return_after_commit": true}),
+            ),
+            Surface::Web,
+            &alice,
+        )
+        .await
+        .error
+        .expect("missing required input refuses detached workspace launch");
+    assert_eq!(refused.data.code, ErrorCode::Invalid);
+    let refused_report =
+        PreflightReport::of_refusal(&refused.data).expect("refusal carries launch report");
+    assert_eq!(refused_report.issues, preflight.issues);
+    assert_eq!(
+        admin(&d, "run.list", json!({"all": true})).await["items"],
+        json!([])
+    );
+    assert_eq!(
+        rpc_ok(&d, &alice, "work.list", json!({})).await["items"],
+        json!([])
+    );
+
+    let mut told = d.subscribe_notifications();
+    let keyed = json!({
+        "project": "shop",
+        "workflow": "held",
+        "inputs": {"ticket": "T-1"},
+        "idempotency_key": "ws-detached-1",
+        "return_after_commit": true
+    });
+    let first = rpc_ok(&d, &alice, "run.start", keyed.clone()).await;
+    assert_eq!(first["status"], "running");
+    assert_eq!(first["sessions"], json!([]));
+    assert_eq!(first["target"]["workspace"], "checkout");
+    assert_eq!(first["target"]["project_id"], "shop");
+    assert!(first["target"]["work_item"].is_string());
+    let run_id = RunId::parse(first["id"].as_str().unwrap()).unwrap();
+
+    tokio::time::timeout(WAIT_BOUND, hold.opening.notified())
+        .await
+        .expect("detached drive opens first node session");
+
+    let blocked = d
+        .handle_with_auth(
+            RpcRequest::new(
+                RpcId::Number(1),
+                "run.start",
+                json!({
+                    "project": "shop",
+                    "workflow": "held",
+                    "inputs": {"ticket": "T-2"},
+                    "idempotency_key": "ws-detached-2",
+                    "return_after_commit": true
+                }),
+            ),
+            Surface::Web,
+            &alice,
+        )
+        .await
+        .error
+        .expect("second workspace run is refused while parallel_runs cap is full");
+    let blocked_report =
+        PreflightReport::of_refusal(&blocked.data).expect("parallel_runs refusal carries report");
+    assert!(blocked_report
+        .issues
+        .iter()
+        .any(|i| matches!(i.kind, PreflightIssueKind::ParallelRunsCap { .. })));
+
+    assert_eq!(
+        rpc(
+            &d,
+            &alice,
+            "run.start",
+            json!({
+                "project": "shop",
+                "workflow": "held",
+                "inputs": {"ticket": "T-changed"},
+                "idempotency_key": "ws-detached-1",
+                "return_after_commit": true
+            }),
+        )
+        .await,
+        Err(ErrorCode::Conflict)
+    );
+
+    let retried = rpc_ok(&d, &alice, "run.start", keyed).await;
+    assert_eq!(retried["id"], first["id"]);
+    assert_eq!(retried["target"]["work_item"], first["target"]["work_item"]);
+
+    hold.release.notify_one();
+    let settled = tokio::time::timeout(WAIT_BOUND, async {
+        loop {
+            let notif = match told.recv().await {
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                received => received.expect("notification stream remains open"),
+            };
+            if let Some(SubscriptionEvent::RunChanged { change, .. }) =
+                SubscriptionEvent::from_notification(&notif)
+            {
+                if change.run_id == run_id && change.snapshot.status != RunStatus::Running {
+                    break change.snapshot;
+                }
+            }
+        }
+    })
+    .await
+    .expect("detached workspace run settles after hold release");
+    assert_eq!(settled.status, RunStatus::Finished);
+
+    let items = rpc_ok(&d, &alice, "work.list", json!({})).await["items"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["run_id"], first["id"]);
+    assert_eq!(items[0]["status"], "finished");
+}

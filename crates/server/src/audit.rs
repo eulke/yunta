@@ -914,12 +914,17 @@ mod tests {
         let store = Arc::new(ControlStore::open_in_memory().unwrap());
         let audit = Arc::new(AuditLog::with_store(Arc::clone(&store)));
         let stop = Arc::new(AtomicBool::new(false));
+        let progress = Arc::new(tokio::sync::Notify::new());
+        let prefix_rows = 32usize;
+        let (prefix_done_tx, prefix_done_rx) = tokio::sync::oneshot::channel::<()>();
+        let (resume_tx, resume_rx) = tokio::sync::oneshot::channel::<()>();
 
         let writer_audit = Arc::clone(&audit);
         let writer_stop = Arc::clone(&stop);
+        let writer_progress = Arc::clone(&progress);
         let writer = tokio::spawn(async move {
             let mut n = 0i64;
-            while !writer_stop.load(Ordering::Relaxed) {
+            for _ in 0..prefix_rows {
                 writer_audit
                     .record_async_buffered(
                         1_700_000_000_000 + n,
@@ -935,36 +940,69 @@ mod tests {
                 n += 1;
                 tokio::task::yield_now().await;
             }
+            let _ = prefix_done_tx.send(());
+            if resume_rx.await.is_err() {
+                return n;
+            }
+            while !writer_stop.load(Ordering::Relaxed) {
+                writer_audit
+                    .record_async_buffered(
+                        1_700_000_000_000 + n,
+                        "viewer",
+                        Role::Viewer,
+                        Surface::Cli,
+                        "daemon.status",
+                        true,
+                        None,
+                        None,
+                    )
+                    .await;
+                n += 1;
+                writer_progress.notify_waiters();
+                tokio::task::yield_now().await;
+            }
             n
         });
 
-        // Enqueue a marker row, then verify `flush_async` completes promptly despite active traffic.
-        audit
-            .record_async_buffered(
-                1_700_000_999_999,
-                "marker",
-                Role::Viewer,
-                Surface::Cli,
-                "daemon.status",
-                true,
-                None,
-                None,
-            )
-            .await;
-        tokio::time::timeout(Duration::from_secs(5), audit.flush_async())
-            .await
-            .expect("flush_async must not starve under continuous buffered traffic");
+        let total_written = tokio::time::timeout(Duration::from_secs(5), async {
+            prefix_done_rx.await.unwrap();
+            audit
+                .record_async_buffered(
+                    1_700_000_999_999,
+                    "marker",
+                    Role::Viewer,
+                    Surface::Cli,
+                    "daemon.status",
+                    true,
+                    None,
+                    None,
+                )
+                .await;
+            resume_tx.send(()).unwrap();
+            // Confirm background buffered traffic is active before flushing.
+            progress.notified().await;
 
-        stop.store(true, Ordering::Relaxed);
-        let _ = writer.await.unwrap();
-        let page = audit
-            .export_async(&AuditExportParams {
-                since_seq: Some(0),
-                limit: Some(5000),
-            })
-            .await
-            .unwrap();
-        assert!(page.records.iter().any(|r| r.actor_id == "marker"));
+            audit.flush_async().await;
+
+            // Assert the marker is durable in the backing store while traffic continues.
+            let persisted = store.list_audit_since(0, prefix_rows + 1).unwrap();
+            assert!(
+                persisted.iter().any(|r| r.actor_id == "marker"),
+                "marker row must be durably persisted immediately after flush_async"
+            );
+
+            // Confirm the writer keeps running past flush_async before stopping it.
+            progress.notified().await;
+            stop.store(true, Ordering::Relaxed);
+            writer.await.unwrap()
+        })
+        .await
+        .expect("flush_async must not starve under continuous buffered traffic");
+
+        assert!(
+            total_written >= i64::try_from(prefix_rows + 2).unwrap(),
+            "background writer must enqueue buffered traffic before and after flush_async"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

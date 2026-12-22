@@ -550,6 +550,8 @@ pub const fn is_read_only_method(method: Method) -> bool {
             | Method::PolicyStatus
             | Method::AuditExport
             | Method::WorkspacePreview
+            | Method::WorkspaceWorkflows
+            | Method::WorkDiagnose
             | Method::KnowledgeSources
             | Method::KnowledgeResolve
             | Method::KnowledgeSearch

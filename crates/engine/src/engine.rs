@@ -22,8 +22,8 @@ use yunta_domain::event::{
 use yunta_domain::fold::{fold, ActiveCallFrame, RunState};
 use yunta_domain::grant::GrantProposal;
 use yunta_domain::id::{
-    DecisionId, Digest, GateId, LeaseId, NodeId, NodePath, OptionId, OutputName, ProjectId, RunId,
-    RunRef, RunRefMatch, RunnerName, Seq, SessionId, Timestamp, WorkflowName,
+    DecisionId, Digest, GateId, LeaseId, NodeId, NodePath, OptionId, OutputName, RunId, RunRef,
+    RunRefMatch, RunnerName, Seq, SessionId, Timestamp, WorkflowName,
 };
 use yunta_domain::ingestion::{
     effective_adoption_level, AdoptionLevel, ContentTrust, UntrustedMode,
@@ -78,7 +78,7 @@ use yunta_store::blobs::LocalBlobStore;
 use yunta_store::sqlite::{IncidentCheck, PreparedIngestItem, RunStatusCounts, SqliteStore};
 use yunta_store::traits::{BlobStore, EventStore, ObjectRefOwner, StoreError};
 use yunta_workspace::lease::TreeLease;
-use yunta_workspace::manager::WorkspaceManager;
+use yunta_workspace::manager::WorktreeManager;
 
 use crate::exec_loop::witness::LoginChange;
 use crate::exec_loop::{
@@ -625,7 +625,7 @@ fn resolve_default_base_branch_blocking(
     person_root: &Path,
     home: &Path,
     forge: &Arc<dyn ForgePort>,
-    workspace: &WorkspaceManager,
+    workspace: &WorktreeManager,
 ) -> String {
     if let Some(node_base) = explicit_node_base.map(str::trim).filter(|s| !s.is_empty()) {
         return node_base.to_string();
@@ -778,19 +778,78 @@ pub fn load_effective_config_with_machine_path(
 
 /// Pre-resolved ingestion routing decision passed from a dispatcher into
 /// [`Engine::ingest_work_item_with_resolved_route`] so routing rules evaluate once on the
-/// originating engine and target engines never re-route or drop `input_map`.
+/// originating engine and target engines never re-route or drop resolved input bindings.
 #[derive(Debug, Clone)]
 pub struct ResolvedIngestionRoute {
     /// Resolved target project identifier recorded in `RunCreated.spend_project`.
     pub project_id: String,
     /// Resolved workflow name to validate and execute.
     pub workflow: String,
-    /// Resolved rule `input_map` applied to workflow inputs.
-    pub input_map: BTreeMap<String, String>,
+    /// Resolved workflow input bindings, kept distinct between routing-rule expressions
+    /// and already-rendered literal values.
+    pub inputs: yunta_domain::ingestion::IngestionInputBindings,
 }
 
 /// Resolved per-stage input maps produced when an initiative stage unlocks downstream stages.
 pub type StageInputMap = BTreeMap<String, BTreeMap<String, String>>;
+
+/// Terminal outcome and metadata recorded when completing one initiative stage.
+#[derive(Debug, Clone)]
+pub struct StageCompletion {
+    pub status: yunta_domain::initiative::InitiativeStageStatus,
+    pub expected_attempt: Option<u32>,
+    pub pr_url: Option<String>,
+    pub head_sha: Option<String>,
+    pub merge_sha: Option<String>,
+    pub outputs: BTreeMap<String, String>,
+    pub operation_status: Option<yunta_domain::workspaces::WorkStatus>,
+    pub failure_reason: Option<String>,
+}
+
+impl StageCompletion {
+    /// Creates a stage completion payload with `status` and empty optional metadata.
+    #[must_use]
+    pub fn new(status: yunta_domain::initiative::InitiativeStageStatus) -> Self {
+        Self {
+            status,
+            expected_attempt: None,
+            pr_url: None,
+            head_sha: None,
+            merge_sha: None,
+            outputs: BTreeMap::new(),
+            operation_status: None,
+            failure_reason: None,
+        }
+    }
+}
+
+/// Static published-operation contract definition validated against an owner workflow
+/// without requiring caller-supplied invocation values.
+#[derive(Debug, Clone, Copy)]
+pub struct OperationContractDefinition<'a> {
+    pub operation_name: &'a str,
+    pub workflow: &'a str,
+    pub allowed_inputs: &'a [String],
+    pub declared_outputs: &'a [String],
+    pub allow_person: bool,
+}
+
+/// Declared published-operation contract and supplied inputs validated against an owner workflow.
+#[derive(Debug, Clone, Copy)]
+pub struct OperationContractCheck<'a> {
+    pub operation_name: &'a str,
+    pub workflow: &'a str,
+    pub allowed_inputs: &'a [String],
+    pub declared_outputs: &'a [String],
+    pub supplied: &'a BTreeMap<String, String>,
+    pub allow_person: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OperationContractInputMode {
+    Concrete,
+    StaticPlan,
+}
 
 /// Maximum blob size accepted for engine-stored documents and notes (4 MiB).
 const DEFAULT_MAX_OBJECT_BYTES: u64 = MAX_STORED_OUTPUT_BYTES;
@@ -1547,9 +1606,17 @@ type KeyedTurns<K> = Arc<Mutex<BTreeMap<K, std::sync::Weak<tokio::sync::Mutex<()
 /// Who drives each run: one drive at a time folds and advances a run's log.
 type RunDrivers = KeyedTurns<RunId>;
 
-/// Who starts under each idempotency key, by its scope and the key: one start of a key at a
-/// time checks and writes its run.
-type StartTurns = KeyedTurns<(String, String)>;
+/// Disjoint serialization keys for concurrent run admissions so a caller-supplied idempotency
+/// key never aliases a pre-reserved [`RunId`].
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum StartTurnKey {
+    Idempotency(String, String),
+    Reserved(RunId),
+}
+
+/// Who starts under each idempotency key or reserved run id: one start at a time checks and
+/// writes its run.
+type StartTurns = KeyedTurns<StartTurnKey>;
 
 /// The lock of `key` in `turns`, made when no one holds or waits for one.
 fn turn_for<K: Ord + Clone>(turns: &KeyedTurns<K>, key: &K) -> Arc<tokio::sync::Mutex<()>> {
@@ -1585,11 +1652,12 @@ pub struct Engine {
     policy_generation: Arc<std::sync::atomic::AtomicU64>,
     config_cache: Mutex<(Option<CachedConfig>, Option<CachedConfig>)>,
     checked_wf_cache: Mutex<CheckedWfCache>,
+    pub(crate) repository_cache: Mutex<Option<crate::target::CachedRepository>>,
     adoption_levels: Arc<Mutex<BTreeMap<(String, String), u8>>>,
     ingest_permits: Arc<tokio::sync::Semaphore>,
     ingest_queue: Arc<Mutex<IngestGroupQueue>>,
     spend_hook: Arc<Mutex<Option<SpendHook>>>,
-    workspace: WorkspaceManager,
+    workspace: WorktreeManager,
     workflows: WorkflowStore,
     packs: PackManager,
     knowledge: Arc<KnowledgeRegistry>,
@@ -1739,7 +1807,7 @@ impl Engine {
         std::fs::create_dir_all(&data_dir).map_err(io_err)?;
         let run_counts = store.run_counts();
         let blobs = Arc::new(blobs);
-        let workspace = WorkspaceManager::new(
+        let workspace = WorktreeManager::new(
             project_root.clone(),
             data_dir.join("worktrees"),
             &host_paths.path_var,
@@ -1784,6 +1852,7 @@ impl Engine {
             policy_generation: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             config_cache: Mutex::new((None, None)),
             checked_wf_cache: Mutex::new(CheckedWfCache::default()),
+            repository_cache: Mutex::new(None),
             adoption_levels: Arc::new(Mutex::new(BTreeMap::new())),
             ingest_permits: Arc::new(tokio::sync::Semaphore::new(INGEST_BLOCKING_PERMITS)),
             ingest_queue: Arc::new(Mutex::new(IngestGroupQueue::default())),
@@ -1863,7 +1932,7 @@ impl Engine {
                 ),
             ));
         }
-        let workspace = WorkspaceManager::new(
+        let workspace = WorktreeManager::new(
             project_root.clone(),
             self.data_dir.join("worktrees"),
             &self.host_paths.path_var,
@@ -1890,6 +1959,7 @@ impl Engine {
             policy_generation: Arc::clone(&self.policy_generation),
             config_cache: Mutex::new((None, None)),
             checked_wf_cache: Mutex::new(CheckedWfCache::default()),
+            repository_cache: Mutex::new(None),
             adoption_levels: Arc::clone(&self.adoption_levels),
             ingest_permits: Arc::clone(&self.ingest_permits),
             ingest_queue: Arc::clone(&self.ingest_queue),
@@ -3199,7 +3269,7 @@ impl Engine {
     }
 
     /// Returns the workspace manager owning hermetic Git operations and worktrees.
-    pub fn workspace(&self) -> &WorkspaceManager {
+    pub fn workspace(&self) -> &WorktreeManager {
         &self.workspace
     }
 
@@ -4197,7 +4267,7 @@ impl Engine {
 
     /// Variant of [`Self::ingest_work_item_with_config_scoped`] accepting a pre-resolved
     /// [`ResolvedIngestionRoute`] so cross-project dispatches evaluate routing rules once on the
-    /// originating engine without dropping `input_map` or re-routing on the target engine.
+    /// originating engine without dropping resolved inputs or re-routing on the target engine.
     #[allow(clippy::too_many_arguments)]
     pub async fn ingest_work_item_with_resolved_route(
         self: &Arc<Self>,
@@ -4927,8 +4997,8 @@ impl Engine {
                 (report.effective, report.revision, report.project_raw_bytes)
             }
         };
-        let (project_id, wf_name_resolved, input_map) = match resolved_route {
-            Some(r) => (r.project_id, r.workflow, r.input_map),
+        let (project_id, wf_name_resolved, input_bindings) = match resolved_route {
+            Some(r) => (r.project_id, r.workflow, r.inputs),
             None => {
                 let (pid, wf, _prio, imap) = Self::resolve_envelope_with_config(&raw_cfg_arc, env);
                 let norm = pid.trim();
@@ -4938,7 +5008,11 @@ impl Engine {
                 {
                     return Err(ProtocolError::not_found("project", norm));
                 }
-                (pid, wf, imap)
+                (
+                    pid,
+                    wf,
+                    yunta_domain::ingestion::IngestionInputBindings::Expressions(imap),
+                )
             }
         };
         let wf_name_raw = wf_name_resolved.trim();
@@ -4975,7 +5049,7 @@ impl Engine {
         let (src_view, mut wf, wf_path) =
             self.workflows
                 .get_with_path_scoped(wf_name_raw, None, allow_person)?;
-        let raw_inputs = env.to_workflow_inputs(&input_map);
+        let raw_inputs = env.to_workflow_inputs(&input_bindings);
         let req_text_in = raw_inputs.get("request").cloned();
         let inputs =
             validate_and_resolve_workflow_inputs(&wf, &raw_inputs, req_text_in.as_deref())?;
@@ -4983,8 +5057,17 @@ impl Engine {
         if let Some(org) = effective_policy.as_ref() {
             apply_policy_to_config(&mut cfg, org);
         }
-        validate_start_gateways(&wf, &cfg, &self.workflows, allow_person, &BTreeMap::new())
-            .map_err(|refusal| gateway_issue_to_protocol_error(refusal.issue))?;
+        let reachable =
+            validate_start_gateways(&wf, &cfg, &self.workflows, allow_person, &BTreeMap::new())
+                .map_err(|refusal| gateway_issue_to_protocol_error(refusal.issue))?;
+        let mut target = self.run_target(
+            &cfg,
+            &project_id,
+            env.target.workspace.as_deref(),
+            env.target.work_item.as_deref(),
+            &reachable,
+            Some(adoption.effective_level),
+        );
         if let Some(org) = effective_policy.as_ref() {
             self.enforce_workflow_pack_policy(
                 Some(&wf_path),
@@ -5174,7 +5257,6 @@ impl Engine {
             }
         };
         let base_sha = self.resolve_effective_base_sha(None, &cfg)?;
-        let project_typed = ProjectId::parse(&project_id).unwrap_or_else(|_| ProjectId::example());
         let wf_typed = WorkflowName::parse(wf_name_raw)
             .map_err(|e| ProtocolError::invalid("workflow_name", e.to_string()))?;
         let request_text = inputs.get("request").cloned();
@@ -5191,6 +5273,10 @@ impl Engine {
         // Build `RunCreated` and any deterministic pure-event initial step so incident dedup,
         // run creation, `run_starters`, and initial gate opening commit in one SQLite transaction.
         let candidate_run_id = self.next_run_id();
+        if target.workspace.is_some() && target.work_item.is_none() {
+            let key = format!("ingest:{candidate_run_id}");
+            target.work_item = Some(Digest::of_bytes(key.as_bytes()).hex().to_string());
+        }
         let now = (self.clock)();
         let now_ms = now.as_millis();
         let cooldown = params.cooldown_ms.unwrap_or(DEFAULT_INCIDENT_COOLDOWN_MS);
@@ -5201,10 +5287,11 @@ impl Engine {
             at: now,
             actor: actor.clone(),
             body: EventBody::RunCreated {
-                project: project_typed,
+                project: target.repository_id.clone(),
+                target: Some(Box::new(target)),
                 workflow: wf_typed,
                 workflow_digest: wf_digest.clone(),
-                config: Box::new(cfg.run.clone()),
+                config: Box::new(cfg.run.redacted_for_wire()),
                 base_sha,
                 inputs,
                 given_gates: BTreeMap::new(),
@@ -6425,6 +6512,7 @@ impl Engine {
             (*cfg_report.effective).clone()
         };
 
+        let mut target = None;
         if let Err(reserved) = refuse_reserved_names(req) {
             issues.push(PreflightIssue {
                 kind: PreflightIssueKind::OverrideInvalid {
@@ -6565,9 +6653,14 @@ impl Engine {
                 // The workflow as the start runs it, checked here once. Its plan says which
                 // nodes the request's inputs rule out for the whole run, and what refuses it is
                 // reported after the issues below.
+                let spend_project = project_key
+                    .or(req.project.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("default");
                 let level = self.adoption_level_in_force(
                     &req.workflow,
-                    project_key,
+                    Some(spend_project),
                     &cfg,
                     active_policy.as_ref(),
                 )?;
@@ -6658,6 +6751,14 @@ impl Engine {
                     reachable_wfs
                 };
                 let reachable_wfs = reachable(&BTreeSet::new());
+                target = Some(self.run_target(
+                    &cfg,
+                    spend_project,
+                    req.workspace.as_deref(),
+                    req.work_item.as_deref(),
+                    &reachable_wfs,
+                    level,
+                ));
                 // What the request can launch: a node its inputs rule out starts no session and
                 // no command, so the launch report asks nothing of this machine for it.
                 let launchable_wfs = (!ruled_out.is_empty()).then(|| reachable(&ruled_out));
@@ -7038,6 +7139,7 @@ impl Engine {
 
         let report = PreflightReport {
             mode,
+            target,
             workflow: req.workflow.clone(),
             base_sha,
             warnings,
@@ -7111,21 +7213,36 @@ impl Engine {
         actor: Actor,
         allow_person: bool,
     ) -> Result<RunView, ProtocolError> {
+        self.start_admitted_run(req, project_key, actor, allow_person, None)
+            .await
+    }
+
+    /// A workspace admission reserves one run ID across retries while keeping the
+    /// same validation and policy boundary as an ordinary user launch.
+    pub async fn start_admitted_run(
+        &self,
+        req: &RunRequest,
+        project_key: Option<&str>,
+        actor: Actor,
+        allow_person: bool,
+        reserved: Option<RunId>,
+    ) -> Result<RunView, ProtocolError> {
         refuse_reserved_names(req)?;
-        self.start_run_internal(req, project_key, actor, allow_person, None, None)
+        self.start_run_internal(req, project_key, actor, allow_person, None, reserved)
             .await
     }
 
     /// Admits the run `req` asks for as [`Self::start_run_for_project_scoped`] does, and drives
     /// nothing: a start a caller requests, which `launch_report` refuses when it fails. The
-    /// report is asked only once no run holds the request's idempotency key, so a used key gets
-    /// its run back whatever the report would say now.
+    /// report is asked only once no run holds the request's idempotency key or reserved run id,
+    /// so a retried start gets its run back whatever the report would say now.
     pub async fn admit_run_for_project_scoped(
         &self,
         req: &RunRequest,
         project_key: Option<&str>,
         actor: Actor,
         allow_person: bool,
+        reserved: Option<RunId>,
         launch_report: impl Future<Output = Result<(), ProtocolError>>,
     ) -> Result<Admission, ProtocolError> {
         refuse_reserved_names(req)?;
@@ -7135,7 +7252,7 @@ impl Engine {
             actor,
             allow_person,
             None,
-            None,
+            reserved,
             launch_report,
         )
         .await
@@ -7265,11 +7382,11 @@ impl Engine {
     /// Writes the run `req` asks for after the checks this start makes itself, and drives
     /// nothing.
     ///
-    /// One start of an idempotency key at a time looks for the key's run, checks and writes,
-    /// so a second start of the key, however close behind, gets back the run the first wrote.
-    /// A run the key or `reserved_run_id` already started is returned before anything is
-    /// checked again: a check could refuse it now that the run itself holds a place, such as one
-    /// of `limits.parallel_runs`.
+    /// One start of an idempotency key or reserved run id at a time looks for the run, checks
+    /// and writes, so a second start of the same key or reserved id, however close behind, gets
+    /// back the run the first wrote. A run the key or `reserved_run_id` already started is
+    /// returned before anything is checked again: a check could refuse it now that the run
+    /// itself holds a place, such as one of `limits.parallel_runs`.
     ///
     /// A start a caller requests is refused first by `launch_report`, the launch preflight
     /// report the server builds. The checks here stay for the starts no request makes
@@ -7287,12 +7404,33 @@ impl Engine {
         reserved_run_id: Option<RunId>,
         launch_report: impl Future<Output = Result<(), ProtocolError>>,
     ) -> Result<Admission, ProtocolError> {
+        let spend_project = project_key
+            .or(req.project.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default");
         let key = match &req.idempotency_key {
-            Some(key) => Some((self.idempotency_scope(project_key).await, key.clone())),
+            Some(key) => Some((
+                self.idempotency_scope(Some(spend_project)).await,
+                key.clone(),
+            )),
             None => None,
         };
-        let turn = key.as_ref().map(|key| turn_for(&self.start_turns, key));
-        let _turn = match &turn {
+        // Acquire idempotency before reserved in canonical order when both are present.
+        let key_turn = key.as_ref().map(|(scope, idempotency_key)| {
+            turn_for(
+                &self.start_turns,
+                &StartTurnKey::Idempotency(scope.clone(), idempotency_key.clone()),
+            )
+        });
+        let _key_turn = match &key_turn {
+            Some(turn) => Some(turn.lock().await),
+            None => None,
+        };
+        let reserved_turn = reserved_run_id
+            .as_ref()
+            .map(|rid| turn_for(&self.start_turns, &StartTurnKey::Reserved(rid.clone())));
+        let _reserved_turn = match &reserved_turn {
             Some(turn) => Some(turn.lock().await),
             None => None,
         };
@@ -7335,8 +7473,9 @@ impl Engine {
         )?;
         let inputs =
             validate_and_resolve_workflow_inputs(&wf, &req.inputs, req.request.as_deref())?;
-        validate_start_gateways(&wf, &cfg, &self.workflows, allow_person, &req.runners)
-            .map_err(|refusal| gateway_issue_to_protocol_error(refusal.issue))?;
+        let reachable =
+            validate_start_gateways(&wf, &cfg, &self.workflows, allow_person, &req.runners)
+                .map_err(|refusal| gateway_issue_to_protocol_error(refusal.issue))?;
         if let Some(pol) = active_pol.as_ref() {
             self.enforce_packs_require_signature(Some(pol))?;
             self.enforce_workflow_pack_policy(
@@ -7364,8 +7503,20 @@ impl Engine {
                 CeilingCheck::Refuse,
             )?;
         }
-        let level =
-            self.adoption_level_in_force(&req.workflow, project_key, &cfg, active_pol.as_ref())?;
+        let level = self.adoption_level_in_force(
+            &req.workflow,
+            Some(spend_project),
+            &cfg,
+            active_pol.as_ref(),
+        )?;
+        let target = self.run_target(
+            &cfg,
+            spend_project,
+            req.workspace.as_deref(),
+            req.work_item.as_deref(),
+            &reachable,
+            level,
+        );
         let mut checked = self.workflow_as_started(
             wf,
             &mut effective_gates,
@@ -7412,23 +7563,8 @@ impl Engine {
             .map_err(store_err)?;
         let _proj_blob_pin = self.pin_in_flight_blob(project_config_digest.clone());
 
-        let project_id = ProjectId::parse(
-            self.project_root
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("project")
-                .to_ascii_lowercase()
-                .replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "-"),
-        )
-        .unwrap_or_else(|_| ProjectId::example());
-
         let wf_name = WorkflowName::parse(&req.workflow)
             .map_err(|e| ProtocolError::invalid("workflow_name", e.to_string()))?;
-
-        let spend_project = project_key
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("default");
 
         let (workflow_pack, workflow_pack_digest) = self.classify_workflow_pack_origin(&wf_path);
         let created = Event {
@@ -7437,10 +7573,11 @@ impl Engine {
             at: (self.clock)(),
             actor,
             body: EventBody::RunCreated {
-                project: project_id,
+                project: target.repository_id.clone(),
+                target: Some(Box::new(target)),
                 workflow: wf_name,
                 workflow_digest: wf_digest.clone(),
-                config: Box::new(cfg.run.clone()),
+                config: Box::new(cfg.run.redacted_for_wire()),
                 base_sha: effective_base,
                 inputs,
                 given_gates: effective_gates,
@@ -7611,7 +7748,7 @@ impl Engine {
     fn decision_admission(&self, state: &RunState, batch: &[(Actor, EventBody)]) -> Option<u32> {
         (state.status == RunStatus::Waiting && state.open_decisions.len() == 1 &&
         batch.iter().any(|(_,body)| matches!(body,EventBody::DecisionResolved{decision,..} if state.open_decisions.contains_key(decision)))
-        && !batch.iter().any(|(_,body)|matches!(body,EventBody::DecisionOpened{..})))
+        && !batch.iter().any(|(_,body)|matches!(body,EventBody::DecisionOpened{..} | EventBody::RunClosed)))
             .then(||self.load_config().run.limits.parallel_runs)
     }
 
@@ -9426,7 +9563,9 @@ impl Engine {
         let interruption = state.worker_interruptions.get(&params.decision_id);
         let will_stop_run = matches!(open_dec.kind, DecisionKind::Failure | DecisionKind::Cap)
             && params.option.as_str() == "stop";
-        if !will_stop_run {
+        let will_close_untrusted_entry = params.option.as_str() == "close"
+            && Self::events_have_synthetic_untrusted_entry_decision(&events, &params.decision_id);
+        if !will_stop_run && !will_close_untrusted_entry {
             // An answer is checked against the run as that answer leaves it: the runners a
             // `rebind` puts in place are the ones the run goes on with.
             let rebound_state;
@@ -9464,41 +9603,45 @@ impl Engine {
         let mut batch = vec![(actor.clone(), resolved_body)];
         match open_dec.kind {
             DecisionKind::Gate => {
-                let chosen_opt = open_dec.menu.iter().find(|o| o.id == params.option);
-                let chosen_routes_back = chosen_opt.is_some_and(|o| o.to.is_some());
+                if will_close_untrusted_entry {
+                    batch.push((actor.clone(), EventBody::RunClosed));
+                } else {
+                    let chosen_opt = open_dec.menu.iter().find(|o| o.id == params.option);
+                    let chosen_routes_back = chosen_opt.is_some_and(|o| o.to.is_some());
 
-                // When a gate showing `findings` resolves to an option without `to`,
-                // settle every currently open finding cleanly in the event log.
-                if !chosen_routes_back && !state.open_findings.is_empty() {
-                    let shows_findings = self
-                        .workflow_for_node_path(&params.run_id, &events, &open_dec.node)
-                        .and_then(|wf| wf.nodes.get(&open_dec.node.leaf()).cloned())
-                        .is_some_and(|wf_node| match wf_node.kind {
-                            yunta_domain::workflow::NodeKind::Gate(g) => g
-                                .shows
-                                .iter()
-                                .any(|r| r.kind == yunta_domain::workflow::ReadKind::Findings),
-                            _ => false,
-                        });
-                    if shows_findings {
-                        for fid in state.open_findings.keys() {
-                            batch.push((
-                                actor.clone(),
-                                EventBody::FindingSettled {
-                                    id: fid.clone(),
-                                    how: format!("gate:{}:{}", open_dec.node, params.option),
-                                },
-                            ));
+                    // When a gate showing `findings` resolves to an option without `to`,
+                    // settle every currently open finding cleanly in the event log.
+                    if !chosen_routes_back && !state.open_findings.is_empty() {
+                        let shows_findings = self
+                            .workflow_for_node_path(&params.run_id, &events, &open_dec.node)
+                            .and_then(|wf| wf.nodes.get(&open_dec.node.leaf()).cloned())
+                            .is_some_and(|wf_node| match wf_node.kind {
+                                yunta_domain::workflow::NodeKind::Gate(g) => g
+                                    .shows
+                                    .iter()
+                                    .any(|r| r.kind == yunta_domain::workflow::ReadKind::Findings),
+                                _ => false,
+                            });
+                        if shows_findings {
+                            for fid in state.open_findings.keys() {
+                                batch.push((
+                                    actor.clone(),
+                                    EventBody::FindingSettled {
+                                        id: fid.clone(),
+                                        how: format!("gate:{}:{}", open_dec.node, params.option),
+                                    },
+                                ));
+                            }
                         }
                     }
-                }
 
-                batch.extend(Self::gate_completion(
-                    &state,
-                    &open_dec,
-                    &params.option,
-                    "gate",
-                ));
+                    batch.extend(Self::gate_completion(
+                        &state,
+                        &open_dec,
+                        &params.option,
+                        "gate",
+                    ));
+                }
             }
             DecisionKind::Scope => {
                 let sess = open_dec
@@ -9782,7 +9925,61 @@ impl Engine {
                 }
             }
         }
-        Ok(true)
+        Ok(!will_close_untrusted_entry)
+    }
+
+    /// Returns `true` only when `decision_id` is the synthetic pre-agent entry gate
+    /// opened directly after `RunCreated` at sequence 2 for an untrusted ingested work item.
+    pub fn is_synthetic_untrusted_entry_decision(
+        &self,
+        run_id: &RunId,
+        decision_id: &DecisionId,
+    ) -> Result<bool, ProtocolError> {
+        let events = self.events_for_run(run_id)?;
+        Ok(Self::events_have_synthetic_untrusted_entry_decision(
+            &events,
+            decision_id,
+        ))
+    }
+
+    fn events_have_synthetic_untrusted_entry_decision(
+        events: &[Event],
+        decision_id: &DecisionId,
+    ) -> bool {
+        let [first, second, ..] = events else {
+            return false;
+        };
+        let is_ingested_run = matches!(
+            &first.body,
+            EventBody::RunCreated {
+                work_item_fingerprint: Some(_),
+                ..
+            }
+        );
+        if !is_ingested_run || first.seq.get() != 1 || second.seq.get() != 2 {
+            return false;
+        }
+        let EventBody::DecisionOpened {
+            decision,
+            decision_kind: DecisionKind::Gate,
+            node,
+            menu,
+            commit: None,
+            ..
+        } = &second.body
+        else {
+            return false;
+        };
+        let [first_opt, second_opt] = menu.as_slice() else {
+            return false;
+        };
+        decision == decision_id
+            && second.actor == Actor::engine()
+            && node.as_str() == yunta_domain::ingestion::UNTRUSTED_ENTRY_NODE_PATH
+            && first_opt.id.as_str() == "approve-run"
+            && first_opt.to.is_none()
+            && second_opt.id.as_str() == "close"
+            && second_opt.to.is_none()
     }
 
     /// What the answer to `decision` applied to `run`, as screens read it: each runner `rebind`
@@ -14987,6 +15184,8 @@ impl Engine {
                 }
             }
             let req = RunRequest {
+                workspace: None,
+                work_item: None,
                 workflow: wf_name.to_string(),
                 request: Some(format!(
                     "Repair PR #{} ({}) against `{}`: {failure_summary}",
@@ -16970,6 +17169,15 @@ impl Engine {
             if !projects.is_empty() {
                 let by_id: BTreeMap<String, String> = projects.into_iter().collect();
                 for stage in &spec.stages {
+                    if stage.operation.is_some() {
+                        if stage.project_id != "default" && !by_id.contains_key(&stage.project_id) {
+                            errors.push(format!(
+                                "stage `{}` targets unregistered project `{}`",
+                                stage.id, stage.project_id
+                            ));
+                        }
+                        continue;
+                    }
                     if stage.project_id == "default" {
                         if let Err(err) =
                             self.workflows
@@ -17054,9 +17262,27 @@ impl Engine {
             .get_initiative(id)
             .map_err(store_err)?
             .ok_or_else(|| ProtocolError::not_found("initiative", id))?;
-        if let Some(rt) = view.stages.iter_mut().find(|s| s.id == stage_id) {
-            rt.run_id = Some(run_id.to_string());
+        let Some(rt) = view.stages.iter_mut().find(|s| s.id == stage_id) else {
+            return Err(ProtocolError::not_found("initiative_stage", stage_id));
+        };
+        if rt.run_id.as_deref() == Some(run_id) {
+            return Ok(view);
         }
+        if rt.status != yunta_domain::initiative::InitiativeStageStatus::Running {
+            return Err(ProtocolError::conflict(
+                "initiative_stage_state",
+                serde_json::json!({ "stage_id": stage_id, "status": rt.status }),
+                format!("stage `{stage_id}` is no longer running"),
+            ));
+        }
+        if let Some(existing) = rt.run_id.as_deref() {
+            return Err(ProtocolError::conflict(
+                "initiative_stage_run",
+                serde_json::json!({ "stage_id": stage_id, "existing_run_id": existing }),
+                format!("stage `{stage_id}` is already linked to run `{existing}`"),
+            ));
+        }
+        rt.run_id = Some(run_id.to_string());
         view.updated_at_ms = now_ms;
         store.upsert_initiative(&spec, &view).map_err(store_err)?;
         store
@@ -17066,6 +17292,91 @@ impl Engine {
                 &format!("stage `{stage_id}` spawned child run `{run_id}`"),
             )
             .map_err(store_err)?;
+        Ok(view)
+    }
+
+    /// Associates a safe published-operation work item with an initiative stage without
+    /// storing any owner repository, workflow, or private run identifier.
+    pub fn initiative_set_stage_operation(
+        &self,
+        id: &str,
+        stage_id: &str,
+        work_item_id: &str,
+        operation_status: yunta_domain::workspaces::WorkStatus,
+    ) -> Result<yunta_domain::initiative::InitiativeView, ProtocolError> {
+        let now_ms = (self.clock)().as_millis();
+        let store = &*self.store;
+        let (spec, mut view) = store
+            .get_initiative(id)
+            .map_err(store_err)?
+            .ok_or_else(|| ProtocolError::not_found("initiative", id))?;
+        let Some(rt) = view.stages.iter_mut().find(|s| s.id == stage_id) else {
+            return Err(ProtocolError::not_found("initiative_stage", stage_id));
+        };
+        if rt.work_item_id.as_deref() == Some(work_item_id)
+            && rt.operation_status == Some(operation_status)
+            && rt.run_id.is_none()
+        {
+            return Ok(view);
+        }
+        if rt.status != yunta_domain::initiative::InitiativeStageStatus::Running {
+            return Err(ProtocolError::conflict(
+                "initiative_stage_state",
+                serde_json::json!({ "stage_id": stage_id, "status": rt.status }),
+                format!("stage `{stage_id}` is no longer running"),
+            ));
+        }
+        if let Some(existing) = rt.work_item_id.as_deref() {
+            if existing != work_item_id {
+                return Err(ProtocolError::conflict(
+                    "initiative_stage_operation",
+                    serde_json::json!({ "stage_id": stage_id, "existing_work_item_id": existing }),
+                    format!("stage `{stage_id}` is already linked to work item `{existing}`"),
+                ));
+            }
+        }
+        rt.run_id = None;
+        rt.work_item_id = Some(work_item_id.to_string());
+        rt.operation_status = Some(operation_status);
+        view.updated_at_ms = now_ms;
+        store.upsert_initiative(&spec, &view).map_err(store_err)?;
+        store
+            .append_initiative_event(
+                id,
+                now_ms,
+                &format!("stage `{stage_id}` linked operation work item `{work_item_id}`"),
+            )
+            .map_err(store_err)?;
+        Ok(view)
+    }
+
+    /// Updates the safe operation lifecycle status of a running operation stage when changed.
+    pub fn initiative_update_stage_operation_status(
+        &self,
+        id: &str,
+        stage_id: &str,
+        operation_status: yunta_domain::workspaces::WorkStatus,
+    ) -> Result<yunta_domain::initiative::InitiativeView, ProtocolError> {
+        let now_ms = (self.clock)().as_millis();
+        let store = &*self.store;
+        let (spec, mut view) = store
+            .get_initiative(id)
+            .map_err(store_err)?
+            .ok_or_else(|| ProtocolError::not_found("initiative", id))?;
+        let mut changed = false;
+        if let Some(rt) = view.stages.iter_mut().find(|s| s.id == stage_id) {
+            if rt.status == yunta_domain::initiative::InitiativeStageStatus::Running
+                && rt.operation_status != Some(operation_status)
+            {
+                rt.operation_status = Some(operation_status);
+                changed = true;
+            }
+        }
+        if !changed {
+            return Ok(view);
+        }
+        view.updated_at_ms = now_ms;
+        store.upsert_initiative(&spec, &view).map_err(store_err)?;
         Ok(view)
     }
 
@@ -17093,6 +17404,11 @@ impl Engine {
             .append_initiative_event(id, now_ms, "initiative started")
             .map_err(store_err)?;
         Ok(view)
+    }
+
+    /// Returns the engine clock timestamp in epoch milliseconds for initiative and work records.
+    pub fn initiative_now_ms(&self) -> i64 {
+        (self.clock)().as_millis()
     }
 
     /// Loads one initiative view.
@@ -17137,7 +17453,7 @@ impl Engine {
         Ok(view)
     }
 
-    /// Resumes a paused initiative.
+    /// Resumes a paused initiative or retries failed stages without duplicating completed stages.
     pub fn initiative_resume(
         &self,
         id: &str,
@@ -17148,7 +17464,46 @@ impl Engine {
             .get_initiative(id)
             .map_err(store_err)?
             .ok_or_else(|| ProtocolError::not_found("initiative", id))?;
-        view.state = yunta_domain::initiative::InitiativeState::Running;
+        match view.state {
+            yunta_domain::initiative::InitiativeState::Completed
+            | yunta_domain::initiative::InitiativeState::Aborted => {
+                return Err(ProtocolError::invalid(
+                    "initiative_not_resumable",
+                    "completed or aborted initiatives cannot be resumed",
+                ));
+            }
+            yunta_domain::initiative::InitiativeState::Failed => {
+                for rt in &mut view.stages {
+                    if rt.status == yunta_domain::initiative::InitiativeStageStatus::Failed {
+                        rt.status = yunta_domain::initiative::InitiativeStageStatus::Pending;
+                        rt.attempt = rt.attempt.saturating_add(1);
+                        rt.run_id = None;
+                        rt.work_item_id = None;
+                        rt.operation_status = None;
+                        rt.failure_reason = None;
+                        rt.outputs.clear();
+                    }
+                }
+                view.state = yunta_domain::initiative::InitiativeState::Running;
+                let ready = yunta_domain::initiative::ready_stage_ids(&spec, &view);
+                for stage_id in ready {
+                    if let Some(rt) = view.stages.iter_mut().find(|s| s.id == stage_id) {
+                        rt.status = yunta_domain::initiative::InitiativeStageStatus::Running;
+                    }
+                }
+            }
+            yunta_domain::initiative::InitiativeState::Paused
+            | yunta_domain::initiative::InitiativeState::Defined => {
+                view.state = yunta_domain::initiative::InitiativeState::Running;
+                let ready = yunta_domain::initiative::ready_stage_ids(&spec, &view);
+                for stage_id in ready {
+                    if let Some(rt) = view.stages.iter_mut().find(|s| s.id == stage_id) {
+                        rt.status = yunta_domain::initiative::InitiativeStageStatus::Running;
+                    }
+                }
+            }
+            yunta_domain::initiative::InitiativeState::Running => return Ok(view),
+        }
         view.updated_at_ms = now_ms;
         store.upsert_initiative(&spec, &view).map_err(store_err)?;
         store
@@ -17198,41 +17553,117 @@ impl Engine {
         head_sha: Option<String>,
         merge_sha: Option<String>,
     ) -> Result<(yunta_domain::initiative::InitiativeView, StageInputMap), ProtocolError> {
+        self.initiative_complete_stage_detailed(
+            id,
+            stage_id,
+            StageCompletion {
+                status,
+                expected_attempt: None,
+                pr_url,
+                head_sha,
+                merge_sha,
+                outputs: BTreeMap::new(),
+                operation_status: None,
+                failure_reason: None,
+            },
+        )
+    }
+
+    /// Records stage completion including safe declared outputs, operation status, and failure
+    /// detail, propagating skips and unlocking ready downstream stages.
+    pub fn initiative_complete_stage_detailed(
+        &self,
+        id: &str,
+        stage_id: &str,
+        completion: StageCompletion,
+    ) -> Result<(yunta_domain::initiative::InitiativeView, StageInputMap), ProtocolError> {
         let now_ms = (self.clock)().as_millis();
         let store = &*self.store;
         let (spec, mut view) = store
             .get_initiative(id)
             .map_err(store_err)?
             .ok_or_else(|| ProtocolError::not_found("initiative", id))?;
-        if let Some(rt) = view.stages.iter_mut().find(|s| s.id == stage_id) {
-            rt.status = status;
-            rt.pr_url = pr_url;
-            rt.head_sha = head_sha;
-            rt.merge_sha = merge_sha;
+        let StageCompletion {
+            status,
+            expected_attempt,
+            pr_url,
+            head_sha,
+            merge_sha,
+            outputs,
+            operation_status,
+            failure_reason,
+        } = completion;
+        let Some(rt) = view.stages.iter_mut().find(|s| s.id == stage_id) else {
+            return Err(ProtocolError::not_found("initiative_stage", stage_id));
+        };
+        if let Some(expected) = expected_attempt {
+            if rt.attempt != expected {
+                return Err(ProtocolError::conflict(
+                    "initiative_stage_attempt",
+                    serde_json::json!({
+                        "stage_id": stage_id,
+                        "expected_attempt": expected,
+                        "current_attempt": rt.attempt,
+                    }),
+                    format!(
+                        "stage `{stage_id}` is on attempt {}, not attempt {expected}",
+                        rt.attempt
+                    ),
+                ));
+            }
         }
-        yunta_domain::initiative::propagate_no_changes_and_skips(&spec, &mut view);
-        let ready = yunta_domain::initiative::ready_stage_ids(&spec, &view);
+        if rt.status != yunta_domain::initiative::InitiativeStageStatus::Running {
+            if rt.status == status {
+                return Ok((view, BTreeMap::new()));
+            }
+            return Err(ProtocolError::conflict(
+                "initiative_stage_state",
+                serde_json::json!({ "stage_id": stage_id, "status": rt.status }),
+                format!("stage `{stage_id}` is no longer running"),
+            ));
+        }
+        rt.status = status;
+        rt.pr_url = pr_url;
+        rt.head_sha = head_sha;
+        rt.merge_sha = merge_sha;
+        rt.outputs = outputs;
+        if let Some(op_status) = operation_status {
+            rt.operation_status = Some(op_status);
+        }
+        rt.failure_reason = failure_reason;
         let mut rendered_inputs = BTreeMap::new();
-        for next_id in &ready {
-            if let Some(stage_spec) = spec.stages.iter().find(|s| s.id == *next_id) {
-                let inputs = yunta_domain::initiative::render_stage_inputs(stage_spec, &view)
-                    .map_err(|e| ProtocolError::invalid("initiative_inputs", e))?;
-                rendered_inputs.insert(next_id.clone(), inputs);
+        if status == yunta_domain::initiative::InitiativeStageStatus::Failed {
+            let any_running = view
+                .stages
+                .iter()
+                .any(|s| s.status == yunta_domain::initiative::InitiativeStageStatus::Running);
+            if !any_running {
+                view.state = yunta_domain::initiative::InitiativeState::Failed;
             }
-            if let Some(rt) = view.stages.iter_mut().find(|s| s.id == *next_id) {
-                rt.status = yunta_domain::initiative::InitiativeStageStatus::Running;
+        } else {
+            yunta_domain::initiative::propagate_no_changes_and_skips(&spec, &mut view);
+            let ready = yunta_domain::initiative::ready_stage_ids(&spec, &view);
+            for next_id in &ready {
+                if let Some(stage_spec) = spec.stages.iter().find(|s| s.id == *next_id) {
+                    let inputs = yunta_domain::initiative::render_stage_inputs(stage_spec, &view)
+                        .map_err(|e| ProtocolError::invalid("initiative_inputs", e))?;
+                    rendered_inputs.insert(next_id.clone(), inputs);
+                }
+                if let Some(rt) = view.stages.iter_mut().find(|s| s.id == *next_id) {
+                    rt.status = yunta_domain::initiative::InitiativeStageStatus::Running;
+                }
             }
-        }
-        let all_terminal = view.stages.iter().all(|s| {
-            matches!(
-                s.status,
-                yunta_domain::initiative::InitiativeStageStatus::Succeeded
-                    | yunta_domain::initiative::InitiativeStageStatus::NoChanges
-                    | yunta_domain::initiative::InitiativeStageStatus::Skipped
-            )
-        });
-        if all_terminal {
-            view.state = yunta_domain::initiative::InitiativeState::Completed;
+            let all_terminal = view.stages.iter().all(|s| {
+                matches!(
+                    s.status,
+                    yunta_domain::initiative::InitiativeStageStatus::Succeeded
+                        | yunta_domain::initiative::InitiativeStageStatus::NoChanges
+                        | yunta_domain::initiative::InitiativeStageStatus::Skipped
+                )
+            });
+            if all_terminal {
+                view.state = yunta_domain::initiative::InitiativeState::Completed;
+            }
         }
         view.updated_at_ms = now_ms;
         store.upsert_initiative(&spec, &view).map_err(store_err)?;
@@ -17240,6 +17671,408 @@ impl Engine {
             .append_initiative_event(id, now_ms, &format!("stage `{stage_id}` finished"))
             .map_err(store_err)?;
         Ok((view, rendered_inputs))
+    }
+
+    /// Validates a published operation's static contract definition against the owner workflow
+    /// without requiring supplied invocation values. Intended for owner/admin boundaries
+    /// (`workspace.save` and owner-side rechecks); errors may name required workflow inputs.
+    pub fn validate_operation_contract_definition(
+        &self,
+        definition: OperationContractDefinition<'_>,
+    ) -> Result<(), String> {
+        self.check_operation_contract_definition(definition, true)
+            .map(|_| ())
+    }
+
+    /// Validates a concrete published-operation invocation against the owner workflow,
+    /// type-checking every supplied scalar value (including strings that resemble stage
+    /// placeholders) without leaking private workflow structure or undeclared input names.
+    /// Not for unrendered initiative plans; use [`Self::validate_operation_contract_plan`] there.
+    pub fn validate_operation_contract(
+        &self,
+        check: OperationContractCheck<'_>,
+    ) -> Result<BTreeMap<String, String>, String> {
+        self.check_operation_contract(check, OperationContractInputMode::Concrete)
+    }
+
+    /// Validates a static initiative stage plan against a published operation contract,
+    /// deferring scalar type checks only for well-formed `${stages.<id>.<field>}` references
+    /// while still validating non-template literals and redacting private workflow details.
+    /// Not for concrete invocations or rendered handoffs; use [`Self::validate_operation_contract`] there.
+    pub fn validate_operation_contract_plan(
+        &self,
+        check: OperationContractCheck<'_>,
+    ) -> Result<BTreeMap<String, String>, String> {
+        self.check_operation_contract(check, OperationContractInputMode::StaticPlan)
+    }
+
+    fn check_operation_contract(
+        &self,
+        check: OperationContractCheck<'_>,
+        mode: OperationContractInputMode,
+    ) -> Result<BTreeMap<String, String>, String> {
+        let OperationContractCheck {
+            operation_name,
+            workflow,
+            allowed_inputs,
+            declared_outputs,
+            supplied,
+            allow_person,
+        } = check;
+        let checked = self.check_operation_contract_definition(
+            OperationContractDefinition {
+                operation_name,
+                workflow,
+                allowed_inputs,
+                declared_outputs,
+                allow_person,
+            },
+            false,
+        )?;
+        for key in supplied.keys() {
+            if key != "request" && !allowed_inputs.iter().any(|allowed| allowed == key) {
+                return Err(format!(
+                    "input `{key}` is not allowed by published operation `{operation_name}`"
+                ));
+            }
+        }
+        let mut sanitized = BTreeMap::new();
+        for in_key in allowed_inputs {
+            let decl = yunta_domain::id::InputName::parse(in_key)
+                .ok()
+                .and_then(|in_id| checked.workflow.inputs.get(&in_id));
+            let required = decl.is_some_and(|d| Self::workflow_input_requires_caller(in_key, d));
+            let Some(raw) = supplied.get(in_key) else {
+                if required {
+                    return Err(format!(
+                        "missing required input `{in_key}` for published operation `{operation_name}`"
+                    ));
+                }
+                continue;
+            };
+            if raw.trim().is_empty() && (required || in_key == "request") {
+                return Err(format!(
+                    "input `{in_key}` for published operation `{operation_name}` must not be empty"
+                ));
+            }
+            let defer_type_check = matches!(mode, OperationContractInputMode::StaticPlan)
+                && yunta_domain::initiative::has_valid_stage_reference_template(raw);
+            if !defer_type_check {
+                if let Some(decl) = decl {
+                    Self::check_scalar_input_value(operation_name, in_key, decl, raw)?;
+                }
+            }
+            sanitized.insert(in_key.clone(), raw.clone());
+        }
+        Ok(sanitized)
+    }
+
+    fn check_operation_contract_definition(
+        &self,
+        definition: OperationContractDefinition<'_>,
+        include_private_details: bool,
+    ) -> Result<CheckedWorkflow, String> {
+        let OperationContractDefinition {
+            operation_name,
+            workflow,
+            allowed_inputs,
+            declared_outputs,
+            allow_person,
+        } = definition;
+        let (_, wf, wf_path) = self
+            .workflows
+            .get_with_path_scoped(workflow, None, allow_person)
+            .map_err(|_| {
+                format!("published operation `{operation_name}` is currently unavailable")
+            })?;
+        let cfg = self.load_config_scoped(allow_person);
+        let check_ctx = self.workflows.build_check_context_for_workflow(
+            &wf,
+            Some(workflow),
+            Some(&wf_path),
+            CheckProfile::Standard,
+            allow_person,
+            cfg.run.limits.call_depth,
+        );
+        let checked = yunta_domain::check::check_workflow(wf, &cfg, &check_ctx).map_err(|_| {
+            if include_private_details {
+                format!("published operation `{operation_name}` references an invalid workflow")
+            } else {
+                format!("published operation `{operation_name}` is currently unavailable")
+            }
+        })?;
+        for out_key in declared_outputs {
+            let out_id = OutputName::parse(out_key).map_err(|_| {
+                format!(
+                    "published operation `{operation_name}` declares invalid output `{out_key}`"
+                )
+            })?;
+            if !checked.workflow.outputs.contains_key(&out_id) {
+                return Err(format!(
+                    "published operation `{operation_name}` output `{out_key}` is unavailable"
+                ));
+            }
+            if !checked.is_scalar_output(&out_id) {
+                return Err(format!(
+                    "published operation `{operation_name}` output `{out_key}` is not a safe scalar output"
+                ));
+            }
+        }
+        for in_key in allowed_inputs {
+            let in_id = yunta_domain::id::InputName::parse(in_key).map_err(|_| {
+                format!("published operation `{operation_name}` declares invalid input `{in_key}`")
+            })?;
+            let Some(decl) = checked.workflow.inputs.get(&in_id) else {
+                if in_key == "request" {
+                    continue;
+                }
+                return Err(format!(
+                    "published operation `{operation_name}` input `{in_key}` is unavailable"
+                ));
+            };
+            if matches!(decl.kind, yunta_domain::workflow::InputType::Document(_)) {
+                return Err(format!(
+                    "published operation `{operation_name}` input `{in_key}` is not a scalar input"
+                ));
+            }
+            if matches!(decl.kind, yunta_domain::workflow::InputType::Enum)
+                && decl.values.is_empty()
+            {
+                return Err(format!(
+                    "published operation `{operation_name}` input `{in_key}` is unavailable"
+                ));
+            }
+        }
+        for (wf_in_id, decl) in &checked.workflow.inputs {
+            let wf_key = wf_in_id.as_str();
+            if decl.default.is_some() && !Self::workflow_input_default_is_valid(decl) {
+                return Err(if include_private_details {
+                    format!(
+                        "published operation `{operation_name}` workflow input `{wf_key}` has an invalid default value"
+                    )
+                } else {
+                    format!("published operation `{operation_name}` is currently unavailable")
+                });
+            }
+            let exposed = allowed_inputs.iter().any(|allowed| allowed == wf_key);
+            if Self::workflow_input_requires_caller(wf_key, decl) && !exposed {
+                return Err(if include_private_details {
+                    if matches!(decl.kind, yunta_domain::workflow::InputType::Document(_)) {
+                        format!(
+                            "published operation `{operation_name}` workflow requires non-scalar input `{wf_key}`"
+                        )
+                    } else {
+                        format!(
+                            "published operation `{operation_name}` must declare required workflow input `{wf_key}`"
+                        )
+                    }
+                } else {
+                    format!("published operation `{operation_name}` is currently unavailable")
+                });
+            }
+        }
+        Ok(checked)
+    }
+
+    fn workflow_input_auto_mapped_from_request(
+        key: &str,
+        decl: &yunta_domain::workflow::WorkflowInput,
+    ) -> bool {
+        matches!(decl.kind, yunta_domain::workflow::InputType::Text)
+            && (key == "request" || decl.request == Some(true))
+    }
+
+    fn workflow_input_default_is_valid(decl: &yunta_domain::workflow::WorkflowInput) -> bool {
+        let Some(def) = &decl.default else {
+            return false;
+        };
+        if decl.required
+            && def.trim().is_empty()
+            && matches!(decl.kind, yunta_domain::workflow::InputType::Text)
+        {
+            return false;
+        }
+        yunta_domain::scheduler::input_value(decl, def).is_ok()
+    }
+
+    fn workflow_input_requires_caller(
+        key: &str,
+        decl: &yunta_domain::workflow::WorkflowInput,
+    ) -> bool {
+        if Self::workflow_input_auto_mapped_from_request(key, decl) {
+            return false;
+        }
+        if (key == "request" || decl.request == Some(true))
+            && !matches!(decl.kind, yunta_domain::workflow::InputType::Text)
+        {
+            return true;
+        }
+        decl.required && !Self::workflow_input_default_is_valid(decl)
+    }
+
+    fn check_scalar_input_value(
+        operation_name: &str,
+        key: &str,
+        decl: &yunta_domain::workflow::WorkflowInput,
+        raw: &str,
+    ) -> Result<(), String> {
+        let valid = !matches!(decl.kind, yunta_domain::workflow::InputType::Document(_))
+            && yunta_domain::scheduler::input_value(decl, raw).is_ok();
+        if !valid {
+            return Err(format!(
+                "input `{key}` does not satisfy published operation `{operation_name}` contract"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Evaluates ONLY the declared safe scalar workflow outputs for a finished run so published
+    /// operations never leak private artifacts, file paths, or undeclared workflow outputs.
+    pub fn evaluate_declared_outputs(
+        &self,
+        run_id: &RunId,
+        allowed_outputs: &[String],
+        allow_person: bool,
+    ) -> Result<BTreeMap<String, String>, ProtocolError> {
+        /// Maximum UTF-8 byte length of one scalar output exported across workspace boundaries.
+        const MAX_OPERATION_OUTPUT_BYTES: usize = 4096;
+
+        let events = self.events_for_run(run_id)?;
+        let mut state = yunta_domain::fold::RunState::default();
+        for ev in &events {
+            state = yunta_domain::fold::fold(state, ev);
+        }
+        if state.status != yunta_domain::event::RunStatus::Finished {
+            return Err(ProtocolError::invalid(
+                "operation_incomplete",
+                "published operation run has not finished",
+            ));
+        }
+        if allowed_outputs.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let wf_name = state
+            .workflow
+            .as_ref()
+            .map(yunta_domain::id::WorkflowName::as_str)
+            .ok_or_else(|| {
+                ProtocolError::invalid("operation_outputs", "missing workflow on finished run")
+            })?;
+        let (_, wf, wf_path) = self
+            .workflows
+            .get_with_path_scoped(wf_name, None, allow_person)?;
+        let cfg = self.load_config_scoped(allow_person);
+        let check_ctx = self.workflows.build_check_context_for_workflow(
+            &wf,
+            Some(wf_name),
+            Some(&wf_path),
+            CheckProfile::Standard,
+            allow_person,
+            cfg.run.limits.call_depth,
+        );
+        let checked = yunta_domain::check::check_workflow(wf, &cfg, &check_ctx).map_err(|_| {
+            ProtocolError::invalid("operation_outputs", "invalid operation workflow")
+        })?;
+        let env = yunta_domain::scheduler::value_env_from_state(&state, &checked);
+        let active_nodes = yunta_domain::scheduler::active_walk_nodes(&state, &checked);
+        let mut exported = BTreeMap::new();
+        for key in allowed_outputs {
+            let out_id = OutputName::parse(key).map_err(|_| {
+                ProtocolError::invalid("operation_outputs", "invalid declared output name")
+            })?;
+            let (_, target_ref) = checked.workflow.outputs.get(&out_id).ok_or_else(|| {
+                ProtocolError::invalid("operation_outputs", "declared output missing from workflow")
+            })?;
+            if !checked.is_scalar_output(&out_id) {
+                return Err(ProtocolError::invalid(
+                    "operation_outputs",
+                    "declared output is not a safe scalar",
+                ));
+            }
+            let trimmed = target_ref.trim().trim_end_matches('?');
+            let is_plain_ref = trimmed
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
+            let scalar = if is_plain_ref && trimmed.starts_with("nodes.") {
+                trimmed
+                    .strip_prefix("nodes.")
+                    .and_then(|rest| rest.split_once('.'))
+                    .and_then(|(nid_s, out_s)| {
+                        let nid = NodeId::parse(nid_s).ok()?;
+                        let on = OutputName::parse(out_s).ok()?;
+                        if !active_nodes.contains(&nid) {
+                            return None;
+                        }
+                        let ns = state.nodes.get(&NodePath::from_node(&nid))?;
+                        Self::json_scalar_to_string(ns.outputs.get(&on)?)
+                    })
+            } else if is_plain_ref && trimmed.starts_with("inputs.") {
+                trimmed.strip_prefix("inputs.").and_then(|in_s| {
+                    let in_id = yunta_domain::id::InputName::parse(in_s).ok()?;
+                    state
+                        .inputs
+                        .get(in_s)
+                        .or_else(|| {
+                            checked
+                                .workflow
+                                .inputs
+                                .get(&in_id)
+                                .and_then(|d| d.default.as_ref())
+                        })
+                        .cloned()
+                })
+            } else if is_plain_ref && trimmed.starts_with("gates.") {
+                trimmed.strip_prefix("gates.").and_then(|gate_s| {
+                    let gid = yunta_domain::id::GateId::parse(gate_s).ok()?;
+                    state
+                        .gates
+                        .get(&gid)
+                        .or_else(|| state.given_gates.get(&gid))
+                        .map(|opt| opt.as_str().to_string())
+                })
+            } else if let Some(ev) = env.values.get(trimmed) {
+                Self::expr_scalar_to_string(ev)
+            } else if let Ok(parsed) = yunta_domain::expr::parse_expr(trimmed) {
+                yunta_domain::expr::eval_expr(&parsed, &env)
+                    .ok()
+                    .flatten()
+                    .and_then(|ev| Self::expr_scalar_to_string(&ev))
+            } else {
+                None
+            };
+            let value = scalar.ok_or_else(|| {
+                ProtocolError::invalid(
+                    "operation_outputs",
+                    format!("published operation did not produce declared output `{key}`"),
+                )
+            })?;
+            if value.len() > MAX_OPERATION_OUTPUT_BYTES {
+                return Err(ProtocolError::invalid(
+                    "operation_outputs",
+                    format!("declared output `{key}` exceeds size limit"),
+                ));
+            }
+            exported.insert(key.clone(), value);
+        }
+        Ok(exported)
+    }
+
+    fn json_scalar_to_string(val: &serde_json::Value) -> Option<String> {
+        match val {
+            serde_json::Value::String(s) => Some(s.clone()),
+            serde_json::Value::Bool(b) => Some(b.to_string()),
+            serde_json::Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        }
+    }
+
+    fn expr_scalar_to_string(val: &yunta_domain::expr::ExprValue) -> Option<String> {
+        match val {
+            yunta_domain::expr::ExprValue::Text(s) => Some(s.clone()),
+            yunta_domain::expr::ExprValue::Bool(b) => Some(b.to_string()),
+            yunta_domain::expr::ExprValue::Int(i) => Some(i.to_string()),
+            _ => None,
+        }
     }
 
     /// Records `deployment.status` (`deployer` token), correlates with `tracked_prs`,
@@ -19417,7 +20250,7 @@ fn validate_start_gateways(
     workflows: &WorkflowStore,
     allow_person: bool,
     overrides: &BTreeMap<String, RunnerName>,
-) -> Result<(), StartGatewayRefusal> {
+) -> Result<Vec<Workflow>, StartGatewayRefusal> {
     let reachable =
         collect_reachable_workflows_for_gateways(wf, cfg, workflows, allow_person, overrides);
     let mut runners = collect_referenced_runners_for_workflows(&reachable, cfg);
@@ -19431,7 +20264,8 @@ fn validate_start_gateways(
     };
     check(&runners, false)?;
     runners.extend(overrides.values().cloned());
-    check(&runners, true)
+    check(&runners, true)?;
+    Ok(reachable)
 }
 
 /// Whether the provider names `a` and `b` are one provider under `cfg`: equal, or a bare CLI
@@ -20483,6 +21317,31 @@ nodes:
 
         let verified = engine.verify_run(&run.id).unwrap();
         assert!(verified.ok, "receipt must verify cleanly");
+        let target = finished.target.as_ref().unwrap();
+        assert_eq!(target.writable_paths, ["**"]);
+        assert_eq!(target.changed_paths, ["README.md"]);
+        let mut receipt = verified.receipt.unwrap();
+        assert_eq!(receipt.target.as_ref(), Some(target));
+        receipt.target = None;
+        let tampered = engine
+            .blobs
+            .put(
+                &serde_json::to_vec(&receipt).unwrap(),
+                DEFAULT_MAX_OBJECT_BYTES,
+            )
+            .unwrap();
+        let mut history = engine.events_for_run(&run.id).unwrap();
+        for event in &mut history {
+            if let EventBody::RunFinished { receipt, .. } = &mut event.body {
+                *receipt = tampered.clone();
+            }
+        }
+        let invalid = verify_run_receipt(&run.id, &history, engine.blobs.as_ref());
+        assert!(!invalid.ok);
+        assert!(invalid
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("receipt target")));
 
         // An unreadable workflow after a restart cannot stand in for an empty one.
         let sha = git.rev_parse(&proj, "HEAD").unwrap();
@@ -20578,6 +21437,428 @@ nodes:
         )
         .unwrap();
         (tmp, engine, forge)
+    }
+
+    /// Two unconnected repositories can share the same directory name.
+    /// Reached by: `crates/domain/src/id.rs`
+    #[tokio::test]
+    async fn same_named_local_repositories_keep_distinct_run_identities() {
+        let source = r#"version: 1
+nodes:
+  review: {kind: gate, ask: always, options: [{id: ok, label: Continue}]}
+"#;
+        let mut projects = BTreeSet::new();
+        for _ in 0..2 {
+            let (_temp, engine, run) = open_approval_case(source).await;
+            let events = engine.events_for_run(&run.id).unwrap();
+            let EventBody::RunCreated { project, .. } = &events.first().unwrap().body else {
+                panic!("missing run origin");
+            };
+            assert!(
+                projects.insert(project.clone()),
+                "unrelated projects share {project}"
+            );
+        }
+    }
+
+    /// A repository URL belongs to Git. Views and replay use the destination at launch.
+    /// Reached by: `crates/domain/src/config.rs`, `crates/engine/src/target.rs`, `crates/engine/src/projection.rs`
+    #[tokio::test]
+    async fn run_target_matches_preflight_ingestion_and_replay_after_a_remote_change() {
+        use yunta_domain::ingestion::{
+            WorkItemEnvelope, WorkItemPayload, WorkItemPriority, WorkItemSource, WorkItemTarget,
+        };
+        let (_temp, engine, _) = open_test_engine();
+        let engine = Arc::new(engine);
+        let git = engine.workspace().git();
+        let root = engine.project_root();
+        git.run(
+            root,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://alice:secret@example.test/acme/api.git?signature=private",
+            ],
+        )
+        .unwrap();
+        std::fs::write(
+            root.join(".yunta/config.yaml"),
+            "version: 1\nworkspace: {test_paths: [\"tests/**\"]}\n",
+        )
+        .unwrap();
+        engine
+            .workflows()
+            .save(
+                "ship",
+                &WorkflowPlace::Project,
+                r#"version: 1
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  review: {kind: gate, ask: always, options: [{id: ok, label: Continue}]}
+  edit: {kind: command, after: [review], permissions: edit, scope: test_paths, script: "true"}
+"#,
+                &ExpectedRevision::Absent,
+            )
+            .unwrap();
+        let request = RunRequest {
+            workflow: "ship".into(),
+            workspace: Some("payments".into()),
+            work_item: Some("API-42".into()),
+            ..Default::default()
+        };
+        let target = engine.preflight(&request).unwrap().target.unwrap();
+        assert_eq!(target.repository.as_deref(), Some("acme/api"));
+        assert_eq!(target.project_id, "default");
+        assert_eq!(target.workspace.as_deref(), Some("payments"));
+        assert_eq!(target.work_item.as_deref(), Some("API-42"));
+        assert_eq!(target.writable_paths, ["tests/**"]);
+        assert!(target.changed_paths.is_empty());
+        let actor = Actor::person("alice", Surface::Cli);
+        let run = engine.start_run(&request, actor.clone()).await.unwrap();
+        assert_eq!(run.target.as_ref(), Some(&target));
+        let logged = serde_json::to_string(&engine.events_for_run(&run.id).unwrap()).unwrap();
+        assert!(!logged.contains("alice:secret") && !logged.contains("signature=private"));
+        git.run(
+            root,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "git@example.test:acme/api.git",
+            ],
+        )
+        .unwrap();
+        let params = IngestionSubmitParams {
+            envelope: WorkItemEnvelope {
+                source: WorkItemSource::Slack,
+                external_id: "thread-42".into(),
+                fingerprint: "slack:thread-42".into(),
+                idempotency_key: "slack-42".into(),
+                target: WorkItemTarget {
+                    project_id: "default".into(),
+                    workflow: request.workflow.clone(),
+                    workspace: request.workspace.clone(),
+                    work_item: request.work_item.clone(),
+                    priority: WorkItemPriority::Normal,
+                },
+                trigger_actor: Default::default(),
+                content_trust: ContentTrust::Internal,
+                payload: WorkItemPayload {
+                    title: "Review".into(),
+                    ..Default::default()
+                },
+                callback: None,
+            },
+            cooldown_ms: None,
+        };
+        let result = engine.ingest_work_item(&params, None, actor).await.unwrap();
+        let ingested = engine.get_run(&result.run_id.unwrap()).unwrap();
+        assert_eq!(ingested.target.as_ref(), Some(&target));
+        git.run(root, &["remote", "set-url", "origin", "/Users/private"])
+            .unwrap();
+        let local = engine.preflight(&request).unwrap().target.unwrap();
+        assert!(local.repository.is_none());
+        assert!(!serde_json::to_string(&local).unwrap().contains("/Users/"));
+        assert_ne!(local.repository_id, target.repository_id);
+        assert_eq!(
+            engine.get_run(&run.id).unwrap().target,
+            Some(target.clone())
+        );
+
+        git.run(root, &["remote", "remove", "origin"]).unwrap();
+        let removed = engine.preflight(&request).unwrap().target.unwrap();
+        assert!(removed.repository.is_none());
+        assert_eq!(removed.repository_id, local.repository_id);
+        assert_eq!(
+            engine.get_run(&run.id).unwrap().target,
+            Some(target.clone())
+        );
+
+        // Exercise live `.git/remotes/<name>` edits and deletion when the local Git binary supports it.
+        let remotes_dir = root.join(".git/remotes");
+        std::fs::create_dir_all(&remotes_dir).unwrap();
+        let remote_file = remotes_dir.join("origin");
+        std::fs::write(&remote_file, "URL: https://example.test/acme/before.git\n").unwrap();
+        if git
+            .run(root, &["remote", "get-url", "--", "origin"])
+            .is_ok_and(|out| out.stdout.trim() == "https://example.test/acme/before.git")
+        {
+            let before = engine.preflight(&request).unwrap().target.unwrap();
+            assert_eq!(before.repository.as_deref(), Some("acme/before"));
+            assert_ne!(before.repository_id, local.repository_id);
+            let before_run = engine
+                .start_run(&request, Actor::person("alice", Surface::Cli))
+                .await
+                .unwrap();
+            assert_eq!(before_run.target.as_ref(), Some(&before));
+
+            std::fs::write(&remote_file, "URL: https://example.test/acme/after.git\n").unwrap();
+            let after = engine.preflight(&request).unwrap().target.unwrap();
+            assert_eq!(after.repository.as_deref(), Some("acme/after"));
+            assert_ne!(after.repository_id, before.repository_id);
+            assert_eq!(
+                engine.get_run(&before_run.id).unwrap().target,
+                Some(before.clone())
+            );
+
+            std::fs::remove_file(&remote_file).unwrap();
+            let deleted = engine.preflight(&request).unwrap().target.unwrap();
+            assert!(deleted.repository.is_none());
+            assert_eq!(deleted.repository_id, local.repository_id);
+            assert_eq!(engine.get_run(&before_run.id).unwrap().target, Some(before));
+            assert_eq!(engine.get_run(&run.id).unwrap().target, Some(target));
+        }
+    }
+
+    /// Project aliases keep separate spend attribution while sharing one stable repository
+    /// identity, and preflight/replay/receipt preserve read context, protected scope, and
+    /// delivery conditions even after remote or alias changes.
+    /// Reached by: `crates/engine/src/target.rs`, `crates/engine/src/projection.rs`, `crates/domain/src/fold.rs`
+    #[tokio::test]
+    async fn run_target_captures_read_context_protected_scope_delivery_conditions_and_alias_stability(
+    ) {
+        let (_temp, engine, _) = open_test_engine();
+        let git = engine.workspace().git();
+        let root = engine.project_root();
+        git.run(
+            root,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://alice:secret-tok@example.test/acme/ledger.git?sig=hidden",
+            ],
+        )
+        .unwrap();
+        std::fs::write(
+            root.join(".yunta/config.yaml"),
+            r#"version: 1
+commands:
+  check:
+    cmd: "true"
+guards: [check]
+judges: ["tests/judges/**"]
+permissions:
+  read:
+    mode: allowlist
+  paths:
+    deny: ["secrets/**"]
+"#,
+        )
+        .unwrap();
+        engine
+            .workflows()
+            .save(
+                "release",
+                &WorkflowPlace::Project,
+                r#"version: 1
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  verify:
+    kind: command
+    invariant: true
+    run: check
+  review:
+    kind: gate
+    ask: always
+    options: [{ id: ok, label: Approve }]
+  edit:
+    kind: command
+    after: [review]
+    permissions: edit
+    scope: ["src/**"]
+    context:
+      - { file: "docs/arch.md", optional: true }
+      - { files: "specs/*.md", optional: true }
+    script: "true"
+  pr:
+    kind: pull_request
+    after: [edit]
+    draft: true
+    base: main
+"#,
+                &ExpectedRevision::Absent,
+            )
+            .unwrap();
+
+        let payments_req = RunRequest {
+            project: Some("payments".into()),
+            workflow: "release".into(),
+            workspace: Some("finance".into()),
+            work_item: Some("FIN-7".into()),
+            ..Default::default()
+        };
+        let preflight_target = engine.preflight(&payments_req).unwrap().target.unwrap();
+        assert_eq!(preflight_target.project_id, "payments");
+        assert_eq!(preflight_target.repository.as_deref(), Some("acme/ledger"));
+        assert_eq!(
+            preflight_target.read_mode,
+            Some(yunta_domain::config::ReadMode::Allowlist)
+        );
+        assert_eq!(preflight_target.read_paths, ["docs/arch.md", "specs/*.md"]);
+        assert_eq!(preflight_target.writable_paths, ["src/**"]);
+        assert!(!preflight_target.dynamic_scope);
+        for expected in [
+            ".git",
+            ".yunta",
+            "AGENTS.md",
+            "CLAUDE.md",
+            "secrets/**",
+            "tests/judges/**",
+        ] {
+            assert!(
+                preflight_target
+                    .protected_paths
+                    .iter()
+                    .any(|p| p == expected),
+                "missing protected pattern `{expected}` in {:?}",
+                preflight_target.protected_paths
+            );
+        }
+        assert_eq!(
+            preflight_target.delivery_conditions,
+            [
+                "guard:check",
+                "invariant:verify",
+                "gate:review (always)",
+                "pull_request (draft -> main)",
+            ]
+        );
+
+        let actor = Actor::person("alice", Surface::Cli);
+        let payments_run = engine
+            .start_run_for_project(&payments_req, Some("payments"), actor.clone())
+            .await
+            .unwrap();
+        assert_eq!(payments_run.target.as_ref(), Some(&preflight_target));
+        let payments_events = engine.events_for_run(&payments_run.id).unwrap();
+        let payments_json = serde_json::to_string(&payments_events).unwrap();
+        assert!(!payments_json.contains("secret-tok") && !payments_json.contains("sig=hidden"));
+        let EventBody::RunCreated {
+            project: payments_repo_id,
+            spend_project: payments_spend,
+            ..
+        } = &payments_events[0].body
+        else {
+            panic!("expected RunCreated");
+        };
+        assert_eq!(payments_repo_id, &preflight_target.repository_id);
+        assert_eq!(payments_spend.as_deref(), Some("payments"));
+
+        // Switching remote protocol and project alias keeps the same repository_id while
+        // separating project_id and spend_project.
+        git.run(
+            root,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "git@example.test:acme/ledger.git",
+            ],
+        )
+        .unwrap();
+        let billing_req = RunRequest {
+            project: Some("billing".into()),
+            workflow: "release".into(),
+            workspace: Some("finance".into()),
+            work_item: Some("FIN-8".into()),
+            ..Default::default()
+        };
+        let billing_run = engine
+            .start_run_for_project(&billing_req, Some("billing"), actor)
+            .await
+            .unwrap();
+        let billing_target = billing_run.target.as_ref().unwrap();
+        assert_eq!(billing_target.project_id, "billing");
+        assert_eq!(billing_target.repository_id, preflight_target.repository_id);
+        assert_eq!(billing_target.repository.as_deref(), Some("acme/ledger"));
+        let billing_events = engine.events_for_run(&billing_run.id).unwrap();
+        let EventBody::RunCreated {
+            spend_project: billing_spend,
+            ..
+        } = &billing_events[0].body
+        else {
+            panic!("expected RunCreated");
+        };
+        assert_eq!(billing_spend.as_deref(), Some("billing"));
+
+        git.run(
+            root,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "https://example.test/acme/other.git",
+            ],
+        )
+        .unwrap();
+        let moved = engine.preflight(&billing_req).unwrap().target.unwrap();
+        assert_eq!(moved.repository.as_deref(), Some("acme/other"));
+        assert_ne!(moved.repository_id, preflight_target.repository_id);
+        assert_eq!(
+            engine.get_run(&payments_run.id).unwrap().target.as_ref(),
+            Some(&preflight_target)
+        );
+    }
+
+    /// A rejected write against a protected path records observed and rejected paths without
+    /// delivering any commit, keeping attempted edits distinct from delivered changes.
+    /// Reached by: `crates/domain/src/fold.rs`, `crates/engine/src/target.rs`, `crates/engine/src/projection.rs`
+    #[tokio::test]
+    async fn protected_scope_rejection_distinguishes_observed_attempts_from_delivered_changes() {
+        let (_temp, engine, _) = open_test_engine();
+        let root = engine.project_root();
+        std::fs::write(
+            root.join(".yunta/config.yaml"),
+            r#"version: 1
+permissions:
+  paths:
+    deny: ["secrets/**"]
+"#,
+        )
+        .unwrap();
+        engine
+            .workflows()
+            .save(
+                "touch-protected",
+                &WorkflowPlace::Project,
+                r#"version: 1
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  edit:
+    kind: command
+    permissions: edit
+    scope: ["**"]
+    script: "mkdir -p secrets && echo leaked > secrets/prod.env"
+"#,
+                &ExpectedRevision::Absent,
+            )
+            .unwrap();
+
+        let request = RunRequest {
+            workflow: "touch-protected".into(),
+            ..Default::default()
+        };
+        let run = engine
+            .start_run(&request, Actor::person("alice", Surface::Cli))
+            .await
+            .unwrap();
+        assert_ne!(
+            run.outcome,
+            Some(yunta_domain::event::RunOutcome::Delivered)
+        );
+        assert_eq!(run.head_commit, run.base_sha);
+        let target = run.target.as_ref().expect("run target");
+        assert!(target.protected_paths.iter().any(|p| p == "secrets/**"));
+        assert!(target.changed_paths.iter().any(|p| p == "secrets/prod.env"));
+        assert!(target
+            .rejected_paths
+            .iter()
+            .any(|p| p == "secrets/prod.env"));
     }
 
     async fn open_approval_case(source: &str) -> (TempDir, Engine, yunta_protocol::views::RunView) {
@@ -21889,6 +23170,8 @@ nodes:
                 fingerprint: format!("fp-{key}"),
                 idempotency_key: key.to_string(),
                 target: WorkItemTarget {
+                    workspace: None,
+                    work_item: None,
                     project_id: "default".into(),
                     workflow: "cached".into(),
                     priority: WorkItemPriority::Normal,
@@ -22101,5 +23384,114 @@ nodes:
 
         let handle_clean = engine.runtime_handle().active_redactor().redact(sample);
         assert_eq!(handle_clean, clean);
+    }
+
+    /// Two concurrent admissions sharing one reserved run id serialize on that id:
+    /// the second waits while the first evaluates its launch report, then gets back
+    /// the committed run without evaluating its own report or hitting `limits.parallel_runs`.
+    /// Reached by: `crates/server/src/dispatch/work.rs`, `crates/server/src/dispatch.rs`
+    #[tokio::test]
+    async fn concurrent_reserved_run_admissions_serialize_and_skip_second_launch_report() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::task::{Context, Poll, Waker};
+
+        let (_tmp, engine, _) = open_test_engine();
+        std::fs::write(
+            engine.project_root().join(".yunta/config.yaml"),
+            "version: 1\nlimits:\n  parallel_runs: 1\n",
+        )
+        .unwrap();
+        engine
+            .workflows()
+            .save(
+                "noop",
+                &WorkflowPlace::Project,
+                "version: 1\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  step:\n    kind: command\n    script: \"true\"\n",
+                &ExpectedRevision::Absent,
+            )
+            .unwrap();
+
+        let reserved = engine.allocate_run_id();
+        let req = RunRequest {
+            workflow: "noop".into(),
+            request: Some("reserved workspace start".into()),
+            ..Default::default()
+        };
+        let actor = Actor::person("alice", Surface::Cli);
+
+        let first_entered = Arc::new(AtomicBool::new(false));
+        let first_entered_flag = Arc::clone(&first_entered);
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<Result<(), ProtocolError>>();
+
+        let second_checked = Arc::new(AtomicBool::new(false));
+        let second_checked_flag = Arc::clone(&second_checked);
+
+        let first = engine.admit_run_for_project_scoped(
+            &req,
+            Some("default"),
+            actor.clone(),
+            true,
+            Some(reserved.clone()),
+            async move {
+                first_entered_flag.store(true, Ordering::SeqCst);
+                release_rx.await.unwrap()
+            },
+        );
+        let second = engine.admit_run_for_project_scoped(
+            &req,
+            Some("default"),
+            actor.clone(),
+            true,
+            Some(reserved.clone()),
+            async move {
+                second_checked_flag.store(true, Ordering::SeqCst);
+                Err(ProtocolError::refused(
+                    "launch_report_conflict",
+                    "conflicting launch report must not run for an already-started reserved run",
+                ))
+            },
+        );
+        tokio::pin!(first);
+        tokio::pin!(second);
+
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(first.as_mut().poll(&mut cx), Poll::Pending));
+        assert!(first_entered.load(Ordering::SeqCst));
+
+        assert!(matches!(second.as_mut().poll(&mut cx), Poll::Pending));
+        assert!(!second_checked.load(Ordering::SeqCst));
+
+        release_tx.send(Ok(())).unwrap();
+        let first_admission = first.await.unwrap();
+        assert!(matches!(first_admission, Admission::Created(ref id) if id == &reserved));
+
+        let second_admission = second.await.unwrap();
+        assert!(matches!(
+            second_admission,
+            Admission::AlreadyStarted(ref run) if run.id == reserved
+        ));
+        assert!(!second_checked.load(Ordering::SeqCst));
+        assert_eq!(engine.list_runs().unwrap().len(), 1);
+
+        let ordinary_req = RunRequest {
+            workflow: "noop".into(),
+            idempotency_key: Some(reserved.as_str().to_string()),
+            ..Default::default()
+        };
+        let err = engine
+            .admit_run_for_project_scoped(
+                &ordinary_req,
+                Some("default"),
+                actor,
+                true,
+                None,
+                std::future::ready(Err(ProtocolError::refused(
+                    "ordinary_key_checked",
+                    "reserved admission must not populate ordinary idempotency keys",
+                ))),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.rule.as_deref(), Some("ordinary_key_checked"));
     }
 }

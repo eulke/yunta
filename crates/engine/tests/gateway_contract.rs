@@ -152,6 +152,8 @@ runners:
     let preflight = engine
         .preflight_for_caller_with_mode(
             &RunRequest {
+                workspace: None,
+                work_item: None,
                 workflow: "demo".into(),
                 request: None,
                 inputs: BTreeMap::new(),
@@ -226,6 +228,8 @@ runners:
     let preflight = engine
         .preflight_for_caller_with_mode(
             &RunRequest {
+                workspace: None,
+                work_item: None,
                 workflow: "demo".into(),
                 request: None,
                 inputs: BTreeMap::new(),
@@ -301,6 +305,8 @@ nodes:
     let run = engine
         .start_run(
             &RunRequest {
+                workspace: None,
+                work_item: None,
                 workflow: "demo".into(),
                 request: None,
                 inputs: BTreeMap::new(),
@@ -593,6 +599,7 @@ async fn resume_run_validates_gateways_even_without_runner_override_or_org_polic
             at: Timestamp::from_millis(1_760_000_000_000),
             actor: yunta_domain::event::Actor::engine(),
             body: yunta_domain::event::EventBody::RunCreated {
+                target: None,
                 project: yunta_domain::id::ProjectId::example(),
                 workflow: yunta_domain::id::WorkflowName::parse("smoke").unwrap(),
                 workflow_digest: yunta_domain::id::Digest::of_bytes(b"smoke"),

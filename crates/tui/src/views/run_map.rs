@@ -12,7 +12,7 @@ use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 use surco_tokens::Tone;
 use yunta_protocol::views::RunView;
-use yunta_render::views::{node_status_tone, run_status_label, run_status_tone};
+use yunta_render::views::{node_status_tone, run_status_label, run_status_tone, run_target_label};
 
 use crate::geometry::{hard_wrap_tokens, pad_to_width, truncate_to_width};
 use crate::state::{RunDetailTab, RunWords, TuiApp};
@@ -56,9 +56,9 @@ fn message_rows(app: &TuiApp, area: Rect) -> (Vec<String>, Tone) {
     (rows, tone)
 }
 
-/// The run header's height: title and tabs, then the message rows.
-fn header_height(message: &[String]) -> u16 {
-    2 + u16::try_from(message.len()).unwrap_or(0)
+/// The run header's height: title, optional target, tabs, then the message rows.
+fn header_height(has_target: bool, message: &[String]) -> u16 {
+    2 + u16::from(has_target) + u16::try_from(message.len()).unwrap_or(0)
 }
 
 /// Renders the `RunDetail` / `RunMap` screen with DAG, Voice, Receipt, and Events tabs.
@@ -68,11 +68,12 @@ pub(crate) fn render_run_map(
     app: &mut TuiApp,
     theme: &TuiTheme,
 ) {
+    let has_target = app.active_run.as_ref().is_some_and(|r| r.target.is_some());
     let message = message_rows(app, area);
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(header_height(&message.0)),
+            Constraint::Length(header_height(has_target, &message.0)),
             Constraint::Min(5),
             Constraint::Length(1),
         ])
@@ -123,11 +124,12 @@ pub(crate) fn render_live_session(
     app: &mut TuiApp,
     theme: &TuiTheme,
 ) {
+    let has_target = app.active_run.as_ref().is_some_and(|r| r.target.is_some());
     let message = message_rows(app, area);
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(header_height(&message.0)),
+            Constraint::Length(header_height(has_target, &message.0)),
             Constraint::Min(5),
             Constraint::Length(1),
         ])
@@ -169,6 +171,7 @@ fn render_run_header(
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(1),
+            Constraint::Length(u16::from(run.target.is_some())),
             Constraint::Length(1),
             Constraint::Min(0),
         ])
@@ -216,16 +219,24 @@ fn render_run_header(
             r0,
         );
     }
-    if let Some(&r1) = rows.get(1) {
-        frame.render_widget(Paragraph::new(tab_line).style(theme.canvas()), r1);
+    if let (Some(target), Some(&row)) = (&run.target, rows.get(1)) {
+        let label = run_target_label(target);
+        frame.render_widget(
+            Paragraph::new(truncate_to_width(&label, w, theme.ellipsis()))
+                .style(theme.tone(Tone::Accent)),
+            row,
+        );
+    }
+    if let Some(&row) = rows.get(2) {
+        frame.render_widget(Paragraph::new(tab_line).style(theme.canvas()), row);
     }
     let (words, tone) = message;
-    if let Some(&r2) = rows.get(2) {
+    if let Some(&r3) = rows.get(3) {
         let lines: Vec<Line<'_>> = words
             .iter()
             .map(|row| Line::from(Span::styled(row.clone(), theme.tone(*tone))))
             .collect();
-        frame.render_widget(Paragraph::new(lines).style(theme.canvas()), r2);
+        frame.render_widget(Paragraph::new(lines).style(theme.canvas()), r3);
     }
 }
 
@@ -495,6 +506,40 @@ fn render_receipt_tab(
     let inner_w = usize::from(area.width.saturating_sub(2)).max(1);
     let inner_h = usize::from(area.height.saturating_sub(2)).max(1);
     let mut lines: Vec<Line<'static>> = Vec::new();
+    if let Some(target) = &run.target {
+        lines.extend(super::target_lines(target, inner_w, theme));
+        let delivered = run.outcome == Some(yunta_domain::event::RunOutcome::Delivered)
+            || app
+                .active_receipt
+                .as_ref()
+                .is_some_and(|(rid, receipt)| rid == &run.id && receipt.delivered_commit.is_some());
+        if !target.changed_paths.is_empty() {
+            let heading = if delivered {
+                "Audited changes (observed, not guaranteed delivered)"
+            } else {
+                "Audited changes (observed, not delivered)"
+            };
+            for chunk in hard_wrap_tokens(heading, inner_w) {
+                lines.push(Line::from(Span::styled(chunk, theme.primary())));
+            }
+            for path in &target.changed_paths {
+                for chunk in hard_wrap_tokens(path, inner_w) {
+                    lines.push(Line::from(Span::styled(chunk, theme.body())));
+                }
+            }
+        }
+        if !target.rejected_paths.is_empty() {
+            for chunk in hard_wrap_tokens("Rejected attempts (out of scope or protected)", inner_w)
+            {
+                lines.push(Line::from(Span::styled(chunk, theme.tone(Tone::Warning))));
+            }
+            for path in &target.rejected_paths {
+                for chunk in hard_wrap_tokens(path, inner_w) {
+                    lines.push(Line::from(Span::styled(chunk, theme.tone(Tone::Warning))));
+                }
+            }
+        }
+    }
     match &app.active_receipt {
         Some((rid, receipt)) if rid == &run.id => {
             lines.push(Line::from(Span::styled(

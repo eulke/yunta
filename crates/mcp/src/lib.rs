@@ -1746,6 +1746,7 @@ mod tests {
         ] {
             let report = PreflightReport {
                 mode: PreflightMode::Launch,
+                target: None,
                 workflow: "fix".into(),
                 base_sha: String::new(),
                 warnings: Vec::new(),
@@ -1772,6 +1773,7 @@ mod tests {
     #[test]
     fn decision_resolve_renders_what_it_applied_and_the_run_as_markdown() {
         let run = yunta_protocol::views::RunView {
+            target: None,
             id: yunta_domain::id::RunId::example(),
             revision: 3,
             workflow: "fragua".into(),

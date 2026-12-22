@@ -44,6 +44,7 @@ use crate::syntax::{
 };
 use crate::theme::{mono_font_family, DesktopTheme};
 use crate::views::confirmation::ConfirmationSheet;
+use crate::views::render_operation_inputs_card;
 use crate::views::text_input::{TextInput, TextInputEvent};
 use crate::workspace::{
     short_decision_id, DecisionWords, DesktopStore, DiffViewMode, OperationalState, PlanPlace,
@@ -64,6 +65,9 @@ const REVIEW_FOOT_STRIP_PX: f32 = 34.0;
 
 /// Line-number gutter width in logical pixels for unified diff rows (`42px`).
 const DIFF_GUTTER_PX: f32 = 42.0;
+
+/// Maximum scrollable height in logical pixels for read-only operation inputs on a decision (`240px`).
+const DECISION_OPERATION_INPUTS_MAX_HEIGHT_PX: f32 = 240.0;
 
 /// Exact task/path prefix matcher pairing findings to plan tasks without naive substring collisions.
 #[must_use]
@@ -874,6 +878,7 @@ impl Render for PlanReviewView {
             let place = *place;
             let is_active = place == self.active_place;
             let badge_count = match place {
+                PlanPlace::Summary => dec.operation_inputs.len(),
                 PlanPlace::Tasks => dec.plan.as_ref().map_or(0, |p| p.tasks.len()),
                 PlanPlace::Diff => diff_file_names.len(),
                 PlanPlace::Proof => dec.base_criteria.len() + dec.proof_files.len(),
@@ -2323,6 +2328,17 @@ fn render_summary_place(
                     rec.by, rec.option, rec.reason
                 ))),
         );
+    }
+
+    if let Some(op_inputs_card) = render_operation_inputs_card(
+        &format!("dec-summary-op-inputs-{}", dec.id),
+        "OPERATION INPUTS",
+        Some("Authoritative external operation inputs awaiting approval."),
+        &dec.operation_inputs,
+        DECISION_OPERATION_INPUTS_MAX_HEIGHT_PX,
+        theme,
+    ) {
+        col = col.child(op_inputs_card);
     }
 
     if let Some(ref plan) = dec.plan {

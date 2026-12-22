@@ -112,9 +112,16 @@ pub(crate) fn render_today(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, 
             }
             let cursor = if is_sel { theme.cursor_glyph() } else { " " };
             let row = format!(
-                "{cursor} {}  {}  {}",
+                "{cursor} {}  {}{}  {}",
                 run.id.short_id(),
                 run.workflow,
+                run.target
+                    .as_ref()
+                    .map(|t| match &t.workspace {
+                        Some(ws) => format!("  {ws}/{}", t.project_id),
+                        None => format!("  {}", t.project_id),
+                    })
+                    .unwrap_or_default(),
                 run.request.as_deref().unwrap_or("waiting at gate")
             );
             let style = if is_sel {
@@ -143,9 +150,16 @@ pub(crate) fn render_today(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, 
             }
             let cursor = if is_sel { theme.cursor_glyph() } else { " " };
             let row = format!(
-                "{cursor} {}  {}  {}",
+                "{cursor} {}  {}{}  {}",
                 run.id.short_id(),
                 run.workflow,
+                run.target
+                    .as_ref()
+                    .map(|t| match &t.workspace {
+                        Some(ws) => format!("  {ws}/{}", t.project_id),
+                        None => format!("  {}", t.project_id),
+                    })
+                    .unwrap_or_default(),
                 run.request.as_deref().unwrap_or("running")
             );
             let style = if is_sel {
@@ -362,7 +376,13 @@ fn render_runs_list_pane(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme:
             } else {
                 " "
             };
-            let row_text = if inner_w >= 40 {
+            let row_text = if let Some(target) = &run.target {
+                let dest = match &target.workspace {
+                    Some(ws) => format!("{ws}/{}", target.project_id),
+                    None => target.project_id.clone(),
+                };
+                format!("{cursor} {}  {}  {dest}", run.id.short_id(), run.workflow)
+            } else if inner_w >= 40 {
                 format!(
                     "{cursor} {}  {:13}  rev {}",
                     run.id.short_id(),
@@ -424,6 +444,34 @@ fn render_run_preview_pane(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, them
         theme.primary(),
     )));
 
+    if let Some(target) = &run.target {
+        lines.extend(super::target_lines(target, inner_w, theme));
+        if !target.changed_paths.is_empty() || !target.rejected_paths.is_empty() {
+            let delivered = run.outcome == Some(yunta_domain::event::RunOutcome::Delivered);
+            let mut summary = format!(
+                "Audited paths ({}): {}",
+                if delivered {
+                    "observed"
+                } else {
+                    "not delivered"
+                },
+                target.changed_paths.len()
+            );
+            if !target.rejected_paths.is_empty() {
+                summary.push_str(&format!(", {} rejected", target.rejected_paths.len()));
+            }
+            for wrapped in hard_wrap_tokens(&summary, inner_w) {
+                lines.push(Line::from(Span::styled(
+                    wrapped,
+                    if target.rejected_paths.is_empty() {
+                        theme.muted()
+                    } else {
+                        theme.tone(Tone::Warning)
+                    },
+                )));
+            }
+        }
+    }
     if let Some(req) = &run.request {
         for wrapped in hard_wrap_tokens(req, inner_w) {
             lines.push(Line::from(Span::styled(wrapped, theme.body())));

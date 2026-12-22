@@ -8,7 +8,7 @@ use crate::migrations::PROJECTION_VERSION;
 use crate::traits::StoreError;
 
 /// Current PostgreSQL schema version supported by this build.
-pub const POSTGRES_SCHEMA_VERSION: u32 = 6;
+pub const POSTGRES_SCHEMA_VERSION: u32 = 7;
 
 /// Advisory lock key serializing concurrent startup schema migrations across Control Plane pods.
 pub(crate) const POSTGRES_MIGRATION_LOCK_KEY: i64 = 0x5955_4E54_415F_4D47;
@@ -585,6 +585,7 @@ const POSTGRES_MIGRATIONS: &[(u32, &str)] = &[
     (4, POSTGRES_MIGRATION_4_SQL),
     (5, POSTGRES_MIGRATION_5_SQL),
     (6, POSTGRES_MIGRATION_6_SQL),
+    (7, crate::migrations::WORKSPACE_EVENTS_SQL),
 ];
 
 /// Validates that `schema` is a safe unquoted PostgreSQL identifier (`[a-zA-Z_][a-zA-Z0-9_]*`).
@@ -1022,6 +1023,10 @@ mod tests {
             (
                 6u32,
                 "99434cf20a1c9871cbc67d9a2a3a5dbc9a678e367af4bb8550743ae3ca944d0d",
+            ),
+            (
+                7u32,
+                "668d719194f81f67ed317403eeed9a6a61d1657829a4e8ffea663fb9f228a7c1",
             ),
         ];
         assert_eq!(POSTGRES_MIGRATIONS.len(), expected.len());

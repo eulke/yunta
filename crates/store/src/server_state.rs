@@ -368,7 +368,52 @@ fn run_integrity_check(conn: &Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
+pub(crate) const WORKSPACE_HEAD: &str = "SELECT revision, body FROM workspace_events
+    WHERE stream = $1 ORDER BY revision DESC LIMIT 1";
+
+pub(crate) const WORKSPACE_ITEMS: &str = "SELECT body FROM workspace_events JOIN (
+    SELECT stream, MAX(revision) AS revision FROM workspace_events
+    WHERE stream LIKE 'item:%' GROUP BY stream
+) AS heads USING (stream, revision) ORDER BY stream";
+
+pub(crate) const APPEND_WORKSPACE_EVENT: &str =
+    "INSERT INTO workspace_events (stream, revision, body)
+    SELECT $1, $2, $3 WHERE $2 = (
+        SELECT COALESCE(MAX(revision), 0) + 1 FROM workspace_events WHERE stream = $1
+    ) ON CONFLICT (stream, revision) DO NOTHING";
+
 impl SqliteStore {
+    pub fn workspace_head(&self, stream: &str) -> Result<Option<(i64, String)>, StoreError> {
+        let conn = self.lock_reader()?;
+        let row = conn
+            .prepare_cached(WORKSPACE_HEAD)?
+            .query_row([stream], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn workspace_items(&self) -> Result<Vec<String>, StoreError> {
+        let conn = self.lock_reader()?;
+        let mut stmt = conn.prepare_cached(WORKSPACE_ITEMS)?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        let out = rows.collect::<Result<_, _>>()?;
+        Ok(out)
+    }
+
+    pub fn append_workspace_event(
+        &self,
+        stream: &str,
+        revision: i64,
+        body: &str,
+    ) -> Result<bool, StoreError> {
+        let conn = self.lock()?;
+        let inserted = conn
+            .prepare_cached(APPEND_WORKSPACE_EVENT)?
+            .execute(rusqlite::params![stream, revision, body])?
+            == 1;
+        Ok(inserted)
+    }
+
     /// Runs `PRAGMA integrity_check` on the live SQLite connection.
     pub fn verify_integrity(&self) -> Result<(), StoreError> {
         let conn = self.lock()?;
