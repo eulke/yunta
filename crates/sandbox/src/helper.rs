@@ -332,9 +332,19 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::UnixListener;
 
-    /// Serializes the two loopback-port tests so an ephemeral bind cannot claim
-    /// the probed fixed port before `run_sandbox_helper` binds it.
-    static LOOPBACK_PORT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    /// Takes the lock the two loopback-port tests share, so the ephemeral bind of
+    /// one cannot claim the fixed port the other probed before
+    /// `run_sandbox_helper` binds it. The lock lasts until the returned file drops.
+    ///
+    /// A kernel lock on this test binary's own file. Not a lock in memory, which
+    /// holds nothing between two processes. These tests run as threads of one
+    /// process under `cargo test` and in a process each under nextest, and the
+    /// kernel's lock holds in both.
+    fn acquire_loopback_port_lock() -> std::io::Result<std::fs::File> {
+        let held = std::fs::File::open(std::env::current_exe()?)?;
+        held.lock()?;
+        Ok(held)
+    }
 
     /// Probes a free `127.0.0.1` TCP port inside a short-lived child process so
     /// the probe socket never lives in the test runner's descriptor table, where
@@ -370,7 +380,7 @@ mod tests {
 
     #[tokio::test]
     async fn env_endpoint_bridge_exposes_loopback_port_and_forwards_to_unix_socket() {
-        let _port_guard = LOOPBACK_PORT_LOCK.lock().await;
+        let _port_guard = acquire_loopback_port_lock().unwrap();
         let tmp = TempDir::new().unwrap();
         let sock_path = tmp.path().join("db.sock");
         let listener = UnixListener::bind(&sock_path).unwrap();
@@ -405,7 +415,7 @@ assert s.recv(2) == b"OK"
 
     #[tokio::test]
     async fn loopback_forward_binds_fixed_port_and_bridges_to_unix_socket() {
-        let _port_guard = LOOPBACK_PORT_LOCK.lock().await;
+        let _port_guard = acquire_loopback_port_lock().unwrap();
         let tmp = TempDir::new().unwrap();
         let sock_path = tmp.path().join("gw.sock");
         let listener = UnixListener::bind(&sock_path).unwrap();
