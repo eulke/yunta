@@ -1136,7 +1136,8 @@ export function useWorkItemDetail(id: string | null, workspace: string | null, e
     queryKey: queryKeys.workItemDetail(id ?? "", workspace),
     queryFn: () => yuntaClient.call("work.list", { target: id ?? "" }),
     enabled: enabled && Boolean(id),
-    staleTime: 5_000,
+    staleTime: 0,
+    refetchOnMount: "always",
     retry: false,
   });
 }

@@ -1,5 +1,6 @@
 import { AlertTriangle, CheckCircle2, Lock, Send } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { OperationInputs, operationInputsSignature } from "../../components/OperationInputs";
 import { ErrorBanner } from "../../components/StateNotice";
 import { Button, TonePill } from "../../components/ui";
 import { formatOptionLabel, formatPartLabel, formatPassage } from "../../lib/format";
@@ -47,9 +48,11 @@ export function DecisionBar({
   containerRef: React.RefObject<HTMLDivElement | null>;
 }) {
   const [selectedOption, setSelectedOption] = useState<string | null>(null);
+  const inputsSig = operationInputsSignature(decision.operation_inputs);
   const [openedAt, setOpenedAt] = useState<{
     runRev: number | undefined;
     notes: number;
+    inputsSig: string;
   } | null>(null);
   const [armed, setArmed] = useState(false);
   const [ackUnopened, setAckUnopened] = useState(false);
@@ -68,10 +71,10 @@ export function DecisionBar({
   const selectedEntry: DecisionMenuEntry | undefined = decision.menu.find(
     (m) => m.option === selectedOption,
   );
-  const confirmOpen = Boolean(decision.open && selectedEntry);
+  const confirmOpen = Boolean(decision.open && canResolve && selectedEntry);
 
   const openConfirmFor = (option: string) => {
-    setOpenedAt({ runRev: runRevision, notes: noteCount });
+    setOpenedAt({ runRev: runRevision, notes: noteCount, inputsSig });
     setSelectedOption(option);
     onConfirmOpenChange?.(true);
   };
@@ -92,10 +95,11 @@ export function DecisionBar({
     openedAt.runRev !== undefined &&
     runRevision !== openedAt.runRev;
   const notesChanged = openedAt !== null && noteCount !== openedAt.notes;
-  const staleConfirm = selectedOption !== null && (runRevChanged || notesChanged);
+  const inputsChanged = openedAt !== null && inputsSig !== openedAt.inputsSig;
+  const staleConfirm = selectedOption !== null && (runRevChanged || notesChanged || inputsChanged);
 
   // Enforce >= 400 ms arm lock and move keyboard focus when Step 2 opens.
-  // Deliberately omit `runRevision` and `noteCount` from dependencies so live
+  // Deliberately omit `runRevision`, `noteCount`, and `inputsSig` from dependencies so live
   // bumps while Step 2 is open keep `openedAt` pinned and invalidate signing.
   useEffect(() => {
     if (!selectedOption) {
@@ -110,13 +114,13 @@ export function DecisionBar({
     return () => clearTimeout(timer);
   }, [selectedOption]);
 
-  // Close Step 2 confirmation cleanly if decision gets resolved externally.
+  // Close Step 2 confirmation cleanly if decision gets resolved externally or approver access drops.
   useEffect(() => {
-    if (!decision.open) {
+    if (!decision.open || !canResolve) {
       setSelectedOption(null);
       setOpenedAt(null);
     }
-  }, [decision.open]);
+  }, [decision.open, canResolve]);
 
   if (!decision.open) {
     return (
@@ -310,6 +314,7 @@ export function DecisionBar({
             } else if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
               e.preventDefault();
               const canSign =
+                canResolve &&
                 armed &&
                 runRevision !== undefined &&
                 !resolving &&
@@ -352,6 +357,11 @@ export function DecisionBar({
               {decision.question}
             </p>
           ) : null}
+          <OperationInputs
+            inputs={decision.operation_inputs}
+            description="Untrusted values submitted for this operation. Verify before signing."
+            compact
+          />
           {staleConfirm ? (
             <div
               role="alert"
@@ -361,7 +371,9 @@ export function DecisionBar({
               <span>
                 {runRevChanged && runRevision !== undefined
                   ? `This run updated to revision ${runRevision} while confirmation was open.`
-                  : "Decision notes changed while confirmation was open."}{" "}
+                  : inputsChanged
+                    ? "Submitted operation inputs changed while confirmation was open."
+                    : "Decision notes changed while confirmation was open."}{" "}
                 Cancel and inspect the updated state before signing.
               </span>
             </div>
@@ -511,6 +523,7 @@ export function DecisionBar({
                 variant="primary"
                 size="sm"
                 disabled={
+                  !canResolve ||
                   !armed ||
                   runRevision === undefined ||
                   resolving ||

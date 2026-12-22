@@ -1,6 +1,7 @@
 import { AlertTriangle, ChevronRight, Eye, FileCode2, MessageSquare, Trash2 } from "lucide-react";
 import { useState } from "react";
 import { CodeDiffViewer } from "../../components/CodeDiffViewer";
+import { OperationInputs } from "../../components/OperationInputs";
 import { EmptyState } from "../../components/StateNotice";
 import { Button, TonePill } from "../../components/ui";
 import { splitNumberedLines } from "../../lib/diff";
@@ -85,6 +86,10 @@ export function OverviewPlace({
           </p>
         </section>
       )}
+      <OperationInputs
+        inputs={decision.operation_inputs}
+        description="Read-only untrusted values submitted for this operation. Verify before authorizing."
+      />
       {decision.previous_round ? (
         <section className="rounded-md border border-tone-info-border bg-tone-info-bg/50 p-4 space-y-2">
           <h2 className="text-label font-medium text-tone-info-fg">

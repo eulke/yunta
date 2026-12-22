@@ -877,4 +877,217 @@ describe("Work items", () => {
     ).toBeTruthy();
     expect(drawer.getByRole("link", { name: "Open initiative →" })).toBeTruthy();
   });
+
+  it("shows server operation_inputs read-only in the review dialog before Accept and run without sending inputs back", async () => {
+    const longToken = `${"k=v;".repeat(32)}end`;
+    const requestedOp: WorkItem = {
+      ...item,
+      id: "item-op-1",
+      status: "requested",
+      operation: "refunds",
+      can_respond: true,
+      operation_inputs: {
+        "order-id": 'ORD-99="quoted"',
+        reason: "safe\r\u001b[31mred\u001b[0m\u202eevil",
+        payload: longToken,
+      },
+    };
+    const call = renderItems([requestedOp]);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Review request" }));
+    const dialog = within(screen.getByRole("dialog", { name: "Review team request" }));
+    const inputsRegion = dialog.getByRole("region", { name: "Submitted operation inputs" });
+
+    expect(within(inputsRegion).queryAllByRole("textbox")).toHaveLength(0);
+    expect(within(inputsRegion).getByText('ORD-99="quoted"')).toBeTruthy();
+    expect(within(inputsRegion).getByText(longToken)).toBeTruthy();
+    expect(
+      within(inputsRegion).getByText("safe\\r\\u001b[31mred\\u001b[0m\\u202eevil"),
+    ).toBeTruthy();
+    expect(
+      within(inputsRegion).getByText("Control characters are shown as escape sequences."),
+    ).toBeTruthy();
+
+    expect(await dialog.findByText("shop/api")).toBeTruthy();
+    expect(call).not.toHaveBeenCalledWith("work.respond", expect.anything());
+
+    fireEvent.click(dialog.getByRole("button", { name: "Accept and run" }));
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith("work.respond", { id: "item-op-1", action: "accept" }),
+    );
+  });
+
+  it("shows server operation_inputs in detail drawer and clears stale values on item switch or permission loss", async () => {
+    window.localStorage.setItem(
+      "yunta.web.workspaceProject",
+      JSON.stringify({ activeWorkspace: "shop", activeProject: "api" }),
+    );
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(RUNNER_INIT);
+
+    let revokeDetailAccess = false;
+    const opItem: WorkItem = {
+      ...item,
+      id: "item-op-a",
+      status: "requested",
+      operation: "refunds",
+      can_respond: true,
+      operation_inputs: {
+        "order-id": "ORD-77",
+        filter: "kind='card' & mode=fast",
+      },
+    };
+    const plainItem: WorkItem = {
+      ...item,
+      id: "item-op-b",
+      status: "ready",
+      request: "Plain work item",
+      can_respond: true,
+    };
+
+    vi.spyOn(yuntaClient, "call").mockImplementation(async (method, params) => {
+      if (method === "workspace.list") {
+        return {
+          can_manage: false,
+          items: [
+            {
+              id: "shop",
+              name: "Shop",
+              projects: ["api"],
+              project_access: { api: "run" },
+            },
+          ],
+        } as never;
+      }
+      if (method === "work.list") {
+        const p = params as { target?: string };
+        if (p.target === "item-op-a") {
+          return { items: revokeDetailAccess ? [] : [opItem] } as never;
+        }
+        if (p.target === "item-op-b") {
+          return { items: [plainItem] } as never;
+        }
+        return { items: [opItem, plainItem] } as never;
+      }
+      throw new Error(`Unexpected method ${method}`);
+    });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <ActiveProjectProvider>
+          <WorkItems canRun />
+        </ActiveProjectProvider>
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(await screen.findByRole("button", { name: "History for item-op-a" }));
+    const drawerA = within(await screen.findByRole("dialog", { name: "Work item item-op-a" }));
+    const regionA = drawerA.getByRole("region", { name: "Submitted operation inputs" });
+    expect(within(regionA).getByText("ORD-77")).toBeTruthy();
+    expect(within(regionA).getByText("kind='card' & mode=fast")).toBeTruthy();
+
+    fireEvent.click(drawerA.getByRole("button", { name: "Close drawer" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    fireEvent.click(screen.getByRole("button", { name: "History for item-op-b" }));
+    const drawerB = within(await screen.findByRole("dialog", { name: "Work item item-op-b" }));
+    expect(drawerB.queryByRole("region", { name: "Submitted operation inputs" })).toBeNull();
+    expect(drawerB.queryByText("ORD-77")).toBeNull();
+
+    fireEvent.click(drawerB.getByRole("button", { name: "Close drawer" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    revokeDetailAccess = true;
+    fireEvent.click(screen.getByRole("button", { name: "History for item-op-a" }));
+    const drawerRevoked = within(
+      await screen.findByRole("dialog", { name: "Work item item-op-a" }),
+    );
+    await waitFor(() =>
+      expect(
+        drawerRevoked.queryByRole("region", { name: "Submitted operation inputs" }),
+      ).toBeNull(),
+    );
+    expect(drawerRevoked.queryByText("ORD-77")).toBeNull();
+  });
+
+  it("closes the review dialog and drops stale inputs if can_respond permissions are revoked", async () => {
+    window.localStorage.setItem(
+      "yunta.web.workspaceProject",
+      JSON.stringify({ activeWorkspace: "shop", activeProject: "api" }),
+    );
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(RUNNER_INIT);
+
+    let allowRespond = true;
+    vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
+      if (method === "workspace.list") {
+        return {
+          can_manage: false,
+          items: [
+            {
+              id: "shop",
+              name: "Shop",
+              projects: ["api"],
+              project_access: { api: "run" },
+            },
+          ],
+        } as never;
+      }
+      if (method === "work.list") {
+        const liveItem: WorkItem = allowRespond
+          ? {
+              ...item,
+              id: "item-perm",
+              status: "requested",
+              operation: "refunds",
+              can_respond: true,
+              operation_inputs: { "order-id": "ORD-SECRET" },
+            }
+          : {
+              ...item,
+              id: "item-perm",
+              status: "requested",
+              operation: "refunds",
+              can_respond: false,
+            };
+        return { items: [liveItem] } as never;
+      }
+      if (method === "run.preflight") {
+        return {
+          workflow: "release",
+          ok: true,
+          base_sha: "abc",
+          errors: [],
+          warnings: [],
+          target: {
+            workspace: "shop",
+            project_id: "api",
+            repository: "shop/api",
+            repository_id: "test",
+            dynamic_scope: false,
+            writable_paths: ["src/**"],
+            changed_paths: [],
+          },
+        } as never;
+      }
+      throw new Error(`Unexpected method ${method}`);
+    });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <ActiveProjectProvider>
+          <WorkItems canRun />
+        </ActiveProjectProvider>
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(await screen.findByRole("button", { name: "Review request" }));
+    const dialog = within(screen.getByRole("dialog", { name: "Review team request" }));
+    expect(dialog.getByText("ORD-SECRET")).toBeTruthy();
+
+    allowRespond = false;
+    await qc.invalidateQueries({ queryKey: ["workItems"] });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(screen.queryByText("ORD-SECRET")).toBeNull();
+  });
 });

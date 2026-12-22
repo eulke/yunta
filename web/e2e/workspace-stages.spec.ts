@@ -7,15 +7,19 @@ import { expect, test } from "@playwright/test";
 const BASE_URL = process.env.YUNTA_E2E_URL ?? "http://127.0.0.1:8787";
 const BEARER_TOKEN = process.env.YUNTA_E2E_BEARER_TOKEN ?? "";
 
-async function rpcCall<T>(method: string, params: Record<string, unknown>): Promise<T> {
-  if (!BEARER_TOKEN) {
+async function rpcCall<T>(
+  method: string,
+  params: Record<string, unknown>,
+  token = BEARER_TOKEN,
+): Promise<T> {
+  if (!token) {
     throw new Error("YUNTA_E2E_BEARER_TOKEN is required for live workspace E2E");
   }
   const resp = await fetch(`${BASE_URL}/rpc`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
-      Authorization: `Bearer ${BEARER_TOKEN}`,
+      Authorization: `Bearer ${token}`,
     },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
   });
@@ -57,6 +61,49 @@ function createIsolatedProjectRepo(prefix: string): { root: string; repoDir: str
     stdio: "pipe",
   });
   execFileSync("git", ["commit", "-q", "-m", "seed e2e stage repo"], {
+    cwd: repoDir,
+    stdio: "pipe",
+  });
+  return { root, repoDir };
+}
+
+function createIsolatedOperationRepo(prefix: string): { root: string; repoDir: string } {
+  const base = fs.existsSync("/tmp") ? "/tmp" : os.tmpdir();
+  const root = fs.mkdtempSync(path.join(base, prefix));
+  const repoDir = path.join(root, "repo");
+  fs.mkdirSync(path.join(repoDir, ".yunta/workflows"), { recursive: true });
+  execFileSync("git", ["init", "-q", "-b", "main"], { cwd: repoDir, stdio: "pipe" });
+  execFileSync("git", ["config", "user.email", "e2e@yunta.local"], { cwd: repoDir, stdio: "pipe" });
+  execFileSync("git", ["config", "user.name", "Yunta E2E"], { cwd: repoDir, stdio: "pipe" });
+  fs.writeFileSync(path.join(repoDir, ".yunta/config.yaml"), "project:\n  base: main\n");
+  fs.writeFileSync(
+    path.join(repoDir, ".yunta/workflows/e2e-op.yaml"),
+    [
+      "version: 1",
+      "description: Published operation approval E2E workflow",
+      "inputs:",
+      "  request: { type: text, required: false }",
+      "  order-id: { type: text, required: true }",
+      "  note: { type: text, required: false }",
+      "outputs:",
+      "  ledger-ref: inputs.order-id",
+      "defaults:",
+      '  on_failure: { "*": ask }',
+      "nodes:",
+      "  approve:",
+      "    kind: gate",
+      "    ask: always",
+      "    message: Confirm operation delivery.",
+      "    options:",
+      "      - { id: approve, label: Approve }",
+      "",
+    ].join("\n"),
+  );
+  execFileSync("git", ["add", ".yunta/config.yaml", ".yunta/workflows/e2e-op.yaml"], {
+    cwd: repoDir,
+    stdio: "pipe",
+  });
+  execFileSync("git", ["commit", "-q", "-m", "seed e2e operation repo"], {
     cwd: repoDir,
     stdio: "pipe",
   });
@@ -241,6 +288,196 @@ test.describe("Live Workspace Stages E2E", () => {
         await rpcCall("project.remove", { name: projId });
       } catch {}
       fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("shows exact submitted operation inputs before Accept and run and before signing owner approval on the real daemon", async ({
+    page,
+  }, testInfo) => {
+    test.skip(!BEARER_TOKEN, "Requires live yunta daemon E2E environment");
+
+    const slug = testInfo.project.name.toLowerCase().replace(/[^a-z0-9]+/g, "-");
+    const ownerProjId = `op-owner-${slug}`;
+    const consumerProjId = `op-consumer-${slug}`;
+    const ownerWsId = `ws-op-owner-${slug}`;
+    const consumerWsId = `ws-op-consumer-${slug}`;
+    const opName = `refund-${slug}`;
+    const requesterActor = `op-req-${slug}`;
+    const approverActor = `op-approver-${slug}`;
+    const requestText = `Refund duplicate charge for ${slug}`;
+    const orderInput = 'ORD-99="vip"';
+    const noteInput = "reason=duplicate & tag='a=b'";
+
+    const ownerFixture = createIsolatedOperationRepo("yunta-op-owner-");
+    const consumerFixture = createIsolatedProjectRepo("yunta-op-consumer-");
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error") consoleErrors.push(msg.text());
+    });
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+
+    let startedRunId: string | null = null;
+
+    try {
+      await rpcCall("project.add", { name: ownerProjId, path: ownerFixture.repoDir });
+      await rpcCall("project.add", { name: consumerProjId, path: consumerFixture.repoDir });
+
+      const { token: requesterToken } = await rpcCall<{ token: string }>("token.create", {
+        name: requesterActor,
+        role: "runner",
+        purpose: "service",
+      });
+      const { token: approverToken } = await rpcCall<{ token: string }>("token.create", {
+        name: approverActor,
+        role: "approver",
+        purpose: "gate_link",
+      });
+
+      await rpcCall("workspace.save", {
+        workspace: {
+          id: consumerWsId,
+          name: `Consumer ${slug}`,
+          projects: [consumerProjId],
+          members: [{ subject: requesterActor, project: consumerProjId, access: "run" }],
+        },
+      });
+      await rpcCall("workspace.save", {
+        workspace: {
+          id: ownerWsId,
+          name: `Owner ${slug}`,
+          projects: [ownerProjId],
+          members: [{ subject: approverActor, project: ownerProjId, access: "approve" }],
+          operations: [
+            {
+              name: opName,
+              project: ownerProjId,
+              workflow: "e2e-op",
+              consumers: [consumerWsId],
+              inputs: ["order-id", "note"],
+              outputs: ["ledger-ref"],
+            },
+          ],
+        },
+      });
+
+      const submitted = await rpcCall<{ id: string }>(
+        "work.submit",
+        {
+          workspace: consumerWsId,
+          operation: opName,
+          workflow: "",
+          request: requestText,
+          inputs: { "order-id": orderInput, note: noteInput },
+          idempotency_key: `e2e-op-inputs-${slug}-${Date.now()}`,
+        },
+        requesterToken,
+      );
+
+      await page.goto(`${BASE_URL}/work?tab=items&t=${encodeURIComponent(approverToken)}`, {
+        waitUntil: "networkidle",
+      });
+      expect(new URL(page.url()).searchParams.has("t")).toBe(false);
+
+      const row = page.locator("li", { hasText: requestText }).first();
+      await expect(row).toBeVisible({ timeout: 10_000 });
+
+      await row.getByRole("button", { name: `History for ${submitted.id}` }).click();
+      const drawer = page.getByRole("dialog", { name: `Work item ${submitted.id}` });
+      const drawerInputs = drawer.getByRole("region", { name: "Submitted operation inputs" });
+      await expect(drawerInputs).toBeVisible({ timeout: 10_000 });
+      await expect(drawerInputs.getByText(orderInput, { exact: true })).toBeVisible();
+      await expect(drawerInputs.getByText(noteInput, { exact: true })).toBeVisible();
+      await expect(drawerInputs.getByRole("textbox")).toHaveCount(0);
+      await drawer.getByRole("button", { name: "Close drawer" }).click();
+
+      await row.getByRole("button", { name: "Review request" }).click();
+      const reviewDialog = page.getByRole("dialog", { name: "Review team request" });
+      const reviewInputs = reviewDialog.getByRole("region", {
+        name: "Submitted operation inputs",
+      });
+      await expect(reviewInputs).toBeVisible();
+      await expect(reviewInputs.getByText(orderInput, { exact: true })).toBeVisible();
+      await expect(reviewInputs.getByText(noteInput, { exact: true })).toBeVisible();
+      await expect(reviewInputs.getByRole("textbox")).toHaveCount(0);
+
+      const acceptBtn = reviewDialog.getByRole("button", { name: "Accept and run" });
+      await expect(acceptBtn).toBeEnabled({ timeout: 10_000 });
+      await acceptBtn.click();
+      await expect(reviewDialog).toHaveCount(0, { timeout: 10_000 });
+
+      const runLink = row.getByRole("link", { name: /^Run / });
+      await expect(runLink).toBeVisible({ timeout: 10_000 });
+      const runHref = await runLink.getAttribute("href");
+      const runMatch = runHref?.match(/\/runs\/([^/?#]+)/);
+      startedRunId = runMatch?.[1] ?? null;
+      expect(startedRunId).toBeTruthy();
+
+      await runLink.click();
+      await expect(page).toHaveURL(/\/runs\//);
+      const openDecisionLink = page.getByRole("link", { name: "Open waiting decision" });
+      await expect(openDecisionLink).toBeVisible({ timeout: 10_000 });
+      await openDecisionLink.click();
+      await expect(page).toHaveURL(/\/decisions\//);
+
+      const overviewInputs = page.getByRole("region", { name: "Submitted operation inputs" });
+      await expect(overviewInputs).toBeVisible({ timeout: 10_000 });
+      await expect(overviewInputs.getByText(orderInput, { exact: true })).toBeVisible();
+      await expect(overviewInputs.getByText(noteInput, { exact: true })).toBeVisible();
+
+      const overflowDecision = await page.evaluate(
+        () => document.documentElement.scrollWidth - window.innerWidth,
+      );
+      expect(overflowDecision).toBeLessThanOrEqual(1);
+
+      await page
+        .getByRole("button", { name: /approve run/i })
+        .first()
+        .click();
+      const confirmPanel = page.getByRole("region", { name: "Confirm decision approve-run" });
+      const confirmInputs = confirmPanel.getByRole("region", {
+        name: "Submitted operation inputs",
+      });
+      await expect(confirmInputs).toBeVisible();
+      await expect(confirmInputs.getByText(orderInput, { exact: true })).toBeVisible();
+      await expect(confirmInputs.getByText(noteInput, { exact: true })).toBeVisible();
+
+      const ackBox = confirmPanel.getByRole("checkbox");
+      if ((await ackBox.count()) > 0) {
+        await ackBox.first().check();
+      }
+      const signBtn = confirmPanel.getByRole("button", { name: /sign approve run/i });
+      await expect(signBtn).toBeEnabled({ timeout: 3_000 });
+      await signBtn.click();
+      await expect(page.getByText(/Resolved with/i)).toBeVisible({ timeout: 10_000 });
+
+      expect(consoleErrors).toEqual([]);
+      expect(pageErrors).toEqual([]);
+    } finally {
+      if (startedRunId) {
+        try {
+          await rpcCall("run.close", { run_id: startedRunId });
+        } catch {}
+      }
+      for (const wsIdToRemove of [ownerWsId, consumerWsId]) {
+        try {
+          const wsList = await rpcCall<{ items: Array<{ id: string; revision?: number }> }>(
+            "workspace.list",
+            {},
+          );
+          const ws = wsList.items.find((item) => item.id === wsIdToRemove);
+          if (ws) {
+            await rpcCall("workspace.remove", { id: ws.id, revision: ws.revision ?? 0 });
+          }
+        } catch {}
+      }
+      for (const projToRemove of [ownerProjId, consumerProjId]) {
+        try {
+          await rpcCall("project.remove", { name: projToRemove });
+        } catch {}
+      }
+      fs.rmSync(ownerFixture.root, { recursive: true, force: true });
+      fs.rmSync(consumerFixture.root, { recursive: true, force: true });
     }
   });
 });

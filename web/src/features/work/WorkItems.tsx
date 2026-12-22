@@ -1,7 +1,8 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { Check, ExternalLink, GitBranch, History, Plus, Sparkles } from "lucide-react";
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { OperationInputs } from "../../components/OperationInputs";
 import { RunTarget } from "../../components/RunTarget";
 import { EmptyState, ErrorBanner, LoadingSkeleton } from "../../components/StateNotice";
 import {
@@ -117,7 +118,10 @@ function WorkItemsContent({
   const items = useWorkItems(activeWorkspace);
   const [creating, setCreating] = useState(false);
   const [diagnosing, setDiagnosing] = useState(false);
-  const [inspectingItem, setInspectingItem] = useState<WorkItem | null>(null);
+  const [inspectingItemId, setInspectingItemId] = useState<string | null>(null);
+  const inspectingItem = inspectingItemId
+    ? (items.data?.items.find((candidate) => candidate.id === inspectingItemId) ?? null)
+    : null;
 
   const isViewer = role === "viewer";
   const hasRunnerRole = hasMinimumRole(role, "runner");
@@ -183,7 +187,7 @@ function WorkItemsContent({
             key={item.id}
             item={item}
             canRespond={canSubmitWork && item.can_respond}
-            onInspect={() => setInspectingItem(item)}
+            onInspect={() => setInspectingItemId(item.id)}
           />
         ))}
       </ul>
@@ -208,10 +212,11 @@ function WorkItemsContent({
       ) : null}
       {inspectingItem ? (
         <WorkItemDetailDrawer
+          key={inspectingItem.id}
           item={inspectingItem}
           activeWorkspace={activeWorkspace}
           canRun={canSubmitWork}
-          onClose={() => setInspectingItem(null)}
+          onClose={() => setInspectingItemId(null)}
         />
       ) : null}
     </section>
@@ -560,10 +565,14 @@ function WorkItemDetailDrawer({
   onClose: () => void;
 }) {
   const detailQuery = useWorkItemDetail(item.id, activeWorkspace, true);
-  const detail =
-    detailQuery.data?.items.find((candidate) => candidate.id === item.id) ??
-    detailQuery.data?.items[0] ??
-    item;
+  const detailMatch = detailQuery.isSuccess
+    ? detailQuery.data.items.find((candidate) => candidate.id === item.id)
+    : undefined;
+  const detail = detailMatch ?? item;
+  const submittedInputs =
+    detailQuery.isError || (detailQuery.isSuccess && !detailMatch)
+      ? undefined
+      : detail.operation_inputs;
   const initiativeQuery = useInitiative(
     detail.initiative_id ?? null,
     Boolean(detail.initiative_id),
@@ -612,6 +621,10 @@ function WorkItemDetailDrawer({
           <p className="whitespace-pre-wrap break-words text-body text-ink-primary">
             {detail.request}
           </p>
+          <OperationInputs
+            inputs={submittedInputs}
+            description="Exact values submitted by the requester."
+          />
           {detail.preview ? <RunTarget target={detail.preview} /> : null}
           {detail.explanation ? (
             <div className="rounded-sm border border-border-subtle bg-surface-subtle p-3 text-caption space-y-1">
@@ -1176,6 +1189,11 @@ function WorkItemRow({
   const [reviewing, setReviewing] = useState(false);
   const accept = item.status === "requested";
   const reviewable = canRespond && (item.status === "ready" || accept);
+  useEffect(() => {
+    if (!reviewable) {
+      setReviewing(false);
+    }
+  }, [reviewable]);
   const preflight = useRunPreflight(
     item.workflow,
     reviewing && reviewable && Boolean(item.project),
@@ -1314,6 +1332,14 @@ function WorkItemRow({
             <p className="text-body text-ink-primary whitespace-pre-wrap break-words">
               {item.request}
             </p>
+            <OperationInputs
+              inputs={item.operation_inputs}
+              description={
+                accept
+                  ? "Review these requester-submitted values before accepting and running."
+                  : "Exact values submitted with this work item."
+              }
+            />
             {preflight.isLoading ? <LoadingSkeleton rows={1} label="Checking target" /> : null}
             {preflight.isError ? (
               <ErrorBanner error={preflight.error} onRetry={() => void preflight.refetch()} />

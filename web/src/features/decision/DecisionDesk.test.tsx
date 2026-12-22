@@ -7,7 +7,7 @@ import {
   createRouter,
   RouterProvider,
 } from "@tanstack/react-router";
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { createRef } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CodeDiffViewer } from "../../components/CodeDiffViewer";
@@ -773,6 +773,141 @@ describe("DecisionBar 2-step confirmation", () => {
         await vi.advanceTimersByTimeAsync(8_500);
       });
       expect(markAttempts["task:auth"]).toBe(4);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("shows server operation_inputs read-only in OverviewPlace and DecisionBar confirmation without sending inputs back", () => {
+    vi.useFakeTimers();
+    try {
+      const onResolve = vi.fn();
+      const decisionWithInputs: DecisionView = {
+        ...SAMPLE_DECISION,
+        plan: undefined,
+        findings: [],
+        questions: undefined,
+        operation_inputs: {
+          "order-id": 'ORD-42="vip"',
+          query: "a=1&b=2\nsecond=line",
+          token: "ok\u001b[31mred\u001b[0m\u202eswap",
+        },
+      };
+
+      const { unmount } = render(
+        <OverviewPlace decision={decisionWithInputs} onJumpPlace={() => {}} />,
+      );
+      const overviewRegion = screen.getByRole("region", { name: "Submitted operation inputs" });
+      expect(within(overviewRegion).queryAllByRole("textbox")).toHaveLength(0);
+      expect(within(overviewRegion).getByText('ORD-42="vip"')).toBeTruthy();
+      expect(within(overviewRegion).getByText(/a=1&b=2/)).toBeTruthy();
+      expect(
+        within(overviewRegion).getByText("ok\\u001b[31mred\\u001b[0m\\u202eswap"),
+      ).toBeTruthy();
+      unmount();
+
+      const places = buildDecisionPlaces(decisionWithInputs);
+      render(
+        <DecisionBar
+          decision={decisionWithInputs}
+          runRevision={4}
+          noteCount={0}
+          places={places}
+          openedPlaces={["overview"]}
+          missingQuestions={[]}
+          answerText=""
+          canResolve
+          resolving={false}
+          resolveError={null}
+          onAnswerTextChange={() => {}}
+          onJumpToQuestions={() => {}}
+          onJumpToPlace={() => {}}
+          onResolve={onResolve}
+          containerRef={createRef<HTMLDivElement>()}
+        />,
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: /approve/i }));
+      const confirmRegion = screen.getByRole("region", { name: "Submitted operation inputs" });
+      expect(within(confirmRegion).getByText('ORD-42="vip"')).toBeTruthy();
+      expect(within(confirmRegion).getByText("ok\\u001b[31mred\\u001b[0m\\u202eswap")).toBeTruthy();
+
+      act(() => {
+        vi.advanceTimersByTime(500);
+      });
+      const signBtn = screen.getByRole("button", { name: /sign approve/i }) as HTMLButtonElement;
+      expect(signBtn.disabled).toBe(false);
+      fireEvent.click(signBtn);
+      expect(onResolve).toHaveBeenCalledTimes(1);
+      expect(onResolve).toHaveBeenCalledWith("approve", null);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("invalidates signing when operation_inputs change, closes Step 2 when permissions drop, and clears inputs on decision switch", () => {
+    vi.useFakeTimers();
+    try {
+      const onResolve = vi.fn();
+      const baseDecision: DecisionView = {
+        ...SAMPLE_DECISION,
+        plan: undefined,
+        findings: [],
+        questions: undefined,
+        operation_inputs: { amount: "100" },
+      };
+      const places = buildDecisionPlaces(baseDecision);
+      const barRef = createRef<HTMLDivElement>();
+
+      const renderBar = (decision: DecisionView, canResolve = true) => (
+        <DecisionBar
+          decision={decision}
+          runRevision={4}
+          noteCount={0}
+          places={places}
+          openedPlaces={["overview"]}
+          missingQuestions={[]}
+          answerText=""
+          canResolve={canResolve}
+          resolving={false}
+          resolveError={null}
+          onAnswerTextChange={() => {}}
+          onJumpToQuestions={() => {}}
+          onJumpToPlace={() => {}}
+          onResolve={onResolve}
+          containerRef={barRef}
+        />
+      );
+
+      const { rerender } = render(renderBar(baseDecision, true));
+      fireEvent.click(screen.getByRole("button", { name: /approve/i }));
+      act(() => {
+        vi.advanceTimersByTime(500);
+      });
+      expect(
+        (screen.getByRole("button", { name: /sign approve/i }) as HTMLButtonElement).disabled,
+      ).toBe(false);
+
+      rerender(renderBar({ ...baseDecision, operation_inputs: { amount: "9999" } }, true));
+      expect(screen.getByRole("alert").textContent).toContain("Submitted operation inputs changed");
+      expect(
+        (screen.getByRole("button", { name: /sign approve/i }) as HTMLButtonElement).disabled,
+      ).toBe(true);
+
+      rerender(renderBar({ ...baseDecision, operation_inputs: { amount: "9999" } }, false));
+      expect(screen.queryByRole("button", { name: /sign approve/i })).toBeNull();
+      expect(screen.queryByRole("region", { name: "Submitted operation inputs" })).toBeNull();
+
+      const nextDecision: DecisionView = {
+        ...baseDecision,
+        id: "D-002",
+        operation_inputs: undefined,
+      };
+      rerender(renderBar(nextDecision, true));
+      fireEvent.click(screen.getByRole("button", { name: /approve/i }));
+      expect(screen.queryByRole("region", { name: "Submitted operation inputs" })).toBeNull();
+      expect(screen.queryByText("9999")).toBeNull();
+      expect(onResolve).not.toHaveBeenCalled();
     } finally {
       vi.useRealTimers();
     }
