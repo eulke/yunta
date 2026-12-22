@@ -42,6 +42,7 @@ afterEach(() => {
   cleanup();
   vi.useRealTimers();
   vi.restoreAllMocks();
+  window.localStorage.clear();
 });
 
 function renderAppShell(queryClient: QueryClient, initialPath = "/today") {
@@ -366,5 +367,93 @@ describe("AppShell maintenance gating and auth retry", () => {
       expect(callSpy).toHaveBeenCalledWith("run.list", { all: false, project: "payments-api" });
     });
     window.localStorage.removeItem("yunta.web.activeProject");
+  });
+
+  it("keeps the workspace and project together across reloads and handles lost access without switching targets", async () => {
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(ADMIN_INIT);
+    let authorized = true;
+    const list = vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "project.list")
+        return { items: ["api=/repos/api", "tools=/repos/tools"] } as never;
+      if (method === "workspace.list")
+        return {
+          can_manage: false,
+          items: authorized
+            ? [
+                {
+                  id: "payments",
+                  name: "Payments",
+                  projects: ["api"],
+                  members: [{ subject: "alice", access: "read", project: "api" }],
+                },
+              ]
+            : [],
+        } as never;
+      if (method === "run.list") return { items: [] } as never;
+      return {} as never;
+    });
+    renderAppShell(new QueryClient());
+    fireEvent.click(await screen.findByRole("button", { name: "Workspaces" }));
+    const open = await screen.findByRole("button", { name: "Open api in Payments" });
+    expect(screen.queryByRole("button", { name: "New workspace" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Edit Payments" })).toBeNull();
+    expect(screen.getByText("read")).toBeTruthy();
+    fireEvent.click(open);
+    const project = await screen.findByLabelText<HTMLSelectElement>("Active project");
+    expect(Array.from(project.options, (option) => option.value)).toEqual(["api"]);
+    await waitFor(() =>
+      expect(list).toHaveBeenCalledWith("run.list", { all: false, project: "api" }),
+    );
+    cleanup();
+    renderAppShell(new QueryClient());
+    expect(await screen.findByRole("button", { name: "Workspaces, active Payments" })).toBeTruthy();
+    expect(screen.getByLabelText<HTMLSelectElement>("Active project").value).toBe("api");
+    cleanup();
+    authorized = false;
+    list.mockClear();
+    renderAppShell(new QueryClient());
+    expect(await screen.findByText(/selected workspace or project is unavailable/i)).toBeTruthy();
+    expect(screen.getByLabelText<HTMLSelectElement>("Active project").disabled).toBe(true);
+    expect(list).not.toHaveBeenCalledWith("run.list", expect.anything());
+    fireEvent.click(screen.getByRole("button", { name: "Choose a workspace" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Leave workspace" }));
+    await waitFor(() => expect(list).toHaveBeenCalledWith("run.list", { all: false }));
+  });
+
+  it("starts multi-project initiatives within the active workspace", async () => {
+    window.localStorage.setItem(
+      "yunta.web.workspaceProject",
+      JSON.stringify({ activeWorkspace: "shop", activeProject: "api" }),
+    );
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(ADMIN_INIT);
+    const call = vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "initiative.list")
+        return {
+          initiatives: [
+            {
+              id: "checkout",
+              state: "defined",
+              description: "Update checkout",
+              updated_at_ms: 1,
+              stages: [],
+            },
+          ],
+        } as never;
+      if (method === "initiative.start") return {} as never;
+      throw new Error(`Unexpected ${method}`);
+    });
+    render(
+      <ActiveProjectProvider>
+        <QueryClientProvider client={new QueryClient()}>
+          <InitiativesTab />
+        </QueryClientProvider>
+      </ActiveProjectProvider>,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Start" }));
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith("initiative.start", { id: "checkout", workspace: "shop" }),
+    );
   });
 });

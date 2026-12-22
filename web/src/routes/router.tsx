@@ -158,7 +158,12 @@ const workRoute = createRoute({
   path: "/work",
   validateSearch: (search: Record<string, unknown>): WorkSearchParams => {
     const out: WorkSearchParams = {};
-    if (search.tab === "runs" || search.tab === "queue" || search.tab === "initiatives") {
+    if (
+      search.tab === "runs" ||
+      search.tab === "items" ||
+      search.tab === "queue" ||
+      search.tab === "initiatives"
+    ) {
       out.tab = search.tab as WorkTab;
     }
     if (
@@ -169,6 +174,8 @@ const workRoute = createRoute({
     ) {
       out.status = search.status as RunStatusFilter;
     }
+    const initiative = coerceStringParam(search.initiative);
+    if (out.tab === "initiatives" && initiative) out.initiative = initiative;
     const wf = coerceStringParam(search.workflow);
     if (wf) {
       out.workflow = wf;

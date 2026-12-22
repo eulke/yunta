@@ -30,9 +30,9 @@ export function CommandPalette({
   onOpenStartRun?: () => void;
 }) {
   const navigate = useNavigate();
-  const { activeProject } = useActiveProject();
+  const { activeProject, activeWorkspace } = useActiveProject();
   const { workspaceReady } = useMaintenanceState();
-  const { data: runsData } = useRuns(false, open && workspaceReady, activeProject);
+  const { data: runsData } = useRuns(false, open && workspaceReady, activeProject, activeWorkspace);
   const { cycleTheme, theme } = useTheme();
   const runs = runsData?.items ?? [];
 

@@ -9,6 +9,7 @@ import {
 } from "@tanstack/react-router";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ActiveProjectProvider } from "../../lib/project";
 import { ThemeProvider } from "../../lib/theme";
 import { yuntaClient } from "../../protocol/client";
 import type { DaemonStatusView, InitializeResult } from "../../protocol/generated";
@@ -17,6 +18,7 @@ import { KnowledgePage } from "./KnowledgePage";
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+  window.localStorage.clear();
 });
 
 const ADMIN_INIT: InitializeResult = {
@@ -86,25 +88,33 @@ describe("KnowledgePage", () => {
       history: createMemoryHistory({ initialEntries: ["/knowledge?tab=search&q=architecture"] }),
     });
 
+    window.localStorage.setItem("yunta.web.activeProject", "api");
     render(
-      <ThemeProvider>
-        <QueryClientProvider client={qc}>
-          <RouterProvider router={router} />
-        </QueryClientProvider>
-      </ThemeProvider>,
+      <ActiveProjectProvider>
+        <ThemeProvider>
+          <QueryClientProvider client={qc}>
+            <RouterProvider router={router} />
+          </QueryClientProvider>
+        </ThemeProvider>
+      </ActiveProjectProvider>,
     );
 
     await waitFor(() => {
       expect(screen.getByRole("button", { name: /architecture\.md/i })).toBeTruthy();
     });
 
+    expect(callSpy).toHaveBeenCalledWith("knowledge.sources", { project_id: "api" });
+    expect(callSpy).toHaveBeenCalledWith(
+      "knowledge.search",
+      expect.objectContaining({ project_id: "api" }),
+    );
     fireEvent.click(screen.getByRole("button", { name: /architecture\.md/i }));
     await waitFor(() => {
       expect(screen.getByText(/lines 1–500 of 820/i)).toBeTruthy();
     });
     expect(callSpy).toHaveBeenCalledWith(
       "knowledge.get",
-      expect.objectContaining({ max_lines: 500 }),
+      expect.objectContaining({ project_id: "api", max_lines: 500 }),
     );
 
     fireEvent.click(screen.getByRole("button", { name: /load all \(820 lines\)/i }));

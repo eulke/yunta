@@ -9,6 +9,8 @@ yunta open <run-id>
 
 ## Navigate the workspace
 
+Use the header to [create a workspace](workspace-and-knowledge.md), change its projects or switch to another product. In **Work → Work items**, select a destination, inspect the preview and confirm the request. Open a run to compare the declared write scope with the files that actually change.
+
 - **Today:** Lists every open decision waiting on a human. Choose **Start run** to check workflow readiness (config, providers, and defaults) and fill declared inputs—required inputs appear directly while optional inputs stay grouped under **Workflow inputs**, with drafts isolated per project and workflow.
 - **Project switcher:** On multi-repository daemons, use the header selector to scope runs, workflows, settings, packs, merge queue, knowledge, and Health metrics to one project.
 - **Work → Runs:** Inspect active and past runs, follow live voice output, send steering messages, verify receipts, and read the event trail behind any decision.

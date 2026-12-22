@@ -39,7 +39,7 @@ function initiativeTone(state: InitiativeState | InitiativeStageStatus): Semanti
   }
 }
 
-export function InitiativesTab() {
+export function InitiativesTab({ initiativeId }: { initiativeId?: string | undefined }) {
   const { initQuery, maintenanceReason, workspaceReady } = useMaintenanceState();
   const listQuery = useInitiatives(workspaceReady);
   const mutations = useInitiativeMutations();
@@ -57,18 +57,35 @@ export function InitiativesTab() {
     return <ErrorBanner error={listQuery.error} onRetry={() => void listQuery.refetch()} />;
   }
 
-  const initiatives = listQuery.data?.initiatives ?? [];
+  const initiatives = (listQuery.data?.initiatives ?? []).filter(
+    (item) => !initiativeId || item.id === initiativeId,
+  );
+  const back = initiativeId ? (
+    <Link
+      to="/work"
+      search={{ tab: "initiatives" }}
+      className="text-label text-tone-accent-fg hover:underline"
+    >
+      All initiatives
+    </Link>
+  ) : null;
   if (initiatives.length === 0) {
     return (
       <EmptyState
-        title="No initiatives defined"
-        description="Multi-repository initiatives coordinate cross-project stages and appear here once defined."
+        title={initiativeId ? "Initiative unavailable" : "No initiatives defined"}
+        description={
+          initiativeId
+            ? "This initiative is unavailable to your account."
+            : "Multi-repository initiatives coordinate cross-project stages and appear here once defined."
+        }
+        action={back}
       />
     );
   }
 
   return (
     <div className="space-y-4">
+      {back}
       {mutations.start.isError ? <ErrorBanner error={mutations.start.error} /> : null}
       {mutations.pause.isError ? <ErrorBanner error={mutations.pause.error} /> : null}
       {mutations.resume.isError ? <ErrorBanner error={mutations.resume.error} /> : null}

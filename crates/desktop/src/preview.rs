@@ -78,6 +78,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
     let task_webhook = TaskId::parse("webhook-dedupe").unwrap_or_else(|_| TaskId::example());
 
     let waiting_run = RunView {
+        target: None,
         id: run_pay.clone(),
         revision: 4,
         workflow: "fragua".to_string(),
@@ -204,6 +205,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
     };
 
     let running_run = RunView {
+        target: None,
         id: run_api.clone(),
         revision: 2,
         workflow: "fragua".to_string(),

@@ -183,6 +183,7 @@ export function buildRunStartPayload(params: {
   request: string;
   askAlways: boolean;
   project?: string | null;
+  workspace?: string | null;
   customInputs: ReadonlyArray<WorkflowInputView>;
   inputOverrides: Record<string, string> | undefined;
 }): RunRequest {
@@ -201,5 +202,6 @@ export function buildRunStartPayload(params: {
     ask_always: params.askAlways,
     ...(Object.keys(inputsMap).length > 0 ? { inputs: inputsMap } : {}),
     ...(params.project ? { project: params.project } : {}),
+    ...(params.workspace ? { workspace: params.workspace } : {}),
   };
 }

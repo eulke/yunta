@@ -3750,6 +3750,7 @@ async fn gpui_project_not_initialized_preflight_init_transition_and_overview_non
                         let wf = params["workflow"].as_str().unwrap_or("").to_string();
                         if !is_init {
                             Ok(serde_json::to_value(PreflightReport {
+                                target: None,
                                 ok: false,
                                 workflow: wf,
                                 base_sha: "abc1234".to_string(),
@@ -3779,6 +3780,7 @@ async fn gpui_project_not_initialized_preflight_init_transition_and_overview_non
                             .unwrap())
                         } else {
                             Ok(serde_json::to_value(PreflightReport {
+                                target: None,
                                 ok: !wf.is_empty(),
                                 workflow: wf,
                                 base_sha: "abc1234".to_string(),
@@ -4192,6 +4194,7 @@ async fn gpui_start_run_live_typing_preflight_invalidation_double_click_guard_an
                         }
                         if fail_not_init.load(Ordering::Acquire) {
                             return Ok(serde_json::to_value(PreflightReport {
+                                target: None,
                                 ok: false,
                                 workflow: wf,
                                 base_sha: "abc1234".to_string(),
@@ -4209,6 +4212,7 @@ async fn gpui_start_run_live_typing_preflight_invalidation_double_click_guard_an
                             .unwrap());
                         }
                         Ok(serde_json::to_value(PreflightReport {
+                            target: None,
                             ok: true,
                             workflow: wf,
                             base_sha: "abc1234".to_string(),
@@ -5014,6 +5018,7 @@ async fn gpui_live_push_preserves_dirty_settings_draft_and_avoids_preflight_spam
                     })
                     .unwrap()),
                     Method::RunPreflight => Ok(serde_json::to_value(PreflightReport {
+                        target: None,
                         ok: true,
                         workflow: params["workflow"]
                             .as_str()
@@ -5387,6 +5392,7 @@ async fn gpui_maintenance_recovery_clears_synthetic_start_run_and_hydrates_backg
                         "next_cursor": null
                     })),
                     Method::RunPreflight => Ok(serde_json::to_value(PreflightReport {
+                        target: None,
                         ok: true,
                         workflow: params["workflow"]
                             .as_str()
@@ -7268,6 +7274,7 @@ fn start_run_readiness_and_typed_inputs_contract(cx: &mut TestAppContext) {
                         let wf = parsed.run.workflow;
                         if send_input_invalid_report.load(Ordering::Acquire) {
                             return Ok(serde_json::to_value(PreflightReport {
+                                target: None,
                                 ok: false,
                                 workflow: wf,
                                 base_sha: "abc1234".into(),
@@ -7293,6 +7300,7 @@ fn start_run_readiness_and_typed_inputs_contract(cx: &mut TestAppContext) {
                         }
                         if send_empty_inputs_error.load(Ordering::Acquire) {
                             return Ok(serde_json::to_value(PreflightReport {
+                                target: None,
                                 ok: false,
                                 workflow: wf,
                                 base_sha: String::new(),
@@ -7380,6 +7388,7 @@ fn start_run_readiness_and_typed_inputs_contract(cx: &mut TestAppContext) {
                             _ => Vec::new(),
                         };
                         Ok(serde_json::to_value(PreflightReport {
+                            target: None,
                             ok: true,
                             workflow: wf,
                             base_sha: "abc1234".into(),
@@ -7405,7 +7414,19 @@ fn start_run_readiness_and_typed_inputs_contract(cx: &mut TestAppContext) {
                         rv.revision = idx as u64;
                         Ok(serde_json::to_value(rv).unwrap())
                     }
-                    Method::RunList | Method::ProjectList | Method::DecisionList => {
+                    Method::WorkspaceSave => Ok(params["workspace"].clone()),
+                    Method::WorkspaceList => {
+                        let saved = recorded
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .filter(|(method, _)| *method == Method::WorkspaceSave)
+                            .map(|(_, params)| params["workspace"].clone())
+                            .collect::<Vec<_>>();
+                        Ok(json!({"items": saved, "can_manage": true}))
+                    }
+                    Method::ProjectList => Ok(json!({"items":["api=/test/api","docs=/test/docs"]})),
+                    Method::RunList | Method::DecisionList => {
                         Ok(json!({ "items": [], "next_cursor": null }))
                     }
                     _ => Ok(json!({ "ok": true })),
@@ -7789,6 +7810,59 @@ fn start_run_readiness_and_typed_inputs_contract(cx: &mut TestAppContext) {
     );
     main_cx.run_until_parked();
 
+    send_input_invalid_report.store(false, Ordering::Release);
+    store.update(&mut main_cx, |s, cx| {
+        assert!(s.workspace_picker.can_manage);
+        s.open_factory_tab(FactorySection::StartRun);
+        s.workspace_picker.draft = Some(yunta_domain::workspaces::Workspace {
+            name: "Payments Team".into(),
+            projects: s.projects.iter().map(|p| p.name.clone()).collect(),
+            ..Default::default()
+        });
+        cx.notify();
+    });
+    connection.update(&mut main_cx, |c, cx| c.create_workspace(cx));
+    wait_until(
+        &mut main_cx,
+        &|s| s.workspace_picker.selected.as_deref() == Some("payments-team"),
+        "workspace creation",
+    );
+    store.read_with(&main_cx, |s, _| {
+        assert!(!s.can_start_run());
+        assert!(s.start_preflight.is_none());
+        assert_eq!(s.workspace_picker.project, None);
+    });
+    connection.update(&mut main_cx, |c, cx| {
+        c.select_workspace(Some("payments-team".into()), Some("api".into()), cx)
+    });
+    wait_until(
+        &mut main_cx,
+        &|s| {
+            s.start_preflight
+                .as_ref()
+                .is_some_and(|report| report.ok && report.workflow == "yunta/fix")
+        },
+        "selected project's readiness check",
+    );
+    let before = run_counter.load(Ordering::SeqCst);
+    factory_view.update(&mut main_cx, |fv, cx| fv.trigger_start_run(cx));
+    wait_until(
+        &mut main_cx,
+        &|s| !s.start_run_submitting && run_counter.load(Ordering::SeqCst) > before,
+        "project-specific launch",
+    );
+    {
+        let calls = recorded.lock().unwrap();
+        assert!(calls
+            .iter()
+            .any(|(m, p)| *m == Method::WorkflowList && p["project"] == "api"));
+        for method in [Method::RunPreflight, Method::RunStart] {
+            let params = &calls.iter().rev().find(|(m, _)| *m == method).unwrap().1;
+            assert_eq!(params["workspace"], "payments-team");
+            assert_eq!(params["project"], "api");
+        }
+    }
+
     // Daemon switch clears store inputs + workflow + managed TextInput entities.
     let next_daemon = DaemonOption {
         id: "local:/tmp/yunta-other.sock".to_string(),
@@ -7804,6 +7878,8 @@ fn start_run_readiness_and_typed_inputs_contract(cx: &mut TestAppContext) {
     store.read_with(&main_cx, |s, _| {
         assert!(s.start_run_inputs.is_empty());
         assert!(s.start_run_inputs_workflow.is_empty());
+        assert!(s.workspace_picker.selected.is_none());
+        assert!(s.workspace_picker.items.is_empty());
         assert!(!s.start_run_optional_inputs_expanded);
     });
     assert_eq!(
@@ -7918,6 +7994,7 @@ fn providers_view_renders_gateway_metadata_and_gateway_unavailable_preflight(
                         Ok(serde_json::to_value(Vec::<ProviderModelCatalogView>::new()).unwrap())
                     }
                     Method::RunPreflight => Ok(serde_json::to_value(PreflightReport {
+                        target: None,
                         ok: false,
                         workflow: "ship".to_string(),
                         base_sha: "abc123".to_string(),

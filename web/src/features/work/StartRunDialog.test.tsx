@@ -946,4 +946,73 @@ describe("StartRunDialog", () => {
     });
     expect(screen.getByRole("button", { name: "Open Providers" })).toBeTruthy();
   });
+
+  it("previews the exact repository and scope and sends the same workspace and project on launch", async () => {
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue({
+      role: "runner",
+      actor_id: "alice",
+      capabilities: ["web"],
+      server_version: "0.1.0",
+      protocol_version: 1,
+    });
+    window.localStorage.setItem(
+      "yunta.web.workspaceProject",
+      JSON.stringify({ activeWorkspace: "checkout", activeProject: "api" }),
+    );
+    const call = vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "workspace.list")
+        return {
+          can_manage: false,
+          items: [
+            {
+              id: "checkout",
+              name: "Checkout",
+              projects: ["api"],
+              members: [{ subject: "alice", project: "api", access: "run" }],
+            },
+          ],
+        } as never;
+      if (method === "workflow.list") return { items: WORKFLOWS } as never;
+      if (method === "run.preflight")
+        return {
+          ...GREEN_PREFLIGHT,
+          target: {
+            project_id: "api",
+            workspace: "checkout",
+            repository: "shop/api",
+            repository_id: "test",
+            writable_paths: ["src/**"],
+            changed_paths: [],
+            dynamic_scope: true,
+          },
+        } as never;
+      if (method === "run.start") return { id: "01JTESTRUN0000000000000001" } as never;
+      return {} as never;
+    });
+    renderWithRouter(
+      <ActiveProjectProvider>
+        <StartRunDialog open onOpenChange={vi.fn()} />
+      </ActiveProjectProvider>,
+      new QueryClient(),
+    );
+    expect(await screen.findByText("shop/api")).toBeTruthy();
+    expect(screen.getByText(/src\/\*\*.*runtime paths/)).toBeTruthy();
+    expect(call).toHaveBeenCalledWith("run.preflight", {
+      workflow: "ship",
+      project: "api",
+      workspace: "checkout",
+      mode: "readiness",
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Start run" }));
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith("run.start", {
+        workflow: "ship",
+        project: "api",
+        workspace: "checkout",
+        ask_always: false,
+        request: null,
+      }),
+    );
+  });
 });

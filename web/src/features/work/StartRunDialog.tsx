@@ -1,6 +1,7 @@
 import { useNavigate } from "@tanstack/react-router";
 import { AlertTriangle, Check, ChevronRight, Lock, Wrench } from "lucide-react";
 import { type ReactNode, useEffect, useState } from "react";
+import { RunTarget } from "../../components/RunTarget";
 import { ErrorBanner, LoadingSkeleton } from "../../components/StateNotice";
 import { Button, ModalDialog, TonePill } from "../../components/ui";
 import { useActiveProject } from "../../lib/project";
@@ -20,6 +21,7 @@ import {
   useRunMutations,
   useRunPreflight,
   useWorkflows,
+  useWorkspaceAccess,
 } from "../../protocol/queries";
 import {
   buildRunStartPayload,
@@ -48,12 +50,13 @@ export function StartRunDialog({
   onOpenChange: (open: boolean) => void;
 }) {
   const navigate = useNavigate();
-  const { activeProject } = useActiveProject();
+  const { activeProject, activeWorkspace } = useActiveProject();
   const { initQuery, maintenanceReason } = useMaintenanceState(open);
   const role = initQuery.data?.role;
   const isReadOnly = isReadOnlyRole(role) || !hasMinimumRole(role, "runner");
   const isAdmin = hasMinimumRole(role, "admin");
-  const dialogActive = open && !isReadOnly && !maintenanceReason;
+  const access = useWorkspaceAccess(open && !maintenanceReason);
+  const dialogActive = open && access.canStart && !isReadOnly && !maintenanceReason;
 
   const workflowsQuery = useWorkflows(dialogActive, activeProject);
   const { startRun } = useRunMutations();
@@ -71,11 +74,12 @@ export function StartRunDialog({
   const [optionalOpenByScope, setOptionalOpenByScope] = useState<Record<string, boolean>>({});
 
   const effectiveWorkflow = selectedWorkflow || workflows[0]?.name || "";
-  const scopeKey = `${activeProject ?? ""}::${effectiveWorkflow}`;
+  const scopeKey = `${activeWorkspace ?? ""}::${activeProject ?? ""}::${effectiveWorkflow}`;
   const preflightQuery = useRunPreflight(
     effectiveWorkflow,
     dialogActive && Boolean(effectiveWorkflow),
     activeProject,
+    activeWorkspace,
   );
   const projectConfigQuery = useConfig(
     "project",
@@ -137,7 +141,7 @@ export function StartRunDialog({
     onOpenChange(false);
     if (exists) {
       if (workflowName.includes("/")) {
-        if (activeProject) {
+        if (activeProject && activeProject !== "default") {
           void navigate({ to: "/editor" });
           return;
         }
@@ -151,12 +155,12 @@ export function StartRunDialog({
           placeParam = `other:${summary.place.project}`;
         } else if (summary.place.kind === "person") {
           placeParam = "person";
-        } else if (activeProject) {
+        } else if (activeProject && activeProject !== "default") {
           placeParam = `other:${activeProject}`;
         } else {
           placeParam = "project";
         }
-      } else if (activeProject) {
+      } else if (activeProject && activeProject !== "default") {
         placeParam = `other:${activeProject}`;
       }
       void navigate({
@@ -192,7 +196,15 @@ export function StartRunDialog({
     );
   };
 
+  const mismatchedTarget = Boolean(
+    activeWorkspace &&
+      preflight?.ok &&
+      (preflight.target?.workspace !== activeWorkspace ||
+        preflight.target.project_id !== activeProject),
+  );
   const preflightBlocksStart =
+    !dialogActive ||
+    mismatchedTarget ||
     Boolean(maintenanceReason) ||
     preflightQuery.isLoading ||
     preflightQuery.isFetching ||
@@ -251,6 +263,7 @@ export function StartRunDialog({
       request,
       askAlways,
       project: activeProject,
+      workspace: activeWorkspace,
       customInputs: partitionedInputs.customInputs,
       inputOverrides: currentOverrides,
     });
@@ -385,6 +398,24 @@ export function StartRunDialog({
             <span>{initSuccessNotice}</span>
           </div>
         ) : null}
+
+        {!access.canStart && !access.catalog.isLoading ? (
+          <p role="alert" className="text-body text-tone-danger-fg">
+            Run access is unavailable for the selected workspace and project.
+          </p>
+        ) : null}
+        {mismatchedTarget ? (
+          <p role="alert" className="text-body text-tone-danger-fg">
+            The preview does not match the selected workspace and project. Choose the target again.
+          </p>
+        ) : null}
+        {preflight?.target ? (
+          <RunTarget target={preflight.target} />
+        ) : (
+          <p className="text-label text-ink-muted">
+            {activeWorkspace ? `${activeWorkspace} / ` : ""}Project {activeProject ?? "default"}
+          </p>
+        )}
 
         {initProjectMutation.isError ? <ErrorBanner error={initProjectMutation.error} /> : null}
 

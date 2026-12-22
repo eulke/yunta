@@ -1,0 +1,264 @@
+//! Project and workspace selectors for the desktop Start Run form.
+
+use gpui::{div, prelude::*, Context, Div, Focusable, SharedString};
+use surco_tokens::{RadiusStep, Space, TypeRole};
+use yunta_domain::workspaces::Workspace;
+use yunta_protocol::views::RunTargetView;
+
+use super::{primary_btn, section_label, small_btn, DesktopTheme, FactoryWorkspaceView};
+
+pub(super) fn destination(target: &RunTargetView) -> String {
+    let mut parts = Vec::new();
+    if let Some(workspace) = &target.workspace {
+        parts.push(workspace.as_str());
+    }
+    parts.push(&target.project_id);
+    if let Some(repository) = &target.repository {
+        parts.push(repository);
+    }
+    if let Some(item) = &target.work_item {
+        parts.push(item);
+    }
+    parts.join("  /  ")
+}
+
+fn hint(text: impl Into<SharedString>, theme: &DesktopTheme) -> Div {
+    div()
+        .text_size(theme.type_px(TypeRole::Caption))
+        .text_color(theme.ink_muted())
+        .child(text.into())
+}
+
+impl FactoryWorkspaceView {
+    pub(super) fn workspace_picker(&self, theme: &DesktopTheme, cx: &mut Context<Self>) -> Div {
+        let s = self.store.read(cx);
+        let picker = s.workspace_picker.clone();
+        let can_manage = picker.can_manage && s.is_admin() && s.maintenance_reason.is_none();
+        let enabled = !s.start_run_submitting && !s.init_submitting && !picker.saving;
+        let projects = s.projects.clone();
+        let mut card = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .p(theme.space(Space::Md))
+            .gap(theme.space(Space::Sm))
+            .rounded(theme.radius(RadiusStep::Sm))
+            .bg(theme.surface_raised())
+            .border_1()
+            .border_color(theme.border_subtle());
+
+        if let Some(draft) = picker.draft.as_ref().filter(|_| can_manage) {
+            card = card.child(section_label("NEW WORKSPACE", theme))
+                .child(self.workspace_name_input.clone())
+                .child(hint("Choose registered projects. Only administrators have access until you assign members.", theme));
+            let mut choices = div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap(theme.space(Space::Xs));
+            if projects.is_empty() {
+                choices = choices.child(hint(
+                    "Register a project first. Drop a repository folder in the Sessions dock.",
+                    theme,
+                ));
+            }
+            for project in projects {
+                let id = project.name;
+                let selected = draft.projects.contains(&id);
+                let label = if selected {
+                    format!("✓ {id}")
+                } else {
+                    id.clone()
+                };
+                choices = choices.child(small_btn(
+                    &format!("workspace-include-{id}"),
+                    &label,
+                    enabled,
+                    theme,
+                    cx.listener(move |this, _, _, cx| {
+                        this.store.update(cx, |s, cx| {
+                            if let Some(draft) = &mut s.workspace_picker.draft {
+                                if draft.projects.contains(&id) {
+                                    draft.projects.retain(|p| p != &id);
+                                } else {
+                                    draft.projects.push(id.clone());
+                                }
+                                s.workspace_picker.error = None;
+                                cx.notify();
+                            }
+                        })
+                    }),
+                ));
+            }
+            card = card.child(choices);
+            if let Some(message) = picker.error {
+                card = card.child(hint(message, theme).text_color(theme.tone_warning_fg()));
+            }
+            return card.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(theme.space(Space::Sm))
+                    .child(primary_btn(
+                        "workspace-save",
+                        if picker.saving {
+                            "Creating..."
+                        } else {
+                            "Create workspace"
+                        },
+                        enabled && !draft.name.trim().is_empty() && !draft.projects.is_empty(),
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.connection.update(cx, |c, cx| c.create_workspace(cx))
+                        }),
+                    ))
+                    .child(small_btn(
+                        "workspace-cancel",
+                        "Cancel",
+                        enabled,
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.store.update(cx, |s, cx| {
+                                s.workspace_picker.draft = None;
+                                s.workspace_picker.error = None;
+                                cx.notify();
+                            })
+                        }),
+                    )),
+            );
+        }
+
+        let mut heading = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .child(section_label("WORKSPACE", theme));
+        if can_manage {
+            heading = heading.child(small_btn(
+                "workspace-new",
+                "+ New workspace",
+                enabled,
+                theme,
+                cx.listener(|this, _, window, cx| {
+                    this.store.update(cx, |s, cx| {
+                        s.workspace_picker.draft = Some(Workspace::default());
+                        s.workspace_picker.error = None;
+                        cx.notify();
+                    });
+                    this.workspace_name_input.focus_handle(cx).focus(window, cx);
+                }),
+            ));
+        }
+        let mut choices = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .gap(theme.space(Space::Xs))
+            .child(
+                small_btn(
+                    "workspace-current",
+                    "Current project",
+                    enabled,
+                    theme,
+                    cx.listener(|this, _, _, cx| {
+                        this.connection
+                            .update(cx, |c, cx| c.select_workspace(None, None, cx))
+                    }),
+                )
+                .when(picker.selected.is_none(), |el| {
+                    el.bg(theme.control_selected())
+                        .border_color(theme.control_selected_border())
+                }),
+            );
+        for workspace in &picker.items {
+            let id = workspace.id.clone();
+            let selected = picker.selected.as_ref() == Some(&id);
+            choices = choices.child(
+                small_btn(
+                    &format!("workspace-choose-{id}"),
+                    &workspace.name,
+                    enabled,
+                    theme,
+                    cx.listener(move |this, _, _, cx| {
+                        this.connection
+                            .update(cx, |c, cx| c.select_workspace(Some(id.clone()), None, cx))
+                    }),
+                )
+                .when(selected, |el| {
+                    el.bg(theme.control_selected())
+                        .border_color(theme.control_selected_border())
+                }),
+            );
+        }
+        card = card.child(heading).child(choices);
+        if let Some(active) = picker.active() {
+            let mut projects = div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap(theme.space(Space::Xs));
+            for project in &active.projects {
+                let selected = picker.project.as_ref() == Some(project);
+                let workspace = active.id.clone();
+                let id = project.clone();
+                projects = projects.child(
+                    small_btn(
+                        &format!("workspace-target-{id}"),
+                        project,
+                        enabled,
+                        theme,
+                        cx.listener(move |this, _, _, cx| {
+                            this.connection.update(cx, |c, cx| {
+                                c.select_workspace(Some(workspace.clone()), Some(id.clone()), cx)
+                            })
+                        }),
+                    )
+                    .when(selected, |el| {
+                        el.bg(theme.control_selected())
+                            .border_color(theme.control_selected_border())
+                    }),
+                );
+            }
+            card = card
+                .child(section_label("TARGET PROJECT", theme))
+                .child(projects);
+            if !picker.allows_run() {
+                card = card.child(hint(
+                    if picker.project.is_some() {
+                        "You have read access to this project."
+                    } else {
+                        "Select one project to load its workflows."
+                    },
+                    theme,
+                ));
+            }
+        } else if picker.selected.is_some() {
+            card = card.child(hint(
+                "This workspace is unavailable. Choose a different destination.",
+                theme,
+            ));
+        }
+        if let Some(target) = self
+            .store
+            .read(cx)
+            .start_preflight
+            .as_ref()
+            .and_then(|p| p.target.as_ref())
+        {
+            let mut scope = target.writable_paths.clone();
+            if target.dynamic_scope {
+                scope.push("paths selected at runtime".into());
+            }
+            let label = if scope.is_empty() {
+                "read only".into()
+            } else {
+                scope.join(", ")
+            };
+            card = card
+                .child(hint(destination(target), theme))
+                .child(hint(format!("Write scope: {label}"), theme));
+        }
+        card
+    }
+}

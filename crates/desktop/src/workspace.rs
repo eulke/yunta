@@ -23,6 +23,7 @@ use yunta_domain::initiative::InitiativeView;
 use yunta_domain::knowledge::KnowledgeSourceSpec;
 use yunta_domain::learning::LearningProposal;
 use yunta_domain::metrics::MetricsSummaryView;
+use yunta_domain::workspaces::{Access, Workspace, WorkspaceListResult};
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::{KnowledgeSearchHit, MergeQueueStatusView, Method, Role};
 use yunta_protocol::views::{
@@ -537,6 +538,58 @@ pub struct TerminalLaunchRequest {
 pub struct ProjectEntry {
     pub name: String,
     pub path: String,
+}
+
+/// Product workspace selection shared by the sessions dock and the Start Run form.
+#[derive(Debug, Clone, Default)]
+pub struct WorkspacePicker {
+    pub items: Vec<Workspace>,
+    pub workflows: Vec<WorkflowSummaryView>,
+    pub can_manage: bool,
+    pub selected: Option<String>,
+    pub project: Option<String>,
+    pub draft: Option<Workspace>,
+    pub saving: bool,
+    pub error: Option<String>,
+}
+
+impl WorkspacePicker {
+    pub fn active(&self) -> Option<&Workspace> {
+        let id = self.selected.as_ref()?;
+        self.items.iter().find(|w| &w.id == id)
+    }
+
+    pub fn allows_run(&self) -> bool {
+        if self.selected.is_none() {
+            return true;
+        }
+        let (Some(workspace), Some(project)) = (self.active(), &self.project) else {
+            return false;
+        };
+        workspace.projects.contains(project)
+            && (self.can_manage
+                || workspace
+                    .members
+                    .iter()
+                    .any(|m| &m.project == project && m.access >= Access::Run))
+    }
+
+    pub fn new_workspace(&self) -> Result<Workspace, String> {
+        let mut draft = self.draft.clone().ok_or("Open New workspace first.")?;
+        draft.name = draft.name.trim().to_owned();
+        draft.id = draft
+            .name
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|p| !p.is_empty())
+            .collect::<Vec<_>>()
+            .join("-")
+            .to_ascii_lowercase();
+        if self.items.iter().any(|w| w.id == draft.id) {
+            return Err("A workspace already uses this name.".into());
+        }
+        draft.validate(&self.items).map_err(str::to_owned)?;
+        Ok(draft)
+    }
 }
 
 /// Live transport health shown in the status bar and titlebar.
@@ -1187,6 +1240,7 @@ pub struct DesktopStore {
     pub status_notice: Option<StatusNotice>,
 
     pub projects: Vec<ProjectEntry>,
+    pub workspace_picker: WorkspacePicker,
     pub runs: Vec<RunView>,
     pub workflows: Vec<WorkflowSummaryView>,
     pub open_decisions: BTreeMap<RunId, Vec<DecisionSummaryView>>,
@@ -1314,6 +1368,7 @@ impl DesktopStore {
             },
             status_notice: None,
             projects: Vec::new(),
+            workspace_picker: WorkspacePicker::default(),
             runs: Vec::new(),
             workflows: Vec::new(),
             open_decisions: BTreeMap::new(),
@@ -1409,6 +1464,16 @@ impl DesktopStore {
     pub fn load_preview_dataset(&mut self) {
         let data = build_preview_dataset();
         self.projects = data.projects;
+        self.workspace_picker = WorkspacePicker {
+            can_manage: true,
+            items: vec![Workspace {
+                name: "Engineering".into(),
+                id: "engineering".into(),
+                projects: self.projects.iter().map(|p| p.name.clone()).collect(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
         self.workflows = data.workflows;
         self.loaded_decisions = data.decisions;
         self.voice_streams = data.voice;
@@ -1503,7 +1568,9 @@ impl DesktopStore {
     /// Returns `true` when the active session can invoke `run.preflight` and `run.start`.
     #[must_use]
     pub fn can_start_run(&self) -> bool {
-        !self.is_read_only()
+        self.workspace_picker.allows_run()
+            && self.workspace_picker.draft.is_none()
+            && !self.is_read_only()
             && self.maintenance_reason.is_none()
             && self
                 .connected_role
@@ -1519,6 +1586,15 @@ impl DesktopStore {
             && self.is_admin()
     }
 
+    /// A project-specific launch does not change the source open in the workflow editor.
+    pub fn start_workflows(&self) -> &[WorkflowSummaryView] {
+        if self.workspace_picker.selected.is_some() && !self.active_daemon.is_preview {
+            &self.workspace_picker.workflows
+        } else {
+            &self.workflows
+        }
+    }
+
     /// Resolves the workflow name targeted by the Start Run preflight and launch form.
     #[must_use]
     pub fn effective_start_workflow(&self) -> String {
@@ -1526,7 +1602,7 @@ impl DesktopStore {
         if !trimmed.is_empty() {
             return trimmed.to_string();
         }
-        self.workflows
+        self.start_workflows()
             .first()
             .map(|w| w.name.clone())
             .unwrap_or_default()
@@ -2925,6 +3001,7 @@ impl DesktopStore {
         self.runs.clear();
         self.workflows.clear();
         self.projects.clear();
+        self.workspace_picker = WorkspacePicker::default();
         self.open_decisions.clear();
         self.loaded_decisions.clear();
         self.voice_streams.clear();
@@ -2974,6 +3051,57 @@ impl DesktopStore {
             self.operational_state = OperationalState::Loading;
         }
         closed_handles
+    }
+
+    /// Clears project-specific inputs and readiness when the destination changes.
+    pub fn select_workspace(&mut self, id: Option<String>, project: Option<String>) -> bool {
+        if self.start_run_submitting || self.init_submitting || self.workspace_picker.saving {
+            return false;
+        }
+        let project = match &id {
+            None => None,
+            Some(id) => {
+                let Some(item) = self.workspace_picker.items.iter().find(|w| &w.id == id) else {
+                    return false;
+                };
+                match project {
+                    Some(p) if item.projects.contains(&p) => Some(p),
+                    Some(_) => return false,
+                    None if item.projects.len() == 1 => item.projects.first().cloned(),
+                    None => None,
+                }
+            }
+        };
+        self.workspace_picker.selected = id;
+        self.workspace_picker.project = project;
+        self.workspace_picker.error = None;
+        self.workspace_picker.draft = None;
+        self.start_preflight = None;
+        self.start_run_error = None;
+        self.start_run_preflight_loading = false;
+        self.start_run_inputs.clear();
+        self.start_run_inputs_workflow.clear();
+        self.start_run_optional_inputs_expanded = false;
+        self.init_preview = None;
+        self.init_preview_loading = false;
+        self.init_show_yaml = false;
+        if !self.active_daemon.is_preview {
+            self.start_run_workflow.clear();
+            self.workspace_picker.workflows.clear();
+        }
+        true
+    }
+
+    pub fn apply_workspace_list(&mut self, list: WorkspaceListResult) {
+        self.workspace_picker.items = list.items;
+        self.workspace_picker.can_manage = list.can_manage;
+        if !list.can_manage {
+            self.workspace_picker.draft = None;
+        }
+        if !self.workspace_picker.allows_run() {
+            self.start_preflight = None;
+            self.init_preview = None;
+        }
     }
 
     /// Updates registered projects from `project.list` `"name=path"` items without dismissing

@@ -6,6 +6,8 @@
 //! `PolicyOff` notices and `ReadOnly` / non-Admin mutation locks) and renders
 //! Health telemetry with GPU `PathBuilder` charts paired with a tabular toggle.
 
+mod workspaces;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
@@ -76,6 +78,7 @@ pub struct FactoryWorkspaceView {
     origin: WindowOrigin,
     active_section: FactorySection,
     focus: FocusHandle,
+    workspace_name_input: Entity<TextInput>,
     start_workflow_input: Entity<TextInput>,
     start_request_input: Entity<TextInput>,
     start_input_entities: BTreeMap<(String, String), Entity<TextInput>>,
@@ -105,6 +108,26 @@ impl FactoryWorkspaceView {
         cx: &mut Context<Self>,
     ) -> Self {
         let theme = store.read(cx).theme;
+        let workspace_name_input = cx.new(|cx| TextInput::new("Workspace name", false, theme, cx));
+        cx.subscribe(&workspace_name_input, |this, _, event, cx| match event {
+            TextInputEvent::Changed(text) => this.store.update(cx, |s, cx| {
+                if let Some(draft) = &mut s.workspace_picker.draft {
+                    draft.name = text.clone();
+                    s.workspace_picker.error = None;
+                    cx.notify();
+                }
+            }),
+            TextInputEvent::Submitted(_) => {
+                this.connection.update(cx, |c, cx| c.create_workspace(cx))
+            }
+            TextInputEvent::Cancelled => this.store.update(cx, |s, cx| {
+                if !s.workspace_picker.saving {
+                    s.workspace_picker.draft = None;
+                    cx.notify();
+                }
+            }),
+        })
+        .detach();
         let start_workflow_input = cx.new(|cx| {
             TextInput::new(
                 "Workflow name (Enter to check preflight)...",
@@ -222,6 +245,18 @@ impl FactoryWorkspaceView {
                 this.start_request_input.update(cx, |i, cx| i.clear(cx));
                 this.settings_input.update(cx, |i, cx| i.clear(cx));
             }
+            let picker = &store.read(cx).workspace_picker;
+            let name = picker
+                .draft
+                .as_ref()
+                .map(|w| w.name.clone())
+                .unwrap_or_default();
+            let saving = picker.saving;
+            this.workspace_name_input.update(cx, |i, cx| {
+                i.set_theme(theme);
+                i.set_disabled(saving, None);
+                i.set_text(name, cx);
+            });
             this.start_workflow_input
                 .update(cx, |i, _| i.set_theme(theme));
             this.start_request_input
@@ -244,6 +279,7 @@ impl FactoryWorkspaceView {
             origin: WindowOrigin::Main,
             active_section: FactorySection::Work,
             focus: cx.focus_handle(),
+            workspace_name_input,
             start_workflow_input,
             start_request_input,
             start_input_entities: BTreeMap::new(),
@@ -744,7 +780,7 @@ impl FactoryWorkspaceView {
                 })
                 .unwrap_or_default();
             (
-                s.workflows.clone(),
+                s.start_workflows().to_vec(),
                 active_wf,
                 s.start_preflight.clone(),
                 s.start_run_preflight_loading,
@@ -860,6 +896,11 @@ impl FactoryWorkspaceView {
                     .text_color(theme.tone_warning_fg())
                     .child(role_msg),
             );
+        }
+
+        col = col.child(self.workspace_picker(theme, cx));
+        if self.store.read(cx).workspace_picker.draft.is_some() {
+            return col.into_any_element();
         }
 
         // Workflow selector pills + custom workflow input
@@ -2080,6 +2121,17 @@ impl FactoryWorkspaceView {
                             .clone()
                             .unwrap_or_else(|| format!("{} run", run.workflow));
                         let branch = run.branch.clone().unwrap_or_else(|| "detached".to_string());
+                        let target = run
+                            .target
+                            .as_ref()
+                            .map(|target| {
+                                format!(
+                                    "{} | {} audited paths | ",
+                                    workspaces::destination(target),
+                                    target.changed_paths.len()
+                                )
+                            })
+                            .unwrap_or_default();
                         let is_running_or_waiting =
                             matches!(run.status, RunStatus::Running | RunStatus::Waiting);
                         let is_stopped = run.status == RunStatus::Stopped;
@@ -2160,7 +2212,7 @@ impl FactoryWorkspaceView {
                                                 )
                                                 .text_color(theme.ink_muted())
                                                 .child(SharedString::from(format!(
-                                                    "{} | branch {} | {}",
+                                                    "{target}{} | branch {} | {}",
                                                     format_run_status(run.status),
                                                     branch,
                                                     crate::workspace::format_run_progress(&run)

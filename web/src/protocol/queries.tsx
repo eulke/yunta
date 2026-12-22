@@ -1,4 +1,4 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   createContext,
   useCallback,
@@ -9,6 +9,7 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
+import { useActiveProject } from "../lib/project";
 import {
   extractConflictRevision,
   isUnauthenticatedError,
@@ -76,6 +77,8 @@ export const queryKeys = {
       ? (["workflowGraph", { workflow, runId, project }] as const)
       : (["workflowGraph", { workflow, runId }] as const),
   projects: ["projects"] as const,
+  workspaces: ["workspaces"] as const,
+  workItems: ["workItems"] as const,
   mergeQueue: (projectId?: string) => ["mergeQueue", projectId ?? null] as const,
   mergeQueueVerify: (itemId: string) => ["mergeQueueVerify", itemId] as const,
   initiatives: ["initiatives"] as const,
@@ -92,8 +95,12 @@ export const queryKeys = {
     project && scope !== "person"
       ? (["config", scope ?? "effective", { project }] as const)
       : (["config", scope ?? "effective"] as const),
-  preflight: (workflow: string, project?: string | null) =>
-    project ? (["preflight", workflow, { project }] as const) : (["preflight", workflow] as const),
+  preflight: (workflow: string, project?: string | null, workspace?: string | null) =>
+    workspace
+      ? (["preflight", workflow, { project, workspace }] as const)
+      : project
+        ? (["preflight", workflow, { project }] as const)
+        : (["preflight", workflow] as const),
   projectInitPreview: ["projectInitPreview"] as const,
   projectInitPreviewFor: (project?: string | null) =>
     project ? (["projectInitPreview", { project }] as const) : (["projectInitPreview"] as const),
@@ -255,6 +262,8 @@ function invalidateAllRealtimeCaches(
   void queryClient.invalidateQueries({ queryKey: ["preflight"] });
   void queryClient.invalidateQueries({ queryKey: ["workflows"] });
   void queryClient.invalidateQueries({ queryKey: queryKeys.projects });
+  void queryClient.invalidateQueries({ queryKey: queryKeys.workspaces });
+  void queryClient.invalidateQueries({ queryKey: queryKeys.workItems });
   void queryClient.invalidateQueries({ queryKey: ["mergeQueue"] });
   void queryClient.invalidateQueries({ queryKey: ["mergeQueueVerify"] });
   void queryClient.invalidateQueries({ queryKey: queryKeys.initiatives });
@@ -603,10 +612,19 @@ export function useInitialize(enabled = true) {
   });
 }
 
-export function useRuns(all = false, enabled = true, project?: string | null) {
+export function useRuns(
+  all = false,
+  enabled = true,
+  project?: string | null,
+  workspace?: string | null,
+) {
   return useQuery({
     queryKey: queryKeys.runs(all, project),
     queryFn: () => yuntaClient.call("run.list", project ? { all, project } : { all }),
+    select: (page) =>
+      workspace
+        ? { ...page, items: page.items.filter((run) => run.target?.workspace === workspace) }
+        : page,
     enabled,
     staleTime: 10_000,
   });
@@ -807,14 +825,21 @@ export function useConfig(scope?: "project" | "person", enabled = true, project?
   });
 }
 
-export function useRunPreflight(workflow: string, enabled = true, project?: string | null) {
+export function useRunPreflight(
+  workflow: string,
+  enabled = true,
+  project?: string | null,
+  workspace?: string | null,
+) {
   return useQuery({
-    queryKey: queryKeys.preflight(workflow, project),
+    queryKey: queryKeys.preflight(workflow, project, workspace),
     queryFn: () =>
-      yuntaClient.call(
-        "run.preflight",
-        project ? { workflow, project, mode: "readiness" } : { workflow, mode: "readiness" },
-      ),
+      yuntaClient.call("run.preflight", {
+        workflow,
+        mode: "readiness",
+        ...(project ? { project } : {}),
+        ...(workspace ? { workspace } : {}),
+      }),
     enabled: enabled && workflow.length > 0,
     staleTime: 5_000,
     retry: false,
@@ -898,6 +923,44 @@ export function useMetricsFlaky(enabled = true) {
   });
 }
 
+export function useWorkspaces(enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.workspaces,
+    queryFn: () => yuntaClient.call("workspace.list", {}),
+    enabled,
+    staleTime: 10_000,
+    refetchInterval: 30_000,
+    retry: false,
+  });
+}
+
+export function useWorkspaceAccess(enabled: boolean) {
+  const { activeProject, activeWorkspace } = useActiveProject();
+  const catalog = useWorkspaces(enabled && Boolean(activeWorkspace));
+  const workspace = catalog.data?.items?.find((item) => item.id === activeWorkspace);
+  const runnableProjects =
+    workspace?.projects.filter(
+      (project) =>
+        catalog.data?.can_manage ||
+        workspace.members?.some((grant) => grant.project === project && grant.access !== "read"),
+    ) ?? [];
+  return {
+    catalog,
+    workspace,
+    runnableProjects,
+    canStart:
+      activeWorkspace === null || (!catalog.isError && runnableProjects.includes(activeProject)),
+  };
+}
+
+export function useWorkItems(workspace: string | null) {
+  return useQuery({
+    queryKey: [...queryKeys.workItems, workspace],
+    queryFn: () => yuntaClient.call("work.list", workspace ? { workspace } : {}),
+    refetchInterval: 5_000,
+  });
+}
+
 export function useProjects(enabled = true) {
   return useQuery({
     queryKey: queryKeys.projects,
@@ -978,13 +1041,21 @@ export function useAdoptionStatus(packRef?: string, enabled = true, projectId?: 
   });
 }
 
-export function useKnowledgeSources(enabled = true) {
-  return useQuery({
-    queryKey: queryKeys.knowledgeSources,
-    queryFn: () => yuntaClient.call("knowledge.sources", {}),
-    enabled,
+function knowledgeSourcesFor(projectId?: string | null) {
+  return {
+    queryKey: [...queryKeys.knowledgeSources, projectId ?? null],
+    queryFn: () =>
+      yuntaClient.call("knowledge.sources", projectId ? { project_id: projectId } : {}),
     staleTime: 30_000,
-  });
+  };
+}
+
+export function useKnowledgeSources(enabled = true, projectId?: string | null) {
+  return useQuery({ ...knowledgeSourcesFor(projectId), enabled });
+}
+
+export function useWorkspaceSources(projects: string[]) {
+  return useQueries({ queries: projects.map(knowledgeSourcesFor) });
 }
 
 export function useKnowledgeSearch(
@@ -1272,11 +1343,19 @@ export function useMergeQueueMutations() {
 }
 
 export function useInitiativeMutations() {
+  const { activeWorkspace } = useActiveProject();
   const qc = useQueryClient();
-  const invalidate = () => void qc.invalidateQueries({ queryKey: queryKeys.initiatives });
+  const invalidate = () => {
+    void qc.invalidateQueries({ queryKey: queryKeys.initiatives });
+    void qc.invalidateQueries({ queryKey: queryKeys.workItems });
+  };
   return {
     start: useMutation({
-      mutationFn: (id: string) => yuntaClient.call("initiative.start", { id }),
+      mutationFn: (id: string) =>
+        yuntaClient.call("initiative.start", {
+          id,
+          ...(activeWorkspace ? { workspace: activeWorkspace } : {}),
+        }),
       onSuccess: invalidate,
     }),
     pause: useMutation({
