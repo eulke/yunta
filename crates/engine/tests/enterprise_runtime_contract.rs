@@ -2570,19 +2570,14 @@ async fn the_preflight_says_what_refuses_the_launch(engine: &Engine, code: &str)
         .preflight_for_caller_with_mode(&request, PreflightMode::Launch, true, false)
         .unwrap();
     let said = preflight_provider_issues(&report);
-    assert!(!report.ok, "{report:#?}");
+    assert!(!report.ok(), "{report:#?}");
     assert!(
         said.iter().any(|(said_code, _, _)| said_code == code),
         "the preflight names `{code}`: {report:#?}"
     );
-    for (said_code, message, fix) in &said {
-        assert!(
-            report
-                .errors
-                .contains(&format!("[{said_code}] {message}: {fix}")),
-            "{report:#?}"
-        );
-    }
+    let mut once = said.clone();
+    once.dedup();
+    assert_eq!(once, said, "each issue is said once: {report:#?}");
 
     let run = engine
         .start_run(&request, Actor::person("alice", Surface::Cli))

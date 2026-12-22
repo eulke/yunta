@@ -58,6 +58,15 @@ export const RUN_ONLY_CAP_KINDS = [
   "tokens",
 ] as const satisfies readonly CapKind[];
 
+/** What a person reads as a preflight report's status, by its mode and whether it is ok. */
+export const PREFLIGHT_STATUS = {
+  launch: { ok: "ready to launch", blocked: "blocked" },
+  readiness: { ok: "ready for inputs", blocked: "blocked" },
+} as const satisfies Record<PreflightMode, { ok: string; blocked: string }>;
+
+/** The rule of the error a start is refused with, whose data is the launch preflight report. */
+export const PREFLIGHT_REFUSAL_RULE = "preflight_blocked";
+
 export type AcceptedDeviation = {
   accepted_by: string;
   base_only?: boolean | undefined;
@@ -2076,8 +2085,14 @@ export type PreflightIssueKind = {
   code: "workflow_invalid";
   rule: string;
 } | {
-  code: "input_invalid";
+  code: "input_missing";
   input: string;
+} | {
+  code: "input_invalid";
+  expected: string;
+  input: string;
+} | {
+  code: "override_invalid";
   rule: string;
 } | {
   code: "policy_denied";
@@ -2089,8 +2104,6 @@ export type PreflightIssueKind = {
 } | {
   code: "base_ref_invalid";
 } | {
-  code: "maintenance_required";
-} | {
   code: "gateway_unavailable";
   provider: string;
 };
@@ -2099,9 +2112,9 @@ export type PreflightMode = "launch" | "readiness";
 
 export type PreflightReport = {
   base_sha: string;
-  errors: Array<string>;
   inputs?: Array<WorkflowInputView> | undefined;
-  issues?: Array<PreflightIssue> | undefined;
+  issues: Array<PreflightIssue>;
+  mode: PreflightMode;
   ok: boolean;
   project_initialized?: boolean | undefined;
   warnings: Array<string>;
@@ -2642,6 +2655,20 @@ export type RunResumeParams = {
   grant_tokens?: number | null | undefined;
   run_id: RunId;
   runner_override?: RunnerName | null | undefined;
+};
+
+export type RunStartParams = {
+  ask_always?: boolean | undefined;
+  base?: string | null | undefined;
+  gates?: Record<string, OptionId> | undefined;
+  idempotency_key?: string | null | undefined;
+  inputs?: Record<string, string> | undefined;
+  project?: string | null | undefined;
+  request?: string | null | undefined;
+  return_after_commit?: boolean | undefined;
+  runners?: Record<string, RunnerName> | undefined;
+  with_changes?: boolean | undefined;
+  workflow: string;
 };
 
 export type RunStatsParams = {
@@ -3392,7 +3419,7 @@ export type WorkflowSaveResult = {
 
 export type WorkflowSourceView = {
   gates: Record<string, Array<string>>;
-  inputs: Array<string>;
+  inputs: Array<WorkflowInputView>;
   name: string;
   place: WorkflowPlace;
   revision: string;
@@ -3661,7 +3688,7 @@ export interface MethodMap {
     errors: ProtocolErrorCode;
   };
   "run.start": {
-    params: RunRequest;
+    params: RunStartParams;
     result: RunView;
     minRole: "runner";
     errors: ProtocolErrorCode;

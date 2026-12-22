@@ -82,23 +82,15 @@ pub(super) async fn handle_run(ctx: &CommandCtx<'_>, args: RunArgs) -> CliOutput
         "idempotency_key": args.idempotency_key,
     });
 
-    match ctx.invoke(Method::RunPreflight, req.clone()).await {
-        Ok(val) => {
-            if let Ok(preflight) = serde_json::from_value::<PreflightReport>(val) {
-                if !preflight.ok {
-                    let rendered = if ctx.flags.json {
-                        format!(
-                            "{}\n",
-                            serde_json::to_string_pretty(&preflight).unwrap_or_default()
-                        )
-                    } else {
-                        ctx.draw(&yunta_render::views::render_preflight(&preflight), true)
-                    };
-                    let code = preflight_exit_code(&preflight);
-                    return CliOutput::err(rendered, code);
-                }
-                if !preflight.warnings.is_empty() && !ctx.flags.json && !ctx.flags.tsv {
-                    // RunStart can block on execution, so show advisories before invoking it.
+    if !ctx.flags.json && !ctx.flags.tsv {
+        match ctx.invoke(Method::RunPreflight, req.clone()).await {
+            Err(err) if yunta_client::reached_no_daemon(&err) => return ctx.render_error(&err),
+            Err(_) => {}
+            Ok(val) => {
+                if let Some(preflight) = serde_json::from_value::<PreflightReport>(val)
+                    .ok()
+                    .filter(|preflight| preflight.ok() && !preflight.warnings.is_empty())
+                {
                     let report = ctx.draw(
                         &yunta_render::views::render_preflight_warnings(&preflight),
                         true,
@@ -108,24 +100,18 @@ pub(super) async fn handle_run(ctx: &CommandCtx<'_>, args: RunArgs) -> CliOutput
                 }
             }
         }
-        Err(err) => {
-            let mut out = ctx.render_error(&err);
-            if err.code == yunta_protocol::error::ErrorCode::NotFound {
-                out.exit_code = 2;
-            }
-            return out;
-        }
     }
 
-    let start_val = match ctx.invoke(Method::RunStart, req).await {
+    // The start answers as soon as the run exists, so the command follows the run while its
+    // nodes run: a start held for the whole first leg shows nothing until then, and over HTTP
+    // outlives the client's request timeout.
+    let mut start = req;
+    if let Some(params) = start.as_object_mut() {
+        params.insert("return_after_commit".into(), Value::Bool(true));
+    }
+    let start_val = match ctx.invoke(Method::RunStart, start).await {
         Ok(v) => v,
-        Err(err) => {
-            let mut out = ctx.render_error(&err);
-            if err.code == yunta_protocol::error::ErrorCode::NotFound {
-                out.exit_code = 2;
-            }
-            return out;
-        }
+        Err(err) => return start_refused(ctx, &err),
     };
 
     if args.detach {
@@ -140,6 +126,28 @@ pub(super) async fn handle_run(ctx: &CommandCtx<'_>, args: RunArgs) -> CliOutput
     let mut out = ctx.format_output(Method::RunStart, &settled, None);
     if out.exit_code == 0 && settled_is_waiting(&settled) {
         out.exit_code = EXIT_WAITING_GATE;
+    }
+    out
+}
+
+/// What `yunta run` prints when `run.start` fails: a refusal that carries its launch report
+/// prints that report, as JSON with `--json`, and exits with the report's code; any other error
+/// prints as an error, an unknown name as a usage error.
+fn start_refused(ctx: &CommandCtx<'_>, err: &ProtocolError) -> CliOutput {
+    if let Some(report) = PreflightReport::of_refusal(err) {
+        let rendered = if ctx.flags.json {
+            format!(
+                "{}\n",
+                serde_json::to_string_pretty(&report).unwrap_or_default()
+            )
+        } else {
+            ctx.draw(&yunta_render::views::render_preflight(&report), true)
+        };
+        return CliOutput::err(rendered, preflight_exit_code(&report));
+    }
+    let mut out = ctx.render_error(err);
+    if err.code == yunta_protocol::error::ErrorCode::NotFound {
+        out.exit_code = 2;
     }
     out
 }

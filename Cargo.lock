@@ -7510,6 +7510,7 @@ dependencies = [
  "yunta-domain",
  "yunta-protocol",
  "yunta-render",
+ "yunta-testkit",
 ]
 
 [[package]]

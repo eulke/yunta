@@ -640,10 +640,10 @@ async fn doctor_fails_closed_when_zero_providers_or_sandbox_unavailable_and_box_
 
     // 4. `format_method_output` for blocked `Method::RunPreflight` returns exit code 1.
     let blocked_preflight = json!({
+        "mode": "launch",
         "ok": false,
         "workflow": "yunta/fix",
         "base_sha": "",
-        "errors": ["[project_not_initialized] missing config"],
         "warnings": [],
         "issues": [{
             "kind": { "code": "project_not_initialized" },
@@ -906,6 +906,12 @@ async fn run_detach_returns_immediately_while_non_detach_follows_until_settled()
     assert_eq!(detach_calls.len(), 2);
     assert_eq!(detach_calls[0].0, Method::RunPreflight);
     assert_eq!(detach_calls[1].0, Method::RunStart);
+    assert_eq!(
+        detach_calls[1].1["return_after_commit"], true,
+        "the start answers once the run exists: {:?}",
+        detach_calls[1].1
+    );
+    assert!(detach_calls[0].1.get("return_after_commit").is_none());
 
     // Without `--detach`: follows `RunGet` until settled.
     let tx_follow =
@@ -919,7 +925,71 @@ async fn run_detach_returns_immediately_while_non_detach_follows_until_settled()
     assert_eq!(followed.exit_code, 0, "stderr: {}", followed.stderr);
     let follow_calls = tx_follow.recorded();
     assert_eq!(follow_calls.len(), 3);
+    assert_eq!(
+        follow_calls[1].1["return_after_commit"], true,
+        "the start answers once the run exists, and the command follows it: {:?}",
+        follow_calls[1].1
+    );
     assert_eq!(follow_calls[2].0, Method::RunGet);
+}
+
+/// `yunta run` asks the preflight only where its warnings print, so `--json` asks none. A
+/// preflight that reaches no daemon ends the command with its one error, and the start does not
+/// wait for that daemon again; an error a daemon answered with leaves the verdict to
+/// `run.start`.
+///
+/// Reached by: `crates/client/src/lib.rs`
+#[tokio::test]
+async fn a_preflight_that_reaches_no_daemon_ends_yunta_run_there() {
+    let started = serde_json::to_value(sample_run_view(RunStatus::Running)).unwrap();
+    let methods = |tx: &RecordingTransport| -> Vec<Method> {
+        tx.recorded()
+            .into_iter()
+            .map(|(method, _)| method)
+            .collect()
+    };
+
+    let unreached = ProtocolError::new(
+        yunta_protocol::error::ErrorCode::Unavailable,
+        Some("server_unreachable"),
+        "cannot connect to server `http://10.255.255.1:8443`: operation timed out",
+    );
+    let tx = RecordingTransport::with_responses(vec![Err(unreached.clone())]);
+    let out = run_cli_with_context(
+        &argv(&["run", "yunta/fix", "--detach"]),
+        &tx,
+        StreamContext::non_tty(),
+    )
+    .await;
+    assert_eq!(methods(&tx), vec![Method::RunPreflight]);
+    assert_ne!(out.exit_code, 0);
+    assert_eq!(
+        out.stderr.matches(&unreached.fix).count(),
+        1,
+        "the error prints once: {}",
+        out.stderr
+    );
+
+    let answered = ProtocolError::internal("the daemon could not build the report");
+    let tx = RecordingTransport::with_responses(vec![Err(answered), Ok(started.clone())]);
+    let out = run_cli_with_context(
+        &argv(&["run", "yunta/fix", "--detach"]),
+        &tx,
+        StreamContext::non_tty(),
+    )
+    .await;
+    assert_eq!(out.exit_code, 0, "stderr: {}", out.stderr);
+    assert_eq!(methods(&tx), vec![Method::RunPreflight, Method::RunStart]);
+
+    let tx = RecordingTransport::with_responses(vec![Ok(started)]);
+    let out = run_cli_with_context(
+        &argv(&["--json", "run", "yunta/fix", "--detach"]),
+        &tx,
+        StreamContext::non_tty(),
+    )
+    .await;
+    assert_eq!(out.exit_code, 0, "stderr: {}", out.stderr);
+    assert_eq!(methods(&tx), vec![Method::RunStart]);
 }
 
 #[test]
@@ -2034,9 +2104,12 @@ async fn provider_list_and_status_tsv_format_bare_array_uniformly() {
     );
 }
 
+/// The exit code of a blocked preflight says whose fix it is, by the kind of each issue, and
+/// `yunta run` prints the report `run.start` is refused by, with the same code, whether its
+/// preflight passed or blocked: the start alone says whether the run starts.
 #[tokio::test]
-async fn preflight_exit_code_distinguishes_caller_input_or_override_errors_from_environment_blockers(
-) {
+async fn a_blocked_preflight_and_a_refused_start_exit_with_whose_fix_it_is() {
+    use yunta_protocol::methods::PreflightMode;
     use yunta_protocol::views::{PreflightIssue, PreflightIssueKind, PreflightReport};
 
     let flags = GlobalFlags {
@@ -2049,161 +2122,120 @@ async fn preflight_exit_code_distinguishes_caller_input_or_override_errors_from_
         token: None,
         no_tui: false,
     };
-
-    let make_report = |issues: Vec<PreflightIssue>, errors: Vec<String>| PreflightReport {
-        ok: false,
-        workflow: "yunta/fix".into(),
-        base_sha: "abc1234".into(),
-        errors,
-        warnings: Vec::new(),
-        issues,
-        project_initialized: true,
-        inputs: Vec::new(),
+    let report_of = |kinds: Vec<PreflightIssueKind>| {
+        let issues: Vec<PreflightIssue> = kinds
+            .into_iter()
+            .enumerate()
+            .map(|(at, kind)| PreflightIssue {
+                kind,
+                message: format!("issue {at} blocks the start"),
+                fix: format!("repair issue {at}"),
+                remediation: None,
+            })
+            .collect();
+        PreflightReport {
+            mode: PreflightMode::Launch,
+            workflow: "yunta/fix".into(),
+            base_sha: "abc1234".into(),
+            warnings: Vec::new(),
+            issues,
+            project_initialized: true,
+            inputs: Vec::new(),
+        }
     };
-
-    let caller_exit_2_cases = vec![
-        // Missing required input alongside a provider's launch issue still exits 2.
-        make_report(
+    let provider = PreflightIssueKind::Provider {
+        provider: "claude".into(),
+        issue: "provider_binary_not_found".into(),
+    };
+    let cases: Vec<(Vec<PreflightIssueKind>, u8)> = vec![
+        (Vec::new(), 0),
+        (
+            vec![PreflightIssueKind::WorkflowNotFound {
+                workflow: "missing".into(),
+            }],
+            2,
+        ),
+        (
+            vec![PreflightIssueKind::InputMissing {
+                input: "request".into(),
+            }],
+            2,
+        ),
+        (
+            vec![PreflightIssueKind::InputInvalid {
+                input: "count".into(),
+                expected: "an integer".into(),
+            }],
+            2,
+        ),
+        (
+            vec![PreflightIssueKind::OverrideInvalid {
+                rule: "unknown_gate".into(),
+            }],
+            2,
+        ),
+        (
             vec![
-                PreflightIssue {
-                    kind: PreflightIssueKind::InputInvalid {
-                        input: "request".into(),
-                        rule: "missing_required_input".into(),
-                    },
-                    message: "workflow requires input `request`".into(),
-                    fix: "provide a request".into(),
-                    remediation: None,
-                },
-                PreflightIssue {
-                    kind: PreflightIssueKind::Provider {
-                        provider: "claude".into(),
-                        issue: "provider_binary_not_found".into(),
-                    },
-                    message: "provider `claude` needs `claude` on PATH".into(),
-                    fix: "install `claude` on PATH".into(),
-                    remediation: None,
+                provider.clone(),
+                PreflightIssueKind::InputMissing {
+                    input: "request".into(),
                 },
             ],
-            vec!["[missing_required_input] workflow requires input `request`".into()],
+            2,
         ),
-        // WorkflowNotFound exits 2.
-        make_report(
-            vec![PreflightIssue {
-                kind: PreflightIssueKind::WorkflowNotFound {
-                    workflow: "missing".into(),
-                },
-                message: "workflow `missing` was not found".into(),
-                fix: "run yunta list".into(),
-                remediation: None,
+        (vec![PreflightIssueKind::ProjectNotInitialized], 1),
+        (
+            vec![PreflightIssueKind::ConfigInvalid {
+                scope: "project".into(),
+                path: ".yunta/config.yaml".into(),
+                line: Some(3),
+                column: Some(1),
             }],
-            vec!["workflow `missing` was not found".into()],
+            1,
         ),
-    ];
-    for report in caller_exit_2_cases {
-        assert_eq!(preflight_exit_code(&report), 2, "report={report:?}");
-        let val = serde_json::to_value(&report).unwrap();
-        let out = format_method_output(
-            Method::RunPreflight,
-            &val,
-            &flags,
-            StreamContext::non_tty(),
-            None,
-        );
-        assert_eq!(out.exit_code, 2, "format_method_output for {report:?}");
-
-        let tx = RecordingTransport::with_responses(vec![Ok(val)]);
-        let run_out =
-            run_cli_with_context(&argv(&["run", "yunta/fix"]), &tx, StreamContext::non_tty()).await;
-        assert_eq!(run_out.exit_code, 2, "yunta run for {report:?}");
-    }
-
-    // Every caller `--gate` / `--runner` override rule exits 2.
-    for rule in [
-        "unknown_gate",
-        "unknown_gate_option",
-        "unknown_node",
-        "unknown_runner",
-        "invalid_runner_override",
-        "invalid_override",
-        "review_roles_required",
-        "call_depth_exceeded",
-    ] {
-        let report = make_report(
-            vec![PreflightIssue {
-                kind: PreflightIssueKind::WorkflowInvalid {
-                    rule: rule.to_string(),
-                },
-                message: format!("override error `{rule}`"),
-                fix: "check flags".into(),
-                remediation: None,
+        (
+            vec![PreflightIssueKind::MissingRunners {
+                runners: vec!["builder".into()],
             }],
-            vec![format!("[{rule}] override error")],
-        );
-        assert_eq!(preflight_exit_code(&report), 2, "rule={rule}");
-        let val = serde_json::to_value(&report).unwrap();
-        let out = format_method_output(
-            Method::RunPreflight,
-            &val,
-            &flags,
-            StreamContext::non_tty(),
-            None,
-        );
-        assert_eq!(out.exit_code, 2, "format_method_output rule={rule}");
-    }
-
-    // Environment, configuration (even with `"invalid type"` prose), and workflow YAML default
-    // defects all exit 1.
-    let env_exit_1_cases = vec![
-        make_report(
-            vec![PreflightIssue {
-                kind: PreflightIssueKind::ProjectNotInitialized,
-                message: "repository is not initialized".into(),
-                fix: "run yunta init".into(),
-                remediation: None,
-            }],
-            vec!["[project_not_initialized] repository is not initialized".into()],
+            1,
         ),
-        make_report(
-            vec![PreflightIssue {
-                kind: PreflightIssueKind::ConfigInvalid {
-                    scope: "project".into(),
-                    path: ".yunta/config.yaml".into(),
-                    line: Some(3),
-                    column: Some(1),
-                },
-                message: "invalid type: expected map".into(),
-                fix: "fix config".into(),
-                remediation: None,
+        (
+            vec![PreflightIssueKind::MissingCommands {
+                commands: vec!["test".into()],
             }],
-            vec!["[config_invalid] invalid type: expected map".into()],
+            1,
         ),
-        make_report(
-            vec![PreflightIssue {
-                kind: PreflightIssueKind::WorkflowInvalid {
-                    rule: "invalid_input".into(),
-                },
-                message:
-                    "workflow default for input `mode` expects one of the declared enum values"
-                        .into(),
-                fix: "fix default in workflow YAML".into(),
-                remediation: None,
+        (vec![provider], 1),
+        (
+            vec![PreflightIssueKind::WorkflowInvalid {
+                rule: "invalid_input".into(),
             }],
-            vec!["[invalid_input] invalid default".into()],
+            1,
         ),
-        make_report(
-            vec![PreflightIssue {
-                kind: PreflightIssueKind::GatewayUnavailable {
-                    provider: "claude".into(),
-                },
-                message: "the loopback gateway of provider `claude` refused connection".into(),
-                fix: "start the local gateway listener".into(),
-                remediation: Some(yunta_protocol::views::RemediationAction::CheckProviders),
+        (
+            vec![PreflightIssueKind::PolicyDenied {
+                rule: "policy_provider_denied".into(),
             }],
-            vec!["[gateway_unavailable] refused connection".into()],
+            1,
+        ),
+        (
+            vec![PreflightIssueKind::ParallelRunsCap {
+                active: 2,
+                limit: 2,
+            }],
+            1,
+        ),
+        (vec![PreflightIssueKind::BaseRefInvalid], 1),
+        (
+            vec![PreflightIssueKind::GatewayUnavailable {
+                provider: "claude".into(),
+            }],
+            1,
         ),
     ];
-    for report in env_exit_1_cases {
-        assert_eq!(preflight_exit_code(&report), 1, "report={report:?}");
+    for (kinds, code) in cases {
+        let report = report_of(kinds);
+        assert_eq!(preflight_exit_code(&report), code, "{report:?}");
         let val = serde_json::to_value(&report).unwrap();
         let out = format_method_output(
             Method::RunPreflight,
@@ -2212,12 +2244,50 @@ async fn preflight_exit_code_distinguishes_caller_input_or_override_errors_from_
             StreamContext::non_tty(),
             None,
         );
-        assert_eq!(out.exit_code, 1, "format_method_output for {report:?}");
-
-        let tx = RecordingTransport::with_responses(vec![Ok(val)]);
-        let run_out =
-            run_cli_with_context(&argv(&["run", "yunta/fix"]), &tx, StreamContext::non_tty()).await;
-        assert_eq!(run_out.exit_code, 1, "yunta run for {report:?}");
+        assert_eq!(out.exit_code, code, "format_method_output for {report:?}");
+        let Some(refusal) = report.refusal() else {
+            continue;
+        };
+        let mut passed = report.clone();
+        passed.issues.clear();
+        for form in [None, Some("--json"), Some("--tsv")] {
+            let args: Vec<&str> = form.into_iter().chain(["run", "yunta/fix"]).collect();
+            let answering = |preflight: &PreflightReport| {
+                let mut answers = Vec::new();
+                if form.is_none() {
+                    answers.push(Ok(serde_json::to_value(preflight).unwrap()));
+                }
+                answers.push(Err(refusal.clone()));
+                RecordingTransport::with_responses(answers)
+            };
+            let blocked = answering(&report);
+            let blocked_out =
+                run_cli_with_context(&argv(&args), &blocked, StreamContext::non_tty()).await;
+            let refused = answering(&passed);
+            let refused_out =
+                run_cli_with_context(&argv(&args), &refused, StreamContext::non_tty()).await;
+            for asked in [blocked.recorded(), refused.recorded()] {
+                assert_eq!(
+                    asked.last().map(|(method, _)| method),
+                    Some(&Method::RunStart),
+                    "{form:?}: {asked:?}"
+                );
+            }
+            assert_eq!(blocked_out.exit_code, code, "{form:?} {report:?}");
+            assert_eq!(refused_out.exit_code, code, "{form:?} {report:?}");
+            assert_eq!(refused_out.stdout, blocked_out.stdout, "{form:?}");
+            assert_eq!(refused_out.stderr, blocked_out.stderr, "{form:?}");
+            assert!(
+                blocked_out.stderr.contains(&report.issues[0].fix),
+                "{form:?}: {}",
+                blocked_out.stderr
+            );
+        }
+        let generic = render_error_output(&refusal, &flags, StreamContext::non_tty());
+        assert_eq!(
+            generic.exit_code, code,
+            "render_error_output for {report:?}"
+        );
     }
 
     // Malformed / decode-fallback blocked PreflightReport payload exits 1.

@@ -13,8 +13,8 @@ use yunta_domain::workflow::{parse_workflow, FailureRoute, NodeKind, ReadKind, W
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::views::{
     ExpectedRevision, GraphEdgeView, GraphNodeView, ProjectInitView, WorkflowCheckView,
-    WorkflowDiagnosticView, WorkflowGraphView, WorkflowPlace, WorkflowSourceView,
-    WorkflowSummaryView,
+    WorkflowDiagnosticView, WorkflowGraphView, WorkflowInputView, WorkflowPlace,
+    WorkflowSourceView, WorkflowSummaryView,
 };
 use yunta_sandbox::host_paths::HostPaths;
 
@@ -289,7 +289,7 @@ struct CachedWorkflow {
     raw: Vec<u8>,
     source: String,
     revision: String,
-    inputs: Vec<String>,
+    inputs: Vec<WorkflowInputView>,
     gates: BTreeMap<String, Vec<String>>,
     workflow: Workflow,
 }
@@ -1012,7 +1012,7 @@ impl WorkflowStore {
         let wf = parse_workflow(&source)
             .map_err(|e| ProtocolError::invalid("workflow_parse", e.to_string()))?;
 
-        let inputs: Vec<String> = wf.inputs.keys().map(ToString::to_string).collect();
+        let inputs = WorkflowInputView::declared(&wf);
         let mut gates: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (nid, node) in &wf.nodes {
             if let NodeKind::Gate(g) = &node.kind {

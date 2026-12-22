@@ -32,7 +32,7 @@ mod unix_cross_surface_parity {
     use yunta::SocketRpcTransport;
     use yunta_client::socket::{connect_local_daemon_with_handoff, LocalDaemonConnectOptions};
     use yunta_domain::document::Part;
-    use yunta_domain::event::{Event, EventBody, Surface};
+    use yunta_domain::event::{Event, EventBody, RunStatus, Surface};
     use yunta_domain::id::{DecisionId, OptionId, RunId, Timestamp};
     use yunta_engine::engine::{Clock, Engine};
     use yunta_forge::port::{InMemoryForge, PullRequestState};
@@ -186,6 +186,31 @@ nodes:
         let step = app.handle_key(KeyEvent::plain(code), false);
         assert!(step.handled, "key {code:?} ignored on {:?}", app.screen);
         pump_tui_effects(app, tx, step.effects).await;
+    }
+
+    /// Reads the TUI's open run again, as a live TUI does on each push, until `settled` holds of
+    /// it. The TUI's start, like a decision's answer, answers before the daemon drives the run on.
+    async fn refresh_tui_run_until(
+        app: &mut TuiApp,
+        tx: &SocketRpcTransport,
+        what: &str,
+        settled: impl Fn(&RunView) -> bool,
+    ) {
+        let run_id = app.active_run.as_ref().expect("an open run").id.clone();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while app.active_run.as_ref().is_none_or(|run| !settled(run)) {
+                pump_tui_effects(
+                    app,
+                    tx,
+                    vec![Effect::GetRun {
+                        run_id: run_id.clone(),
+                    }],
+                )
+                .await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
     }
 
     async fn send_http(addr: SocketAddr, raw_req: &str) -> (u16, String, Vec<u8>) {
@@ -493,6 +518,10 @@ nodes:
         send_tui_key(&mut app, &tx, KeyCode::Enter).await;
         assert_eq!(app.screen, ScreenId::RunMap);
         let run_id = app.active_run.as_ref().unwrap().id.clone();
+        refresh_tui_run_until(&mut app, &tx, "the plan gate to open", |run| {
+            run.decisions.iter().any(|decision| decision.open)
+        })
+        .await;
 
         send_tui_key(&mut app, &tx, KeyCode::Char('d')).await;
         assert_eq!(app.screen, ScreenId::PlanReview);
@@ -518,24 +547,13 @@ nodes:
 
         // The decision response acknowledges the durable answer. Delivery
         // follows on the driver, observed through the same refresh as a live TUI.
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            while app
-                .active_run
-                .as_ref()
-                .is_none_or(|run| run.pull_request.is_none())
-            {
-                pump_tui_effects(
-                    &mut app,
-                    &tx,
-                    vec![Effect::GetRun {
-                        run_id: run_id.clone(),
-                    }],
-                )
-                .await;
-            }
-        })
-        .await
-        .expect("delivery after decision acknowledgement");
+        refresh_tui_run_until(
+            &mut app,
+            &tx,
+            "delivery after decision acknowledgement",
+            |run| run.pull_request.is_some(),
+        )
+        .await;
         let pr_num = app
             .active_run
             .as_ref()
@@ -899,7 +917,7 @@ nodes:
 
     fn assert_project_not_initialized_report(surface: &str, report: &PreflightReport) {
         assert!(
-            !report.ok && !report.project_initialized,
+            !report.ok() && !report.project_initialized,
             "{surface}: expected blocked uninitialized preflight report, got {report:?}"
         );
         assert!(
@@ -1146,7 +1164,7 @@ nodes:
             assert!(app.lifecycle_confirm.is_some());
             send_tui_key(&mut app, &tx, KeyCode::Enter).await;
             assert!(
-                app.start_form.preflight.as_ref().is_some_and(|p| p.ok),
+                app.start_form.preflight.as_ref().is_some_and(|p| p.ok()),
                 "TUI preflight must turn ok after InitProject"
             );
 
@@ -1158,6 +1176,10 @@ nodes:
             send_tui_key(&mut app, &tx, KeyCode::Enter).await;
             assert_eq!(app.screen, ScreenId::RunMap);
             let run_id = app.active_run.as_ref().unwrap().id.clone();
+            refresh_tui_run_until(&mut app, &tx, "the run to settle", |run| {
+                run.status != RunStatus::Running
+            })
+            .await;
             let events = tui_fix.engine.events_for_run(&run_id).unwrap();
             assert_auto_model_run_artifacts("tui", &tui_fix, &run_id, &events);
             events

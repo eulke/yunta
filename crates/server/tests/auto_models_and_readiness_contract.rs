@@ -188,7 +188,7 @@ async fn uninitialized_repo_preflight_start_config_check_and_dry_run_init_contra
     .await
     .unwrap();
     let pf: PreflightReport = serde_json::from_value(pf_val).unwrap();
-    assert!(!pf.ok);
+    assert!(!pf.ok());
     assert!(!pf.project_initialized);
     assert!(
         pf.issues.iter().any(|i| {
@@ -209,7 +209,7 @@ async fn uninitialized_repo_preflight_start_config_check_and_dry_run_init_contra
     .await
     .expect_err("uninitialized repo run.start must fail closed");
     assert_eq!(start_err.code, ErrorCode::Refused);
-    assert_eq!(start_err.rule.as_deref(), Some("project_not_initialized"));
+    assert_eq!(PreflightReport::of_refusal(&start_err).as_ref(), Some(&pf));
 
     // 4. `project.init { dry_run: true }` creates ZERO directories/files and emits zero `model:` lines.
     let dry_val = call_rpc(
@@ -276,9 +276,9 @@ async fn uninitialized_repo_preflight_start_config_check_and_dry_run_init_contra
     .unwrap();
     let pf_after: PreflightReport = serde_json::from_value(pf_after_val).unwrap();
     assert!(
-        pf_after.ok,
-        "preflight after init must succeed; errors={:?} issues={:?}",
-        pf_after.errors, pf_after.issues
+        pf_after.ok(),
+        "preflight after init must succeed; issues={:?}",
+        pf_after.issues
     );
     assert!(pf_after.project_initialized);
 }
@@ -361,8 +361,7 @@ async fn corrupt_config_keeps_daemon_bootable_blocks_runs_and_redacts_remote_pat
         .unwrap(),
     )
     .unwrap();
-    assert!(!local_pf.ok);
-    assert!(!local_pf.errors.is_empty());
+    assert!(!local_pf.ok());
     let proj_issue = local_pf
         .issues
         .iter()
@@ -388,7 +387,11 @@ async fn corrupt_config_keeps_daemon_bootable_blocks_runs_and_redacts_remote_pat
     .await
     .expect_err("corrupt config must refuse run.start");
     assert_eq!(start_err.code, ErrorCode::Refused);
-    assert_eq!(start_err.rule.as_deref(), Some("config_invalid"));
+    assert_eq!(
+        PreflightReport::of_refusal(&start_err).as_ref(),
+        Some(&local_pf),
+        "run.start is refused by the launch report run.preflight gives"
+    );
 
     // Remote `config.check`, `run.preflight`, and `run.start` NEVER leak host absolute paths!
     let host_abs = repo.display().to_string();
@@ -419,7 +422,7 @@ async fn corrupt_config_keeps_daemon_bootable_blocks_runs_and_redacts_remote_pat
         .unwrap(),
     )
     .unwrap();
-    assert!(!remote_pf.ok);
+    assert!(!remote_pf.ok());
     let mut saw_project_invalid = false;
     for issue in &remote_pf.issues {
         if let PreflightIssueKind::ConfigInvalid {
@@ -456,8 +459,13 @@ async fn corrupt_config_keeps_daemon_bootable_blocks_runs_and_redacts_remote_pat
     .await
     .expect_err("remote corrupt config must refuse run.start");
     assert_eq!(remote_start_err.code, ErrorCode::Refused);
-    assert_eq!(remote_start_err.rule.as_deref(), Some("config_invalid"));
-    assert!(!remote_start_err.fix.contains(&host_abs));
+    assert_eq!(
+        PreflightReport::of_refusal(&remote_start_err).as_ref(),
+        Some(&remote_pf),
+        "a remote run.start is refused by the redacted report a remote run.preflight gives"
+    );
+    let remote_refusal = serde_json::to_string(&remote_start_err).unwrap();
+    assert!(!remote_refusal.contains(&host_abs) && !remote_refusal.contains(&person_abs));
 }
 
 #[tokio::test]
@@ -569,7 +577,7 @@ nodes:
         .unwrap(),
     )
     .unwrap();
-    assert!(!pf_auto.ok);
+    assert!(!pf_auto.ok());
     assert!(pf_auto.issues.iter().any(|i| matches!(
         &i.kind,
         PreflightIssueKind::PolicyDenied { rule } if rule == "policy_model_pin_required"
@@ -584,8 +592,8 @@ nodes:
     .expect_err("auto runner under models_allow must be refused");
     assert_eq!(start_auto_err.code, ErrorCode::Refused);
     assert_eq!(
-        start_auto_err.rule.as_deref(),
-        Some("policy_model_pin_required")
+        PreflightReport::of_refusal(&start_auto_err).as_ref(),
+        Some(&pf_auto)
     );
 
     // 2. Transitive `RunnerConfig.fallback` chain refused in BOTH `run.preflight` AND `run.start`.
@@ -600,14 +608,13 @@ nodes:
         .unwrap(),
     )
     .unwrap();
-    assert!(!pf_fb.ok);
-    // The fallback's provider is refused by the launch value under the policy rule's own code.
+    assert!(!pf_fb.ok());
+    // The fallback's provider is the policy's refusal, in the launch value's words.
     assert!(
         pf_fb.issues.iter().any(|i| matches!(
             &i.kind,
-            PreflightIssueKind::Provider { provider, issue }
-                if provider == "codex" && issue == "policy_provider_denied"
-        )),
+            PreflightIssueKind::PolicyDenied { rule } if rule == "policy_provider_denied"
+        ) && i.message.contains("`codex`")),
         "{:?}",
         pf_fb.issues
     );
@@ -620,6 +627,10 @@ nodes:
     .await
     .expect_err("disallowed transitive fallback runner must be refused");
     assert_eq!(start_fb_err.code, ErrorCode::Refused);
+    assert_eq!(
+        PreflightReport::of_refusal(&start_fb_err).as_ref(),
+        Some(&pf_fb)
+    );
 
     // 3. Transitive `NodeKind::Call` child workflow refused in BOTH `run.preflight` AND `run.start`.
     let pf_call: PreflightReport = serde_json::from_value(
@@ -633,7 +644,7 @@ nodes:
         .unwrap(),
     )
     .unwrap();
-    assert!(!pf_call.ok);
+    assert!(!pf_call.ok());
     assert!(pf_call.issues.iter().any(|i| matches!(
         &i.kind,
         PreflightIssueKind::PolicyDenied { rule } if rule == "policy_model_pin_required"
@@ -647,6 +658,10 @@ nodes:
     .await
     .expect_err("disallowed called child workflow runner must be refused");
     assert_eq!(start_call_err.code, ErrorCode::Refused);
+    assert_eq!(
+        PreflightReport::of_refusal(&start_call_err).as_ref(),
+        Some(&pf_call)
+    );
 
     // 4. Bare-provider `run.resume --runner codex` (not in `config.runners`) fails closed!
     let good_run_val = call_rpc(
@@ -1674,7 +1689,7 @@ runners:
         .unwrap(),
     )
     .unwrap();
-    assert!(!cross_pf.ok);
+    assert!(!cross_pf.ok());
     assert!(
         cross_pf.issues.iter().any(|i| matches!(
             &i.kind,
@@ -1701,15 +1716,11 @@ runners:
         .unwrap(),
     )
     .unwrap();
-    assert!(!missing_pf.ok);
+    assert!(!missing_pf.ok());
     assert!(missing_pf
         .issues
         .iter()
         .any(|i| matches!(&i.kind, PreflightIssueKind::MissingRunners { runners } if runners == &vec!["builder".to_string()])));
-    assert!(
-        !missing_pf.errors.is_empty(),
-        "PreflightReport.errors must stay populated whenever MissingRunners blocks preflight"
-    );
 }
 
 #[cfg(unix)]
@@ -2106,12 +2117,11 @@ nodes:
     .await
     .unwrap();
     let omitted: PreflightReport = serde_json::from_value(omitted_val).unwrap();
-    assert!(!omitted.ok);
+    assert!(!omitted.ok());
     assert!(omitted.issues.iter().any(|i| {
         i.kind
-            == PreflightIssueKind::InputInvalid {
+            == PreflightIssueKind::InputMissing {
                 input: "request".into(),
-                rule: "missing_required_input".into(),
             }
             && i.remediation.is_none()
     }));
@@ -2151,7 +2161,7 @@ nodes:
         );
     }
     let readiness: PreflightReport = serde_json::from_value(readiness_val).unwrap();
-    assert!(readiness.ok, "expected readiness ok: {readiness:?}");
+    assert!(readiness.ok(), "expected readiness ok: {readiness:?}");
     assert!(readiness.issues.is_empty());
     assert_eq!(readiness.inputs.len(), 2);
     assert_eq!(readiness.inputs[0].name, "request");

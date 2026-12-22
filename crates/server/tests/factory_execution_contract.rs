@@ -52,6 +52,7 @@ use yunta_protocol::methods::{
     KnowledgeSearchResult, LearningTriggerParams, LearningTriggerResult, MergeQueueEnqueueParams,
     MergeQueueVerifyResult, MetricsFlakyResult, Role, RunRequest, TokenCreateParams, TokenPurpose,
 };
+use yunta_protocol::views::{PreflightIssueKind, PreflightReport};
 use yunta_sandbox::env::SecretRedactor;
 use yunta_server::dispatch::Dispatcher;
 use yunta_server::http::RemoteServer;
@@ -1988,10 +1989,17 @@ async fn security_and_runtime_hardening_invariants_hold_end_to_end() {
         ErrorCode::Refused,
         "secondary-project workflow using disallowed provider must be rejected on run.start"
     );
+    let refused = PreflightReport::of_refusal(&run_pol_err)
+        .expect("run.start is refused by its launch report");
     assert!(
-        run_pol_err.fix.contains("codex"),
-        "expected provider policy denial for codex, got: {}",
-        run_pol_err.fix
+        refused.issues.iter().any(|issue| {
+            matches!(
+                issue.kind,
+                PreflightIssueKind::PolicyDenied { .. } | PreflightIssueKind::Provider { .. }
+            ) && issue.message.contains("codex")
+        }),
+        "expected provider policy denial for codex, got: {:?}",
+        refused.issues
     );
     let init_pol_spec = json!({
         "id": "init-policy-blocked",

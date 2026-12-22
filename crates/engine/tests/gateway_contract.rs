@@ -168,14 +168,14 @@ runners:
             false,
         )
         .unwrap();
-    assert!(!preflight.ok);
+    assert!(!preflight.ok());
     assert!(
         preflight.issues.iter().any(|i| matches!(
             &i.kind,
-            PreflightIssueKind::Provider { issue, .. }
-                if issue == "policy_personal_private_gateway_denied"
+            PreflightIssueKind::PolicyDenied { rule }
+                if rule == "policy_personal_private_gateway_denied"
         )),
-        "expected the launch value's policy_personal_private_gateway_denied in preflight: {:?}",
+        "expected the launch value's policy_personal_private_gateway_denied as the policy's refusal in preflight: {:?}",
         preflight.issues
     );
 }
@@ -242,11 +242,12 @@ runners:
             false,
         )
         .unwrap();
-    assert!(!preflight.ok);
-    assert!(preflight
-        .errors
-        .iter()
-        .any(|e| e.contains("config_project_provider_bypasses_gateway")));
+    assert!(!preflight.ok());
+    assert!(preflight.issues.iter().any(|issue| matches!(
+        &issue.kind,
+        yunta_protocol::views::PreflightIssueKind::Provider { issue, .. }
+            if issue == "config_project_provider_bypasses_gateway"
+    )));
 }
 
 #[tokio::test]

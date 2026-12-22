@@ -75,6 +75,12 @@ async fn rpc_call(
     }
 }
 
+/// Whether a refused `run.start` carries a launch report with an issue under `rule`.
+fn refused_by(err: &yunta_protocol::error::ProtocolError, rule: &str) -> bool {
+    PreflightReport::of_refusal(err)
+        .is_some_and(|report| report.issues.iter().any(|issue| issue.kind.rule() == rule))
+}
+
 #[tokio::test]
 async fn server_gateway_rpc_contracts_redaction_config_check_preflight_and_box_run() {
     let tmp = TempDir::new().unwrap();
@@ -557,7 +563,7 @@ nodes:
         .unwrap(),
     )
     .unwrap();
-    assert!(!preflight.ok);
+    assert!(!preflight.ok());
     assert!(
         preflight.issues.iter().any(|i| matches!(
             &i.kind,
@@ -786,12 +792,12 @@ nodes:
     )
     .unwrap();
     assert!(
-        !preflight
-            .errors
-            .iter()
-            .any(|e| e.contains("policy_provider_denied")),
+        !preflight.issues.iter().any(|issue| matches!(
+            &issue.kind,
+            PreflightIssueKind::PolicyDenied { rule } if rule == "policy_provider_denied"
+        )),
         "canonical gateway-bound provider must satisfy providers_allow: {:?}",
-        preflight.errors
+        preflight.issues
     );
 
     // `run.start` on `agent-wf` (whose `work` node uses `dev -> claude -> claude-corp`, pausing
@@ -842,9 +848,9 @@ nodes:
     )
     .await
     .expect_err("excluded runner `other` (`codex`) must be refused by policy");
-    assert_eq!(
-        denied_runner.rule.as_deref(),
-        Some("policy_provider_denied")
+    assert!(
+        refused_by(&denied_runner, "policy_provider_denied"),
+        "{denied_runner:?}"
     );
 
     // Bare runner override `claude` resolves to canonical `claude-corp` in server policy (reaching
@@ -872,7 +878,14 @@ nodes:
     )
     .await
     .expect_err("undeclared runner override `claude` fails runner lookup after passing policy");
-    assert_eq!(bare_claude.rule.as_deref(), Some("unknown_runner"));
+    assert!(
+        refused_by(&bare_claude, "unknown_runner"),
+        "{bare_claude:?}"
+    );
+    assert!(
+        !refused_by(&bare_claude, "policy_provider_denied"),
+        "{bare_claude:?}"
+    );
 
     let denied = rpc_call(
         &disp,
@@ -896,7 +909,7 @@ nodes:
     )
     .await
     .expect_err("excluded bare provider `codex` must be refused by policy");
-    assert_eq!(denied.rule.as_deref(), Some("policy_provider_denied"));
+    assert!(refused_by(&denied, "policy_provider_denied"), "{denied:?}");
 }
 
 /// A remote reader's events, receipt, verification and decision keep a literal gateway origin,

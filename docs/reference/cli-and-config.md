@@ -26,7 +26,7 @@ Every `yunta` subcommand calls the daemon over JSON-RPC 2.0. Pass `--json` for s
 | `yunta check <workflow> [--profile untrusted-safe]` | Validate workflow references, routes, permissions, and expressions statically |
 | `yunta check --config [path] [--scope project\|person]` | Validate configuration YAML layers without starting a run |
 | `yunta graph <workflow\|--run <id>> [--format mermaid]` | Render a workflow dependency graph (`diagram`, `mermaid`, `dot`, `json`) |
-| `yunta run <workflow> [request]` | Start a run (`--input KEY=VAL`, `--gate GATE=OPT`, `--ask always`, `--base REF`, `--with-changes`, `--runner ROLE=NAME`, `--detach`) |
+| `yunta run <workflow> [request]` | Start a run and follow it until it finishes, stops, or waits for a decision (`--input KEY=VAL`, `--gate GATE=OPT`, `--ask always`, `--base REF`, `--with-changes`, `--runner ROLE=NAME`); it follows from the start's answer, given as soon as the run exists, so a terminal shows the run's progress while its nodes run, and `Ctrl+C` stops following (exit `130`) while the daemon drives the run on; `--detach` prints that answer, usually `running`, and returns |
 | `yunta status <run-id> [--follow] [--node <path>]` | Show run status, live map, or a specific node |
 | `yunta decide <run-id> [option]` | Inspect a waiting gate, attach inline notes (`--note PART TEXT`), or resolve an option (`--text`) |
 | `yunta say <run-id> [message] [--interrupt]` | Steer or interrupt a live provider session |

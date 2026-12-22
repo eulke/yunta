@@ -439,6 +439,21 @@ impl LaunchIssue {
         }
     }
 
+    /// Whether the organization's policy states the issue: the launch asks for what the policy
+    /// forbids, so nothing on this machine lets it launch while the policy stands. `false` for a
+    /// redacted issue, which keeps no cause.
+    #[must_use]
+    pub const fn stated_by_policy(&self) -> bool {
+        match self {
+            Self::NetworkCeiling { .. } => true,
+            Self::ConfigLayer { .. }
+            | Self::TrustStore { .. }
+            | Self::Secret { .. }
+            | Self::Redacted { .. } => false,
+            Self::Provider { issue } => issue.stated_by_policy(),
+        }
+    }
+
     /// The issue as a remote reader receives it.
     #[must_use]
     pub fn redacted_for_remote(&self) -> Self {
@@ -1367,6 +1382,43 @@ impl ProviderIssue {
             | Self::MachineBaseUrlUnusable { .. } => false,
         }
     }
+
+    /// Whether the organization's policy states the issue: `providers.allow`, a gateway rule, or
+    /// the ban on running without a sandbox. `false` for what the machine or the configuration
+    /// alone decides.
+    #[must_use]
+    pub const fn stated_by_policy(&self) -> bool {
+        match self {
+            Self::ProviderNotAllowed { .. }
+            | Self::GatewayDenied { .. }
+            | Self::ExternalSandboxForbidden { .. } => true,
+            Self::UnknownProvider { .. }
+            | Self::AmbiguousCliGateway { .. }
+            | Self::ProjectBypassesGateway { .. }
+            | Self::BinaryNotFound { .. }
+            | Self::SecretUndeclared { .. }
+            | Self::CodexLoginInKeyring { .. }
+            | Self::LoginFileNotShareable { .. }
+            | Self::NoLogin { .. }
+            | Self::LoginFileOutsideCliHome { .. }
+            | Self::LoginFileHardLinked { .. }
+            | Self::LoginFileNotWritable { .. }
+            | Self::CodexConfigUnreadable { .. }
+            | Self::LoginLockNotRegular { .. }
+            | Self::GatewayInvalid { .. }
+            | Self::GatewayUrlInvalid { .. }
+            | Self::GatewayUrlUnavailable { .. }
+            | Self::GatewayPortDenied { .. }
+            | Self::PersonLoadsFromRemote { .. }
+            | Self::ReadDenyHides { .. }
+            | Self::ReadAllowUnsafe { .. }
+            | Self::ProtectedSymlinkEscape { .. }
+            | Self::CredentialUnavailable { .. }
+            | Self::UpstreamProxyInvalid { .. }
+            | Self::MachineBaseUrlUndeclared { .. }
+            | Self::MachineBaseUrlUnusable { .. } => false,
+        }
+    }
 }
 
 /// The variable Codex reads an API key from, as the catalog names it.
@@ -1391,6 +1443,64 @@ fn own_credential_exits(provider: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the organization's policy forbids is the policy's to say, whichever provider or
+    /// gateway it is about; what the machine lacks and what only the configuration decides is
+    /// not.
+    #[test]
+    fn the_policy_states_its_own_refusals_and_no_other_issue() {
+        let provider = || "codex".to_string();
+        let stated = [
+            LaunchIssue::from(NetworkCeilingIssue::OpenNetwork),
+            LaunchIssue::from(ProviderIssue::ProviderNotAllowed {
+                provider: provider(),
+                allowed: vec!["claude".to_string()],
+            }),
+            LaunchIssue::from(ProviderIssue::ExternalSandboxForbidden {
+                provider: provider(),
+            }),
+        ]
+        .into_iter()
+        .chain(
+            [
+                GatewayDenial::PersonalPrivateGateway,
+                GatewayDenial::CeilingNone,
+                GatewayDenial::HostDenied {
+                    host: "gw.example.com".to_string(),
+                },
+            ]
+            .map(|denial| {
+                LaunchIssue::from(ProviderIssue::GatewayDenied {
+                    provider: provider(),
+                    denial,
+                })
+            }),
+        );
+        for issue in stated {
+            assert!(issue.stated_by_policy(), "{issue:?}");
+            assert!(
+                !issue.redacted_for_remote().stated_by_policy(),
+                "a redacted issue keeps no cause: {issue:?}"
+            );
+        }
+        for issue in [
+            LaunchIssue::from(ProviderIssue::BinaryNotFound {
+                provider: provider(),
+                binary: "codex".to_string(),
+            }),
+            LaunchIssue::from(ProviderIssue::UnknownProvider {
+                provider: provider(),
+            }),
+            LaunchIssue::from(ProviderIssue::PersonLoadsFromRemote {
+                provider: provider(),
+            }),
+            LaunchIssue::from(SecretIssue::Undeclared {
+                name: SecretName::parse("CORP_KEY").unwrap(),
+            }),
+        ] {
+            assert!(!issue.stated_by_policy(), "{issue:?}");
+        }
+    }
 
     /// The ceiling's issue says what it forbids and how to narrow it; a remote reader learns no
     /// provider host a trusted layer declares, and the issue is a refusal of its own.

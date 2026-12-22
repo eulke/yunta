@@ -1872,7 +1872,14 @@ async fn gpui_daemon_connection_routes_all_mutations_exclusively_via_protocol_me
 
     cx.update(|cx| {
         connection.update(cx, |conn, cx| {
-            conn.start_run("parity".into(), "Ship parity".into(), BTreeMap::new(), cx);
+            conn.start_run(
+                yunta_protocol::methods::RunRequest {
+                    workflow: "parity".into(),
+                    request: Some("Ship parity".into()),
+                    ..Default::default()
+                },
+                cx,
+            );
             conn.add_decision_note(
                 DecisionNoteParams {
                     run_id: run_id.clone(),
@@ -3768,10 +3775,9 @@ async fn gpui_project_not_initialized_preflight_init_transition_and_overview_non
                         let wf = params["workflow"].as_str().unwrap_or("").to_string();
                         if !is_init {
                             Ok(serde_json::to_value(PreflightReport {
-                                ok: false,
+                                mode: yunta_protocol::methods::PreflightMode::Readiness,
                                 workflow: wf,
                                 base_sha: "abc1234".to_string(),
-                                errors: vec!["repository is not initialized".to_string()],
                                 warnings: Vec::new(),
                                 issues: vec![
                                     PreflightIssue {
@@ -3797,10 +3803,9 @@ async fn gpui_project_not_initialized_preflight_init_transition_and_overview_non
                             .unwrap())
                         } else {
                             Ok(serde_json::to_value(PreflightReport {
-                                ok: !wf.is_empty(),
+                                mode: yunta_protocol::methods::PreflightMode::Readiness,
                                 workflow: wf,
                                 base_sha: "abc1234".to_string(),
-                                errors: Vec::new(),
                                 warnings: Vec::new(),
                                 issues: Vec::new(),
                                 project_initialized: true,
@@ -3965,7 +3970,7 @@ async fn gpui_project_not_initialized_preflight_init_transition_and_overview_non
     loop {
         main_cx.run_until_parked();
         let got_both = store.read_with(&main_cx, |s, _| {
-            s.start_preflight.as_ref().is_some_and(|p| !p.ok)
+            s.start_preflight.as_ref().is_some_and(|p| !p.ok())
                 && s.init_preview.as_ref().is_some_and(|p| p.dry_run)
         });
         if got_both {
@@ -4009,7 +4014,7 @@ async fn gpui_project_not_initialized_preflight_init_transition_and_overview_non
         let ready = store.read_with(&main_cx, |s, _| {
             s.start_preflight
                 .as_ref()
-                .is_some_and(|p| p.ok && p.workflow == "yunta/fix")
+                .is_some_and(|p| p.ok() && p.workflow == "yunta/fix")
                 && s.workflows.iter().any(|w| w.name == "yunta/fix")
                 && s.config_editors
                     .get(&ConfigScope::Project)
@@ -4213,10 +4218,9 @@ async fn gpui_start_run_live_typing_preflight_invalidation_double_click_guard_an
                         }
                         if fail_not_init.load(Ordering::Acquire) {
                             return Ok(serde_json::to_value(PreflightReport {
-                                ok: false,
+                                mode: yunta_protocol::methods::PreflightMode::Readiness,
                                 workflow: wf,
                                 base_sha: "abc1234".to_string(),
-                                errors: vec!["not initialized".to_string()],
                                 warnings: Vec::new(),
                                 issues: vec![PreflightIssue {
                                     kind: PreflightIssueKind::ProjectNotInitialized,
@@ -4230,10 +4234,9 @@ async fn gpui_start_run_live_typing_preflight_invalidation_double_click_guard_an
                             .unwrap());
                         }
                         Ok(serde_json::to_value(PreflightReport {
-                            ok: true,
+                            mode: yunta_protocol::methods::PreflightMode::Readiness,
                             workflow: wf,
                             base_sha: "abc1234".to_string(),
-                            errors: Vec::new(),
                             warnings: Vec::new(),
                             issues: Vec::new(),
                             project_initialized: true,
@@ -4313,6 +4316,10 @@ async fn gpui_start_run_live_typing_preflight_invalidation_double_click_guard_an
     let main_handle =
         cx.add_window(|window, cx| MainWindow::new(store.clone(), connection.clone(), window, cx));
     let mut main_cx = VisualTestContext::from_window(main_handle.into(), cx);
+    // A window that is not active reports no blur, and leaving a field is how the form commits it.
+    main_cx
+        .update_window(main_handle.into(), |_, window, _| window.activate_window())
+        .unwrap();
 
     // Wait for initial refresh so workflows & role are loaded.
     let deadline0 = Instant::now() + Duration::from_secs(5);
@@ -4344,7 +4351,7 @@ async fn gpui_start_run_live_typing_preflight_invalidation_double_click_guard_an
         if store.read_with(&main_cx, |s, _| {
             s.start_preflight
                 .as_ref()
-                .is_some_and(|p| p.ok && p.workflow == "fragua")
+                .is_some_and(|p| p.ok() && p.workflow == "fragua")
         }) {
             break;
         }
@@ -4376,7 +4383,7 @@ async fn gpui_start_run_live_typing_preflight_invalidation_double_click_guard_an
     main_cx.simulate_input("-edited");
     main_cx.run_until_parked();
     store.read_with(&main_cx, |s, _| {
-        assert_eq!(s.start_run_workflow, "fragua-edited");
+        assert_eq!(s.start_draft().workflow, "fragua-edited");
         assert!(
             s.start_preflight.is_none(),
             "editing workflow name must clear prior preflight so unvalidated workflows cannot launch"
@@ -4401,7 +4408,7 @@ async fn gpui_start_run_live_typing_preflight_invalidation_double_click_guard_an
         if store.read_with(&main_cx, |s, _| {
             s.start_preflight
                 .as_ref()
-                .is_some_and(|p| p.ok && p.workflow == "fragua")
+                .is_some_and(|p| p.ok() && p.workflow == "fragua")
         }) {
             break;
         }
@@ -4426,7 +4433,8 @@ async fn gpui_start_run_live_typing_preflight_invalidation_double_click_guard_an
         );
     });
 
-    // 3. Typing into `start_request_input` updates live store state without needing a view re-render;
+    // 3. Typing into `start_request_input` updates live store state without needing a view re-render,
+    //    and Start waits until leaving the field brings a report for the typed text; then
     //    double-clicking Start Run sends ONLY ONE `Method::RunStart` carrying the live typed request text!
     main_cx
         .update_window(main_handle.into(), |_, window, cx| {
@@ -4437,16 +4445,37 @@ async fn gpui_start_run_live_typing_preflight_invalidation_double_click_guard_an
     main_cx.simulate_input("ship typed request payload");
     main_cx.run_until_parked();
     assert_eq!(
-        store.read_with(&main_cx, |s, _| s.start_run_request.clone()),
+        store.read_with(&main_cx, |s, _| s.start_draft().request.clone()),
         "ship typed request payload"
     );
+    assert!(
+        !store.read_with(&main_cx, |s, _| s.start_offered()),
+        "Start waits for a report on the typed text"
+    );
+    main_cx
+        .update_window(main_handle.into(), |_, window, cx| window.blur(cx))
+        .unwrap();
+    let deadline_commit = Instant::now() + Duration::from_secs(5);
+    loop {
+        main_cx.run_until_parked();
+        if store.read_with(&main_cx, |s, _| s.start_offered()) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline_commit,
+            "leaving the request field did not bring a report for its text"
+        );
+        let n = Arc::clone(&notify);
+        let _ = rt.block_on(async move {
+            tokio::time::timeout(Duration::from_millis(25), n.notified()).await
+        });
+    }
 
     factory_view.update(&mut main_cx, |fv, cx| {
         fv.trigger_start_run(cx);
-        // Immediate second click while in-flight must be ignored by `start_run_submitting`.
         fv.trigger_start_run(cx);
     });
-    assert!(store.read_with(&main_cx, |s, _| s.start_run_submitting));
+    assert!(store.read_with(&main_cx, |s, _| s.start_in_flight()));
     let deadline_inflight = Instant::now() + Duration::from_secs(5);
     loop {
         main_cx.run_until_parked();
@@ -4471,9 +4500,7 @@ async fn gpui_start_run_live_typing_preflight_invalidation_double_click_guard_an
     let deadline_start = Instant::now() + Duration::from_secs(5);
     loop {
         main_cx.run_until_parked();
-        if store.read_with(&main_cx, |s, _| {
-            !s.start_run_submitting && !s.runs.is_empty()
-        }) {
+        if store.read_with(&main_cx, |s, _| !s.start_in_flight() && !s.runs.is_empty()) {
             break;
         }
         assert!(
@@ -4500,9 +4527,11 @@ async fn gpui_start_run_live_typing_preflight_invalidation_double_click_guard_an
     fail_not_init.store(true, Ordering::Release);
     connection.update(&mut main_cx, |c, cx| {
         c.start_run(
-            "fragua".to_string(),
-            "second request".to_string(),
-            std::collections::BTreeMap::new(),
+            yunta_protocol::methods::RunRequest {
+                workflow: "fragua".to_string(),
+                request: Some("second request".to_string()),
+                ..Default::default()
+            },
             cx,
         );
     });
@@ -4510,10 +4539,10 @@ async fn gpui_start_run_live_typing_preflight_invalidation_double_click_guard_an
     loop {
         main_cx.run_until_parked();
         let rechecked = store.read_with(&main_cx, |s, _| {
-            !s.start_run_submitting
+            !s.start_in_flight()
                 && s.start_preflight
                     .as_ref()
-                    .is_some_and(|p| !p.ok && !p.project_initialized)
+                    .is_some_and(|p| !p.ok() && !p.project_initialized)
         });
         if rechecked {
             break;
@@ -4529,7 +4558,7 @@ async fn gpui_start_run_live_typing_preflight_invalidation_double_click_guard_an
     }
     store.read_with(&main_cx, |s, _| {
         assert_eq!(
-            s.start_preflight.as_ref().map(|p| p.ok),
+            s.start_preflight.as_ref().map(|p| p.ok()),
             Some(false),
             "raced run.start failure must replace stale green preflight with fresh failed report"
         );
@@ -5043,13 +5072,12 @@ async fn gpui_live_push_preserves_dirty_settings_draft_and_avoids_preflight_spam
                     })
                     .unwrap()),
                     Method::RunPreflight => Ok(serde_json::to_value(PreflightReport {
-                        ok: true,
+                        mode: yunta_protocol::methods::PreflightMode::Readiness,
                         workflow: params["workflow"]
                             .as_str()
                             .unwrap_or("yunta/fix")
                             .to_string(),
                         base_sha: "abc1234".to_string(),
-                        errors: Vec::new(),
                         warnings: Vec::new(),
                         issues: Vec::new(),
                         project_initialized: true,
@@ -5242,7 +5270,7 @@ async fn gpui_live_push_preserves_dirty_settings_draft_and_avoids_preflight_spam
     loop {
         main_cx.run_until_parked();
         if store.read_with(&main_cx, |s, _| {
-            s.start_preflight.as_ref().is_some_and(|p| p.ok) && !s.start_run_preflight_loading
+            s.start_preflight.as_ref().is_some_and(|p| p.ok()) && !s.start_run_preflight_loading
         }) {
             break;
         }
@@ -5312,12 +5340,12 @@ async fn gpui_live_push_preserves_dirty_settings_draft_and_avoids_preflight_spam
     );
     assert!(
         store.read_with(&main_cx, |s, _| !s.start_run_preflight_loading
-            && s.start_preflight.as_ref().is_some_and(|p| p.ok))
+            && s.start_preflight.as_ref().is_some_and(|p| p.ok()))
     );
 }
 
 #[gpui::test]
-async fn gpui_maintenance_recovery_clears_synthetic_start_run_and_hydrates_background_settings(
+async fn gpui_maintenance_recovery_checks_start_run_again_and_hydrates_background_settings(
     cx: &mut TestAppContext,
 ) {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -5419,13 +5447,12 @@ async fn gpui_maintenance_recovery_clears_synthetic_start_run_and_hydrates_backg
                         "next_cursor": null
                     })),
                     Method::RunPreflight => Ok(serde_json::to_value(PreflightReport {
-                        ok: true,
+                        mode: yunta_protocol::methods::PreflightMode::Readiness,
                         workflow: params["workflow"]
                             .as_str()
                             .unwrap_or("yunta/fix")
                             .to_string(),
                         base_sha: "abc1234".to_string(),
-                        errors: Vec::new(),
                         warnings: Vec::new(),
                         issues: Vec::new(),
                         project_initialized: true,
@@ -5501,8 +5528,8 @@ async fn gpui_maintenance_recovery_clears_synthetic_start_run_and_hydrates_backg
         });
     }
 
-    // 2. Open Start Run (produces synthetic MaintenanceRequired preflight) and Settings (paused, empty),
-    //    then switch to Migrations and apply blocking migrations.
+    // 2. Open Start Run (it asks nothing and paints the maintenance blocker with its way out) and
+    //    Settings (paused, empty), then switch to Migrations and apply blocking migrations.
     store.update(&mut main_cx, |s, cx| {
         s.open_factory_tab(FactorySection::StartRun);
         cx.notify();
@@ -5510,9 +5537,22 @@ async fn gpui_maintenance_recovery_clears_synthetic_start_run_and_hydrates_backg
     connection.update(&mut main_cx, |c, cx| {
         c.hydrate_factory_section(FactorySection::StartRun, cx);
     });
-    assert!(store.read_with(&main_cx, |s, _| {
-        s.start_preflight.as_ref().is_some_and(|p| !p.ok)
-    }));
+    store.read_with(&main_cx, |s, _| {
+        use yunta_desktop::views::factory_views::{start_form_lines, StartLineKind};
+        assert!(
+            s.start_preflight.is_none() && !s.start_run_preflight_loading,
+            "Maintenance Mode asks no preflight and builds no report of its own"
+        );
+        let lines = start_form_lines(s);
+        assert!(lines
+            .iter()
+            .any(|line| line.text == "schema upgrade pending"));
+        assert!(lines.iter().any(|line| line.kind
+            == StartLineKind::Remedy(yunta_protocol::views::RemediationAction::RunMigrate)));
+        assert!(lines
+            .iter()
+            .all(|line| line.kind != StartLineKind::Start { offered: true }));
+    });
     store.update(&mut main_cx, |s, cx| {
         s.open_factory_tab(FactorySection::Settings);
         s.open_factory_tab(FactorySection::Migrations);
@@ -5560,10 +5600,9 @@ async fn gpui_maintenance_recovery_clears_synthetic_start_run_and_hydrates_backg
         });
     }
 
-    // Synthetic MaintenanceRequired preflight must already be cleared!
     assert!(
         store.read_with(&main_cx, |s, _| s.start_preflight.is_none()),
-        "maintenance clear must discard synthetic MaintenanceRequired preflight from background Start Run tab"
+        "a Start Run tab opened in Maintenance Mode holds no report once maintenance clears"
     );
 
     // 3. Switch back to background Start Run tab via tab strip reveal (`hydrate_active_tab_if_missing`):
@@ -5581,7 +5620,7 @@ async fn gpui_maintenance_recovery_clears_synthetic_start_run_and_hydrates_backg
         if store.read_with(&main_cx, |s, _| {
             s.start_preflight
                 .as_ref()
-                .is_some_and(|p| p.ok && p.workflow == "yunta/fix")
+                .is_some_and(|p| p.ok() && p.workflow == "yunta/fix")
         }) {
             break;
         }
@@ -7192,665 +7231,54 @@ fn gpui_non_terminal_keybindings_dispatch_in_workspace_and_yield_in_terminal(
     });
 }
 
-#[gpui::test]
-fn start_run_readiness_and_typed_inputs_contract(cx: &mut TestAppContext) {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::Mutex;
+/// Each refused start asks for the focus with a count no ask before it used, across a daemon
+/// switch too, since a window moves the focus only when the count differs from the one it last
+/// applied.
+#[test]
+fn a_refusal_after_a_daemon_switch_asks_for_the_focus_again() {
+    use yunta_desktop::workspace::StartField;
+    use yunta_protocol::views::{PreflightIssue, PreflightIssueKind, PreflightReport};
 
-    use gpui::{Focusable, VisualTestContext};
-    use yunta_desktop::connection::DesktopTransport;
-    use yunta_desktop::workspace::FactorySection;
-    use yunta_protocol::error::ProtocolError;
-    use yunta_protocol::methods::{Role, RunPreflightParams};
-    use yunta_protocol::views::{
-        DaemonStatusView, InputCheckError, MigrationPlanView, PreflightIssue, PreflightIssueKind,
-        PreflightReport, RemediationAction, WorkflowInputKind, WorkflowInputView,
-    };
-
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-
-    let recorded: Arc<Mutex<Vec<(Method, Value)>>> = Arc::new(Mutex::new(Vec::new()));
-    let notify = Arc::new(tokio::sync::Notify::new());
-    let run_counter = Arc::new(AtomicUsize::new(0));
-    let send_empty_inputs_error = Arc::new(AtomicBool::new(false));
-    let send_input_invalid_report = Arc::new(AtomicBool::new(false));
-
-    struct InputsMockTransport {
-        recorded: Arc<Mutex<Vec<(Method, Value)>>>,
-        notify: Arc<tokio::sync::Notify>,
-        run_counter: Arc<AtomicUsize>,
-        send_empty_inputs_error: Arc<AtomicBool>,
-        send_input_invalid_report: Arc<AtomicBool>,
-    }
-
-    impl DesktopTransport for InputsMockTransport {
-        fn connected_role(&self) -> Option<Role> {
-            Some(Role::Admin)
-        }
-
-        fn invoke<'a>(
-            &'a self,
-            method: Method,
-            params: Value,
-        ) -> futures_util::future::BoxFuture<'a, Result<Value, ProtocolError>> {
-            let recorded = Arc::clone(&self.recorded);
-            let notify = Arc::clone(&self.notify);
-            let run_counter = Arc::clone(&self.run_counter);
-            let send_empty_inputs_error = Arc::clone(&self.send_empty_inputs_error);
-            let send_input_invalid_report = Arc::clone(&self.send_input_invalid_report);
-            Box::pin(async move {
-                recorded.lock().unwrap().push((method, params.clone()));
-                notify.notify_waiters();
-                match method {
-                    Method::DaemonStatus => Ok(serde_json::to_value(DaemonStatusView {
-                        version: "0.1.0".into(),
-                        uptime_secs: 10,
-                        sandbox_backend: "seatbelt".into(),
-                        live_runs: 0,
-                        waiting_runs: 0,
-                        socket_path: "/tmp/yunta.sock".into(),
-                        build_id: None,
-                        exe_path: None,
-                        exe_fingerprint: None,
-                        instance_id: None,
-                        active_clients: 1,
-                        failed_deliveries: 0,
-                        maintenance_reason: None,
-                        warnings: Vec::new(),
-                        trust: Default::default(),
-                        notices: Vec::new(),
-                    })
-                    .unwrap()),
-                    Method::MigrationPlan => Ok(serde_json::to_value(MigrationPlanView {
-                        ready: true,
-                        maintenance_mode: false,
-                        schema_version: 7,
-                        supported_schema_version: 7,
-                        projection_version: 1,
-                        supported_projection_version: 1,
-                        items: Vec::new(),
-                    })
-                    .unwrap()),
-                    Method::WorkflowList => Ok(json!({
-                        "items": [
-                            {
-                                "name": "yunta/fix",
-                                "place": { "kind": "project" },
-                                "description": "Fix a bug",
-                                "node_count": 4
-                            },
-                            {
-                                "name": "yunta/merge-repair",
-                                "place": { "kind": "project" },
-                                "description": "Repair merge",
-                                "node_count": 3
-                            },
-                            {
-                                "name": "yunta/fragua-guided",
-                                "place": { "kind": "project" },
-                                "description": "Guided plan",
-                                "node_count": 5
-                            }
-                        ],
-                        "next_cursor": null
-                    })),
-                    Method::RunPreflight => {
-                        let parsed: RunPreflightParams =
-                            serde_json::from_value(params.clone()).unwrap();
-                        assert_eq!(
-                            parsed.mode,
-                            yunta_protocol::methods::PreflightMode::Readiness,
-                            "Desktop run.preflight must send mode=readiness"
-                        );
-                        let wf = parsed.run.workflow;
-                        if send_input_invalid_report.load(Ordering::Acquire) {
-                            return Ok(serde_json::to_value(PreflightReport {
-                                ok: false,
-                                workflow: wf,
-                                base_sha: "abc1234".into(),
-                                errors: vec![
-                                    "[invalid_input] input `proof` expects true or false".into()
-                                ],
-                                warnings: Vec::new(),
-                                issues: vec![PreflightIssue {
-                                    kind: PreflightIssueKind::InputInvalid {
-                                        input: "proof".into(),
-                                        rule: "invalid_input".into(),
-                                    },
-                                    message: "input `proof` expects true or false".into(),
-                                    fix: "provide a valid value for input `proof`".into(),
-                                    remediation: Some(RemediationAction::InspectWorkflow {
-                                        workflow: "yunta/fragua-guided".into(),
-                                    }),
-                                }],
-                                project_initialized: true,
-                                inputs: Vec::new(),
-                            })
-                            .unwrap());
-                        }
-                        if send_empty_inputs_error.load(Ordering::Acquire) {
-                            return Ok(serde_json::to_value(PreflightReport {
-                                ok: false,
-                                workflow: wf,
-                                base_sha: String::new(),
-                                errors: vec!["temporary parse error".into()],
-                                warnings: Vec::new(),
-                                issues: vec![PreflightIssue {
-                                    kind: PreflightIssueKind::MaintenanceRequired,
-                                    message: "maintenance blip".into(),
-                                    fix: "apply migrations".into(),
-                                    remediation: Some(RemediationAction::RunMigrate),
-                                }],
-                                project_initialized: true,
-                                inputs: Vec::new(),
-                            })
-                            .unwrap());
-                        }
-                        let inputs = match wf.as_str() {
-                            "yunta/fix" => vec![WorkflowInputView {
-                                name: "request".into(),
-                                kind: WorkflowInputKind::Text,
-                                required: true,
-                                default: None,
-                                description: Some("What needs to be fixed".into()),
-                                values: Vec::new(),
-                                is_request: true,
-                            }],
-                            "yunta/merge-repair" => vec![
-                                WorkflowInputView {
-                                    name: "guard-baseline-sha".into(),
-                                    kind: WorkflowInputKind::Text,
-                                    required: true,
-                                    default: None,
-                                    description: None,
-                                    values: Vec::new(),
-                                    is_request: false,
-                                },
-                                WorkflowInputView {
-                                    name: "branch-name".into(),
-                                    kind: WorkflowInputKind::Text,
-                                    required: true,
-                                    default: None,
-                                    description: None,
-                                    values: Vec::new(),
-                                    is_request: false,
-                                },
-                            ],
-                            "yunta/fragua-guided" => vec![
-                                WorkflowInputView {
-                                    name: "request".into(),
-                                    kind: WorkflowInputKind::Text,
-                                    required: true,
-                                    default: None,
-                                    description: None,
-                                    values: Vec::new(),
-                                    is_request: true,
-                                },
-                                WorkflowInputView {
-                                    name: "consult".into(),
-                                    kind: WorkflowInputKind::Bool,
-                                    required: false,
-                                    default: Some("true".into()),
-                                    description: Some("Consult before editing".into()),
-                                    values: Vec::new(),
-                                    is_request: false,
-                                },
-                                WorkflowInputView {
-                                    name: "proof".into(),
-                                    kind: WorkflowInputKind::Bool,
-                                    required: false,
-                                    default: Some("true".into()),
-                                    description: Some("Separate proof".into()),
-                                    values: Vec::new(),
-                                    is_request: false,
-                                },
-                                WorkflowInputView {
-                                    name: "second".into(),
-                                    kind: WorkflowInputKind::Bool,
-                                    required: false,
-                                    default: Some("true".into()),
-                                    description: Some("Additional review".into()),
-                                    values: Vec::new(),
-                                    is_request: false,
-                                },
-                            ],
-                            _ => Vec::new(),
-                        };
-                        Ok(serde_json::to_value(PreflightReport {
-                            ok: true,
-                            workflow: wf,
-                            base_sha: "abc1234".into(),
-                            errors: Vec::new(),
-                            warnings: Vec::new(),
-                            issues: Vec::new(),
-                            project_initialized: true,
-                            inputs,
-                        })
-                        .unwrap())
-                    }
-                    Method::RunStart => {
-                        let idx = run_counter.fetch_add(1, Ordering::SeqCst) + 1;
-                        let wf = params["workflow"].as_str().unwrap_or("yunta/fix");
-                        let req = params["request"].as_str().map(ToString::to_string);
-                        let mut rv = yunta_desktop::preview::build_preview_dataset()
-                            .runs
-                            .into_iter()
-                            .next()
-                            .expect("sample run");
-                        rv.workflow = wf.to_string();
-                        rv.request = req;
-                        rv.revision = idx as u64;
-                        Ok(serde_json::to_value(rv).unwrap())
-                    }
-                    Method::RunList | Method::ProjectList | Method::DecisionList => {
-                        Ok(json!({ "items": [], "next_cursor": null }))
-                    }
-                    _ => Ok(json!({ "ok": true })),
-                }
-            })
-        }
-    }
-
-    let transport = Arc::new(InputsMockTransport {
-        recorded: Arc::clone(&recorded),
-        notify: Arc::clone(&notify),
-        run_counter: Arc::clone(&run_counter),
-        send_empty_inputs_error: Arc::clone(&send_empty_inputs_error),
-        send_input_invalid_report: Arc::clone(&send_input_invalid_report),
-    });
-
-    let live_opt = DaemonOption {
-        id: "local:/tmp/yunta.sock".to_string(),
-        label: "local".to_string(),
+    let daemon = |id: &str| DaemonOption {
+        id: id.to_string(),
+        label: id.to_string(),
         is_remote: false,
         is_preview: false,
     };
-    let (store, connection) = cx.update(|cx| {
-        let store = cx.new(|_| {
-            DesktopStore::new(
-                live_opt.clone(),
-                vec![live_opt],
-                PersistedWorkspaceGeometry::default(),
-                None,
-            )
+    let (first, second) = (
+        daemon("local:/tmp/first.sock"),
+        daemon("local:/tmp/second.sock"),
+    );
+    let mut store = DesktopStore::new(
+        first.clone(),
+        vec![first, second.clone()],
+        PersistedWorkspaceGeometry::default(),
+        None,
+    );
+    let refused = |store: &mut DesktopStore| {
+        store.start_draft_mut().workflow = "ship".to_string();
+        store.take_start_report(PreflightReport {
+            mode: yunta_protocol::methods::PreflightMode::Launch,
+            workflow: "ship".to_string(),
+            base_sha: "abc".to_string(),
+            warnings: Vec::new(),
+            issues: vec![PreflightIssue {
+                kind: PreflightIssueKind::InputMissing {
+                    input: "request".to_string(),
+                },
+                message: "workflow requires input `request`".to_string(),
+                fix: "provide the request".to_string(),
+                remediation: None,
+            }],
+            project_initialized: true,
+            inputs: Vec::new(),
         });
-        let conn =
-            cx.new(|cx| DaemonConnection::new(transport, rt.handle().clone(), store.clone(), cx));
-        (store, conn)
-    });
-
-    let main_handle =
-        cx.add_window(|window, cx| MainWindow::new(store.clone(), connection.clone(), window, cx));
-    let mut main_cx = VisualTestContext::from_window(main_handle.into(), cx);
-
-    let wait_until =
-        |main_cx: &mut VisualTestContext, cond: &dyn Fn(&DesktopStore) -> bool, label: &str| {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            loop {
-                main_cx.run_until_parked();
-                if store.read_with(main_cx, |s, _| cond(s)) {
-                    return;
-                }
-                assert!(Instant::now() < deadline, "timed out waiting for {label}");
-                let n = Arc::clone(&notify);
-                let _ = rt.block_on(async move {
-                    tokio::time::timeout(Duration::from_millis(25), n.notified()).await
-                });
-            }
-        };
-
-    wait_until(
-        &mut main_cx,
-        &|s| s.connected_role == Some(Role::Admin) && s.workflows.len() == 3,
-        "initial workflows",
-    );
-
-    // 1. `yunta/fix`: readiness preflight passes on open, blank request blocks launch, typing
-    //    enables launch with zero extra `run.preflight` calls, and launch sends `request` + `{}`.
-    store.update(&mut main_cx, |s, cx| {
-        s.open_factory_tab(FactorySection::StartRun);
-        cx.notify();
-    });
-    connection.update(&mut main_cx, |c, cx| {
-        c.hydrate_factory_section(FactorySection::StartRun, cx);
-    });
-    wait_until(
-        &mut main_cx,
-        &|s| {
-            s.start_preflight
-                .as_ref()
-                .is_some_and(|p| p.ok && p.workflow == "yunta/fix")
-        },
-        "yunta/fix readiness preflight",
-    );
-
-    let (factory_view, req_input) = main_handle
-        .read_with(&main_cx, |win, cx| {
-            (
-                win.factory_view.clone(),
-                win.factory_view.read(cx).start_request_input().clone(),
-            )
-        })
-        .unwrap();
-
-    store.read_with(&main_cx, |s, _| {
-        assert_eq!(
-            s.start_run_input_errors(),
-            vec![("request".to_string(), InputCheckError::MissingRequired)]
-        );
-    });
-    factory_view.update(&mut main_cx, |fv, cx| fv.trigger_start_run(cx));
-    main_cx.run_until_parked();
-    assert_eq!(run_counter.load(Ordering::SeqCst), 0);
-
-    let preflight_calls_before_typing = recorded
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|(m, _)| *m == Method::RunPreflight)
-        .count();
-    main_cx
-        .update_window(main_handle.into(), |_, window, cx| {
-            let fh = req_input.read(cx).focus_handle(cx);
-            window.focus(&fh, cx);
-        })
-        .unwrap();
-    main_cx.simulate_input("Fix startup panic");
-    main_cx.run_until_parked();
-
-    let preflight_calls_after_typing = recorded
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|(m, _)| *m == Method::RunPreflight)
-        .count();
-    assert_eq!(
-        preflight_calls_after_typing, preflight_calls_before_typing,
-        "typing into Request must trigger zero extra run.preflight RPCs"
-    );
-    store.read_with(&main_cx, |s, _| {
-        assert!(s.start_run_input_errors().is_empty());
-    });
-
-    factory_view.update(&mut main_cx, |fv, cx| fv.trigger_start_run(cx));
-    wait_until(
-        &mut main_cx,
-        &|s| !s.start_run_submitting && run_counter.load(Ordering::SeqCst) == 1,
-        "yunta/fix run.start",
-    );
-    let fix_start = recorded
-        .lock()
-        .unwrap()
-        .iter()
-        .rev()
-        .find(|(m, _)| *m == Method::RunStart)
-        .map(|(_, p)| p.clone())
-        .unwrap();
-    assert_eq!(fix_start["workflow"], json!("yunta/fix"));
-    assert_eq!(fix_start["request"], json!("Fix startup panic"));
-    assert_eq!(fix_start["inputs"], json!({}));
-
-    // 2. `yunta/merge-repair`: reopen Start Run tab, required custom inputs block launch until both
-    //    filled via managed TextInput entities, then submit `request: null` + trimmed custom `inputs`.
-    store.update(&mut main_cx, |s, cx| {
-        s.open_factory_tab(FactorySection::StartRun);
-        cx.notify();
-    });
-    connection.update(&mut main_cx, |c, cx| {
-        c.run_preflight("yunta/merge-repair".into(), cx);
-    });
-    wait_until(
-        &mut main_cx,
-        &|s| {
-            s.start_preflight
-                .as_ref()
-                .is_some_and(|p| p.ok && p.workflow == "yunta/merge-repair")
-        },
-        "merge-repair preflight",
-    );
-    main_cx.run_until_parked();
-
-    store.read_with(&main_cx, |s, _| {
-        assert_eq!(
-            s.start_run_input_errors(),
-            vec![
-                (
-                    "guard-baseline-sha".to_string(),
-                    InputCheckError::MissingRequired
-                ),
-                ("branch-name".to_string(), InputCheckError::MissingRequired),
-            ]
-        );
-    });
-    factory_view.update(&mut main_cx, |fv, cx| fv.trigger_start_run(cx));
-    main_cx.run_until_parked();
-    assert_eq!(run_counter.load(Ordering::SeqCst), 1);
-
-    let (sha_entity, branch_entity) = factory_view.read_with(&main_cx, |fv, _| {
-        (
-            fv.start_input_entity("yunta/merge-repair", "guard-baseline-sha")
-                .expect("guard-baseline-sha TextInput entity must be synced")
-                .clone(),
-            fv.start_input_entity("yunta/merge-repair", "branch-name")
-                .expect("branch-name TextInput entity must be synced")
-                .clone(),
-        )
-    });
-    main_cx
-        .update_window(main_handle.into(), |_, window, cx| {
-            window.focus(&sha_entity.read(cx).focus_handle(cx), cx);
-        })
-        .unwrap();
-    main_cx.simulate_input("  deadbeef  ");
-    main_cx.run_until_parked();
-    main_cx
-        .update_window(main_handle.into(), |_, window, cx| {
-            window.focus(&branch_entity.read(cx).focus_handle(cx), cx);
-        })
-        .unwrap();
-    main_cx.simulate_input("feat/repair");
-    main_cx.run_until_parked();
-
-    factory_view.update(&mut main_cx, |fv, cx| fv.trigger_start_run(cx));
-    wait_until(
-        &mut main_cx,
-        &|s| !s.start_run_submitting && run_counter.load(Ordering::SeqCst) == 2,
-        "merge-repair run.start",
-    );
-    let merge_start = recorded
-        .lock()
-        .unwrap()
-        .iter()
-        .rev()
-        .find(|(m, _)| *m == Method::RunStart)
-        .map(|(_, p)| p.clone())
-        .unwrap();
-    assert_eq!(merge_start["workflow"], json!("yunta/merge-repair"));
-    assert_eq!(merge_start["request"], Value::Null);
-    assert_eq!(
-        merge_start["inputs"],
-        json!({
-            "guard-baseline-sha": "deadbeef",
-            "branch-name": "feat/repair"
-        })
-    );
-
-    // 3. `yunta/fragua-guided`: reopen Start Run tab, defaults seed via `apply_start_preflight`,
-    //    editing `proof` survives a same-workflow empty-inputs maintenance blip, submits overridden
-    //    value, and post-launch clear re-seeds declared defaults immediately.
-    store.update(&mut main_cx, |s, cx| {
-        s.open_factory_tab(FactorySection::StartRun);
-        cx.notify();
-    });
-    connection.update(&mut main_cx, |c, cx| {
-        c.run_preflight("yunta/fragua-guided".into(), cx);
-    });
-    wait_until(
-        &mut main_cx,
-        &|s| {
-            s.start_preflight
-                .as_ref()
-                .is_some_and(|p| p.ok && p.workflow == "yunta/fragua-guided")
-        },
-        "fragua-guided preflight",
-    );
-    store.read_with(&main_cx, |s, _| {
-        assert_eq!(
-            s.start_run_inputs.get("consult").map(String::as_str),
-            Some("true")
-        );
-        assert_eq!(
-            s.start_run_inputs.get("proof").map(String::as_str),
-            Some("true")
-        );
-        assert_eq!(
-            s.start_run_inputs.get("second").map(String::as_str),
-            Some("true")
-        );
-    });
-
-    store.update(&mut main_cx, |s, cx| {
-        s.start_run_request = "Implement readiness".into();
-        s.start_run_inputs.insert("proof".into(), "false".into());
-        cx.notify();
-    });
-
-    // Same-workflow maintenance report with empty `inputs` MUST NOT wipe `start_run_inputs` drafts.
-    send_empty_inputs_error.store(true, Ordering::Release);
-    connection.update(&mut main_cx, |c, cx| {
-        c.run_preflight("yunta/fragua-guided".into(), cx);
-    });
-    wait_until(
-        &mut main_cx,
-        &|s| s.start_preflight.as_ref().is_some_and(|p| !p.ok),
-        "maintenance blip preflight",
-    );
-    store.read_with(&main_cx, |s, _| {
-        assert_eq!(
-            s.start_run_inputs.get("proof").map(String::as_str),
-            Some("false"),
-            "same-workflow empty-inputs report must preserve existing start_run_inputs drafts"
-        );
-    });
-
-    // Recover green preflight -> draft edit still intact -> submit -> post-launch defaults re-seeded!
-    send_empty_inputs_error.store(false, Ordering::Release);
-    connection.update(&mut main_cx, |c, cx| {
-        c.run_preflight("yunta/fragua-guided".into(), cx);
-    });
-    wait_until(
-        &mut main_cx,
-        &|s| s.start_preflight.as_ref().is_some_and(|p| p.ok),
-        "recovered fragua-guided preflight",
-    );
-    factory_view.update(&mut main_cx, |fv, cx| fv.trigger_start_run(cx));
-    wait_until(
-        &mut main_cx,
-        &|s| !s.start_run_submitting && run_counter.load(Ordering::SeqCst) == 3,
-        "fragua-guided run.start",
-    );
-    let guided_start = recorded
-        .lock()
-        .unwrap()
-        .iter()
-        .rev()
-        .find(|(m, _)| *m == Method::RunStart)
-        .map(|(_, p)| p.clone())
-        .unwrap();
-    assert_eq!(guided_start["inputs"]["proof"], json!("false"));
-    store.read_with(&main_cx, |s, _| {
-        let proof_decl = s
-            .start_preflight
-            .as_ref()
-            .unwrap()
-            .inputs
-            .iter()
-            .find(|i| i.name == "proof")
-            .unwrap();
-        assert_eq!(
-            s.effective_start_input_value(proof_decl),
-            Some("true"),
-            "post-launch clear must immediately restore declared workflow defaults"
-        );
-    });
-
-    // 4. Switching workflows preserves `start_run_request` and resets workflow-specific inputs;
-    //    `apply_daemon_switched` clears both store inputs and `FactoryWorkspaceView` entities.
-    store.update(&mut main_cx, |s, cx| {
-        s.open_factory_tab(FactorySection::StartRun);
-        s.start_run_request = "Keep this request across workflows".into();
-        s.start_run_inputs.insert("proof".into(), "false".into());
-        cx.notify();
-    });
-    connection.update(&mut main_cx, |c, cx| {
-        c.run_preflight("yunta/merge-repair".into(), cx);
-    });
-    wait_until(
-        &mut main_cx,
-        &|s| {
-            s.start_preflight
-                .as_ref()
-                .is_some_and(|p| p.workflow == "yunta/merge-repair")
-        },
-        "switch back to merge-repair",
-    );
-    main_cx.run_until_parked();
-    store.read_with(&main_cx, |s, _| {
-        assert_eq!(s.start_run_request, "Keep this request across workflows");
-        assert!(
-            !s.start_run_inputs.contains_key("proof"),
-            "switching workflows must clear prior workflow inputs"
-        );
-    });
-    assert_eq!(
-        factory_view.read_with(&main_cx, |fv, _| fv.start_input_entity_count()),
-        2
-    );
-
-    // 5. `InputInvalid` preflight issue renders cleanly without panicking or routing to workflow editor.
-    send_input_invalid_report.store(true, Ordering::Release);
-    connection.update(&mut main_cx, |c, cx| {
-        c.run_preflight("yunta/fragua-guided".into(), cx);
-    });
-    wait_until(
-        &mut main_cx,
-        &|s| {
-            s.start_preflight.as_ref().is_some_and(|p| {
-                !p.ok
-                    && p.issues
-                        .iter()
-                        .any(|i| matches!(i.kind, PreflightIssueKind::InputInvalid { .. }))
-            })
-        },
-        "input_invalid preflight report",
-    );
-    main_cx.run_until_parked();
-
-    // Daemon switch clears store inputs + workflow + managed TextInput entities.
-    let next_daemon = DaemonOption {
-        id: "local:/tmp/yunta-other.sock".to_string(),
-        label: "other".to_string(),
-        is_remote: false,
-        is_preview: false,
+        store.focus_first_start_issue();
+        store.start_run_focus.clone()
     };
-    store.update(&mut main_cx, |s, cx| {
-        let _ = s.apply_daemon_switched(next_daemon);
-        cx.notify();
-    });
-    main_cx.run_until_parked();
-    store.read_with(&main_cx, |s, _| {
-        assert!(s.start_run_inputs.is_empty());
-        assert!(s.start_run_inputs_workflow.is_empty());
-        assert!(!s.start_run_optional_inputs_expanded);
-    });
-    assert_eq!(
-        factory_view.read_with(&main_cx, |fv, _| fv.start_input_entity_count()),
-        0,
-        "daemon switch must clear managed custom Start Run TextInput entities"
-    );
+    assert_eq!(refused(&mut store), Some((1, StartField::Request)));
+    let _ = store.apply_daemon_switched(second);
+    assert_eq!(refused(&mut store), Some((2, StartField::Request)));
 }
 
 #[gpui::test]
@@ -7963,10 +7391,9 @@ fn providers_view_renders_gateway_metadata_and_gateway_unavailable_preflight(
                         Ok(serde_json::to_value(Vec::<ProviderModelCatalogView>::new()).unwrap())
                     }
                     Method::RunPreflight => Ok(serde_json::to_value(PreflightReport {
-                        ok: false,
+                        mode: yunta_protocol::methods::PreflightMode::Readiness,
                         workflow: "ship".to_string(),
                         base_sha: "abc123".to_string(),
-                        errors: vec!["[gateway_unavailable] refused connection".to_string()],
                         warnings: Vec::new(),
                         issues: vec![PreflightIssue {
                             kind: PreflightIssueKind::GatewayUnavailable {
@@ -8053,7 +7480,6 @@ fn providers_view_renders_gateway_metadata_and_gateway_unavailable_preflight(
         &|s| s.providers.len() == 2 && s.start_preflight.is_some(),
         "providers and preflight loaded",
     );
-    // Also render StartRun tab with GatewayUnavailable issue to prove zero render panics.
     store.update(&mut main_cx, |s, cx| {
         s.open_factory_tab(FactorySection::StartRun);
         cx.notify();
@@ -9636,4 +9062,1351 @@ fn an_option_reads_as_its_label_in_every_line_about_it(cx: &mut TestAppContext) 
         )),
         "{said:?}"
     );
+}
+
+/// The start form's script run on the desktop's Start Run form, in the main window, with the
+/// clicks and keys a person uses.
+#[cfg(unix)]
+mod start_form_script {
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    use gpui::{Focusable as _, Modifiers};
+    use tokio::sync::oneshot;
+    use yunta_desktop::connection::EpochNotification;
+    use yunta_desktop::views::factory_views::{start_form_lines, StartLine, StartLineKind};
+    use yunta_desktop::views::text_input::TextInput;
+    use yunta_desktop::workspace::{StartField, TabKind};
+    use yunta_desktop::FactorySection;
+    use yunta_domain::event::RunStatus;
+    use yunta_protocol::methods::{
+        PreflightMode, Role, RunPreflightParams, RunRequest, RunStartParams,
+    };
+    use yunta_protocol::views::{
+        DaemonStatusView, MigrationPlanView, RemediationAction, RunChange, RunView,
+        SubscriptionEvent, WorkflowInputKind,
+    };
+    use yunta_testkit::start_form::{ScriptCase, StartFormScript, Step, REQUEST_FIELD};
+
+    use super::*;
+
+    /// The daemon a fresh desk connects to.
+    const HOME_DAEMON: &str = "local:/tmp/start-form.sock";
+    /// The daemon a desk can switch to: another project, with a draft of its own.
+    const OTHER_DAEMON: &str = "local:/tmp/start-form-other.sock";
+
+    /// An answer the daemon owes the form.
+    type Answer = oneshot::Sender<Result<Value, ProtocolError>>;
+
+    /// A request the form sent, as a `*_sent` step reads it.
+    #[derive(Debug)]
+    enum Sent {
+        Preflight(RunPreflightParams),
+        Start(RunStartParams),
+    }
+
+    /// Every request of one method the form sent, oldest first: its workflow, and the answer it
+    /// still waits for until a step gives it.
+    #[derive(Default)]
+    struct Asked(Vec<(String, Option<Answer>)>);
+
+    /// A daemon serving the script's workflows: it answers every request but the form's at once,
+    /// records each `run.preflight` and `run.start` the form sends, and holds them until a step
+    /// answers. Both daemons a desk knows are this one, so a switch keeps what it holds.
+    struct ScriptDaemon {
+        script: StartFormScript,
+        sent: Mutex<VecDeque<Sent>>,
+        preflights: Mutex<Asked>,
+        starts: Mutex<Asked>,
+        /// What the daemon tells its subscribers.
+        pushes: tokio::sync::broadcast::Sender<EpochNotification>,
+        /// The transport generation, which each daemon switch moves on.
+        generation: AtomicU64,
+        /// Counts each request taken and each answer given, so a settle knows when the window
+        /// and the daemon are both done.
+        progress: AtomicUsize,
+        notify: Arc<tokio::sync::Notify>,
+    }
+
+    fn daemon_option(id: &str) -> DaemonOption {
+        DaemonOption {
+            id: id.to_string(),
+            label: id.to_string(),
+            is_remote: false,
+            is_preview: false,
+        }
+    }
+
+    /// The key `key` with the platform's primary modifier, as a person presses Cmd+N or Ctrl+N.
+    fn primary(key: &str) -> String {
+        if cfg!(target_os = "macos") {
+            format!("cmd-{key}")
+        } else {
+            format!("ctrl-{key}")
+        }
+    }
+
+    impl ScriptDaemon {
+        fn status() -> DaemonStatusView {
+            DaemonStatusView {
+                version: "0.1.0".to_string(),
+                uptime_secs: 1,
+                sandbox_backend: "seatbelt".to_string(),
+                live_runs: 0,
+                waiting_runs: 0,
+                socket_path: "/tmp/start-form.sock".to_string(),
+                build_id: None,
+                exe_path: None,
+                exe_fingerprint: None,
+                instance_id: None,
+                active_clients: 1,
+                failed_deliveries: 0,
+                maintenance_reason: None,
+                warnings: Vec::new(),
+                trust: Default::default(),
+                notices: Vec::new(),
+            }
+        }
+
+        fn plan() -> MigrationPlanView {
+            MigrationPlanView {
+                ready: true,
+                maintenance_mode: false,
+                schema_version: 7,
+                supported_schema_version: 7,
+                projection_version: 1,
+                supported_projection_version: 1,
+                items: Vec::new(),
+            }
+        }
+
+        /// Holds the request until a step answers it, and returns that answer.
+        async fn held(
+            &self,
+            queue: &Mutex<Asked>,
+            workflow: String,
+        ) -> Result<Value, ProtocolError> {
+            let (tx, rx) = oneshot::channel();
+            queue.lock().unwrap().0.push((workflow, Some(tx)));
+            self.progress.fetch_add(1, Ordering::SeqCst);
+            self.notify.notify_waiters();
+            let answer = rx.await.unwrap_or_else(|_| {
+                Err(ProtocolError::new(
+                    yunta_protocol::error::ErrorCode::Unavailable,
+                    None,
+                    "the case ended before the daemon answered",
+                ))
+            });
+            self.progress.fetch_add(1, Ordering::SeqCst);
+            answer
+        }
+
+        /// Answers the request of `queue` sent `back` requests before the newest one, with what
+        /// `answer` makes of its workflow.
+        fn answer(
+            &self,
+            queue: &Mutex<Asked>,
+            back: usize,
+            what: &str,
+            answer: impl FnOnce(&str) -> Result<Value, ProtocolError>,
+        ) {
+            let (workflow, tx) = {
+                let mut asked = queue.lock().unwrap();
+                let at = asked
+                    .0
+                    .len()
+                    .checked_sub(1 + back)
+                    .unwrap_or_else(|| panic!("no {what} was sent {back} before the newest"));
+                let (workflow, tx) = &mut asked.0[at];
+                let tx = tx
+                    .take()
+                    .unwrap_or_else(|| panic!("that {what} is answered already"));
+                (workflow.clone(), tx)
+            };
+            assert!(tx.send(answer(&workflow)).is_ok(), "the {what} was dropped");
+        }
+
+        /// Whether a request of `queue` still waits for its answer.
+        fn awaits(queue: &Mutex<Asked>) -> bool {
+            queue.lock().unwrap().0.iter().any(|(_, tx)| tx.is_some())
+        }
+    }
+
+    impl DesktopTransport for ScriptDaemon {
+        fn connected_role(&self) -> Option<Role> {
+            Some(Role::Admin)
+        }
+
+        fn notifications(&self) -> Option<tokio::sync::broadcast::Receiver<EpochNotification>> {
+            Some(self.pushes.subscribe())
+        }
+
+        fn current_generation(&self) -> u64 {
+            self.generation.load(Ordering::SeqCst)
+        }
+
+        fn switch_target<'a>(
+            &'a self,
+            target_id: &'a str,
+        ) -> futures_util::future::BoxFuture<'a, Result<(u64, DaemonOption), ProtocolError>>
+        {
+            Box::pin(async move {
+                let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+                Ok((generation, daemon_option(target_id)))
+            })
+        }
+
+        fn invoke<'a>(
+            &'a self,
+            method: Method,
+            params: Value,
+        ) -> futures_util::future::BoxFuture<'a, Result<Value, ProtocolError>> {
+            Box::pin(async move {
+                let answer = match method {
+                    Method::RunPreflight => {
+                        let asked: RunPreflightParams =
+                            serde_json::from_value(params).expect("run.preflight reads");
+                        let workflow = asked.run.workflow.clone();
+                        self.sent.lock().unwrap().push_back(Sent::Preflight(asked));
+                        return self.held(&self.preflights, workflow).await;
+                    }
+                    Method::RunStart => {
+                        let start: RunStartParams =
+                            serde_json::from_value(params).expect("run.start reads");
+                        let workflow = start.run.workflow.clone();
+                        self.sent.lock().unwrap().push_back(Sent::Start(start));
+                        return self.held(&self.starts, workflow).await;
+                    }
+                    Method::DaemonStatus => Ok(json!(Self::status())),
+                    Method::MigrationPlan => Ok(json!(Self::plan())),
+                    Method::WorkflowList => Ok(json!({
+                        "items": self.script.summaries(),
+                        "next_cursor": null
+                    })),
+                    Method::WorkflowGet => {
+                        let name = params["name"].as_str().unwrap_or_default();
+                        Ok(json!(self.script.source(name)))
+                    }
+                    Method::RunList | Method::ProjectList | Method::DecisionList => {
+                        Ok(json!({ "items": [], "next_cursor": null }))
+                    }
+                    _ => Ok(json!({ "ok": true })),
+                };
+                self.progress.fetch_add(1, Ordering::SeqCst);
+                self.notify.notify_waiters();
+                answer
+            })
+        }
+    }
+
+    /// The main window on a [`ScriptDaemon`], where one case runs.
+    struct Desk {
+        rt: tokio::runtime::Runtime,
+        daemon: Arc<ScriptDaemon>,
+        store: gpui::Entity<DesktopStore>,
+        connection: gpui::Entity<DaemonConnection>,
+        main: gpui::WindowHandle<MainWindow>,
+        cx: VisualTestContext,
+    }
+
+    impl Desk {
+        fn open(cx: &mut TestAppContext, script: &StartFormScript) -> Self {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let daemon = Arc::new(ScriptDaemon {
+                script: script.clone(),
+                sent: Mutex::new(VecDeque::new()),
+                preflights: Mutex::new(Asked::default()),
+                starts: Mutex::new(Asked::default()),
+                pushes: tokio::sync::broadcast::channel(8).0,
+                generation: AtomicU64::new(0),
+                progress: AtomicUsize::new(0),
+                notify: Arc::new(tokio::sync::Notify::new()),
+            });
+            let (store, connection) = cx.update(|cx| {
+                cx.bind_keys(build_keybindings());
+                let store = cx.new(|_| {
+                    DesktopStore::new(
+                        daemon_option(HOME_DAEMON),
+                        vec![daemon_option(HOME_DAEMON), daemon_option(OTHER_DAEMON)],
+                        PersistedWorkspaceGeometry::default(),
+                        None,
+                    )
+                });
+                let transport: Arc<dyn DesktopTransport> = daemon.clone();
+                let connection = cx.new(|cx| {
+                    DaemonConnection::new(transport, rt.handle().clone(), store.clone(), cx)
+                });
+                (store, connection)
+            });
+            let main = cx.add_window(|window, cx| {
+                MainWindow::new(store.clone(), connection.clone(), window, cx)
+            });
+            let cx = VisualTestContext::from_window(main.into(), cx);
+            let mut desk = Self {
+                rt,
+                daemon,
+                store,
+                connection,
+                main,
+                cx,
+            };
+            // A window that is not active reports no blur, and leaving a field is how the form
+            // commits it. The app focuses its workspace when the window opens.
+            desk.cx
+                .update_window(desk.main.into(), |_, window, _| window.activate_window())
+                .unwrap();
+            desk.focus_workspace();
+            desk.wait_connected_to(HOME_DAEMON);
+            let sent = desk.daemon.sent.lock().unwrap();
+            assert!(sent.is_empty(), "a desk with no form open sent {sent:?}");
+            drop(sent);
+            desk
+        }
+
+        /// Waits until the window is connected to `daemon` as an Admin and lists its workflows.
+        fn wait_connected_to(&mut self, daemon: &str) {
+            let workflows = self.daemon.script.workflows.len();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !self.store.read_with(&self.cx, |s, _| {
+                s.active_daemon.id == daemon
+                    && s.connected_role == Some(Role::Admin)
+                    && s.workflows.len() == workflows
+            }) {
+                assert!(Instant::now() < deadline, "the daemon never connected");
+                self.cx.run_until_parked();
+                let notify = Arc::clone(&self.daemon.notify);
+                let _ = self.rt.block_on(async move {
+                    tokio::time::timeout(Duration::from_millis(25), notify.notified()).await
+                });
+            }
+            self.settle();
+        }
+
+        /// Runs what the window and the daemon queued until neither moves.
+        fn settle(&mut self) {
+            let mut still = 0;
+            for _ in 0..200 {
+                let before = self.daemon.progress.load(Ordering::SeqCst);
+                self.cx.run_until_parked();
+                self.rt.block_on(async {
+                    for _ in 0..8 {
+                        tokio::task::yield_now().await;
+                    }
+                });
+                self.cx.run_until_parked();
+                if self.daemon.progress.load(Ordering::SeqCst) == before {
+                    still += 1;
+                    if still == 3 {
+                        return;
+                    }
+                } else {
+                    still = 0;
+                }
+            }
+            panic!("the window and the daemon never settled");
+        }
+
+        /// Puts the focus on the workspace, as a click on the window's background does: the
+        /// field the person was on loses it.
+        fn focus_workspace(&mut self) {
+            let workspace = self
+                .main
+                .read_with(&self.cx, |win, cx| win.focus_handle(cx))
+                .unwrap();
+            self.cx
+                .update_window(self.main.into(), |_, window, cx| {
+                    window.focus(&workspace, cx)
+                })
+                .unwrap();
+        }
+
+        /// Switches the window to `daemon`, as the daemon menu's entry does.
+        fn switch_daemon(&mut self, daemon: &str) {
+            self.connection.update(&mut self.cx, |c, cx| {
+                c.switch_daemon(daemon.to_string(), cx);
+            });
+            self.wait_connected_to(daemon);
+        }
+
+        /// Whether a `run.start` the form sent still waits for the daemon's answer.
+        fn start_in_flight(&self) -> bool {
+            ScriptDaemon::awaits(&self.daemon.starts)
+        }
+
+        fn workflow(&self) -> String {
+            self.store
+                .read_with(&self.cx, |s, _| s.effective_start_workflow())
+        }
+
+        fn lines(&self) -> Vec<StartLine> {
+            self.store.read_with(&self.cx, |s, _| start_form_lines(s))
+        }
+
+        fn field(name: &str) -> StartField {
+            if name == REQUEST_FIELD {
+                StartField::Request
+            } else {
+                StartField::Input(name.to_string())
+            }
+        }
+
+        /// The kind of `name` on the workflow the form is on, when it is a declared input.
+        fn input_kind(&self, name: &str) -> Option<WorkflowInputKind> {
+            let workflow = self.workflow();
+            self.daemon
+                .script
+                .workflow(&workflow)?
+                .inputs
+                .iter()
+                .find(|input| input.name == name && !input.is_request)
+                .map(|input| input.kind)
+        }
+
+        /// The word the chips of the choice `name` carry in their selector, when `name` is a
+        /// choice of the workflow the form is on.
+        fn choice_kind(&self, name: &str) -> Option<&'static str> {
+            match self.input_kind(name)? {
+                WorkflowInputKind::Bool => Some("bool"),
+                WorkflowInputKind::Enum => Some("enum"),
+                WorkflowInputKind::Text
+                | WorkflowInputKind::Int
+                | WorkflowInputKind::Document { .. } => None,
+            }
+        }
+
+        /// The selector of the field a person types `name` into.
+        fn text_selector(name: &str) -> String {
+            if name == REQUEST_FIELD {
+                "start-run-request-input".to_string()
+            } else {
+                format!("start-input-text-{name}")
+            }
+        }
+
+        /// The field a person types `name` into, when it is one.
+        fn text_field(&self, name: &str) -> Option<gpui::Entity<TextInput>> {
+            let workflow = self.workflow();
+            self.main
+                .read_with(&self.cx, |win, cx| {
+                    let view = win.factory_view.read(cx);
+                    if name == REQUEST_FIELD {
+                        Some(view.start_request_input().clone())
+                    } else {
+                        view.start_input_entity(&workflow, name).cloned()
+                    }
+                })
+                .unwrap()
+        }
+
+        fn focus_of(&self, name: &str) -> Option<gpui::FocusHandle> {
+            if let Some(field) = self.text_field(name) {
+                return Some(field.read_with(&self.cx, |input, cx| input.focus_handle(cx)));
+            }
+            let workflow = self.workflow();
+            self.main
+                .read_with(&self.cx, |win, cx| {
+                    win.factory_view
+                        .read(cx)
+                        .start_choice_focus(&workflow, name)
+                        .cloned()
+                })
+                .unwrap()
+        }
+
+        /// Where the window paints `selector`, when it paints it.
+        fn painted(&mut self, selector: &str) -> Option<gpui::Bounds<gpui::Pixels>> {
+            self.cx.run_until_parked();
+            self.cx
+                .debug_bounds(Box::leak(selector.to_string().into_boxed_str()))
+        }
+
+        /// Where the window paints `selector`, brought into view as a person does: a field of
+        /// the optional inputs shows once their toggle is clicked.
+        fn reveal(&mut self, selector: &str) -> gpui::Bounds<gpui::Pixels> {
+            if let Some(bounds) = self.painted(selector) {
+                return bounds;
+            }
+            let toggle = self
+                .painted("start-run-optional-inputs-toggle")
+                .unwrap_or_else(|| panic!("`{selector}` is not painted"));
+            self.cx.simulate_click(toggle.center(), Modifiers::none());
+            self.settle();
+            self.painted(selector)
+                .unwrap_or_else(|| panic!("`{selector}` is not painted"))
+        }
+
+        /// Clicks `selector` once, as a person does.
+        fn click(&mut self, selector: &str) {
+            let at = self.reveal(selector).center();
+            self.cx.simulate_click(at, Modifiers::none());
+            self.settle();
+        }
+
+        fn form_open(&self) -> bool {
+            self.store.read_with(&self.cx, |s, _| {
+                s.active_session()
+                    .and_then(|session| session.active_tab())
+                    .is_some_and(|tab| {
+                        matches!(
+                            tab.kind,
+                            TabKind::FactoryView {
+                                section: FactorySection::StartRun
+                            }
+                        )
+                    })
+            })
+        }
+
+        /// Presses the window's shortcut `key` with the focus on the workspace. A click in the
+        /// form leaves the focus on the form's view, and once a closed tab or a started run takes
+        /// the form off the screen, the window hears no shortcut until the person clicks it.
+        fn press_shortcut(&mut self, key: &str) {
+            self.focus_workspace();
+            self.cx.simulate_keystrokes(&primary(key));
+            self.settle();
+        }
+
+        /// Opens the form as a person does, with the key that starts a run.
+        fn press_new(&mut self) {
+            self.press_shortcut("n");
+        }
+
+        /// Closes the active tab, the form, with the key that closes a tab.
+        fn press_close(&mut self) {
+            self.press_shortcut("w");
+        }
+
+        /// Answers the newest `run.preflight` with a report that has no issue.
+        fn answer_preflight(&mut self) {
+            let daemon = Arc::clone(&self.daemon);
+            daemon.answer(&daemon.preflights, 0, "run.preflight", |workflow| {
+                Ok(json!(daemon.script.report(
+                    workflow,
+                    PreflightMode::Readiness,
+                    Vec::new()
+                )))
+            });
+            self.settle();
+        }
+
+        /// Answers the newest `run.preflight` with a report that has no issue and declares
+        /// `default` as the default of `input`, as the workflow says once its default is edited.
+        fn answer_preflight_declaring(&mut self, input: &str, default: &str) {
+            let daemon = Arc::clone(&self.daemon);
+            daemon.answer(&daemon.preflights, 0, "run.preflight", |workflow| {
+                let mut report =
+                    daemon
+                        .script
+                        .report(workflow, PreflightMode::Readiness, Vec::new());
+                let declared = report
+                    .inputs
+                    .iter_mut()
+                    .find(|declared| declared.name == input)
+                    .unwrap_or_else(|| panic!("`{workflow}` declares no `{input}`"));
+                declared.default = Some(default.to_string());
+                Ok(json!(report))
+            });
+            self.settle();
+        }
+
+        /// The daemon fails the `run.start` in flight with `error`.
+        fn fail_start(&mut self, error: ProtocolError) {
+            let daemon = Arc::clone(&self.daemon);
+            daemon.answer(&daemon.starts, 0, "run.start", |_| Err(error));
+            self.settle();
+        }
+
+        /// The run the window shows, when it shows one.
+        fn open_run(&self) -> Option<RunView> {
+            self.store.read_with(&self.cx, |s, _| {
+                s.runs
+                    .iter()
+                    .find(|run| run.id.as_str() == s.active_session_id)
+                    .cloned()
+            })
+        }
+
+        /// The daemon tells its subscribers that `run` changed, as it does each time a run it
+        /// drives moves on, and the window takes it.
+        fn push_run(&mut self, run: RunView) {
+            let event = SubscriptionEvent::RunChanged {
+                topic: format!("run:{}", run.id.as_str()),
+                change: Box::new(RunChange {
+                    run_id: run.id.clone(),
+                    revision: run.revision,
+                    snapshot: run,
+                }),
+            };
+            let pushed = self.daemon.pushes.send(EpochNotification {
+                generation: self.daemon.generation.load(Ordering::SeqCst),
+                notification: event.into_notification(),
+            });
+            assert!(pushed.is_ok(), "the window listens to the daemon");
+            self.settle();
+        }
+
+        /// What the form says of the start that failed, beside its fields.
+        fn start_error(&self) -> Option<String> {
+            self.store.read_with(&self.cx, |s, _| {
+                s.start_run_error.as_ref().map(|error| error.fix.clone())
+            })
+        }
+
+        fn step(&mut self, step: &Step) {
+            match step {
+                Step::Open { workflow } => {
+                    if &self.workflow() != workflow {
+                        // A form opens on the workflow it last showed and no key opens it on
+                        // another, so the person shows that workflow once before the case.
+                        let sent = self.daemon.sent.lock().unwrap().len();
+                        assert_eq!(sent, 0, "a form opens on another workflow only first");
+                        self.press_new();
+                        self.answer_preflight();
+                        self.click(&format!("start-wf-chip-{workflow}"));
+                        self.answer_preflight();
+                        self.press_close();
+                        self.daemon.sent.lock().unwrap().clear();
+                    }
+                    self.press_new();
+                }
+                Step::Type { field, text } => {
+                    let held = self.start_in_flight();
+                    let at = self.reveal(&Self::text_selector(field)).center();
+                    self.cx.simulate_click(at, Modifiers::none());
+                    self.cx.simulate_keystrokes(&primary("a"));
+                    self.cx.simulate_keystrokes("backspace");
+                    if !text.is_empty() {
+                        self.cx.simulate_input(text);
+                    }
+                    self.settle();
+                    if !held {
+                        let input = self
+                            .text_field(field)
+                            .unwrap_or_else(|| panic!("`{field}` is no field a person types"));
+                        let typed = input.read_with(&self.cx, |input, _| input.text().to_string());
+                        assert_eq!(&typed, text, "`{field}` holds what was typed");
+                    }
+                }
+                Step::Commit { field } => {
+                    let focus = self
+                        .focus_of(field)
+                        .unwrap_or_else(|| panic!("`{field}` is not on the form"));
+                    let on_it = self
+                        .cx
+                        .update_window(self.main.into(), |_, window, _| focus.is_focused(window))
+                        .unwrap();
+                    assert!(on_it, "the person leaves `{field}`, the field they are on");
+                    self.focus_workspace();
+                    self.settle();
+                }
+                Step::Choose { field, value } => {
+                    let kind = self
+                        .choice_kind(field)
+                        .unwrap_or_else(|| panic!("`{field}` is no choice"));
+                    self.click(&format!("start-input-{kind}-{field}-{value}"));
+                }
+                Step::Start {} => self.click("start-run-submit-btn"),
+                Step::Close {} => {
+                    assert!(self.form_open(), "the form is open to close");
+                    self.press_close();
+                }
+                Step::Reopen {} => {
+                    if self.form_open() {
+                        self.press_close();
+                    }
+                    self.press_new();
+                }
+                Step::SwitchWorkflow { workflow } => {
+                    self.click(&format!("start-wf-chip-{workflow}"));
+                }
+                Step::Report { mode, issues } | Step::LateReport { mode, issues } => {
+                    let back = usize::from(matches!(step, Step::LateReport { .. }));
+                    let daemon = Arc::clone(&self.daemon);
+                    daemon.answer(&daemon.preflights, back, "run.preflight", |workflow| {
+                        Ok(json!(daemon.script.report(workflow, *mode, issues.clone())))
+                    });
+                    self.settle();
+                }
+                Step::RefuseStart { issues } => {
+                    let daemon = Arc::clone(&self.daemon);
+                    daemon.answer(&daemon.starts, 0, "run.start", |workflow| {
+                        Err(daemon
+                            .script
+                            .refusal(workflow, issues.clone())
+                            .expect("a refusal holds an issue"))
+                    });
+                    self.settle();
+                }
+                Step::RunStarted {} => {
+                    let daemon = Arc::clone(&self.daemon);
+                    daemon.answer(&daemon.starts, 0, "run.start", |workflow| {
+                        Ok(json!(make_test_run(
+                            yunta_domain::id::RunId::example(),
+                            yunta_domain::event::RunStatus::Running,
+                            workflow,
+                        )))
+                    });
+                    self.settle();
+                }
+                Step::PreflightSent {
+                    workflow,
+                    mode,
+                    request,
+                    inputs,
+                } => {
+                    let sent = self.daemon.sent.lock().unwrap().pop_front();
+                    let Some(Sent::Preflight(asked)) = sent else {
+                        panic!("the next request is not a run.preflight: {sent:?}");
+                    };
+                    assert_eq!(
+                        asked,
+                        RunPreflightParams {
+                            run: RunRequest {
+                                workflow: workflow.clone(),
+                                request: request.clone(),
+                                inputs: inputs.clone(),
+                                ..RunRequest::default()
+                            },
+                            mode: *mode,
+                        }
+                    );
+                }
+                Step::StartSent {
+                    workflow,
+                    request,
+                    inputs,
+                } => {
+                    let sent = self.daemon.sent.lock().unwrap().pop_front();
+                    let Some(Sent::Start(start)) = sent else {
+                        panic!("the next request is not a run.start: {sent:?}");
+                    };
+                    assert!(
+                        start.return_after_commit,
+                        "a run.start asks for the answer as soon as the run exists"
+                    );
+                    assert_eq!(
+                        start.run,
+                        RunRequest {
+                            workflow: workflow.clone(),
+                            request: request.clone(),
+                            inputs: inputs.clone(),
+                            ..RunRequest::default()
+                        }
+                    );
+                }
+                Step::NothingSent {} => {
+                    let sent = self.daemon.sent.lock().unwrap();
+                    assert!(sent.is_empty(), "the form sent {sent:?}");
+                }
+                Step::FieldShows { field, text } => {
+                    let shown = if let Some(kind) = self.choice_kind(field) {
+                        let first = self
+                            .lines()
+                            .into_iter()
+                            .find_map(|line| match line.kind {
+                                StartLineKind::Choice { input, value, .. } if &input == field => {
+                                    Some(value)
+                                }
+                                _ => None,
+                            })
+                            .unwrap_or_else(|| panic!("`{field}` offers no value"));
+                        self.reveal(&format!("start-input-{kind}-{field}-{first}"));
+                        self.lines()
+                            .into_iter()
+                            .find_map(|line| match line.kind {
+                                StartLineKind::Choice {
+                                    input,
+                                    value,
+                                    chosen: true,
+                                } if &input == field => Some(value),
+                                _ => None,
+                            })
+                            .unwrap_or_default()
+                    } else {
+                        self.reveal(&Self::text_selector(field));
+                        let input = self
+                            .text_field(field)
+                            .unwrap_or_else(|| panic!("`{field}` is not on the form"));
+                        input.read_with(&self.cx, |input, _| input.text().to_string())
+                    };
+                    assert_eq!(&shown, text, "what `{field}` shows");
+                }
+                Step::FieldSays { field, words } => {
+                    let at = Self::field(field);
+                    let said: Vec<String> = self
+                        .lines()
+                        .into_iter()
+                        .filter(|line| line.kind == StartLineKind::FieldIssue(at.clone()))
+                        .map(|line| line.text)
+                        .collect();
+                    match words {
+                        Some(words) => assert!(said.contains(words), "`{field}` says {said:?}"),
+                        None => assert!(said.is_empty(), "`{field}` says {said:?}"),
+                    }
+                }
+                Step::BlockerSays { words } => {
+                    let lines = self.lines();
+                    assert!(
+                        lines.iter().any(|line| {
+                            matches!(
+                                line.kind,
+                                StartLineKind::BlockerHeading
+                                    | StartLineKind::BlockerMessage
+                                    | StartLineKind::BlockerFix
+                            ) && &line.text == words
+                        }),
+                        "the blockers say {lines:?}"
+                    );
+                }
+                Step::Status { words } => {
+                    let lines = self.lines();
+                    let status: Vec<&StartLine> = lines
+                        .iter()
+                        .filter(|line| line.kind == StartLineKind::Status)
+                        .collect();
+                    assert_eq!(status.len(), 1, "{lines:?}");
+                    assert_eq!(
+                        status.first().map(|line| line.text.clone()),
+                        Some(format!("Status: {words}"))
+                    );
+                }
+                Step::StartOffered { offered } => {
+                    let lines = self.lines();
+                    assert!(
+                        lines.contains(&StartLine {
+                            kind: StartLineKind::Start { offered: *offered },
+                            text: lines
+                                .iter()
+                                .find(|line| matches!(line.kind, StartLineKind::Start { .. }))
+                                .map(|line| line.text.clone())
+                                .unwrap_or_default(),
+                        }),
+                        "Start offered: {offered}, the form says {lines:?}"
+                    );
+                    let caption = lines
+                        .iter()
+                        .find(|line| line.kind == StartLineKind::Caption)
+                        .map(|line| line.text.as_str())
+                        .unwrap_or_default();
+                    assert!(
+                        !caption.is_empty() && !caption.contains('\n'),
+                        "one line says what Start does or why it waits: {caption:?}"
+                    );
+                }
+                Step::OffersProviderCheck { offered } => {
+                    let lines = self.lines();
+                    assert_eq!(
+                        lines.iter().any(|line| line.kind
+                            == StartLineKind::Remedy(RemediationAction::CheckProviders)),
+                        *offered,
+                        "{lines:?}"
+                    );
+                }
+                Step::Focused { field } => {
+                    let focus = self
+                        .focus_of(field)
+                        .unwrap_or_else(|| panic!("`{field}` is not on the form"));
+                    let on_it = self
+                        .cx
+                        .update_window(self.main.into(), |_, window, _| focus.is_focused(window))
+                        .unwrap();
+                    assert!(on_it, "the focus is on `{field}`");
+                }
+                Step::FormOpen { open } => {
+                    assert_eq!(self.form_open(), *open, "the form is open");
+                }
+            }
+        }
+
+        /// Runs `steps` in order, naming the step that fails.
+        fn steps(&mut self, steps: &[Step]) {
+            for (at, step) in steps.iter().enumerate() {
+                let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.step(step);
+                }));
+                if let Err(panic) = done {
+                    let why = panic
+                        .downcast_ref::<String>()
+                        .cloned()
+                        .or_else(|| panic.downcast_ref::<&str>().map(ToString::to_string))
+                        .unwrap_or_default();
+                    panic!("step {at} {step:?}: {why}");
+                }
+            }
+        }
+
+        /// Every request the form sent is one a step took.
+        fn done(&self) {
+            let left = self.daemon.sent.lock().unwrap();
+            assert!(left.is_empty(), "requests no step took: {left:?}");
+        }
+
+        fn run(&mut self, case: &ScriptCase) {
+            self.steps(&case.steps);
+            self.done();
+        }
+    }
+
+    /// Steps written as the script writes them.
+    fn steps(steps: Value) -> Vec<Step> {
+        serde_json::from_value(steps).expect("the steps read")
+    }
+
+    /// The report `run.preflight` answers when nothing blocks filling the form in.
+    fn ready() -> Value {
+        json!({"step": "report", "mode": "readiness", "issues": []})
+    }
+
+    /// The form asks `run.preflight` for `ship` carrying `request` and `inputs`.
+    fn ship_asked(request: Value, inputs: Value) -> Value {
+        json!({
+            "step": "preflight_sent",
+            "workflow": "ship",
+            "mode": "readiness",
+            "request": request,
+            "inputs": inputs
+        })
+    }
+
+    /// A draft is kept per daemon, as each daemon is a project of its own: what the person typed
+    /// on one daemon's form is not on another's, and is still there on the way back, a field
+    /// the switch itself took from under the person's keys included.
+    ///
+    /// Reached by: `crates/desktop/src/connection.rs`, `crates/desktop/src/workspace.rs`
+    #[gpui::test]
+    fn a_draft_typed_on_one_daemon_is_not_on_another_and_is_still_there_on_the_way_back(
+        cx: &mut TestAppContext,
+    ) {
+        let script = StartFormScript::load().expect("the start form script parses");
+        let mut desk = Desk::open(cx, &script);
+        desk.steps(&steps(json!([
+            {"step": "open", "workflow": "ship"},
+            ship_asked(json!(null), json!({})),
+            ready(),
+            {"step": "type", "field": "ticket", "text": "T-4"},
+            {"step": "commit", "field": "ticket"},
+            ship_asked(json!(null), json!({"ticket": "T-4"})),
+            ready(),
+            {"step": "type", "field": "request", "text": "  Ship it  "}
+        ])));
+        desk.switch_daemon(OTHER_DAEMON);
+        desk.steps(&steps(json!([
+            {"step": "form_open", "open": false},
+            {"step": "open", "workflow": "ship"},
+            ship_asked(json!(null), json!({})),
+            ready(),
+            {"step": "field_shows", "field": "ticket", "text": ""},
+            {"step": "field_shows", "field": "request", "text": ""},
+            {"step": "type", "field": "ticket", "text": "T-8"},
+            {"step": "commit", "field": "ticket"},
+            ship_asked(json!(null), json!({"ticket": "T-8"})),
+            ready()
+        ])));
+        desk.switch_daemon(HOME_DAEMON);
+        desk.steps(&steps(json!([
+            {"step": "open", "workflow": "ship"},
+            ship_asked(json!("Ship it"), json!({"ticket": "T-4"})),
+            ready(),
+            {"step": "field_shows", "field": "ticket", "text": "T-4"},
+            {"step": "field_shows", "field": "request", "text": "Ship it"}
+        ])));
+        desk.switch_daemon(OTHER_DAEMON);
+        desk.steps(&steps(json!([
+            {"step": "open", "workflow": "ship"},
+            ship_asked(json!(null), json!({"ticket": "T-8"})),
+            ready(),
+            {"step": "field_shows", "field": "ticket", "text": "T-8"}
+        ])));
+        desk.done();
+    }
+
+    /// A run that starts after the person switched daemon clears the draft it started from, on
+    /// the daemon it started on and no other: the form there opens empty, the form the person is
+    /// on keeps its draft and its report, and a start on one daemon holds that daemon's form
+    /// only.
+    ///
+    /// Reached by: `crates/desktop/src/connection.rs`, `crates/desktop/src/workspace.rs`
+    #[gpui::test]
+    fn a_run_that_starts_after_a_daemon_switch_clears_the_draft_it_started_from(
+        cx: &mut TestAppContext,
+    ) {
+        let script = StartFormScript::load().expect("the start form script parses");
+        let mut desk = Desk::open(cx, &script);
+        desk.steps(&steps(json!([
+            {"step": "open", "workflow": "ship"},
+            ship_asked(json!(null), json!({})),
+            ready(),
+            {"step": "type", "field": "request", "text": "Ship it"},
+            {"step": "commit", "field": "request"},
+            ship_asked(json!("Ship it"), json!({})),
+            ready(),
+            {"step": "choose", "field": "confirm", "value": "true"},
+            ship_asked(json!("Ship it"), json!({"confirm": "true"})),
+            ready(),
+            {"step": "start"},
+            {"step": "start_sent", "workflow": "ship", "request": "Ship it", "inputs": {"confirm": "true"}}
+        ])));
+        desk.switch_daemon(OTHER_DAEMON);
+        desk.steps(&steps(json!([
+            {"step": "open", "workflow": "ship"},
+            ship_asked(json!(null), json!({})),
+            ready(),
+            {"step": "type", "field": "request", "text": "Other project"},
+            {"step": "commit", "field": "request"},
+            ship_asked(json!("Other project"), json!({})),
+            ready(),
+            {"step": "start_offered", "offered": true},
+            {"step": "run_started"},
+            {"step": "form_open", "open": true},
+            {"step": "status", "words": "ready for inputs"},
+            {"step": "start_offered", "offered": true},
+            {"step": "field_shows", "field": "request", "text": "Other project"},
+            {"step": "nothing_sent"}
+        ])));
+        desk.switch_daemon(HOME_DAEMON);
+        desk.steps(&steps(json!([
+            {"step": "open", "workflow": "ship"},
+            ship_asked(json!(null), json!({})),
+            ready(),
+            {"step": "field_shows", "field": "request", "text": ""},
+            {"step": "field_shows", "field": "confirm", "text": ""}
+        ])));
+        desk.switch_daemon(OTHER_DAEMON);
+        desk.steps(&steps(json!([
+            {"step": "open", "workflow": "ship"},
+            ship_asked(json!("Other project"), json!({})),
+            ready()
+        ])));
+        desk.done();
+    }
+
+    /// A refusal for a daemon the person left is dropped: the form they are on keeps its own
+    /// report, and the form of the daemon the start went to asks again, with what it holds, when
+    /// they are back on it.
+    ///
+    /// Reached by: `crates/desktop/src/connection.rs`, `crates/desktop/src/workspace.rs`
+    #[gpui::test]
+    fn a_refusal_for_a_daemon_the_person_left_is_dropped_and_its_form_asks_again(
+        cx: &mut TestAppContext,
+    ) {
+        let script = StartFormScript::load().expect("the start form script parses");
+        let mut desk = Desk::open(cx, &script);
+        let refusal = json!({
+            "step": "refuse_start",
+            "issues": [{
+                "kind": {"code": "input_missing", "input": "ticket"},
+                "message": "workflow requires input `ticket`",
+                "fix": "supply input `ticket` before starting the run"
+            }]
+        });
+        desk.steps(&steps(json!([
+            {"step": "open", "workflow": "ship"},
+            ship_asked(json!(null), json!({})),
+            ready(),
+            {"step": "choose", "field": "confirm", "value": "true"},
+            ship_asked(json!(null), json!({"confirm": "true"})),
+            ready(),
+            {"step": "start"},
+            {"step": "start_sent", "workflow": "ship", "request": null, "inputs": {"confirm": "true"}}
+        ])));
+        desk.switch_daemon(OTHER_DAEMON);
+        desk.steps(&steps(json!([
+            {"step": "open", "workflow": "ship"},
+            ship_asked(json!(null), json!({})),
+            ready(),
+            refusal,
+            {"step": "form_open", "open": true},
+            {"step": "status", "words": "ready for inputs"},
+            {"step": "start_offered", "offered": true},
+            {"step": "nothing_sent"}
+        ])));
+        desk.switch_daemon(HOME_DAEMON);
+        desk.steps(&steps(json!([
+            {"step": "open", "workflow": "ship"},
+            ship_asked(json!(null), json!({"confirm": "true"})),
+            ready(),
+            {"step": "status", "words": "ready for inputs"},
+            {"step": "field_says", "field": "ticket", "words": null},
+            {"step": "start_offered", "offered": true}
+        ])));
+        desk.done();
+    }
+
+    /// The person who leaves a daemon while its start is in flight and comes back before the
+    /// answer finds that daemon's form still held: opening it asks nothing, and its Start and
+    /// workflow chips send nothing. The answer is for the daemon they are on, so the run opens,
+    /// still running, with the draft it started from cleared, and the open run follows what the
+    /// daemon says of it.
+    ///
+    /// Reached by: `crates/desktop/src/connection.rs`, `crates/desktop/src/workspace.rs`
+    #[gpui::test]
+    fn a_start_in_flight_holds_its_form_across_a_daemon_switch_and_back(cx: &mut TestAppContext) {
+        let script = StartFormScript::load().expect("the start form script parses");
+        let mut desk = Desk::open(cx, &script);
+        desk.steps(&steps(json!([
+            {"step": "open", "workflow": "ship"},
+            ship_asked(json!(null), json!({})),
+            ready(),
+            {"step": "choose", "field": "confirm", "value": "true"},
+            ship_asked(json!(null), json!({"confirm": "true"})),
+            ready(),
+            {"step": "start"},
+            {"step": "start_sent", "workflow": "ship", "request": null, "inputs": {"confirm": "true"}}
+        ])));
+        desk.switch_daemon(OTHER_DAEMON);
+        desk.switch_daemon(HOME_DAEMON);
+        desk.steps(&steps(json!([
+            {"step": "open", "workflow": "ship"},
+            {"step": "form_open", "open": true},
+            {"step": "nothing_sent"},
+            {"step": "start_offered", "offered": false},
+            {"step": "start"},
+            {"step": "switch_workflow", "workflow": "tidy"},
+            {"step": "nothing_sent"},
+            {"step": "run_started"},
+            {"step": "form_open", "open": false},
+            {"step": "nothing_sent"}
+        ])));
+        let started = desk.open_run().expect("the started run opens");
+        assert_eq!(
+            (started.workflow.as_str(), started.status),
+            ("ship", RunStatus::Running)
+        );
+        let mut finished = started.clone();
+        finished.status = RunStatus::Finished;
+        finished.revision += 1;
+        desk.push_run(finished);
+        assert_eq!(
+            desk.open_run().map(|run| (run.id, run.status)),
+            Some((started.id, RunStatus::Finished)),
+            "the open run follows the daemon"
+        );
+        desk.steps(&steps(json!([
+            {"step": "open", "workflow": "ship"},
+            ship_asked(json!(null), json!({})),
+            ready(),
+            {"step": "field_shows", "field": "confirm", "text": ""},
+            {"step": "start_offered", "offered": true}
+        ])));
+        desk.done();
+    }
+
+    /// A refusal or a failure that lands once the person is back on the daemon the start went to
+    /// is that form's answer, as if they never left: a refusal becomes the form's report with the
+    /// focus on the first field it names, and any other failure shows its words and frees the
+    /// form, which checks again when it opens.
+    ///
+    /// Reached by: `crates/desktop/src/connection.rs`, `crates/desktop/src/workspace.rs`
+    #[gpui::test]
+    fn an_answer_that_lands_after_a_daemon_switch_and_back_is_that_forms(cx: &mut TestAppContext) {
+        let script = StartFormScript::load().expect("the start form script parses");
+        let mut desk = Desk::open(cx, &script);
+        desk.steps(&steps(json!([
+            {"step": "open", "workflow": "ship"},
+            ship_asked(json!(null), json!({})),
+            ready(),
+            {"step": "choose", "field": "confirm", "value": "true"},
+            ship_asked(json!(null), json!({"confirm": "true"})),
+            ready(),
+            {"step": "start"},
+            {"step": "start_sent", "workflow": "ship", "request": null, "inputs": {"confirm": "true"}}
+        ])));
+        desk.switch_daemon(OTHER_DAEMON);
+        desk.switch_daemon(HOME_DAEMON);
+        desk.steps(&steps(json!([
+            {"step": "open", "workflow": "ship"},
+            {"step": "nothing_sent"},
+            {
+                "step": "refuse_start",
+                "issues": [{
+                    "kind": {"code": "input_missing", "input": "ticket"},
+                    "message": "workflow requires input `ticket`",
+                    "fix": "supply input `ticket` before starting the run"
+                }]
+            },
+            {"step": "status", "words": "blocked"},
+            {"step": "field_says", "field": "ticket", "words": "workflow requires input `ticket`"},
+            {"step": "focused", "field": "ticket"},
+            {"step": "start_offered", "offered": false},
+            {"step": "type", "field": "ticket", "text": "T-6"},
+            {"step": "commit", "field": "ticket"},
+            ship_asked(json!(null), json!({"confirm": "true", "ticket": "T-6"})),
+            ready(),
+            {"step": "start"},
+            {"step": "start_sent", "workflow": "ship", "request": null, "inputs": {"confirm": "true", "ticket": "T-6"}}
+        ])));
+        desk.switch_daemon(OTHER_DAEMON);
+        desk.switch_daemon(HOME_DAEMON);
+        desk.steps(&steps(json!([
+            {"step": "open", "workflow": "ship"},
+            {"step": "nothing_sent"}
+        ])));
+        desk.fail_start(ProtocolError::new(
+            yunta_protocol::error::ErrorCode::Unavailable,
+            Some("daemon_disconnected"),
+            "daemon closed connection before replying",
+        ));
+        assert_eq!(
+            desk.start_error().as_deref(),
+            Some("daemon closed connection before replying")
+        );
+        desk.steps(&steps(json!([
+            {"step": "form_open", "open": true},
+            {"step": "nothing_sent"},
+            {"step": "reopen"},
+            ship_asked(json!(null), json!({"confirm": "true", "ticket": "T-6"})),
+            ready(),
+            {"step": "field_shows", "field": "ticket", "text": "T-6"},
+            {"step": "start_offered", "offered": true}
+        ])));
+        desk.done();
+    }
+
+    /// A text the form asked with that the report shows to be the input's default holds nothing:
+    /// the form asks again without it and offers Start, since no field was changed. A form back
+    /// on its daemon leaves its fields with no report on hand, so it can ask with that text.
+    ///
+    /// Reached by: `crates/desktop/src/connection.rs`, `crates/desktop/src/workspace.rs`
+    #[gpui::test]
+    fn a_text_the_report_shows_to_be_the_default_is_asked_again_without_it(
+        cx: &mut TestAppContext,
+    ) {
+        let script = StartFormScript::load().expect("the start form script parses");
+        let mut desk = Desk::open(cx, &script);
+        desk.steps(&steps(json!([
+            {"step": "open", "workflow": "ship"},
+            ship_asked(json!(null), json!({})),
+            ready(),
+            {"step": "type", "field": "branch", "text": "dev"},
+            {"step": "commit", "field": "branch"},
+            ship_asked(json!(null), json!({"branch": "dev"})),
+            ready(),
+            {"step": "type", "field": "branch", "text": "main"}
+        ])));
+        desk.switch_daemon(OTHER_DAEMON);
+        desk.switch_daemon(HOME_DAEMON);
+        desk.steps(&steps(json!([
+            {"step": "open", "workflow": "ship"},
+            ship_asked(json!(null), json!({"branch": "main"})),
+            ready(),
+            ship_asked(json!(null), json!({})),
+            ready(),
+            {"step": "field_shows", "field": "branch", "text": "main"},
+            {"step": "start_offered", "offered": true},
+            {"step": "nothing_sent"}
+        ])));
+        desk.done();
+    }
+
+    /// A default edited to the text the form holds turns that text into the default: the report
+    /// that declares it has the form ask again without the text, and Start is offered. A field
+    /// being typed into when such a report lands is an edit, which asks when it is left.
+    ///
+    /// Reached by: `crates/desktop/src/connection.rs`, `crates/desktop/src/workspace.rs`
+    #[gpui::test]
+    fn a_default_edited_to_the_text_the_form_holds_is_asked_again_without_it(
+        cx: &mut TestAppContext,
+    ) {
+        let script = StartFormScript::load().expect("the start form script parses");
+        let mut desk = Desk::open(cx, &script);
+        desk.steps(&steps(json!([
+            {"step": "open", "workflow": "ship"},
+            ship_asked(json!(null), json!({})),
+            ready(),
+            {"step": "type", "field": "branch", "text": "dev"},
+            {"step": "commit", "field": "branch"},
+            ship_asked(json!(null), json!({"branch": "dev"})),
+            ready(),
+            {"step": "type", "field": "ticket", "text": "T-1"},
+            {"step": "commit", "field": "ticket"},
+            ship_asked(json!(null), json!({"branch": "dev", "ticket": "T-1"}))
+        ])));
+        desk.answer_preflight_declaring("branch", "dev");
+        desk.steps(&steps(json!([ship_asked(
+            json!(null),
+            json!({"ticket": "T-1"})
+        )])));
+        desk.answer_preflight_declaring("branch", "dev");
+        desk.steps(&steps(json!([
+            {"step": "field_shows", "field": "branch", "text": "dev"},
+            {"step": "start_offered", "offered": true},
+            {"step": "nothing_sent"},
+            {"step": "type", "field": "ticket", "text": "T-2"},
+            {"step": "commit", "field": "ticket"},
+            ship_asked(json!(null), json!({"ticket": "T-2"})),
+            {"step": "type", "field": "request", "text": "Ship it"},
+            ready(),
+            {"step": "nothing_sent"},
+            {"step": "start_offered", "offered": false},
+            {"step": "commit", "field": "request"},
+            ship_asked(json!("Ship it"), json!({"branch": "dev", "ticket": "T-2"})),
+            ready(),
+            {"step": "start_offered", "offered": true},
+            {"step": "nothing_sent"}
+        ])));
+        desk.done();
+    }
+
+    /// A field the person is on when they close the form holds what leaving it holds: a text
+    /// equal to the default shows the default when the form opens again, and no request carries
+    /// it.
+    ///
+    /// Reached by: `crates/desktop/src/connection.rs`, `crates/desktop/src/workspace.rs`
+    #[gpui::test]
+    fn a_field_left_by_closing_the_form_holds_what_leaving_it_holds(cx: &mut TestAppContext) {
+        let script = StartFormScript::load().expect("the start form script parses");
+        let mut desk = Desk::open(cx, &script);
+        desk.steps(&steps(json!([
+            {"step": "open", "workflow": "ship"},
+            ship_asked(json!(null), json!({})),
+            ready(),
+            {"step": "type", "field": "branch", "text": " main "}
+        ])));
+        desk.cx.simulate_keystrokes(&primary("w"));
+        desk.settle();
+        desk.steps(&steps(json!([
+            {"step": "form_open", "open": false},
+            {"step": "nothing_sent"},
+            {"step": "open", "workflow": "ship"},
+            ship_asked(json!(null), json!({})),
+            ready(),
+            {"step": "field_shows", "field": "branch", "text": "main"}
+        ])));
+        desk.done();
+    }
+
+    /// Every case of the start form's script runs on the desktop's Start Run form: what the form
+    /// sends in `run.preflight` and `run.start`, when it sends them, the text each field shows, the
+    /// engine's words at the field an issue names, the status and the blockers, whether Start is
+    /// offered, where the focus goes after a refusal, and what a draft keeps. Each case runs in a
+    /// fresh main window on a daemon that answers what the case says, and the driver acts with
+    /// the keys and clicks a person uses.
+    ///
+    /// Reached by: `crates/protocol/src/methods.rs`, `crates/protocol/src/views.rs`,
+    /// `crates/testkit/data/start_form_script.json`, `crates/testkit/src/start_form.rs`
+    #[gpui::test]
+    fn the_start_form_runs_every_case_of_the_script(cx: &mut TestAppContext) {
+        let script = StartFormScript::load().expect("the start form script parses");
+        assert!(!script.cases.is_empty(), "the script holds cases");
+        let mut failed = Vec::new();
+        for case in &script.cases {
+            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut desk = Desk::open(cx, &script);
+                desk.run(case);
+            }));
+            if let Err(panic) = ran {
+                let why = panic
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| panic.downcast_ref::<&str>().map(ToString::to_string))
+                    .unwrap_or_default();
+                failed.push(format!("{}: {why}", case.name));
+            }
+        }
+        assert!(failed.is_empty(), "failed cases:\n{}", failed.join("\n"));
+    }
 }

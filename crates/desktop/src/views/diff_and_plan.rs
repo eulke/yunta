@@ -198,6 +198,7 @@ impl PlanReviewView {
             TextInputEvent::Submitted(_) => {
                 this.submit_inline_note(cx);
             }
+            TextInputEvent::Left(_) => {}
             TextInputEvent::Cancelled => {
                 this.note_composer_open = false;
                 cx.notify();

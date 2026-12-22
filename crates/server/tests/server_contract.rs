@@ -31,7 +31,10 @@ use yunta_protocol::methods::{
     ScheduleFireResult, ScheduleOverlap, ScheduleSetParams, TokenCreateParams, TokenPurpose,
     WebhookSetParams, WorkflowGetParams, WorkflowSaveParams, WorkflowSaveResult,
 };
-use yunta_protocol::views::{ExpectedRevision, RunView, WorkflowPlace, WorkflowSourceView};
+use yunta_protocol::views::{
+    ExpectedRevision, PreflightIssueKind, PreflightReport, RunView, WorkflowPlace,
+    WorkflowSourceView,
+};
 use yunta_server::dispatch::Dispatcher;
 use yunta_server::http::RemoteServer;
 use yunta_server::outbox::{sign_webhook_payload, MAX_WEBHOOK_ATTEMPTS};
@@ -51,6 +54,15 @@ nodes:
     kind: command
     run: ok
 "#;
+
+/// Whether a refused `run.start` carries a launch report that finds no workflow `name`.
+fn refused_as_not_found(err: &yunta_protocol::error::ProtocolError, name: &str) -> bool {
+    PreflightReport::of_refusal(err).is_some_and(|report| {
+        report.issues.iter().any(|issue| {
+            matches!(&issue.kind, PreflightIssueKind::WorkflowNotFound { workflow } if workflow == name)
+        })
+    })
+}
 
 fn fixed_clock() -> Clock {
     Arc::new(|| Timestamp::from_millis(1_700_000_000_000))
@@ -1604,7 +1616,11 @@ async fn remote_viewer_cannot_probe_host_paths_or_person_config_and_gateway_v1_r
         .call::<_, serde_json::Value>("run.start", &json!({ "workflow": "host-only-secret" }))
         .await
         .expect_err("remote run.start must never execute host person workflows");
-    assert_eq!(start_person_err.code, ErrorCode::NotFound);
+    assert_eq!(start_person_err.code, ErrorCode::Invalid);
+    assert!(
+        refused_as_not_found(&start_person_err, "host-only-secret"),
+        "{start_person_err:?}"
+    );
     let start_pack_err = runner_client
         .call::<_, serde_json::Value>(
             "run.start",
@@ -1612,7 +1628,11 @@ async fn remote_viewer_cannot_probe_host_paths_or_person_config_and_gateway_v1_r
         )
         .await
         .expect_err("remote run.start must never execute host person pack workflows");
-    assert_eq!(start_pack_err.code, ErrorCode::NotFound);
+    assert_eq!(start_pack_err.code, ErrorCode::Invalid);
+    assert!(
+        refused_as_not_found(&start_pack_err, "personal-pack/secret-pack-wf"),
+        "{start_pack_err:?}"
+    );
     // Remote `ingestion.submit` (even on the fast path with no active OrgPolicy) must reject
     // host person workflows.
     let ingest_person_err = runner_client

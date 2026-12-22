@@ -405,6 +405,348 @@ nodes:
         }
     }
 
+    /// `yunta run` retried under the idempotency key of a run that holds the only place of
+    /// `limits.parallel_runs` prints that run and exits as a started run does: `run.start` says
+    /// whether a run starts, and returns the run its key started before any check. A start under
+    /// another key is refused by the launch report, with the report's exit code.
+    ///
+    /// Reached by: `crates/cli/src/commands/runs.rs`, `crates/server/src/dispatch.rs`, `crates/engine/src/engine.rs`
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_retried_run_gets_back_the_run_its_key_started_while_it_fills_the_last_place() {
+        use yunta_domain::event::{DecisionResolutionHow, Event, EventBody, RunStatus};
+        use yunta_domain::id::OptionId;
+        use yunta_store::traits::EventStore as _;
+
+        let tmp = TempDir::new().unwrap();
+        let (daemon, engine, proj) = setup_daemon_with_config(
+            tmp.path(),
+            "version: 1\nproject:\n  base: main\nlimits:\n  parallel_runs: 1\n",
+        )
+        .await;
+        let sock = daemon.socket_path().to_path_buf();
+        let start = |key: &'static str| {
+            let (sock, proj) = (sock.clone(), proj.clone());
+            async move {
+                run_bin_async(
+                    &sock,
+                    &proj,
+                    &[
+                        "--json",
+                        "run",
+                        "gated",
+                        "--detach",
+                        "--idempotency-key",
+                        key,
+                    ],
+                    &[("NO_COLOR", "1")],
+                )
+                .await
+            }
+        };
+        let run_of = |out: &std::process::Output| -> String {
+            let run: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|err| {
+                panic!(
+                    "{err}: stdout={} stderr={}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                )
+            });
+            run["id"].as_str().unwrap().to_string()
+        };
+
+        let first = start("ship-1").await;
+        assert_eq!(first.status.code(), Some(0), "{first:?}");
+        let run = RunId::parse(run_of(&first)).unwrap();
+
+        // The run passes its gate in the log alone, so it counts as running without a session.
+        let state = engine.fold_run_state(&run).unwrap();
+        let gate = state
+            .open_decisions
+            .into_keys()
+            .next()
+            .expect("the run waits");
+        let next = engine
+            .events_for_run(&run)
+            .unwrap()
+            .last()
+            .unwrap()
+            .seq
+            .next();
+        engine
+            .store_arc()
+            .append(&Event {
+                run: run.clone(),
+                seq: next,
+                at: Timestamp::from_millis(1_700_000_000_001),
+                actor: Actor::engine(),
+                body: EventBody::DecisionResolved {
+                    decision: gate,
+                    option: OptionId::parse("approve").unwrap(),
+                    text: None,
+                    checked_revision: None,
+                    how: DecisionResolutionHow::Person,
+                },
+            })
+            .unwrap();
+        assert_eq!(engine.get_run(&run).unwrap().status, RunStatus::Running);
+
+        let other = start("ship-2").await;
+        assert_eq!(other.status.code(), Some(1), "{other:?}");
+        assert!(
+            String::from_utf8_lossy(&other.stderr).contains("parallel_runs_cap"),
+            "{other:?}"
+        );
+
+        let retried = start("ship-1").await;
+        assert_eq!(retried.status.code(), Some(0), "{retried:?}");
+        assert_eq!(run_of(&retried), run.as_str());
+        assert_eq!(engine.list_runs().unwrap().len(), 1);
+
+        daemon.stop().await;
+    }
+
+    /// How long a test waits for the command to end, a session to open or a run to settle
+    /// before it fails: a drive of these workflows takes well under a second, so only a wait that
+    /// would never end reaches it on a loaded machine.
+    const WAIT_BOUND: Duration = Duration::from_secs(60);
+
+    /// What `wait` gives, failing the test with `what` when it gives nothing within
+    /// [`WAIT_BOUND`].
+    async fn within<T>(what: &str, wait: impl std::future::Future<Output = T>) -> T {
+        tokio::time::timeout(WAIT_BOUND, wait)
+            .await
+            .map_err(|_| format!("{what} did not happen within {WAIT_BOUND:?}"))
+            .unwrap()
+    }
+
+    /// Two signals around the opening of each agent session: the provider raises `opening` once
+    /// a drive opens a session, and opens it only after the test raises `release`. Each signal
+    /// keeps its permit, so neither side must be waiting first.
+    #[derive(Clone, Default)]
+    struct Hold {
+        opening: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    /// A provider that fulfills every node, each session once [`Hold::release`] lets it open.
+    struct HeldProvider {
+        hold: Hold,
+        inner: yunta_testkit::agent_double::ProtocolTestProvider,
+    }
+
+    use yunta_providers::port::ProviderRuntime;
+
+    impl ProviderRuntime for HeldProvider {
+        fn kind(&self) -> yunta_providers::declaration::ProviderKind {
+            self.inner.kind()
+        }
+
+        fn open<'a>(
+            &'a self,
+            spec: yunta_providers::port::SessionSpec,
+        ) -> futures_util::future::BoxFuture<
+            'a,
+            Result<yunta_providers::port::Session, yunta_providers::port::ProviderError>,
+        > {
+            Box::pin(async move {
+                self.hold.opening.notify_one();
+                self.hold.release.notified().await;
+                self.inner.open(spec).await
+            })
+        }
+    }
+
+    /// A daemon over a project with `config` whose workflow `rebind` runs the agent node `draft`,
+    /// and whose sessions open as the returned [`Hold`] lets them.
+    async fn held_daemon(root: &Path, config: &str) -> (LocalDaemon, PathBuf, Hold) {
+        use yunta_protocol::views::{ExpectedRevision, WorkflowPlace};
+        use yunta_testkit::agent_double::{
+            ProtocolTestMode, ProtocolTestProvider, TestProviderTrace,
+        };
+
+        let (daemon, engine, proj) = setup_daemon_with_config(root, config).await;
+        let hold = Hold::default();
+        let trace = TestProviderTrace::new();
+        let provider_hold = hold.clone();
+        engine.set_provider_factory(Arc::new(move |kind| {
+            Box::new(HeldProvider {
+                hold: provider_hold.clone(),
+                inner: ProtocolTestProvider::new(
+                    kind,
+                    ProtocolTestMode::AutoFulfill,
+                    Arc::clone(&trace),
+                ),
+            })
+        }));
+        engine
+            .workflows()
+            .save(
+                "rebind",
+                &WorkflowPlace::Project,
+                REBIND_WF,
+                &ExpectedRevision::Absent,
+            )
+            .unwrap();
+        (daemon, proj, hold)
+    }
+
+    /// The first run of `run` that `told` hears is no longer running.
+    async fn settled_status(
+        told: &mut tokio::sync::broadcast::Receiver<yunta_protocol::rpc::RpcNotification>,
+        run: &str,
+    ) -> yunta_domain::event::RunStatus {
+        use yunta_protocol::views::SubscriptionEvent;
+        within("a subscriber being told the run settled", async {
+            loop {
+                let notification = match told.recv().await {
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    received => received.expect("the daemon keeps telling its subscribers"),
+                };
+                if let Some(SubscriptionEvent::RunChanged { change, .. }) =
+                    SubscriptionEvent::from_notification(&notification)
+                {
+                    if change.run_id.as_str() == run
+                        && change.snapshot.status != yunta_domain::event::RunStatus::Running
+                    {
+                        return change.snapshot.status;
+                    }
+                }
+            }
+        })
+        .await
+    }
+
+    /// `yunta run --detach` returns while the run's first node is held, printing the run as
+    /// `running`, and the daemon drives the run to its end after the release. Nothing releases
+    /// the node before the command returns, so a command that waited for the run would not
+    /// return, and fails the wait.
+    ///
+    /// Reached by: `crates/cli/src/commands/runs.rs`, `crates/server/src/dispatch.rs`, `crates/engine/src/engine.rs`
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_detached_run_returns_while_its_first_node_runs() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let home_str = home.to_str().unwrap().to_string();
+        let envs = [("HOME", home_str.as_str()), ("NO_COLOR", "1")];
+        let (daemon, proj, hold) = held_daemon(tmp.path(), CLAUDE_BUILDER).await;
+        let sock = daemon.socket_path().to_path_buf();
+        let mut told = daemon
+            .ready_dispatcher()
+            .expect("ready dispatcher")
+            .subscribe_notifications();
+
+        let out = within(
+            "`yunta run --detach` returning while the run's first node is held",
+            run_bin_async(
+                &sock,
+                &proj,
+                &["--json", "run", "rebind", "Draft it", "--detach"],
+                &envs,
+            ),
+        )
+        .await;
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let run: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(run["status"], "running", "{run:#}");
+        within(
+            "the run's first node opening its session",
+            hold.opening.notified(),
+        )
+        .await;
+        hold.release.notify_one();
+        let run = run["id"].as_str().unwrap();
+        assert_eq!(
+            settled_status(&mut told, run).await,
+            yunta_domain::event::RunStatus::Finished
+        );
+
+        daemon.stop().await;
+    }
+
+    /// `yunta run` prints the warnings of a launch report that passes before it starts the run:
+    /// the warning is on the command's output while the run's node is held, so before the run
+    /// could settle. With `--json` the preflight is not asked, and no warning prints.
+    ///
+    /// Reached by: `crates/cli/src/commands/runs.rs`, `crates/engine/src/engine.rs`
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_warning_of_the_launch_report_prints_before_the_start() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let home_str = home.to_str().unwrap().to_string();
+        let envs = [("HOME", home_str.as_str()), ("NO_COLOR", "1")];
+        let pinned = CLAUDE_BUILDER.replace("model: opus", "model: claude-sonnet-4-6");
+        let (daemon, proj, hold) = held_daemon(tmp.path(), &pinned).await;
+        let sock = daemon.socket_path().to_path_buf();
+
+        let output = tmp.path().join("run-output");
+        let file = std::fs::File::create(&output).unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_yunta"));
+        command
+            .current_dir(&proj)
+            .arg("--socket")
+            .arg(&sock)
+            .args(["run", "rebind", "Draft it"])
+            .stdin(Stdio::null())
+            .stdout(file.try_clone().unwrap())
+            .stderr(file);
+        for (key, value) in envs {
+            command.env(key, value);
+        }
+        let mut child = command.spawn().unwrap();
+        let exited = tokio::task::spawn_blocking(move || child.wait().unwrap());
+        tokio::pin!(exited);
+        let while_held = within("the run's first node opening its session", async {
+            tokio::select! {
+                biased;
+                () = hold.opening.notified() => std::fs::read_to_string(&output).unwrap(),
+                status = &mut exited => panic!(
+                    "the run ended before its node opened ({status:?}): {}",
+                    std::fs::read_to_string(&output).unwrap()
+                ),
+            }
+        })
+        .await;
+        hold.release.notify_one();
+        let status = within("`yunta run` ending once its run settled", exited)
+            .await
+            .unwrap();
+        let after = std::fs::read_to_string(&output).unwrap();
+        assert!(status.success(), "{status:?}: {after}");
+        assert!(
+            while_held.contains("Fixed pins") && while_held.contains("claude-sonnet-4-6"),
+            "the warning prints while the run's node is held: {while_held:?}"
+        );
+
+        hold.release.notify_one();
+        let json = within(
+            "`yunta --json run` ending once its run settled",
+            run_bin_async(
+                &sock,
+                &proj,
+                &["--json", "run", "rebind", "Draft it"],
+                &envs,
+            ),
+        )
+        .await;
+        assert_eq!(
+            json.status.code(),
+            Some(0),
+            "stderr={}",
+            String::from_utf8_lossy(&json.stderr)
+        );
+        assert!(
+            !String::from_utf8_lossy(&json.stderr).contains("Fixed pins"),
+            "{json:?}"
+        );
+
+        daemon.stop().await;
+    }
+
     /// `yunta decide <run> grant` on a cap decision says what the engine granted, in the sentence
     /// `yunta grant` answers with: the proposal when no amount is given, the typed amount as the
     /// engine read it otherwise.

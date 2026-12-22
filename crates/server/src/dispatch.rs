@@ -37,6 +37,7 @@ use yunta_domain::cluster::{LeaderRole, WorkerControlSignal};
 use yunta_domain::config::Config;
 use yunta_domain::event::{Actor, ActorKind, EventBody, RunStatus, Surface};
 use yunta_domain::id::{DecisionId, RunId, RunRef};
+use yunta_engine::engine::Admission;
 use yunta_forge::port::{CommitCheckSpec, PullRequestSpec};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
@@ -50,10 +51,10 @@ use yunta_protocol::methods::{
     KnowledgeSearchParams, KnowledgeSourcesResult, KnowledgeSyncParams, LearningDismissParams,
     LearningPurgeActorParams, LearningPurgeRunParams, LearningSignalsParams, LearningTriggerParams,
     MergeQueueEnqueueParams, MergeQueueEvictParams, MergeQueueItemIdParams, MergeQueueStatusParams,
-    MetricsSummaryParams, PackParams, PolicySaveParams, ProjectInitParams, ProjectParams,
-    RunActionParams, RunDeleteParams, RunEventsParams, RunGrantParams, RunIdParams, RunListParams,
-    RunPreflightParams, RunPruneParams, RunRequest, RunResumeParams, RunStatsParams,
-    ScheduleCatchup, ScheduleFireParams, ScheduleFireResult, ScheduleListParams,
+    MetricsSummaryParams, PackParams, PolicySaveParams, PreflightMode, ProjectInitParams,
+    ProjectParams, RunActionParams, RunDeleteParams, RunEventsParams, RunGrantParams, RunIdParams,
+    RunListParams, RunPreflightParams, RunPruneParams, RunRequest, RunResumeParams, RunStartParams,
+    RunStatsParams, ScheduleCatchup, ScheduleFireParams, ScheduleFireResult, ScheduleListParams,
     ScheduleNameParams, ScheduleSetParams, SessionMessageParams, SubscribeParams, SubscribeResult,
     TokenCreateParams, TokenRevokeParams, WebhookNameParams, WebhookSetParams,
     WorkerAppendEventsParams, WorkerClaimParams, WorkerControlStreamParams, WorkerHeartbeatParams,
@@ -66,8 +67,8 @@ use yunta_protocol::views::{
     daemon_notices, AppliedMigrationView, ConfigSourceView, DaemonStatusView, ExpectedRevision,
     MigrationApplyParams, MigrationApplyResult, MigrationDomain, MigrationPlanParams,
     MigrationPlanView, MigrationRisk, MigrationSeverity, Page, PendingMigrationView,
-    PreflightIssue, PreflightIssueKind, RunChange, VoiceMessage, WorkflowCheckView,
-    WorkflowDiagnosticView, WorkflowPlace,
+    PreflightIssue, PreflightIssueKind, PreflightReport, RunChange, VoiceMessage,
+    WorkflowCheckView, WorkflowDiagnosticView, WorkflowPlace,
 };
 use yunta_sandbox::env::SecretRedactor;
 use yunta_store::postgres::pubsub::PG_CHANNEL_CONTROL_SYNC;
@@ -1803,6 +1804,15 @@ impl Dispatcher {
                 RpcResponse::ok(id, val)
             }
             Err(err) => {
+                // A refused start is audited under the rule of the issue it speaks for, so an
+                // audit tells a policy refusal from a missing input.
+                let rule = PreflightReport::of_refusal(&err)
+                    .and_then(|report| {
+                        report
+                            .leading_issue()
+                            .map(|issue| issue.kind.rule().to_owned())
+                    })
+                    .or_else(|| err.rule.clone());
                 self.record_audit(
                     now_ms,
                     &auth.actor_id,
@@ -1811,7 +1821,7 @@ impl Dispatcher {
                     &req.method,
                     false,
                     Some(err.code),
-                    err.rule.clone(),
+                    rule,
                 )
                 .await;
                 RpcResponse::err(id, err)
@@ -2532,89 +2542,63 @@ impl Dispatcher {
                     false,
                     "preflight run in project",
                 )?;
-                let mut report = target_engine
-                    .preflight_dialing_gateways(&p.run, p.mode, !auth.remote, auth.remote)
+                let report = self
+                    .preflight_report(&project_id, &target_engine, &p.run, p.mode, auth)
                     .await?;
-                let has_config_blocker = report.issues.iter().any(|i| {
-                    matches!(
-                        i.kind,
-                        PreflightIssueKind::ConfigInvalid { .. }
-                            | PreflightIssueKind::ProjectNotInitialized
-                    )
-                });
-                if !has_config_blocker {
-                    let cfg = (*target_engine
-                        .load_config_report_scoped(!auth.remote)
-                        .effective)
-                        .clone();
-                    let runners = self.referenced_runners_for_workflow_with_overrides(
-                        &target_engine,
-                        &p.run.workflow,
-                        &cfg,
-                        &p.run.runners,
-                        !auth.remote,
-                    );
-                    if let Err(err) = self.policy.check_run_start_for_project_with_runners(
-                        &project_id,
-                        &cfg,
-                        runners.as_deref(),
-                        auth.remote,
-                        now_epoch_ms(),
-                    ) {
-                        let rule = err.rule.unwrap_or_else(|| "policy".to_string());
-                        // A provider the policy refuses is reported already as that provider's
-                        // launch issue, under the same code.
-                        let already_reported = report.issues.iter().any(|i| match &i.kind {
-                            PreflightIssueKind::PolicyDenied { rule: r } => r == &rule,
-                            PreflightIssueKind::Provider { issue, .. } => issue == &rule,
-                            _ => false,
-                        });
-                        if !already_reported {
-                            report.errors.push(format!("[{rule}] {}", err.fix));
-                            report.issues.push(PreflightIssue {
-                                kind: PreflightIssueKind::PolicyDenied { rule },
-                                message: err.fix,
-                                fix: "update runner/provider configuration or contact an organization administrator"
-                                    .to_string(),
-                                remediation: None,
-                            });
-                        }
-                        report.ok = false;
-                    }
-                }
                 to_val(report)
             }
             "run.start" => {
-                let p: RunRequest = parse_params(params)?;
+                let p: RunStartParams = parse_params(params)?;
                 let (project_id, target_engine) = self.resolve_project_override_engine(
                     auth,
                     local_ctx,
-                    p.project.as_deref(),
+                    p.run.project.as_deref(),
                     true,
                     "start run in project",
                 )?;
-                // Validate configuration layers (fail-closed `config_invalid` / `project_not_initialized`,
-                // sanitized for remote callers) BEFORE policy checks.
-                let cfg_report =
-                    target_engine.validate_config_for_start(!auth.remote, auth.remote)?;
-                let cfg = (*cfg_report.effective).clone();
-                let runners = self.referenced_runners_for_workflow_with_overrides(
-                    &target_engine,
-                    &p.workflow,
-                    &cfg,
-                    &p.runners,
-                    !auth.remote,
-                );
-                self.policy.check_run_start_for_project_with_runners(
-                    &project_id,
-                    &cfg,
-                    runners.as_deref(),
-                    auth.remote,
-                    now_epoch_ms(),
-                )?;
-                let run = target_engine
-                    .start_run_for_project_scoped(&p, Some(&project_id), actor, !auth.remote)
+                let launch_report = async {
+                    let report = self
+                        .preflight_report(
+                            &project_id,
+                            &target_engine,
+                            &p.run,
+                            PreflightMode::Launch,
+                            auth,
+                        )
+                        .await?;
+                    report.refusal().map_or(Ok(()), Err)
+                };
+                let admission = target_engine
+                    .admit_run_for_project_scoped(
+                        &p.run,
+                        Some(&project_id),
+                        actor.clone(),
+                        !auth.remote,
+                        launch_report,
+                    )
                     .await?;
+                let run = match admission {
+                    Admission::AlreadyStarted(run) => *run,
+                    Admission::Created(run_id) => {
+                        let dispatcher = self
+                            .self_weak
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.as_ref()?.upgrade());
+                        if p.return_after_commit && (!auth.remote || dispatcher.is_some()) {
+                            drive_detached(
+                                dispatcher,
+                                Arc::clone(&target_engine),
+                                run_id.clone(),
+                                actor,
+                                auth.remote,
+                            );
+                            return to_val(target_engine.get_run(&run_id)?);
+                        }
+                        target_engine.drive_run(&run_id, actor).await?;
+                        target_engine.get_run(&run_id)?
+                    }
+                };
                 if auth.remote {
                     self.maybe_publish_verified_check(&run);
                 }
@@ -6952,6 +6936,57 @@ impl Dispatcher {
         Some(seen.into_iter().collect())
     }
 
+    /// The report `run.preflight` answers and `run.start` is refused by: the engine's report
+    /// with its gateway step, then this server's run-start policy, which the engine does not
+    /// hold, over the configuration the engine checked. The policy is not asked while the
+    /// configuration does not load, which the report says already.
+    async fn preflight_report(
+        &self,
+        project_id: &str,
+        engine: &yunta_engine::engine::Engine,
+        req: &RunRequest,
+        mode: PreflightMode,
+        auth: &AuthContext,
+    ) -> Result<PreflightReport, ProtocolError> {
+        let yunta_engine::engine::CheckedPreflight { mut report, config } = engine
+            .preflight_dialing_gateways(req, mode, !auth.remote, auth.remote, Some(project_id))
+            .await?;
+        let Some(cfg) = config else {
+            return Ok(report);
+        };
+        let runners = self.referenced_runners_for_workflow_with_overrides(
+            engine,
+            &req.workflow,
+            &cfg,
+            &req.runners,
+            !auth.remote,
+        );
+        if let Err(err) = self.policy.check_run_start_for_project_with_runners(
+            project_id,
+            &cfg,
+            runners.as_deref(),
+            auth.remote,
+            now_epoch_ms(),
+        ) {
+            let rule = err.rule.unwrap_or_else(|| "policy".to_string());
+            // A provider the policy refuses is reported already as the policy's refusal of
+            // that provider's launch, under the same rule.
+            let already_reported = report.issues.iter().any(|issue| {
+                matches!(&issue.kind, PreflightIssueKind::PolicyDenied { rule: said } if said == &rule)
+            });
+            if !already_reported {
+                report.issues.push(PreflightIssue {
+                    kind: PreflightIssueKind::PolicyDenied { rule },
+                    message: err.fix,
+                    fix: "update runner/provider configuration or contact an organization administrator"
+                        .to_string(),
+                    remediation: None,
+                });
+            }
+        }
+        Ok(report)
+    }
+
     fn referenced_runners_for_workflow_with_overrides(
         &self,
         engine: &yunta_engine::engine::Engine,
@@ -8520,6 +8555,34 @@ self.engine.person_root(),
     }
 }
 
+/// Drives `run_id`, which a `run.start` with `return_after_commit` admitted, in a task of its
+/// own, and then does what the call does after an inline drive: the verified check for a
+/// `remote` caller, the outbox, the run change, through `dispatcher` when there is one. The call
+/// publishes nothing itself: the engine's sink tells subscribers each event as it is written, so
+/// the view the call answers with has nothing to add. A drive that fails has no caller left to
+/// tell: the run records its own stop, and the task logs the error. A daemon that shuts down ends
+/// the drive as it ends an inline one, with no fault, and the next daemon resumes the run.
+fn drive_detached(
+    dispatcher: Option<Arc<Dispatcher>>,
+    engine: Arc<yunta_engine::engine::Engine>,
+    run_id: RunId,
+    actor: Actor,
+    remote: bool,
+) {
+    tokio::spawn(async move {
+        if let Err(error) = engine.drive_run(&run_id, actor).await {
+            tracing::warn!(run = %run_id, ?error, "Cannot drive a run after answering its start");
+        }
+        if let (Some(dispatcher), Ok(run)) = (dispatcher, engine.get_run(&run_id)) {
+            if remote {
+                dispatcher.maybe_publish_verified_check(&run);
+            }
+            dispatcher.outbox.notify_deliveries();
+            dispatcher.publish_run_change(&run);
+        }
+    });
+}
+
 fn sanitize_local_project_slug(path: &Path) -> String {
     let raw = path
         .file_name()
@@ -8586,6 +8649,13 @@ fn push_and_broadcast_voice_frame(
     let _ = events_tx.send(notif);
 }
 
+/// Tells subscribers of `run`: its snapshot when it is newer than the last one told, and its open
+/// decisions when they differ from the last ones told, or when `force_decisions` asks and nobody
+/// was told them at that revision. A view older than one already told says nothing of its own: a
+/// caller that read the run before a later event was written would otherwise take the decision
+/// that event opened off every subscriber's list. Forced, it tells the newest view's decisions
+/// when nobody was told them. Each notice is sent under the tracker's lock, so notices reach the
+/// channel in the order their revisions were compared.
 fn broadcast_run_change(
     events_tx: &broadcast::Sender<RpcNotification>,
     last_published_rev: &Mutex<PublishedRunState>,
@@ -8594,70 +8664,96 @@ fn broadcast_run_change(
 ) {
     let open_decisions: Vec<yunta_protocol::views::DecisionSummaryView> =
         run.decisions.iter().filter(|d| d.open).cloned().collect();
-    let mut emit_run = true;
-    let mut emit_decisions = !open_decisions.is_empty() || force_decisions;
-    if let Ok(mut tracker) = last_published_rev.lock() {
-        let prev = tracker.entries.get(&run.id);
-        emit_run = prev.is_none_or(|p| p.run_rev < run.revision);
-        let already_sent_decisions = prev.is_some_and(|p| {
-            p.decisions_rev == Some(run.revision) && p.open_decisions == open_decisions
-        });
-        let decisions_differ = match prev {
-            Some(p) => p.open_decisions != open_decisions,
-            None => !open_decisions.is_empty(),
-        };
-        emit_decisions = !already_sent_decisions && (decisions_differ || force_decisions);
-        if !emit_run && !emit_decisions {
-            return;
+    let Ok(mut tracker) = last_published_rev.lock() else {
+        send_run_changed(events_tx, run);
+        if !open_decisions.is_empty() || force_decisions {
+            send_decisions_changed(events_tx, &run.id, run.revision, open_decisions);
         }
-        let next_run_rev = prev.map_or(run.revision, |p| p.run_rev.max(run.revision));
-        let next_decisions_rev = if emit_decisions {
-            Some(run.revision)
-        } else {
-            prev.and_then(|p| p.decisions_rev)
-        };
-        tracker.next_seq = tracker.next_seq.saturating_add(1);
-        let order_seq = tracker.next_seq;
-        tracker.entries.insert(
-            run.id.clone(),
-            PublishedRunEntry {
-                run_rev: next_run_rev,
-                decisions_rev: next_decisions_rev,
-                open_decisions: open_decisions.clone(),
-                is_final: run.status.is_final(),
-                order_seq,
-            },
-        );
-        if run.status.is_final() {
-            tracker.evict_finished_if_over_cap();
+        return;
+    };
+    let prev = tracker.entries.get(&run.id);
+    if let Some(newest) = prev.filter(|p| p.run_rev > run.revision) {
+        if force_decisions && newest.decisions_rev != Some(newest.run_rev) {
+            let (revision, decisions) = (newest.run_rev, newest.open_decisions.clone());
+            if let Some(entry) = tracker.entries.get_mut(&run.id) {
+                entry.decisions_rev = Some(revision);
+            }
+            send_decisions_changed(events_tx, &run.id, revision, decisions);
         }
+        return;
+    }
+    let emit_run = prev.is_none_or(|p| p.run_rev < run.revision);
+    let already_sent_decisions = prev.is_some_and(|p| {
+        p.decisions_rev == Some(run.revision) && p.open_decisions == open_decisions
+    });
+    let decisions_differ = match prev {
+        Some(p) => p.open_decisions != open_decisions,
+        None => !open_decisions.is_empty(),
+    };
+    let emit_decisions = !already_sent_decisions && (decisions_differ || force_decisions);
+    if !emit_run && !emit_decisions {
+        return;
+    }
+    let decisions_rev = if emit_decisions {
+        Some(run.revision)
+    } else {
+        prev.and_then(|p| p.decisions_rev)
+    };
+    tracker.next_seq = tracker.next_seq.saturating_add(1);
+    let order_seq = tracker.next_seq;
+    tracker.entries.insert(
+        run.id.clone(),
+        PublishedRunEntry {
+            run_rev: run.revision,
+            decisions_rev,
+            open_decisions: open_decisions.clone(),
+            is_final: run.status.is_final(),
+            order_seq,
+        },
+    );
+    if run.status.is_final() {
+        tracker.evict_finished_if_over_cap();
     }
     if emit_run {
-        let change = RunChange {
+        send_run_changed(events_tx, run);
+    }
+    if emit_decisions {
+        send_decisions_changed(events_tx, &run.id, run.revision, open_decisions);
+    }
+}
+
+fn send_run_changed(
+    events_tx: &broadcast::Sender<RpcNotification>,
+    run: &yunta_protocol::views::RunView,
+) {
+    let notif = yunta_protocol::views::SubscriptionEvent::RunChanged {
+        topic: format!("run:{}", run.id),
+        change: Box::new(RunChange {
             run_id: run.id.clone(),
             revision: run.revision,
             snapshot: run.clone(),
-        };
-        let notif = yunta_protocol::views::SubscriptionEvent::RunChanged {
-            topic: format!("run:{}", run.id),
-            change: Box::new(change),
-        }
-        .into_notification();
-        // best-effort: no subscribers may be attached.
-        let _ = events_tx.send(notif);
+        }),
     }
+    .into_notification();
+    // best-effort: no subscribers may be attached.
+    let _ = events_tx.send(notif);
+}
 
-    if emit_decisions {
-        let dec_notif = yunta_protocol::views::SubscriptionEvent::DecisionsChanged {
-            topic: "decisions".to_string(),
-            run_id: run.id.clone(),
-            revision: run.revision,
-            decisions: open_decisions,
-        }
-        .into_notification();
-        // best-effort: no subscribers may be attached.
-        let _ = events_tx.send(dec_notif);
+fn send_decisions_changed(
+    events_tx: &broadcast::Sender<RpcNotification>,
+    run_id: &RunId,
+    revision: u64,
+    decisions: Vec<yunta_protocol::views::DecisionSummaryView>,
+) {
+    let notif = yunta_protocol::views::SubscriptionEvent::DecisionsChanged {
+        topic: "decisions".to_string(),
+        run_id: run_id.clone(),
+        revision,
+        decisions,
     }
+    .into_notification();
+    // best-effort: no subscribers may be attached.
+    let _ = events_tx.send(notif);
 }
 
 #[cfg_attr(not(unix), allow(unused_variables))]
@@ -9389,7 +9485,7 @@ fn load_remote_workflow_draft_view_sync(
     };
     let wf = yunta_domain::workflow::parse_workflow(&source)
         .map_err(|e| ProtocolError::invalid("workflow_parse", e.to_string()))?;
-    let inputs: Vec<String> = wf.inputs.keys().map(ToString::to_string).collect();
+    let inputs = yunta_protocol::views::WorkflowInputView::declared(&wf);
     let mut gates: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (nid, node) in &wf.nodes {
         if let yunta_domain::workflow::NodeKind::Gate(g) = &node.kind {
@@ -9573,5 +9669,106 @@ mod outbox_redactor_tests {
             !rolling_json.contains(peer_secret),
             "daemon.diagnose rolling log tail must not leak peer project secrets: {rolling_json}"
         );
+    }
+}
+
+#[cfg(test)]
+mod run_change_tests {
+    use super::*;
+    use yunta_domain::event::DecisionKind;
+    use yunta_domain::id::NodePath;
+    use yunta_protocol::views::{
+        DecisionSummaryView, RouteView, RunView, SubscriptionEvent, UsageView,
+    };
+
+    fn run_at(revision: u64, gate_open: bool) -> RunView {
+        let gate = DecisionSummaryView {
+            id: DecisionId::example(),
+            kind: DecisionKind::Gate,
+            node: NodePath::parse("approve").expect("a node path"),
+            open: true,
+            note_count: 0,
+            resolved_option: None,
+            expires_at: None,
+        };
+        RunView {
+            id: RunId::example(),
+            revision,
+            workflow: "demo".into(),
+            status: RunStatus::Running,
+            stop_reason: None,
+            outcome: None,
+            request: None,
+            base_sha: "abc123".into(),
+            head_commit: "abc123".into(),
+            branch: None,
+            route: RouteView::default(),
+            tasks: Vec::new(),
+            decisions: if gate_open { vec![gate] } else { Vec::new() },
+            findings: Vec::new(),
+            sessions: Vec::new(),
+            usage: UsageView::default(),
+            trees: Vec::new(),
+            delivery: Vec::new(),
+            pull_request: None,
+            receipt: None,
+            worker_recovery: None,
+            work_item_fingerprint: None,
+            project: None,
+        }
+    }
+
+    /// Every notice the channel holds, in the order sent.
+    fn told(rx: &mut broadcast::Receiver<RpcNotification>) -> Vec<String> {
+        let mut told = Vec::new();
+        while let Ok(notif) = rx.try_recv() {
+            told.push(match SubscriptionEvent::from_notification(&notif) {
+                Some(SubscriptionEvent::RunChanged { change, .. }) => {
+                    format!("run at {}", change.revision)
+                }
+                Some(SubscriptionEvent::DecisionsChanged {
+                    revision,
+                    decisions,
+                    ..
+                }) => format!("{} open at {revision}", decisions.len()),
+                _ => "another notice".to_string(),
+            });
+        }
+        told
+    }
+
+    /// A call that read the run before its gate opened publishes after the event sink told the
+    /// gate. Its older view takes no decision back off a subscriber's list, forced or not.
+    #[test]
+    fn an_older_view_never_takes_back_a_decision_a_newer_view_told() {
+        let (tx, mut rx) = broadcast::channel(16);
+        let tracker = Mutex::new(PublishedRunState::default());
+
+        broadcast_run_change(&tx, &tracker, &run_at(3, true), false);
+        assert_eq!(told(&mut rx), ["run at 3", "1 open at 3"]);
+
+        broadcast_run_change(&tx, &tracker, &run_at(2, false), false);
+        broadcast_run_change(&tx, &tracker, &run_at(2, false), true);
+        assert_eq!(told(&mut rx), Vec::<String>::new());
+
+        broadcast_run_change(&tx, &tracker, &run_at(4, false), false);
+        assert_eq!(told(&mut rx), ["run at 4", "0 open at 4"]);
+    }
+
+    /// Nobody is told an empty list when a run is first seen, so a forced call tells it. Forced
+    /// with an older view, it tells the newest view's list once and never the older view's.
+    #[test]
+    fn a_forced_older_view_tells_the_newest_decisions_nobody_was_told() {
+        let (tx, mut rx) = broadcast::channel(16);
+        let tracker = Mutex::new(PublishedRunState::default());
+
+        broadcast_run_change(&tx, &tracker, &run_at(3, false), false);
+        assert_eq!(told(&mut rx), ["run at 3"]);
+
+        broadcast_run_change(&tx, &tracker, &run_at(2, true), true);
+        assert_eq!(told(&mut rx), ["0 open at 3"]);
+
+        broadcast_run_change(&tx, &tracker, &run_at(2, true), true);
+        assert_eq!(told(&mut rx), Vec::<String>::new());
     }
 }

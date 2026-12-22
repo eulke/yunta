@@ -21,7 +21,7 @@ Check `yunta status <run-id> --json` before taking recovery actions. A **waiting
 
 ## Restart or install the local daemon
 
-The local daemon listens on a `0600` Unix socket (`~/.yunta/daemon.sock` by default), coordinates exclusive kernel locks (`<socket>.lock`, `<data_dir>/yunta.db.lock`), and auto-starts on demand with a `15m` idle-exit window when a client connects.
+The local daemon listens on a `0600` Unix socket (`~/.yunta/daemon.sock` by default), coordinates exclusive kernel locks (`<socket>.lock`, `<data_dir>/yunta.db.lock`), and auto-starts on demand with a `15m` idle-exit window when a client connects. An auto-started daemon runs in a process group of its own, so `Ctrl+C` on the command that started it ends that command, never the daemon or the runs it drives.
 
 ```sh
 yunta daemon status

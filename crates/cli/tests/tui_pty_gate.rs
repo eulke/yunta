@@ -821,7 +821,7 @@ fi
             });
             pty.send(b"j");
             pty.wait_for("gated workflow selected in StartForm", |scr| {
-                scr.contents().contains("gated")
+                scr.contents().contains("▸ gated")
             });
             pty.send(b"e");
             pty.wait_for("first interactive $EDITOR received cooked TTY", |scr| {
@@ -1492,6 +1492,14 @@ fi
         daemon.stop().await;
     }
 
+    /// Whether the run map's header names a run of `workflow` in `status`, with either separator
+    /// the theme paints.
+    fn run_map_header_says(screen: &str, workflow: &str, status: &str) -> bool {
+        ["·", "|"]
+            .iter()
+            .any(|sep| screen.contains(&format!("{workflow} {sep} {status} {sep} rev ")))
+    }
+
     struct ColdDaemonCleanupGuard {
         socket: PathBuf,
         home: PathBuf,
@@ -1598,15 +1606,16 @@ fi
             );
 
             // Open StartForm (`s`), verify installed person-pack workflow + its DAG node appear,
-            // and launch it (`Enter`) against the cold auto-started daemon once the form says the
-            // workflow is ready: the form drops an `Enter` pressed while its check is in flight.
+            // and launch it (`Enter`) against the cold auto-started daemon once the form offers
+            // the start: while its readiness check is in flight, `Enter` starts nothing.
             pty.send(b"s");
             pty.wait_for("installed pack workflow ready in StartForm", |scr| {
                 let txt = scr.contents();
                 txt.contains("Start a run")
                     && txt.contains("demo/pack-check")
                     && txt.contains("verify")
-                    && txt.contains("Readiness: ready")
+                    && txt.contains("Status: ready for inputs")
+                    && txt.contains("Enter start")
             });
             pty.send(b"\r");
             pty.wait_for(
@@ -1616,6 +1625,10 @@ fi
                     txt.contains("RunMap") && txt.contains("demo/pack-check")
                 },
             );
+            pty.wait_for("the pack run finishes on its open run map", |scr| {
+                let txt = scr.contents();
+                txt.contains("RunMap") && run_map_header_says(&txt, "demo/pack-check", "finished")
+            });
 
             // Return to Runs (`Esc`), press `a` to show finished runs, and confirm `demo/pack-check` appears.
             pty.send(b"\x1b");
@@ -1745,15 +1758,19 @@ nodes:
             pty.wait_for("guided init succeeded and preflight cleared", |scr| {
                 let txt = scr.contents();
                 txt.contains("Start a run")
-                    && txt.contains("Readiness: ready")
+                    && txt.contains("Status: ready for inputs")
+                    && txt.contains("Enter start")
                     && !txt.contains("I init project")
             });
 
-            // Press `Enter` to start the auto-model `onboard` workflow and observe RunMap.
             pty.send(b"\r");
             pty.wait_for("auto-model run opened in RunMap", |scr| {
                 let txt = scr.contents();
                 txt.contains("RunMap") && txt.contains("onboard")
+            });
+            pty.wait_for("the auto-model run finishes on its open run map", |scr| {
+                let txt = scr.contents();
+                txt.contains("RunMap") && run_map_header_says(&txt, "onboard", "finished")
             });
 
             pty.send(b"\x1b");

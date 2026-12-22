@@ -931,7 +931,7 @@ nodes:
             place: WorkflowPlace::Project,
             source: sample_workflow_yaml.to_string(),
             revision: "rev-fragua-preview".to_string(),
-            inputs: vec!["request".to_string()],
+            inputs: Vec::new(),
             gates: BTreeMap::from([(
                 "plan-gate".to_string(),
                 vec!["approve".to_string(), "adjust".to_string()],

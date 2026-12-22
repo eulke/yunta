@@ -853,6 +853,129 @@
       },
       "result_schema": {
         "$defs": {
+          "DocumentKind": {
+            "description": "Closed set of typed document kinds understood by the engine.",
+            "enum": [
+              "tasks",
+              "spec",
+              "findings",
+              "questions",
+              "recommendation",
+              "text"
+            ],
+            "type": "string"
+          },
+          "WorkflowInputKind": {
+            "description": "Machine-readable input type exposed in [`WorkflowInputView`] for interactive launch forms.",
+            "oneOf": [
+              {
+                "properties": {
+                  "type": {
+                    "const": "text",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "type": {
+                    "const": "bool",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "type": {
+                    "const": "int",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "type": {
+                    "const": "enum",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "document": {
+                    "$ref": "#/$defs/DocumentKind"
+                  },
+                  "type": {
+                    "const": "document",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type",
+                  "document"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "WorkflowInputView": {
+            "description": "Declared workflow input metadata returned by `run.preflight`.",
+            "properties": {
+              "default": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "description": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "is_request": {
+                "description": "True when the top-level `request` field populates this input\n(`name == \"request\"` or workflow declaration `request: true`).",
+                "type": "boolean"
+              },
+              "kind": {
+                "$ref": "#/$defs/WorkflowInputKind"
+              },
+              "name": {
+                "type": "string"
+              },
+              "required": {
+                "type": "boolean"
+              },
+              "values": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "name",
+              "kind",
+              "required"
+            ],
+            "type": "object"
+          },
           "WorkflowPlace": {
             "description": "Where a workflow file is read from or saved to.",
             "oneOf": [
@@ -912,8 +1035,9 @@
             "type": "object"
           },
           "inputs": {
+            "description": "The inputs the workflow declares, as [`WorkflowInputView::declared`] gives them, so\n`workflow.get` and a preflight report name the same inputs and types.",
             "items": {
-              "type": "string"
+              "$ref": "#/$defs/WorkflowInputView"
             },
             "type": "array"
           },
@@ -1447,12 +1571,80 @@
             "type": "string"
           },
           "PreflightMode": {
-            "description": "Validation scope for `run.preflight`.\n\n`Launch` (default) validates the complete run request including all required\ninputs. `Readiness` validates environment, configuration, workflow definition,\nstatic input defaults, and any already-supplied values while deferring\nunsupplied required user inputs to interactive launch forms.\n\nNote: `PreflightReport.ok == true` in `Readiness` mode means the environment\nand workflow definition are ready, NOT that the caller has supplied every\nrequired input needed by `run.start`.",
+            "description": "The question `run.preflight` answers.\n\n`Launch` (default) asks whether the request can start as it stands: every required input\nmust have a value. It is the question `run.start` is refused by. `Readiness` asks whether a\nperson can start filling the request in: the machine, the configuration, the workflow, its\ndefaults and any value already given are checked, and a required input with no value is not\nan issue yet.",
             "enum": [
               "launch",
               "readiness"
             ],
             "type": "string"
+          },
+          "RunRequest": {
+            "description": "What a start asks for: the workflow, its request, inputs, answers and overrides.\n[`RunPreflightParams`] and [`RunStartParams`] flatten it, so one request is checked and\nstarted alike. Not the params of `run.start`: those add how the start answers.",
+            "properties": {
+              "ask_always": {
+                "default": false,
+                "type": "boolean"
+              },
+              "base": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "gates": {
+                "additionalProperties": {
+                  "$ref": "#/$defs/OptionId"
+                },
+                "default": {},
+                "type": "object"
+              },
+              "idempotency_key": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "inputs": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "default": {},
+                "type": "object"
+              },
+              "project": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "request": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "runners": {
+                "additionalProperties": {
+                  "$ref": "#/$defs/RunnerName"
+                },
+                "default": {},
+                "type": "object"
+              },
+              "with_changes": {
+                "default": false,
+                "type": "boolean"
+              },
+              "workflow": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "workflow"
+            ],
+            "type": "object"
           },
           "RunnerName": {
             "description": "Identifier of a configured runner.",
@@ -1665,7 +1857,7 @@
                 "type": "object"
               },
               {
-                "description": "The launch value of a provider a session of this run would start refuses it: `issue` is\nthe issue's code, and the [`PreflightIssue`]'s message and fix are the issue's own.",
+                "description": "A provider a session of this run would start cannot launch on this machine: `issue` is\nthe launch issue's code, and the [`PreflightIssue`]'s message and fix are the issue's own.\nNot a launch issue the organization's policy states, which is a `PolicyDenied`.",
                 "properties": {
                   "code": {
                     "const": "provider",
@@ -1686,6 +1878,7 @@
                 "type": "object"
               },
               {
+                "description": "The request names no workflow a run can start: none is found under that name, or the\nname is not a workflow name, such as `Ship` where a file system that ignores case finds\n`ship.yaml`.",
                 "properties": {
                   "code": {
                     "const": "workflow_not_found",
@@ -1702,6 +1895,7 @@
                 "type": "object"
               },
               {
+                "description": "The workflow's own definition is wrong, its defaults included: the request did not\ncause it.",
                 "properties": {
                   "code": {
                     "const": "workflow_invalid",
@@ -1718,12 +1912,48 @@
                 "type": "object"
               },
               {
+                "description": "A required input with no default has no value in the request, or a blank text.",
+                "properties": {
+                  "code": {
+                    "const": "input_missing",
+                    "type": "string"
+                  },
+                  "input": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "code",
+                  "input"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "The request's value for `input` is not of the declared type. `expected` says what the\ntype takes, in the words of the engine's own check.",
                 "properties": {
                   "code": {
                     "const": "input_invalid",
                     "type": "string"
                   },
+                  "expected": {
+                    "type": "string"
+                  },
                   "input": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "code",
+                  "input",
+                  "expected"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "The request's own choices are wrong: a gate it answers, an option it picks, a runner it\noverrides or one it overrides with whose provider's gateway a start refuses, or an input\nor idempotency key the engine keeps for the runs it starts itself. `rule` is the rule the\nrequest breaks.",
+                "properties": {
+                  "code": {
+                    "const": "override_invalid",
                     "type": "string"
                   },
                   "rule": {
@@ -1732,12 +1962,12 @@
                 },
                 "required": [
                   "code",
-                  "input",
                   "rule"
                 ],
                 "type": "object"
               },
               {
+                "description": "The organization's policy, or the adoption level in force, refuses the run: `rule` is the\nrefusal's rule, or the code of a launch issue the policy states.",
                 "properties": {
                   "code": {
                     "const": "policy_denied",
@@ -1792,18 +2022,6 @@
               {
                 "properties": {
                   "code": {
-                    "const": "maintenance_required",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "code"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "code": {
                     "const": "gateway_unavailable",
                     "type": "string"
                   },
@@ -1818,6 +2036,14 @@
                 "type": "object"
               }
             ]
+          },
+          "PreflightMode": {
+            "description": "The question `run.preflight` answers.\n\n`Launch` (default) asks whether the request can start as it stands: every required input\nmust have a value. It is the question `run.start` is refused by. `Readiness` asks whether a\nperson can start filling the request in: the machine, the configuration, the workflow, its\ndefaults and any value already given are checked, and a required input with no value is not\nan issue yet.",
+            "enum": [
+              "launch",
+              "readiness"
+            ],
+            "type": "string"
           },
           "RemediationAction": {
             "description": "Actionable client remediation hint attached to a [`PreflightIssue`].",
@@ -2005,16 +2231,10 @@
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "description": "Result of `run.preflight` validating workflow, inputs, config, and disk/slot budgets.",
+        "description": "Whether a run request can start, as `run.preflight` answers it and as `run.start` is\nrefused by it: every blocker is one issue, and the report is `ok` when it has none.",
         "properties": {
           "base_sha": {
             "type": "string"
-          },
-          "errors": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
           },
           "inputs": {
             "items": {
@@ -2023,11 +2243,14 @@
             "type": "array"
           },
           "issues": {
-            "default": [],
             "items": {
               "$ref": "#/$defs/PreflightIssue"
             },
             "type": "array"
+          },
+          "mode": {
+            "$ref": "#/$defs/PreflightMode",
+            "description": "The question this report answers: whether the request can launch, or whether a person\ncan start filling it in."
           },
           "ok": {
             "type": "boolean"
@@ -2047,11 +2270,12 @@
           }
         },
         "required": [
+          "mode",
           "ok",
           "workflow",
           "base_sha",
-          "errors",
-          "warnings"
+          "warnings",
+          "issues"
         ],
         "title": "PreflightReport",
         "type": "object"
@@ -2079,13 +2303,81 @@
             "description": "Identifier of a gate option (`[a-z][a-z0-9_-]*`, including `changes_requested` for external PR gates).",
             "type": "string"
           },
+          "RunRequest": {
+            "description": "What a start asks for: the workflow, its request, inputs, answers and overrides.\n[`RunPreflightParams`] and [`RunStartParams`] flatten it, so one request is checked and\nstarted alike. Not the params of `run.start`: those add how the start answers.",
+            "properties": {
+              "ask_always": {
+                "default": false,
+                "type": "boolean"
+              },
+              "base": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "gates": {
+                "additionalProperties": {
+                  "$ref": "#/$defs/OptionId"
+                },
+                "default": {},
+                "type": "object"
+              },
+              "idempotency_key": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "inputs": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "default": {},
+                "type": "object"
+              },
+              "project": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "request": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "runners": {
+                "additionalProperties": {
+                  "$ref": "#/$defs/RunnerName"
+                },
+                "default": {},
+                "type": "object"
+              },
+              "with_changes": {
+                "default": false,
+                "type": "boolean"
+              },
+              "workflow": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "workflow"
+            ],
+            "type": "object"
+          },
           "RunnerName": {
             "description": "Identifier of a configured runner.",
             "type": "string"
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "description": "Parameter struct for `run.start`; `run.preflight` accepts [`RunPreflightParams`],\nwhich flattens `RunRequest` with an optional [`PreflightMode`].",
+        "description": "Parameter struct for `run.start`: the [`RunRequest`] to start, and when the call answers.",
         "properties": {
           "ask_always": {
             "default": false,
@@ -2132,6 +2424,10 @@
               "null"
             ]
           },
+          "return_after_commit": {
+            "description": "`true` answers as soon as the run exists, while the daemon drives it on, with the run as\nthe daemon reads it after starting its drive: usually `running`, already further on when\nthe drive was quick. A drive that fails after that answer records the run's stop in its\nlog. `false` (default) answers once the run finishes, stops or waits for a decision.",
+            "type": "boolean"
+          },
           "runners": {
             "additionalProperties": {
               "$ref": "#/$defs/RunnerName"
@@ -2150,7 +2446,7 @@
         "required": [
           "workflow"
         ],
-        "title": "RunRequest",
+        "title": "RunStartParams",
         "type": "object"
       },
       "result_schema": {

@@ -218,7 +218,7 @@ impl<'a> LaunchCheck<'a> {
 /// The provider and `loads:` of every session the `reachable` workflows would start, each pair
 /// once: each agent and tasks node's runners and their fallbacks, resolved to providers as a
 /// session resolves them, under the node's `loads:`, else its workflow's, else the run's default.
-/// A runner name that is neither a configured runner nor a provider is left to the check that
+/// A node's runner that is neither a configured runner nor a provider is left to the check that
 /// reports undeclared runners.
 #[must_use]
 pub fn workflow_launches(
@@ -264,7 +264,9 @@ pub fn workflow_launches(
 /// The providers a session of `runner` would try, in order: the runner's and its fallbacks',
 /// with no runner the first configured runner or, with none, the default CLI, as a session seeds
 /// it. A name that is not a configured runner counts when the host resolves it as a provider, or
-/// fails to only because several profiles bind it, which the launch value reports.
+/// fails to only because several profiles bind it, which the launch value reports. A fallback
+/// counts even when the host resolves it as no provider, so the launch value reports it unknown:
+/// nothing else says a fallback names nothing, and a start is refused for it.
 #[must_use]
 fn runner_providers(config: &Config, runner: Option<&RunnerName>) -> Vec<ProviderId> {
     let seed = runner
@@ -273,22 +275,25 @@ fn runner_providers(config: &Config, runner: Option<&RunnerName>) -> Vec<Provide
         .or_else(|| RunnerName::parse(KnownCli::DEFAULT.profile().id).ok());
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
-    let mut queue: VecDeque<RunnerName> = seed.into_iter().collect();
-    while let Some(name) = queue.pop_front() {
+    let mut queue: VecDeque<(RunnerName, bool)> =
+        seed.into_iter().map(|name| (name, false)).collect();
+    while let Some((name, fallback)) = queue.pop_front() {
         if !seen.insert(name.clone()) {
             continue;
         }
         let provider = if let Some(rc) = config.run.runners.get(&name) {
-            queue.extend(rc.fallback.iter().cloned());
+            queue.extend(rc.fallback.iter().cloned().map(|name| (name, true)));
             rc.provider.clone()
         } else {
             let Ok(provider) = ProviderId::parse(name.as_str()) else {
                 continue;
             };
-            if matches!(
-                config.host.resolve_provider_config(&provider),
-                Err(ProviderLookupError::UnknownProvider(_))
-            ) {
+            if !fallback
+                && matches!(
+                    config.host.resolve_provider_config(&provider),
+                    Err(ProviderLookupError::UnknownProvider(_))
+                )
+            {
                 continue;
             }
             provider

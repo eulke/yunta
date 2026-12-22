@@ -8285,7 +8285,7 @@ nodes:
             inputs,
             ..Default::default()
         };
-        assert!(!engine.preflight(&request).unwrap().ok);
+        assert!(!engine.preflight(&request).unwrap().ok());
         let err = engine
             .start_run(&request, Actor::person("alice", Surface::Cli))
             .await
@@ -8356,9 +8356,9 @@ async fn readiness_preflight_passes_on_all_native_pack_workflows_and_returns_inp
             )
             .unwrap_or_else(|e| panic!("readiness preflight failed for `{wf}`: {e:?}"));
         assert!(
-            report.ok,
-            "readiness preflight must pass on `{wf}`: errors={:?}, issues={:?}",
-            report.errors, report.issues
+            report.ok(),
+            "readiness preflight must pass on `{wf}`: issues={:?}",
+            report.issues
         );
         assert!(
             report.issues.is_empty(),
@@ -8433,7 +8433,7 @@ async fn readiness_preflight_passes_on_all_native_pack_workflows_and_returns_inp
 
 /// Reached by: `crates/domain/src/scheduler.rs`, `crates/engine/src/engine.rs`
 #[tokio::test]
-async fn launch_preflight_classifies_missing_and_supplied_inputs_as_input_invalid_not_workflow_invalid(
+async fn launch_preflight_names_each_missing_or_malformed_input_and_leaves_bad_defaults_to_the_workflow(
 ) {
     use yunta_engine::packs::PackManager;
     use yunta_protocol::methods::PreflightMode;
@@ -8487,7 +8487,7 @@ nodes:
             .unwrap();
     }
 
-    // 1. Launch mode on `yunta/fix` with no request -> InputInvalid, remediation: None.
+    // 1. Launch mode on `yunta/fix` with no request -> InputMissing, remediation: None.
     let fix_launch = engine
         .preflight_with_mode(
             &RunRequest {
@@ -8497,14 +8497,17 @@ nodes:
             PreflightMode::Launch,
         )
         .unwrap();
-    assert!(!fix_launch.ok);
+    assert!(!fix_launch.ok());
     assert_eq!(fix_launch.issues.len(), 1);
     assert_eq!(
         fix_launch.issues[0].kind,
-        PreflightIssueKind::InputInvalid {
+        PreflightIssueKind::InputMissing {
             input: "request".into(),
-            rule: "missing_required_input".into(),
         }
+    );
+    assert_eq!(
+        fix_launch.issues[0].message,
+        "workflow requires input `request`"
     );
     assert_eq!(fix_launch.issues[0].remediation, None);
 
@@ -8518,24 +8521,16 @@ nodes:
             PreflightMode::Launch,
         )
         .unwrap();
-    assert!(!merge_launch.ok);
-    let missing_inputs: Vec<(&str, &str)> = merge_launch
+    assert!(!merge_launch.ok());
+    let missing_inputs: Vec<&str> = merge_launch
         .issues
         .iter()
         .filter_map(|i| match &i.kind {
-            PreflightIssueKind::InputInvalid { input, rule } => {
-                Some((input.as_str(), rule.as_str()))
-            }
+            PreflightIssueKind::InputMissing { input } => Some(input.as_str()),
             _ => None,
         })
         .collect();
-    assert_eq!(
-        missing_inputs,
-        vec![
-            ("guard-baseline-sha", "missing_required_input"),
-            ("branch-name", "missing_required_input"),
-        ]
-    );
+    assert_eq!(missing_inputs, vec!["guard-baseline-sha", "branch-name"]);
     assert!(merge_launch.issues.iter().all(|i| i.remediation.is_none()));
 
     // 3. Readiness mode with a malformed supplied input -> InputInvalid, remediation: None.
@@ -8549,14 +8544,13 @@ nodes:
             PreflightMode::Readiness,
         )
         .unwrap();
-    assert!(!guided_bad.ok);
+    assert!(!guided_bad.ok());
     assert!(guided_bad.issues.iter().any(|i| {
-        i.kind
-            == PreflightIssueKind::InputInvalid {
-                input: "consult".into(),
-                rule: "invalid_input".into(),
-            }
-            && i.remediation.is_none()
+        matches!(
+            &i.kind,
+            PreflightIssueKind::InputInvalid { input, expected }
+                if input == "consult" && i.message == format!("input `consult` expects {expected}")
+        ) && i.remediation.is_none()
     }));
 
     // 4. Both Readiness and Launch modes catch invalid YAML defaults (enum mismatch AND blank
@@ -8571,7 +8565,7 @@ nodes:
                 mode,
             )
             .unwrap();
-        assert!(!bad_def.ok);
+        assert!(!bad_def.ok());
         let wf_invalid: Vec<_> = bad_def
             .issues
             .iter()
@@ -10218,7 +10212,11 @@ nodes:
         );
         let preview = engine.preflight(&request).unwrap();
         assert!(
-            preview.errors.iter().any(|e| e.contains("depth")),
+            preview.issues.iter().any(|issue| issue.kind
+                == yunta_protocol::views::PreflightIssueKind::OverrideInvalid {
+                    rule: "unknown_gate".into()
+                }
+                && issue.message.contains("depth")),
             "{preview:?}"
         );
         assert_eq!(
@@ -10449,7 +10447,7 @@ nodes:
             runners: BTreeMap::from([("review".into(), RunnerName::parse("logic").unwrap())]),
             ..Default::default()
         };
-        assert!(!engine.preflight(&request).unwrap().ok);
+        assert!(!engine.preflight(&request).unwrap().ok());
         let err = engine
             .start_run(&request, Actor::person("alice", Surface::Cli))
             .await

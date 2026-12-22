@@ -1,7 +1,8 @@
 //! End-to-end CLI tests for local daemon lifecycle: concurrent cold auto-starts
 //! converging on strictly 1 daemon, `SIGTERM` graceful exit + socket cleanup,
 //! `--idle-exit` parsing and enforcement, safe local upgrade handoff vs warning
-//! when busy/different-exe, and `yunta daemon restart`.
+//! when busy/different-exe, `yunta daemon restart`, and a daemon that outlives `Ctrl+C` on the
+//! command that started it.
 
 #![cfg(unix)]
 #![allow(
@@ -157,20 +158,32 @@ fn init_temp_repo_with_hold(
     tmp: &Path,
     fifo_hold: Option<(&Path, &Path)>,
 ) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+    let hold = fifo_hold.map(|(fifo, ready)| {
+        format!(
+            "sh -c 'if [ -p \\\"{0}\\\" ]; then : > \\\"{1}\\\"; read _ < \\\"{0}\\\"; fi'",
+            fifo.display(),
+            ready.display()
+        )
+    });
+    init_temp_repo_holding(tmp, hold.as_deref())
+}
+
+/// A repository whose workflow `hold-gate` runs the configured command `hold`, written as
+/// `hold_command` in a YAML double-quoted string, before its gate.
+fn init_temp_repo_holding(
+    tmp: &Path,
+    hold_command: Option<&str>,
+) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
     let repo = tmp.join("repo");
     let home = tmp.join("home");
     let data = home.join(".yunta").join("data");
     std::fs::create_dir_all(repo.join(".yunta/workflows")).unwrap();
     std::fs::create_dir_all(&data).unwrap();
     std::fs::write(repo.join("README.md"), "demo\n").unwrap();
-    if let Some((fifo, ready)) = fifo_hold {
+    if let Some(hold_command) = hold_command {
         std::fs::write(
             repo.join(".yunta/config.yaml"),
-            format!(
-                "commands:\n  hold: \"sh -c 'if [ -p \\\"{0}\\\" ]; then : > \\\"{1}\\\"; read _ < \\\"{0}\\\"; fi'\"\n",
-                fifo.display(),
-                ready.display()
-            ),
+            format!("commands:\n  hold: \"{hold_command}\"\n"),
         )
         .unwrap();
         std::fs::write(
@@ -548,6 +561,155 @@ async fn daemon_restart_parks_and_resumes_running_run() {
     )
     .unwrap();
     assert_eq!(status_after.waiting_runs, 1);
+}
+
+/// How long the interrupt test waits for the command, the daemon or the run before it fails: a
+/// cold daemon start and a held command node take seconds at most, so only a wait that would
+/// never end reaches it on a loaded machine.
+const INTERRUPT_WAIT_BOUND: Duration = Duration::from_secs(60);
+
+/// The scratch directory of the confined command `hold`, found by the marker it writes there once
+/// it holds; a test releases it by writing `interrupt.released` beside the marker.
+fn held_dir(root: &Path) -> Option<PathBuf> {
+    walkdir::WalkDir::new(root)
+        .into_iter()
+        .filter_map(Result::ok)
+        .find(|entry| entry.file_name() == "interrupt.held")
+        .and_then(|entry| entry.path().parent().map(Path::to_path_buf))
+}
+
+/// `Ctrl+C` on `yunta run` ends the command and leaves the run going. The command follows the
+/// run with its progress on the terminal and exits `130`. The daemon it started for the run is in
+/// a process group of its own, so the interrupt the terminal sends the command's group does not
+/// reach it, and it drives the run on past the held node to its gate. The node holds in its
+/// scratch directory, the one place a read-only command of a confined daemon may write.
+///
+/// Reached by: `crates/client/src/socket.rs`, `crates/cli/src/commands/runs.rs`
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ctrl_c_on_yunta_run_leaves_the_daemon_it_started_driving_the_run() {
+    use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+    use std::io::{Read, Write};
+
+    let tmp = TempDir::new().unwrap();
+    let (repo, home, _data, sock) = init_temp_repo_holding(
+        tmp.path(),
+        Some("sh -c ': > $TMPDIR/interrupt.held; while [ ! -f $TMPDIR/interrupt.released ]; do sleep 0.05; done'"),
+    );
+    let _guard = DaemonCleanupGuard {
+        socket: sock.clone(),
+        home: home.clone(),
+    };
+
+    let root = tmp.path().to_path_buf();
+    let (sock_c, repo_c, home_c) = (sock.clone(), repo.clone(), home.clone());
+    let exit_code = tokio::task::spawn_blocking(move || {
+        struct PtyChildGuard(Box<dyn portable_pty::Child + Send + Sync>);
+        impl Drop for PtyChildGuard {
+            fn drop(&mut self) {
+                if self.0.try_wait().ok().flatten().is_none() {
+                    let _ = self.0.kill();
+                    let _ = self.0.wait();
+                }
+            }
+        }
+
+        let pair = native_pty_system()
+            .openpty(PtySize {
+                rows: 24,
+                cols: 100,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .expect("openpty");
+        let mut cmd = CommandBuilder::new(yunta_bin());
+        cmd.cwd(&repo_c);
+        cmd.args([
+            "--socket",
+            &sock_c.to_string_lossy(),
+            "run",
+            "hold-gate",
+            "Interrupt the follow",
+        ]);
+        cmd.env("HOME", &home_c);
+        cmd.env("TERM", "xterm-256color");
+        cmd.env("YUNTA_DAEMON_IDLE_EXIT", "5m");
+        let mut child = PtyChildGuard(
+            pair.slave
+                .spawn_command(cmd)
+                .expect("spawn yunta run in a pty"),
+        );
+        drop(pair.slave);
+        let mut reader = pair.master.try_clone_reader().expect("pty reader");
+        let mut terminal = pair.master.take_writer().expect("pty writer");
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = reader.read(&mut buf) {
+                if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let deadline = std::time::Instant::now() + INTERRUPT_WAIT_BOUND;
+        let mut seen = String::new();
+        while !(seen.contains("node=hold") && held_dir(&root).is_some()) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "`yunta run` did not show the run's progress while its node was held: {seen:?}"
+            );
+            if let Ok(chunk) = rx.recv_timeout(Duration::from_millis(40)) {
+                seen.push_str(&String::from_utf8_lossy(&chunk));
+            }
+        }
+        terminal.write_all(b"\x03").expect("type Ctrl+C");
+        terminal.flush().expect("flush Ctrl+C");
+        loop {
+            if let Some(status) = child.0.try_wait().expect("poll yunta run") {
+                break status.exit_code();
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "`yunta run` did not end on Ctrl+C: {seen:?}"
+            );
+            if let Ok(chunk) = rx.recv_timeout(Duration::from_millis(40)) {
+                seen.push_str(&String::from_utf8_lossy(&chunk));
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(exit_code, 130, "Ctrl+C on `yunta run` exits 130");
+
+    let client = UnixSocketClient::connect(&sock, "test", "0.1.0", Surface::Cli)
+        .await
+        .expect("the daemon `yunta run` started outlives the command's interrupt");
+    let runs = client
+        .call_raw(Method::RunList.name(), json!({}))
+        .await
+        .unwrap();
+    let run_id = runs["items"][0]["id"].as_str().unwrap().to_string();
+    let held = held_dir(tmp.path()).expect("the held command's directory");
+    std::fs::write(held.join("interrupt.released"), "").unwrap();
+    let mut poll = tokio::time::interval(Duration::from_millis(25));
+    let waiting = tokio::time::timeout(INTERRUPT_WAIT_BOUND, async {
+        loop {
+            poll.tick().await;
+            let run: RunView = serde_json::from_value(
+                client
+                    .call_raw(Method::RunGet.name(), json!({ "run_id": run_id }))
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            if run.status != RunStatus::Running {
+                break run.status;
+            }
+        }
+    })
+    .await
+    .expect("the daemon drove the run on after the interrupt");
+    assert_eq!(waiting, RunStatus::Waiting);
 }
 
 #[tokio::test]

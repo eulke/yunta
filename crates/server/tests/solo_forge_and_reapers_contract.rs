@@ -789,7 +789,7 @@ async fn solo_capabilities_lazy_signing_key_dynamic_pr_base_shutdown_reaper_and_
             ..Default::default()
         })
         .unwrap();
-    assert!(!preflight.ok);
+    assert!(!preflight.ok());
     assert!(
         preflight
             .issues

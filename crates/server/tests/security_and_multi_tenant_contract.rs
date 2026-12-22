@@ -41,7 +41,7 @@ use yunta_engine::exec_loop::confinement::{
     bind_session_proxy_with_policy_and_extra_private, ProxyBindError,
 };
 use yunta_forge::port::{ForgeFactory, ForgePort, InMemoryForge};
-use yunta_protocol::error::ErrorCode;
+use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
     BlobPresignGetParams, BlobPresignPutParams, DecisionResolveParams, DecisionResolveResult,
     DelegatedActor, IngestionSubmitParams, MergeQueueEnqueueParams, Method, Role, RunRequest,
@@ -49,7 +49,7 @@ use yunta_protocol::methods::{
     WorkerHeartbeatParams, WorkerRegisterParams, WorkerReleaseParams, WorkerVoiceStreamParams,
 };
 use yunta_protocol::rpc::{RpcId, RpcRequest};
-use yunta_protocol::views::{RunView, VoiceMessage};
+use yunta_protocol::views::{PreflightReport, RunView, VoiceMessage};
 use yunta_providers::declaration::ProviderDeclaration;
 use yunta_server::auth::AuthContext;
 use yunta_server::dispatch::Dispatcher;
@@ -102,6 +102,12 @@ impl ForgeFactory for MemoryForgeFactory {
         });
         Arc::new(forge)
     }
+}
+
+/// Whether a refused `run.start` carries a launch report with an issue under `rule`.
+fn refused_by(err: &ProtocolError, rule: &str) -> bool {
+    PreflightReport::of_refusal(err)
+        .is_some_and(|report| report.issues.iter().any(|issue| issue.kind.rule() == rule))
 }
 
 fn fixed_clock() -> Arc<dyn Fn() -> Timestamp + Send + Sync> {
@@ -1302,7 +1308,10 @@ async fn org_policy_network_ceiling_box_resume_stats_and_ingestion_contract() {
     .await
     .expect_err("NetworkCeiling::None must refuse project providers/mcp/commands hosts");
     assert_eq!(start_err.code, ErrorCode::Refused);
-    assert_eq!(start_err.rule.as_deref(), Some("policy_network_ceiling"));
+    assert!(
+        refused_by(&start_err, "policy_network_ceiling"),
+        "{start_err:?}"
+    );
 
     // Verify bind_session_proxy_with_policy_and_extra_private directly:
     // - Built-in Claude declaration + gateway extra_private_endpoints succeeds under NetworkCeiling::None.
@@ -1651,7 +1660,10 @@ async fn org_policy_network_ceiling_box_resume_stats_and_ingestion_contract() {
     .await
     .expect_err("run.start must reject NodeKind::Call sub-workflow violating network_ceiling");
     assert_eq!(sub_wf_err.code, ErrorCode::Refused);
-    assert_eq!(sub_wf_err.rule.as_deref(), Some("policy_network_ceiling"));
+    assert!(
+        refused_by(&sub_wf_err, "policy_network_ceiling"),
+        "{sub_wf_err:?}"
+    );
 
     // 5. Direct Engine::ingest_work_item with policy: None still enforces engine.active_policy().
     rpc_local(
@@ -2550,7 +2562,10 @@ nodes:
     .await
     .expect_err("unresolved call target must fail closed under active org policy");
     assert_eq!(call_pol_err.code, ErrorCode::Refused);
-    assert_eq!(call_pol_err.rule.as_deref(), Some("policy_unresolved_call"));
+    assert!(
+        refused_by(&call_pol_err, "policy_unresolved_call"),
+        "{call_pol_err:?}"
+    );
 
     // 8. `session.steer` on a closed (final) run fails with `run_already_final` BEFORE writing
     //    blobs or consuming delegated bridge replay keys.

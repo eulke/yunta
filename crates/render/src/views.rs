@@ -442,25 +442,26 @@ pub fn render_workflow_list(items: &[WorkflowSummaryView]) -> Document {
     ))
 }
 
-/// Renders a workflow's inputs, gates, and revision metadata for `yunta show`.
+/// Renders a workflow's inputs, gates, and revision metadata for `yunta show`, each input in
+/// the words a preflight report gives it.
 #[must_use]
 pub fn render_workflow_show(wf: &WorkflowSourceView) -> Document {
     let mut rows = vec![
         kv_code("workflow", &wf.name),
         kv_code("revision", &wf.revision),
-        kv(
-            "inputs",
-            if wf.inputs.is_empty() {
-                "none".to_string()
-            } else {
-                wf.inputs.join(", ")
-            },
-        ),
     ];
+    if wf.inputs.is_empty() {
+        rows.push(kv("inputs", "none"));
+    }
     for (gate, opts) in &wf.gates {
         rows.push(kv(format!("gate {gate}"), opts.join(" | ")));
     }
-    titled_doc(format!("Workflow {}", wf.name)).with(kv_block(rows))
+    let mut doc = titled_doc(format!("Workflow {}", wf.name)).with(kv_block(rows));
+    if !wf.inputs.is_empty() {
+        let items = wf.inputs.iter().map(format_workflow_input_line).collect();
+        doc = doc.with(section("Inputs", vec![list_block(false, items)]));
+    }
+    doc
 }
 
 /// Renders static workflow check diagnostics for `yunta check`.
@@ -835,17 +836,11 @@ fn format_workflow_input_line(input: &WorkflowInputView) -> String {
 #[must_use]
 pub fn render_preflight(report: &PreflightReport) -> Document {
     let mut doc = titled_doc(format!("Preflight: {}", report.workflow)).with(kv_block(vec![
-        kv("status", if report.ok { "ready" } else { "blocked" }),
+        kv("status", report.status()),
         kv_code("base", &report.base_sha),
     ]));
-    if !report.issues.is_empty() {
-        for issue in &report.issues {
-            doc = doc.with(problem_callout(&issue.message, Some(&issue.fix)));
-        }
-    } else {
-        for err in &report.errors {
-            doc = doc.with(problem_callout(err, None));
-        }
+    for issue in &report.issues {
+        doc = doc.with(problem_callout(&issue.message, Some(&issue.fix)));
     }
     for warn in &report.warnings {
         doc = doc.with(note(format!("warning: {warn}")));
@@ -865,7 +860,7 @@ pub fn render_preflight(report: &PreflightReport) -> Document {
 #[must_use]
 pub fn render_preflight_warnings(report: &PreflightReport) -> Document {
     let mut doc = titled_doc(format!("Preflight: {}", report.workflow)).with(kv_block(vec![
-        kv("status", if report.ok { "ready" } else { "blocked" }),
+        kv("status", report.status()),
         kv_code("base", &report.base_sha),
     ]));
     for warn in &report.warnings {
@@ -1641,9 +1636,13 @@ fn provider_status_table(providers: &[ProviderStatusView]) -> Block {
     table_block(cols, rows)
 }
 
-/// Renders a structured [`ProtocolError`] with its rule and actionable fix.
+/// Renders a structured [`ProtocolError`] with its rule and actionable fix. A start refused by
+/// its preflight report renders as that report does.
 #[must_use]
 pub fn render_error(err: &ProtocolError) -> Document {
+    if let Some(report) = PreflightReport::of_refusal(err) {
+        return render_preflight(&report);
+    }
     let code_text = error_code_label(err.code);
     let title = match &err.rule {
         Some(rule) => format!("{code_text} [{rule}]"),

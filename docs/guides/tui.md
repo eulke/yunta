@@ -1,6 +1,6 @@
 # Work from the terminal
 
-Run `yunta tui` in your repository. Press `s` to start, choose a workflow and read the readiness check. When the run needs a decision, press `d` to open it. Use the review screen to leave a note, read the route attached to an option and confirm your answer.
+Run `yunta tui` in your repository. Press `s` to start, choose a workflow and fill in what it asks for. When the run needs a decision, press `d` to open it. Use the review screen to leave a note, read the route attached to an option and confirm your answer.
 
 To jump to a known run, use `yunta status <run-id>` for the map or `yunta decide <run-id>` for review. Use `--json` to inspect the same run in a script.
 
@@ -11,7 +11,7 @@ When stdout or stdin is redirected, `--json`, `--tsv`, or `--no-tui` is supplied
 | Where you are | What to do |
 | --- | --- |
 | Today | Press `s` to start or `d` to review a waiting decision. |
-| Start | Choose a workflow with `j` and `k`, move between fields with `Tab` (or `j`/`k` on inputs), edit text with `i`, and cycle `bool` or `enum` inputs with `Space`, `Left`, or `Right`. Readiness preflight validates environment and workflow defaults without blocking on unsupplied form fields; press `r` to recheck readiness and `Enter` to validate form inputs and start. |
+| Start | Choose a workflow with `j` and `k`, then move between fields with `Tab` (or `j`/`k`). Press `i` to edit a text field and `Enter` or `Esc` to leave it. On a `bool` or `enum` input, `Left` and `Right` pick a choice and `Space` moves to the next one. Press `Enter` to start once the hints offer `Enter start`. |
 | Work | Press `1` for runs, `2` for the queue or `6` for initiatives. Use `/` to filter runs and `Enter` to inspect one. |
 | Run detail | Press `1` for the map, `2` for live output, `3` for the receipt or `4` for events. Press `d` to decide. |
 | Live session | Use `m` to send a message, `!` to interrupt, `G` to follow the tail and `Esc` to return. |
@@ -19,7 +19,20 @@ When stdout or stdin is redirected, `--json`, `--tsv`, or `--no-tui` is supplied
 
 From Today, use `3` for packs, `4` for Health and `5` for Knowledge. In Knowledge, switch tabs with `Tab`. Use `/` to search. Check the selected item carefully before using `s` to sync a source or `x` to dismiss a proposal.
 
-For a blocked start (including an unreachable provider gateway, which offers `[P] Check Providers`), check providers with `7` (showing each profile's gateway origin, access class, and static state), the daemon with `8`, migrations with `M` or settings with `S`. The same key can do different things on another screen. Press `?` for the active shortcuts.
+The same key can do different things on another screen. Press `?` for the active shortcuts.
+
+## Start a run
+
+The start form holds the request and one text for each input you set to something other than its default. When you leave a field or pick a choice, its text is trimmed. A text that is then empty, or equal to the input's default, holds nothing: the field shows the default again and no request carries it, so the workflow applies its default as written. Leaving a field whose text changed, or picking a choice, runs the readiness check again with what the form holds; typing alone does not.
+
+- The status line reads `ready for inputs` when nothing blocks filling the form in, `blocked` when something stops the run, and `checking` while the check runs. The readiness check does not look at required inputs left empty: those are checked when the run starts, where the daemon refuses the start and the form names the field.
+- A missing or invalid input shows under its field in the engine's words, such as ``input `count` expects an integer``. Other blockers show above the form with their fix. A readiness check leaves the cursor where you are.
+- `Enter start` shows in the hints only when the last check found nothing to fix in what the form holds. While a check is in flight, `Enter` starts nothing and the message line says why.
+- While a start is in flight the form holds still: it takes no text, no choice and no workflow switch, and runs no check. A key pressed then says so on the message line, except `Esc` or `q`, which leaves the form. Pressing `s` brings back the same form, still held, until the daemon answers. The daemon answers once the run exists or the start is refused, not when the run ends: a started run opens its map while it runs, and the map follows it. When the daemon refuses the start, its blockers become the form's and the cursor moves to the first field they name. Any other failure shows its words and frees the form.
+- A `bool` input shows `true` and `false` side by side. With a default, that one starts chosen; with none, neither is, and one key answers either.
+- What you set stays while the TUI runs: closing the form or switching workflow and back shows it again. The request is one text across workflows, and each workflow keeps its own inputs. A started run clears the request and the inputs of the workflow it started. When the daemon lists the workflows again, the form stays on its workflow; if that workflow is gone, the form moves to the first one and checks again.
+
+For a blocked start (including an unreachable provider gateway, which offers `[P] Check Providers`), check providers with `7` (showing each profile's gateway origin, access class, and static state), the daemon with `8`, migrations with `M` or settings with `S`. A launch the organization's policy refuses shows the policy's fix and offers no provider check.
 
 ## Command palette, keymap overlay, and external editor
 

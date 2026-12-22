@@ -25,15 +25,15 @@ use yunta_domain::learning::LearningProposal;
 use yunta_domain::metrics::MetricsSummaryView;
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::{
-    KnowledgeSearchHit, MergeQueueStatusView, Method, ProviderProbeResult, Role,
+    KnowledgeSearchHit, MergeQueueStatusView, Method, ProviderProbeResult, Role, RunRequest,
 };
 use yunta_protocol::views::{
     ConfigSourceView, DaemonStatusView, DecisionSummaryView, DecisionView, GrantProposalView,
-    InputCheckError, MigrationDomain, MigrationPlanView, MigrationRisk, MigrationSeverity,
-    NoteDestination, PackSummary, PendingMigrationView, PreflightIssueKind, PreflightReport,
-    ProjectInitView, ProviderModelCatalogView, ProviderStatusView, RunView, SubscriptionEvent,
-    VoiceCursor, VoiceMessage, WorkflowCheckView, WorkflowDiagnosticView, WorkflowInputView,
-    WorkflowPlace, WorkflowSourceView, WorkflowSummaryView,
+    MigrationDomain, MigrationPlanView, MigrationRisk, MigrationSeverity, NoteDestination,
+    PackSummary, PendingMigrationView, PreflightIssue, PreflightIssueKind, PreflightReport,
+    ProjectInitView, ProviderModelCatalogView, ProviderStatusView, RemediationAction, RunView,
+    SubscriptionEvent, VoiceCursor, VoiceMessage, WorkflowCheckView, WorkflowDiagnosticView,
+    WorkflowInputView, WorkflowPlace, WorkflowSourceView, WorkflowSummaryView,
 };
 use yunta_render::plan::option_label;
 
@@ -1084,6 +1084,38 @@ impl ConfirmationBlockReason {
     }
 }
 
+/// A field of the Start Run form: the one an input issue names, and the one the focus goes to
+/// when a refused start names it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum StartField {
+    /// The request text, which a request-bound input reads.
+    Request,
+    Input(String),
+}
+
+/// What the Start Run form holds on one daemon while the app runs: closing the form,
+/// switching workflow, or switching daemon and back shows it again. Not the form's report,
+/// which answers the active daemon's draft only.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StartDraft {
+    /// The workflow name as the person typed or picked it; empty means the first workflow.
+    pub workflow: String,
+    /// The request text, one text across workflows: as typed while the person is on its field,
+    /// trimmed once they leave it.
+    pub request: String,
+    /// The text of each input, by workflow, then by input: as typed while the person is on its
+    /// field, and once they leave it what [`WorkflowInputView::held`] makes of it, so an input
+    /// emptied or set to its default holds nothing and shows its default.
+    pub inputs: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+/// The draft of a daemon the form has held nothing for.
+static EMPTY_START_DRAFT: StartDraft = StartDraft {
+    workflow: String::new(),
+    request: String::new(),
+    inputs: BTreeMap::new(),
+};
+
 /// Subtle transient banner shown inside the status strip without stealing focus.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusNotice {
@@ -1209,14 +1241,22 @@ pub struct DesktopStore {
     pub maintenance_reason: Option<String>,
     pub migration_plan: Option<MigrationPlanView>,
     pub migration_plan_error: Option<String>,
+    /// The Start Run form's last report: a preflight's, or the one a refused start carried.
     pub start_preflight: Option<PreflightReport>,
-    pub start_run_workflow: String,
-    pub start_run_request: String,
-    pub start_run_inputs: BTreeMap<String, String>,
-    pub start_run_inputs_workflow: String,
+    /// What the Start Run form holds, by daemon id; [`Self::start_draft`] reads the active
+    /// daemon's.
+    pub start_drafts: BTreeMap<String, StartDraft>,
+    /// What the last `run.preflight` carried, which [`Self::start_preflight`] answers.
+    pub start_run_asked: Option<RunRequest>,
+    /// The field the focus goes to, with a count that grows each time one is asked for, so a
+    /// window moves the focus once per ask. A daemon switch keeps it: a count that started
+    /// again could equal the one a window last applied, and that window would move nothing.
+    pub start_run_focus: Option<(u64, StartField)>,
     pub start_run_optional_inputs_expanded: bool,
     pub start_run_preflight_loading: bool,
-    pub start_run_submitting: bool,
+    /// The daemons, by id, a `run.start` of the form waits on. Kept across daemon switches: the
+    /// form of each holds still until its answer lands, wherever the person is when it does.
+    pub start_runs_in_flight: BTreeSet<String>,
     pub start_run_error: Option<ProtocolError>,
     pub init_preview: Option<ProjectInitView>,
     pub init_preview_loading: bool,
@@ -1348,13 +1388,12 @@ impl DesktopStore {
             migration_plan: None,
             migration_plan_error: None,
             start_preflight: None,
-            start_run_workflow: String::new(),
-            start_run_request: String::new(),
-            start_run_inputs: BTreeMap::new(),
-            start_run_inputs_workflow: String::new(),
+            start_drafts: BTreeMap::new(),
+            start_run_asked: None,
+            start_run_focus: None,
             start_run_optional_inputs_expanded: false,
             start_run_preflight_loading: false,
-            start_run_submitting: false,
+            start_runs_in_flight: BTreeSet::new(),
             start_run_error: None,
             init_preview: None,
             init_preview_loading: false,
@@ -1500,7 +1539,7 @@ impl DesktopStore {
         self.maintenance_reason = None;
         self.migration_plan = Some(data.migration_plan);
         self.migration_plan_error = None;
-        self.start_run_workflow = self
+        self.start_draft_mut().workflow = self
             .workflows
             .first()
             .map(|w| w.name.clone())
@@ -1579,7 +1618,7 @@ impl DesktopStore {
     /// Resolves the workflow name targeted by the Start Run preflight and launch form.
     #[must_use]
     pub fn effective_start_workflow(&self) -> String {
-        let trimmed = self.start_run_workflow.trim();
+        let trimmed = self.start_draft().workflow.trim();
         if !trimmed.is_empty() {
             return trimmed.to_string();
         }
@@ -1589,66 +1628,270 @@ impl DesktopStore {
             .unwrap_or_default()
     }
 
-    /// Centralizes every `start_preflight = Some(report)` update, resetting workflow-scoped
-    /// custom inputs only when the workflow changes and seeding declared defaults without
-    /// overwriting or pruning existing same-workflow drafts.
-    pub fn apply_start_preflight(&mut self, report: PreflightReport) {
-        if self.start_run_inputs_workflow != report.workflow {
-            self.start_run_inputs.clear();
-            self.start_run_inputs_workflow = report.workflow.clone();
-            self.start_run_optional_inputs_expanded = false;
+    /// The inputs `workflow` declares, as its last report gives them.
+    #[must_use]
+    pub fn start_declared_inputs(&self, workflow: &str) -> &[WorkflowInputView] {
+        self.start_preflight
+            .as_ref()
+            .filter(|report| report.workflow == workflow)
+            .map_or(&[], |report| report.inputs.as_slice())
+    }
+
+    /// What the Start Run form holds on the active daemon.
+    #[must_use]
+    pub fn start_draft(&self) -> &StartDraft {
+        self.start_drafts
+            .get(&self.active_daemon.id)
+            .unwrap_or(&EMPTY_START_DRAFT)
+    }
+
+    pub fn start_draft_mut(&mut self) -> &mut StartDraft {
+        self.start_drafts
+            .entry(self.active_daemon.id.clone())
+            .or_default()
+    }
+
+    /// Whether a `run.start` the form sent on the active daemon waits for its answer. The form
+    /// then holds still: it takes no text, no choice and no workflow switch, and sends no check,
+    /// so the answer that lands is for what the form holds.
+    #[must_use]
+    pub fn start_in_flight(&self) -> bool {
+        self.start_runs_in_flight.contains(&self.active_daemon.id)
+    }
+
+    /// Whether the form takes an edit: the role may start a run, and no start of the form is in
+    /// flight on the active daemon.
+    #[must_use]
+    pub fn start_form_takes_edits(&self) -> bool {
+        self.can_start_run() && !self.start_in_flight()
+    }
+
+    /// The text `input` of `workflow` shows: what the person typed, while they are on the
+    /// field, and once they leave it the text the form holds; else the workflow's default. Not
+    /// read through [`WorkflowInputView::held`]: a field showing that while the person types
+    /// would rewrite itself under their keys.
+    #[must_use]
+    pub fn start_shown<'a>(&'a self, workflow: &str, input: &'a WorkflowInputView) -> &'a str {
+        self.start_draft()
+            .inputs
+            .get(workflow)
+            .and_then(|texts| texts.get(&input.name))
+            .or(input.default.as_ref())
+            .map_or("", String::as_str)
+    }
+
+    /// What the form holds for `text` in `field` of `workflow` once the person leaves it: what
+    /// [`WorkflowInputView::held`] makes of it, and the trimmed text for the request, which has
+    /// no default, or for an input whose default the form does not know.
+    fn start_held_text<'a>(
+        &self,
+        workflow: &str,
+        field: &StartField,
+        text: &'a str,
+    ) -> Option<&'a str> {
+        let declared = match field {
+            StartField::Request => None,
+            StartField::Input(name) => self
+                .start_declared_inputs(workflow)
+                .iter()
+                .find(|inp| &inp.name == name),
+        };
+        match declared {
+            Some(input) => input.held(text),
+            None => Some(text.trim()).filter(|trimmed| !trimmed.is_empty()),
         }
-        if !report.inputs.is_empty() {
-            for inp in &report.inputs {
-                if !inp.is_request {
-                    if let Some(def) = &inp.default {
-                        if !self.start_run_inputs.contains_key(&inp.name) {
-                            self.start_run_inputs.insert(inp.name.clone(), def.clone());
-                        }
-                    }
+    }
+
+    /// The person types into `field` of `workflow`: the draft keeps the text as it stands,
+    /// spaces and all, until the person leaves the field. Nothing while a start is in flight.
+    pub fn type_start_text(&mut self, workflow: &str, field: &StartField, text: String) {
+        if self.start_in_flight() {
+            return;
+        }
+        let draft = self.start_draft_mut();
+        match field {
+            StartField::Request => draft.request = text,
+            StartField::Input(name) => {
+                draft
+                    .inputs
+                    .entry(workflow.to_string())
+                    .or_default()
+                    .insert(name.clone(), text);
+            }
+        }
+    }
+
+    /// The person leaves `field` of `workflow`: the draft keeps what the form holds for its
+    /// text, so a text empty after trimming, or equal to the input's default, holds nothing
+    /// and the field shows its default again. Nothing while a start is in flight.
+    pub fn leave_start_field(&mut self, workflow: &str, field: &StartField) {
+        if self.start_in_flight() {
+            return;
+        }
+        let draft = self.start_draft();
+        let text = match field {
+            StartField::Request => Some(draft.request.as_str()),
+            StartField::Input(name) => draft
+                .inputs
+                .get(workflow)
+                .and_then(|texts| texts.get(name))
+                .map(String::as_str),
+        };
+        let Some(text) = text else {
+            return;
+        };
+        let held = self
+            .start_held_text(workflow, field, text)
+            .map(str::to_string);
+        let draft = self.start_draft_mut();
+        match field {
+            StartField::Request => draft.request = held.unwrap_or_default(),
+            StartField::Input(name) => {
+                let texts = draft.inputs.entry(workflow.to_string()).or_default();
+                match held {
+                    Some(held) => texts.insert(name.clone(), held),
+                    None => texts.remove(name),
+                };
+                if texts.is_empty() {
+                    draft.inputs.remove(workflow);
                 }
             }
         }
-        self.start_preflight = Some(report);
     }
 
-    /// Returns the effective string value for one custom workflow input, falling back to its
-    /// declared default when no user override is stored.
-    #[must_use]
-    pub fn effective_start_input_value<'a>(
-        &'a self,
-        inp: &'a WorkflowInputView,
-    ) -> Option<&'a str> {
-        self.start_run_inputs
-            .get(&inp.name)
-            .map(String::as_str)
-            .or(inp.default.as_deref())
-    }
-
-    /// Validates all declared inputs on the active workflow's preflight report using
-    /// [`WorkflowInputView::check_form_value`].
-    #[must_use]
-    pub fn start_run_input_errors(&self) -> Vec<(String, InputCheckError)> {
-        let active_wf = self.effective_start_workflow();
-        let Some(report) = self
-            .start_preflight
-            .as_ref()
-            .filter(|p| p.workflow == active_wf)
-        else {
-            return Vec::new();
-        };
-        let mut errs = Vec::new();
-        for inp in &report.inputs {
-            let raw = if inp.is_request {
-                Some(self.start_run_request.as_str())
-            } else {
-                self.effective_start_input_value(inp)
-            };
-            if let Err(err) = inp.check_form_value(raw) {
-                errs.push((inp.name.clone(), err));
-            }
+    /// The person leaves every field of the form at once: each text the draft keeps for the
+    /// workflow the form shows becomes what the form holds for it. Not the blur of one field,
+    /// which reaches the daemon the window is on when it lands, so a field left by switching
+    /// daemon gets its blur on the daemon switched to.
+    pub fn leave_start_fields(&mut self) {
+        let workflow = self.effective_start_workflow();
+        let inputs: Vec<String> = self
+            .start_draft()
+            .inputs
+            .get(&workflow)
+            .map(|texts| texts.keys().cloned().collect())
+            .unwrap_or_default();
+        self.leave_start_field(&workflow, &StartField::Request);
+        for input in inputs {
+            self.leave_start_field(&workflow, &StartField::Input(input));
         }
-        errs
+    }
+
+    /// The person picks `value` of the choice `input`: typing it and leaving the field at once.
+    pub fn choose_start_value(&mut self, workflow: &str, input: &str, value: String) {
+        let field = StartField::Input(input.to_string());
+        self.type_start_text(workflow, &field, value);
+        self.leave_start_field(workflow, &field);
+    }
+
+    /// A run of `workflow` started on `daemon`: the request and the inputs of that workflow on
+    /// that daemon are cleared, wherever the person is now; every other draft stays.
+    pub fn clear_started_start_draft(&mut self, daemon: &str, workflow: &str) {
+        if let Some(draft) = self.start_drafts.get_mut(daemon) {
+            draft.request.clear();
+            draft.inputs.remove(workflow);
+        }
+    }
+
+    /// What the form sends for `workflow`, the same in `run.preflight` and `run.start`: the
+    /// request text and each input text, as the form holds them once their fields are left,
+    /// so an edit still being typed reads as leaving its field holds it. An untouched default,
+    /// or a text equal to it, is never in it: the engine applies the default as the workflow
+    /// wrote it.
+    #[must_use]
+    pub fn start_run_request_for(&self, workflow: &str) -> RunRequest {
+        let draft = self.start_draft();
+        RunRequest {
+            workflow: workflow.to_string(),
+            request: self
+                .start_held_text(workflow, &StartField::Request, &draft.request)
+                .map(str::to_string),
+            inputs: draft
+                .inputs
+                .get(workflow)
+                .into_iter()
+                .flatten()
+                .filter_map(|(name, text)| {
+                    let field = StartField::Input(name.clone());
+                    let held = self.start_held_text(workflow, &field, text)?;
+                    Some((name.clone(), held.to_string()))
+                })
+                .collect(),
+            ..RunRequest::default()
+        }
+    }
+
+    /// The report the form paints: its last one, while no `run.preflight` is in flight, for the
+    /// workflow the form shows.
+    #[must_use]
+    pub fn start_settled_report(&self) -> Option<&PreflightReport> {
+        let workflow = self.effective_start_workflow();
+        self.start_preflight
+            .as_ref()
+            .filter(|report| !self.start_run_preflight_loading && report.workflow == workflow)
+    }
+
+    /// The field `issue` names, when it is an input issue for a field of the form: the request
+    /// text for a request-bound input.
+    #[must_use]
+    pub fn start_issue_field(&self, workflow: &str, issue: &PreflightIssue) -> Option<StartField> {
+        let (PreflightIssueKind::InputMissing { input }
+        | PreflightIssueKind::InputInvalid { input, .. }) = &issue.kind
+        else {
+            return None;
+        };
+        let declared = self
+            .start_declared_inputs(workflow)
+            .iter()
+            .find(|inp| &inp.name == input);
+        match declared {
+            Some(inp) if inp.is_request => Some(StartField::Request),
+            Some(_) => Some(StartField::Input(input.clone())),
+            None => (input == "request").then_some(StartField::Request),
+        }
+    }
+
+    /// Whether Start is offered: the form may start a run, nothing is in flight, and the last
+    /// report, which answers what the form holds now, has no issue.
+    #[must_use]
+    pub fn start_offered(&self) -> bool {
+        let workflow = self.effective_start_workflow();
+        self.can_start_run()
+            && !workflow.is_empty()
+            && !self.start_in_flight()
+            && self.start_settled_report().is_some_and(PreflightReport::ok)
+            && self.start_run_asked.as_ref() == Some(&self.start_run_request_for(&workflow))
+    }
+
+    /// Takes `report` as the form's report, a preflight's or a refused start's, so each issue
+    /// paints where it belongs. Returns whether the report asks for the project's
+    /// initialization preview, which an Admin sees beside the issue.
+    pub fn take_start_report(&mut self, report: PreflightReport) -> bool {
+        let needs_init = report.issues.iter().any(|issue| {
+            matches!(issue.kind, PreflightIssueKind::ProjectNotInitialized)
+                || matches!(issue.remediation, Some(RemediationAction::InitProject))
+        });
+        if report.ok() {
+            self.start_run_error = None;
+        }
+        self.start_preflight = Some(report);
+        needs_init && self.is_admin() && self.init_preview.is_none()
+    }
+
+    /// Asks the window to move the focus to the first field an issue of the form's report
+    /// names, as a refused start does.
+    pub fn focus_first_start_issue(&mut self) {
+        let workflow = self.effective_start_workflow();
+        let field = self.start_preflight.as_ref().and_then(|report| {
+            report
+                .issues
+                .iter()
+                .find_map(|issue| self.start_issue_field(&workflow, issue))
+        });
+        if let Some(field) = field {
+            let count = self.start_run_focus.as_ref().map_or(0, |(count, _)| *count);
+            self.start_run_focus = Some((count.wrapping_add(1), field));
+        }
     }
 
     /// Returns any pending advisory `ConfigYaml` migration items targeting `scope`.
@@ -1698,18 +1941,9 @@ impl DesktopStore {
         self.migration_plan = plan;
     }
 
-    /// Clears synthetic maintenance-mode preflight blockers and `migration_required`
-    /// start errors once the daemon returns to Ready mode so open background `Start Run`
-    /// tabs re-validate cleanly instead of displaying stale maintenance prompts.
+    /// Clears a `migration_required` start error once the daemon returns to Ready mode, so an
+    /// open background `Start Run` tab asks again instead of showing a stale maintenance prompt.
     pub fn clear_stale_maintenance_start_state(&mut self) {
-        if self.start_preflight.as_ref().is_some_and(|report| {
-            report
-                .issues
-                .iter()
-                .any(|issue| matches!(issue.kind, PreflightIssueKind::MaintenanceRequired))
-        }) {
-            self.start_preflight = None;
-        }
         if self
             .start_run_error
             .as_ref()
@@ -2990,13 +3224,8 @@ impl DesktopStore {
         self.migration_plan = None;
         self.migration_plan_error = None;
         self.start_preflight = None;
-        self.start_run_workflow.clear();
-        self.start_run_request.clear();
-        self.start_run_inputs.clear();
-        self.start_run_inputs_workflow.clear();
-        self.start_run_optional_inputs_expanded = false;
+        self.start_run_asked = None;
         self.start_run_preflight_loading = false;
-        self.start_run_submitting = false;
         self.start_run_error = None;
         self.init_preview = None;
         self.init_preview_loading = false;

@@ -1,5 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { RouterProvider } from "@tanstack/react-router";
+import { StartDraftsProvider } from "./features/work/startRunForm";
 import { ActiveProjectProvider } from "./lib/project";
 import { ThemeProvider } from "./lib/theme";
 import { isUnauthenticatedError } from "./protocol/client";
@@ -21,9 +22,11 @@ export function App() {
     <QueryClientProvider client={queryClient}>
       <ThemeProvider>
         <ActiveProjectProvider>
-          <RealtimeProvider>
-            <RouterProvider router={router} />
-          </RealtimeProvider>
+          <StartDraftsProvider>
+            <RealtimeProvider>
+              <RouterProvider router={router} />
+            </RealtimeProvider>
+          </StartDraftsProvider>
         </ActiveProjectProvider>
       </ThemeProvider>
     </QueryClientProvider>

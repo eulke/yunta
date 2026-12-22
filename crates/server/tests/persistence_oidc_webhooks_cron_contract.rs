@@ -43,7 +43,7 @@ use yunta_domain::id::{OptionId, RunId, Timestamp};
 use yunta_domain::policy::{NetworkCeiling, OrgPolicy};
 use yunta_engine::engine::{verify_sqlite_database_file, Engine};
 use yunta_forge::port::InMemoryForge;
-use yunta_protocol::error::ErrorCode;
+use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
     AckResult, AuditExportPage, AuditExportParams, DecisionResolveParams, DecisionResolveResult,
     EventsAckParams, EventsSincePage, EventsSinceParams, PackParams, PolicySaveParams,
@@ -52,7 +52,7 @@ use yunta_protocol::methods::{
     TokenPurpose, TokenView, WebhookEntry, WebhookSetParams,
 };
 use yunta_protocol::rpc::{RpcId, RpcRequest};
-use yunta_protocol::views::{DaemonStatusView, Page, RunView};
+use yunta_protocol::views::{DaemonStatusView, Page, PreflightReport, RunView};
 use yunta_server::auth::AuthContext;
 use yunta_server::dispatch::Dispatcher;
 use yunta_server::http::RemoteServer;
@@ -123,6 +123,12 @@ nodes:
 const CONFIG_YAML: &str = r#"commands:
   build: "true"
 "#;
+
+/// Whether a refused `run.start` carries a launch report with an issue under `rule`.
+fn refused_by(err: &ProtocolError, rule: &str) -> bool {
+    PreflightReport::of_refusal(err)
+        .is_some_and(|report| report.issues.iter().any(|issue| issue.kind.rule() == rule))
+}
 
 fn init_git_repo(dir: &Path) {
     for args in [
@@ -648,7 +654,10 @@ nodes:
         }),
     )
     .await;
-    assert_eq!(guard_err.rule.as_deref(), Some("policy_guards_required"));
+    assert!(
+        refused_by(&guard_err, "policy_guards_required"),
+        "{guard_err:?}"
+    );
 
     // Add `lint` to both `commands:` and `guards:` so subsequent checks proceed past `guards.required`.
     std::fs::write(
@@ -676,7 +685,10 @@ nodes:
         }),
     )
     .await;
-    assert_eq!(net_err.rule.as_deref(), Some("policy_network_ceiling"));
+    assert!(
+        refused_by(&net_err, "policy_network_ceiling"),
+        "{net_err:?}"
+    );
 
     // 5. `network.hosts.deny` rejects `evil.example.com`.
     let host_err = rpc_err(
@@ -697,7 +709,10 @@ nodes:
         }),
     )
     .await;
-    assert_eq!(host_err.rule.as_deref(), Some("policy_network_host_denied"));
+    assert!(
+        refused_by(&host_err, "policy_network_host_denied"),
+        "{host_err:?}"
+    );
 
     // 6. `ask.floor` strips pre-given `--gate approve=go` so gate still pauses for human approval.
     let mut pre_gates = BTreeMap::new();
@@ -786,7 +801,10 @@ nodes:
         }),
     )
     .await;
-    assert_eq!(ext_err.rule.as_deref(), Some("policy_sandbox_external"));
+    assert!(
+        refused_by(&ext_err, "policy_sandbox_external"),
+        "{ext_err:?}"
+    );
 }
 
 #[tokio::test]
@@ -2478,7 +2496,10 @@ limits:
     )
     .await;
     assert_eq!(host_err.code, ErrorCode::Refused);
-    assert_eq!(host_err.rule.as_deref(), Some("policy_network_host_denied"));
+    assert!(
+        refused_by(&host_err, "policy_network_host_denied"),
+        "{host_err:?}"
+    );
 
     // 4. Project-scoped token (`proj-acme`) records its spend project durably in `run_starters`,
     //    enforces `run.grant` against `max_tokens_per_run`, and isolates spend buckets per project.
@@ -2568,7 +2589,10 @@ limits:
         }),
     )
     .await;
-    assert_eq!(acme_start_err.rule.as_deref(), Some("policy_spend_ceiling"));
+    assert!(
+        refused_by(&acme_start_err, "policy_spend_ceiling"),
+        "{acme_start_err:?}"
+    );
 
     let acme_resume_err = rpc_err(
         &disp,

@@ -2,6 +2,7 @@
 //! confined execution, forge sync, workflows, and packs.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -60,7 +61,7 @@ use yunta_protocol::views::{
     DecisionView, GrantProposalView, ModelDiscoverySource, PreflightIssue, PreflightIssueKind,
     PreflightReport, ProjectInitView, ProviderGatewayStatusView, ProviderModelCatalogView,
     ProviderStatusView, RemediationAction, RunView, RunnerChangeView, StatsView, VerifyReport,
-    VoiceMessage, WorkflowInputKind, WorkflowInputView,
+    VoiceMessage, WorkflowInputView,
 };
 use yunta_providers::declaration::ProviderDeclaration;
 use yunta_providers::discovery::{
@@ -827,6 +828,33 @@ const RETENTION_DAY_MS: i64 = 24 * 60 * 60 * 1_000;
 /// so external `run.start` callers cannot hijack or collide with internal admissions.
 pub const INTERNAL_IDEMPOTENCY_PREFIX: &str = "__yunta_internal:";
 
+/// Refuses a request that names what only internal runs may: the merge-repair input or an
+/// idempotency key under [`INTERNAL_IDEMPOTENCY_PREFIX`]. A caller's start is refused by it
+/// before its idempotency key is looked up, so a request never gets an internal run back.
+fn refuse_reserved_names(req: &RunRequest) -> Result<(), ProtocolError> {
+    if req.inputs.contains_key("merge-repair-item-id")
+        || req.inputs.contains_key("merge_repair_item_id")
+    {
+        return Err(ProtocolError::invalid(
+            "reserved_input",
+            "input `merge-repair-item-id` is reserved for internal merge-queue repair runs",
+        ));
+    }
+    if req
+        .idempotency_key
+        .as_deref()
+        .is_some_and(|k| k.starts_with(INTERNAL_IDEMPOTENCY_PREFIX))
+    {
+        return Err(ProtocolError::invalid(
+            "reserved_idempotency_key",
+            format!(
+                "idempotency keys starting with `{INTERNAL_IDEMPOTENCY_PREFIX}` are reserved for internal runs"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Lease duration in milliseconds for serializing concurrent merge queue reconcile ticks across pods.
 const MERGE_QUEUE_RECONCILE_LOCK_MS: i64 = 60_000;
 
@@ -1512,7 +1540,28 @@ pub enum PruneRunOwner {
     OrphanedStoreOnly,
 }
 
-type RunDrivers = Arc<Mutex<BTreeMap<RunId, std::sync::Weak<tokio::sync::Mutex<()>>>>>;
+/// One async lock per key, held while one actor works on that key and dropped from the map
+/// once nobody holds or waits for it.
+type KeyedTurns<K> = Arc<Mutex<BTreeMap<K, std::sync::Weak<tokio::sync::Mutex<()>>>>>;
+
+/// Who drives each run: one drive at a time folds and advances a run's log.
+type RunDrivers = KeyedTurns<RunId>;
+
+/// Who starts under each idempotency key, by its scope and the key: one start of a key at a
+/// time checks and writes its run.
+type StartTurns = KeyedTurns<(String, String)>;
+
+/// The lock of `key` in `turns`, made when no one holds or waits for one.
+fn turn_for<K: Ord + Clone>(turns: &KeyedTurns<K>, key: &K) -> Arc<tokio::sync::Mutex<()>> {
+    let mut turns = turns.lock().unwrap_or_else(|e| e.into_inner());
+    turns.retain(|_, lock| lock.strong_count() > 0);
+    let slot = turns.entry(key.clone()).or_default();
+    slot.upgrade().unwrap_or_else(|| {
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        *slot = Arc::downgrade(&lock);
+        lock
+    })
+}
 
 type ActiveLeaseMap = Arc<Mutex<BTreeMap<(RunId, LeaseId), (TreeLease, bool)>>>;
 
@@ -1556,6 +1605,7 @@ pub struct Engine {
     clock: Clock,
     id_counter: Arc<Mutex<u128>>,
     idempotency: Arc<Mutex<BTreeMap<(String, String), RunId>>>,
+    start_turns: StartTurns,
     requests: Arc<Mutex<BTreeMap<RunId, String>>>,
     run_workflows: Arc<Mutex<BTreeMap<RunId, (u64, CheckedWorkflow)>>>,
     run_workflow_paths: Arc<Mutex<BTreeMap<RunId, PathBuf>>>,
@@ -1753,6 +1803,7 @@ impl Engine {
             clock,
             id_counter: Arc::new(Mutex::new(id_seed)),
             idempotency: Arc::new(Mutex::new(BTreeMap::new())),
+            start_turns: Arc::default(),
             requests: Arc::new(Mutex::new(BTreeMap::new())),
             run_workflows: Arc::new(Mutex::new(BTreeMap::new())),
             run_workflow_paths: Arc::new(Mutex::new(BTreeMap::new())),
@@ -1858,6 +1909,7 @@ impl Engine {
             clock: Arc::clone(&self.clock),
             id_counter: Arc::clone(&self.id_counter),
             idempotency: Arc::clone(&self.idempotency),
+            start_turns: Arc::clone(&self.start_turns),
             requests: Arc::clone(&self.requests),
             run_workflows: Arc::clone(&self.run_workflows),
             run_workflow_paths: Arc::clone(&self.run_workflow_paths),
@@ -4931,18 +4983,8 @@ impl Engine {
         if let Some(org) = effective_policy.as_ref() {
             apply_policy_to_config(&mut cfg, org);
         }
-        {
-            let reachable = collect_reachable_workflows_for_gateways(
-                &wf,
-                &cfg,
-                &self.workflows,
-                allow_person,
-                &BTreeMap::new(),
-            )?;
-            let referenced = collect_referenced_runners_for_workflows(&reachable, &cfg);
-            yunta_domain::config::validate_effective_config_gateways(&cfg, Some(&referenced))
-                .map_err(gateway_issue_to_protocol_error)?;
-        }
+        validate_start_gateways(&wf, &cfg, &self.workflows, allow_person, &BTreeMap::new())
+            .map_err(gateway_issue_to_protocol_error)?;
         if let Some(org) = effective_policy.as_ref() {
             self.enforce_workflow_pack_policy(
                 Some(&wf_path),
@@ -6232,8 +6274,7 @@ impl Engine {
         self.preflight_for_caller_with_mode(req, PreflightMode::Launch, allow_person, !allow_person)
     }
 
-    /// Validates `req` in [`PreflightMode::Launch`] with explicit remote-redaction context,
-    /// returning both structured [`PreflightIssue`] entries and human-readable `errors` lines.
+    /// Validates `req` in [`PreflightMode::Launch`] with explicit remote-redaction context.
     pub fn preflight_for_caller(
         &self,
         req: &RunRequest,
@@ -6243,9 +6284,8 @@ impl Engine {
         self.preflight_for_caller_with_mode(req, PreflightMode::Launch, allow_person, is_remote)
     }
 
-    /// Validates `req` in `mode` with explicit remote-redaction context, returning both structured
-    /// [`PreflightIssue`] entries, declared [`WorkflowInputView`] metadata, and human-readable
-    /// `errors` lines.
+    /// Validates `req` in `mode` with explicit remote-redaction context: one [`PreflightIssue`]
+    /// per blocker and the declared [`WorkflowInputView`]s.
     pub fn preflight_for_caller_with_mode(
         &self,
         req: &RunRequest,
@@ -6253,32 +6293,31 @@ impl Engine {
         allow_person: bool,
         is_remote: bool,
     ) -> Result<PreflightReport, ProtocolError> {
-        self.preflight_report(req, mode, allow_person, is_remote)
+        self.preflight_report(req, mode, allow_person, is_remote, None)
             .map(|(report, _)| report)
     }
 
-    /// [`Self::preflight_for_caller_with_mode`], then the gateway step: each declared loopback
-    /// gateway a session of the run would dial is dialed, and a gateway URL a host source prints
-    /// is read and checked, as a launch reads and checks it. Skipped while the configuration
-    /// itself does not load, which the report says already.
+    /// [`Self::preflight_for_caller_with_mode`] for a start in the spend project `project_key`,
+    /// then the gateway step: each declared loopback gateway a session of the run would dial is
+    /// dialed, and a gateway URL a host source prints is read and checked, as a launch reads and
+    /// checks it. Skipped while the configuration itself does not load, which the report says
+    /// already.
     pub async fn preflight_dialing_gateways(
         &self,
         req: &RunRequest,
         mode: PreflightMode,
         allow_person: bool,
         is_remote: bool,
-    ) -> Result<PreflightReport, ProtocolError> {
-        let (mut report, launches) = self.preflight_report(req, mode, allow_person, is_remote)?;
-        let config_blocked = report.issues.iter().any(|issue| {
-            matches!(
-                issue.kind,
-                PreflightIssueKind::ConfigInvalid { .. }
-                    | PreflightIssueKind::ProjectNotInitialized
-            )
-        });
-        if config_blocked {
-            return Ok(report);
-        }
+        project_key: Option<&str>,
+    ) -> Result<CheckedPreflight, ProtocolError> {
+        let (mut report, launches) =
+            self.preflight_report(req, mode, allow_person, is_remote, project_key)?;
+        let Some(launches) = launches else {
+            return Ok(CheckedPreflight {
+                report,
+                config: None,
+            });
+        };
         let check = crate::launch_check::LaunchCheck::new(self, &launches.config, is_remote);
         for (provider, loads) in &launches.launches {
             let found = match check.unreachable_gateway(provider, *loads).await {
@@ -6293,31 +6332,36 @@ impl Engine {
             };
             for issue in found {
                 if !report.issues.contains(&issue) {
-                    report.errors.push(preflight_error_line(&issue));
                     report.issues.push(issue);
-                    report.ok = false;
                 }
             }
         }
-        Ok(report)
+        Ok(CheckedPreflight {
+            report,
+            config: Some(launches.layered),
+        })
     }
 
-    /// The preflight report and the sessions it checked, under the configuration it checked them
-    /// with.
+    /// The preflight report for a start in the spend project `project_key` (`None` for the
+    /// default one) and the sessions it checked, under the configuration it checked them with:
+    /// `None` while a configuration layer does not load or the project is not initialized,
+    /// which the report says.
     fn preflight_report(
         &self,
         req: &RunRequest,
         mode: PreflightMode,
         allow_person: bool,
         is_remote: bool,
-    ) -> Result<(PreflightReport, PreflightLaunches), ProtocolError> {
-        let mut errors = Vec::new();
+        project_key: Option<&str>,
+    ) -> Result<(PreflightReport, Option<PreflightLaunches>), ProtocolError> {
         let mut warnings = Vec::new();
         let mut issues = Vec::new();
         let mut declared_inputs = Vec::new();
+        let mut reported: Vec<LaunchIssue> = Vec::new();
 
         let cfg_report = self.load_config_report_scoped(allow_person);
         let project_initialized = cfg_report.is_project_initialized();
+        let config_loads = project_initialized && cfg_report.invalid_layers().is_empty();
         if let ConfigLayerLoadState::Loaded { starter_pins, .. } = &cfg_report.project {
             if !starter_pins.is_empty() {
                 warnings.push(starter_pin_warning(&starter_pins.join(", ")));
@@ -6341,7 +6385,6 @@ impl Engine {
                         )
                     }
                 });
-                errors.push(format!("[config_invalid] {msg}: {fix}"));
                 let remediation = (!is_remote || sanitized.scope == "project").then(|| {
                     RemediationAction::EditConfig {
                         scope: sanitized.scope.clone(),
@@ -6365,7 +6408,6 @@ impl Engine {
             let msg = "repository is not initialized (missing `.yunta/config.yaml` and no configured runners)".to_string();
             let fix = "run `yunta init` to configure runners and commands for this repository"
                 .to_string();
-            errors.push(format!("[project_not_initialized] {msg}: {fix}"));
             issues.push(PreflightIssue {
                 kind: PreflightIssueKind::ProjectNotInitialized,
                 message: msg,
@@ -6383,31 +6425,67 @@ impl Engine {
             (*cfg_report.effective).clone()
         };
 
+        if let Err(reserved) = refuse_reserved_names(req) {
+            issues.push(PreflightIssue {
+                kind: PreflightIssueKind::OverrideInvalid {
+                    rule: reserved.rule.unwrap_or_default(),
+                },
+                message: reserved.fix,
+                fix: "leave that input or idempotency key out of the request".to_string(),
+                remediation: None,
+            });
+        }
+
+        // A project file that rebinds a trusted gateway refuses every start, one whose run
+        // starts no session included, in the words each launch is refused with.
+        for violation in cfg
+            .host
+            .gateway_violations
+            .iter()
+            .filter(|v| v.project_scoped)
+        {
+            let issue = LaunchIssue::from(ProviderIssue::ProjectBypassesGateway {
+                provider: violation.provider.to_string(),
+            });
+            if !reported.contains(&issue) {
+                issues.push(launch_preflight_issue(
+                    &violation.provider,
+                    &issue,
+                    is_remote,
+                ));
+                reported.push(issue);
+            }
+        }
+
         let mut launches: Vec<(
             yunta_domain::id::ProviderId,
             yunta_domain::config::LoadsPolicy,
         )> = Vec::new();
-        match self
-            .workflows
-            .get_with_path_scoped(&req.workflow, None, allow_person)
-        {
-            Ok((_src_view, mut wf, wf_path)) => {
-                declared_inputs = wf
-                    .inputs
-                    .iter()
-                    .map(|(name, decl)| WorkflowInputView {
-                        name: name.as_str().to_string(),
-                        kind: WorkflowInputKind::from(decl.kind),
-                        required: decl.required,
-                        default: decl.default.clone(),
-                        description: decl.description.clone(),
-                        values: decl.values.clone(),
-                        is_request: name.as_str() == "request" || decl.request == Some(true),
-                    })
-                    .collect();
+        // A run records its workflow by a workflow name, which a name the store finds may not
+        // be: `Ship` finds `ship.yaml` on a file system that ignores case.
+        let lookup = WorkflowName::parse(&req.workflow).map(|_| {
+            self.workflows
+                .get_with_path_scoped(&req.workflow, None, allow_person)
+        });
+        match lookup {
+            Err(not_a_name) => {
+                issues.push(PreflightIssue {
+                    kind: PreflightIssueKind::WorkflowNotFound {
+                        workflow: req.workflow.clone(),
+                    },
+                    message: format!("`{}` is not a workflow name: {not_a_name}", req.workflow),
+                    fix: "name the workflow in lowercase kebab-case, as `ship` or `publisher/ship`, as its file is named"
+                        .to_string(),
+                    remediation: Some(RemediationAction::InspectWorkflow {
+                        workflow: req.workflow.clone(),
+                    }),
+                });
+            }
+            Ok(Ok((_src_view, mut wf, wf_path))) => {
+                declared_inputs = WorkflowInputView::declared(&wf);
 
                 let mut preflight_gates = req.gates.clone();
-                if let Err(err) =
+                let overrides_apply =
                     apply_run_request_overrides(&mut wf, &mut preflight_gates, req, &cfg).and_then(
                         |()| {
                             validate_hierarchical_runner_overrides(
@@ -6418,13 +6496,15 @@ impl Engine {
                                 cfg.run.limits.call_depth,
                             )
                         },
-                    )
-                {
-                    let rule = err.rule.unwrap_or_else(|| "invalid_override".to_string());
-                    errors.push(format!("[{rule}] {}", err.fix));
+                    );
+                if let Err(err) = &overrides_apply {
+                    let rule = err
+                        .rule
+                        .clone()
+                        .unwrap_or_else(|| "invalid_override".to_string());
                     issues.push(PreflightIssue {
-                        kind: PreflightIssueKind::WorkflowInvalid { rule },
-                        message: err.fix,
+                        kind: PreflightIssueKind::OverrideInvalid { rule },
+                        message: err.fix.clone(),
                         fix: "check the workflow gates, options, overrides and configured runners"
                             .to_string(),
                         remediation: Some(RemediationAction::InspectWorkflow {
@@ -6438,42 +6518,33 @@ impl Engine {
                     let key = fault.key;
                     match fault.kind {
                         InputValidationFaultKind::InvalidDefault { expected } => {
-                            let rule = "invalid_input";
-                            let message =
-                                format!("workflow default for input `{key}` expects {expected}");
-                            let fix = format!(
-                                "fix the default value for input `{key}` in the workflow YAML"
-                            );
-                            errors.push(format!("[{rule}] {message}"));
                             issues.push(PreflightIssue {
                                 kind: PreflightIssueKind::WorkflowInvalid {
-                                    rule: rule.to_string(),
+                                    rule: "invalid_input".to_string(),
                                 },
-                                message,
-                                fix,
+                                message: format!(
+                                    "workflow default for input `{key}` expects {expected}"
+                                ),
+                                fix: format!(
+                                    "fix the default value for input `{key}` in the workflow YAML"
+                                ),
                                 remediation: Some(RemediationAction::InspectWorkflow {
                                     workflow: req.workflow.clone(),
                                 }),
                             });
                         }
                         InputValidationFaultKind::InvalidSupplied { expected } => {
-                            let rule = "invalid_input";
-                            let message = format!("input `{key}` expects {expected}");
-                            let fix = format!("provide a valid value for input `{key}`");
-                            errors.push(format!("[{rule}] {message}"));
                             issues.push(PreflightIssue {
+                                message: format!("input `{key}` expects {expected}"),
+                                fix: format!("provide a valid value for input `{key}`"),
                                 kind: PreflightIssueKind::InputInvalid {
                                     input: key,
-                                    rule: rule.to_string(),
+                                    expected: expected.to_string(),
                                 },
-                                message,
-                                fix,
                                 remediation: None,
                             });
                         }
                         InputValidationFaultKind::MissingRequired { is_request } => {
-                            let rule = "missing_required_input";
-                            let message = format!("workflow requires input `{key}`");
                             let fix = if is_request {
                                 format!(
                                     "provide a request or supply input `{key}` before starting the run"
@@ -6481,14 +6552,10 @@ impl Engine {
                             } else {
                                 format!("supply input `{key}` before starting the run")
                             };
-                            errors.push(format!("[{rule}] {message}"));
                             issues.push(PreflightIssue {
-                                kind: PreflightIssueKind::InputInvalid {
-                                    input: key,
-                                    rule: rule.to_string(),
-                                },
-                                message,
+                                message: format!("workflow requires input `{key}`"),
                                 fix,
+                                kind: PreflightIssueKind::InputMissing { input: key },
                                 remediation: None,
                             });
                         }
@@ -6578,25 +6645,33 @@ impl Engine {
                             _ => false,
                         }))
                 {
-                    errors.push(
-                        "Strict weighted token limits require an enforceable provider ceiling"
+                    // Every session of the run fails with these words, so none may start.
+                    issues.push(PreflightIssue {
+                        kind: PreflightIssueKind::ConfigInvalid {
+                            scope: "effective".to_string(),
+                            path: "limits.strict_token_budget".to_string(),
+                            line: None,
+                            column: None,
+                        },
+                        message:
+                            "Strict weighted token limits require an enforceable provider ceiling"
+                                .to_string(),
+                        fix: "turn off `limits.strict_token_budget` or remove every weighted token limit; no provider enforces a hard token ceiling"
                             .to_string(),
-                    );
+                        remediation: None,
+                    });
                 }
                 // What stops each session the run would start, from the launch value a session
                 // builds: the same issues a launch started anyway is refused with, the trust
                 // store's among them. `--runner` overrides are applied to the workflows already.
                 launches = crate::launch_check::workflow_launches(&reachable_wfs, &cfg);
                 let check = crate::launch_check::LaunchCheck::new(self, &cfg, is_remote);
-                let mut reported: Vec<LaunchIssue> = Vec::new();
                 for (provider, loads) in &launches {
                     for issue in check.issues(provider, *loads) {
                         if reported.contains(&issue) {
                             continue;
                         }
-                        let preflight_issue = launch_preflight_issue(provider, &issue, is_remote);
-                        errors.push(preflight_error_line(&preflight_issue));
-                        issues.push(preflight_issue);
+                        issues.push(launch_preflight_issue(provider, &issue, is_remote));
                         reported.push(issue);
                     }
                 }
@@ -6606,9 +6681,7 @@ impl Engine {
                     .trust_store_issue()
                     .filter(|issue| !reported.contains(issue))
                 {
-                    let preflight_issue = trust_store_preflight_issue(&issue, is_remote);
-                    errors.push(preflight_error_line(&preflight_issue));
-                    issues.push(preflight_issue);
+                    issues.push(trust_store_preflight_issue(&issue, is_remote));
                     reported.push(issue);
                 }
                 if let Some(pol) = active_policy.as_ref() {
@@ -6644,13 +6717,15 @@ impl Engine {
                         });
                     if let Err(err) = pol_res {
                         let rule = err.rule.unwrap_or_else(|| "policy".to_string());
-                        // A launch the policy refuses is one of its provider's issues, reported
-                        // above with the issue's own words.
-                        if !reported.iter().any(|issue| issue.code() == rule) {
-                            errors.push(format!("[{rule}] {}", err.fix));
+                        // A launch the policy refuses is reported above as the policy's refusal
+                        // in the launch issue's own words.
+                        let already_reported = issues.iter().any(|issue| {
+                            matches!(&issue.kind, PreflightIssueKind::PolicyDenied { rule: said } if said == &rule)
+                        });
+                        if !already_reported {
                             issues.push(PreflightIssue {
                                 kind: PreflightIssueKind::PolicyDenied { rule },
-                                message: err.fix.clone(),
+                                message: err.fix,
                                 fix: "update runner/provider configuration or contact an organization administrator"
                                     .to_string(),
                                 remediation: None,
@@ -6728,7 +6803,6 @@ impl Engine {
                         "run `yunta init` to generate starter runners in `.yunta/config.yaml`"
                             .to_string()
                     };
-                    errors.push(format!("[missing_runners] {msg}: {fix}"));
                     let remediation = Some(if project_initialized {
                         RemediationAction::EditConfig {
                             scope: "project".to_string(),
@@ -6762,7 +6836,6 @@ impl Engine {
                         "run `yunta init` to generate starter commands in `.yunta/config.yaml`"
                             .to_string()
                     };
-                    errors.push(format!("[missing_commands] {msg}: {fix}"));
                     let remediation = Some(if project_initialized {
                         RemediationAction::EditConfig {
                             scope: "project".to_string(),
@@ -6777,44 +6850,83 @@ impl Engine {
                         remediation,
                     });
                 }
+                // The start's gateway check, which a start makes once the request's overrides
+                // apply. Of what it refuses, the issues above say a provider a session starts,
+                // in the launch's own code, and a runner a node names that nothing declares; what
+                // is left is a runner the request overrides with that no session starts, as with
+                // `*` on a workflow whose nodes each name their runner.
+                if let Some(refusal) = overrides_apply.ok().and_then(|()| {
+                    validate_start_gateways(&wf, &cfg, &self.workflows, allow_person, &req.runners)
+                        .err()
+                }) {
+                    let said = issues.iter().any(|issue| match &issue.kind {
+                        PreflightIssueKind::Provider { provider, .. } => {
+                            same_provider(&cfg, provider, &refusal.provider)
+                        }
+                        PreflightIssueKind::MissingRunners { runners } => {
+                            runners.contains(&refusal.provider)
+                        }
+                        _ => false,
+                    });
+                    if !said {
+                        issues.push(PreflightIssue {
+                            kind: PreflightIssueKind::OverrideInvalid {
+                                rule: refusal.rule.to_string(),
+                            },
+                            message: refusal.message,
+                            fix: refusal.fix,
+                            remediation: Some(RemediationAction::CheckProviders),
+                        });
+                    }
+                }
 
-                let mut check_ctx = self.workflows.build_check_context_for_workflow(
-                    &wf,
-                    Some(&req.workflow),
-                    Some(&wf_path),
-                    CheckProfile::Standard,
+                let level = self.adoption_level_in_force(
+                    &req.workflow,
+                    project_key,
+                    &cfg,
+                    active_policy.as_ref(),
+                )?;
+                match self.workflow_as_started(
+                    wf,
+                    &mut preflight_gates,
+                    req,
+                    &wf_path,
+                    &cfg,
+                    active_policy.as_ref(),
+                    level,
                     allow_person,
-                    cfg.run.limits.call_depth,
-                );
-                check_ctx.runner_overrides = req.runners.clone();
-                if let Err(diags) = check_workflow(wf.clone(), &cfg, &check_ctx) {
-                    for d in diags {
-                        let rule = d.rule.as_str().to_string();
-                        // Avoid duplicating MissingRunners / MissingCommands issues already emitted
-                        // above while preserving cross-layer runner effort diagnostics.
-                        let already_classified = rule == "known-names"
-                            && (d.message.starts_with("unknown runner `")
-                                || d.message.starts_with("unknown command `")
-                                || d.message.contains("unknown runner `")
-                                || d.message.contains("unknown command `"));
-                        if !already_classified {
-                            errors.push(format!("[{rule}] {}: {}", d.message, d.fix));
-                            issues.push(PreflightIssue {
-                                kind: PreflightIssueKind::WorkflowInvalid { rule },
-                                message: d.message,
-                                fix: d.fix,
-                                remediation: Some(RemediationAction::InspectWorkflow {
-                                    workflow: req.workflow.clone(),
-                                }),
-                            });
+                ) {
+                    Ok(_) => {}
+                    Err(WorkflowRefusal::Adoption(refusal)) => {
+                        issues.push(refusal.preflight_issue(&req.workflow));
+                    }
+                    Err(WorkflowRefusal::Check(diags)) => {
+                        for d in diags {
+                            let rule = d.rule.as_str().to_string();
+                            // Avoid duplicating MissingRunners / MissingCommands issues already emitted
+                            // above while preserving cross-layer runner effort diagnostics.
+                            let already_classified = rule == "known-names"
+                                && (d.message.starts_with("unknown runner `")
+                                    || d.message.starts_with("unknown command `")
+                                    || d.message.contains("unknown runner `")
+                                    || d.message.contains("unknown command `"));
+                            if !already_classified {
+                                issues.push(PreflightIssue {
+                                    kind: PreflightIssueKind::WorkflowInvalid { rule },
+                                    message: d.message,
+                                    fix: d.fix,
+                                    remediation: Some(RemediationAction::InspectWorkflow {
+                                        workflow: req.workflow.clone(),
+                                    }),
+                                });
+                            }
                         }
                     }
                 }
             }
-            Err(err) if err.code == ErrorCode::NotFound => {
+            Ok(Err(err)) if err.code == ErrorCode::NotFound => {
                 let msg = format!("workflow `{}` not found", req.workflow);
                 let fix = "run `yunta workflow list` to inspect available workflows".to_string();
-                errors.push(msg.clone());
                 issues.push(PreflightIssue {
                     kind: PreflightIssueKind::WorkflowNotFound {
                         workflow: req.workflow.clone(),
@@ -6826,11 +6938,10 @@ impl Engine {
                     }),
                 });
             }
-            Err(err) => {
+            Ok(Err(err)) => {
                 let msg = format!("workflow `{}` is invalid: {}", req.workflow, err.fix);
                 let fix =
                     "fix the workflow YAML and verify with `yunta workflow check`".to_string();
-                errors.push(msg.clone());
                 issues.push(PreflightIssue {
                     kind: PreflightIssueKind::WorkflowInvalid {
                         rule: err.rule.unwrap_or_else(|| "workflow_invalid".to_string()),
@@ -6850,7 +6961,6 @@ impl Engine {
                 let msg = format!("cannot resolve base ref: {}", e.fix);
                 let fix = "pass an existing git ref via `--base <ref>` or create an initial commit"
                     .to_string();
-                errors.push(msg.clone());
                 issues.push(PreflightIssue {
                     kind: PreflightIssueKind::BaseRefInvalid,
                     message: msg,
@@ -6868,7 +6978,6 @@ impl Engine {
             );
             let fix = "wait for an active run to pause or finish, or raise `limits.parallel_runs`"
                 .to_string();
-            errors.push(msg.clone());
             issues.push(PreflightIssue {
                 kind: PreflightIssueKind::ParallelRunsCap {
                     active: active_running,
@@ -6881,22 +6990,20 @@ impl Engine {
         }
 
         let report = PreflightReport {
-            ok: errors.is_empty() && issues.is_empty(),
+            mode,
             workflow: req.workflow.clone(),
             base_sha,
-            errors,
             warnings,
             issues,
             project_initialized,
             inputs: declared_inputs,
         };
-        Ok((
-            report,
-            PreflightLaunches {
-                config: cfg,
-                launches,
-            },
-        ))
+        let checked = config_loads.then_some(PreflightLaunches {
+            layered: cfg_report.effective,
+            config: cfg,
+            launches,
+        });
+        Ok((report, checked))
     }
 
     /// Starts a new run (idempotent on `req.idempotency_key`) and advances it until
@@ -6957,30 +7064,128 @@ impl Engine {
         actor: Actor,
         allow_person: bool,
     ) -> Result<RunView, ProtocolError> {
-        if req.inputs.contains_key("merge-repair-item-id")
-            || req.inputs.contains_key("merge_repair_item_id")
-        {
-            return Err(ProtocolError::invalid(
-                "reserved_input",
-                "input `merge-repair-item-id` is reserved for internal merge-queue repair runs",
-            ));
-        }
-        if req
-            .idempotency_key
-            .as_deref()
-            .is_some_and(|k| k.starts_with(INTERNAL_IDEMPOTENCY_PREFIX))
-        {
-            return Err(ProtocolError::invalid(
-                "reserved_idempotency_key",
-                format!(
-                    "idempotency keys starting with `{INTERNAL_IDEMPOTENCY_PREFIX}` are reserved for internal runs"
-                ),
-            ));
-        }
+        refuse_reserved_names(req)?;
         self.start_run_internal(req, project_key, actor, allow_person, None, None)
             .await
     }
 
+    /// Admits the run `req` asks for as [`Self::start_run_for_project_scoped`] does, and drives
+    /// nothing: a start a caller requests, which `launch_report` refuses when it fails. The
+    /// report is asked only once no run holds the request's idempotency key, so a used key gets
+    /// its run back whatever the report would say now.
+    pub async fn admit_run_for_project_scoped(
+        &self,
+        req: &RunRequest,
+        project_key: Option<&str>,
+        actor: Actor,
+        allow_person: bool,
+        launch_report: impl Future<Output = Result<(), ProtocolError>>,
+    ) -> Result<Admission, ProtocolError> {
+        refuse_reserved_names(req)?;
+        self.admit_run(
+            req,
+            project_key,
+            actor,
+            allow_person,
+            None,
+            None,
+            launch_report,
+        )
+        .await
+    }
+
+    /// Where an idempotency key names one run: the spend project and the canonical project root.
+    async fn idempotency_scope(&self, project_key: Option<&str>) -> String {
+        let canon_project_root = tokio::fs::canonicalize(&self.project_root)
+            .await
+            .unwrap_or_else(|_| self.project_root.clone());
+        format!(
+            "{}\0{}",
+            project_key
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("default"),
+            canon_project_root.display()
+        )
+    }
+
+    /// The adoption level a start of `workflow` in the spend project `project_key` runs under,
+    /// when the configuration `cfg` or the organization's `policy` limits it: the level the run
+    /// freezes. `None` when nothing limits it. The start and the launch preflight both ask it.
+    fn adoption_level_in_force(
+        &self,
+        workflow: &str,
+        project_key: Option<&str>,
+        cfg: &Config,
+        policy: Option<&OrgPolicy>,
+    ) -> Result<Option<AdoptionLevel>, ProtocolError> {
+        let limited = cfg.run.adoption_level.is_some()
+            || policy.is_some_and(|p| {
+                p.adoption_max_level < yunta_domain::ingestion::MAX_ADOPTION_LEVEL
+            });
+        if !limited {
+            return Ok(None);
+        }
+        let project = project_key
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default");
+        let pack = if workflow.contains('/') {
+            workflow.to_string()
+        } else {
+            format!("project/{workflow}")
+        };
+        let config_level = cfg
+            .run
+            .adoption_level
+            .unwrap_or(yunta_domain::ingestion::MAX_ADOPTION_LEVEL);
+        let status = self.adoption_status_with_config_level(
+            project.to_string(),
+            pack,
+            config_level,
+            policy,
+        )?;
+        Ok(Some(status.effective_level))
+    }
+
+    /// `wf` as a start of `req` runs it: the organization `policy`'s ask floor and the adoption
+    /// `level` in force applied to it and to its given `gates`, then checked under `cfg` with
+    /// `req`'s runner overrides. The start and the launch preflight both call it, so the report
+    /// checks the workflow the start would run.
+    #[allow(clippy::too_many_arguments)]
+    fn workflow_as_started(
+        &self,
+        mut wf: Workflow,
+        gates: &mut BTreeMap<GateId, OptionId>,
+        req: &RunRequest,
+        wf_path: &Path,
+        cfg: &Config,
+        policy: Option<&OrgPolicy>,
+        level: Option<AdoptionLevel>,
+        allow_person: bool,
+    ) -> Result<CheckedWorkflow, WorkflowRefusal> {
+        if let Some(policy) = policy {
+            enforce_ask_floor(&mut wf, gates, policy);
+        }
+        let mut check_ctx = self.workflows.build_check_context_for_workflow(
+            &wf,
+            Some(&req.workflow),
+            Some(wf_path),
+            CheckProfile::Standard,
+            allow_person,
+            cfg.run.limits.call_depth,
+        );
+        check_ctx.runner_overrides = req.runners.clone();
+        if let Some(level) = level {
+            enforce_adoption_level_on_workflow(&mut wf, gates, &cfg.run, level, &check_ctx)
+                .map_err(WorkflowRefusal::Adoption)?;
+        }
+        check_workflow(wf, cfg, &check_ctx).map_err(WorkflowRefusal::Check)
+    }
+
+    /// Starts the run `req` asks for and drives it until it finishes, stops or waits for a
+    /// decision; a run its idempotency key or reserved id already started is returned as it is,
+    /// for the start that wrote it drives it.
     async fn start_run_internal(
         &self,
         req: &RunRequest,
@@ -6990,32 +7195,77 @@ impl Engine {
         merge_repair_item_id: Option<String>,
         reserved_run_id: Option<RunId>,
     ) -> Result<RunView, ProtocolError> {
+        let admission = self
+            .admit_run(
+                req,
+                project_key,
+                actor.clone(),
+                allow_person,
+                merge_repair_item_id,
+                reserved_run_id,
+                std::future::ready(Ok(())),
+            )
+            .await?;
+        match admission {
+            Admission::Created(run_id) => {
+                self.drive_run(&run_id, actor).await?;
+                self.get_run(&run_id)
+            }
+            Admission::AlreadyStarted(run) => Ok(*run),
+        }
+    }
+
+    /// Writes the run `req` asks for after the checks this start makes itself, and drives
+    /// nothing.
+    ///
+    /// One start of an idempotency key at a time looks for the key's run, checks and writes,
+    /// so a second start of the key, however close behind, gets back the run the first wrote.
+    /// A run the key or `reserved_run_id` already started is returned before anything is
+    /// checked again: a check could refuse it now that the run itself holds a place, such as one
+    /// of `limits.parallel_runs`.
+    ///
+    /// A start a caller requests is refused first by `launch_report`, the launch preflight
+    /// report the server builds. The checks here stay for the starts no request makes
+    /// (schedules, work-item ingestion, merge-queue repair), which no report refuses: what these
+    /// checks let through, such as a provider that cannot launch, the run's first session says
+    /// in a decision.
+    #[allow(clippy::too_many_arguments)]
+    async fn admit_run(
+        &self,
+        req: &RunRequest,
+        project_key: Option<&str>,
+        actor: Actor,
+        allow_person: bool,
+        merge_repair_item_id: Option<String>,
+        reserved_run_id: Option<RunId>,
+        launch_report: impl Future<Output = Result<(), ProtocolError>>,
+    ) -> Result<Admission, ProtocolError> {
+        let key = match &req.idempotency_key {
+            Some(key) => Some((self.idempotency_scope(project_key).await, key.clone())),
+            None => None,
+        };
+        let turn = key.as_ref().map(|key| turn_for(&self.start_turns, key));
+        let _turn = match &turn {
+            Some(turn) => Some(turn.lock().await),
+            None => None,
+        };
         if let Some(ref rid) = reserved_run_id {
             if let Ok(existing) = self.get_run(rid) {
-                return Ok(existing);
+                return Ok(Admission::AlreadyStarted(Box::new(existing)));
             }
         }
-        let canon_project_root = tokio::fs::canonicalize(&self.project_root)
-            .await
-            .unwrap_or_else(|_| self.project_root.clone());
-        let idempotency_scope = format!(
-            "{}\0{}",
-            project_key
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("default"),
-            canon_project_root.display()
-        );
-        if let Some(key) = &req.idempotency_key {
-            let existing_id = self
-                .idempotency
+        let keyed = key.as_ref().and_then(|key| {
+            self.idempotency
                 .lock()
                 .ok()
-                .and_then(|map| map.get(&(idempotency_scope.clone(), key.clone())).cloned());
-            if let Some(existing_id) = existing_id {
-                return self.get_run(&existing_id);
-            }
+                .and_then(|map| map.get(key).cloned())
+        });
+        if let Some(existing) = keyed {
+            return self
+                .get_run(&existing)
+                .map(|run| Admission::AlreadyStarted(Box::new(run)));
         }
+        launch_report.await?;
 
         let StartConfig {
             report: cfg_report,
@@ -7038,19 +7288,8 @@ impl Engine {
         )?;
         let inputs =
             validate_and_resolve_workflow_inputs(&wf, &req.inputs, req.request.as_deref())?;
-        {
-            let reachable = collect_reachable_workflows_for_gateways(
-                &wf,
-                &cfg,
-                &self.workflows,
-                allow_person,
-                &req.runners,
-            )?;
-            let mut referenced = collect_referenced_runners_for_workflows(&reachable, &cfg);
-            referenced.extend(req.runners.values().cloned());
-            yunta_domain::config::validate_effective_config_gateways(&cfg, Some(&referenced))
-                .map_err(gateway_issue_to_protocol_error)?;
-        }
+        validate_start_gateways(&wf, &cfg, &self.workflows, allow_person, &req.runners)
+            .map_err(gateway_issue_to_protocol_error)?;
         if let Some(pol) = active_pol.as_ref() {
             self.enforce_packs_require_signature(Some(pol))?;
             self.enforce_workflow_pack_policy(
@@ -7077,58 +7316,21 @@ impl Engine {
                 None,
                 CeilingCheck::Refuse,
             )?;
-            enforce_ask_floor(&mut wf, &mut effective_gates, pol);
         }
-        let spend_project_for_adoption = project_key
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("default");
-        let pack_key_for_adoption = if req.workflow.contains('/') {
-            req.workflow.clone()
-        } else {
-            format!("project/{}", req.workflow)
-        };
-        let mut check_ctx = self.workflows.build_check_context_for_workflow(
-            &wf,
-            Some(&req.workflow),
-            Some(&wf_path),
-            CheckProfile::Standard,
+        let level =
+            self.adoption_level_in_force(&req.workflow, project_key, &cfg, active_pol.as_ref())?;
+        let mut checked = self.workflow_as_started(
+            wf,
+            &mut effective_gates,
+            req,
+            &wf_path,
+            &cfg,
+            active_pol.as_ref(),
+            level,
             allow_person,
-            cfg.run.limits.call_depth,
-        );
-        check_ctx.runner_overrides = req.runners.clone();
-        let frozen_effective_level = if cfg.run.adoption_level.is_some()
-            || active_pol
-                .as_ref()
-                .is_some_and(|p| p.adoption_max_level < yunta_domain::ingestion::MAX_ADOPTION_LEVEL)
-        {
-            let st = self.adoption_status(
-                &AdoptionStatusParams {
-                    project_id: Some(spend_project_for_adoption.to_string()),
-                    pack_ref: Some(pack_key_for_adoption),
-                },
-                active_pol.as_ref(),
-            )?;
-            enforce_adoption_level_on_workflow(
-                &mut wf,
-                &mut effective_gates,
-                &cfg.run,
-                st.effective_level,
-                &check_ctx,
-            )?;
-            Some(st.effective_level.as_u8())
-        } else {
-            None
-        };
-        let mut checked = check_workflow(wf, &cfg, &check_ctx).map_err(|diags| {
-            let msg = diags
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join("; ");
-            ProtocolError::invalid("workflow_check", msg)
-        })?;
+        )?;
         checked.ignore_given_gates = active_pol.as_ref().is_some_and(|p| p.no_self_approval);
+        let frozen_effective_level = level.map(AdoptionLevel::as_u8);
 
         let base_raw = match self.resolve_effective_base_sha(req.base.as_deref(), &cfg) {
             Ok(sha) => sha,
@@ -7186,7 +7388,7 @@ impl Engine {
             run: run_id.clone(),
             seq: Seq::FIRST,
             at: (self.clock)(),
-            actor: actor.clone(),
+            actor,
             body: EventBody::RunCreated {
                 project: project_id,
                 workflow: wf_name,
@@ -7265,20 +7467,18 @@ impl Engine {
             }
             if reserved_run_id.is_some() && err.code == ErrorCode::Conflict {
                 if let Ok(existing) = self.get_run(&run_id) {
-                    return Ok(existing);
+                    return Ok(Admission::AlreadyStarted(Box::new(existing)));
                 }
             }
             return Err(err);
         }
 
-        if let Some(key) = &req.idempotency_key {
+        if let Some(key) = key {
             if let Ok(mut map) = self.idempotency.lock() {
-                map.insert((idempotency_scope, key.clone()), run_id.clone());
+                map.insert(key, run_id.clone());
             }
         }
-
-        self.drive_run(&run_id, actor).await?;
-        self.get_run(&run_id)
+        Ok(Admission::Created(run_id))
     }
 
     /// Folds the authoritative [`RunState`] for `run_id` incrementally from the latest
@@ -7440,16 +7640,7 @@ impl Engine {
     pub async fn drive_run(&self, run_id: &RunId, actor: Actor) -> Result<(), ProtocolError> {
         // A reply can arrive before the previous task batch releases its worktrees.
         // Queue its drive, then fold the latest log under exclusive ownership of this run.
-        let driver = {
-            let mut drivers = self.run_drivers.lock().unwrap_or_else(|e| e.into_inner());
-            drivers.retain(|_, lock| lock.strong_count() > 0);
-            let slot = drivers.entry(run_id.clone()).or_default();
-            slot.upgrade().unwrap_or_else(|| {
-                let lock = Arc::new(tokio::sync::Mutex::new(()));
-                *slot = Arc::downgrade(&lock);
-                lock
-            })
-        };
+        let driver = turn_for(&self.run_drivers, run_id);
         let _guard = driver.lock().await;
         match Box::pin(self.drive_run_inner(run_id, actor)).await {
             Ok(()) => Ok(()),
@@ -13916,7 +14107,9 @@ impl Engine {
                         AdoptionLevel::from_u8(lvl),
                         &ctx,
                     )
-                    .map_err(|e| format!("parent workflow adoption level invalid: {}", e.fix))?;
+                    .map_err(|e| {
+                        format!("parent workflow adoption level invalid: {}", e.message())
+                    })?;
                 }
                 if wf_path
                     .as_deref()
@@ -18253,9 +18446,36 @@ fn builtin_key(config: &HostConfig, cli: KnownCli) -> Option<&'static str> {
         .find(|name| !config.providers.keys().any(|key| key.as_str() == *name))
 }
 
+/// A launch preflight report and the configuration it was checked under.
+pub struct CheckedPreflight {
+    pub report: PreflightReport,
+    /// The layered configuration before the organization policy's clamp, what a run-start
+    /// policy outside the engine reads. `None` while a configuration layer does not load or the
+    /// project is not initialized, which the report says: what reads the configuration next is
+    /// not asked then.
+    pub config: Option<Arc<Config>>,
+}
+
+/// What admitting a start did: the run exists either way, and the variant says who drives it.
+/// Not the run's outcome: an admitted run has run no node yet.
+#[derive(Debug)]
+pub enum Admission {
+    /// This start wrote the run with this id, so its caller drives it. The caller reads the run
+    /// only once its drive is under way: a read that fails then cannot leave the run undriven,
+    /// which a retry of its idempotency key would not drive either.
+    Created(RunId),
+    /// A start before this one wrote the run under the request's idempotency key or reserved
+    /// id, and that start drives it.
+    AlreadyStarted(Box<RunView>),
+}
+
 /// The sessions a preflighted run would start, each a provider under a `loads:`, and the
-/// configuration the preflight checked them with: what its gateway step dials.
+/// configuration the preflight checked them with: what its gateway step dials. Built only when
+/// the configuration loads.
 struct PreflightLaunches {
+    /// The layers as they merge, before the organization policy's clamp.
+    layered: Arc<Config>,
+    /// The configuration a start freezes: [`Self::layered`] clamped by the policy.
     config: Config,
     launches: Vec<(
         yunta_domain::id::ProviderId,
@@ -18264,7 +18484,8 @@ struct PreflightLaunches {
 }
 
 /// One issue of the launch value as the preflight reports it: the issue's code, message and fix
-/// for its reader, under the provider whose session it stops.
+/// for its reader, under the provider whose session it stops. An issue the organization's policy
+/// states is the policy's refusal under the issue's code: nothing on this machine fixes it.
 fn launch_preflight_issue(
     provider: &yunta_domain::id::ProviderId,
     issue: &LaunchIssue,
@@ -18272,6 +18493,16 @@ fn launch_preflight_issue(
 ) -> PreflightIssue {
     if matches!(issue, LaunchIssue::TrustStore { .. }) {
         return trust_store_preflight_issue(issue, is_remote);
+    }
+    if issue.stated_by_policy() {
+        return PreflightIssue {
+            kind: PreflightIssueKind::PolicyDenied {
+                rule: issue.code().to_string(),
+            },
+            message: issue.message(is_remote),
+            fix: issue.fix(is_remote),
+            remediation: None,
+        };
     }
     PreflightIssue {
         kind: PreflightIssueKind::Provider {
@@ -18331,17 +18562,6 @@ fn gateway_unavailable_issue(
         fix,
         remediation: Some(RemediationAction::CheckProviders),
     }
-}
-
-/// The `errors` line of a structured preflight issue: its code, message and fix.
-fn preflight_error_line(issue: &PreflightIssue) -> String {
-    let code = match &issue.kind {
-        PreflightIssueKind::Provider { issue, .. } => issue.as_str(),
-        PreflightIssueKind::GatewayUnavailable { .. } => "gateway_unavailable",
-        PreflightIssueKind::PolicyDenied { rule } => rule.as_str(),
-        _ => "preflight",
-    };
-    format!("[{code}] {}: {}", issue.message, issue.fix)
 }
 
 /// The gateway a provider's status shows, from the launch value: how its network finds the
@@ -19096,13 +19316,49 @@ fn validate_runner_override_gateways(
     Ok(())
 }
 
+/// The gateway check a start of `wf` under `cfg` makes: the gateways of the runners its
+/// sessions would start, in the workflows it reaches with `overrides` applied, and of every
+/// runner `overrides` names, whether a session uses it or not. The start is refused with its
+/// issue, and the launch preflight reports that issue.
+fn validate_start_gateways(
+    wf: &Workflow,
+    cfg: &Config,
+    workflows: &WorkflowStore,
+    allow_person: bool,
+    overrides: &BTreeMap<String, RunnerName>,
+) -> Result<(), yunta_domain::config::ConfigGatewayIssue> {
+    let reachable =
+        collect_reachable_workflows_for_gateways(wf, cfg, workflows, allow_person, overrides);
+    let mut referenced = collect_referenced_runners_for_workflows(&reachable, cfg);
+    referenced.extend(overrides.values().cloned());
+    yunta_domain::config::validate_effective_config_gateways(cfg, Some(&referenced))
+}
+
+/// Whether the provider names `a` and `b` are one provider under `cfg`: equal, or a bare CLI
+/// and the one gateway-bound profile it resolves to.
+fn same_provider(cfg: &Config, a: &str, b: &str) -> bool {
+    let canonical = |name: &str| {
+        yunta_domain::id::ProviderId::parse(name)
+            .ok()
+            .and_then(|id| {
+                cfg.host
+                    .resolve_provider_config(&id)
+                    .ok()
+                    .flatten()
+                    .map(|(canonical, _)| canonical.to_string())
+            })
+            .unwrap_or_else(|| name.to_string())
+    };
+    a == b || canonical(a) == canonical(b)
+}
+
 fn collect_reachable_workflows_for_gateways(
     wf: &Workflow,
     cfg: &Config,
     workflows: &WorkflowStore,
     allow_person: bool,
     runner_overrides: &BTreeMap<String, RunnerName>,
-) -> Result<Vec<Workflow>, ProtocolError> {
+) -> Vec<Workflow> {
     let mut reachable = Vec::new();
     let mut q: std::collections::VecDeque<(Option<NodePath>, Workflow, Vec<String>, u32)> =
         std::collections::VecDeque::from([(None, wf.clone(), Vec::new(), 0)]);
@@ -19147,7 +19403,7 @@ fn collect_reachable_workflows_for_gateways(
         }
         reachable.push(cur_wf);
     }
-    Ok(reachable)
+    reachable
 }
 
 fn collect_referenced_runners_for_workflows(
@@ -19225,6 +19481,120 @@ fn enforce_ask_floor(
     }
 }
 
+/// What adoption level 0 (`repro_only`) refuses in a workflow before it runs: a node that edits
+/// files where the run may not reach beyond the configured test paths.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AdoptionRefusal {
+    /// The configuration names no `workspace.test_paths`, so `node` has nowhere it may edit.
+    TestPathsRequired { node: NodeId, what: EditingNode },
+    /// `node` edits without `scope: test_paths`.
+    ScopeTestPaths { node: NodeId, what: EditingNode },
+}
+
+/// A kind of node that edits files, as adoption level 0 holds it back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditingNode {
+    /// An agent node with `permissions: edit`.
+    Agent,
+    /// A tasks node, whose workers edit.
+    Tasks,
+    /// A command node with `permissions: edit`.
+    Command,
+}
+
+impl std::fmt::Display for EditingNode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Agent => "edit node",
+            Self::Tasks => "tasks node",
+            Self::Command => "edit command node",
+        })
+    }
+}
+
+impl AdoptionRefusal {
+    /// The rule a start is refused with.
+    const fn rule(&self) -> &'static str {
+        match self {
+            Self::TestPathsRequired { .. } => "adoption_level_0_test_paths_required",
+            Self::ScopeTestPaths { .. } => "adoption_level_0_scope_test_paths",
+        }
+    }
+
+    fn message(&self) -> String {
+        match self {
+            Self::TestPathsRequired { node, what } => format!(
+                "Adoption Level 0 (repro_only) requires non-empty `workspace.test_paths` before running {what} `{node}`"
+            ),
+            Self::ScopeTestPaths { node, what } => format!(
+                "Adoption Level 0 (repro_only) requires `scope: test_paths` on {what} `{node}`"
+            ),
+        }
+    }
+
+    /// What the person changes so the level lets the node run.
+    fn fix(&self) -> String {
+        match self {
+            Self::TestPathsRequired { node, .. } => format!(
+                "list the paths node `{node}` may edit under `workspace.test_paths` in the configuration"
+            ),
+            Self::ScopeTestPaths { node, .. } => {
+                format!("set `scope: test_paths` on node `{node}` in the workflow")
+            }
+        }
+    }
+
+    /// The refusal as the preflight reports it, with a hint at what to edit.
+    fn preflight_issue(&self, workflow: &str) -> PreflightIssue {
+        let remediation = match self {
+            Self::TestPathsRequired { .. } => RemediationAction::EditConfig {
+                scope: "project".to_string(),
+            },
+            Self::ScopeTestPaths { .. } => RemediationAction::InspectWorkflow {
+                workflow: workflow.to_string(),
+            },
+        };
+        PreflightIssue {
+            kind: PreflightIssueKind::PolicyDenied {
+                rule: self.rule().to_string(),
+            },
+            message: self.message(),
+            fix: self.fix(),
+            remediation: Some(remediation),
+        }
+    }
+}
+
+impl From<AdoptionRefusal> for ProtocolError {
+    fn from(refusal: AdoptionRefusal) -> Self {
+        Self::refused(refusal.rule(), refusal.message())
+    }
+}
+
+/// Why a start does not run its workflow as it would start it.
+enum WorkflowRefusal {
+    /// The adoption level in force refuses a node.
+    Adoption(AdoptionRefusal),
+    /// The workflow fails its check once the policy's floor and the adoption level apply.
+    Check(Vec<yunta_domain::check::CheckDiagnostic>),
+}
+
+impl From<WorkflowRefusal> for ProtocolError {
+    fn from(refusal: WorkflowRefusal) -> Self {
+        match refusal {
+            WorkflowRefusal::Adoption(refusal) => refusal.into(),
+            WorkflowRefusal::Check(diags) => Self::invalid(
+                "workflow_check",
+                diags
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            ),
+        }
+    }
+}
+
 /// Enforces gradual adoption rules directly on a workflow AST before execution:
 /// - Level 0 (`ReproOnly`): every edit agent node must use `scope: test_paths`, and any
 ///   editing workflow requires non-empty `workspace.test_paths`.
@@ -19236,55 +19606,37 @@ fn enforce_adoption_level_on_workflow(
     cfg: &RunConfig,
     level: AdoptionLevel,
     ctx: &yunta_domain::check::CheckContext,
-) -> Result<(), ProtocolError> {
+) -> Result<(), AdoptionRefusal> {
     use yunta_domain::config::AskPolicy;
     use yunta_domain::workflow::{PermissionsMode, ReadKind, ScopeSpec};
 
     if level == AdoptionLevel::ReproOnly {
-        for (nid, node) in &wf.nodes {
-            match &node.kind {
+        let no_test_paths = cfg.workspace.test_paths.is_empty();
+        for (nid, step) in &wf.nodes {
+            let node = nid.clone();
+            match &step.kind {
                 NodeKind::Agent(agent) if agent.permissions == PermissionsMode::Edit => {
-                    if cfg.workspace.test_paths.is_empty() {
-                        return Err(ProtocolError::refused(
-                            "adoption_level_0_test_paths_required",
-                            format!(
-                                "Adoption Level 0 (repro_only) requires non-empty `workspace.test_paths` before running edit node `{nid}`"
-                            ),
-                        ));
+                    let what = EditingNode::Agent;
+                    if no_test_paths {
+                        return Err(AdoptionRefusal::TestPathsRequired { node, what });
                     }
                     if !matches!(agent.scope, Some((_, ScopeSpec::TestPaths))) {
-                        return Err(ProtocolError::refused(
-                            "adoption_level_0_scope_test_paths",
-                            format!(
-                                "Adoption Level 0 (repro_only) requires `scope: test_paths` on edit node `{nid}`"
-                            ),
-                        ));
+                        return Err(AdoptionRefusal::ScopeTestPaths { node, what });
                     }
                 }
-                NodeKind::Tasks(_) if cfg.workspace.test_paths.is_empty() => {
-                    return Err(ProtocolError::refused(
-                        "adoption_level_0_test_paths_required",
-                        format!(
-                            "Adoption Level 0 (repro_only) requires non-empty `workspace.test_paths` before running tasks node `{nid}`"
-                        ),
-                    ));
+                NodeKind::Tasks(_) if no_test_paths => {
+                    return Err(AdoptionRefusal::TestPathsRequired {
+                        node,
+                        what: EditingNode::Tasks,
+                    });
                 }
                 NodeKind::Command(cmd) if cmd.permissions == PermissionsMode::Edit => {
-                    if cfg.workspace.test_paths.is_empty() {
-                        return Err(ProtocolError::refused(
-                            "adoption_level_0_test_paths_required",
-                            format!(
-                                "Adoption Level 0 (repro_only) requires non-empty `workspace.test_paths` before running edit command node `{nid}`"
-                            ),
-                        ));
+                    let what = EditingNode::Command;
+                    if no_test_paths {
+                        return Err(AdoptionRefusal::TestPathsRequired { node, what });
                     }
                     if !matches!(cmd.scope, Some((_, ScopeSpec::TestPaths))) {
-                        return Err(ProtocolError::refused(
-                            "adoption_level_0_scope_test_paths",
-                            format!(
-                                "Adoption Level 0 (repro_only) requires `scope: test_paths` on edit command node `{nid}`"
-                            ),
-                        ));
+                        return Err(AdoptionRefusal::ScopeTestPaths { node, what });
                     }
                 }
                 _ => {}

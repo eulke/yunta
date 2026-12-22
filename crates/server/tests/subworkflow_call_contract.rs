@@ -24,10 +24,23 @@ use yunta_forge::port::InMemoryForge;
 use yunta_protocol::error::ErrorCode;
 use yunta_protocol::methods::{DecisionResolveParams, DecisionResolveResult, RunRequest};
 use yunta_protocol::rpc::{RpcId, RpcRequest};
-use yunta_protocol::views::{DecisionView, Page, PreflightReport, RunView, WorkflowCheckView};
+use yunta_protocol::views::{
+    DecisionView, Page, PreflightIssueKind, PreflightReport, RunView, WorkflowCheckView,
+};
 use yunta_server::auth::AuthContext;
 use yunta_server::dispatch::Dispatcher;
 use yunta_workspace::git::HermeticGit;
+
+/// Whether a refused `run.start` carries a launch report that finds its workflow broken, in
+/// words that name `what`.
+fn refused_for_workflow(err: &yunta_protocol::error::ProtocolError, what: &str) -> bool {
+    PreflightReport::of_refusal(err).is_some_and(|report| {
+        report.issues.iter().any(|issue| {
+            matches!(issue.kind, PreflightIssueKind::WorkflowInvalid { .. })
+                && issue.message.contains(what)
+        })
+    })
+}
 
 /// Fixed epoch timestamp in milliseconds for deterministic test clocks.
 const FIXED_NOW_MS: i64 = 1_765_000_000_000;
@@ -527,7 +540,12 @@ nodes:
         )
         .await
         .expect_err("cyclic workflow must fail run.start");
-        assert_eq!(start_err.code, ErrorCode::Invalid);
+        // A broken workflow is not the caller's to fix by changing the request.
+        assert_eq!(start_err.code, ErrorCode::Refused);
+        assert!(
+            refused_for_workflow(&start_err, "cycle"),
+            "{name}: {start_err:?}"
+        );
     }
 
     // 2. Dynamic cycle introduced on disk while paused before the `call` node is refused at runtime.
@@ -700,7 +718,11 @@ nodes:
     )
     .await
     .expect_err("depth 2 must fail run.start");
-    assert_eq!(bad_start.code, ErrorCode::Invalid);
+    assert_eq!(bad_start.code, ErrorCode::Refused);
+    assert!(
+        refused_for_workflow(&bad_start, "call_depth"),
+        "{bad_start:?}"
+    );
 
     // Dynamic depth overflow introduced on disk while paused before entering `mutable-mid`.
     let paused: RunView = rpc_ok(
@@ -859,7 +881,7 @@ nodes:
         }),
     )
     .await;
-    assert!(!preflight.ok, "preflight must reject denied child runner");
+    assert!(!preflight.ok(), "preflight must reject denied child runner");
 
     let start_err = rpc_call(
         &disp,
@@ -1737,7 +1759,7 @@ nodes:
         }),
     )
     .await;
-    assert!(!raw_pre.ok);
+    assert!(!raw_pre.ok());
 
     // Overriding both call paths to `allowed-claude` resolves the undeclared runner at preflight.
     let mut good_runners = BTreeMap::new();
@@ -1762,11 +1784,11 @@ nodes:
     .await;
     assert!(
         !good_pre
-            .errors
+            .issues
             .iter()
-            .any(|e| e.contains("missing-runner") || e.contains("missing_runners")),
+            .any(|issue| matches!(issue.kind, PreflightIssueKind::MissingRunners { .. })),
         "per-call-path runner overrides should replace undeclared child runner, got: {:?}",
-        good_pre.errors
+        good_pre.issues
     );
 
     // Start a run with `--runner sub-a/build=denied-codex --runner sub-b/build=allowed-claude`
@@ -1814,7 +1836,7 @@ nodes:
         }),
     )
     .await;
-    assert!(!denied_pre.ok);
+    assert!(!denied_pre.ok());
     let start_err = rpc_err(
         &disp,
         &admin,
@@ -6286,8 +6308,15 @@ nodes:
         }),
     )
     .await;
-    assert_eq!(err.code, yunta_protocol::error::ErrorCode::Invalid);
-    assert_eq!(err.rule.as_deref(), Some("call_depth_exceeded"));
+    assert_eq!(err.code, ErrorCode::Refused);
+    let refused = PreflightReport::of_refusal(&err).expect("run.start is refused by its report");
+    assert!(
+        refused
+            .issues
+            .iter()
+            .any(|issue| issue.kind.rule() == "call_depth_exceeded"),
+        "{refused:?}"
+    );
 
     // Part 3: Preflight (including `build_check_context_for_workflow` discovery and `check_workflow`)
     // must bound discovery at `limits.call_depth: 5` and never load depth-6 `d-leaf`.
@@ -6303,7 +6332,7 @@ nodes:
     )
     .await;
     assert!(
-        !preflight.ok,
+        !preflight.ok(),
         "6-level diamond preflight must fail depth check"
     );
     assert!(
@@ -6341,8 +6370,7 @@ nodes:
         }),
     )
     .await;
-    assert_eq!(override_err.code, yunta_protocol::error::ErrorCode::Invalid);
-    assert_eq!(override_err.rule.as_deref(), Some("call_depth_exceeded"));
+    assert_eq!(override_err.code, ErrorCode::Invalid);
 
     let override_pf: yunta_protocol::views::PreflightReport = rpc_ok(
         &disp,
@@ -6355,17 +6383,21 @@ nodes:
         }),
     )
     .await;
-    assert!(!override_pf.ok);
+    assert!(!override_pf.ok());
     assert!(
         override_pf.issues.iter().any(|i| {
             matches!(
                 &i.kind,
-                yunta_protocol::views::PreflightIssueKind::WorkflowInvalid { rule }
-                    if rule == "call_depth_exceeded"
+                PreflightIssueKind::OverrideInvalid { rule } if rule == "call_depth_exceeded"
             )
         }),
         "preflight must report call_depth_exceeded for deep runner override, got: {:?}",
         override_pf.issues
+    );
+    assert_eq!(
+        PreflightReport::of_refusal(&override_err),
+        Some(override_pf),
+        "run.start is refused by the launch report run.preflight gives"
     );
 }
 

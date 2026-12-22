@@ -15,7 +15,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use yunta_client::core::ClientCore;
 use yunta_domain::document::{Part, Passage, Receipt};
 use yunta_domain::event::Event;
-use yunta_domain::id::{DecisionId, GateId, OptionId, RunId};
+use yunta_domain::id::{DecisionId, OptionId, RunId};
 use yunta_domain::initiative::InitiativeView;
 use yunta_domain::knowledge::KnowledgeSourceSpec;
 use yunta_domain::learning::LearningProposal;
@@ -30,7 +30,7 @@ use yunta_protocol::methods::{
     Method, MetricsFlakyResult, PackParams, PolicyStatusView, PreflightMode, ProjectInitParams,
     ProviderProbeParams, ProviderProbeResult, Role, RunDeleteParams, RunGrantParams,
     RunGrantResult, RunListParams, RunPreflightParams, RunPruneParams, RunPruneResult, RunRequest,
-    RunResumeParams, SessionMessageParams, WorkflowCheckParams, WorkflowGetParams,
+    RunResumeParams, RunStartParams, SessionMessageParams, WorkflowCheckParams, WorkflowGetParams,
     WorkflowGraphParams, WorkflowSaveParams, WorkflowSaveResult,
 };
 use yunta_protocol::rpc::RpcNotification;
@@ -117,10 +117,11 @@ pub enum Effect {
     GetRunEvents {
         run_id: RunId,
     },
+    /// Asks `run.preflight` in readiness mode with what the start form holds; `request_id`
+    /// tells its answer from the answer to an older ask.
     RunPreflight {
         request_id: u64,
-        workflow: String,
-        gates: BTreeMap<String, String>,
+        run: RunRequest,
     },
     PreviewProjectInit,
     InitProject {
@@ -137,11 +138,11 @@ pub enum Effect {
     ProbeProvider {
         provider: String,
     },
+    /// Starts a run with what the start form holds, the values its last `run.preflight` carried,
+    /// asking for the answer as soon as the run exists: the form holds still until it lands, and
+    /// the run then goes on live.
     StartRun {
-        workflow: String,
-        request: Option<String>,
-        gates: BTreeMap<String, String>,
-        inputs: BTreeMap<String, String>,
+        run: RunRequest,
     },
     StopRun {
         run_id: RunId,
@@ -379,9 +380,10 @@ impl Effect {
                 message: None,
                 delegated_actor: None,
             }),
-            Self::RunPreflight {
-                workflow, gates, ..
-            } => to_run_preflight_json(workflow, gates),
+            Self::RunPreflight { run, .. } => to_json(RunPreflightParams {
+                run: run.clone(),
+                mode: PreflightMode::Readiness,
+            }),
             Self::PreviewProjectInit => to_json(ProjectInitParams {
                 force: false,
                 dry_run: true,
@@ -409,12 +411,10 @@ impl Effect {
                 loads: None,
                 turn: false,
             }),
-            Self::StartRun {
-                workflow,
-                request,
-                gates,
-                inputs,
-            } => to_run_request_json(workflow, request, gates, inputs),
+            Self::StartRun { run } => to_json(RunStartParams {
+                run: run.clone(),
+                return_after_commit: true,
+            }),
             Self::ResumeRun { run_id, runner } => to_json(RunResumeParams {
                 run_id: run_id.clone(),
                 grant_tokens: None,
@@ -872,40 +872,6 @@ fn to_json<T: serde::Serialize>(val: T) -> Value {
     serde_json::to_value(val).unwrap_or_else(|_| json!({}))
 }
 
-fn to_run_preflight_json(workflow: &str, gates: &BTreeMap<String, String>) -> Value {
-    let typed_gates = gates
-        .iter()
-        .filter_map(|(k, v)| Some((GateId::parse(k).ok()?, OptionId::parse(v).ok()?)))
-        .collect();
-    to_json(RunPreflightParams {
-        run: RunRequest {
-            workflow: workflow.to_string(),
-            gates: typed_gates,
-            ..RunRequest::default()
-        },
-        mode: PreflightMode::Readiness,
-    })
-}
-
-fn to_run_request_json(
-    workflow: &str,
-    request: &Option<String>,
-    gates: &BTreeMap<String, String>,
-    inputs: &BTreeMap<String, String>,
-) -> Value {
-    let typed_gates = gates
-        .iter()
-        .filter_map(|(k, v)| Some((GateId::parse(k).ok()?, OptionId::parse(v).ok()?)))
-        .collect();
-    to_json(RunRequest {
-        workflow: workflow.to_string(),
-        request: request.clone(),
-        inputs: inputs.clone(),
-        gates: typed_gates,
-        ..RunRequest::default()
-    })
-}
-
 fn decode_or_err<T: serde::de::DeserializeOwned>(
     val: Value,
     build: impl FnOnce(T) -> News,
@@ -1331,6 +1297,7 @@ pub fn fuzzy_rank<T>(query: &str, items: &[T], text_of: impl Fn(&T) -> String) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use yunta_domain::id::GateId;
 
     #[test]
     fn grapheme_backspace_and_paste_sanitization_are_safe() {
@@ -1373,8 +1340,10 @@ mod tests {
             },
             Effect::RunPreflight {
                 request_id: 1,
-                workflow: "w".into(),
-                gates: BTreeMap::new(),
+                run: RunRequest {
+                    workflow: "w".into(),
+                    ..RunRequest::default()
+                },
             },
             Effect::PreviewProjectInit,
             Effect::InitProject { force: false },
@@ -1389,10 +1358,10 @@ mod tests {
                 provider: "codex".into(),
             },
             Effect::StartRun {
-                workflow: "w".into(),
-                request: None,
-                gates: BTreeMap::new(),
-                inputs: BTreeMap::new(),
+                run: RunRequest {
+                    workflow: "w".into(),
+                    ..RunRequest::default()
+                },
             },
             Effect::StopRun {
                 run_id: run_id.clone(),
@@ -1519,28 +1488,33 @@ mod tests {
     }
 
     #[test]
-    fn run_preflight_serializes_as_typed_run_request_and_decode_errors_map_to_typed_failures() {
-        let mut gates = BTreeMap::new();
-        gates.insert("plan".to_string(), "approve".to_string());
+    fn run_preflight_and_run_start_carry_the_same_request_and_decode_errors_map_to_typed_failures()
+    {
+        let run = RunRequest {
+            workflow: "fragua".into(),
+            request: Some("Fix it".into()),
+            inputs: BTreeMap::from([("ticket".to_string(), "T-1".to_string())]),
+            gates: BTreeMap::from([(
+                GateId::parse("plan").expect("gate"),
+                OptionId::parse("approve").expect("option"),
+            )]),
+            ..RunRequest::default()
+        };
         let eff = Effect::RunPreflight {
             request_id: 7,
-            workflow: "fragua".into(),
-            gates,
+            run: run.clone(),
         };
-        let encoded = eff.to_rpc_params();
-        let parsed: RunPreflightParams = serde_json::from_value(encoded)
+        let parsed: RunPreflightParams = serde_json::from_value(eff.to_rpc_params())
             .expect("RunPreflight params must parse as RunPreflightParams");
         assert_eq!(parsed.mode, PreflightMode::Readiness);
-        assert_eq!(parsed.run.workflow, "fragua");
-        assert!(parsed.run.request.is_none());
-        assert!(parsed.run.inputs.is_empty());
-        assert_eq!(
-            parsed
-                .run
-                .gates
-                .get(&GateId::parse("plan").expect("gate"))
-                .map(OptionId::as_str),
-            Some("approve")
+        assert_eq!(parsed.run, run);
+        let started: RunStartParams =
+            serde_json::from_value(Effect::StartRun { run: run.clone() }.to_rpc_params())
+                .expect("StartRun params must parse as RunStartParams");
+        assert_eq!(started.run, run);
+        assert!(
+            started.return_after_commit,
+            "a start asks for the answer as soon as the run exists"
         );
 
         let bad_preflight = eff.decode_response(json!({ "unexpected": true }));

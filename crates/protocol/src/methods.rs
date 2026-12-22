@@ -991,8 +991,9 @@ pub struct SubscribeResult {
     pub topic: String,
 }
 
-/// Parameter struct for `run.start`; `run.preflight` accepts [`RunPreflightParams`],
-/// which flattens `RunRequest` with an optional [`PreflightMode`].
+/// What a start asks for: the workflow, its request, inputs, answers and overrides.
+/// [`RunPreflightParams`] and [`RunStartParams`] flatten it, so one request is checked and
+/// started alike. Not the params of `run.start`: those add how the start answers.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RunRequest {
     pub workflow: String,
@@ -1016,16 +1017,13 @@ pub struct RunRequest {
     pub project: Option<String>,
 }
 
-/// Validation scope for `run.preflight`.
+/// The question `run.preflight` answers.
 ///
-/// `Launch` (default) validates the complete run request including all required
-/// inputs. `Readiness` validates environment, configuration, workflow definition,
-/// static input defaults, and any already-supplied values while deferring
-/// unsupplied required user inputs to interactive launch forms.
-///
-/// Note: `PreflightReport.ok == true` in `Readiness` mode means the environment
-/// and workflow definition are ready, NOT that the caller has supplied every
-/// required input needed by `run.start`.
+/// `Launch` (default) asks whether the request can start as it stands: every required input
+/// must have a value. It is the question `run.start` is refused by. `Readiness` asks whether a
+/// person can start filling the request in: the machine, the configuration, the workflow, its
+/// defaults and any value already given are checked, and a required input with no value is not
+/// an issue yet.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PreflightMode {
@@ -1035,10 +1033,23 @@ pub enum PreflightMode {
 }
 
 impl PreflightMode {
+    /// Every mode, in declaration order.
+    pub const ALL: &'static [Self] = &[Self::Launch, Self::Readiness];
+
     /// Returns `true` when `self` is [`PreflightMode::Launch`].
     #[must_use]
     pub const fn is_launch(&self) -> bool {
         matches!(self, Self::Launch)
+    }
+
+    /// What a person reads as the status of a report in this mode that is `ok` or blocked.
+    #[must_use]
+    pub const fn status(self, ok: bool) -> &'static str {
+        match (ok, self) {
+            (false, _) => "blocked",
+            (true, Self::Launch) => "ready to launch",
+            (true, Self::Readiness) => "ready for inputs",
+        }
     }
 }
 
@@ -1050,6 +1061,19 @@ pub struct RunPreflightParams {
     pub run: RunRequest,
     #[serde(default, skip_serializing_if = "PreflightMode::is_launch")]
     pub mode: PreflightMode,
+}
+
+/// Parameter struct for `run.start`: the [`RunRequest`] to start, and when the call answers.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RunStartParams {
+    #[serde(flatten)]
+    pub run: RunRequest,
+    /// `true` answers as soon as the run exists, while the daemon drives it on, with the run as
+    /// the daemon reads it after starting its drive: usually `running`, already further on when
+    /// the drive was quick. A drive that fails after that answer records the run's stop in its
+    /// log. `false` (default) answers once the run finishes, stops or waits for a decision.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub return_after_commit: bool,
 }
 
 /// Parameters for `run.get`, `run.sync`, `run.receipt`, `run.verify`.
@@ -1902,6 +1926,15 @@ fn schema_val<T: JsonSchema>() -> serde_json::Value {
     serde_json::to_value(schema_for!(T)).unwrap_or(serde_json::Value::Null)
 }
 
+/// The schema of a params type `T` that flattens [`RunRequest`], with `RunRequest` also named
+/// in its `$defs`: a flattened struct is inlined, and a client that builds one request for
+/// `run.preflight` and `run.start` still gets its type.
+fn schema_flattening_run_request<T: JsonSchema>() -> serde_json::Value {
+    let mut generator = schemars::SchemaGenerator::default();
+    generator.subschema_for::<RunRequest>();
+    serde_json::to_value(generator.into_root_schema_for::<T>()).unwrap_or(serde_json::Value::Null)
+}
+
 fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
     match m {
         Method::Initialize => (
@@ -1945,10 +1978,13 @@ fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
             schema_val::<serde_json::Value>(),
         ),
         Method::RunPreflight => (
-            schema_val::<RunPreflightParams>(),
+            schema_flattening_run_request::<RunPreflightParams>(),
             schema_val::<PreflightReport>(),
         ),
-        Method::RunStart => (schema_val::<RunRequest>(), schema_val::<RunView>()),
+        Method::RunStart => (
+            schema_flattening_run_request::<RunStartParams>(),
+            schema_val::<RunView>(),
+        ),
         Method::RunGet | Method::RunSync => (schema_val::<RunIdParams>(), schema_val::<RunView>()),
         Method::RunStop | Method::RunClose => {
             (schema_val::<RunActionParams>(), schema_val::<RunView>())
@@ -3106,5 +3142,53 @@ mod tests {
         assert_eq!(encoded["project"], "demo");
         let decoded: RunPreflightParams = serde_json::from_value(encoded).unwrap();
         assert_eq!(decoded, readiness);
+    }
+
+    /// `run.start` reads a request as every caller sends it, flat, and answers when the run
+    /// settles unless `return_after_commit` says otherwise; a client builds one request for both methods
+    /// from the type the catalog names.
+    #[test]
+    fn run_start_params_flatten_the_request_and_return_after_commit_only_when_asked() {
+        let plain: RunStartParams =
+            serde_json::from_value(serde_json::json!({ "workflow": "ship", "request": "Go" }))
+                .unwrap();
+        assert!(!plain.return_after_commit);
+        assert_eq!(plain.run.request.as_deref(), Some("Go"));
+        assert!(serde_json::to_value(&plain)
+            .unwrap()
+            .get("return_after_commit")
+            .is_none());
+
+        let detached = RunStartParams {
+            run: RunRequest {
+                workflow: "ship".into(),
+                ..RunRequest::default()
+            },
+            return_after_commit: true,
+        };
+        let encoded = serde_json::to_value(&detached).unwrap();
+        assert_eq!(encoded["return_after_commit"], true);
+        assert_eq!(encoded["workflow"], "ship");
+        assert_eq!(
+            serde_json::from_value::<RunStartParams>(encoded).unwrap(),
+            detached
+        );
+
+        for method in [Method::RunStart, Method::RunPreflight] {
+            let (params, _) = method_schemas(method);
+            assert!(
+                params["properties"].get("workflow").is_some(),
+                "{method:?}: {params}"
+            );
+            assert!(
+                params["$defs"].get("RunRequest").is_some(),
+                "{method:?} names the request it flattens: {params}"
+            );
+        }
+        let (start, _) = method_schemas(Method::RunStart);
+        assert!(
+            start["properties"].get("return_after_commit").is_some(),
+            "{start}"
+        );
     }
 }

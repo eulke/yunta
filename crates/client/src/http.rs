@@ -616,6 +616,30 @@ mod tests {
         assert!(normalize_base_url("   ").is_err());
     }
 
+    /// A server address nothing listens at is a daemon no call reached.
+    #[tokio::test]
+    async fn an_address_nothing_listens_at_is_a_daemon_no_call_reached() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let err = HttpClient::connect_with_tls_pem(
+            &format!("http://127.0.0.1:{port}"),
+            "",
+            None,
+            None,
+            "yunta",
+            "test",
+            RunViewSurface::Cli,
+        )
+        .await
+        .err()
+        .expect("nothing listens at the address");
+        assert_eq!(err.rule.as_deref(), Some("server_unreachable"), "{err:?}");
+        assert!(crate::reached_no_daemon(&err));
+    }
+
     #[test]
     fn client_ca_bundle_rejects_empty_or_comment_only_ca_pem_bundle() {
         let err = ClientCaBundle::from_pem(b"# comment only, no PEM blocks\n").unwrap_err();

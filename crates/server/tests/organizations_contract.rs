@@ -24,14 +24,14 @@ use yunta_domain::id::{OptionId, Timestamp};
 use yunta_domain::policy::{verify_policy_bundle, ExecutionMode, OrgPolicy};
 use yunta_engine::engine::{Clock, Engine};
 use yunta_forge::port::{InMemoryForge, PullRequestState};
-use yunta_protocol::error::ErrorCode;
+use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
     AuditExportPage, AuditExportParams, DecisionResolveParams, DecisionResolveResult,
     DiagnoseBundle, DiagnoseParams, EmptyParams, PolicySaveParams, PolicyStatusView, Role,
     RunIdParams, RunRequest, TokenCreateParams, TokenPurpose,
 };
 use yunta_protocol::rpc::{RpcId, RpcRequest};
-use yunta_protocol::views::RunView;
+use yunta_protocol::views::{PreflightReport, RunView};
 use yunta_server::dispatch::Dispatcher;
 use yunta_server::gateway::{GatewayConfig, GatewayState, RunTokenClaims};
 use yunta_server::http::RemoteServer;
@@ -80,6 +80,12 @@ nodes:
       - { id: merged, label: Merged }
       - { id: closed, label: Closed }
 "#;
+
+/// Whether a refused `run.start` carries a launch report with an issue under `rule`.
+fn refused_by(err: &ProtocolError, rule: &str) -> bool {
+    PreflightReport::of_refusal(err)
+        .is_some_and(|report| report.issues.iter().any(|issue| issue.kind.rule() == rule))
+}
 
 fn fixed_clock() -> Clock {
     Arc::new(|| Timestamp::from_millis(1_700_000_000_000))
@@ -229,7 +235,7 @@ async fn policy_model_refusal_remote_only_no_self_approval_verified_check_and_au
         .await
         .unwrap_err();
     assert_eq!(denied.code, ErrorCode::Refused);
-    assert_eq!(denied.rule.as_deref(), Some("policy_model_denied"));
+    assert!(refused_by(&denied, "policy_model_denied"), "{denied:?}");
 
     // 3. Save policy allowing gpt-5.3-codex, requiring remote_only + no_self_approval + redaction pattern.
     let _: PolicyStatusView = admin
@@ -259,7 +265,10 @@ async fn policy_model_refusal_remote_only_no_self_approval_verified_check_and_au
         .await;
     let local_err = local_resp.error.expect("local run must be refused");
     assert_eq!(local_err.data.code, ErrorCode::Refused);
-    assert_eq!(local_err.data.rule.as_deref(), Some("policy_remote_only"));
+    assert!(
+        refused_by(&local_err.data, "policy_remote_only"),
+        "{local_err:?}"
+    );
 
     // Remote run by alice succeeds with ZERO policy network calls per step!
     let run: RunView = alice.call("run.start", &req).await.unwrap();
@@ -370,7 +379,10 @@ async fn policy_model_refusal_remote_only_no_self_approval_verified_check_and_au
         .await
         .unwrap_err();
     assert_eq!(spend_err.code, ErrorCode::Refused);
-    assert_eq!(spend_err.rule.as_deref(), Some("policy_spend_ceiling"));
+    assert!(
+        refused_by(&spend_err, "policy_spend_ceiling"),
+        "{spend_err:?}"
+    );
 
     // 6. Rate limiting refuses burst requests and records rejections in audit.
     let _: PolicyStatusView = admin

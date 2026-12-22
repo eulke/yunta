@@ -24,7 +24,7 @@ use tokio::sync::broadcast;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::Method;
 use yunta_protocol::rpc::RpcNotification;
-use yunta_protocol::views::{PreflightIssueKind, PreflightReport, WorkflowGraphView};
+use yunta_protocol::views::{PreflightReport, WorkflowGraphView};
 
 pub use self::runs::open_in_system_browser;
 pub use crate::cli::{completions_script, GlobalFlags};
@@ -905,44 +905,13 @@ pub async fn execute_parsed(
     }
 }
 
-/// Maps a `run.preflight` report to the CLI process exit code (`0` ready, `2` caller argument
-/// or input error, `1` environment, configuration, policy, or workflow definition blocker).
+/// The CLI process exit code of a preflight report: `0` when it is ok, `2` when the caller fixes
+/// an issue by changing the request, `1` when only the machine, the configuration, the policy or
+/// the workflow's own definition can.
 pub(crate) fn preflight_exit_code(report: &PreflightReport) -> u8 {
-    if report.ok {
-        return 0;
-    }
-    if !report.issues.is_empty() {
-        let is_caller_usage = report.issues.iter().any(|issue| match &issue.kind {
-            PreflightIssueKind::InputInvalid { .. }
-            | PreflightIssueKind::WorkflowNotFound { .. } => true,
-            PreflightIssueKind::WorkflowInvalid { rule } => matches!(
-                rule.as_str(),
-                "unknown_gate"
-                    | "unknown_gate_option"
-                    | "unknown_node"
-                    | "unknown_runner"
-                    | "invalid_runner_override"
-                    | "invalid_override"
-                    | "review_roles_required"
-                    | "call_depth_exceeded"
-            ),
-            PreflightIssueKind::ProjectNotInitialized
-            | PreflightIssueKind::ConfigInvalid { .. }
-            | PreflightIssueKind::MissingRunners { .. }
-            | PreflightIssueKind::MissingCommands { .. }
-            | PreflightIssueKind::Provider { .. }
-            | PreflightIssueKind::PolicyDenied { .. }
-            | PreflightIssueKind::ParallelRunsCap { .. }
-            | PreflightIssueKind::BaseRefInvalid
-            | PreflightIssueKind::MaintenanceRequired
-            | PreflightIssueKind::GatewayUnavailable { .. } => false,
-        });
-        return if is_caller_usage { 2 } else { 1 };
-    }
-    if report.errors.iter().any(|e| {
-        let lower = e.to_ascii_lowercase();
-        lower.contains("not found") || lower.contains("unknown ") || lower.contains("invalid ")
-    }) {
+    if report.ok() {
+        0
+    } else if report.issues.iter().any(|issue| issue.kind.caller_error()) {
         2
     } else {
         1
@@ -1456,9 +1425,10 @@ pub fn render_error_output(
     flags: &GlobalFlags,
     stream: StreamContext,
 ) -> CliOutput {
-    let code = match err.code {
-        ErrorCode::Invalid | ErrorCode::Conflict => 2,
-        _ => 1,
+    let code = match (PreflightReport::of_refusal(err), err.code) {
+        (Some(report), _) => preflight_exit_code(&report),
+        (None, ErrorCode::Invalid | ErrorCode::Conflict) => 2,
+        (None, _) => 1,
     };
     if flags.json {
         let pretty = serde_json::to_string_pretty(err).unwrap_or_else(|_| err.to_string());
