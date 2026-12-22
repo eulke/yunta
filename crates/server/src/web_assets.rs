@@ -134,6 +134,7 @@ pub fn is_spa_route(clean_path: &str) -> bool {
         "/" | "/index.html"
             | "/today"
             | "/work"
+            | "/workspace"
             | "/runs"
             | "/health"
             | "/knowledge"
@@ -402,6 +403,7 @@ mod tests {
             "/index.html",
             "/today",
             "/work",
+            "/workspace",
             "/runs",
             "/runs/01ARZ3NDEKTSV4RRFFQ69G5FAV",
             "/runs/01ARZ3NDEKTSV4RRFFQ69G5FAV/decisions/01ARZ3NDEKTSV4RRFFQ69G5FB2",
@@ -430,6 +432,7 @@ mod tests {
             "/decisions",
             "/decisions/01ARZ3NDEKTSV4RRFFQ69G5FB2",
             "/initiatives/release-q1",
+            "/workspace/unknown",
             "/runs/missing.js",
             "/editor/foo.wasm",
             "/runs/../etc/passwd",

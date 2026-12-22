@@ -901,8 +901,33 @@ impl MainWindow {
         let s = self.store.read(cx);
         let theme = s.theme;
         let width = s.left_dock_px;
-        let runs = s.runs.clone();
-        let projects = s.projects.clone();
+        let active = s.workspace_picker.active();
+        let mut runs = s.runs.clone();
+        let mut projects = s.projects.clone();
+        if let Some(workspace) = active {
+            projects.retain(|p| workspace.projects.contains(&p.name));
+            runs.retain(|run| {
+                if let Some(id) = run
+                    .target
+                    .as_ref()
+                    .and_then(|target| target.workspace.as_ref())
+                {
+                    id == &workspace.id
+                } else {
+                    run.project
+                        .as_ref()
+                        .is_some_and(|p| workspace.projects.contains(p))
+                }
+            });
+        }
+        let picker_label = active
+            .map(|w| w.name.clone())
+            .unwrap_or_else(|| "Workspaces".into());
+        let show_picker = s.maintenance_reason.is_none()
+            && (s.workspace_picker.can_manage
+                || !s.workspace_picker.items.is_empty()
+                || s.workspace_admin
+                    .has_any_management_scope(s.connected_role, false));
         let active_session_id = s.active_session_id.clone();
         let files = s
             .file_trees
@@ -1479,6 +1504,33 @@ impl MainWindow {
                     }
                 }
             }))
+            .when(show_picker, |dock| {
+                dock.child(
+                    div()
+                        .id("workspace-switcher")
+                        .flex()
+                        .flex_row()
+                        .justify_between()
+                        .items_center()
+                        .px(theme.space(Space::Md))
+                        .h(theme.scaled(30.0))
+                        .text_size(theme.type_px(TypeRole::Caption))
+                        .text_color(theme.ink_primary())
+                        .cursor_pointer()
+                        .hover(|st| st.bg(theme.control_highlight()))
+                        .child(SharedString::from(picker_label))
+                        .child("⌄")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.store.update(cx, |s, cx| {
+                                s.open_factory_tab(FactorySection::Workspaces);
+                                cx.notify();
+                            });
+                            this.connection.update(cx, |c, cx| {
+                                c.hydrate_factory_section(FactorySection::Workspaces, cx)
+                            });
+                        })),
+                )
+            })
             .child(
                 div()
                     .flex()

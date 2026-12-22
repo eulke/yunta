@@ -1024,6 +1024,7 @@ nodes:
         (
             1,
             EventBody::RunCreated {
+                target: None,
                 project: yunta_domain::id::ProjectId::example(),
                 workflow: yunta_domain::id::WorkflowName::example(),
                 workflow_digest: Digest::example(),
@@ -1120,6 +1121,7 @@ nodes:
         (
             1,
             EventBody::RunCreated {
+                target: None,
                 project: yunta_domain::id::ProjectId::example(),
                 workflow: yunta_domain::id::WorkflowName::example(),
                 workflow_digest: Digest::example(),
@@ -1391,6 +1393,7 @@ proptest! {
             at: Timestamp::from_millis(1000),
             actor: Actor::engine(),
             body: EventBody::RunCreated {
+                target: None,
                 project: yunta_domain::id::ProjectId::example(),
                 workflow: yunta_domain::id::WorkflowName::example(),
                 workflow_digest: Digest::example(),
@@ -1560,6 +1563,7 @@ fn persisted_events_config_and_receipts_ignore_unknown_json_fields() {
             at: Timestamp::example(),
             actor: Actor::person("alice", Surface::Cli),
             body: EventBody::RunCreated {
+                target: None,
                 project: yunta_domain::id::ProjectId::example(),
                 workflow: WorkflowName::example(),
                 workflow_digest: Digest::example(),
@@ -1728,6 +1732,7 @@ fn persisted_events_config_and_receipts_ignore_unknown_json_fields() {
     assert_eq!(decoded_state, folded);
 
     let receipt = Receipt {
+        target: None,
         run: RunId::example(),
         through: Seq::new(6).unwrap(),
         log_digest: Digest::example(),
@@ -1840,6 +1845,7 @@ fn run_created_freezes_the_work_and_the_start_scope_but_no_host_value() {
         actor: Actor::person("alice", Surface::Cli),
         body: EventBody::RunCreated {
             project: ProjectId::example(),
+            target: None,
             workflow: WorkflowName::parse("demo").unwrap(),
             workflow_digest: Digest::of_bytes(b"wf"),
             config: Box::new(RunConfig::default()),

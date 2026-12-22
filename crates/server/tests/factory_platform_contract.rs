@@ -709,6 +709,7 @@ fn postgres_event_append_p95_under_15ms() {
         at: Timestamp::from_millis(1_700_000_000_000),
         actor: Actor::engine(),
         body: EventBody::RunCreated {
+            target: None,
             project: ProjectId::example(),
             workflow: WorkflowName::example(),
             workflow_digest: Digest::of_bytes(b"wf"),

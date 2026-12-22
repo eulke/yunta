@@ -325,7 +325,7 @@ fn top_level_hoist_name(schema: &Value) -> Option<String> {
         || title == "Page"
         || title.starts_with("Map_of_")
         || title.starts_with("Array_of_")
-        || title == "Boolean"
+        || title.eq_ignore_ascii_case("boolean")
         || title == "String"
         || title == "Null"
         || title.starts_with("Nullable_")

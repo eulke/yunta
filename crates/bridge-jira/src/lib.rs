@@ -1156,16 +1156,25 @@ async fn dispatch_jira_event(
         return Ok(JiraWebhookOutcome::IgnoredNoTrigger);
     }
 
-    let has_label = ev
-        .labels
-        .iter()
-        .any(|l| l.eq_ignore_ascii_case(&config.trigger_label));
+    let server_routed_issue = config.trigger_label.trim().is_empty()
+        && config.trigger_status.is_none()
+        && matches!(
+            client
+                .call::<_, bool>("workspace.enabled", &json!({}))
+                .await,
+            Ok(true)
+        );
+    let has_label = !config.trigger_label.trim().is_empty()
+        && ev
+            .labels
+            .iter()
+            .any(|l| l.eq_ignore_ascii_case(&config.trigger_label));
     let has_status = config.trigger_status.as_deref().is_some_and(|want| {
         ev.status_name
             .as_deref()
             .is_some_and(|got| got.eq_ignore_ascii_case(want))
     });
-    if !has_label && !has_status {
+    if !server_routed_issue && !has_label && !has_status {
         return Ok(JiraWebhookOutcome::IgnoredNoTrigger);
     }
 
@@ -1210,6 +1219,8 @@ async fn submit_jira_envelope(
             config.site_id, ev.issue_key, ev.webhook_event_id
         ),
         target: WorkItemTarget {
+            workspace: None,
+            work_item: None,
             project_id: config.default_project_id.clone(),
             workflow,
             priority: WorkItemPriority::default(),
@@ -2113,6 +2124,7 @@ mod tests {
         issue_to_run.insert("PAY-10".to_string(), active_run_id.clone());
 
         let old_finished_run = RunView {
+            target: None,
             id: old_run_id.clone(),
             revision: 5,
             workflow: "fix".into(),
@@ -2357,6 +2369,7 @@ mod tests {
 
         let make_run_json = |id: &RunId, status: yunta_domain::event::RunStatus| {
             serde_json::to_value(RunView {
+                target: None,
                 id: id.clone(),
                 revision: 1,
                 workflow: "fix".into(),

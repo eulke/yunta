@@ -1,0 +1,232 @@
+//! Intersect the authenticated role and token scope with live project grants.
+//! Aggregate reads filter rows. A single-project request reuses the existing scoped
+//! dispatcher so downstream code sees the same boundary as a project-bound token.
+
+use super::workspaces::{denied, manager, permitted, Catalog};
+use super::*;
+use yunta_domain::workspaces::Access;
+use yunta_protocol::methods::{Method, Role};
+use yunta_protocol::views::SubscriptionEvent;
+
+impl Catalog {
+    pub fn restricted(&self, auth: &AuthContext) -> bool {
+        self.revision > 0 && !manager(auth) && !matches!(auth.role, Role::Worker | Role::Deployer)
+    }
+
+    pub fn scope_request(
+        &self,
+        d: &Dispatcher,
+        auth: &AuthContext,
+        method: &str,
+        params: &Value,
+    ) -> Result<Option<AuthContext>, ProtocolError> {
+        if !self.restricted(auth) {
+            return Ok(None);
+        }
+        if auth.role == Role::BridgeRelay {
+            return match method {
+                "events.since" | "events.ack" | "initialize" | "daemon.status" => Ok(None),
+                _ => Err(denied()),
+            };
+        }
+        let rpc = Method::parse(method).ok_or_else(denied)?;
+        let level = match rpc.min_role() {
+            Role::Viewer => Access::Read,
+            Role::Runner
+                if rpc != Method::RunResume
+                    || params.get("grant_tokens").is_none_or(Value::is_null) =>
+            {
+                Access::Run
+            }
+            _ => Access::Approve,
+        };
+        let run_id = params.get("run_id").and_then(Value::as_str);
+        match method {
+            "initialize" | "subscribe" | "unsubscribe" | "project.list" | "run.list"
+            | "initiative.list" | "daemon.status" | "policy.status" | "provider.list"
+            | "provider.models" | "provider.status" => return Ok(None),
+            "decision.list" if run_id.is_none() => return Ok(None),
+            "initiative.define" | "initiative.check" => {
+                let p: InitiativeDefineParams = parse_params(params.clone())?;
+                if p.spec
+                    .stages
+                    .iter()
+                    .any(|s| !self.accessible(auth, &s.project_id, level))
+                {
+                    return Err(denied());
+                }
+                return Ok(None);
+            }
+            m if m.starts_with("initiative.") => {
+                let p: InitiativeIdParams = parse_params(params.clone())?;
+                if !d.initiative_visible(self, auth, &p.id, level) {
+                    return Err(denied());
+                }
+                return Ok(None);
+            }
+            _ => {}
+        }
+        let requested = params
+            .get("project")
+            .or_else(|| params.get("project_id"))
+            .or_else(|| {
+                (method == "project.get")
+                    .then(|| params.get("name"))
+                    .flatten()
+            })
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let batch_run = params
+            .get("batch")
+            .and_then(Value::as_array)
+            .and_then(|rows| rows.first())
+            .and_then(|row| row.get("run_id"))
+            .and_then(Value::as_str);
+        let project = if let Some(raw) = run_id.or(batch_run) {
+            let id = RunId::parse(raw).map_err(|_| denied())?;
+            d.resolve_run_spend_project(&id).ok_or_else(denied)?
+        } else if let Some(id) = requested.or(auth.project.as_deref()) {
+            id.to_string()
+        } else {
+            let choices = self
+                .items
+                .iter()
+                .flat_map(|w| &w.projects)
+                .filter(|p| self.accessible(auth, p, level))
+                .collect::<BTreeSet<_>>();
+            if choices.len() != 1 {
+                return Err(denied());
+            }
+            choices.first().ok_or_else(denied)?.to_string()
+        };
+        if !self.accessible(auth, &project, level) {
+            return Err(denied());
+        }
+        let mut scoped = auth.clone();
+        scoped.project = Some(project);
+        scoped.authorize(rpc)?;
+        Ok(Some(scoped))
+    }
+
+    pub fn check_launch(
+        &self,
+        auth: &AuthContext,
+        project: &str,
+        run: &mut RunRequest,
+    ) -> Result<(), ProtocolError> {
+        if run.work_item.is_some() {
+            return Err(denied());
+        }
+        if let Some(id) = &run.workspace {
+            if !permitted(self.get(id)?, auth, project, Access::Run) {
+                return Err(denied());
+            }
+        } else if self.restricted(auth) {
+            run.workspace = Some(self.single_workspace(auth, project)?);
+        }
+        Ok(())
+    }
+
+    pub fn single_workspace(
+        &self,
+        auth: &AuthContext,
+        project: &str,
+    ) -> Result<String, ProtocolError> {
+        let mut eligible = self
+            .items
+            .iter()
+            .filter(|w| permitted(w, auth, project, Access::Run));
+        let target = eligible.next().ok_or_else(denied)?;
+        if eligible.next().is_some() {
+            return Err(ProtocolError::invalid(
+                "workspace_required",
+                "Select a workspace for this shared project.",
+            ));
+        }
+        Ok(target.id.clone())
+    }
+
+    pub fn source_visible(&self, auth: &AuthContext, source: &str) -> bool {
+        !self.restricted(auth)
+            || auth.project.as_ref().is_some_and(|p| {
+                self.items.iter().any(|w| {
+                    permitted(w, auth, p, Access::Read) && w.knowledge.iter().any(|s| s == source)
+                })
+            })
+    }
+}
+
+impl Dispatcher {
+    pub(super) fn run_visible(&self, c: &Catalog, auth: &AuthContext, id: &RunId) -> bool {
+        !c.restricted(auth)
+            || self
+                .resolve_run_spend_project(id)
+                .is_some_and(|project| c.accessible(auth, &project, Access::Read))
+    }
+
+    pub(super) fn initiative_visible(
+        &self,
+        c: &Catalog,
+        auth: &AuthContext,
+        id: &str,
+        level: Access,
+    ) -> bool {
+        !c.restricted(auth)
+            || self.engine.store_arc().get_initiative(id).is_ok_and(|row| {
+                row.is_some_and(|(spec, _)| {
+                    !spec.stages.is_empty()
+                        && spec
+                            .stages
+                            .iter()
+                            .all(|s| c.accessible(auth, &s.project_id, level))
+                })
+            })
+    }
+
+    pub(super) fn filter_managed(
+        &self,
+        c: &Catalog,
+        auth: &AuthContext,
+        notif: RpcNotification,
+    ) -> Option<RpcNotification> {
+        let event: SubscriptionEvent = serde_json::from_value(notif.params.clone()).ok()?;
+        let can_read = |p: &str| c.accessible(auth, p, Access::Read);
+        let visible = match event {
+            SubscriptionEvent::RunChanged { change, .. } => {
+                self.run_visible(c, auth, &change.run_id)
+            }
+            SubscriptionEvent::RunVoice { run_id, .. }
+            | SubscriptionEvent::DecisionsChanged { run_id, .. } => {
+                self.run_visible(c, auth, &run_id)
+            }
+            SubscriptionEvent::RunDeleted { project_id, .. } => {
+                project_id.as_deref().is_some_and(can_read)
+            }
+            SubscriptionEvent::InitiativesChanged { initiative_id, .. } => {
+                self.initiative_visible(c, auth, &initiative_id, Access::Read)
+            }
+            SubscriptionEvent::ResyncRequired { .. } => true,
+            SubscriptionEvent::MergeQueueChanged {
+                topic,
+                project_id,
+                mut status,
+            } => {
+                status.items.retain(|i| can_read(&i.project_id));
+                let project_id = project_id.filter(|p| can_read(p));
+                if project_id.is_none() && status.items.is_empty() {
+                    return None;
+                }
+                return Some(
+                    SubscriptionEvent::MergeQueueChanged {
+                        topic,
+                        project_id,
+                        status,
+                    }
+                    .into_notification(),
+                );
+            }
+        };
+        visible.then_some(notif)
+    }
+}

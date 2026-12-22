@@ -513,6 +513,7 @@ async fn per_project_forge_factory_trusted_token_scope_and_per_project_resume() 
             at: Timestamp::from_millis(1_760_000_000_000),
             actor: Actor::person("alice", Surface::Cli),
             body: EventBody::RunCreated {
+                target: None,
                 project: ProjectId::from_origin("proj-b"),
                 workflow: WorkflowName::parse("gate-b").unwrap(),
                 workflow_digest: wf_digest_b,
@@ -662,6 +663,8 @@ async fn fail_closed_project_and_run_routing_preserves_deleted_repo_history_and_
                 RpcId::Number(3),
                 "run.start",
                 serde_json::to_value(RunRequest {
+                    workspace: None,
+                    work_item: None,
                     workflow: "wf-b".into(),
                     request: Some("run in proj-b".into()),
                     inputs: BTreeMap::new(),
@@ -972,6 +975,8 @@ async fn multi_repo_isolation_guards_idempotency_branches_draft_prs_unregistered
                 RpcId::Number(2),
                 "run.start",
                 serde_json::to_value(RunRequest {
+                    workspace: None,
+                    work_item: None,
                     workflow: "wf-a".into(),
                     request: Some("same key A".into()),
                     inputs: BTreeMap::new(),
@@ -999,6 +1004,8 @@ async fn multi_repo_isolation_guards_idempotency_branches_draft_prs_unregistered
                 RpcId::Number(3),
                 "run.start",
                 serde_json::to_value(RunRequest {
+                    workspace: None,
+                    work_item: None,
                     workflow: "wf-b".into(),
                     request: Some("same key B".into()),
                     inputs: BTreeMap::new(),
@@ -1157,6 +1164,7 @@ async fn multi_repo_isolation_guards_idempotency_branches_draft_prs_unregistered
                 at: Timestamp::from_millis(1_760_000_000_000),
                 actor: Actor::person("alice", Surface::Cli),
                 body: EventBody::RunCreated {
+                    target: None,
                     project: ProjectId::from_origin("proj-b"),
                     workflow: WorkflowName::parse("wf-b").unwrap(),
                     workflow_digest: wf_digest_b.clone(),
@@ -1500,6 +1508,7 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
                 at: Timestamp::from_millis(1_760_000_000_000),
                 actor: Actor::person("alice", Surface::Cli),
                 body: EventBody::RunCreated {
+                    target: None,
                     project: ProjectId::from_origin("alpha-repo"),
                     workflow: WorkflowName::parse("wf-a").unwrap(),
                     workflow_digest: snap.clone(),
@@ -1596,6 +1605,7 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
                 at: Timestamp::from_millis(1_760_000_000_100),
                 actor: Actor::person("alice", Surface::Cli),
                 body: EventBody::RunCreated {
+                    target: None,
                     project: ProjectId::from_origin("alpha-repo"),
                     workflow: WorkflowName::parse("wf-a").unwrap(),
                     workflow_digest: snap2,
@@ -1690,6 +1700,8 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
                 ),
                 idempotency_key: "scratch-unreg-1".into(),
                 target: yunta_domain::ingestion::WorkItemTarget {
+                    workspace: None,
+                    work_item: None,
                     project_id: "default".into(),
                     workflow: "wf-a".into(),
                     priority: yunta_domain::ingestion::WorkItemPriority::Normal,
@@ -2096,6 +2108,8 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
                 ),
                 idempotency_key: format!("scope-test-{id}"),
                 target: yunta_domain::ingestion::WorkItemTarget {
+                    workspace: None,
+                    work_item: None,
                     project_id: target_proj.into(),
                     workflow: wf.into(),
                     priority: yunta_domain::ingestion::WorkItemPriority::Normal,
@@ -2378,6 +2392,8 @@ server:
                 ),
                 idempotency_key: "route-override-777".into(),
                 target: yunta_domain::ingestion::WorkItemTarget {
+                    workspace: None,
+                    work_item: None,
                     project_id: "default".into(),
                     workflow: "triage".into(),
                     priority: yunta_domain::ingestion::WorkItemPriority::Normal,
@@ -3276,6 +3292,8 @@ server:
             ),
             idempotency_key: "route-mapped-888".into(),
             target: yunta_domain::ingestion::WorkItemTarget {
+                workspace: None,
+                work_item: None,
                 project_id: "default".into(),
                 workflow: "triage".into(),
                 priority: yunta_domain::ingestion::WorkItemPriority::Normal,
@@ -3391,6 +3409,8 @@ server:
             ),
             idempotency_key: "fast-path-unreg-999".into(),
             target: yunta_domain::ingestion::WorkItemTarget {
+                workspace: None,
+                work_item: None,
                 project_id: "default".into(),
                 workflow: "wf-a".into(),
                 priority: yunta_domain::ingestion::WorkItemPriority::Normal,
@@ -3423,4 +3443,300 @@ server:
         .expect("fast-path routing rule targeting unregistered project must fail closed")
         .data;
     assert_eq!(fast_path_err.code, ErrorCode::NotFound);
+}
+
+#[tokio::test]
+async fn forge_repo_url_query_markers_are_redacted_across_config_get_run_start_ingestion_and_historical_events(
+) {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo-private-url");
+    let person = tmp.path().join("person");
+    let data = tmp.path().join("data");
+    let sock = tmp.path().join("daemon.sock");
+    std::fs::create_dir_all(&person).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+
+    std::fs::write(
+        person.join("config.yaml"),
+        "version: 1\nnetwork:\n  upstream_proxy: http://proxy-user:PROXY_PASS_FIXTURE@proxy.corp.invalid:8080\n",
+    )
+    .unwrap();
+    init_git_repo(
+        &repo,
+        "\
+version: 1
+commands:
+  ok-a: \"true\"
+forge:
+  repo: \"https://example.invalid/team/review.git?hint=PRIVATE_FIXTURE\"
+  remote: origin
+",
+        &[("wf-a.yaml", FAST_WF_A)],
+    );
+
+    let engine = Arc::new(
+        Engine::open(
+            repo.clone(),
+            person.clone(),
+            data.clone(),
+            Arc::new(InMemoryForge::new()),
+            fixed_clock(),
+            true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
+        )
+        .unwrap(),
+    );
+    let disp = Arc::new(Dispatcher::new(Arc::clone(&engine), sock, "alice".into()).unwrap());
+    let local_admin = AuthContext::local_admin("alice".to_string());
+    let remote_admin = AuthContext::remote_principal("qa-admin".to_string(), Role::Admin, None);
+    let expected_repo_id = ProjectId::from_origin("example.invalid/team/review");
+
+    for (auth, is_remote) in [(&local_admin, false), (&remote_admin, true)] {
+        let cfg_val = disp
+            .handle_with_auth(
+                RpcRequest::new(RpcId::Number(1), "config.get", json!({})),
+                if is_remote {
+                    Surface::Web
+                } else {
+                    Surface::Cli
+                },
+                auth,
+            )
+            .await
+            .result
+            .expect("config.get must succeed");
+        let encoded = serde_json::to_string(&cfg_val).unwrap();
+        assert!(
+            !encoded.contains("PRIVATE_FIXTURE"),
+            "config.get (remote={is_remote}) leaked query marker: {encoded}"
+        );
+        assert!(
+            !encoded.contains("PROXY_PASS_FIXTURE"),
+            "config.get (remote={is_remote}) leaked proxy password: {encoded}"
+        );
+        assert_eq!(cfg_val["forge"]["repo"].as_str(), Some("team/review"));
+        assert_eq!(cfg_val["forge"]["remote"].as_str(), Some("origin"));
+        if is_remote {
+            assert!(
+                !encoded.contains("proxy.corp.invalid"),
+                "remote config.get must exclude person-layer host settings: {encoded}"
+            );
+        }
+    }
+
+    let start_val = disp
+        .handle_with_auth(
+            RpcRequest::new(RpcId::Number(2), "run.start", json!({ "workflow": "wf-a" })),
+            Surface::Cli,
+            &local_admin,
+        )
+        .await
+        .result
+        .expect("run.start must succeed");
+    let start_encoded = serde_json::to_string(&start_val).unwrap();
+    assert!(
+        !start_encoded.contains("PRIVATE_FIXTURE"),
+        "run.start leaked query marker: {start_encoded}"
+    );
+    assert!(
+        !start_encoded.contains("PROXY_PASS_FIXTURE"),
+        "run.start leaked host proxy credential: {start_encoded}"
+    );
+    let started_run: RunView = serde_json::from_value(start_val).unwrap();
+    let started_target = started_run
+        .target
+        .as_ref()
+        .expect("run.start must record run target");
+    assert_eq!(started_target.repository.as_deref(), Some("team/review"));
+    assert_eq!(started_target.repository_id, expected_repo_id);
+
+    for (auth, is_remote) in [(&local_admin, false), (&remote_admin, true)] {
+        let ev_val = disp
+            .handle_with_auth(
+                RpcRequest::new(
+                    RpcId::Number(3),
+                    "run.events",
+                    serde_json::to_value(RunEventsParams {
+                        run_id: started_run.id.clone(),
+                        cursor: None,
+                        limit: None,
+                    })
+                    .unwrap(),
+                ),
+                if is_remote {
+                    Surface::Web
+                } else {
+                    Surface::Cli
+                },
+                auth,
+            )
+            .await
+            .result
+            .expect("run.events must succeed");
+        let ev_encoded = serde_json::to_string(&ev_val).unwrap();
+        assert!(
+            !ev_encoded.contains("PRIVATE_FIXTURE"),
+            "run.events (remote={is_remote}) leaked query marker: {ev_encoded}"
+        );
+        assert!(
+            !ev_encoded.contains("proxy.corp.invalid"),
+            "run.events (remote={is_remote}) must exclude host config details: {ev_encoded}"
+        );
+        let page: Page<Event> = serde_json::from_value(ev_val).unwrap();
+        let EventBody::RunCreated {
+            project,
+            target,
+            config,
+            ..
+        } = &page.items[0].body
+        else {
+            panic!("first event must be RunCreated");
+        };
+        assert_eq!(*project, expected_repo_id);
+        assert_eq!(
+            target.as_deref().and_then(|t| t.repository.as_deref()),
+            Some("team/review")
+        );
+        assert_eq!(config.forge.repo.as_deref(), Some("team/review"));
+        assert_eq!(config.forge.remote, "origin");
+    }
+
+    let ingest_params = serde_json::to_value(yunta_protocol::methods::IngestionSubmitParams {
+        envelope: yunta_domain::ingestion::WorkItemEnvelope {
+            source: yunta_domain::ingestion::WorkItemSource::Github,
+            external_id: "team/review#42".into(),
+            fingerprint: yunta_domain::ingestion::WorkItemEnvelope::github_fingerprint(
+                "team", "review", 42,
+            ),
+            idempotency_key: "ingest-redact-42".into(),
+            target: yunta_domain::ingestion::WorkItemTarget {
+                workspace: None,
+                work_item: None,
+                project_id: "default".into(),
+                workflow: "wf-a".into(),
+                priority: yunta_domain::ingestion::WorkItemPriority::Normal,
+            },
+            trigger_actor: yunta_domain::ingestion::WorkItemTriggerActor {
+                external_account_id: "alice".into(),
+            },
+            content_trust: yunta_domain::ingestion::ContentTrust::Internal,
+            payload: yunta_domain::ingestion::WorkItemPayload {
+                title: "Verify ingestion redaction".into(),
+                body_markdown: "Ensure RunCreated config redacts query markers".into(),
+                issue_type: Some("Bug".into()),
+                labels: Vec::new(),
+                acceptance_criteria: Vec::new(),
+                artifacts: Vec::new(),
+            },
+            callback: None,
+        },
+        cooldown_ms: None,
+    })
+    .unwrap();
+    let ingest_val = disp
+        .handle_with_auth(
+            RpcRequest::new(RpcId::Number(4), "ingestion.submit", ingest_params),
+            Surface::Bridge,
+            &local_admin,
+        )
+        .await
+        .result
+        .expect("ingestion.submit must succeed");
+    let ingest_run_id = RunId::parse(
+        ingest_val
+            .get("run_id")
+            .and_then(Value::as_str)
+            .expect("ingestion.submit must return run_id"),
+    )
+    .unwrap();
+    let ingest_evs = engine.store_arc().events_for_run(&ingest_run_id).unwrap();
+    let ingest_encoded = serde_json::to_string(&ingest_evs).unwrap();
+    assert!(
+        !ingest_encoded.contains("PRIVATE_FIXTURE"),
+        "stored ingestion RunCreated leaked query marker: {ingest_encoded}"
+    );
+    let EventBody::RunCreated {
+        project,
+        target,
+        config,
+        ..
+    } = &ingest_evs[0].body
+    else {
+        panic!("first ingestion event must be RunCreated");
+    };
+    assert_eq!(*project, expected_repo_id);
+    assert_eq!(
+        target.as_deref().and_then(|t| t.repository.as_deref()),
+        Some("team/review")
+    );
+    assert_eq!(config.forge.repo.as_deref(), Some("team/review"));
+    assert_eq!(config.forge.remote, "origin");
+
+    let historical_run_id = RunId::from_parts(1_760_000_000_200, 0xA201);
+    let mut historical_cfg = yunta_domain::config::RunConfig::default();
+    historical_cfg.forge.repo =
+        Some("https://example.invalid/team/review.git?hint=PRIVATE_FIXTURE".to_string());
+    historical_cfg.forge.remote = "/private/host/remote".to_string();
+    engine
+        .store_arc()
+        .append(&Event {
+            run: historical_run_id.clone(),
+            seq: Seq::FIRST,
+            at: Timestamp::from_millis(1_760_000_000_000),
+            actor: Actor::engine(),
+            body: EventBody::RunCreated {
+                project: expected_repo_id.clone(),
+                target: None,
+                workflow: WorkflowName::parse("wf-a").unwrap(),
+                workflow_digest: yunta_domain::id::Digest::example(),
+                config: Box::new(historical_cfg),
+                base_sha: "0000000000000000000000000000000000000000".to_string(),
+                inputs: BTreeMap::new(),
+                given_gates: BTreeMap::new(),
+                work_item_fingerprint: None,
+                effective_level: None,
+                spend_project: Some("default".to_string()),
+                ask_always: false,
+                runner_overrides: BTreeMap::new(),
+                merge_repair_item_id: None,
+                workflow_pack: None,
+                workflow_pack_digest: None,
+                project_config_blob: None,
+                remote_caller: false,
+            },
+        })
+        .unwrap();
+    let hist_ev_val = disp
+        .handle_with_auth(
+            RpcRequest::new(
+                RpcId::Number(5),
+                "run.events",
+                serde_json::to_value(RunEventsParams {
+                    run_id: historical_run_id,
+                    cursor: None,
+                    limit: None,
+                })
+                .unwrap(),
+            ),
+            Surface::Web,
+            &remote_admin,
+        )
+        .await
+        .result
+        .expect("remote run.events on historical run must succeed");
+    let hist_encoded = serde_json::to_string(&hist_ev_val).unwrap();
+    assert!(
+        !hist_encoded.contains("PRIVATE_FIXTURE"),
+        "remote run.events leaked historical query marker: {hist_encoded}"
+    );
+    assert!(
+        !hist_encoded.contains("/private/host/remote"),
+        "remote run.events leaked historical unsafe remote: {hist_encoded}"
+    );
+    let hist_page: Page<Event> = serde_json::from_value(hist_ev_val).unwrap();
+    let EventBody::RunCreated { config, .. } = &hist_page.items[0].body else {
+        panic!("historical event must be RunCreated");
+    };
+    assert_eq!(config.forge.repo.as_deref(), Some("team/review"));
+    assert_eq!(config.forge.remote, "<redacted>");
 }

@@ -146,7 +146,7 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
     status: "active" | "waiting" | "stopped" | "all",
     project?: string | null,
   ) => {
-    setActiveProject(project ? project : null);
+    if (project !== activeProject) setActiveProject(project ?? null);
     void navigate({
       to: "/work",
       search: {

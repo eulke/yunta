@@ -26,7 +26,7 @@ use yunta_providers::declaration::ProviderKind;
 use yunta_providers::port::{ProviderRuntime, SessionControl};
 use yunta_store::backend::{BlobBackend, ControlStore};
 use yunta_store::traits::EventStore;
-use yunta_workspace::manager::WorkspaceManager;
+use yunta_workspace::manager::WorktreeManager;
 
 use crate::engine::Clock;
 
@@ -1265,7 +1265,7 @@ pub struct EngineRuntimeHandle {
     pub active_policy: Arc<Mutex<Option<yunta_domain::policy::OrgPolicy>>>,
     pub cached_resolved_secrets: Arc<Mutex<std::collections::VecDeque<String>>>,
     pub extra_redaction_secrets: Arc<Mutex<Option<crate::engine::ExtraSecretsHook>>>,
-    pub workspace: WorkspaceManager,
+    pub workspace: WorktreeManager,
     pub clock: Clock,
     pub id_counter: Arc<Mutex<u128>>,
     pub run_event_sink: Arc<Mutex<Option<RunEventSink>>>,

@@ -21,9 +21,9 @@ use yunta_domain::id::{Digest, RunId};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::views::{
     DaemonNoticeTone, DaemonStatusView, MigrationApplyResult, MigrationDomain, MigrationPlanView,
-    MigrationRisk, MigrationSeverity, PackSummary, PreflightReport, ProviderStatusView, RunView,
-    StatsView, VerifyReport, WorkflowCheckView, WorkflowGraphView, WorkflowInputKind,
-    WorkflowInputView, WorkflowSourceView, WorkflowSummaryView,
+    MigrationRisk, MigrationSeverity, PackSummary, PreflightReport, ProviderStatusView,
+    RunTargetView, RunView, StatsView, VerifyReport, WorkflowCheckView, WorkflowGraphView,
+    WorkflowInputKind, WorkflowInputView, WorkflowSourceView, WorkflowSummaryView,
 };
 
 use crate::blocks::{
@@ -39,6 +39,138 @@ pub use crate::method_views::{
 
 /// Maximum node columns per horizontal band before wrapping wide workflow graphs.
 const WORKFLOW_GRAPH_MAX_COLUMNS: usize = 5;
+
+fn short_repository_id(id: &yunta_domain::id::ProjectId) -> &str {
+    let raw = id.as_str();
+    let hex = raw.strip_prefix("sha256:").unwrap_or(raw);
+    let end = hex.len().min(12);
+    &hex[..end]
+}
+
+fn read_mode_label(mode: yunta_domain::config::ReadMode) -> &'static str {
+    match mode {
+        yunta_domain::config::ReadMode::Open => "open",
+        yunta_domain::config::ReadMode::PrivateHome => "private-home",
+        yunta_domain::config::ReadMode::Allowlist => "allowlist",
+    }
+}
+
+/// Compact destination for run lists, details and terminal filters.
+#[must_use]
+pub fn run_target_label(target: &RunTargetView) -> String {
+    let mut label = match &target.workspace {
+        Some(workspace) => format!("{workspace} / {}", target.project_id),
+        None => target.project_id.clone(),
+    };
+    match &target.repository {
+        Some(repository) if repository != &target.project_id => {
+            label.push_str(&format!(" ({repository})"));
+        }
+        Some(_) => {}
+        None => {
+            label.push_str(&format!(
+                " (local:{})",
+                short_repository_id(&target.repository_id)
+            ));
+        }
+    }
+    if let Some(item) = &target.work_item {
+        label.push_str(&format!(" [{item}]"));
+    }
+    label
+}
+
+/// Authorized read context for a run: declared context paths, knowledge sources, and host read mode.
+#[must_use]
+pub fn run_read_context_label(target: &RunTargetView) -> Option<String> {
+    let mut parts = Vec::new();
+    if !target.read_paths.is_empty() {
+        parts.push(target.read_paths.join(", "));
+    }
+    if !target.knowledge_sources.is_empty() {
+        parts.push(format!(
+            "knowledge: {}",
+            target.knowledge_sources.join(", ")
+        ));
+    }
+    match (parts.is_empty(), target.read_mode) {
+        (true, None) => None,
+        (true, Some(mode)) => Some(format!("repository ({})", read_mode_label(mode))),
+        (false, None) => Some(parts.join(" · ")),
+        (false, Some(mode)) => Some(format!("{} ({})", parts.join(" · "), read_mode_label(mode))),
+    }
+}
+
+/// A runtime scope can permit writes even when no static paths are known.
+#[must_use]
+pub fn run_scope_label(target: &RunTargetView) -> String {
+    let mut scopes = target.writable_paths.clone();
+    if target.dynamic_scope {
+        scopes.push("paths selected at runtime".to_owned());
+    }
+    if scopes.is_empty() {
+        "read only".to_owned()
+    } else {
+        scopes.join(", ")
+    }
+}
+
+/// Protected path patterns that writes cannot modify by default.
+#[must_use]
+pub fn run_protected_label(target: &RunTargetView) -> Option<String> {
+    (!target.protected_paths.is_empty()).then(|| target.protected_paths.join(", "))
+}
+
+/// Declared delivery gates, guards, invariants, and publication targets.
+#[must_use]
+pub fn run_delivery_conditions_label(target: &RunTargetView) -> Option<String> {
+    (!target.delivery_conditions.is_empty()).then(|| target.delivery_conditions.join(", "))
+}
+
+fn append_target_facts(
+    rows: &mut Vec<KeyValueRow>,
+    target: &RunTargetView,
+    delivered: Option<bool>,
+) {
+    if let Some(workspace) = &target.workspace {
+        rows.push(kv_code("workspace", workspace));
+    }
+    rows.push(kv_code("project", &target.project_id));
+    match &target.repository {
+        Some(repository) => rows.push(kv_code("repository", repository)),
+        None => rows.push(kv_code(
+            "repository",
+            format!("local ({})", short_repository_id(&target.repository_id)),
+        )),
+    }
+    rows.push(kv_code("repository id", target.repository_id.as_str()));
+    if let Some(item) = &target.work_item {
+        rows.push(kv_code("work item", item));
+    }
+    if let Some(read_ctx) = run_read_context_label(target) {
+        rows.push(kv("read context", read_ctx));
+    }
+    rows.push(kv("write scope", run_scope_label(target)));
+    if let Some(protected) = run_protected_label(target) {
+        rows.push(kv_code("protected paths", protected));
+    }
+    if let Some(delivery) = run_delivery_conditions_label(target) {
+        rows.push(kv("delivery conditions", delivery));
+    }
+    if !target.changed_paths.is_empty() {
+        let key = match delivered {
+            Some(false) => "audited changes (not delivered)",
+            Some(true) | None => "audited changes (observed)",
+        };
+        rows.push(kv_code(key, target.changed_paths.join(", ")));
+    }
+    if !target.rejected_paths.is_empty() {
+        rows.push(kv_code(
+            "rejected attempts",
+            target.rejected_paths.join(", "),
+        ));
+    }
+}
 
 /// Renders a single [`RunView`] as a status page with header badges, facts,
 /// node route table, open decisions, and delivery verdicts.
@@ -95,6 +227,15 @@ pub fn render_run_status(run: &RunView) -> Document {
             ),
         ),
     ];
+    if let Some(target) = &run.target {
+        append_target_facts(
+            &mut facts,
+            target,
+            Some(run.outcome == Some(RunOutcome::Delivered)),
+        );
+    } else if let Some(project) = &run.project {
+        facts.push(kv_code("project", project));
+    }
     let (reviewed, required) = run.review_progress();
     if required > 0 {
         facts.push(kv(
@@ -343,6 +484,7 @@ pub fn render_run_list_with_all_ids(runs: &[RunView], all_ids: &[RunId]) -> Docu
     let mut stopped = Vec::new();
     let mut finalized = Vec::new();
 
+    let show_target = runs.iter().any(|run| run.target.is_some());
     for run in ordered_runs(runs) {
         let full = run.id.as_str();
         let short = run.id.short_id();
@@ -368,10 +510,20 @@ pub fn render_run_list_with_all_ids(runs: &[RunView], all_ids: &[RunId]) -> Docu
             }
             rt.push_run(TextRun::plain(unique_tail).tone(Tone::Accent))
         };
-        let row = TableRow::new(vec![
+        let mut cells = vec![
             id_cell,
             cell_toned(run_status_tone(run.status), run_status_label(run.status)),
             cell_plain(&run.workflow),
+        ];
+        if show_target {
+            let label = run
+                .target
+                .as_ref()
+                .map(run_target_label)
+                .or_else(|| run.project.clone());
+            cells.push(cell_plain(label.as_deref().unwrap_or("unknown")));
+        }
+        cells.extend([
             cell_plain(
                 run.request
                     .as_deref()
@@ -379,6 +531,7 @@ pub fn render_run_list_with_all_ids(runs: &[RunView], all_ids: &[RunId]) -> Docu
             ),
             cell_toned(Tone::Muted, format!("rev {}", run.revision)),
         ]);
+        let row = TableRow::new(cells);
         match run.status {
             RunStatus::Waiting => needs_you.push(row),
             RunStatus::Running => active.push(row),
@@ -395,20 +548,12 @@ pub fn render_run_list_with_all_ids(runs: &[RunView], all_ids: &[RunId]) -> Docu
         ("finished / closed", Tone::Muted, finalized),
     ] {
         if !rows.is_empty() {
-            doc = doc.with(section_toned(
-                tone,
-                label,
-                vec![table_block(
-                    vec![
-                        col_left("Run"),
-                        col_left("State"),
-                        col_left("Workflow"),
-                        col_left("Summary"),
-                        col_right("Rev"),
-                    ],
-                    rows,
-                )],
-            ));
+            let mut columns = vec![col_left("Run"), col_left("State"), col_left("Workflow")];
+            if show_target {
+                columns.push(col_left("Target"));
+            }
+            columns.extend([col_left("Summary"), col_right("Rev")]);
+            doc = doc.with(section_toned(tone, label, vec![table_block(columns, rows)]));
         }
     }
     doc
@@ -832,13 +977,21 @@ fn format_workflow_input_line(input: &WorkflowInputView) -> String {
     }
 }
 
+fn preflight_header(report: &PreflightReport) -> Document {
+    let mut rows = vec![
+        kv("status", report.status()),
+        kv_code("base", &report.base_sha),
+    ];
+    if let Some(target) = &report.target {
+        append_target_facts(&mut rows, target, None);
+    }
+    titled_doc(format!("Preflight: {}", report.workflow)).with(kv_block(rows))
+}
+
 /// Renders a preflight report.
 #[must_use]
 pub fn render_preflight(report: &PreflightReport) -> Document {
-    let mut doc = titled_doc(format!("Preflight: {}", report.workflow)).with(kv_block(vec![
-        kv("status", report.status()),
-        kv_code("base", &report.base_sha),
-    ]));
+    let mut doc = preflight_header(report);
     for issue in &report.issues {
         doc = doc.with(problem_callout(&issue.message, Some(&issue.fix)));
     }
@@ -859,10 +1012,7 @@ pub fn render_preflight(report: &PreflightReport) -> Document {
 /// Renders only preflight status and warnings for advisory stderr output when preflight passes.
 #[must_use]
 pub fn render_preflight_warnings(report: &PreflightReport) -> Document {
-    let mut doc = titled_doc(format!("Preflight: {}", report.workflow)).with(kv_block(vec![
-        kv("status", report.status()),
-        kv_code("base", &report.base_sha),
-    ]));
+    let mut doc = preflight_header(report);
     for warn in &report.warnings {
         doc = doc.with(note(format!("warning: {warn}")));
     }
@@ -903,6 +1053,9 @@ pub fn render_receipt(receipt: &Receipt) -> Document {
         ),
         kv("cache hit rate", format!("{cache_hit_pct:.1}%")),
     ];
+    if let Some(target) = &receipt.target {
+        append_target_facts(&mut rows, target, Some(receipt.delivered_commit.is_some()));
+    }
     for (start, pending) in &receipt.pending_usage {
         let observed = pending
             .reported
@@ -972,7 +1125,7 @@ pub fn render_receipt_pr_document(
         ));
     }
 
-    doc = doc.with(kv_block(vec![
+    let mut summary_rows = vec![
         kv_code("run", receipt.run.as_str()),
         kv_code("workflow", wf_name),
         kv_code(
@@ -984,7 +1137,15 @@ pub fn render_receipt_pr_document(
             format!("log digest (through seq {})", receipt.through.get()),
             receipt.log_digest.as_str(),
         ),
-    ]));
+    ];
+    if let Some(target) = &receipt.target {
+        append_target_facts(
+            &mut summary_rows,
+            target,
+            Some(receipt.delivered_commit.is_some()),
+        );
+    }
+    doc = doc.with(kv_block(summary_rows));
 
     // Per-task 4-phase breakdown (`base -> proof -> head -> delivered`), keyed by owning
     // node path + task ID so sibling sub-workflow tasks with matching IDs stay distinct.
@@ -1257,6 +1418,20 @@ pub fn render_verify(report: &VerifyReport) -> Document {
     ];
     if let Some(digest) = &report.receipt_digest {
         rows.push(kv_code("digest", digest.as_str()));
+    }
+    if let Some(target) = report
+        .receipt
+        .as_ref()
+        .and_then(|receipt| receipt.target.as_ref())
+    {
+        append_target_facts(
+            &mut rows,
+            target,
+            report
+                .receipt
+                .as_ref()
+                .map(|receipt| receipt.delivered_commit.is_some()),
+        );
     }
     let mut doc = titled_doc("Receipt verification").with(kv_block(rows));
     for reason in &report.reasons {
@@ -1834,6 +2009,7 @@ mod tests {
         let hidden_colliding_4 = RunId::parse("01ARZ3NDEKTSV4RRFFQ68G5FAV").expect("valid ulid");
 
         let sample_run = RunView {
+            target: None,
             id: visible_id.clone(),
             revision: 1,
             workflow: "ship".into(),
@@ -1925,5 +2101,66 @@ mod tests {
                 ("69G5FAV".to_string(), Tone::Accent),
             ]
         );
+    }
+
+    #[test]
+    fn target_rendering_shows_read_context_protected_scope_delivery_and_observed_vs_delivered() {
+        let target = RunTargetView {
+            project_id: "payments".into(),
+            repository_id: yunta_domain::id::ProjectId::example(),
+            repository: None,
+            workspace: Some("finance".into()),
+            work_item: Some("FIN-9".into()),
+            read_mode: Some(yunta_domain::config::ReadMode::Allowlist),
+            read_paths: vec!["docs/spec.md".into()],
+            knowledge_sources: vec!["handbook".into()],
+            writable_paths: vec!["src/**".into()],
+            dynamic_scope: true,
+            protected_paths: vec![".yunta".into(), "secrets/**".into()],
+            delivery_conditions: vec!["guard:check".into(), "pull_request (-> main)".into()],
+            changed_paths: vec!["src/lib.rs".into(), "secrets/prod.env".into()],
+            rejected_paths: vec!["secrets/prod.env".into()],
+        };
+
+        let label = run_target_label(&target);
+        assert!(label.starts_with("finance / payments (local:"), "{label}");
+        assert!(label.ends_with(" [FIN-9]"), "{label}");
+        assert_eq!(
+            run_read_context_label(&target).as_deref(),
+            Some("docs/spec.md · knowledge: handbook (allowlist)")
+        );
+        assert_eq!(
+            run_scope_label(&target),
+            "src/**, paths selected at runtime"
+        );
+        assert_eq!(
+            run_protected_label(&target).as_deref(),
+            Some(".yunta, secrets/**")
+        );
+        assert_eq!(
+            run_delivery_conditions_label(&target).as_deref(),
+            Some("guard:check, pull_request (-> main)")
+        );
+
+        let mut rows = Vec::new();
+        append_target_facts(&mut rows, &target, Some(false));
+        let keys: Vec<&str> = rows.iter().map(|r| r.key.as_str()).collect();
+        assert!(keys.contains(&"repository id"), "{keys:?}");
+        assert!(keys.contains(&"read context"), "{keys:?}");
+        assert!(keys.contains(&"protected paths"), "{keys:?}");
+        assert!(keys.contains(&"delivery conditions"), "{keys:?}");
+        assert!(
+            keys.contains(&"audited changes (not delivered)"),
+            "{keys:?}"
+        );
+        assert!(keys.contains(&"rejected attempts"), "{keys:?}");
+
+        let mut receipt = Receipt::example();
+        receipt.target = Some(target);
+        let pr_doc = render_receipt_pr_document(&receipt, &Digest::example(), "ship", &[]);
+        let pr_text = format!("{pr_doc:?}");
+        assert!(pr_text.contains("audited changes (observed)"), "{pr_text}");
+        assert!(pr_text.contains("delivery conditions"), "{pr_text}");
+        assert!(pr_text.contains("protected paths"), "{pr_text}");
     }
 }

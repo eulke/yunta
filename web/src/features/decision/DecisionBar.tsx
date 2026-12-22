@@ -1,5 +1,6 @@
 import { AlertTriangle, CheckCircle2, Lock, Send } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { OperationInputs, operationInputsSignature } from "../../components/OperationInputs";
 import { ErrorBanner } from "../../components/StateNotice";
 import { Button, TonePill } from "../../components/ui";
 import {
@@ -63,9 +64,11 @@ export function DecisionBar({
   containerRef: React.RefObject<HTMLDivElement | null>;
 }) {
   const [selectedOption, setSelectedOption] = useState<string | null>(null);
+  const inputsSig = operationInputsSignature(decision.operation_inputs);
   const [openedAt, setOpenedAt] = useState<{
     runRev: number | undefined;
     notes: number;
+    inputsSig: string;
   } | null>(null);
   // The offer the open confirmation was armed against, taken from the first view that offers the
   // option: a withheld option asked for again opens before the fresh view reaches this bar.
@@ -82,6 +85,7 @@ export function DecisionBar({
   useEffect(() => {
     setSelectedOption(null);
     setOpenedAt(null);
+    setArmedOffer(null);
     setArmed(false);
     setAckUnopened(false);
     onConfirmOpenChange?.(false);
@@ -99,11 +103,12 @@ export function DecisionBar({
   if (offer !== null && armedOffer !== null && offer !== armedOffer) {
     setSelectedOption(null);
     setOpenedAt(null);
+    setArmedOffer(null);
   }
-  const confirmOpen = Boolean(decision.open && selectedEntry);
+  const confirmOpen = Boolean(decision.open && canResolve && selectedEntry);
 
   const openConfirmFor = (entry: DecisionMenuEntry) => {
-    setOpenedAt({ runRev: runRevision, notes: noteCount });
+    setOpenedAt({ runRev: runRevision, notes: noteCount, inputsSig });
     setSelectedOption(entry.option);
     setArmedOffer(null);
     setGrantAmount(entry.grant?.amount ?? "");
@@ -114,6 +119,9 @@ export function DecisionBar({
   // configuration `rebind` applies), so asking for one reads the decision once and opens the
   // confirmation when the fresh view offers it.
   const askWithheld = (option: string) => {
+    if (!canResolve) {
+      return;
+    }
     const asked = decision.id;
     void onReadAgain().then((fresh) => {
       const entry = fresh?.menu.find((m) => m.option === option);
@@ -126,6 +134,7 @@ export function DecisionBar({
   const closeConfirm = () => {
     setSelectedOption(null);
     setOpenedAt(null);
+    setArmedOffer(null);
     onConfirmOpenChange?.(false);
   };
 
@@ -139,10 +148,11 @@ export function DecisionBar({
     openedAt.runRev !== undefined &&
     runRevision !== openedAt.runRev;
   const notesChanged = openedAt !== null && noteCount !== openedAt.notes;
-  const staleConfirm = selectedOption !== null && (runRevChanged || notesChanged);
+  const inputsChanged = openedAt !== null && inputsSig !== openedAt.inputsSig;
+  const staleConfirm = selectedOption !== null && (runRevChanged || notesChanged || inputsChanged);
 
   // Enforce >= 400 ms arm lock and move keyboard focus when Step 2 opens.
-  // Deliberately omit `runRevision` and `noteCount` from dependencies so live
+  // Deliberately omit `runRevision`, `noteCount`, and `inputsSig` from dependencies so live
   // bumps while Step 2 is open keep `openedAt` pinned and invalidate signing.
   useEffect(() => {
     if (!selectedOption) {
@@ -157,13 +167,14 @@ export function DecisionBar({
     return () => clearTimeout(timer);
   }, [selectedOption]);
 
-  // Close Step 2 confirmation cleanly if decision gets resolved externally.
+  // Close Step 2 confirmation cleanly if decision gets resolved externally or approver access drops.
   useEffect(() => {
-    if (!decision.open) {
+    if (!decision.open || !canResolve) {
       setSelectedOption(null);
       setOpenedAt(null);
+      setArmedOffer(null);
     }
-  }, [decision.open]);
+  }, [decision.open, canResolve]);
 
   if (!decision.open) {
     return (
@@ -230,16 +241,16 @@ export function DecisionBar({
       ref={containerRef}
       tabIndex={-1}
       className={`shrink-0 border-t border-border-default shadow-md focus:outline-none ${
-        selectedEntry ? "bg-surface-raised" : "bg-surface-base px-4 py-3 md:px-6"
+        confirmOpen ? "bg-surface-raised" : "bg-surface-base px-4 py-3 md:px-6"
       }`}
     >
-      {resolveError && !selectedEntry ? (
+      {resolveError && !confirmOpen ? (
         <div className="mb-3">
           <ErrorBanner error={resolveError} />
         </div>
       ) : null}
 
-      {!selectedEntry ? (
+      {!confirmOpen || !selectedEntry ? (
         <div className="space-y-2.5">
           {!canResolve ? (
             <div className="flex items-center gap-2 text-caption text-tone-info-fg">
@@ -368,6 +379,7 @@ export function DecisionBar({
             } else if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
               e.preventDefault();
               const canSign =
+                canResolve &&
                 armed &&
                 selectedEntry.offered &&
                 runRevision !== undefined &&
@@ -407,6 +419,11 @@ export function DecisionBar({
               {decision.question}
             </p>
           ) : null}
+          <OperationInputs
+            inputs={decision.operation_inputs}
+            description="Untrusted values submitted for this operation. Verify before signing."
+            compact
+          />
           {staleConfirm ? (
             <div
               role="alert"
@@ -416,7 +433,9 @@ export function DecisionBar({
               <span>
                 {runRevChanged && runRevision !== undefined
                   ? `This run updated to revision ${runRevision} while confirmation was open.`
-                  : "Decision notes changed while confirmation was open."}{" "}
+                  : inputsChanged
+                    ? "Submitted operation inputs changed while confirmation was open."
+                    : "Decision notes changed while confirmation was open."}{" "}
                 Cancel and inspect the updated state before signing.
               </span>
             </div>
@@ -571,6 +590,7 @@ export function DecisionBar({
                 variant="primary"
                 size="sm"
                 disabled={
+                  !canResolve ||
                   !armed ||
                   !selectedEntry.offered ||
                   runRevision === undefined ||

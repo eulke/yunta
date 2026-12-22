@@ -281,6 +281,7 @@ fn verifies_total() {
         previous_round: None,
         resolved_option: None,
         resolved_text: None,
+        operation_inputs: BTreeMap::new(),
         launch_issues: Vec::new(),
         config_drift: None,
     }
@@ -290,6 +291,7 @@ fn verifies_total() {
 #[must_use]
 pub fn all_stories() -> Vec<Story> {
     let run = RunView {
+        target: None,
         id: RunId::parse("R-001").unwrap_or_else(|_| RunId::example()),
         revision: 4,
         workflow: "fragua".into(),

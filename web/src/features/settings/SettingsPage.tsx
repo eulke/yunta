@@ -42,6 +42,7 @@ import {
   useProjectInitPreview,
   useSettingsMutations,
 } from "../../protocol/queries";
+import { OrganizationsAndTeamsSection } from "../organizations/OrganizationsAndTeamsSection";
 import { computeLineDiff, type DiffPreviewLine } from "./yamlDiff";
 
 export type SettingsScope = "person" | "project" | "organization";
@@ -1565,20 +1566,25 @@ export function SettingsPage({ scope }: { scope: SettingsScope }) {
         )
       ) : maintenanceReason ? (
         <MaintenanceNotice reason={maintenanceReason} />
-      ) : policyQuery.isLoading ? (
-        <LoadingSkeleton rows={3} label="Loading organization policy" />
-      ) : policyQuery.isError ? (
-        <ErrorBanner error={policyQuery.error} onRetry={() => void policyQuery.refetch()} />
-      ) : policyQuery.data ? (
-        <OrganizationPolicySection
-          policy={policyQuery.data.policy}
-          active={policyQuery.data.active}
-          keyId={policyQuery.data.key_id}
-          gatewayEnabled={policyQuery.data.gateway_enabled}
-          isAdmin={isAdmin}
-          onDirtyChange={setHasUnsavedDraft}
-        />
-      ) : null}
+      ) : (
+        <div className="space-y-8">
+          {policyQuery.isLoading ? (
+            <LoadingSkeleton rows={3} label="Loading organization policy" />
+          ) : policyQuery.isError ? (
+            <ErrorBanner error={policyQuery.error} onRetry={() => void policyQuery.refetch()} />
+          ) : policyQuery.data ? (
+            <OrganizationPolicySection
+              policy={policyQuery.data.policy}
+              active={policyQuery.data.active}
+              keyId={policyQuery.data.key_id}
+              gatewayEnabled={policyQuery.data.gateway_enabled}
+              isAdmin={isAdmin}
+              onDirtyChange={setHasUnsavedDraft}
+            />
+          ) : null}
+          <OrganizationsAndTeamsSection workspaceReady={workspaceReady} />
+        </div>
+      )}
 
       <ConfirmModal
         open={Boolean(promoteConfirm)}

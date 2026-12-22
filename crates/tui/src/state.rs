@@ -951,11 +951,19 @@ impl TuiApp {
         }
         let ranked = fuzzy_rank(query, &base, |r| {
             format!(
-                "{} {} {} {}",
+                "{} {} {} {} {} {}",
                 r.id.as_str(),
                 r.id.short_id(),
                 r.workflow,
-                r.request.as_deref().unwrap_or("")
+                r.request.as_deref().unwrap_or(""),
+                r.target
+                    .as_ref()
+                    .map(yunta_render::views::run_target_label)
+                    .unwrap_or_default(),
+                r.target
+                    .as_ref()
+                    .map(|t| t.repository_id.as_str())
+                    .unwrap_or("")
             )
         });
         ranked
@@ -6916,6 +6924,7 @@ pub fn seeded_app() -> TuiApp {
     dec_seeded.run = run_waiting_id.clone();
 
     let run_waiting = RunView {
+        target: None,
         id: run_waiting_id.clone(),
         revision: 4,
         workflow: "fragua".into(),
@@ -6994,6 +7003,7 @@ pub fn seeded_app() -> TuiApp {
     };
 
     let run_running = RunView {
+        target: None,
         id: run_running_id.clone(),
         revision: 3,
         workflow: "bugfix-repro".into(),
@@ -7031,6 +7041,7 @@ pub fn seeded_app() -> TuiApp {
     };
 
     let run_stopped = RunView {
+        target: None,
         id: run_stopped_id,
         revision: 2,
         workflow: "test-coverage".into(),

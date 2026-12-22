@@ -10,6 +10,8 @@
 //! - Every pushed notification is tagged with its transport `generation` (`u64`) so
 //!   runtime daemon switches discard stale in-flight RPCs and buffered push frames.
 
+mod workspaces_rpc;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,6 +28,7 @@ use yunta_client::ws::WssClient;
 use yunta_domain::event::{RunStatus, Surface};
 use yunta_domain::id::{DecisionId, OptionId, RunId};
 use yunta_domain::metrics::MetricsSummaryView;
+use yunta_domain::workspaces::{Access, Workspace, WorkspaceListResult, WorkspaceSaveParams};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
     AckResult, ConfigGetParams, ConfigSaveParams, DecisionGetParams, DecisionMarkOpenedParams,
@@ -36,8 +39,8 @@ use yunta_protocol::methods::{
     PolicyStatusView, PreflightMode, ProjectInitParams, ProjectParams, ProviderProbeParams,
     ProviderProbeResult, Role, RunActionParams, RunDeleteParams, RunDeleteResult, RunIdParams,
     RunListParams, RunPreflightParams, RunRequest, RunResumeParams, RunStartParams,
-    SessionMessageParams, WorkflowCheckParams, WorkflowGetParams, WorkflowSaveParams,
-    WorkflowSaveResult,
+    SessionMessageParams, WorkflowCheckParams, WorkflowGetParams, WorkflowListParams,
+    WorkflowSaveParams, WorkflowSaveResult,
 };
 use yunta_protocol::rpc::RpcNotification;
 use yunta_protocol::views::{
@@ -1125,6 +1128,13 @@ pub struct DaemonConnection {
     preflight_seq: Arc<AtomicU64>,
     migration_plan_seq: Arc<AtomicU64>,
     init_preview_seq: Arc<AtomicU64>,
+    workspace_admin_seq: Arc<AtomicU64>,
+    workspace_workflows_seq: Arc<AtomicU64>,
+    work_list_seq: Arc<AtomicU64>,
+    work_detail_seq: Arc<AtomicU64>,
+    work_diagnose_seq: Arc<AtomicU64>,
+    work_review_preflight_seq: Arc<AtomicU64>,
+    initiative_check_seq: Arc<AtomicU64>,
     watched_run: Arc<Mutex<Option<String>>>,
     loading_decisions: Arc<Mutex<BTreeSet<DecisionId>>>,
     loading_workflows: Arc<Mutex<BTreeSet<String>>>,
@@ -1152,6 +1162,13 @@ impl DaemonConnection {
             preflight_seq: Arc::new(AtomicU64::new(0)),
             migration_plan_seq: Arc::new(AtomicU64::new(0)),
             init_preview_seq: Arc::new(AtomicU64::new(0)),
+            workspace_admin_seq: Arc::new(AtomicU64::new(0)),
+            workspace_workflows_seq: Arc::new(AtomicU64::new(0)),
+            work_list_seq: Arc::new(AtomicU64::new(0)),
+            work_detail_seq: Arc::new(AtomicU64::new(0)),
+            work_diagnose_seq: Arc::new(AtomicU64::new(0)),
+            work_review_preflight_seq: Arc::new(AtomicU64::new(0)),
+            initiative_check_seq: Arc::new(AtomicU64::new(0)),
             watched_run: Arc::new(Mutex::new(None)),
             loading_decisions: Arc::new(Mutex::new(BTreeSet::new())),
             loading_workflows: Arc::new(Mutex::new(BTreeSet::new())),
@@ -1360,6 +1377,7 @@ impl DaemonConnection {
             }
             s.run_mutation_seq
         };
+        let selected_project = self.store.read(cx).workspace_picker.project.clone();
         let transport = Arc::clone(&self.transport);
         let runtime = self.runtime.clone();
         let epoch_ref = Arc::clone(&self.epoch);
@@ -1467,6 +1485,55 @@ impl DaemonConnection {
                         Vec::new()
                     };
 
+                    let workspaces =
+                        if eff_role.is_some_and(|r| !r.can_invoke(Method::WorkspaceList)) {
+                            None
+                        } else {
+                            transport
+                                .invoke(Method::WorkspaceList, json!({}))
+                                .await
+                                .ok()
+                                .and_then(|v| serde_json::from_value::<WorkspaceListResult>(v).ok())
+                        };
+                    let workspace_access_enabled = if workspaces
+                        .as_ref()
+                        .is_some_and(|list| !list.items.is_empty())
+                    {
+                        Some(true)
+                    } else if workspaces.as_ref().is_some_and(|list| list.can_manage)
+                        && eff_role.is_none_or(|r| r.can_invoke(Method::WorkspaceEnabled))
+                    {
+                        transport
+                            .invoke(Method::WorkspaceEnabled, json!({}))
+                            .await
+                            .ok()
+                            .and_then(|v| serde_json::from_value::<bool>(v).ok())
+                    } else {
+                        None
+                    };
+                    let project_workflows = if let Some(project) = selected_project.filter(|id| {
+                        workspaces
+                            .as_ref()
+                            .is_some_and(|list| list.items.iter().any(|w| w.projects.contains(id)))
+                    }) {
+                        transport
+                            .invoke(
+                                Method::WorkflowList,
+                                json!(WorkflowListParams {
+                                    project: Some(project)
+                                }),
+                            )
+                            .await
+                            .ok()
+                            .and_then(|v| {
+                                serde_json::from_value::<Page<WorkflowSummaryView>>(v).ok()
+                            })
+                            .map(|p| p.items)
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+
                     let migration_plan =
                         fetch_migration_plan_for_role(transport.as_ref(), eff_role).await;
 
@@ -1497,6 +1564,9 @@ impl DaemonConnection {
                         runs_exhaustive,
                         workflows,
                         projects,
+                        workspaces,
+                        workspace_access_enabled,
+                        project_workflows,
                         daemon_status,
                         migration_plan,
                         role: final_role,
@@ -1554,6 +1624,9 @@ impl DaemonConnection {
                         runs_exhaustive,
                         workflows,
                         projects,
+                        workspaces,
+                        workspace_access_enabled,
+                        project_workflows,
                         daemon_status,
                         migration_plan,
                         role,
@@ -1573,9 +1646,17 @@ impl DaemonConnection {
                             apply_migration_plan_fetch(s, migration_plan);
                         }
                         s.workflows = workflows;
+                        s.apply_workspace_catalog(
+                            workspaces.unwrap_or(WorkspaceListResult {
+                                items: Vec::new(),
+                                can_manage: false,
+                            }),
+                            workspace_access_enabled,
+                        );
+                        s.workspace_picker.workflows = project_workflows;
                         if s.start_draft().workflow.trim().is_empty() {
-                            if let Some(first) = s.workflows.first() {
-                                s.start_draft_mut().workflow = first.name.clone();
+                            if let Some(first) = s.start_workflows().first().cloned() {
+                                s.start_draft_mut().workflow = first.name;
                             }
                         }
                         s.apply_projects_list(projects);
@@ -1796,7 +1877,15 @@ impl DaemonConnection {
                             s.migration_plan.is_none() && s.migration_plan_error.is_none()
                         }
                         FactorySection::Work => {
-                            s.maintenance_reason.is_none() && s.merge_queue.is_none()
+                            s.maintenance_reason.is_none()
+                                && s.merge_queue.is_none()
+                                && s.work_inbox.items.is_empty()
+                        }
+                        FactorySection::Workspaces => {
+                            s.maintenance_reason.is_none()
+                                && !s.workspace_admin.loading
+                                && s.workspace_admin.organizations.is_empty()
+                                && s.workspace_admin.teams.is_empty()
                         }
                         FactorySection::Health => {
                             s.maintenance_reason.is_none() && s.metrics_summary.is_none()
@@ -2172,6 +2261,20 @@ impl DaemonConnection {
                         }
                         Ok(Err(err)) => {
                             s.forget_withheld_ask(&dec_key);
+                            if matches!(
+                                err.code,
+                                ErrorCode::Forbidden
+                                    | ErrorCode::Unauthenticated
+                                    | ErrorCode::NotFound
+                            ) {
+                                s.loaded_decisions.remove(&dec_key);
+                                if s.armed_confirmation
+                                    .as_ref()
+                                    .is_some_and(|a| a.decision_id == dec_key)
+                                {
+                                    s.disarm_confirmation();
+                                }
+                            }
                             s.status_notice = Some(StatusNotice {
                                 message: err.to_string(),
                                 is_error: true,
@@ -2602,6 +2705,7 @@ impl DaemonConnection {
                     }
                     dec.open = false;
                     dec.resolved_option = Some(option.clone());
+                    dec.operation_inputs.clear();
                 }
                 if let Some(run) = s.runs.iter_mut().find(|r| r.id == run_id) {
                     run.status = yunta_domain::event::RunStatus::Running;
@@ -2674,6 +2778,7 @@ impl DaemonConnection {
                                 }
                                 dec.open = false;
                                 dec.resolved_option = Some(opt_clone);
+                                dec.operation_inputs.clear();
                             }
                             let resolved =
                                 serde_json::from_value::<DecisionResolveResult>(val).ok();
@@ -2889,6 +2994,184 @@ impl DaemonConnection {
         .detach();
     }
 
+    /// Invalidates both reads before a reply for the previous project can repaint the form.
+    pub fn select_workspace(
+        &self,
+        id: Option<String>,
+        project: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let changed = self.store.update(cx, |s, cx| {
+            let changed = s.select_workspace(id, project);
+            if changed {
+                cx.notify();
+            }
+            changed
+        });
+        if !changed {
+            return;
+        }
+        self.preflight_seq.fetch_add(1, Ordering::AcqRel);
+        self.init_preview_seq.fetch_add(1, Ordering::AcqRel);
+        if self.store.read(cx).active_daemon.is_preview {
+            self.run_preflight(String::new(), cx);
+        } else {
+            self.refresh_all(cx);
+        }
+    }
+
+    /// Refreshes whether server-wide workspace access checks are active before creating the
+    /// first organization or workspace.
+    pub fn refresh_workspace_access_state(&self, cx: &mut Context<Self>) {
+        let s = self.store.read(cx);
+        let can_bootstrap = s
+            .workspace_admin
+            .can_create_organization(s.connected_role, false)
+            || s.workspace_admin
+                .can_create_workspace(s.connected_role, false)
+            || (s.is_admin() && s.workspace_picker.can_manage);
+        if s.active_daemon.is_preview
+            || s.active_daemon.is_unconfigured()
+            || !can_bootstrap
+            || !s.workspace_picker.items.is_empty()
+            || !s.workspace_admin.organizations.is_empty()
+            || s.maintenance_reason.is_some()
+        {
+            return;
+        }
+        let transport = Arc::clone(&self.transport);
+        let expected_gen = transport.current_generation();
+        let runtime = self.runtime.clone();
+        let epoch_ref = Arc::clone(&self.epoch);
+        let req_epoch = epoch_ref.load(Ordering::Acquire);
+        cx.spawn(async move |entity, cx| {
+            let enabled = runtime
+                .spawn(async move {
+                    transport
+                        .invoke_for_generation(expected_gen, Method::WorkspaceEnabled, json!({}))
+                        .await
+                        .ok()
+                        .and_then(|v| serde_json::from_value::<bool>(v).ok())
+                })
+                .await
+                .ok()
+                .flatten();
+            if epoch_ref.load(Ordering::Acquire) != req_epoch {
+                return;
+            }
+            // best-effort: a closed desktop window no longer needs the notice state update.
+            let _ = entity.update(cx, |conn, cx| {
+                conn.store.update(cx, |s, cx| {
+                    if s.workspace_picker.items.is_empty()
+                        && s.workspace_admin.organizations.is_empty()
+                    {
+                        s.workspace_picker.access_checks_enabled = enabled;
+                        cx.notify();
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// Creates a workspace on the selected daemon from the Start Run quick-create card.
+    pub fn create_workspace(&self, cx: &mut Context<Self>) {
+        let s = self.store.read(cx);
+        if !s
+            .workspace_admin
+            .can_create_unbound_workspace(s.connected_role, s.maintenance_reason.is_some())
+            || s.workspace_picker.saving
+            || s.maintenance_reason.is_some()
+            || s.start_in_flight()
+            || s.init_submitting
+        {
+            return;
+        }
+        let mut draft = match s.workspace_picker.new_workspace() {
+            Ok(draft) => draft,
+            Err(message) => {
+                self.store.update(cx, |s, cx| {
+                    s.workspace_picker.error = Some(message);
+                    cx.notify();
+                });
+                return;
+            }
+        };
+        draft.clear_derived();
+        let preview = s.active_daemon.is_preview;
+        let transport = Arc::clone(&self.transport);
+        let expected_gen = transport.current_generation();
+        let runtime = self.runtime.clone();
+        let epoch_ref = Arc::clone(&self.epoch);
+        let req_epoch = epoch_ref.load(Ordering::Acquire);
+        self.store.update(cx, |s, cx| {
+            s.workspace_picker.saving = true;
+            s.workspace_picker.error = None;
+            cx.notify();
+        });
+        cx.spawn(async move |entity, cx| {
+            let result = if preview {
+                let mut saved = draft;
+                saved.revision = saved.revision.saturating_add(1);
+                saved.can_manage = Some(true);
+                saved.can_configure = Some(true);
+                saved.project_access = Some(
+                    saved
+                        .projects
+                        .iter()
+                        .map(|p| (p.clone(), Access::Approve))
+                        .collect(),
+                );
+                Ok(saved)
+            } else {
+                runtime
+                    .spawn(async move {
+                        let val = transport
+                            .invoke_for_generation(
+                                expected_gen,
+                                Method::WorkspaceSave,
+                                json!(WorkspaceSaveParams { workspace: draft }),
+                            )
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        serde_json::from_value::<Workspace>(val).map_err(|e| e.to_string())
+                    })
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|r| r)
+            };
+            if epoch_ref.load(Ordering::Acquire) != req_epoch {
+                return;
+            }
+            // best-effort: a closed desktop window no longer needs the selection update.
+            let _ = entity.update(cx, |conn, cx| {
+                let id = conn.store.update(cx, |s, cx| {
+                    s.workspace_picker.saving = false;
+                    cx.notify();
+                    match result {
+                        Ok(workspace) => {
+                            let id = workspace.id.clone();
+                            s.workspace_admin.workspaces.retain(|item| item.id != id);
+                            s.workspace_admin.workspaces.push(workspace.clone());
+                            s.workspace_picker.items.retain(|item| item.id != id);
+                            s.workspace_picker.items.push(workspace);
+                            s.workspace_picker.access_checks_enabled = Some(true);
+                            Some(id)
+                        }
+                        Err(message) => {
+                            s.workspace_picker.error = Some(message);
+                            None
+                        }
+                    }
+                });
+                if let Some(id) = id {
+                    conn.select_workspace(Some(id), None, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Registers a dropped local folder as a Yunta project via `project.add`.
     pub fn add_project_folder(&self, path: PathBuf, cx: &mut Context<Self>) {
         if self.reject_if_read_only("project.add", cx) {
@@ -3026,8 +3309,11 @@ impl DaemonConnection {
     /// withheld for an edit nobody made. An edit typed since the ask waits for its field to be
     /// left, which asks.
     pub fn run_preflight(&self, workflow: String, cx: &mut Context<Self>) {
-        if self.store.read(cx).start_in_flight() {
-            return;
+        {
+            let s = self.store.read(cx);
+            if s.start_in_flight() || !s.workspace_picker.allows_run() {
+                return;
+            }
         }
         let trimmed = workflow.trim();
         let target_workflow = if trimmed.is_empty() {
@@ -3198,6 +3484,7 @@ impl DaemonConnection {
             s.init_preview_loading = true;
             cx.notify();
         });
+        let project = self.store.read(cx).workspace_picker.project.clone();
         let transport = Arc::clone(&self.transport);
         let runtime = self.runtime.clone();
         let epoch_ref = Arc::clone(&self.epoch);
@@ -3212,7 +3499,7 @@ impl DaemonConnection {
                             json!(ProjectInitParams {
                                 force: false,
                                 dry_run: true,
-                                project: None,
+                                project: project.clone(),
                             }),
                         )
                         .await?;
@@ -3312,6 +3599,7 @@ impl DaemonConnection {
             s.start_run_error = None;
             cx.notify();
         });
+        let project = self.store.read(cx).workspace_picker.project.clone();
         let transport = Arc::clone(&self.transport);
         let runtime = self.runtime.clone();
         let epoch_ref = Arc::clone(&self.epoch);
@@ -3328,7 +3616,7 @@ impl DaemonConnection {
                             json!(ProjectInitParams {
                                 force,
                                 dry_run: false,
-                                project: None,
+                                project: project.clone(),
                             }),
                         )
                         .await?;
@@ -3338,7 +3626,12 @@ impl DaemonConnection {
                         })?;
 
                     let workflows = transport
-                        .invoke(Method::WorkflowList, json!({}))
+                        .invoke(
+                            Method::WorkflowList,
+                            json!(WorkflowListParams {
+                                project: project.clone()
+                            }),
+                        )
                         .await
                         .ok()
                         .and_then(|v| serde_json::from_value::<Page<WorkflowSummaryView>>(v).ok())
@@ -3354,7 +3647,7 @@ impl DaemonConnection {
                             Method::ConfigGet,
                             json!(ConfigGetParams {
                                 scope: Some("project".to_string()),
-                                project: None,
+                                project,
                             }),
                         )
                         .await
@@ -3395,12 +3688,18 @@ impl DaemonConnection {
                             plan_opt,
                         ))) => {
                             if let Some(wfs) = workflows_opt {
-                                s.workflows = wfs;
+                                if s.workspace_picker.selected.is_some() {
+                                    s.workspace_picker.workflows = wfs;
+                                } else {
+                                    s.workflows = wfs;
+                                }
                             }
                             if let Some(projs) = projects_opt {
                                 s.apply_projects_list(projs);
                             }
-                            if let Some(cfg) = project_cfg_opt {
+                            if let Some(cfg) =
+                                project_cfg_opt.filter(|_| s.workspace_picker.selected.is_none())
+                            {
                                 s.bump_config_scope_seq(ConfigScope::Project);
                                 s.config_editors.insert(
                                     ConfigScope::Project,
@@ -3775,6 +4074,20 @@ impl DaemonConnection {
             });
             return;
         }
+        let (picker_workspace, picker_project) = {
+            let picker = &self.store.read(cx).workspace_picker;
+            if !picker.allows_run() || picker.draft.is_some() {
+                return;
+            }
+            (picker.selected.clone(), picker.project.clone())
+        };
+        let mut run = run;
+        if run.workspace.is_none() {
+            run.workspace = picker_workspace;
+        }
+        if run.project.is_none() {
+            run.project = picker_project;
+        }
         let wf_for_recheck = run.workflow.clone();
         let daemon = self.store.update(cx, |s, cx| {
             s.start_runs_in_flight.insert(s.active_daemon.id.clone());
@@ -3897,6 +4210,14 @@ impl DaemonConnection {
         self.preflight_seq.fetch_add(1, Ordering::AcqRel);
         self.migration_plan_seq.fetch_add(1, Ordering::AcqRel);
         self.init_preview_seq.fetch_add(1, Ordering::AcqRel);
+        self.workspace_admin_seq.fetch_add(1, Ordering::AcqRel);
+        self.workspace_workflows_seq.fetch_add(1, Ordering::AcqRel);
+        self.work_list_seq.fetch_add(1, Ordering::AcqRel);
+        self.work_detail_seq.fetch_add(1, Ordering::AcqRel);
+        self.work_diagnose_seq.fetch_add(1, Ordering::AcqRel);
+        self.work_review_preflight_seq
+            .fetch_add(1, Ordering::AcqRel);
+        self.initiative_check_seq.fetch_add(1, Ordering::AcqRel);
         self.store.update(cx, |s, cx| {
             s.invalidate_review_arm();
             s.disarm_migration_confirmation();
@@ -4059,6 +4380,14 @@ impl DaemonConnection {
         self.preflight_seq.fetch_add(1, Ordering::AcqRel);
         self.migration_plan_seq.fetch_add(1, Ordering::AcqRel);
         self.init_preview_seq.fetch_add(1, Ordering::AcqRel);
+        self.workspace_admin_seq.fetch_add(1, Ordering::AcqRel);
+        self.workspace_workflows_seq.fetch_add(1, Ordering::AcqRel);
+        self.work_list_seq.fetch_add(1, Ordering::AcqRel);
+        self.work_detail_seq.fetch_add(1, Ordering::AcqRel);
+        self.work_diagnose_seq.fetch_add(1, Ordering::AcqRel);
+        self.work_review_preflight_seq
+            .fetch_add(1, Ordering::AcqRel);
+        self.initiative_check_seq.fetch_add(1, Ordering::AcqRel);
         self.store.update(cx, |s, cx| {
             s.invalidate_review_arm();
             s.disarm_migration_confirmation();
@@ -4842,8 +5171,12 @@ impl DaemonConnection {
             }
             _ if in_maintenance => {}
             FactorySection::Work => {
+                self.load_work_items(None, cx);
                 self.load_merge_queue(cx);
                 self.load_initiatives(cx);
+            }
+            FactorySection::Workspaces => {
+                self.load_workspace_admin_data(cx);
             }
             FactorySection::Health => self.load_health_metrics(cx),
             FactorySection::Knowledge => self.load_knowledge_data(cx),
@@ -4913,6 +5246,7 @@ impl DaemonConnection {
 
     /// Loads federated knowledge sources and learning Draft PR proposals.
     pub fn load_knowledge_data(&self, cx: &mut Context<Self>) {
+        let project_id = self.store.read(cx).workspace_picker.project.clone();
         let transport = Arc::clone(&self.transport);
         let runtime = self.runtime.clone();
         let epoch_ref = Arc::clone(&self.epoch);
@@ -4922,7 +5256,7 @@ impl DaemonConnection {
             let res = runtime
                 .spawn(async move {
                     let sources_res = transport
-                        .invoke(Method::KnowledgeSources, json!({}))
+                        .invoke(Method::KnowledgeSources, json!({"project_id":project_id}))
                         .await
                         .and_then(|v| {
                             serde_json::from_value::<KnowledgeSourcesResult>(v).map_err(|e| {
@@ -5027,6 +5361,7 @@ impl DaemonConnection {
             });
             return;
         }
+        let project_id = self.store.read(cx).workspace_picker.project.clone();
         let transport = Arc::clone(&self.transport);
         let runtime = self.runtime.clone();
         let epoch_ref = Arc::clone(&self.epoch);
@@ -5039,6 +5374,7 @@ impl DaemonConnection {
                         .invoke(
                             Method::KnowledgeSearch,
                             json!(KnowledgeSearchParams {
+                                project_id,
                                 query,
                                 limit: Some(20),
                                 ..KnowledgeSearchParams::default()
@@ -5087,6 +5423,7 @@ impl DaemonConnection {
             });
             return;
         }
+        let project_id = self.store.read(cx).workspace_picker.project.clone();
         let transport = Arc::clone(&self.transport);
         let runtime = self.runtime.clone();
         let epoch_ref = Arc::clone(&self.epoch);
@@ -5100,7 +5437,10 @@ impl DaemonConnection {
                         .invoke_for_generation(
                             expected_gen,
                             Method::KnowledgeSync,
-                            json!(KnowledgeSyncParams { source_id }),
+                            json!(KnowledgeSyncParams {
+                                source_id,
+                                project_id
+                            }),
                         )
                         .await
                 })
@@ -5646,6 +5986,7 @@ impl DaemonConnection {
 fn preview_readiness_report(workflow: String) -> PreflightReport {
     PreflightReport {
         mode: PreflightMode::Readiness,
+        target: None,
         workflow,
         base_sha: "4a91c8e".to_string(),
         warnings: Vec::new(),
@@ -5664,6 +6005,7 @@ fn apply_role_operational_state(store: &mut DesktopStore, role: Option<Role>) {
     ) {
         store.operational_state = OperationalState::Normal;
     }
+    store.revalidate_workspace_and_work_permissions();
 }
 
 enum MigrationPlanFetch {
@@ -5728,6 +6070,9 @@ enum RefreshOutcome {
         runs_exhaustive: bool,
         workflows: Vec<WorkflowSummaryView>,
         projects: Vec<String>,
+        workspaces: Option<WorkspaceListResult>,
+        workspace_access_enabled: Option<bool>,
+        project_workflows: Vec<WorkflowSummaryView>,
         daemon_status: Option<DaemonStatusView>,
         migration_plan: MigrationPlanFetch,
         role: Option<Role>,

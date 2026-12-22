@@ -232,6 +232,8 @@ nodes:
         let seeded = engine
             .start_run(
                 &RunRequest {
+                    workspace: None,
+                    work_item: None,
                     workflow: "gated".into(),
                     request: Some("Seed stdio MCP test".into()),
                     gates: Default::default(),

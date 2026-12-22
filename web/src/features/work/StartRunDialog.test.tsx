@@ -180,6 +180,21 @@ function ProjectScopeHarness() {
   );
 }
 
+function WorkspaceScopeHarness() {
+  const { setActiveProject } = useActiveProject();
+  return (
+    <>
+      <button type="button" onClick={() => setActiveProject("api", "checkout")}>
+        Checkout API
+      </button>
+      <button type="button" onClick={() => setActiveProject("api", "billing")}>
+        Billing API
+      </button>
+      <StartRunDialog open onOpenChange={vi.fn()} />
+    </>
+  );
+}
+
 describe("StartRunDialog", () => {
   it("fires zero background RPCs while closed", async () => {
     const initSpy = vi.spyOn(yuntaClient, "initialize");
@@ -712,6 +727,311 @@ describe("StartRunDialog", () => {
       expect(screen.getByText("claude-corp")).toBeTruthy();
     });
     expect(screen.getByRole("button", { name: "Open Providers" })).toBeTruthy();
+  });
+
+  it("previews the exact repository and scope and sends the same workspace and project on launch", async () => {
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue({
+      role: "runner",
+      actor_id: "alice",
+      capabilities: ["web"],
+      server_version: "0.1.0",
+      protocol_version: PROTOCOL_VERSION,
+    });
+    window.localStorage.setItem(
+      "yunta.web.workspaceProject",
+      JSON.stringify({ activeWorkspace: "checkout", activeProject: "api" }),
+    );
+    const call = vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "workspace.list")
+        return {
+          can_manage: false,
+          items: [
+            {
+              id: "checkout",
+              name: "Checkout",
+              projects: ["api"],
+              members: [{ subject: "alice", project: "api", access: "run" }],
+            },
+          ],
+        } as never;
+      if (method === "workspace.workflows") return { workspace: "checkout", items: [] } as never;
+      if (method === "workflow.list") return { items: WORKFLOWS } as never;
+      if (method === "run.preflight")
+        return {
+          ...GREEN_PREFLIGHT,
+          target: {
+            project_id: "api",
+            workspace: "checkout",
+            repository: "shop/api",
+            repository_id: "test",
+            writable_paths: ["src/**"],
+            changed_paths: [],
+            dynamic_scope: true,
+          },
+        } as never;
+      if (method === "run.start") return { id: "01JTESTRUN0000000000000001" } as never;
+      return {} as never;
+    });
+    renderWithRouter(
+      <ActiveProjectProvider>
+        <StartRunDialog open onOpenChange={vi.fn()} />
+      </ActiveProjectProvider>,
+      new QueryClient({ defaultOptions: { queries: { retry: false } } }),
+    );
+    expect(await screen.findByText("shop/api")).toBeTruthy();
+    expect(screen.getByText(/src\/\*\*.*runtime paths/)).toBeTruthy();
+    expect(call).toHaveBeenCalledWith("run.preflight", {
+      workflow: "ship",
+      request: null,
+      project: "api",
+      workspace: "checkout",
+      mode: "readiness",
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Start run" }));
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith("run.start", {
+        workflow: "ship",
+        project: "api",
+        workspace: "checkout",
+        ask_always: false,
+        request: null,
+        return_after_commit: true,
+      }),
+    );
+  });
+
+  it("blocks launch when the preflight target mismatches the active workspace or project", async () => {
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue({
+      ...ADMIN_INIT,
+      role: "runner",
+    });
+    window.localStorage.setItem(
+      "yunta.web.workspaceProject",
+      JSON.stringify({ activeWorkspace: "checkout", activeProject: "api" }),
+    );
+    const call = vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "workspace.list")
+        return {
+          can_manage: false,
+          items: [
+            {
+              id: "checkout",
+              name: "Checkout",
+              projects: ["api"],
+              members: [{ subject: "alice", project: "api", access: "run" }],
+            },
+          ],
+        } as never;
+      if (method === "workspace.workflows") return { workspace: "checkout", items: [] } as never;
+      if (method === "workflow.list") return { items: WORKFLOWS } as never;
+      if (method === "run.preflight")
+        return {
+          ...GREEN_PREFLIGHT,
+          target: {
+            project_id: "api",
+            workspace: "other-ws",
+            repository: "other/api",
+            repository_id: "test",
+            writable_paths: ["src/**"],
+            changed_paths: [],
+            dynamic_scope: false,
+          },
+        } as never;
+      return {} as never;
+    });
+
+    renderWithRouter(
+      <ActiveProjectProvider>
+        <StartRunDialog open onOpenChange={vi.fn()} />
+      </ActiveProjectProvider>,
+      new QueryClient({ defaultOptions: { queries: { retry: false } } }),
+    );
+
+    expect(
+      await screen.findByText(
+        "The preview does not match the selected workspace and project. Choose the target again.",
+      ),
+    ).toBeTruthy();
+    expect(startOffered()).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "Start run" }));
+    expect(call).not.toHaveBeenCalledWith("run.start", expect.anything());
+  });
+
+  it("isolates drafts and in-flight starts across workspaces sharing a project id", async () => {
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(ADMIN_INIT);
+    let resolveCheckoutStart!: (value: unknown) => void;
+    const callSpy = vi.spyOn(yuntaClient, "call").mockImplementation(async (method, params) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "workspace.list")
+        return {
+          can_manage: true,
+          items: [
+            {
+              id: "checkout",
+              name: "Checkout",
+              projects: ["api"],
+              project_access: { api: "run" },
+            },
+            {
+              id: "billing",
+              name: "Billing",
+              projects: ["api"],
+              project_access: { api: "run" },
+            },
+          ],
+        } as never;
+      if (method === "workflow.list") return { items: WORKFLOWS } as never;
+      if (method === "run.preflight") {
+        const p = params as { workspace?: string; project?: string };
+        return {
+          ...shipReport([]),
+          target: {
+            project_id: p.project ?? "api",
+            workspace: p.workspace ?? null,
+            repository: `${p.workspace ?? "root"}/api`,
+            repository_id: "test",
+            writable_paths: ["src/**"],
+            changed_paths: [],
+            dynamic_scope: false,
+          },
+        } as never;
+      }
+      if (method === "run.start") {
+        return new Promise((resolve) => {
+          resolveCheckoutStart = resolve;
+        }) as never;
+      }
+      return {} as never;
+    });
+
+    const user = userEvent.setup();
+    renderWithRouter(
+      <ActiveProjectProvider>
+        <WorkspaceScopeHarness />
+      </ActiveProjectProvider>,
+      new QueryClient({ defaultOptions: { queries: { retry: false } } }),
+    );
+
+    fireEvent.click(await screen.findByRole("button", { name: "Checkout API", hidden: true }));
+    expect(await screen.findByText("checkout/api")).toBeTruthy();
+    await user.type(screen.getByRole("textbox", { name: /^Request/ }), "Checkout draft");
+    await user.type(screen.getByRole("textbox", { name: "target" }), "cart");
+    await user.tab();
+    await waitFor(() => expect(startOffered()).toBe(true));
+
+    await user.click(screen.getByRole("button", { name: "Start run" }));
+    await waitFor(() =>
+      expect(callSpy).toHaveBeenCalledWith(
+        "run.start",
+        expect.objectContaining({ workspace: "checkout", project: "api" }),
+      ),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Billing API", hidden: true }));
+    expect(await screen.findByText("billing/api")).toBeTruthy();
+    const billingRequest = screen.getByRole("textbox", { name: /^Request/ }) as HTMLTextAreaElement;
+    const billingTarget = screen.getByRole("textbox", { name: "target" }) as HTMLInputElement;
+    expect(billingRequest.value).toBe("");
+    expect(billingTarget.value).toBe("");
+    expect(billingRequest.disabled).toBe(false);
+    expect(startOffered()).toBe(true);
+
+    await user.type(billingRequest, "Uncommitted billing secret");
+    fireEvent.click(screen.getByRole("button", { name: "Checkout API", hidden: true }));
+    await waitFor(() => {
+      expect(screen.queryByDisplayValue("Uncommitted billing secret")).toBeNull();
+      expect((screen.getByRole("textbox", { name: /^Request/ }) as HTMLTextAreaElement).value).toBe(
+        "Checkout draft",
+      );
+    });
+    resolveCheckoutStart({ id: "01JTESTRUN0000000000000010" });
+    await waitFor(() =>
+      expect((screen.getByRole("textbox", { name: /^Request/ }) as HTMLTextAreaElement).value).toBe(
+        "",
+      ),
+    );
+  });
+
+  it("hides stale drafts and blocks launch when workspace run access drops or the actor changes", async () => {
+    let currentActor = "alice";
+    let checkoutAccess: "run" | "read" = "run";
+    vi.spyOn(yuntaClient, "initialize").mockImplementation(async () => ({
+      ...ADMIN_INIT,
+      role: "runner",
+      actor_id: currentActor,
+    }));
+    const callSpy = vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "workspace.list")
+        return {
+          can_manage: false,
+          items: [
+            {
+              id: "checkout",
+              name: "Checkout",
+              projects: ["api"],
+              project_access: { api: checkoutAccess },
+            },
+          ],
+        } as never;
+      if (method === "workflow.list") return { items: WORKFLOWS } as never;
+      if (method === "run.preflight")
+        return {
+          ...shipReport([]),
+          target: {
+            project_id: "api",
+            workspace: "checkout",
+            repository: "checkout/api",
+            repository_id: "test",
+            writable_paths: ["src/**"],
+            changed_paths: [],
+            dynamic_scope: false,
+          },
+        } as never;
+      return {} as never;
+    });
+
+    window.localStorage.setItem(
+      "yunta.web.workspaceProject",
+      JSON.stringify({ activeWorkspace: "checkout", activeProject: "api" }),
+    );
+    const user = userEvent.setup();
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    renderWithRouter(
+      <ActiveProjectProvider>
+        <StartRunDialog open onOpenChange={vi.fn()} />
+      </ActiveProjectProvider>,
+      queryClient,
+    );
+
+    expect(await screen.findByText("checkout/api")).toBeTruthy();
+    await user.type(screen.getByRole("textbox", { name: /^Request/ }), "Sensitive alice draft");
+    await user.tab();
+    await waitFor(() => expect(startOffered()).toBe(true));
+
+    checkoutAccess = "read";
+    await queryClient.refetchQueries({ queryKey: ["workspaces"] });
+    await waitFor(() => {
+      expect(screen.getByRole("alert").textContent).toContain(
+        "Run access is unavailable for the selected workspace and project.",
+      );
+    });
+    expect(screen.queryByDisplayValue("Sensitive alice draft")).toBeNull();
+    expect(screen.queryByText("checkout/api")).toBeNull();
+    expect(startOffered()).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "Start run" }));
+    expect(callSpy).not.toHaveBeenCalledWith("run.start", expect.anything());
+
+    currentActor = "bob";
+    checkoutAccess = "run";
+    await queryClient.refetchQueries({ queryKey: ["initialize"] });
+    await queryClient.refetchQueries({ queryKey: ["workspaces"] });
+    expect(await screen.findByText("checkout/api")).toBeTruthy();
+    expect((screen.getByRole("textbox", { name: /^Request/ }) as HTMLTextAreaElement).value).toBe(
+      "",
+    );
   });
 
   it("keeps a withheld Start run in the Tab order and announces each reason it gives", async () => {
