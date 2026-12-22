@@ -7741,6 +7741,41 @@ fn inbox_interruption_keeps_private_text_and_blocks_stale_confirmation() {
     );
 }
 
+/// A request that never returns a verdict stays retryable without reporting a bad receipt.
+/// Reached by: `crates/desktop/src/inbox.rs`
+#[test]
+fn receipt_verification_distinguishes_no_response_from_a_rejected_receipt() {
+    use yunta_desktop::inbox::{Inbox, ReceiptCheck};
+    use yunta_domain::event::RunStatus;
+    use yunta_domain::id::{Digest, RunId};
+    use yunta_protocol::views::VerifyReport;
+
+    let mut run = make_test_run(RunId::example(), RunStatus::Finished, "check");
+    let digest = Digest::of_bytes(b"receipt");
+    run.receipt = Some(digest.clone());
+    let mut inbox = Inbox::default();
+    inbox.begin_check(run.id.clone(), digest.clone());
+    inbox.finish_check(&run.id, &digest, Err("Disconnected".into()));
+    assert_eq!(
+        inbox.check(&run),
+        Some(&ReceiptCheck::Unavailable("Disconnected".into()))
+    );
+
+    inbox.begin_check(run.id.clone(), digest.clone());
+    let report = VerifyReport {
+        run_id: run.id.clone(),
+        ok: false,
+        receipt_digest: Some(digest.clone()),
+        reasons: vec!["Log digest mismatch".into()],
+        receipt: None,
+    };
+    inbox.finish_check(&run.id, &digest, Ok(report));
+    assert_eq!(
+        inbox.check(&run),
+        Some(&ReceiptCheck::Failed("Log digest mismatch".into()))
+    );
+}
+
 #[test]
 fn receipt_verification_cannot_move_to_another_delivery() {
     use yunta_desktop::inbox::{Inbox, ReceiptCheck};
@@ -7769,7 +7804,10 @@ fn receipt_verification_cannot_move_to_another_delivery() {
     inbox.finish_check(&run.id, &original, Ok(report.clone()));
     assert_eq!(inbox.check(&run), Some(&ReceiptCheck::Checking));
     inbox.finish_check(&run.id, &next, Ok(report));
-    assert!(matches!(inbox.check(&run), Some(ReceiptCheck::Failed(_))));
+    assert!(matches!(
+        inbox.check(&run),
+        Some(ReceiptCheck::Unavailable(_))
+    ));
 }
 
 /// Reading the Inbox never acknowledges evidence. A link opens only its own review,

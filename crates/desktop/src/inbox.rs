@@ -33,6 +33,9 @@ impl InboxTarget {
 pub enum ReceiptCheck {
     Checking,
     Verified,
+    /// No verdict for the receipt on screen. The request fails or the reply names a different receipt.
+    Unavailable(String),
+    /// The daemon checks this exact receipt and reports a mismatch.
     Failed(String),
 }
 
@@ -86,11 +89,11 @@ impl Inbox {
             Ok(report)
                 if report.run_id != *id || report.receipt_digest.as_ref() != Some(digest) =>
             {
-                ReceiptCheck::Failed("Receipt changed. Refresh the run and verify again.".into())
+                ReceiptCheck::Unavailable("The response does not match the current receipt.".into())
             }
             Ok(report) if report.ok => ReceiptCheck::Verified,
             Ok(report) => ReceiptCheck::Failed(report.reasons.join(" · ")),
-            Err(message) => ReceiptCheck::Failed(message),
+            Err(message) => ReceiptCheck::Unavailable(message),
         };
     }
 }

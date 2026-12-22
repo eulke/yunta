@@ -990,11 +990,20 @@ pub fn receipt(
 ) -> gpui::Div {
     let t = &s.theme;
     let check = s.inbox.check(run);
-    let (label, color) = match check {
-        Some(ReceiptCheck::Verified) => ("Receipt verified", t.tone_success_fg()),
-        Some(ReceiptCheck::Checking) => ("Checking receipt…", t.ink_muted()),
-        Some(ReceiptCheck::Failed(_)) => ("Verification failed", t.tone_danger_fg()),
-        None => ("Receipt ready · Unverified", t.ink_body()),
+    let (label, color, issue) = match check {
+        Some(ReceiptCheck::Verified) => ("Receipt verified", t.tone_success_fg(), None),
+        Some(ReceiptCheck::Checking) => ("Checking receipt…", t.ink_muted(), None),
+        Some(ReceiptCheck::Unavailable(reason)) => (
+            "Verification unavailable",
+            t.tone_warning_fg(),
+            Some((reason, "Check the connection, refresh the run and verify the current receipt again.")),
+        ),
+        Some(ReceiptCheck::Failed(reason)) => (
+            "Verification failed",
+            t.tone_danger_fg(),
+            Some((reason, "Keep the original receipt and share the diagnostic with the project owner. A log mismatch can also come from a change in format.")),
+        ),
+        None => ("Receipt ready · Unverified", t.ink_body(), None),
     };
     let conn = connection.clone();
     let id = run.id.clone();
@@ -1009,7 +1018,7 @@ pub fn receipt(
                 .text_color(color)
                 .child(label),
         );
-    if matches!(check, None | Some(ReceiptCheck::Failed(_))) {
+    if check.is_none() || issue.is_some() {
         actions = actions.child(small_btn(
             &format!("verify-{id}"),
             "Verify receipt",
@@ -1025,7 +1034,7 @@ pub fn receipt(
         ));
     }
     let panel = column(t, 6.).w_full();
-    if let Some(ReceiptCheck::Failed(reason)) = check {
+    if let Some((reason, guidance)) = issue {
         let diagnostic = format!("Run {} · {label}\n{reason}", run.id);
         actions = actions.child(small_btn(
             &format!("receipt-details-{}", run.id),
@@ -1037,11 +1046,17 @@ pub fn receipt(
                 cx.write_to_clipboard(ClipboardItem::new_string(diagnostic.clone()));
             },
         ));
-        return panel.child(actions)
-            .child(div().w_full().text_color(t.ink_body())
-                .child("Keep this receipt unverified. Check the run history and share the diagnostic with the project owner."))
-            .child(div().w_full().truncate().text_size(t.scaled(12.)).text_color(t.ink_muted())
-                .child(reason.clone()));
+        return panel
+            .child(actions)
+            .child(div().w_full().text_color(t.ink_body()).child(guidance))
+            .child(
+                div()
+                    .w_full()
+                    .truncate()
+                    .text_size(t.scaled(12.))
+                    .text_color(t.ink_muted())
+                    .child(reason.clone()),
+            );
     }
     panel.child(actions)
 }

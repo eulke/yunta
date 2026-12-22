@@ -6,7 +6,10 @@ Open `yunta-desktop` to see **Inbox**. The badge counts decisions you can answer
 
 Use **In progress** to follow a run and **Recent history** for completed runs and receipts. On a small screen, scroll past the active runs to reach history and help. **All runs** includes runs you close in the sidebar. **Delivery** opens the work queues. Choosing a workspace filters **Open runs** and **Sessions and files** and sets the destination for new work. Check the project on the review and confirmation sheet. Choose **Workspaces** to check access.
 
-Open a completed run and choose **Verify receipt**. If verification fails, the run can still display **Finished**. Keep the receipt unverified. **Copy diagnostic** copies the full reason and run ID even in a narrow window. Check the run history with the project owner before relying on the result.
+Open a completed run and choose **Verify receipt**. **Finished** describes the run. The receipt has its own status.
+
+- **Verification unavailable** means the app lacks a result for this receipt. Check the connection, refresh the run and try again.
+- **Verification failed** means the daemon reports a problem with this receipt. A change in the event format can cause a log digest mismatch even when the saved events remain intact. Keep the original receipt and log. Use **Copy diagnostic** to share the full reason and run ID with the project owner before relying on the result.
 
 ## Get started
 
