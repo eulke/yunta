@@ -81,6 +81,10 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
   const immutableRetention = policyQuery.data?.policy.immutable_run_retention ?? false;
 
   const [startOpen, setStartOpen] = useState(false);
+  const [pendingAction, setPendingAction] = useState<{
+    run: RunView;
+    action: "stop" | "resume";
+  } | null>(null);
   const [closeTarget, setCloseTarget] = useState<RunView | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<RunView | null>(null);
   const [runnerTarget, setRunnerTarget] = useState<RunView | null>(null);
@@ -148,7 +152,19 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
   const parsedGrantAmount = /^\d+$/.test(grantAmount.trim())
     ? Number.parseInt(grantAmount.trim(), 10)
     : Number.NaN;
-  const grantAmountValid = Number.isInteger(parsedGrantAmount) && parsedGrantAmount > 0;
+  const grantAmountValid =
+    Number.isSafeInteger(parsedGrantAmount) &&
+    parsedGrantAmount > 0 &&
+    (grantCap !== "tokens" ||
+      Number.isSafeInteger((grantTarget?.usage.cap ?? 0) + parsedGrantAmount));
+  const unchanged = (target: RunView | null) =>
+    !runsQuery.isError &&
+    !!target &&
+    rawRuns.some((item) => item.id === target.id && item.revision === target.revision);
+  const grantUnit =
+    grantCap === "tokens" ? "weighted tokens" : grantCap === "wall_time" ? "seconds" : "visits";
+  const grantReady = canApprove && unchanged(grantTarget) && grantAmountValid;
+  const actionMutation = pendingAction?.action === "stop" ? mutations.stopRun : mutations.resumeRun;
 
   return (
     <main className="mx-auto w-full max-w-5xl px-4 py-7 md:px-9 md:py-9">
@@ -343,8 +359,14 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
                             canApprove={canApprove}
                             canAdmin={canAdmin}
                             immutableRetention={immutableRetention}
-                            onStop={() => mutations.stopRun.mutate({ run_id: run.id })}
-                            onResume={() => mutations.resumeRun.mutate({ run_id: run.id })}
+                            onStop={() => {
+                              mutations.stopRun.reset();
+                              setPendingAction({ run, action: "stop" });
+                            }}
+                            onResume={() => {
+                              mutations.resumeRun.reset();
+                              setPendingAction({ run, action: "resume" });
+                            }}
                             onSwitchRunner={() => {
                               mutations.resumeRun.reset();
                               setRunnerTarget(run);
@@ -383,6 +405,41 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
         </Suspense>
       ) : null}
 
+      {pendingAction ? (
+        <ConfirmModal
+          open
+          title={pendingAction.action === "stop" ? "Stop this run?" : "Resume this run?"}
+          description={
+            pendingAction.action === "stop"
+              ? "This interrupts active work."
+              : "This continues from the same base and may use more of the run budget."
+          }
+          confirmLabel={pendingAction.action === "stop" ? "Stop run" : "Resume run"}
+          confirmTone={pendingAction.action === "stop" ? "danger" : "primary"}
+          busy={actionMutation.isPending}
+          disabled={!canRun || !unchanged(pendingAction.run)}
+          onOpenChange={(open) => {
+            if (!open) setPendingAction(null);
+          }}
+          onConfirm={() => {
+            if (!canRun || !unchanged(pendingAction.run)) return;
+            actionMutation.mutate(
+              { run_id: pendingAction.run.id },
+              { onSuccess: () => setPendingAction(null) },
+            );
+          }}
+        >
+          <p>
+            {pendingAction.run.project} · {pendingAction.run.workflow} ·{" "}
+            {shortRunId(pendingAction.run.id)}
+          </p>
+          {!unchanged(pendingAction.run) ? (
+            <p role="alert">This run changed. Review its current state.</p>
+          ) : null}
+          {actionMutation.isError ? <ErrorBanner error={actionMutation.error} /> : null}
+        </ConfirmModal>
+      ) : null}
+
       <ConfirmModal
         open={Boolean(closeTarget)}
         onOpenChange={(open) => {
@@ -396,7 +453,10 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
         confirmLabel="Close run"
         confirmTone="danger"
         busy={mutations.closeRun.isPending}
-        {...(closeTarget ? { revisionKey: closeTarget.revision } : {})}
+        disabled={!canRun || !unchanged(closeTarget)}
+        {...(closeTarget
+          ? { revisionKey: rawRuns.find((item) => item.id === closeTarget.id)?.revision ?? -1 }
+          : {})}
         onConfirm={() => {
           if (!closeTarget) return;
           mutations.closeRun.mutate(
@@ -428,7 +488,10 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
         }
         confirmTone="danger"
         busy={mutations.deleteRun.isPending}
-        {...(deleteTarget ? { revisionKey: deleteTarget.revision } : {})}
+        disabled={!canAdmin || !unchanged(deleteTarget) || immutableRetention}
+        {...(deleteTarget
+          ? { revisionKey: rawRuns.find((item) => item.id === deleteTarget.id)?.revision ?? -1 }
+          : {})}
         onConfirm={() => {
           if (!deleteTarget) return;
           mutations.deleteRun.mutate(
@@ -537,9 +600,9 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
             </Button>
             <Button
               variant="primary"
-              disabled={!grantTarget || !grantAmountValid || mutations.grantRun.isPending}
+              disabled={!grantReady || mutations.grantRun.isPending}
               onClick={() => {
-                if (!grantTarget || !grantAmountValid) return;
+                if (!grantTarget || !grantReady) return;
                 mutations.grantRun.mutate(
                   {
                     run_id: grantTarget.id,
@@ -550,7 +613,9 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
                 );
               }}
             >
-              Grant cap
+              {grantAmountValid
+                ? `Add ${parsedGrantAmount.toLocaleString()} ${grantUnit}`
+                : "Grant cap"}
             </Button>
           </>
         }
@@ -561,7 +626,10 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
             <span className="text-label text-ink-primary">Cap</span>
             <select
               value={grantCap}
-              onChange={(e) => setGrantCap(e.target.value)}
+              onChange={(e) => {
+                setGrantCap(e.target.value);
+                setGrantAmount("");
+              }}
               className="mt-1 w-full rounded-sm border border-border-default bg-surface-base px-2.5 py-1.5 text-body text-ink-primary"
             >
               <option value="tokens">tokens</option>
@@ -574,11 +642,36 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
             <input
               type="number"
               min={1}
+              aria-invalid={!grantAmountValid}
               value={grantAmount}
               onChange={(e) => setGrantAmount(e.target.value)}
               className="mt-1 w-full rounded-sm border border-border-default bg-surface-base px-2.5 py-1.5 text-body text-ink-primary"
             />
           </label>
+          {grantTarget ? (
+            <div className="space-y-1 text-label" role="status">
+              <p>
+                {grantTarget.project} · {grantTarget.workflow} · Revision {grantTarget.revision}
+              </p>
+              {!unchanged(grantTarget) ? (
+                <p className="text-tone-warning-fg">This run changed. Close and review it again.</p>
+              ) : !grantAmountValid ? (
+                <p>Enter a positive whole number within the supported range.</p>
+              ) : grantCap === "tokens" && grantTarget.usage.cap > 0 ? (
+                <p>
+                  {grantTarget.usage.cap.toLocaleString()} →{" "}
+                  {(grantTarget.usage.cap + parsedGrantAmount).toLocaleString()} weighted tokens.
+                  This run has used {grantTarget.usage.weighted_tokens.toLocaleString()}.
+                </p>
+              ) : (
+                <p>
+                  This adds {parsedGrantAmount.toLocaleString()} {grantUnit} to the current
+                  allowance.
+                </p>
+              )}
+              <p>After a grant the run stays stopped. Resume it separately.</p>
+            </div>
+          ) : null}
         </div>
       </ModalDialog>
 

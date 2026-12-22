@@ -1,3 +1,4 @@
+import "./studio.css";
 import { useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import {
@@ -11,7 +12,7 @@ import {
   Save,
   Undo2,
 } from "lucide-react";
-import { Popover } from "radix-ui";
+import { Popover, Tabs } from "radix-ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ConfirmModal } from "../../components/ConfirmModal";
 import { ErrorBanner, LoadingSkeleton, MaintenanceNotice } from "../../components/StateNotice";
@@ -47,8 +48,8 @@ import {
   useWorkflowMutations,
   useWorkflowSource,
 } from "../../protocol/queries";
-import { NodeInspector } from "./NodeInspector";
-import { buildStudioFlowElements } from "./studioLayout";
+import { type InspectorDraft, NodeInspector, pendingName } from "./NodeInspector";
+import { dependencyCycle } from "./studioLayout";
 import { type CanvasFocusRequest, WorkflowCanvas } from "./WorkflowCanvas";
 import { YamlCodeEditor, type YamlScrollRequest } from "./YamlCodeEditor";
 
@@ -66,6 +67,7 @@ function isConfigSourceView(val: unknown): val is ConfigSourceView {
   return typeof val === "object" && val !== null && "source" in val && "scope" in val;
 }
 
+type Snapshot = { yaml: string; selected: string | null };
 type InspectorTab = "properties" | "yaml" | "run";
 
 const NODE_KINDS = [
@@ -151,7 +153,7 @@ export function WorkflowStudioPage({
   const [wasmEngine, setWasmEngine] = useState<DomainWasmEngine | null>(null);
   const [wasmError, setWasmError] = useState<string | null>(null);
   const [wasmRetryNonce, setWasmRetryNonce] = useState(0);
-  const [history, setHistory] = useState<{ yaml: string; undo: string[]; redo: string[] }>({
+  const [history, setHistory] = useState<{ yaml: string; undo: Snapshot[]; redo: Snapshot[] }>({
     yaml: "",
     undo: [],
     redo: [],
@@ -204,10 +206,13 @@ export function WorkflowStudioPage({
   }, []);
   const [focusRequest, setFocusRequest] = useState<CanvasFocusRequest | null>(null);
   const focusNonceRef = useRef(0);
-  const requestFocus = useCallback((id: string) => {
+  const requestFocus = useCallback((...ids: string[]) => {
     focusNonceRef.current += 1;
-    setFocusRequest({ id, nonce: focusNonceRef.current });
+    setFocusRequest({ ids, nonce: focusNonceRef.current });
   }, []);
+  const [focusEnabled, setFocusEnabled] = useState(false);
+  const [draft, setDraft] = useState<InspectorDraft>({ rename: null, edit: null });
+  const pending = pendingName(draft);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("properties");
   const [addPopoverOpen, setAddPopoverOpen] = useState(false);
   const [newNodeId, setNewNodeId] = useState("");
@@ -299,6 +304,7 @@ export function WorkflowStudioPage({
       .catch((err: unknown) => {
         if (!cancelled) {
           setWasmEngine(null);
+          setInspectorTab("yaml");
           setWasmError(err instanceof Error ? err.message : String(err));
         }
       });
@@ -402,7 +408,8 @@ export function WorkflowStudioPage({
         if (loadedKey === null || switchedToMissingPlace || loadedDisappeared) {
           const routeSwitched = externalPlaceSwitchRef.current;
           externalPlaceSwitchRef.current = false;
-          const hasLocalEdits = loadedKey !== null && history.yaml !== loadedSource;
+          const hasLocalEdits =
+            loadedKey !== null && (history.yaml !== loadedSource || pending !== null);
           if (hasLocalEdits) {
             setConflictActive(true);
             setConflictSha(null);
@@ -443,7 +450,8 @@ export function WorkflowStudioPage({
         externalPlaceSwitchRef.current = false;
         return;
       }
-      const hasLocalEdits = loadedKey !== null && history.yaml !== loadedSource;
+      const hasLocalEdits =
+        loadedKey !== null && (history.yaml !== loadedSource || pending !== null);
       if (hasLocalEdits) {
         externalPlaceSwitchRef.current = false;
         setConflictActive(true);
@@ -496,6 +504,7 @@ export function WorkflowStudioPage({
     loadedSource,
     originPlace,
     history.yaml,
+    pending,
     conflictActive,
     conflictPlace,
     clearInactiveWorkflowCaches,
@@ -620,17 +629,6 @@ export function WorkflowStudioPage({
     validationUnavailableReason === null &&
     !validationConfirmedValid;
 
-  const flow = useMemo(
-    () =>
-      buildStudioFlowElements({
-        graph: checkResult?.graph,
-        diagnostics,
-        selectedNodeId,
-        overlayRun: search.run ? overlayRunQuery.data : undefined,
-      }),
-    [checkResult?.graph, diagnostics, selectedNodeId, search.run, overlayRunQuery.data],
-  );
-
   const selectedNode = useMemo(
     () => checkResult?.graph?.nodes.find((n) => n.id === selectedNodeId) ?? null,
     [checkResult?.graph, selectedNodeId],
@@ -643,39 +641,98 @@ export function WorkflowStudioPage({
 
   const editingLocked = !canEdit || reloadingConflict;
 
-  const applyEditOp = useCallback(
-    (op: WorkflowEditOp) => {
-      if (!wasmEngine || editingLocked) return;
-      setEditError(null);
-      setSaveNotice(null);
-      const res = wasmEngine.applyWorkflowEdit(yamlText, op);
-      if (res.ok && typeof res.source === "string") {
-        const nextSource = res.source;
-        editEpochRef.current += 1;
-        lastEditSourceRef.current = "structural";
-        setHistory((prev) => ({
-          yaml: nextSource,
-          undo: [...prev.undo.slice(-49), prev.yaml],
-          redo: [],
-        }));
-        if (op.op === "add_node") {
-          setSelectedNodeId(op.id);
-          requestFocus(op.id);
-        } else if (op.op === "rename_node") {
-          setSelectedNodeId(op.to);
-        } else if (op.op === "remove_node" && selectedNodeId === op.id) {
-          setSelectedNodeId(null);
-        }
-      } else {
-        setEditError(res.error ?? "Unable to apply workflow edit.");
+  const blocked = () => {
+    setInspectorTab("properties");
+    setEditError(`Apply or cancel ${pending} before continuing.`);
+    requestAnimationFrame(() =>
+      document
+        .querySelector<HTMLElement>(
+          draft.edit
+            ? ".studio-inspector [data-pending=true] :is(input,textarea,select):enabled"
+            : "#inspector-rename",
+        )
+        ?.focus(),
+    );
+  };
+  const selectNode = (id: string | null, focus = true) => {
+    if (pending && id !== selectedNodeId) return blocked();
+    setSelectedNodeId(id);
+    const hit = checkResult?.graph?.nodes.find((n) => n.id === id);
+    if (hit) {
+      if (focus) requestFocus(hit.id);
+      requestYamlScroll(hit.start_line);
+    }
+  };
+
+  const applyEditOp = (op: WorkflowEditOp, then?: WorkflowEditOp): boolean => {
+    if (!wasmEngine || editingLocked) return false;
+    if (op.op === "connect") {
+      const cycle = dependencyCycle(checkResult?.graph?.edges ?? [], op.from, op.to);
+      if (cycle) {
+        setEditError(`Dependency cycle. ${cycle.join(" → ")}. Choose a node outside this path.`);
+        return false;
       }
-    },
-    [wasmEngine, editingLocked, yamlText, selectedNodeId, requestFocus],
-  );
+    }
+    const res = wasmEngine.applyWorkflowEdit(yamlText, then ? [op, then] : op);
+    if (!res.ok || res.source === undefined) {
+      setEditError(res.error ?? "Unable to apply workflow edit.");
+      return false;
+    }
+    const nextSource = res.source;
+    const preview = wasmEngine.parseAndCheckWorkflow(nextSource, effectiveConfig);
+    const invalid = preview.diagnostics.find(
+      (d) =>
+        !preview.graph ||
+        (d.rule === "forward-acyclic" &&
+          !checkResult?.diagnostics.some((current) => current.rule === d.rule)),
+    );
+    if (invalid) {
+      setEditError(invalid.message);
+      return false;
+    }
+    setEditError(null);
+    if (nextSource === yamlText) return true;
+    setSaveNotice(null);
+    editEpochRef.current += 1;
+    lastEditSourceRef.current = "structural";
+    setHistory((prev) => ({
+      yaml: nextSource,
+      undo: [...prev.undo.slice(-49), { yaml: prev.yaml, selected: selectedNodeId }],
+      redo: [],
+    }));
+    switch (op.op) {
+      case "add_node":
+        setInspectorTab("properties");
+        setSelectedNodeId(op.id);
+        requestFocus(op.id);
+        break;
+      case "rename_node":
+        setSelectedNodeId(op.to);
+        requestFocus(op.to);
+        break;
+      case "remove_node":
+        setSelectedNodeId(null);
+        break;
+      case "connect":
+      case "disconnect":
+        requestFocus(op.from, op.to);
+        break;
+      case "set_route":
+        requestFocus(op.node, op.to);
+        break;
+      case "update_option":
+        if (op.to) requestFocus(op.gate, op.to);
+        break;
+      case "edit_failure_route":
+        if (op.route?.action === "to") requestFocus(op.node, op.route.target);
+        break;
+    }
+    return true;
+  };
 
   const handleYamlChange = useCallback(
     (next: string) => {
-      if (editingLocked) return;
+      if (editingLocked || pending) return;
       const now = Date.now();
       const shouldPushSnapshot =
         lastEditSourceRef.current !== "yaml" ||
@@ -689,44 +746,38 @@ export function WorkflowStudioPage({
         editEpochRef.current += 1;
         return {
           yaml: next,
-          undo: shouldPushSnapshot ? [...prev.undo.slice(-49), prev.yaml] : prev.undo,
+          undo: shouldPushSnapshot
+            ? [...prev.undo.slice(-49), { yaml: prev.yaml, selected: selectedNodeId }]
+            : prev.undo,
           redo: [],
         };
       });
       setSaveNotice(null);
     },
-    [editingLocked],
+    [editingLocked, pending, selectedNodeId],
   );
 
-  const handleUndo = useCallback(() => {
-    if (editingLocked) return;
-    lastEditSourceRef.current = null;
-    setHistory((prev) => {
-      const last = prev.undo.at(-1);
-      if (last === undefined) return prev;
+  const restore = useCallback(
+    (direction: "undo" | "redo") => {
+      const last = history[direction].at(-1);
+      if (editingLocked || pending || !last) return;
+      lastEditSourceRef.current = null;
       editEpochRef.current += 1;
-      return {
-        yaml: last,
-        undo: prev.undo.slice(0, -1),
-        redo: [...prev.redo, prev.yaml],
-      };
-    });
-  }, [editingLocked]);
-
-  const handleRedo = useCallback(() => {
-    if (editingLocked) return;
-    lastEditSourceRef.current = null;
-    setHistory((prev) => {
-      const last = prev.redo.at(-1);
-      if (last === undefined) return prev;
-      editEpochRef.current += 1;
-      return {
-        yaml: last,
-        undo: [...prev.undo, prev.yaml],
-        redo: prev.redo.slice(0, -1),
-      };
-    });
-  }, [editingLocked]);
+      const current = { yaml: history.yaml, selected: selectedNodeId };
+      setHistory({
+        yaml: last.yaml,
+        undo: direction === "undo" ? history.undo.slice(0, -1) : [...history.undo, current],
+        redo: direction === "redo" ? history.redo.slice(0, -1) : [...history.redo, current],
+      });
+      setSelectedNodeId(last.selected);
+      if (last.selected) requestFocus(last.selected);
+      setSaveNotice(null);
+      setEditError(null);
+    },
+    [history, selectedNodeId, editingLocked, pending, requestFocus],
+  );
+  const handleUndo = useCallback(() => restore("undo"), [restore]);
+  const handleRedo = useCallback(() => restore("redo"), [restore]);
 
   // Keyboard shortcuts: Cmd/Ctrl+Z undo, Cmd/Ctrl+Shift+Z or Ctrl+Y redo.
   useEffect(() => {
@@ -753,16 +804,28 @@ export function WorkflowStudioPage({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [handleUndo, handleRedo]);
 
-  const isDirty = yamlText !== loadedSource;
+  const isDirty = yamlText !== loadedSource || pending !== null;
+  useEffect(() => {
+    if (!isDirty || !canEdit) return;
+    const warn = (event: BeforeUnloadEvent) => event.preventDefault();
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [canEdit, isDirty]);
   useProjectSwitchGuard(
     isDirty,
     "You have unsaved workflow edits. Switching projects may affect validation and save defaults.",
   );
 
+  const saveBlocked =
+    editingLocked ||
+    !!pending ||
+    !yamlText.trim() ||
+    mutations.saveWorkflow.isPending ||
+    !checkResult?.graph ||
+    diagnostics.length > 0;
+
   const performSave = (expectedOverride?: ExpectedRevision) => {
-    if (isPackWorkflow) {
-      return;
-    }
+    if (saveBlocked) return;
     setSaveNotice(null);
     setSaveError(null);
     setReloadError(null);
@@ -936,6 +999,9 @@ export function WorkflowStudioPage({
         return;
       }
       if (fetchError) {
+        if (sameAsRoute && isWorkflowNotFoundError(fetchError, workflowName)) {
+          setConflictSha(null);
+        }
         setReloadError(fetchError);
         return;
       }
@@ -1045,7 +1111,7 @@ export function WorkflowStudioPage({
     .filter((id) => id.length > 0);
 
   return (
-    <div className="flex h-[calc(100dvh-52px)] flex-col overflow-hidden bg-surface-canvas">
+    <main className="studio-page flex h-[calc(100dvh-52px)] flex-col overflow-auto bg-surface-canvas">
       {/* Studio Header Bar */}
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border-subtle bg-surface-base px-4 py-2">
         <div className="flex flex-wrap items-center gap-2.5 min-w-0">
@@ -1088,9 +1154,7 @@ export function WorkflowStudioPage({
                           type="button"
                           onClick={() => {
                             if (d.node) {
-                              setSelectedNodeId(d.node);
-                              requestFocus(d.node);
-                              requestYamlScroll(d.start_line);
+                              selectNode(d.node);
                             } else {
                               setInspectorTab("yaml");
                               requestYamlScroll(d.start_line);
@@ -1141,7 +1205,11 @@ export function WorkflowStudioPage({
             <>
               <Popover.Root open={addPopoverOpen} onOpenChange={setAddPopoverOpen}>
                 <Popover.Trigger asChild>
-                  <Button variant="secondary" size="sm" disabled={reloadingConflict}>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={reloadingConflict || !!pending || !checkResult?.graph}
+                  >
                     <Plus className="h-3.5 w-3.5" />
                     <span>Add node</span>
                   </Button>
@@ -1159,12 +1227,15 @@ export function WorkflowStudioPage({
                         e.preventDefault();
                         const trimmed = newNodeId.trim();
                         if (!trimmed) return;
-                        applyEditOp({
-                          op: "add_node",
-                          id: trimmed,
-                          kind: newNodeKind,
-                          detail: defaultDetailForNodeKind(newNodeKind),
-                        });
+                        if (
+                          !applyEditOp({
+                            op: "add_node",
+                            id: trimmed,
+                            kind: newNodeKind,
+                            detail: defaultDetailForNodeKind(newNodeKind),
+                          })
+                        )
+                          return;
                         setNewNodeId("");
                         setAddPopoverOpen(false);
                       }}
@@ -1214,7 +1285,7 @@ export function WorkflowStudioPage({
                 variant="ghost"
                 size="sm"
                 aria-label="Undo"
-                disabled={reloadingConflict || history.undo.length === 0}
+                disabled={reloadingConflict || !!pending || history.undo.length === 0}
                 onClick={handleUndo}
               >
                 <Undo2 className="h-3.5 w-3.5" />
@@ -1223,7 +1294,7 @@ export function WorkflowStudioPage({
                 variant="ghost"
                 size="sm"
                 aria-label="Redo"
-                disabled={reloadingConflict || history.redo.length === 0}
+                disabled={reloadingConflict || !!pending || history.redo.length === 0}
                 onClick={handleRedo}
               >
                 <Redo2 className="h-3.5 w-3.5" />
@@ -1269,7 +1340,7 @@ export function WorkflowStudioPage({
                   externalPlaceSwitchRef.current = false;
                   setSavePlace(decodeSavePlace(e.target.value));
                 }}
-                className="hidden sm:inline-block rounded-sm border border-border-default bg-surface-base px-2 py-1 text-caption text-ink-primary disabled:opacity-60"
+                className="max-w-[12rem] rounded-sm border border-border-default bg-surface-base px-2 py-1 text-caption text-ink-primary disabled:opacity-60"
               >
                 <option value="project">This project</option>
                 <option value="person">Personal layer</option>
@@ -1284,10 +1355,9 @@ export function WorkflowStudioPage({
                 variant="primary"
                 size="sm"
                 disabled={
-                  mutations.saveWorkflow.isPending ||
+                  saveBlocked ||
                   conflictActive ||
                   inlineSourceFetchError !== null ||
-                  !yamlText.trim() ||
                   (requestedPlace !== undefined &&
                     loadedKey !== null &&
                     !loadedKey.startsWith(`${workflowName}:${encodeSavePlace(requestedPlace)}:`))
@@ -1390,7 +1460,7 @@ export function WorkflowStudioPage({
               <Button
                 variant="secondary"
                 size="sm"
-                disabled={reloadingConflict || mutations.saveWorkflow.isPending}
+                disabled={editingLocked || !!pending || mutations.saveWorkflow.isPending}
                 onClick={() => void handleConflictReload()}
               >
                 <RefreshCw className="h-3.5 w-3.5" />
@@ -1399,7 +1469,7 @@ export function WorkflowStudioPage({
               <Button
                 variant="primary"
                 size="sm"
-                disabled={reloadingConflict || mutations.saveWorkflow.isPending}
+                disabled={saveBlocked}
                 onClick={() => setOverwriteConfirmOpen(true)}
               >
                 Overwrite with my YAML…
@@ -1427,89 +1497,173 @@ export function WorkflowStudioPage({
         </div>
       ) : null}
 
-      {/* Main Split: XYFlow Canvas + Right Inspector/YAML Panel */}
-      <div className="flex flex-1 min-h-0 flex-col lg:flex-row overflow-hidden">
-        <div className="relative flex-1 min-h-[300px] min-w-0">
-          <WorkflowCanvas
-            nodes={flow.nodes}
-            edges={flow.edges}
-            focusRequest={focusRequest}
-            readOnly={editingLocked}
-            onSelectNode={(id) => {
-              setSelectedNodeId(id);
-              const hit = checkResult?.graph?.nodes.find((n) => n.id === id);
-              if (hit) {
-                requestYamlScroll(hit.start_line);
-              }
-            }}
-            onConnectNodes={(from, to, sourceHandle) => {
-              if (sourceHandle?.startsWith("opt:")) {
-                const optionId = sourceHandle.slice(4);
-                applyEditOp({
-                  op: "set_route",
-                  node: from,
-                  option_or_failure: optionId,
-                  to,
-                });
-              } else {
-                applyEditOp({ op: "connect", from, to });
-              }
-            }}
-          />
-          <p className="sm:hidden border-t border-border-subtle bg-surface-base px-4 py-2 text-caption text-ink-muted">
-            Open Workflow Studio on a wider screen for full side-by-side editing.
-          </p>
+      <div className="studio-split flex flex-1 min-h-0 flex-col lg:flex-row">
+        <div className="studio-graph flex min-w-0 flex-1 flex-col">
+          <div className="flex items-center gap-2 px-3 py-2 bg-surface-base border-b border-border-subtle">
+            <select
+              aria-label="Select node"
+              value={selectedNode?.id ?? ""}
+              onChange={(e) => selectNode(e.target.value || null)}
+              className="min-w-0 grow max-w-[18rem] rounded-sm border border-border-default bg-surface-base p-1.5 font-mono text-code text-ink-primary"
+            >
+              <option value="">Workflow · {allNodeIds.length} nodes</option>
+              {allNodeIds.map((id) => (
+                <option key={id} value={id}>
+                  {id}
+                </option>
+              ))}
+            </select>
+            <Button
+              size="sm"
+              className="whitespace-nowrap"
+              aria-pressed={focusEnabled}
+              disabled={!selectedNode && !focusEnabled}
+              variant={focusEnabled ? "primary" : "secondary"}
+              onClick={() => setFocusEnabled(!focusEnabled)}
+            >
+              Focus connections
+            </Button>
+            <button
+              type="button"
+              className="studio-skip"
+              onClick={(e) => {
+                e.preventDefault();
+                setInspectorTab("properties");
+                document.querySelector<HTMLElement>('[data-inspector="properties"]')?.focus();
+              }}
+            >
+              Jump to properties
+            </button>
+          </div>
+          <div className="relative flex-1 min-h-0">
+            {checkResult?.graph?.nodes.length ? (
+              <WorkflowCanvas
+                graph={checkResult.graph}
+                diagnostics={diagnostics}
+                selectedNodeId={selectedNodeId}
+                overlayRun={search.run ? overlayRunQuery.data : undefined}
+                focusEnabled={focusEnabled}
+                onShowYaml={() => setInspectorTab("yaml")}
+                focusRequest={focusRequest}
+                readOnly={editingLocked || !!pending}
+                onSelectNode={(id) => selectNode(id, false)}
+                onConnectNodes={(from, to, handle) => {
+                  if (handle?.startsWith("opt:"))
+                    applyEditOp({
+                      op: "set_route",
+                      node: from,
+                      option_or_failure: handle.slice(4),
+                      to,
+                    });
+                  else applyEditOp({ op: "connect", from, to });
+                }}
+              />
+            ) : (
+              <div className="p-5 space-y-3 text-body">
+                <p>
+                  {wasmError
+                    ? "The workflow source is available while the canvas is offline."
+                    : !wasmEngine
+                      ? "Loading workflow editor…"
+                      : (diagnostics[0]?.message ?? "Add a node to start building the workflow.")}
+                </p>
+                <Button size="sm" onClick={() => setInspectorTab("yaml")}>
+                  Show YAML
+                </Button>
+              </div>
+            )}
+          </div>
         </div>
-
-        {/* Right Inspector Panel (Properties · YAML · Run) */}
         <aside
           aria-label="Workflow inspector"
-          className="flex h-[42vh] lg:h-full w-full lg:w-[400px] shrink-0 flex-col border-t lg:border-t-0 lg:border-l border-border-subtle bg-surface-base"
+          className="studio-aside lg:h-full w-full lg:w-[400px] shrink-0 border-t lg:border-t-0 lg:border-l border-border-subtle bg-surface-base"
         >
-          <div
-            role="tablist"
-            aria-label="Inspector views"
-            className="flex shrink-0 items-center border-b border-border-subtle px-2"
+          <Tabs.Root
+            value={inspectorTab}
+            onValueChange={(tab) => setInspectorTab(tab as InspectorTab)}
+            className="flex h-full flex-col"
           >
-            {(
-              [
-                ["properties", "Properties"],
-                ["yaml", "YAML"],
-                ["run", "Run"],
-              ] as const
-            ).map(([tab, label]) => (
-              <button
-                key={tab}
-                role="tab"
-                type="button"
-                aria-selected={inspectorTab === tab}
-                onClick={() => setInspectorTab(tab)}
-                className={`border-b-2 px-3 py-2 text-label font-medium cursor-pointer ${
-                  inspectorTab === tab
-                    ? "border-tone-accent-solid text-ink-primary"
-                    : "border-transparent text-ink-muted hover:text-ink-primary"
-                }`}
+            <div className="flex flex-wrap items-center justify-between border-b border-border-subtle px-2">
+              <Tabs.List aria-label="Inspector views" className="flex items-center">
+                {(
+                  [
+                    ["properties", "Properties"],
+                    ["yaml", "YAML"],
+                    ["run", "Run"],
+                  ] as const
+                ).map(([tab, label]) => (
+                  <Tabs.Trigger
+                    value={tab}
+                    key={tab}
+                    data-inspector={tab}
+                    onClick={() => setInspectorTab(tab)}
+                    className="border-b-2 border-transparent px-3 py-2 text-label font-medium cursor-pointer text-ink-muted data-[state=active]:border-tone-accent-solid data-[state=active]:text-ink-primary"
+                  >
+                    {label}
+                  </Tabs.Trigger>
+                ))}
+              </Tabs.List>
+              {inspectorTab === "yaml" && (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => {
+                    const link = document.createElement("a");
+                    link.href = URL.createObjectURL(
+                      new Blob([yamlText], { type: "application/yaml" }),
+                    );
+                    link.download = `${workflowName.split("/").at(-1)}.yaml`;
+                    link.click();
+                    URL.revokeObjectURL(link.href);
+                  }}
+                >
+                  Download YAML
+                </Button>
+              )}
+            </div>
+            {pending && inspectorTab !== "properties" && (
+              <div
+                role="status"
+                className="p-2 bg-tone-warning-bg text-tone-warning-fg text-caption"
               >
-                {label}
-              </button>
-            ))}
-          </div>
-
-          <div className="flex-1 min-h-0 overflow-y-auto">
-            {inspectorTab === "properties" ? (
+                Apply or cancel {pending} before editing YAML.{" "}
+                <Button size="sm" onClick={() => setInspectorTab("properties")}>
+                  Return to properties
+                </Button>
+              </div>
+            )}
+            <Tabs.Content
+              value="properties"
+              forceMount
+              className="flex-1 min-h-0 overflow-y-auto data-[state=inactive]:hidden"
+            >
               <NodeInspector
+                key={selectedNode?.id ?? ""}
                 node={selectedNode}
                 allNodeIds={allNodeIds}
+                edges={checkResult?.graph?.edges ?? []}
+                rootProperties={checkResult?.graph?.properties ?? []}
                 faults={diagnostics.filter((d) => d.node === selectedNode?.id)}
-                readOnly={editingLocked}
+                readOnly={editingLocked || !checkResult?.graph}
+                draft={draft}
+                onDraft={(next) => {
+                  setDraft(next);
+                  setEditError(null);
+                  setSaveNotice(null);
+                }}
                 onApplyEdit={applyEditOp}
+                onSelect={selectNode}
+                onBlocked={blocked}
               />
-            ) : null}
-
-            <div className={inspectorTab === "yaml" ? "h-full" : "hidden"}>
+            </Tabs.Content>
+            <Tabs.Content
+              forceMount
+              value="yaml"
+              className="flex-1 min-h-0 overflow-auto data-[state=inactive]:hidden"
+            >
               <YamlCodeEditor
                 value={yamlText}
-                readOnly={editingLocked}
+                readOnly={editingLocked || !!pending}
                 visible={inspectorTab === "yaml"}
                 selectedRange={selectedNodeRange}
                 scrollRequest={yamlScrollRequest}
@@ -1520,14 +1674,13 @@ export function WorkflowStudioPage({
                   const hit = checkResult?.graph?.nodes.find(
                     (n) => lineNo >= n.start_line && lineNo <= n.end_line,
                   );
-                  if (hit && hit.id !== selectedNodeId) {
+                  if (!pending && hit && hit.id !== selectedNodeId) {
                     setSelectedNodeId(hit.id);
                   }
                 }}
               />
-            </div>
-
-            {inspectorTab === "run" ? (
+            </Tabs.Content>
+            <Tabs.Content value="run" className="flex-1 min-h-0 overflow-auto">
               <div className="space-y-3 p-4 text-body">
                 {!search.run ? (
                   <p className="text-caption text-ink-muted">
@@ -1545,12 +1698,7 @@ export function WorkflowStudioPage({
                         <button
                           type="button"
                           onClick={() => {
-                            setSelectedNodeId(rn.path);
-                            requestFocus(rn.path);
-                            const hit = checkResult?.graph?.nodes.find((n) => n.id === rn.path);
-                            if (hit) {
-                              requestYamlScroll(hit.start_line);
-                            }
+                            selectNode(rn.path);
                           }}
                           className="text-left text-ink-primary hover:text-tone-accent-fg cursor-pointer"
                         >
@@ -1565,8 +1713,8 @@ export function WorkflowStudioPage({
                   </ul>
                 ) : null}
               </div>
-            ) : null}
-          </div>
+            </Tabs.Content>
+          </Tabs.Root>
         </aside>
       </div>
 
@@ -1584,6 +1732,7 @@ export function WorkflowStudioPage({
         confirmLabel="Overwrite file"
         confirmTone="danger"
         busy={mutations.saveWorkflow.isPending}
+        disabled={saveBlocked}
         revisionKey={`${encodeSavePlace(savePlace)}:${
           conflictPlace && encodeSavePlace(conflictPlace) === encodeSavePlace(savePlace)
             ? (conflictSha ?? "absent")
@@ -1617,6 +1766,6 @@ export function WorkflowStudioPage({
               : "absent"}
         </p>
       </ConfirmModal>
-    </div>
+    </main>
   );
 }

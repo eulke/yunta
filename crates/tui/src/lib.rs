@@ -6,6 +6,8 @@
 //!   with single `BSU`/`ESU` synchronized updates.
 //! - [`geometry`]: exact `unicode-width` cell measurement, terminal sanitization,
 //!   unbroken-token hard wrap, and horizontal diff panning.
+//! - `inbox` groups decisions, runs and pending receipts by the caller's permissions
+//!   and keeps focus on the same case when deadlines or filters change.
 //! - [`theme`]: [`TuiTheme`] adapting `surco-tokens` + `surco-term` palettes, `NO_COLOR`,
 //!   and ASCII/Unicode glyph fallback into Ratatui `Style` values.
 //! - [`intent`]: protocol-only [`Effect`] enum, daemon [`News`], live `SubscriptionEvent`
@@ -16,7 +18,7 @@
 //!   `ratatui::backend::TestBackend`.
 //! - [`editor`]: foreground `$VISUAL`/`$EDITOR` controller with span-accurate YAML diagnostics.
 //! - [`secondary_state`]: state models for Health, Knowledge, Migrations, command palette, and editor recovery.
-//! - [`views`]: Ratatui screen renderers (`Today`, `Work`, `RunMap`, `LiveSession`,
+//! - [`views`]: Ratatui screen renderers (`Inbox`, `Work`, `RunMap`, `LiveSession`,
 //!   `PlanReview`, `StartForm`, `Health`, `Knowledge`, `Packs`, `Providers`, `Daemon`,
 //!   `Migrations`, `Settings`, `EditorDiagnostics`, plus `:` palette and `?` keymap overlays).
 //! - [`runtime`]: live terminal host (`run_tui`, `run_tui_with_initial_view`) and
@@ -25,6 +27,7 @@
 pub mod backend;
 pub mod editor;
 pub mod geometry;
+mod inbox;
 pub mod intent;
 pub mod plan_review_state;
 pub mod runtime;
@@ -84,6 +87,52 @@ mod tests {
         lines.join("\n")
     }
 
+    /// An urgent arrival cannot change the target under the keyboard cursor.
+    /// Reached by: `crates/tui/src/state.rs`, `crates/tui/src/views/runs.rs`
+    #[test]
+    fn inbox_tracks_a_decision_across_reorder_filter_and_role_changes() {
+        use yunta_domain::id::{DecisionId, NodePath, Timestamp};
+        use yunta_protocol::methods::Role;
+        let theme = TuiTheme::plain_unicode();
+        let mut app = TuiApp::new();
+        app.apply_news(News::ConnectedRole(Some(Role::Admin)));
+        let mut runs = seeded_app().runs;
+        let mut second = runs[0].decisions[0].clone();
+        second.id = DecisionId::from_parts(1_800_000_000_000, 42);
+        second.node = NodePath::parse("publish").unwrap();
+        runs[0].decisions.push(second.clone());
+        runs[0].request = Some("修復 🎉".repeat(50));
+        app.apply_news(News::RunsLoaded(runs.clone()));
+        let initial = assert_exact_grid_geometry(&mut app, 60, 24, &theme);
+        assert!(
+            initial.contains("Inbox") && initial.contains("Needs you: 2"),
+            "{initial}"
+        );
+        assert!(initial.contains("Paused or stopped"));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('j')), false);
+        runs[0].decisions[1].expires_at = Some(Timestamp::from_millis(100));
+        runs[0].revision += 1;
+        app.apply_news(News::RunsLoaded(runs));
+        let selected = app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
+        assert!(
+            matches!(selected.effects.as_slice(), [Effect::GetDecision { decision_id, .. }] if decision_id == &second.id)
+        );
+        app.handle_key(KeyEvent::plain(KeyCode::Char('/')), false);
+        app.handle_paste("publish");
+        app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
+        let filtered = assert_exact_grid_geometry(&mut app, 60, 24, &theme);
+        assert!(
+            filtered.contains("publish") && !filtered.contains("approve-plan"),
+            "{filtered}"
+        );
+        app.apply_news(News::ConnectedRole(Some(Role::Viewer)));
+        let view = assert_exact_grid_geometry(&mut app, 60, 24, &theme);
+        assert!(
+            view.contains("Read only") && view.contains("Nothing needs your action"),
+            "{view}"
+        );
+    }
+
     #[test]
     fn exact_unicode_width_geometry_holds_at_60x24_80x24_and_120x35_across_core_screens() {
         let sizes = [(60_u16, 24_u16), (80_u16, 24_u16), (120_u16, 35_u16)];
@@ -111,10 +160,10 @@ mod tests {
             }
             app.handle_key(KeyEvent::plain(KeyCode::Char('1')), false);
 
-            // Today
+            // Inbox
             app.handle_key(KeyEvent::plain(KeyCode::Char('t')), false);
-            let today_txt = assert_exact_grid_geometry(&mut app, cols, rows, &theme);
-            assert!(today_txt.contains("Needs you"));
+            let inbox_txt = assert_exact_grid_geometry(&mut app, cols, rows, &theme);
+            assert!(inbox_txt.contains("Needs you"));
 
             // Settings (Project & Organization scopes)
             app.handle_key(KeyEvent::plain(KeyCode::Char('S')), false);
@@ -155,7 +204,7 @@ mod tests {
 
         for screen in [
             ScreenId::Runs,
-            ScreenId::Today,
+            ScreenId::Inbox,
             ScreenId::StartForm,
             ScreenId::RunMap,
             ScreenId::LiveSession,
@@ -222,6 +271,235 @@ mod tests {
         app.handle_key(KeyEvent::plain(KeyCode::Char('0')), false);
         let reset = render_app_to_text(&mut app, 80, 24, &theme);
         assert!(!reset.contains("pan +8"));
+    }
+
+    #[test]
+    fn inbox_permission_loss_disarms_a_review_even_at_the_same_revision() {
+        let mut app = seeded_app();
+        app.screen = ScreenId::PlanReview;
+        app.handle_key(KeyEvent::plain(KeyCode::Char('1')), false);
+        assert!(app.plan_review.as_ref().unwrap().confirm.is_some());
+        let mut snapshot = app.runs.clone();
+        snapshot[0].decisions[0].can_resolve = Some(false);
+        app.apply_news(News::RunsLoaded(snapshot));
+        assert!(app.plan_review.as_ref().unwrap().confirm.is_none());
+        let view = render_app_to_text(&mut app, 60, 24, &TuiTheme::plain_unicode());
+        assert!(view.contains("Read only"), "{view}");
+        app.handle_key(KeyEvent::plain(KeyCode::Char('1')), false);
+        assert!(app
+            .handle_key(KeyEvent::plain(KeyCode::Enter), false)
+            .effects
+            .is_empty());
+        app.screen = ScreenId::Inbox;
+        let inbox = render_app_to_text(&mut app, 60, 24, &TuiTheme::plain_unicode());
+        assert!(inbox.contains("Nothing needs your action"), "{inbox}");
+    }
+
+    #[test]
+    fn failure_inbox_distinguishes_an_automatic_retry_a_decision_and_a_deliberate_stop() {
+        use yunta_domain::event::{DecisionKind, FailureKind, RunStatus, StopReason};
+        use yunta_domain::id::Timestamp;
+        use yunta_protocol::views::NodeFailureView;
+        let theme = TuiTheme::plain_unicode();
+        let mut app = seeded_app();
+        app.screen = ScreenId::Inbox;
+        let mut run = app.runs[0].clone();
+        let mut decision = run.decisions.remove(0);
+        decision.kind = DecisionKind::Failure;
+        run.status = RunStatus::Running;
+        run.failures.push(NodeFailureView {
+            node: decision.node.clone(),
+            visit: 1,
+            at: Timestamp::from_millis(0),
+            retry_at: Some(Timestamp::from_millis(1234)),
+            kind: FailureKind::Command,
+            exit_code: Some(7),
+        });
+        app.apply_news(News::RunsLoaded(vec![run.clone()]));
+        let text = assert_exact_grid_geometry(&mut app, 60, 24, &theme);
+        assert!(
+            text.contains("In progress") && text.contains("Nothing needs your action"),
+            "{text}"
+        );
+        assert!(text.contains("Retry scheduled after 1234 ms"), "{text}");
+        run.status = RunStatus::Waiting;
+        run.revision += 1;
+        let mut last = run.failures[0].clone();
+        last.visit = 2;
+        last.retry_at = None;
+        run.failures.push(last);
+        run.decisions.push(decision);
+        app.apply_news(News::RunsLoaded(vec![run.clone(), run.clone()]));
+        let text = assert_exact_grid_geometry(&mut app, 60, 24, &theme);
+        assert!(
+            text.contains("Needs you: 1") && text.contains("Attempt 2 failed  Exit 7"),
+            "{text}"
+        );
+        app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
+        let mut review = app.plan_review.as_ref().unwrap().decision.clone();
+        review.kind = DecisionKind::Failure;
+        app.apply_news(News::DecisionLoaded {
+            decision: review,
+            revision: Some(run.revision),
+        });
+        let text = assert_exact_grid_geometry(&mut app, 60, 24, &theme);
+        assert!(
+            text.contains("Failure review")
+                && text.contains("Attempt 1 failed")
+                && text.contains("Attempt 2 failed"),
+            "{text}"
+        );
+        run.revision += 1;
+        run.status = RunStatus::Stopped;
+        run.stop_reason = Some(StopReason::Person);
+        run.decisions[0].open = false;
+        app.screen = ScreenId::Inbox;
+        app.apply_news(News::RunsLoaded(vec![run.clone()]));
+        let text = assert_exact_grid_geometry(&mut app, 60, 24, &theme);
+        assert!(
+            text.contains("Nothing needs your action") && text.contains("1 stopped"),
+            "{text}"
+        );
+        run.revision += 1;
+        run.stop_reason = Some(StopReason::Authentication);
+        app.apply_news(News::RunUpdated(run));
+        assert_eq!(app.inbox().needs_you, 1);
+    }
+
+    #[test]
+    fn correction_previews_the_stopped_workflow_and_does_not_reuse_an_unrelated_start_draft() {
+        use yunta_domain::event::{RunStatus, StopReason};
+        use yunta_protocol::views::PreflightReport;
+        let mut app = seeded_app();
+        app.on_focus(true);
+        app.screen = ScreenId::RunMap;
+        app.start_form.request.set("Another task");
+        let stop = app.handle_key(KeyEvent::plain(KeyCode::Char('x')), false);
+        assert!(stop.effects.is_empty());
+        assert!(app.lifecycle_confirm.is_some());
+        app.handle_key(KeyEvent::plain(KeyCode::Esc), false);
+        assert!(app.lifecycle_confirm.is_none());
+        let mut stopped = app.active_run.as_ref().unwrap().clone();
+        stopped.status = RunStatus::Stopped;
+        stopped.stop_reason = Some(StopReason::Person);
+        stopped.decisions.clear();
+        stopped.revision += 1;
+        app.apply_news(News::RunUpdated(stopped.clone()));
+        for cancel in [true, false] {
+            let preview = app.handle_key(KeyEvent::plain(KeyCode::Char('C')), false);
+            assert_eq!(app.screen, ScreenId::StartForm);
+            assert_ne!(app.start_form.request.as_str(), "Another task");
+            let request_id = preview
+                .effects
+                .iter()
+                .find_map(|e| match e {
+                    Effect::RunPreflight {
+                        request_id,
+                        workflow,
+                        ..
+                    } if *workflow == stopped.workflow => Some(*request_id),
+                    _ => None,
+                })
+                .unwrap();
+            app.apply_news(News::PreflightLoaded {
+                request_id,
+                report: PreflightReport {
+                    ok: true,
+                    workflow: stopped.workflow.clone(),
+                    base_sha: "abc123".into(),
+                    errors: vec![],
+                    warnings: vec![],
+                    issues: vec![],
+                    project_initialized: true,
+                    inputs: vec![],
+                },
+            });
+            let text = render_app_to_text(&mut app, 60, 24, &TuiTheme::plain_unicode());
+            assert!(
+                text.contains("Correct") && text.contains(stopped.id.as_str()),
+                "{text}"
+            );
+            if cancel {
+                app.handle_key(KeyEvent::plain(KeyCode::Esc), false);
+                assert_eq!(app.screen, ScreenId::RunMap);
+                assert_eq!(app.start_form.request.as_str(), "Another task");
+            } else {
+                let start = app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
+                assert_eq!(start.effects.len(), 1);
+                assert_eq!(
+                    start.effects[0].to_rpc_params()["corrects"],
+                    stopped.id.as_str()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn moving_between_open_decisions_keeps_private_notes_at_the_original_passage() {
+        let mut app = seeded_app();
+        app.screen = ScreenId::PlanReview;
+        let first = app.plan_review.as_ref().unwrap().decision.clone();
+        let mut second = first.clone();
+        second.id = yunta_domain::id::DecisionId::from_parts(1_800_000_000_000, 42);
+        let mut other = app.runs[0].decisions[0].clone();
+        other.id = second.id.clone();
+        app.runs[0].decisions.push(other);
+        app.handle_key(KeyEvent::plain(KeyCode::Char('n')), false);
+        app.handle_paste("Private first draft");
+        app.handle_key(KeyEvent::plain(KeyCode::Esc), false);
+        for (decision, expected) in [(second, ""), (first, "Private first draft")] {
+            app.pending_open_decision = Some(decision.id.clone());
+            app.apply_news(News::DecisionLoaded {
+                decision,
+                revision: Some(4),
+            });
+            app.handle_key(KeyEvent::plain(KeyCode::Char('n')), false);
+            let note = app
+                .plan_review
+                .as_ref()
+                .unwrap()
+                .note_draft
+                .as_ref()
+                .unwrap();
+            assert_eq!(note.buffer.as_str(), expected);
+            app.handle_key(KeyEvent::plain(KeyCode::Esc), false);
+        }
+    }
+
+    #[test]
+    fn review_retains_feedback_per_option_and_disarms_on_permission_loss() {
+        let mut app = seeded_app();
+        app.screen = ScreenId::PlanReview;
+        app.handle_key(KeyEvent::plain(KeyCode::Char('2')), false);
+        app.handle_paste("Please test the limit");
+        app.apply_news(News::ConnectedRole(Some(
+            yunta_protocol::methods::Role::Viewer,
+        )));
+        assert!(app.plan_review.as_ref().unwrap().confirm.is_none());
+        app.handle_key(KeyEvent::plain(KeyCode::Char('1')), false);
+        assert!(app
+            .handle_key(KeyEvent::plain(KeyCode::Enter), false)
+            .effects
+            .is_empty());
+        let text = render_app_to_text(&mut app, 60, 24, &TuiTheme::plain_unicode());
+        assert!(text.contains("Read only"), "{text}");
+        app.apply_news(News::ConnectedRole(Some(
+            yunta_protocol::methods::Role::Approver,
+        )));
+        let review = app.plan_review.as_ref().unwrap();
+        app.apply_news(News::DecisionLoaded {
+            decision: review.decision.clone(),
+            revision: Some(review.review_rev + 1),
+        });
+        app.handle_key(KeyEvent::plain(KeyCode::Char('1')), false);
+        assert!(
+            !render_app_to_text(&mut app, 80, 24, &TuiTheme::plain_unicode())
+                .contains("Please test")
+        );
+        app.handle_key(KeyEvent::plain(KeyCode::Esc), false);
+        app.handle_key(KeyEvent::plain(KeyCode::Char('2')), false);
+        let text = render_app_to_text(&mut app, 80, 24, &TuiTheme::plain_unicode());
+        assert!(text.contains("Please test the limit"), "{text}");
     }
 
     #[test]
@@ -601,6 +879,7 @@ mod tests {
         app.handle_key(KeyEvent::plain(KeyCode::Char('4')), false);
         assert_eq!(app.screen, ScreenId::Health);
         let _ = app.apply_news(News::MetricsSummaryLoaded(Box::new(MetricsSummaryView {
+            window: None,
             flow: Some(FlowMetrics {
                 total_runs: 12,
                 running_runs: 2,
@@ -622,6 +901,7 @@ mod tests {
                 engine_faults: 0,
             }),
             economics: Some(EconomicsMetrics {
+                cost_basis: None,
                 total_weighted_tokens: 180_000,
                 total_cache_read_tokens: 112_000,
                 avg_weighted_tokens_per_run: 15_000,
@@ -786,7 +1066,7 @@ nodes:
             let mut app = seeded_app();
             for screen in [
                 ScreenId::Runs,
-                ScreenId::Today,
+                ScreenId::Inbox,
                 ScreenId::StartForm,
                 ScreenId::RunMap,
                 ScreenId::PlanReview,
@@ -1067,6 +1347,7 @@ nodes:
             .expect("refusals & faults row");
         assert_eq!(fault_row_q.buckets[0], Some(0.0));
         app.health.summary = Some(yunta_domain::metrics::MetricsSummaryView {
+            window: None,
             flow: None,
             quality_rework: None,
             harness_health: Some(yunta_domain::metrics::HarnessHealthMetrics {

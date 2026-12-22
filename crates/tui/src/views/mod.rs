@@ -59,7 +59,7 @@ pub fn render_frame(frame: &mut Frame<'_>, app: &mut TuiApp, theme: &TuiTheme) {
         ScreenId::EditorDiagnostics => {
             secondary::render_editor_diagnostics(frame, area, app, theme)
         }
-        ScreenId::Today => runs::render_today(frame, area, app, theme),
+        ScreenId::Inbox => runs::render_inbox(frame, area, app, theme),
         ScreenId::Runs => runs::render_work(frame, area, app, theme),
     }
 
@@ -140,7 +140,7 @@ pub(crate) fn render_canonical_dag_lines(
         .collect()
 }
 
-/// Renders the shared 2-row top cockpit header (`[1] Runs [2] Queue [3] Packs [4] Health [5] Knowledge [6] Initiatives [7] Providers [8] Daemon [t] Today [S] Settings`
+/// Renders the shared 2-row top cockpit header (`[1] Runs [2] Queue [3] Packs [4] Health [5] Knowledge [6] Initiatives [7] Providers [8] Daemon [t] Inbox [S] Settings`
 /// plus connection / revision / stale-notice line).
 pub(crate) fn render_cockpit_header(
     frame: &mut Frame<'_>,
@@ -150,7 +150,7 @@ pub(crate) fn render_cockpit_header(
 ) {
     let w = usize::from(area.width);
     let active_tab = match (app.screen, app.work_tab) {
-        (ScreenId::Today, _) => "today",
+        (ScreenId::Inbox, _) => "inbox",
         (ScreenId::Runs, WorkTab::Runs) => "runs",
         (ScreenId::Runs, WorkTab::Queue) => "queue",
         (ScreenId::Runs, WorkTab::Initiatives) => "initiatives",
@@ -174,6 +174,7 @@ pub(crate) fn render_cockpit_header(
     };
 
     let mut nav_spans = vec![
+        tab_span("t", "Inbox", active_tab == "inbox"),
         tab_span("1", "Runs", active_tab == "runs"),
         tab_span("2", "Queue", active_tab == "queue"),
         tab_span("3", "Packs", active_tab == "packs"),
@@ -190,14 +191,14 @@ pub(crate) fn render_cockpit_header(
         .is_some_and(|p| !p.items.is_empty());
     let show_mig =
         w >= 118 || active_tab == "migrations" || app.is_in_maintenance() || has_pending_migrations;
-    let secondary_min_w = if show_mig { 114 } else { 108 };
+    let secondary_min_w = if show_mig { 125 } else { 119 };
     if w >= secondary_min_w {
         nav_spans.push(tab_span("6", "Init", active_tab == "initiatives"));
         nav_spans.push(tab_span("7", "Prov", active_tab == "providers"));
         nav_spans.push(tab_span("8", "Daemon", active_tab == "daemon"));
     }
     if show_mig {
-        nav_spans.push(tab_span("M", "Mig", active_tab == "migrations"));
+        nav_spans.insert(1, tab_span("M", "Mig", active_tab == "migrations"));
     }
     let nav_line = Line::from(nav_spans);
 

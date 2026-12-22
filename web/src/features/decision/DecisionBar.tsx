@@ -5,13 +5,16 @@ import { Button, TonePill } from "../../components/ui";
 import { formatOptionLabel, formatPartLabel, formatPassage } from "../../lib/format";
 import { CONFIRM_ARM_DELAY_MS } from "../../lib/ui-helpers";
 import type { DecisionMenuEntry, DecisionView, QuestionItem } from "../../protocol/generated";
+import { recoveryEffect } from "../inbox/inbox";
 import { type DecisionPlace, isReviewablePlace } from "./DecisionPlaces";
 
 export function DecisionBar({
   decision,
   actorKey,
   runRevision,
+  signingIssue,
   noteCount,
+  unsentCount = 0,
   places,
   openedPlaces,
   missingQuestions,
@@ -30,7 +33,9 @@ export function DecisionBar({
   decision: DecisionView;
   actorKey?: string | undefined;
   runRevision: number | undefined;
+  signingIssue?: string | undefined;
   noteCount: number;
+  unsentCount?: number;
   places: readonly DecisionPlace[];
   openedPlaces: readonly string[];
   missingQuestions: readonly QuestionItem[];
@@ -177,6 +182,16 @@ export function DecisionBar({
   );
   const needsUnopenedAck = unopenedPlaces.length > 0 && !isAdjustLike;
   const blockedByQuestions = missingQuestions.length > 0;
+  const canPreview = canResolve && runRevision !== undefined && !signingIssue;
+  const canSign =
+    canPreview &&
+    selectedEntry?.offered &&
+    armed &&
+    !resolving &&
+    !staleConfirm &&
+    !invalidAmount &&
+    !blockedByQuestions &&
+    (!needsUnopenedAck || ackUnopened);
 
   return (
     <div
@@ -186,6 +201,11 @@ export function DecisionBar({
         selectedEntry ? "bg-surface-raised" : "bg-surface-base px-4 py-3 md:px-6"
       }`}
     >
+      {signingIssue && canResolve ? (
+        <p role="status" className="px-4 py-2 text-label text-tone-warning-fg">
+          {signingIssue}
+        </p>
+      ) : null}
       {resolveError ? (
         <div className={selectedEntry ? "px-4 pt-3 md:px-6" : "mb-3"}>
           <ErrorBanner error={resolveError} />
@@ -197,9 +217,9 @@ export function DecisionBar({
           {!canResolve ? (
             <div className="flex items-center gap-2 text-caption text-tone-info-fg">
               <Lock className="h-3.5 w-3.5" />
-              <span>Read-only session — approver role required to sign this decision.</span>
+              <span>Read-only review. An eligible project approver must sign this decision.</span>
             </div>
-          ) : runRevision === undefined ? (
+          ) : runRevision === undefined && !signingIssue ? (
             <div className="flex items-center gap-2 text-caption text-ink-muted">
               <span>Loading run revision before signing is enabled…</span>
             </div>
@@ -265,7 +285,7 @@ export function DecisionBar({
                   <Button
                     key={entry.option}
                     variant={isPrimary ? "primary" : "secondary"}
-                    disabled={!canResolve || runRevision === undefined}
+                    disabled={!canPreview}
                     onClick={() => openConfirmFor(entry.option)}
                     className="h-auto py-1.5"
                   >
@@ -309,14 +329,6 @@ export function DecisionBar({
               closeConfirm();
             } else if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
               e.preventDefault();
-              const canSign =
-                armed &&
-                runRevision !== undefined &&
-                !resolving &&
-                !staleConfirm &&
-                !invalidAmount &&
-                !blockedByQuestions &&
-                (!needsUnopenedAck || ackUnopened);
               if (canSign) {
                 onResolve(
                   selectedEntry.option,
@@ -333,19 +345,28 @@ export function DecisionBar({
                 Confirm: {formatOptionLabel(selectedEntry.option)}
               </h2>
               <p className="text-caption text-ink-muted">
-                {otherDecisions > 0
-                  ? `This records your answer. The run still needs ${otherDecisions} more ${otherDecisions === 1 ? "decision" : "decisions"}.`
-                  : decision.kind === "scope" || decision.kind === "contest"
-                    ? "The agent receives your answer when the task resumes."
-                    : selectedEntry.to_node
-                      ? `Routes back to ${selectedEntry.to_node}${selectedEntry.next_round && selectedEntry.max_rounds ? ` (round ${selectedEntry.next_round} of ${selectedEntry.max_rounds})` : ""}.`
-                      : selectedEntry.next_nodes && selectedEntry.next_nodes.length > 0
-                        ? `Advances to ${selectedEntry.next_nodes.join(", ")}${selectedEntry.next_task_count ? ` (${selectedEntry.next_task_count} tasks)` : ""}.`
-                        : "Records your signed decision on this run."}
+                {decision.kind === "failure"
+                  ? recoveryEffect(selectedEntry.option)
+                  : otherDecisions > 0
+                    ? `This records your answer. The run still needs ${otherDecisions} more ${otherDecisions === 1 ? "decision" : "decisions"}.`
+                    : decision.kind === "scope" || decision.kind === "contest"
+                      ? "The agent receives your answer when the task resumes."
+                      : selectedEntry.to_node
+                        ? `Routes back to ${selectedEntry.to_node}${selectedEntry.next_round && selectedEntry.max_rounds ? ` (round ${selectedEntry.next_round} of ${selectedEntry.max_rounds})` : ""}.`
+                        : selectedEntry.next_nodes && selectedEntry.next_nodes.length > 0
+                          ? `Advances to ${selectedEntry.next_nodes.join(", ")}${selectedEntry.next_task_count ? ` (${selectedEntry.next_task_count} tasks)` : ""}.`
+                          : "Records your signed decision on this run."}
               </p>
             </div>
             <TonePill tone="neutral">Step 2 of 2</TonePill>
           </div>
+          {unsentCount > 0 ? (
+            <p role="status" className="text-label text-tone-warning-fg">
+              {unsentCount === 1 ? "One private note stays" : `${unsentCount} private notes stay`}{" "}
+              in this tab. Signing sends only your decision and answers. Choose Back to share a note
+              first.
+            </p>
+          ) : null}
 
           {decision.kind === "scope" || decision.kind === "contest" ? (
             <p className="whitespace-pre-wrap break-words text-body text-ink-primary">
@@ -510,15 +531,7 @@ export function DecisionBar({
               <Button
                 variant="primary"
                 size="sm"
-                disabled={
-                  !armed ||
-                  runRevision === undefined ||
-                  resolving ||
-                  staleConfirm ||
-                  invalidAmount ||
-                  blockedByQuestions ||
-                  (needsUnopenedAck && !ackUnopened)
-                }
+                disabled={!canSign}
                 onClick={() =>
                   onResolve(
                     selectedEntry.option,

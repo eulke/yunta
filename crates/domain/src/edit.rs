@@ -23,6 +23,7 @@ fn seq_insert(seq: &Sequence, index: usize, value: &dyn AsYaml) {
     seq.insert(index, value);
 }
 
+use crate::workflow::FailureRoute;
 use crate::yaml::parse_yaml;
 
 /// Closed set of structural edits applied to a workflow YAML document.
@@ -60,6 +61,25 @@ pub enum WorkflowEdit {
         to: Option<String>,
         max: Option<u32>,
     },
+    /// Replaces one option in place. The old id identifies the entry and its expiry reference.
+    UpdateOption {
+        gate: String,
+        from: String,
+        id: String,
+        label: String,
+        to: Option<String>,
+        max: Option<u32>,
+        requires: Option<String>,
+        fits: Option<String>,
+    },
+    /// Adds a failure rule, or changes the named rule when `from` is present.
+    /// A missing route removes the named rule.
+    EditFailureRoute {
+        node: String,
+        from: Option<String>,
+        pattern: String,
+        route: Option<FailureRoute>,
+    },
     /// Removes an option entry by `id` from a gate node's `options:` sequence.
     RemoveOption { gate: String, id: String },
     /// Moves an option entry to `index` inside a gate node's `options:` sequence.
@@ -94,6 +114,8 @@ pub enum EditError {
     NodeAlreadyExists(String),
     #[error("option `{option}` not found on gate `{gate}`")]
     OptionNotFound { gate: String, option: String },
+    #[error("`{0}` already exists")]
+    AlreadyExists(String),
     #[error("key `{key}` not found")]
     KeyNotFound { key: String },
 }
@@ -323,6 +345,12 @@ pub fn apply_edit(source: &str, edit: &WorkflowEdit) -> Result<String, EditError
             max,
         } => {
             let node_map = find_node_mapping(&root_map, gate)?;
+            if node_map
+                .get_sequence("options")
+                .is_some_and(|seq| find_option_index(&seq, id).is_some())
+            {
+                return Err(EditError::AlreadyExists(id.clone()));
+            }
             let opt_map = Mapping::new_flow();
             map_set(&opt_map, &"id", &id.as_str());
             map_set(&opt_map, &"label", &label.as_str());
@@ -345,6 +373,80 @@ pub fn apply_edit(source: &str, edit: &WorkflowEdit) -> Result<String, EditError
             }
             Ok(yaml_file.to_string())
         }
+        WorkflowEdit::UpdateOption {
+            gate,
+            from,
+            id,
+            label,
+            to,
+            max,
+            requires,
+            fits,
+        } => {
+            let node_map = find_node_mapping(&root_map, gate)?;
+            let opts =
+                node_map
+                    .get_sequence("options")
+                    .ok_or_else(|| EditError::OptionNotFound {
+                        gate: gate.clone(),
+                        option: from.clone(),
+                    })?;
+            if from != id && find_option_index(&opts, id).is_some() {
+                return Err(EditError::AlreadyExists(id.clone()));
+            }
+            let option = find_option_index(&opts, from)
+                .and_then(|i| opts.get(i))
+                .ok_or_else(|| EditError::OptionNotFound {
+                    gate: gate.clone(),
+                    option: from.clone(),
+                })?;
+            let map = option
+                .as_mapping()
+                .ok_or_else(|| EditError::InvalidYaml("expected a gate option".into()))?;
+            if let Some(target) = to {
+                find_node_mapping(&root_map, target)?;
+            }
+            if from != id && matches_scalar(&node_map, "on_expiry", from) {
+                map_set(&node_map, &"on_expiry", &id.as_str());
+            }
+            for (key, value) in [
+                ("id", Some(id)),
+                ("label", Some(label)),
+                ("to", to.as_ref()),
+                ("requires", requires.as_ref()),
+                ("fits", fits.as_ref()),
+            ] {
+                if let Some(v) = value {
+                    if !matches_scalar(map, key, v) {
+                        map_set(map, &key, &v.as_str());
+                    }
+                } else {
+                    map.remove(key);
+                }
+            }
+            if let Some(limit) = max {
+                map_set(map, &"max", &i64::from(*limit));
+            } else {
+                map.remove("max");
+            }
+            let updated = yaml_file.to_string();
+            crate::workflow::parse_workflow(&updated)
+                .map_err(|err| EditError::InvalidYaml(err.to_string()))?;
+            Ok(updated)
+        }
+        WorkflowEdit::EditFailureRoute {
+            node,
+            from,
+            pattern,
+            route,
+        } => {
+            let node_map = find_node_mapping(&root_map, node)?;
+            if let Some(FailureRoute::To { target, .. }) = route {
+                find_node_mapping(&root_map, target.as_str())?;
+            }
+            edit_failure_route(&node_map, from.as_deref(), pattern, route.as_ref())?;
+            Ok(yaml_file.to_string())
+        }
         WorkflowEdit::RemoveOption { gate, id } => {
             let node_map = find_node_mapping(&root_map, gate)?;
             let opts_seq =
@@ -359,6 +461,11 @@ pub fn apply_edit(source: &str, edit: &WorkflowEdit) -> Result<String, EditError
                     gate: gate.clone(),
                     option: id.clone(),
                 })?;
+            if matches_scalar(&node_map, "on_expiry", id) {
+                return Err(EditError::InvalidYaml(
+                    "change on_expiry before removing this option".into(),
+                ));
+            }
             opts_seq.remove(pos);
             Ok(yaml_file.to_string())
         }
@@ -417,16 +524,17 @@ pub fn apply_edit(source: &str, edit: &WorkflowEdit) -> Result<String, EditError
                     }
                 }
             }
-            let route_map = Mapping::new_flow();
-            map_set(&route_map, &"to", &to.as_str());
-            map_set(&route_map, &"max", &1i64);
-            if let Some(fail_map) = node_map.get_mapping("on_failure") {
-                map_set(&fail_map, &option_or_failure.as_str(), &route_map);
-            } else {
-                let fail_map = Mapping::new_flow();
-                map_set(&fail_map, &option_or_failure.as_str(), &route_map);
-                map_set(&fail_map, &ScalarValue::double_quoted("*"), &"ask");
-                map_set(&node_map, &"on_failure", &fail_map);
+            let target = crate::id::NodeId::parse(to)
+                .map_err(|err| EditError::InvalidYaml(err.to_string()))?;
+            let add_fallback = !node_map.contains_key("on_failure") && option_or_failure != "*";
+            edit_failure_route(
+                &node_map,
+                None,
+                option_or_failure,
+                Some(&FailureRoute::To { target, max: 1 }),
+            )?;
+            if add_fallback {
+                edit_failure_route(&node_map, None, "*", Some(&FailureRoute::Ask))?;
             }
             Ok(yaml_file.to_string())
         }
@@ -440,6 +548,7 @@ pub fn apply_edit(source: &str, edit: &WorkflowEdit) -> Result<String, EditError
                     if let Some(opt_node) = opts_seq.get(pos) {
                         if let Some(opt_map) = opt_node.as_mapping() {
                             opt_map.remove("to");
+                            opt_map.remove("max");
                             return Ok(yaml_file.to_string());
                         }
                     }
@@ -457,6 +566,59 @@ pub fn apply_edit(source: &str, edit: &WorkflowEdit) -> Result<String, EditError
             })
         }
     }
+}
+
+fn matches_scalar(map: &Mapping, key: &str, value: &str) -> bool {
+    map.get(key)
+        .is_some_and(|v| v.as_scalar().is_some_and(|s| s.as_string() == value))
+}
+
+fn edit_failure_route(
+    node: &Mapping,
+    from: Option<&str>,
+    pattern: &str,
+    route: Option<&FailureRoute>,
+) -> Result<(), EditError> {
+    let current = node.get_mapping("on_failure");
+    let rules = current.clone().unwrap_or_else(Mapping::new_flow);
+    if let Some(key) = from {
+        if !rules.contains_key(key) {
+            return Err(EditError::KeyNotFound { key: key.into() });
+        }
+        if route.is_none() {
+            rules.remove(key);
+            if rules.is_empty() {
+                node.remove("on_failure");
+            }
+            return Ok(());
+        }
+    }
+    let route =
+        route.ok_or_else(|| EditError::InvalidYaml("specify the failure rule to remove".into()))?;
+    if from != Some(pattern) && rules.contains_key(pattern) {
+        return Err(EditError::AlreadyExists(pattern.into()));
+    }
+    if let Some(key) = from.filter(|key| *key != pattern) {
+        rules.rename_key(key, pattern);
+    }
+    let key = ScalarValue::double_quoted(pattern);
+    let body = Mapping::new_flow();
+    match route {
+        FailureRoute::Ask => map_set(&rules, &key, &"ask"),
+        FailureRoute::To { target, max } => {
+            map_set(&body, &"to", &target.as_str());
+            map_set(&body, &"max", &i64::from(*max));
+            map_set(&rules, &key, &body);
+        }
+        FailureRoute::Retry { max } => {
+            map_set(&body, &"retry", &i64::from(*max));
+            map_set(&rules, &key, &body);
+        }
+    }
+    if current.is_none() {
+        map_set(node, &"on_failure", &rules);
+    }
+    Ok(())
 }
 
 fn find_nodes_mapping(root_map: &Mapping) -> Result<Mapping, EditError> {
@@ -998,6 +1160,47 @@ nodes:
         let fragua = include_str!("../../../packs/fragua/workflows/fragua.yaml");
         let saved = apply_edits(fragua, &[]).unwrap();
         assert_eq!(saved, fragua);
+    }
+
+    /// Wildcard failure patterns need YAML quoting even when replacing a plain key.
+    /// Reached by: `web/src/features/editor/NodeInspector.tsx`, `crates/desktop/src/views/canvas.rs`
+    #[test]
+    fn failure_renames_preserve_others_and_reject_collisions() {
+        let replace = |key: &str| WorkflowEdit::EditFailureRoute {
+            node: "plan".into(),
+            from: Some("command".into()),
+            pattern: key.into(),
+            route: Some(FailureRoute::Retry { max: 2 }),
+        };
+        for rules in [
+            " { command: ask, timeout: ask } # keep",
+            "\n      command: ask\n      timeout: ask # keep",
+        ] {
+            let source =
+                COMMENTED_WF.replace("  plan:", &format!("  plan:\n    on_failure:{rules}"));
+            assert!(matches!(
+                apply_edits(&source, &[replace("timeout")]),
+                Err(EditError::AlreadyExists(_))
+            ));
+            let changed = apply_edits(&source, &[replace("*")]).unwrap();
+            assert!(
+                changed.contains("timeout: ask") && changed.contains("# keep"),
+                "{changed}"
+            );
+            let workflow = parse_workflow(&changed).unwrap();
+            let plan = workflow
+                .nodes
+                .get(&crate::id::NodeId::parse("plan").unwrap())
+                .unwrap();
+            assert!(
+                matches!(
+                    plan.common.on_failure.get("*"),
+                    Some((_, FailureRoute::Retry { max: 2 }))
+                ),
+                "{changed}"
+            );
+            assert!(!plan.common.on_failure.contains_key("command"));
+        }
     }
 
     #[test]

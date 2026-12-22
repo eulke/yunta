@@ -6,6 +6,7 @@
 //!
 //! Its map:
 //!
+//! - `graph`: Workflow links for editor canvases.
 //! - `id`: Validated domain identifiers, sequence numbers, timestamps, durations, and byte sizes.
 //! - `document`: Typed workflow documents (`tasks`, `spec`, `findings`, `questions`, `recommendation`, `text`), `Part`, `Passage`, `split_lines`, pack manifests, lock files, and receipts.
 //! - `yaml`: Span-preserving YAML loader over `saphyr-parser` with strict unknown-key rejection.
@@ -43,6 +44,7 @@ pub mod expr;
 #[cfg(feature = "full")]
 pub mod flakiness;
 pub mod fold;
+pub mod graph;
 pub mod id;
 pub mod ingestion;
 pub mod initiative;

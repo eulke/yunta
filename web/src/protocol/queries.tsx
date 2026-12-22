@@ -1,4 +1,4 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { onlineManager, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   createContext,
   useCallback,
@@ -104,10 +104,14 @@ export const queryKeys = {
       : (["adoptionStatus", packRef ?? null] as const),
   metricsSummary: ["metricsSummary"] as const,
   metricsSummaryFor: (params?: MetricsSummaryParams) =>
-    params && (params.since_ms != null || params.project)
+    params && (params.since_ms != null || params.until_ms != null || params.project)
       ? ([
           "metricsSummary",
-          { since_ms: params.since_ms ?? null, project: params.project ?? null },
+          {
+            since_ms: params.since_ms ?? null,
+            until_ms: params.until_ms ?? null,
+            project: params.project ?? null,
+          },
         ] as const)
       : (["metricsSummary"] as const),
   metricsFlaky: ["metricsFlaky"] as const,
@@ -195,6 +199,7 @@ function upsertRunInList(
     return old;
   }
   const idx = old.items.findIndex((item) => item.id === run.id);
+  if (idx >= 0 && (old.items[idx]?.revision ?? 0) > run.revision) return old;
   const matchesProject = !projectFilter || (run.project ?? "default") === projectFilter;
   const isActive = run.status === "waiting" || run.status === "running" || run.status === "stopped";
   if (!matchesProject || (!includeAll && !isActive)) {
@@ -279,6 +284,7 @@ export function RealtimeProvider({
   wsFactory?: (url: string) => WebSocket;
 }) {
   const queryClient = useQueryClient();
+  const online = useSyncExternalStore(onlineManager.subscribe, () => onlineManager.isOnline());
   const [connectionState, setConnectionState] = useState<WsConnectionState>("disconnected");
   const [authError, setAuthError] = useState<YuntaRpcError | null>(null);
   const [wsEnabled, setWsEnabled] = useState(false);
@@ -301,6 +307,8 @@ export function RealtimeProvider({
       switch (event.kind) {
         case "run_changed": {
           const { run_id, snapshot } = event.change;
+          const prior = queryClient.getQueryData<RunView>(queryKeys.run(run_id));
+          if (prior && prior.revision > snapshot.revision) break;
           queryClient.setQueryData(queryKeys.run(run_id), snapshot);
           for (const query of queryClient.getQueryCache().findAll({ queryKey: ["runs"] })) {
             const keyParams = query.queryKey[1] as
@@ -325,6 +333,10 @@ export function RealtimeProvider({
           void queryClient.invalidateQueries({ queryKey: queryKeys.daemonStatus });
           void queryClient.invalidateQueries({ queryKey: ["packs"] });
           void queryClient.invalidateQueries({ queryKey: ["config"] });
+          if (snapshot.decisions.some((d) => d.open && d.can_resolve == null)) {
+            void queryClient.invalidateQueries({ queryKey: ["runs"] });
+            void queryClient.invalidateQueries({ queryKey: queryKeys.run(run_id) });
+          }
           if (revisionGap) {
             void queryClient.invalidateQueries({ queryKey: queryKeys.run(run_id) });
             void queryClient.invalidateQueries({ queryKey: ["decision", run_id] });
@@ -488,7 +500,13 @@ export function RealtimeProvider({
 
   return (
     <RealtimeContext.Provider
-      value={{ connectionState, authError, clearAuthError, subscribeTopic, recordRunRevision }}
+      value={{
+        connectionState: online ? connectionState : "disconnected",
+        authError,
+        clearAuthError,
+        subscribeTopic,
+        recordRunRevision,
+      }}
     >
       {children}
     </RealtimeContext.Provider>

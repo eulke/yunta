@@ -70,6 +70,7 @@ pub const OVERVIEW_SESSION_ID: &str = "workspace";
 /// On-demand control-plane sections reachable instantaneously via `Cmd+K`, `Cmd+N`, or `Cmd+,`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum FactorySection {
+    Inbox,
     StartRun,
     Work,
     Health,
@@ -81,8 +82,9 @@ pub enum FactorySection {
 }
 
 impl FactorySection {
-    /// Ordered list of all eight on-demand control-plane sections.
-    pub const ALL: [Self; 8] = [
+    /// Ordered list of all on-demand control-plane sections.
+    pub const ALL: [Self; 9] = [
+        Self::Inbox,
         Self::StartRun,
         Self::Work,
         Self::Health,
@@ -97,6 +99,7 @@ impl FactorySection {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
+            Self::Inbox => "Inbox",
             Self::StartRun => "Start Run",
             Self::Work => "Work",
             Self::Health => "Health",
@@ -112,6 +115,7 @@ impl FactorySection {
     #[must_use]
     pub const fn subtitle(self) -> &'static str {
         match self {
+            Self::Inbox => "Decisions, stopped checks and delivery receipts",
             Self::StartRun => "Preflight readiness check, project setup, and workflow launch",
             Self::Work => "Runs, merge queue, and multi-repository initiatives",
             Self::Health => "Four-quadrant flow, quality, harness, and token telemetry",
@@ -127,6 +131,7 @@ impl FactorySection {
     #[must_use]
     pub const fn glyph(self) -> &'static str {
         match self {
+            Self::Inbox => "◆",
             Self::StartRun => "▶",
             Self::Work => "▤",
             Self::Health => "◈",
@@ -291,6 +296,7 @@ pub struct WorkflowEditorState {
     pub server_checked_source: Option<String>,
     pub last_server_check: Option<WorkflowCheckView>,
     pub selected_node: Option<String>,
+    pub focus_connections: bool,
     pub connect_from_node: Option<String>,
     pub zoom: f32,
     pub pan_x: f32,
@@ -317,6 +323,7 @@ impl WorkflowEditorState {
             server_checked_source: None,
             last_server_check: None,
             selected_node: None,
+            focus_connections: false,
             connect_from_node: None,
             zoom: 1.0,
             pan_x: 24.0,
@@ -357,14 +364,54 @@ impl WorkflowEditorState {
     /// Applies one comment-preserving [`WorkflowEdit`] to `draft_source`, pushing undo history
     /// and refreshing local diagnostics immediately.
     pub fn apply_workflow_edit(&mut self, edit: &WorkflowEdit) -> Result<(), String> {
-        let updated = apply_edit(&self.draft_source, edit).map_err(|err| err.to_string())?;
-        if updated != self.draft_source {
-            self.push_undo(self.draft_source.clone());
-            self.draft_source = updated;
-            self.redo_stack.clear();
-            self.clear_conflict();
-            self.run_local_check();
+        self.apply_workflow_edits(std::slice::from_ref(edit))
+    }
+
+    pub(crate) fn apply_workflow_edits(&mut self, edits: &[WorkflowEdit]) -> Result<(), String> {
+        let mut updated = self.draft_source.clone();
+        for edit in edits {
+            if let WorkflowEdit::Connect { from, to } = edit {
+                if let Ok(wf) = yunta_domain::workflow::parse_workflow(&updated) {
+                    let parents: BTreeMap<_, _> = wf
+                        .nodes
+                        .iter()
+                        .map(|(id, n)| (id.as_str(), &n.common.after))
+                        .collect();
+                    if !parents.contains_key(from.as_str()) {
+                        return Err(format!("No upstream node named {from}."));
+                    }
+                    let mut stack = vec![from.as_str()];
+                    let mut child = BTreeMap::from([(from.as_str(), to.as_str())]);
+                    while let Some(id) = stack.pop() {
+                        if id == to {
+                            let mut path = vec![from.as_str(), to.as_str()];
+                            let mut current = to.as_str();
+                            while current != from {
+                                let Some(next) = child.get(current) else {
+                                    break;
+                                };
+                                current = next;
+                                path.push(current);
+                            }
+                            return Err(format!(
+                                "This dependency creates a cycle · {}",
+                                path.join(" → ")
+                            ));
+                        }
+                        if let Some(dependencies) = parents.get(id) {
+                            for (_, dep) in *dependencies {
+                                if !child.contains_key(dep.as_str()) {
+                                    child.insert(dep.as_str(), id);
+                                    stack.push(dep.as_str());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            updated = apply_edit(&updated, edit).map_err(|error| error.to_string())?;
         }
+        self.set_draft_source(updated);
         Ok(())
     }
 
@@ -854,6 +901,7 @@ pub struct SessionContinuity {
     pub steer_draft: String,
     pub note_drafts: BTreeMap<String, String>,
     pub question_answers: BTreeMap<String, String>,
+    pub adjustments: BTreeMap<(DecisionId, OptionId), String>,
     pub opened_places: BTreeMap<DecisionId, BTreeSet<String>>,
     pub worktree_path: Option<PathBuf>,
 }
@@ -1008,14 +1056,22 @@ pub const fn is_read_only_role(role: Option<Role>) -> bool {
 /// Returns a calm workstation read-only notice for any non-writer [`Role`].
 #[must_use]
 pub fn read_only_role_notice(role: Role) -> Option<String> {
-    let label = match role {
-        Role::Viewer => "viewer",
-        Role::Worker => "worker",
-        Role::BridgeRelay => "bridge relay",
-        Role::Deployer => "deployer",
-        Role::Runner | Role::Approver | Role::Admin => return None,
-    };
-    Some(format!("Read-only role ({label}): mutations are disabled."))
+    is_read_only_role(Some(role)).then(|| {
+        let label = role_label(role).to_lowercase();
+        format!("Read-only role ({label}): mutations are disabled.")
+    })
+}
+
+pub(crate) fn role_label(role: Role) -> &'static str {
+    match role {
+        Role::Viewer => "Viewer",
+        Role::Worker => "Worker",
+        Role::BridgeRelay => "Bridge relay",
+        Role::Deployer => "Deployer",
+        Role::Runner => "Runner",
+        Role::Approver => "Approver",
+        Role::Admin => "Admin",
+    }
 }
 
 /// Exact reason why a Layer 2 confirmation submission was refused.
@@ -1214,7 +1270,7 @@ pub struct DesktopStore {
     pub palette_selected_index: usize,
     pub palette_actions_open: bool,
     pub daemon_popover_open: bool,
-    pub pending_popover_open: bool,
+    pub inbox: crate::inbox::Inbox,
     pub context_menu_run: Option<RunId>,
 
     pub next_tear_off_id: u64,
@@ -1338,7 +1394,7 @@ impl DesktopStore {
             palette_selected_index: 0,
             palette_actions_open: false,
             daemon_popover_open: false,
-            pending_popover_open: false,
+            inbox: Default::default(),
             context_menu_run: None,
             next_tear_off_id: 1,
             torn_off_tabs: BTreeMap::new(),
@@ -1692,10 +1748,10 @@ impl DesktopStore {
         }
     }
 
-    /// Total count of open pending decisions across all runs on the active daemon.
+    /// Decisions this actor can resolve and distinct stops they can resume.
     #[must_use]
     pub fn pending_decision_count(&self) -> usize {
-        self.open_decisions.values().map(Vec::len).sum()
+        self.attention().len()
     }
 
     /// Lists all currently open `(RunId, DecisionSummaryView)` pairs in deterministic order.
@@ -1709,6 +1765,14 @@ impl DesktopStore {
                 }
             }
         }
+        out.sort_by(|(_, a), (_, b)| {
+            (a.expires_at.is_none(), a.expires_at, &a.id).cmp(&(
+                b.expires_at.is_none(),
+                b.expires_at,
+                &b.id,
+            ))
+        });
+        out.dedup_by(|a, b| a.0 == b.0 && a.1.id == b.1.id);
         out
     }
 
@@ -1922,12 +1986,11 @@ impl DesktopStore {
         let label = self
             .loaded_decisions
             .get(decision_id)
-            .map(|d| format!("Plan - {}", d.node))
-            .unwrap_or_else(|| format!("Plan - {}", short_decision_id(decision_id)));
+            .map(|d| format!("Review · {}", d.node))
+            .unwrap_or_else(|| format!("Review · {}", short_decision_id(decision_id)));
         let tab = EditorTab::plan_review(run_id.clone(), decision_id.clone(), label);
         let session = self.active_session_mut();
         session.open_or_focus_tab(tab);
-        self.pending_popover_open = false;
     }
 
     /// Opens a workflow YAML + GPU DAG canvas tab inside the active session.
@@ -1939,6 +2002,10 @@ impl DesktopStore {
     /// Opens an on-demand factory control-plane view tab (`Work`, `Health`, `Knowledge`,
     /// `Settings`, `Packs`, `Providers`) inside the active session.
     pub fn open_factory_tab(&mut self, section: FactorySection) {
+        if section == FactorySection::Inbox {
+            self.open_inbox();
+            return;
+        }
         let session = self.active_session_mut();
         session.open_or_focus_tab(EditorTab::factory_view(section));
     }
@@ -2064,8 +2131,13 @@ impl DesktopStore {
         decision_id: &DecisionId,
         option: &OptionId,
     ) -> Result<(), String> {
-        if self.is_read_only() {
-            return Err("Read-only role: signing decisions is disabled.".to_string());
+        if !self.online() {
+            return Err("Reconnect and review the current decision before confirming.".to_string());
+        }
+        if !self.can_answer_decision(decision_id) {
+            return Err(
+                "Your role can inspect this decision. An approver can answer it.".to_string(),
+            );
         }
         if self.stale_decisions.contains(decision_id) {
             return Err(
@@ -2261,13 +2333,17 @@ impl DesktopStore {
             .unwrap_or(0)
     }
 
-    fn mark_decision_stale(&mut self, decision_id: DecisionId) {
+    pub(crate) fn mark_decision_stale(&mut self, decision_id: DecisionId) {
         let entry = self
             .decision_invalidation_seq
             .entry(decision_id.clone())
             .or_insert(0);
         *entry = entry.saturating_add(1);
-        self.stale_decisions.insert(decision_id);
+        if self.stale_decisions.insert(decision_id.clone()) {
+            for session in self.sessions.values_mut() {
+                session.opened_places.remove(&decision_id);
+            }
+        }
     }
 
     /// Applies a full `run.list` snapshot while preserving surviving sessions' continuity state,
@@ -2599,12 +2675,13 @@ impl DesktopStore {
         for id in stale_ids {
             self.mark_decision_stale(id);
         }
-        if decisions_changed
-            && self
-                .armed_confirmation
-                .as_ref()
-                .is_some_and(|arm| arm.run_id == run.id)
-        {
+        if self.armed_confirmation.as_ref().is_some_and(|arm| {
+            arm.run_id == run.id
+                && (decisions_changed
+                    || arm
+                        .expected_run_revision
+                        .is_some_and(|rev| rev != run.revision))
+        }) {
             self.invalidate_review_arm();
         }
 
@@ -2677,6 +2754,7 @@ impl DesktopStore {
     /// can close those native windows cleanly.
     pub fn apply_run_deleted(&mut self, run_id: &RunId) -> Vec<AnyWindowHandle> {
         let id_str = run_id.as_str().to_string();
+        self.inbox.forget_run(run_id);
         self.run_mutation_seq = self.run_mutation_seq.saturating_add(1);
         self.created_run_seqs.remove(run_id);
         self.deleted_run_seqs
@@ -2763,10 +2841,26 @@ impl DesktopStore {
         closed_handles
     }
 
+    fn retain_decision_access(&self, run: &RunId, summaries: &mut [DecisionSummaryView]) {
+        let Some(previous) = self.open_decisions.get(run) else {
+            return;
+        };
+        for current in summaries
+            .iter_mut()
+            .filter(|d| d.open && d.can_resolve.is_none())
+        {
+            current.can_resolve = previous
+                .iter()
+                .find(|d| d.id == current.id)
+                .and_then(|known| known.can_resolve);
+        }
+    }
+
     /// Applies one decoded server-pushed [`SubscriptionEvent`].
     pub fn apply_subscription_event(&mut self, event: SubscriptionEvent) {
         match event {
-            SubscriptionEvent::RunChanged { change, .. } => {
+            SubscriptionEvent::RunChanged { mut change, .. } => {
+                self.retain_decision_access(&change.run_id, &mut change.snapshot.decisions);
                 self.apply_run_update(change.snapshot);
             }
             SubscriptionEvent::RunVoice {
@@ -2777,9 +2871,10 @@ impl DesktopStore {
             SubscriptionEvent::DecisionsChanged {
                 run_id,
                 revision,
-                decisions,
+                mut decisions,
                 ..
             } => {
+                self.retain_decision_access(&run_id, &mut decisions);
                 if self
                     .runs
                     .iter()
@@ -2893,6 +2988,7 @@ impl DesktopStore {
         self.invalidate_review_arm();
         self.armed_migration_confirmation = None;
         self.active_daemon = daemon.clone();
+        self.inbox = Default::default();
         self.latency_ms = None;
         self.daemon_status = None;
         self.connected_role = None;
@@ -2920,7 +3016,6 @@ impl DesktopStore {
         self.palette_query.clear();
         self.palette_selected_index = 0;
         self.daemon_popover_open = false;
-        self.pending_popover_open = false;
         self.context_menu_run = None;
         self.runs.clear();
         self.workflows.clear();
@@ -2970,6 +3065,7 @@ impl DesktopStore {
                 ConnectionState::Disconnected("No remote server configured".to_string());
             self.operational_state = OperationalState::Normal;
         } else {
+            self.open_inbox();
             self.connection_state = ConnectionState::Connecting;
             self.operational_state = OperationalState::Loading;
         }
@@ -3257,7 +3353,7 @@ impl DesktopStore {
             (
                 unopened,
                 dec.notes.len(),
-                entry_desc,
+                crate::inbox::consequence(dec, option.as_str()).unwrap_or(entry_desc),
                 to_node,
                 next_round,
                 max_rounds,
@@ -3294,6 +3390,16 @@ impl DesktopStore {
             .iter()
             .find(|r| r.id == run_id)
             .map(|r| r.revision);
+        let adjustment_text = self
+            .sessions
+            .get(run_id.as_str())
+            .and_then(|session| {
+                session
+                    .adjustments
+                    .get(&(decision_id.clone(), option.clone()))
+            })
+            .cloned()
+            .unwrap_or_default();
         self.armed_migration_confirmation = None;
         self.armed_confirmation = Some(ArmedConfirmation {
             run_id,
@@ -3317,7 +3423,7 @@ impl DesktopStore {
             note_routing,
             answered_questions,
             total_questions,
-            adjustment_text: String::new(),
+            adjustment_text,
             submitting: false,
         });
     }
@@ -3325,6 +3431,11 @@ impl DesktopStore {
     /// Updates optional adjustment instructions attached to an armed confirmation.
     pub fn set_confirmation_adjustment_text(&mut self, text: String) {
         if let Some(ref mut arm) = self.armed_confirmation {
+            if let Some(session) = self.sessions.get_mut(arm.run_id.as_str()) {
+                session
+                    .adjustments
+                    .insert((arm.decision_id.clone(), arm.option.clone()), text.clone());
+            }
             arm.adjustment_text = text;
         }
     }
@@ -3476,7 +3587,7 @@ impl DesktopStore {
         let Some(ref arm) = self.armed_confirmation else {
             return Err(ConfirmationBlockReason::NotArmed);
         };
-        if self.is_read_only() {
+        if !self.online() || !self.can_answer_decision(&arm.decision_id) {
             return Err(ConfirmationBlockReason::ReadOnlyAccess);
         }
         if arm.submitting || self.migration_applying {
@@ -3695,6 +3806,7 @@ impl DesktopStore {
 
         for section in FactorySection::ALL {
             let shortcut = match section {
+                FactorySection::Inbox => format!("{PRIMARY_MOD_LABEL}+I"),
                 FactorySection::Settings => format!("{PRIMARY_MOD_LABEL}+,"),
                 FactorySection::StartRun => format!("{PRIMARY_MOD_LABEL}+N"),
                 FactorySection::Migrations if self.maintenance_reason.is_some() => {
@@ -3983,7 +4095,7 @@ fn populate_default_session_tabs(session: &mut SessionContinuity, run: &RunView)
         session.open_or_focus_tab(EditorTab::plan_review(
             run.id.clone(),
             open_dec.id.clone(),
-            format!("Plan - {}", open_dec.node),
+            format!("Review · {}", open_dec.node),
         ));
     }
     session.open_or_focus_tab(EditorTab::session(run));

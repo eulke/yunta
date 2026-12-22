@@ -3,10 +3,12 @@
 //! Parses live workflow YAML via `yunta_domain::workflow::parse_workflow` into a
 //! wrapped multi-row topological graph (`MAX_CANVAS_COLUMNS = 5`), paints four
 //! semantic edge styles (`Arrow`, `Open`, `Thick`, `Dotted`) with GPUI
-//! `PathBuilder`, supports zoom-to-cursor and mouse pan, and exposes all twelve
+//! `PathBuilder`, supports zoom-to-cursor and mouse pan, and exposes
 //! comment-preserving [`yunta_domain::edit::WorkflowEdit`] operations beside a
 //! `tree-sitter-yaml` highlighted editor and CAS `workflow.save` workflow.
 
+mod inspector;
+use inspector::{InspectorForm, Target};
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::{Duration, Instant};
@@ -18,8 +20,9 @@ use gpui::{
 };
 use surco_tokens::{RadiusStep, Space, TypeRole};
 use yunta_domain::edit::WorkflowEdit;
+use yunta_domain::graph::{workflow_edges, EdgeKind, WorkflowEdge};
 use yunta_domain::workflow::{
-    parse_workflow, FailureRoute, Node, NodeKind, ReadKind, TaskPlanSource, Workflow,
+    parse_workflow, FailureRoute, Node, NodeKind, TaskPlanSource, Workflow,
 };
 use yunta_protocol::views::{ExpectedRevision, WorkflowCheckView, WorkflowPlace};
 
@@ -121,6 +124,7 @@ struct CanvasRenderSnapshot {
     check_is_server: bool,
     conflict_notice: Option<String>,
     selected_node: Option<String>,
+    focus_connections: bool,
     connect_from_node: Option<String>,
     zoom: f32,
     pan_x: f32,
@@ -150,7 +154,8 @@ pub struct CanvasNode {
     pub after: Vec<String>,
     pub outputs: Vec<String>,
     pub options: Vec<CanvasGateOption>,
-    pub failure_routes: Vec<(String, String)>,
+    pub properties: Vec<(String, Option<String>)>,
+    pub failure_routes: Vec<(String, FailureRoute)>,
     pub standby: bool,
     pub invariant: bool,
     pub writes_tree: bool,
@@ -167,6 +172,8 @@ pub struct CanvasGateOption {
     pub label: String,
     pub to: Option<String>,
     pub max: Option<u32>,
+    pub requires: Option<String>,
+    pub fits: Option<String>,
 }
 
 /// Directed semantic edge between two positioned workflow nodes.
@@ -174,8 +181,15 @@ pub struct CanvasGateOption {
 pub struct CanvasEdge {
     pub from: String,
     pub to: String,
+    pub kind: EdgeKind,
     pub style: EdgeStyle,
     pub label: Option<String>,
+}
+
+impl CanvasEdge {
+    fn touches(&self, node: &str) -> bool {
+        self.from == node || self.to == node
+    }
 }
 
 /// Complete laid-out workflow DAG rendered by [`WorkflowCanvasView`].
@@ -184,6 +198,7 @@ pub struct WorkflowGraph {
     pub nodes: Vec<CanvasNode>,
     pub edges: Vec<CanvasEdge>,
     pub parse_error: Option<String>,
+    pub properties: Vec<(String, Option<String>)>,
 }
 
 /// Parses `source` and lays out its nodes into a wrapped multi-row DAG (`<= MAX_CANVAS_COLUMNS`
@@ -197,26 +212,40 @@ pub fn build_workflow_graph(source: &str) -> WorkflowGraph {
                 nodes: Vec::new(),
                 edges: Vec::new(),
                 parse_error: Some(err.to_string()),
+                properties: Vec::new(),
             };
         }
     };
 
-    layout_parsed_workflow(&wf)
+    let mut graph = layout_parsed_workflow(&wf);
+    if let Ok(root) = yunta_domain::yaml::parse_yaml(source) {
+        graph.properties = yunta_domain::workflow::node_properties("workflow", &root);
+        if let Some(nodes) = root
+            .as_mapping("workflow")
+            .ok()
+            .and_then(|map| map.get("nodes"))
+            .and_then(|(_, nodes)| nodes.as_mapping("nodes").ok())
+        {
+            for node in &mut graph.nodes {
+                if let Some((_, value)) = nodes.get(&node.id) {
+                    node.properties =
+                        yunta_domain::workflow::node_properties(node.kind_label, value);
+                }
+            }
+        }
+    }
+    graph
 }
 
 fn layout_parsed_workflow(wf: &Workflow) -> WorkflowGraph {
     let node_ids: Vec<String> = wf.nodes.keys().map(|k| k.as_str().to_string()).collect();
-    let order_index: BTreeMap<String, usize> = node_ids
-        .iter()
-        .enumerate()
-        .map(|(i, id)| (id.clone(), i))
-        .collect();
+    let links = workflow_edges(wf);
 
     // Compute longest-path topological rank with cycle guard so layout stays deterministic.
     let mut rank: BTreeMap<String, usize> = BTreeMap::new();
     for id in &node_ids {
         let mut visited = BTreeSet::new();
-        let depth = compute_node_rank(wf, id, &mut rank, &mut visited);
+        let depth = compute_node_rank(&links, id, &mut rank, &mut visited);
         rank.insert(id.clone(), depth);
     }
 
@@ -282,116 +311,32 @@ fn layout_parsed_workflow(wf: &Workflow) -> WorkflowGraph {
         }
     }
 
-    let mut edges: Vec<CanvasEdge> = Vec::new();
-    let mut seen_edges: BTreeSet<(String, String, u8, String)> = BTreeSet::new();
-
-    for (nid, node) in &wf.nodes {
-        let to_id = nid.as_str().to_string();
-        let to_ord = order_index.get(&to_id).copied().unwrap_or(0);
-
-        for (_, dep) in &node.common.after {
-            let from_id = dep.as_str().to_string();
-            if order_index.contains_key(&from_id)
-                && seen_edges.insert((from_id.clone(), to_id.clone(), 0, String::new()))
-            {
-                edges.push(CanvasEdge {
-                    from: from_id,
-                    to: to_id.clone(),
-                    style: EdgeStyle::Arrow,
-                    label: None,
-                });
-            }
-        }
-
-        for (from_id, output_label) in collect_read_edges(node) {
-            if order_index.contains_key(&from_id)
-                && seen_edges.insert((from_id.clone(), to_id.clone(), 1, output_label.clone()))
-            {
-                edges.push(CanvasEdge {
-                    from: from_id,
-                    to: to_id.clone(),
-                    style: EdgeStyle::Open,
-                    label: Some(output_label),
-                });
-            }
-        }
-
-        if let NodeKind::Gate(ref gate) = node.kind {
-            if let Some((_, ref rec_from)) = gate.recommended_by {
-                let from_id = rec_from.as_str().to_string();
-                if order_index.contains_key(&from_id)
-                    && seen_edges.insert((
-                        from_id.clone(),
-                        to_id.clone(),
-                        1,
-                        "recommendation".to_string(),
-                    ))
-                {
-                    edges.push(CanvasEdge {
-                        from: from_id,
-                        to: to_id.clone(),
-                        style: EdgeStyle::Open,
-                        label: Some("recommendation".to_string()),
-                    });
-                }
-            }
-            for opt in &gate.options {
-                if let Some((_, ref target)) = opt.to {
-                    let target_id = target.as_str().to_string();
-                    if !order_index.contains_key(&target_id) {
-                        continue;
-                    }
-                    let target_ord = order_index.get(&target_id).copied().unwrap_or(0);
-                    let is_loop_back = target_ord <= to_ord || opt.max.is_some();
-                    let style = if is_loop_back {
-                        EdgeStyle::Dotted
-                    } else {
-                        EdgeStyle::Thick
-                    };
-                    let label = match opt.max {
-                        Some(m) => format!("{} (max {m})", opt.id),
-                        None => opt.id.to_string(),
-                    };
-                    let tag = if is_loop_back { 3 } else { 2 };
-                    if seen_edges.insert((to_id.clone(), target_id.clone(), tag, label.clone())) {
-                        edges.push(CanvasEdge {
-                            from: to_id.clone(),
-                            to: target_id,
-                            style,
-                            label: Some(label),
-                        });
-                    }
-                }
-            }
-        }
-
-        for (fail_kind, (_, route)) in &node.common.on_failure {
-            if let FailureRoute::To { target, max } = route {
-                let target_id = target.as_str().to_string();
-                if order_index.contains_key(&target_id) {
-                    let label = format!("on failure: {fail_kind} (max {max})");
-                    if seen_edges.insert((to_id.clone(), target_id.clone(), 3, label.clone())) {
-                        edges.push(CanvasEdge {
-                            from: to_id.clone(),
-                            to: target_id,
-                            style: EdgeStyle::Dotted,
-                            label: Some(label),
-                        });
-                    }
-                }
-            }
-        }
-    }
+    let edges = links
+        .into_iter()
+        .map(|edge| CanvasEdge {
+            from: edge.from.into(),
+            to: edge.to.into(),
+            kind: edge.kind,
+            style: match edge.kind {
+                EdgeKind::After => EdgeStyle::Arrow,
+                EdgeKind::Read => EdgeStyle::Open,
+                EdgeKind::Gate if !edge.loop_back => EdgeStyle::Thick,
+                EdgeKind::Gate | EdgeKind::Failure => EdgeStyle::Dotted,
+            },
+            label: (edge.kind != EdgeKind::After).then(|| edge.label.into()),
+        })
+        .collect();
 
     WorkflowGraph {
         nodes: positioned,
         edges,
         parse_error: None,
+        properties: Vec::new(),
     }
 }
 
 fn compute_node_rank(
-    wf: &Workflow,
+    links: &[WorkflowEdge<'_>],
     id: &str,
     memo: &mut BTreeMap<String, usize>,
     visiting: &mut BTreeSet<String>,
@@ -403,55 +348,16 @@ fn compute_node_rank(
         return 0;
     }
     let mut best = 0usize;
-    if let Some(node) = wf.nodes.values().find(|n| n.common.id.as_str() == id) {
-        for (_, dep) in &node.common.after {
-            let dep_rank = compute_node_rank(wf, dep.as_str(), memo, visiting);
-            best = best.max(dep_rank + 1);
-        }
-        for (src, _) in collect_read_edges(node) {
-            if src != id {
-                let src_rank = compute_node_rank(wf, &src, memo, visiting);
-                best = best.max(src_rank + 1);
-            }
-        }
+    for link in links
+        .iter()
+        .filter(|edge| edge.to == id && matches!(edge.kind, EdgeKind::After | EdgeKind::Read))
+    {
+        let depth = compute_node_rank(links, link.from, memo, visiting);
+        best = best.max(depth + 1);
     }
     visiting.remove(id);
     memo.insert(id.to_string(), best);
     best
-}
-
-fn collect_read_edges(node: &Node) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    let specs: &[yunta_domain::workflow::ReadSpec] = match &node.kind {
-        NodeKind::Agent(a) => &a.context,
-        NodeKind::Command(c) => &c.context,
-        NodeKind::Tasks(t) => {
-            if let TaskPlanSource::Ref(ref r) = t.plan {
-                if let Some((src, field)) = parse_node_ref(r) {
-                    out.push((src, field));
-                }
-            }
-            if let Some((_, ReadKind::NodeOutput { node, output, .. })) = &t.spec {
-                out.push((node.as_str().to_string(), output.as_str().to_string()));
-            }
-            &t.context
-        }
-        NodeKind::Gate(g) => &g.shows,
-        NodeKind::Call(_) | NodeKind::PullRequest(_) => &[],
-    };
-    for spec in specs {
-        if let ReadKind::NodeOutput { node, output, .. } = &spec.kind {
-            out.push((node.as_str().to_string(), output.as_str().to_string()));
-        }
-    }
-    out
-}
-
-fn parse_node_ref(raw: &str) -> Option<(String, String)> {
-    let stripped = raw.trim().strip_prefix("nodes.")?;
-    let stripped = stripped.trim_end_matches('?');
-    let (node, field) = stripped.split_once('.')?;
-    Some((node.to_string(), field.to_string()))
 }
 
 fn build_canvas_node(id: &str, node: &Node, col: usize, row: usize, x: f32, y: f32) -> CanvasNode {
@@ -494,6 +400,8 @@ fn build_canvas_node(id: &str, node: &Node, col: usize, row: usize, x: f32, y: f
                     label: o.label.clone(),
                     to: o.to.as_ref().map(|(_, t)| t.as_str().to_string()),
                     max: o.max,
+                    requires: o.requires.as_ref().map(|e| e.2.clone()),
+                    fits: o.fits.as_ref().map(|e| e.2.clone()),
                 })
                 .collect();
             ("gate", d, opts)
@@ -524,14 +432,7 @@ fn build_canvas_node(id: &str, node: &Node, col: usize, row: usize, x: f32, y: f
         .common
         .on_failure
         .iter()
-        .map(|(k, (_, route))| {
-            let label = match route {
-                FailureRoute::Retry { max } => format!("retry (max {max})"),
-                FailureRoute::To { target, max } => format!("to {target} (max {max})"),
-                FailureRoute::Ask => "ask".to_string(),
-            };
-            (k.clone(), label)
-        })
+        .map(|(k, (_, route))| (k.clone(), route.clone()))
         .collect();
 
     CanvasNode {
@@ -541,6 +442,7 @@ fn build_canvas_node(id: &str, node: &Node, col: usize, row: usize, x: f32, y: f
         after,
         outputs,
         options,
+        properties: Vec::new(),
         failure_routes,
         standby: node.common.standby,
         invariant: node.is_invariant(),
@@ -561,7 +463,7 @@ fn truncate_preview(text: &str, max_chars: usize) -> String {
     format!("{shortened}...")
 }
 
-/// Stateful GPUI entity hosting the 120fps Workflow DAG Canvas, 12-op inspector,
+/// Stateful GPUI entity hosting the workflow canvas, inspector,
 /// and bidirectional lossless YAML editor.
 pub struct WorkflowCanvasView {
     store: Entity<DesktopStore>,
@@ -579,12 +481,8 @@ pub struct WorkflowCanvasView {
     add_node_detail_input: Entity<TextInput>,
     add_node_kind: &'static str,
     rename_input: Entity<TextInput>,
-    key_name_input: Entity<TextInput>,
-    key_value_input: Entity<TextInput>,
-    option_id_input: Entity<TextInput>,
-    option_label_input: Entity<TextInput>,
-    route_key_input: Entity<TextInput>,
-    route_target_input: Entity<TextInput>,
+    forms: BTreeMap<String, InspectorForm>,
+    inspector_scroll: gpui::ScrollHandle,
     last_synced_yaml: String,
     cached_graph_sig: Option<(u64, usize)>,
     cached_graph: WorkflowGraph,
@@ -613,15 +511,6 @@ impl WorkflowCanvasView {
         let add_node_detail_input =
             cx.new(|cx| TextInput::new("Prompt, command, or gate message...", false, theme, cx));
         let rename_input = cx.new(|cx| TextInput::new("new-name", false, theme, cx));
-        let key_name_input = cx.new(|cx| TextInput::new("key (e.g. runner)", false, theme, cx));
-        let key_value_input =
-            cx.new(|cx| TextInput::new("value (e.g. reviewer)", false, theme, cx));
-        let option_id_input = cx.new(|cx| TextInput::new("option-id", false, theme, cx));
-        let option_label_input = cx.new(|cx| TextInput::new("Option label", false, theme, cx));
-        let route_key_input =
-            cx.new(|cx| TextInput::new("option id or failure key", false, theme, cx));
-        let route_target_input = cx.new(|cx| TextInput::new("target node id", false, theme, cx));
-
         let store_for_yaml = store.clone();
         cx.subscribe(&yaml_input, move |this, _, event, cx| {
             if let TextInputEvent::Changed(next_yaml) = event {
@@ -665,12 +554,8 @@ impl WorkflowCanvasView {
             add_node_detail_input,
             add_node_kind: "agent",
             rename_input,
-            key_name_input,
-            key_value_input,
-            option_id_input,
-            option_label_input,
-            route_key_input,
-            route_target_input,
+            forms: BTreeMap::new(),
+            inspector_scroll: gpui::ScrollHandle::new(),
             last_synced_yaml: String::new(),
             cached_graph_sig: None,
             cached_graph: WorkflowGraph::default(),
@@ -697,17 +582,16 @@ impl WorkflowCanvasView {
             &self.add_node_id_input,
             &self.add_node_detail_input,
             &self.rename_input,
-            &self.key_name_input,
-            &self.key_value_input,
-            &self.option_id_input,
-            &self.option_label_input,
-            &self.route_key_input,
-            &self.route_target_input,
         ] {
             inp.update(cx, |i, _| {
                 i.set_theme(theme);
                 i.set_disabled(is_readonly, None);
             });
+        }
+        self.forms
+            .retain(|name, _| self.store.read(cx).workflow_editors.contains_key(name));
+        if let Some(form) = self.forms.get(&self.workflow_name) {
+            form.sync(theme, is_readonly, cx);
         }
         let yaml_placeholder = if is_readonly {
             "Read-only access: YAML editing disabled".to_string()
@@ -855,9 +739,16 @@ impl WorkflowCanvasView {
 
     /// Applies a single lossless [`WorkflowEdit`] to the currently bound workflow.
     pub fn apply_edit(&mut self, edit: WorkflowEdit, cx: &mut Context<Self>) {
+        if self.has_pending_form(cx) {
+            return;
+        }
+        self.commit_edits(std::slice::from_ref(&edit), cx);
+    }
+
+    fn commit_edits(&mut self, edits: &[WorkflowEdit], cx: &mut Context<Self>) -> bool {
         let wf = self.workflow_name.clone();
         if wf.is_empty() {
-            return;
+            return false;
         }
         let mut updated_yaml = None;
         self.store.update(cx, |s, cx| {
@@ -870,18 +761,20 @@ impl WorkflowCanvasView {
                 return;
             }
             if let Some(ed) = s.workflow_editors.get_mut(&wf) {
-                match ed.apply_workflow_edit(&edit) {
+                match ed.apply_workflow_edits(edits) {
                     Ok(()) => {
-                        if let WorkflowEdit::RenameNode { ref from, ref to } = edit {
-                            if ed.selected_node.as_deref() == Some(from.as_str()) {
-                                ed.selected_node = Some(to.clone());
+                        for edit in edits {
+                            if let WorkflowEdit::RenameNode { from, to } = edit {
+                                if ed.selected_node.as_deref() == Some(from.as_str()) {
+                                    ed.selected_node = Some(to.clone());
+                                }
+                            } else if let WorkflowEdit::RemoveNode { id } = edit {
+                                if ed.selected_node.as_deref() == Some(id.as_str()) {
+                                    ed.selected_node = None;
+                                }
+                            } else if let WorkflowEdit::AddNode { id, .. } = edit {
+                                ed.selected_node = Some(id.clone());
                             }
-                        } else if let WorkflowEdit::RemoveNode { ref id } = edit {
-                            if ed.selected_node.as_deref() == Some(id.as_str()) {
-                                ed.selected_node = None;
-                            }
-                        } else if let WorkflowEdit::AddNode { ref id, .. } = edit {
-                            ed.selected_node = Some(id.clone());
                         }
                         updated_yaml = Some(ed.draft_source.clone());
                         s.status_notice = None;
@@ -899,7 +792,9 @@ impl WorkflowCanvasView {
         if let Some(src) = updated_yaml {
             self.last_synced_yaml = src.clone();
             self.yaml_input.update(cx, |inp, cx| inp.set_text(src, cx));
+            return true;
         }
+        false
     }
 
     fn set_zoom_around(
@@ -1156,6 +1051,9 @@ impl WorkflowCanvasView {
     }
 
     fn save_current_workflow(&mut self, use_conflict_revision: bool, cx: &mut Context<Self>) {
+        if self.has_pending_form(cx) {
+            return;
+        }
         let wf = self.workflow_name.clone();
         let save_req = {
             let s = self.store.read(cx);
@@ -1193,6 +1091,152 @@ impl WorkflowCanvasView {
         }
     }
 
+    fn toggle_focus(&mut self, cx: &mut Context<Self>) {
+        self.store.update(cx, |store, cx| {
+            if let Some(editor) = store.workflow_editors.get_mut(&self.workflow_name) {
+                if editor.selected_node.is_some() {
+                    editor.focus_connections = !editor.focus_connections;
+                    cx.notify();
+                }
+            }
+        });
+    }
+
+    pub(crate) fn handle_key_down(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = event.keystroke.key.as_str();
+        if event.keystroke.modifiers.modified() {
+            let mods = event.keystroke.modifiers;
+            if key == "s"
+                && !event.is_held
+                && (if cfg!(target_os = "macos") {
+                    mods.platform
+                } else {
+                    mods.control
+                })
+            {
+                self.save_current_workflow(false, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
+        let s = self.store.read(cx);
+        let Some(editor) = s.workflow_editors.get(&self.workflow_name) else {
+            return;
+        };
+        let current = editor.selected_node.clone();
+        let pending = editor.connect_from_node.clone();
+        match key {
+            "up" | "down" | "left" | "right" => {
+                let nodes = &self.cached_graph.nodes;
+                let index = nodes.iter().position(|n| Some(&n.id) == current.as_ref());
+                let next = match key {
+                    "left" | "up" => index.map(|i| i.saturating_sub(1)).unwrap_or_default(),
+                    _ => index
+                        .map(|i| (i + 1).min(nodes.len().saturating_sub(1)))
+                        .unwrap_or_default(),
+                };
+                let Some(node) = nodes.get(next) else { return };
+                self.rename_input
+                    .update(cx, |i, cx| i.set_text(node.id.clone(), cx));
+                self.store.update(cx, |s, cx| {
+                    if let Some(editor) = s.workflow_editors.get_mut(&self.workflow_name) {
+                        editor.selected_node = Some(node.id.clone());
+                        if let Some(bounds) = self.canvas_bounds {
+                            let (w, h) = scaled_node_size(editor.zoom);
+                            let (x, y) = (
+                                node.x * editor.zoom + editor.pan_x,
+                                node.y * editor.zoom + editor.pan_y,
+                            );
+                            let (width, height) =
+                                (f32::from(bounds.size.width), f32::from(bounds.size.height));
+                            editor.pan_x += x.clamp(0.0, (width - w).max(0.0)) - x;
+                            editor.pan_y += y.clamp(0.0, (height - h).max(0.0)) - y;
+                        }
+                        cx.notify();
+                    }
+                });
+            }
+            "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"
+                if !s.is_read_only() && !event.is_held =>
+            {
+                let Some(gate) = self
+                    .cached_graph
+                    .nodes
+                    .iter()
+                    .find(|node| Some(&node.id) == current.as_ref())
+                else {
+                    return;
+                };
+                let Some(choice) = key
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|n| n.checked_sub(1))
+                    .and_then(|ix| gate.options.get(ix))
+                else {
+                    return;
+                };
+                self.open_form(
+                    Target::Option {
+                        gate: gate.id.clone(),
+                        choice: Some(choice.clone()),
+                    },
+                    window,
+                    cx,
+                );
+                cx.stop_propagation();
+                return;
+            }
+            "r" if !s.is_read_only() && !event.is_held => {
+                let Some(node) = self
+                    .cached_graph
+                    .nodes
+                    .iter()
+                    .find(|node| Some(&node.id) == current.as_ref())
+                else {
+                    return;
+                };
+                self.open_form(
+                    Target::Dependency {
+                        node: node.id.clone(),
+                        from: node.after.first().cloned(),
+                    },
+                    window,
+                    cx,
+                );
+                cx.stop_propagation();
+                return;
+            }
+            "f" if !event.is_held => self.toggle_focus(cx),
+            "c" if !event.is_held && !s.is_read_only() => {
+                let Some(node) = current else { return };
+                self.toggle_output_port_connect(&node, cx);
+            }
+            "enter" | "backspace" if !event.is_held && !s.is_read_only() => {
+                let (Some(from), Some(to)) = (pending, current) else {
+                    return;
+                };
+                self.toggle_output_port_connect(&from, cx);
+                let edit = if key == "enter" {
+                    WorkflowEdit::Connect { from, to }
+                } else {
+                    WorkflowEdit::Disconnect { from, to }
+                };
+                self.apply_edit(edit, cx);
+            }
+            "escape" if pending.is_some() => {
+                self.toggle_output_port_connect(pending.as_deref().unwrap_or_default(), cx)
+            }
+            _ => return,
+        }
+        window.focus(&self.focus, cx);
+        cx.stop_propagation();
+    }
+
     fn render_toolbar(
         &self,
         ed: &CanvasRenderSnapshot,
@@ -1219,7 +1263,9 @@ impl WorkflowCanvasView {
             .flex_row()
             .items_center()
             .justify_between()
-            .h(theme.scaled(CANVAS_TOOLBAR_HEIGHT_PX))
+            .flex_wrap()
+            .flex_shrink_0()
+            .min_h(theme.scaled(CANVAS_TOOLBAR_HEIGHT_PX))
             .px(theme.space(surco_tokens::Space::Md))
             .bg(theme.surface_subtle())
             .border_b_1()
@@ -1271,6 +1317,20 @@ impl WorkflowCanvasView {
                                 format!("{diag_count} issues")
                             })),
                     )
+                    .child(toolbar_btn(
+                        "wf-focus-connections",
+                        if ed.focus_connections {
+                            "Focus connections · On"
+                        } else {
+                            "Focus connections · Off"
+                        },
+                        ed.selected_node.is_some(),
+                        theme,
+                        cx.listener(|this, _, window, cx| {
+                            this.toggle_focus(cx);
+                            window.focus(&this.focus, cx);
+                        }),
+                    ))
                     .child(toolbar_btn(
                         "wf-undo-btn",
                         "Undo",
@@ -1478,7 +1538,18 @@ impl WorkflowCanvasView {
             .iter()
             .map(|n| (n.id.clone(), (n.x, n.y)))
             .collect();
-        let edges_for_paint = graph.edges.clone();
+        let focused = selected_node.as_deref().filter(|_| ed.focus_connections);
+        let visible = |edge: &CanvasEdge| focused.is_none_or(|id| edge.touches(id));
+        let edges_for_paint: Vec<_> = graph
+            .edges
+            .iter()
+            .filter(|edge| visible(edge))
+            .cloned()
+            .collect();
+        let neighbors: BTreeSet<_> = edges_for_paint
+            .iter()
+            .flat_map(|edge| [edge.from.clone(), edge.to.clone()])
+            .collect();
         let sel_for_paint = selected_node.clone();
         let col_arrow = theme.border_strong();
         let col_open = theme.tone_info_fg();
@@ -1559,7 +1630,12 @@ impl WorkflowCanvasView {
 
         // Render edge labels at bezier midpoints (aligned with clamped card dimensions and loop-back arc).
         let (card_w, card_h) = scaled_node_size(zoom);
-        for (edge_idx, edge) in graph.edges.iter().enumerate() {
+        for (edge_idx, edge) in graph
+            .edges
+            .iter()
+            .enumerate()
+            .filter(|(_, edge)| visible(edge))
+        {
             let Some(ref label) = edge.label else {
                 continue;
             };
@@ -1646,6 +1722,10 @@ impl WorkflowCanvasView {
             surface = surface.child(
                 div()
                     .id(SharedString::from(format!("wf-node-card-{}", node.id)))
+                    .when(
+                        focused.is_some() && !is_sel && !neighbors.contains(&node.id),
+                        |card| card.opacity(0.36),
+                    )
                     .absolute()
                     .left(px(card_x))
                     .top(px(card_y))
@@ -1675,7 +1755,8 @@ impl WorkflowCanvasView {
                             }
                         }),
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        window.focus(&this.focus, cx);
                         let wf = this.workflow_name.clone();
                         let pending_from = this
                             .store
@@ -1931,6 +2012,8 @@ impl WorkflowCanvasView {
 
         let mut panel = div()
             .id("workflow-node-inspector")
+            .track_scroll(&self.inspector_scroll)
+            .flex_shrink_0()
             .w(px(INSPECTOR_WIDTH_PX))
             .h_full()
             .overflow_y_scroll()
@@ -1942,105 +2025,126 @@ impl WorkflowCanvasView {
             .flex_col()
             .gap(theme.space(surco_tokens::Space::Md));
 
-        // Section 1: Add Node (`WorkflowEdit::AddNode`)
-        panel = panel.child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(theme.space(surco_tokens::Space::Xs))
-                .pb(theme.space(surco_tokens::Space::Sm))
-                .border_b_1()
-                .border_color(theme.border_subtle())
-                .child(section_heading("ADD NODE", theme))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .flex_wrap()
-                        .gap(theme.space(surco_tokens::Space::Xs))
-                        .children(
-                            ["agent", "gate", "tasks", "command", "call", "pull_request"]
-                                .into_iter()
-                                .map(|kind| {
-                                    let active = self.add_node_kind == kind;
-                                    div()
-                                        .id(SharedString::from(format!("wf-kind-{kind}")))
-                                        .cursor_pointer()
-                                        .px(theme.space(surco_tokens::Space::Xs))
-                                        .py(theme.space(surco_tokens::Space::Xxs))
-                                        .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
-                                        .bg(if active {
-                                            theme.control_selected()
-                                        } else {
-                                            theme.surface_base()
-                                        })
-                                        .border_1()
-                                        .border_color(theme.border_subtle())
-                                        .font_family(mono_font_family())
-                                        .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
-                                        .text_color(theme.ink_primary())
-                                        .child(kind)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.add_node_kind = kind;
-                                            cx.notify();
-                                        }))
-                                }),
-                        ),
-                )
-                .child(self.add_node_id_input.clone())
-                .child(self.add_node_detail_input.clone())
-                .child(toolbar_btn(
-                    "wf-add-node-submit",
-                    "Add Node",
-                    !is_readonly,
-                    theme,
-                    cx.listener(|this, _, _, cx| {
-                        let id = this.add_node_id_input.read(cx).text().trim().to_string();
-                        let detail = this
-                            .add_node_detail_input
-                            .read(cx)
-                            .text()
-                            .trim()
-                            .to_string();
-                        if id.is_empty() {
-                            return;
-                        }
-                        let detail_text = if detail.is_empty() {
-                            match this.add_node_kind {
-                                "command" => "test".to_string(),
-                                "gate" => "Approve step?".to_string(),
-                                "call" => "sub-workflow".to_string(),
-                                "pull_request" => "Open pull request".to_string(),
-                                _ => "Describe step work.".to_string(),
+        panel = panel.children(self.render_form(theme, is_readonly, cx));
+        panel = panel.child(section_heading(
+            &ed.connect_from_node.as_deref().map_or_else(
+                || "← →  Select  ·  F  Focus  ·  C  Connect".to_owned(),
+                |from| format!("From {from} · Enter links · Backspace unlinks · Esc cancels"),
+            ),
+            theme,
+        ));
+        if selected.is_none() {
+            panel = panel.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(theme.space(surco_tokens::Space::Xs))
+                    .pb(theme.space(surco_tokens::Space::Sm))
+                    .border_b_1()
+                    .border_color(theme.border_subtle())
+                    .child(section_heading("ADD NODE", theme))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(theme.space(surco_tokens::Space::Xs))
+                            .children(
+                                ["agent", "gate", "tasks", "command", "call", "pull_request"]
+                                    .into_iter()
+                                    .map(|kind| {
+                                        let active = self.add_node_kind == kind;
+                                        div()
+                                            .id(SharedString::from(format!("wf-kind-{kind}")))
+                                            .cursor_pointer()
+                                            .px(theme.space(surco_tokens::Space::Xs))
+                                            .py(theme.space(surco_tokens::Space::Xxs))
+                                            .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
+                                            .bg(if active {
+                                                theme.control_selected()
+                                            } else {
+                                                theme.surface_base()
+                                            })
+                                            .border_1()
+                                            .border_color(theme.border_subtle())
+                                            .font_family(mono_font_family())
+                                            .text_size(
+                                                theme.type_px(surco_tokens::TypeRole::Caption),
+                                            )
+                                            .text_color(theme.ink_primary())
+                                            .child(kind)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.add_node_kind = kind;
+                                                cx.notify();
+                                            }))
+                                    }),
+                            ),
+                    )
+                    .child(self.add_node_id_input.clone())
+                    .child(self.add_node_detail_input.clone())
+                    .child(toolbar_btn(
+                        "wf-add-node-submit",
+                        "Add Node",
+                        !is_readonly,
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            let id = this.add_node_id_input.read(cx).text().trim().to_string();
+                            let detail = this
+                                .add_node_detail_input
+                                .read(cx)
+                                .text()
+                                .trim()
+                                .to_string();
+                            if id.is_empty() {
+                                return;
                             }
-                        } else {
-                            detail
-                        };
-                        this.apply_edit(
-                            WorkflowEdit::AddNode {
-                                id,
-                                kind: this.add_node_kind.to_string(),
-                                detail: detail_text,
-                            },
-                            cx,
-                        );
-                        this.add_node_id_input.update(cx, |i, cx| i.clear(cx));
-                        this.add_node_detail_input.update(cx, |i, cx| i.clear(cx));
-                    }),
-                )),
-        );
-
-        // Section 2: Selected Node Inspector (`RenameNode`, `RemoveNode`, `Disconnect`, `SetKey`, `RemoveKey`, Gate options, Routes)
+                            let detail_text = if detail.is_empty() {
+                                match this.add_node_kind {
+                                    "command" => "test".to_string(),
+                                    "gate" => "Approve step?".to_string(),
+                                    "call" => "sub-workflow".to_string(),
+                                    "pull_request" => "Open pull request".to_string(),
+                                    _ => "Describe step work.".to_string(),
+                                }
+                            } else {
+                                detail
+                            };
+                            this.apply_edit(
+                                WorkflowEdit::AddNode {
+                                    id,
+                                    kind: this.add_node_kind.to_string(),
+                                    detail: detail_text,
+                                },
+                                cx,
+                            );
+                            this.add_node_id_input.update(cx, |i, cx| i.clear(cx));
+                            this.add_node_detail_input.update(cx, |i, cx| i.clear(cx));
+                        }),
+                    )),
+            );
+        } else {
+            panel = panel.child(toolbar_btn(
+                "wf-root",
+                "Workflow properties and add node",
+                true,
+                theme,
+                cx.listener(|this, _, window, cx| {
+                    this.store.update(cx, |s, cx| {
+                        if let Some(ed) = s.workflow_editors.get_mut(&this.workflow_name) {
+                            ed.selected_node = None;
+                            ed.focus_connections = false;
+                            ed.connect_from_node = None;
+                            cx.notify();
+                        }
+                    });
+                    window.focus(&this.focus, cx);
+                }),
+            ));
+        }
         if let Some(node) = selected {
             let sel_id = node.id.clone();
             let sel_id_rename = sel_id.clone();
             let sel_id_remove = sel_id.clone();
-            let sel_id_setkey = sel_id.clone();
-            let sel_id_rmkey = sel_id.clone();
-            let sel_id_opt = sel_id.clone();
-            let sel_id_route_set = sel_id.clone();
-            let sel_id_route_rm = sel_id.clone();
-
             panel = panel.child(
                 div()
                     .flex()
@@ -2093,125 +2197,6 @@ impl WorkflowCanvasView {
                     )),
             );
 
-            // Edges (`Disconnect` / `Connect`)
-            let mut deps_box = div()
-                .flex()
-                .flex_col()
-                .gap(theme.space(surco_tokens::Space::Xs))
-                .pb(theme.space(surco_tokens::Space::Sm))
-                .border_b_1()
-                .border_color(theme.border_subtle())
-                .child(section_heading("DEPENDENCIES (AFTER)", theme));
-            if node.after.is_empty() {
-                deps_box = deps_box.child(
-                    div()
-                        .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
-                        .text_color(theme.ink_muted())
-                        .child("No upstream `after` edges. Click a node output dot to connect."),
-                );
-            } else {
-                for (dep_idx, dep) in node.after.iter().enumerate() {
-                    let from_dep = dep.clone();
-                    let to_node = node.id.clone();
-                    deps_box = deps_box.child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .px(theme.space(surco_tokens::Space::Sm))
-                            .py(theme.space(surco_tokens::Space::Xs))
-                            .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
-                            .bg(theme.surface_base())
-                            .child(
-                                div()
-                                    .font_family(mono_font_family())
-                                    .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
-                                    .text_color(theme.ink_body())
-                                    .child(SharedString::from(format!("{dep} -> {}", node.id))),
-                            )
-                            .child(toolbar_btn(
-                                &format!("wf-disconnect-{dep_idx}-{dep}"),
-                                "×",
-                                !is_readonly,
-                                theme,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.apply_edit(
-                                        WorkflowEdit::Disconnect {
-                                            from: from_dep.clone(),
-                                            to: to_node.clone(),
-                                        },
-                                        cx,
-                                    );
-                                }),
-                            )),
-                    );
-                }
-            }
-            panel = panel.child(deps_box);
-
-            // Key edits (`SetKey` / `RemoveKey`)
-            panel = panel.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(theme.space(surco_tokens::Space::Xs))
-                    .pb(theme.space(surco_tokens::Space::Sm))
-                    .border_b_1()
-                    .border_color(theme.border_subtle())
-                    .child(section_heading("KEY / VALUE", theme))
-                    .child(self.key_name_input.clone())
-                    .child(self.key_value_input.clone())
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap(theme.space(surco_tokens::Space::Sm))
-                            .child(toolbar_btn(
-                                "wf-set-key-btn",
-                                "Set Key",
-                                !is_readonly,
-                                theme,
-                                cx.listener(move |this, _, _, cx| {
-                                    let key =
-                                        this.key_name_input.read(cx).text().trim().to_string();
-                                    let val = this.key_value_input.read(cx).text().to_string();
-                                    if key.is_empty() {
-                                        return;
-                                    }
-                                    this.apply_edit(
-                                        WorkflowEdit::SetKey {
-                                            node: Some(sel_id_setkey.clone()),
-                                            key,
-                                            value: val,
-                                        },
-                                        cx,
-                                    );
-                                }),
-                            ))
-                            .child(toolbar_btn(
-                                "wf-remove-key-btn",
-                                "Remove Key",
-                                !is_readonly,
-                                theme,
-                                cx.listener(move |this, _, _, cx| {
-                                    let key =
-                                        this.key_name_input.read(cx).text().trim().to_string();
-                                    if key.is_empty() {
-                                        return;
-                                    }
-                                    this.apply_edit(
-                                        WorkflowEdit::RemoveKey {
-                                            node: Some(sel_id_rmkey.clone()),
-                                            key,
-                                        },
-                                        cx,
-                                    );
-                                }),
-                            )),
-                    ),
-            );
-
             // Gate options (`AddOption`, `RemoveOption`, `MoveOption`)
             if node.kind_label == "gate" {
                 let mut opts_box = div()
@@ -2231,12 +2216,11 @@ impl WorkflowCanvasView {
                     let oid_up = opt.id.clone();
                     let oid_dn = opt.id.clone();
                     let oid_rm = opt.id.clone();
-                    let route_desc = opt
-                        .to
-                        .as_deref()
-                        .map(|t| format!(" -> {t}"))
-                        .unwrap_or_default();
-
+                    let label = format!("{}  {}", idx + 1, opt.id);
+                    let target = Target::Option {
+                        gate: node.id.clone(),
+                        choice: Some(opt.clone()),
+                    };
                     opts_box = opts_box.child(
                         div()
                             .flex()
@@ -2247,13 +2231,13 @@ impl WorkflowCanvasView {
                             .py(theme.space(surco_tokens::Space::Xs))
                             .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
                             .bg(theme.surface_base())
-                            .child(
-                                div()
-                                    .font_family(mono_font_family())
-                                    .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
-                                    .text_color(theme.ink_primary())
-                                    .child(SharedString::from(format!("{}{route_desc}", opt.id))),
-                            )
+                            .child(self.form_button(
+                                &format!("wf-option-{idx}"),
+                                &label,
+                                target,
+                                theme,
+                                cx,
+                            ))
                             .child(
                                 div()
                                     .flex()
@@ -2310,158 +2294,71 @@ impl WorkflowCanvasView {
                     );
                 }
 
-                opts_box = opts_box
-                    .child(self.option_id_input.clone())
-                    .child(self.option_label_input.clone())
-                    .child(toolbar_btn(
-                        "wf-add-opt-btn",
-                        "Add Option",
-                        !is_readonly,
-                        theme,
-                        cx.listener(move |this, _, _, cx| {
-                            let oid = this.option_id_input.read(cx).text().trim().to_string();
-                            let lbl = this.option_label_input.read(cx).text().trim().to_string();
-                            if oid.is_empty() {
-                                return;
-                            }
-                            this.apply_edit(
-                                WorkflowEdit::AddOption {
-                                    gate: sel_id_opt.clone(),
-                                    id: oid.clone(),
-                                    label: if lbl.is_empty() { oid } else { lbl },
-                                    to: None,
-                                    max: None,
-                                },
-                                cx,
-                            );
-                            this.option_id_input.update(cx, |i, cx| i.clear(cx));
-                            this.option_label_input.update(cx, |i, cx| i.clear(cx));
-                        }),
-                    ));
-                panel = panel.child(opts_box);
+                panel = panel.child(opts_box.child(self.form_button(
+                    "wf-add-option",
+                    "Add option",
+                    Target::Option {
+                        gate: node.id.clone(),
+                        choice: None,
+                    },
+                    theme,
+                    cx,
+                )));
             }
-
-            // Route edits (`SetRoute` / `RemoveRoute`)
-            panel = panel.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(theme.space(surco_tokens::Space::Xs))
-                    .child(section_heading("ROUTES (OPTION / ON_FAILURE)", theme))
-                    .child(self.route_key_input.clone())
-                    .child(self.route_target_input.clone())
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap(theme.space(surco_tokens::Space::Sm))
-                            .child(toolbar_btn(
-                                "wf-set-route-btn",
-                                "Set Route",
-                                !is_readonly,
-                                theme,
-                                cx.listener(move |this, _, _, cx| {
-                                    let opt_or_fail =
-                                        this.route_key_input.read(cx).text().trim().to_string();
-                                    let to =
-                                        this.route_target_input.read(cx).text().trim().to_string();
-                                    if opt_or_fail.is_empty() || to.is_empty() {
-                                        return;
-                                    }
-                                    this.apply_edit(
-                                        WorkflowEdit::SetRoute {
-                                            node: sel_id_route_set.clone(),
-                                            option_or_failure: opt_or_fail,
-                                            to,
-                                        },
-                                        cx,
-                                    );
-                                }),
-                            ))
-                            .child(toolbar_btn(
-                                "wf-remove-route-btn",
-                                "Remove Route",
-                                !is_readonly,
-                                theme,
-                                cx.listener(move |this, _, _, cx| {
-                                    let opt_or_fail =
-                                        this.route_key_input.read(cx).text().trim().to_string();
-                                    if opt_or_fail.is_empty() {
-                                        return;
-                                    }
-                                    this.apply_edit(
-                                        WorkflowEdit::RemoveRoute {
-                                            node: sel_id_route_rm.clone(),
-                                            option_or_failure: opt_or_fail,
-                                        },
-                                        cx,
-                                    );
-                                }),
-                            )),
-                    ),
-            );
+            panel = panel.child(section_heading("DEPENDENCIES", theme));
+            for (i, dep) in node.after.iter().enumerate() {
+                panel = panel.child(self.form_button(
+                    &format!("wf-dependency-{i}"),
+                    &format!("After {dep} · Reroute or remove"),
+                    Target::Dependency {
+                        node: node.id.clone(),
+                        from: Some(dep.clone()),
+                    },
+                    theme,
+                    cx,
+                ));
+            }
+            panel = panel.child(self.form_button(
+                "wf-add-dependency",
+                "Add upstream node",
+                Target::Dependency {
+                    node: node.id.clone(),
+                    from: None,
+                },
+                theme,
+                cx,
+            ));
+            panel = panel.child(section_heading("ON FAILURE", theme));
+            for (i, (pattern, route)) in node.failure_routes.iter().enumerate() {
+                let label = match route {
+                    FailureRoute::Ask => format!("{pattern} · ask"),
+                    FailureRoute::Retry { max } => format!("{pattern} · retry up to {max}"),
+                    FailureRoute::To { target, max } => format!("{pattern} → {target} · max {max}"),
+                };
+                panel = panel.child(self.form_button(
+                    &format!("wf-failure-{i}"),
+                    &label,
+                    Target::Failure {
+                        node: node.id.clone(),
+                        rule: Some((pattern.clone(), route.clone())),
+                    },
+                    theme,
+                    cx,
+                ));
+            }
+            panel = panel.child(self.form_button(
+                "wf-add-failure",
+                "Add failure route",
+                Target::Failure {
+                    node: node.id.clone(),
+                    rule: None,
+                },
+                theme,
+                cx,
+            ));
+            panel = panel.child(self.properties(Some(node), &node.properties, theme, cx));
         } else {
-            // Root-level `SetKey` / `RemoveKey` when no node is selected.
-            panel = panel.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(theme.space(surco_tokens::Space::Xs))
-                    .child(section_heading("WORKFLOW ROOT KEY", theme))
-                    .child(
-                        div()
-                            .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
-                            .text_color(theme.ink_muted())
-                            .child("Select any node card to inspect edges, options, and routes."),
-                    )
-                    .child(self.key_name_input.clone())
-                    .child(self.key_value_input.clone())
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap(theme.space(surco_tokens::Space::Sm))
-                            .child(toolbar_btn(
-                                "wf-root-set-key-btn",
-                                "Set Root Key",
-                                !is_readonly,
-                                theme,
-                                cx.listener(|this, _, _, cx| {
-                                    let key =
-                                        this.key_name_input.read(cx).text().trim().to_string();
-                                    let val = this.key_value_input.read(cx).text().to_string();
-                                    if key.is_empty() {
-                                        return;
-                                    }
-                                    this.apply_edit(
-                                        WorkflowEdit::SetKey {
-                                            node: None,
-                                            key,
-                                            value: val,
-                                        },
-                                        cx,
-                                    );
-                                }),
-                            ))
-                            .child(toolbar_btn(
-                                "wf-root-rm-key-btn",
-                                "Remove Root Key",
-                                !is_readonly,
-                                theme,
-                                cx.listener(|this, _, _, cx| {
-                                    let key =
-                                        this.key_name_input.read(cx).text().trim().to_string();
-                                    if key.is_empty() {
-                                        return;
-                                    }
-                                    this.apply_edit(
-                                        WorkflowEdit::RemoveKey { node: None, key },
-                                        cx,
-                                    );
-                                }),
-                            )),
-                    ),
-            );
+            panel = panel.child(self.properties(None, &graph.properties, theme, cx));
         }
 
         panel.into_any_element()
@@ -2596,6 +2493,7 @@ impl Render for WorkflowCanvasView {
                     check_is_server: ed.check_is_server,
                     conflict_notice: ed.conflict_notice.clone(),
                     selected_node: ed.selected_node.clone(),
+                    focus_connections: ed.focus_connections,
                     connect_from_node: ed.connect_from_node.clone(),
                     zoom: ed.zoom,
                     pan_x: ed.pan_x,
@@ -2735,6 +2633,13 @@ impl Render for WorkflowCanvasView {
         div()
             .id("workflow-canvas-root")
             .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                if this.focus.is_focused(window) {
+                    this.handle_key_down(event, window, cx);
+                } else {
+                    this.form_key_down(event, window, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &EditUndo, _, cx| {
                 this.perform_undo(cx);
             }))

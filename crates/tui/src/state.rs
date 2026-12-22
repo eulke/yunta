@@ -62,7 +62,9 @@ pub enum TuiExit {
 /// Initial screen selected when opening the TUI from the CLI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InitialView {
-    /// Open on the grouped Runs cockpit (`yunta` or `yunta tui`).
+    /// Start with actionable decisions and stops.
+    Inbox,
+    /// Open the grouped Runs list.
     Runs,
     /// Open directly on the Run Detail / Map view (`yunta status <run>`).
     Run(RunId),
@@ -73,7 +75,7 @@ pub enum InitialView {
 /// Top-level screen in the native Ratatui TUI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScreenId {
-    Today,
+    Inbox,
     Runs,
     StartForm,
     RunMap,
@@ -141,7 +143,7 @@ impl Default for ConnectionState {
     }
 }
 
-/// Pending 2-step confirmation for destructive lifecycle commands (`close`, `delete`, `prune`).
+/// Pending 2-step confirmation for a run or setup action.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LifecycleConfirm {
     pub title: String,
@@ -361,13 +363,20 @@ pub struct ScopeConfigState {
     pub last_saved_source: Option<String>,
 }
 
+/// Local operations that temporarily release the raw terminal.
+#[derive(Debug, Clone, Copy)]
+pub enum Foreground {
+    Suspend,
+    EditNote,
+}
+
 /// Output produced by handling one input event or daemon [`News`] message.
 #[derive(Debug, Clone, Default)]
 pub struct UpdateOutcome {
     pub effects: Vec<Effect>,
     pub handled: bool,
     pub exit: Option<TuiExit>,
-    pub suspend: bool,
+    pub foreground: Option<Foreground>,
 }
 
 impl UpdateOutcome {
@@ -382,9 +391,16 @@ impl UpdateOutcome {
             effects,
             handled: true,
             exit: None,
-            suspend: false,
+            foreground: None,
         }
     }
+}
+
+#[derive(Debug, Clone)]
+struct Correction {
+    source: RunId,
+    workflow: String,
+    previous_form: StartFormState,
 }
 
 /// Complete native Ratatui TUI application state machine.
@@ -416,6 +432,7 @@ pub struct TuiApp {
     pub run_graph_revisions: BTreeMap<RunId, u64>,
     pub in_flight_run_graphs: BTreeSet<RunId>,
     pub start_form: StartFormState,
+    correction: Option<Correction>,
 
     pub active_run: Option<RunView>,
     pub active_receipt: Option<(RunId, Receipt)>,
@@ -437,6 +454,7 @@ pub struct TuiApp {
     pub steering: bool,
 
     pub plan_review: Option<PlanReviewState>,
+    draft_reviews: BTreeMap<DecisionId, PlanReviewState>,
     /// App-wide monotonic counter for submitted note IDs so recreating `PlanReviewState`
     /// never resets `submission_id` back to 1 and collides with late in-flight replies.
     pub next_note_submission_id: u64,
@@ -461,7 +479,9 @@ pub struct TuiApp {
     pub global_packs: Vec<PackSummary>,
     pub global_pack_keys: BTreeSet<(String, String)>,
     pub selected_pack: usize,
-    pub selected_today: usize,
+    pub(crate) inbox_selection: Option<crate::inbox::Selection>,
+    pub(crate) verifications: BTreeMap<RunId, yunta_protocol::views::VerifyReport>,
+    detail_origin: ScreenId,
     pub health: HealthState,
     pub knowledge: KnowledgeState,
     pub merge_queue: Option<MergeQueueStatusView>,
@@ -507,16 +527,17 @@ impl Default for TuiApp {
 }
 
 impl TuiApp {
-    /// Creates a new TUI app starting on the grouped `Runs` cockpit.
+    /// Creates a new TUI app starting in Inbox.
     #[must_use]
     pub fn new() -> Self {
-        Self::with_initial_view(InitialView::Runs)
+        Self::with_initial_view(InitialView::Inbox)
     }
 
-    /// Creates a new TUI app targeting `initial` (`Runs`, `Run`, or `Decide`).
+    /// Creates a new TUI app targeting `initial`.
     #[must_use]
     pub fn with_initial_view(initial: InitialView) -> Self {
         let (screen, pending_open_run, pending_open_decision_run) = match &initial {
+            InitialView::Inbox => (ScreenId::Inbox, None, None),
             InitialView::Runs => (ScreenId::Runs, None, None),
             InitialView::Run(id) => (ScreenId::RunMap, Some(id.clone()), None),
             InitialView::Decide(id) => (ScreenId::RunMap, Some(id.clone()), Some(id.clone())),
@@ -546,6 +567,7 @@ impl TuiApp {
             run_graph_revisions: BTreeMap::new(),
             in_flight_run_graphs: BTreeSet::new(),
             start_form: StartFormState::default(),
+            correction: None,
             active_run: None,
             active_receipt: None,
             active_events: None,
@@ -564,6 +586,7 @@ impl TuiApp {
             steer_input: TextEditBuffer::new(),
             steering: false,
             plan_review: None,
+            draft_reviews: BTreeMap::new(),
             next_note_submission_id: 0,
             decision_rev_retry_count: 0,
             decision_rev_retry_target: None,
@@ -584,7 +607,9 @@ impl TuiApp {
             global_packs: Vec::new(),
             global_pack_keys: BTreeSet::new(),
             selected_pack: 0,
-            selected_today: 0,
+            inbox_selection: None,
+            verifications: BTreeMap::new(),
+            detail_origin: ScreenId::Runs,
             health: HealthState::default(),
             knowledge: KnowledgeState::default(),
             merge_queue: None,
@@ -634,7 +659,7 @@ impl TuiApp {
             Effect::ListInitiatives,
         ];
         match &self.initial_view {
-            InitialView::Runs => {}
+            InitialView::Inbox | InitialView::Runs => {}
             InitialView::Run(id) | InitialView::Decide(id) => {
                 effects.push(Effect::GetRun { run_id: id.clone() });
             }
@@ -965,7 +990,7 @@ impl TuiApp {
                 effects: Vec::new(),
                 handled: true,
                 exit: None,
-                suspend: true,
+                foreground: Some(Foreground::Suspend),
             };
         }
 
@@ -978,7 +1003,7 @@ impl TuiApp {
                 effects: Vec::new(),
                 handled: true,
                 exit: Some(TuiExit::Interrupted),
-                suspend: false,
+                foreground: None,
             };
         }
 
@@ -1014,6 +1039,32 @@ impl TuiApp {
                             "Daemon offline or resyncing; confirmation disarmed until live state recovers."
                                 .to_string(),
                         );
+                        return UpdateOutcome::handled(Vec::new());
+                    }
+                    let eligible = match &pending.effect {
+                        Effect::StopRun { run_id } => {
+                            self.can(Method::RunStop)
+                                && self.runs.iter().any(|r| {
+                                    &r.id == run_id
+                                        && matches!(
+                                            r.status,
+                                            RunStatus::Running | RunStatus::Waiting
+                                        )
+                                })
+                        }
+                        Effect::ResumeRun { run_id, .. } => {
+                            self.can(Method::RunResume)
+                                && self
+                                    .runs
+                                    .iter()
+                                    .any(|r| &r.id == run_id && r.status == RunStatus::Stopped)
+                        }
+                        _ => true,
+                    };
+                    if !eligible {
+                        self.lifecycle_confirm = None;
+                        self.notice =
+                            Some("The run or your access changed. Review the run again.".into());
                         return UpdateOutcome::handled(Vec::new());
                     }
                     if matches!(pending.effect, Effect::InitProject { .. }) && !self.is_admin() {
@@ -1074,6 +1125,17 @@ impl TuiApp {
         if self.show_help {
             return self.handle_help_key(key);
         }
+        if key.code == KeyCode::Char('?')
+            && self.screen == ScreenId::PlanReview
+            && self
+                .plan_review
+                .as_ref()
+                .is_some_and(|pr| pr.confirm.is_some())
+        {
+            self.show_help = true;
+            self.help_scroll = 0;
+            return UpdateOutcome::handled(Vec::new());
+        }
 
         // Open palette or contextual help from any non-typing mode (never while typing text or confirming).
         if !self.is_typing_mode() && self.lifecycle_confirm.is_none() {
@@ -1103,7 +1165,7 @@ impl TuiApp {
             }
         }
 
-        let outcome = match self.screen {
+        let mut outcome = match self.screen {
             ScreenId::PlanReview => self.handle_plan_review_key(key, is_repeat),
             ScreenId::StartForm => self.handle_start_form_key(key),
             ScreenId::RunMap => self.handle_run_map_key(key),
@@ -1116,12 +1178,20 @@ impl TuiApp {
             ScreenId::Migrations => self.handle_migrations_key(key, is_repeat),
             ScreenId::Settings => self.handle_settings_key(key),
             ScreenId::EditorDiagnostics => self.handle_editor_diagnostics_key(key, is_repeat),
-            ScreenId::Today => self.handle_today_key(key),
+            ScreenId::Inbox => self.handle_inbox_key(key),
             ScreenId::Runs => self.handle_runs_key(key),
         };
         if outcome.handled {
             self.last_error = None;
         }
+        outcome.effects.retain(|effect| {
+            !matches!(effect, Effect::MarkDecisionOpened { .. })
+                || (self.can(Method::DecisionMarkOpened)
+                    && self
+                        .plan_review
+                        .as_ref()
+                        .is_some_and(|pr| self.can_answer(&pr.decision)))
+        });
         outcome
     }
 
@@ -1196,7 +1266,8 @@ impl TuiApp {
                     pr.revert_typed_question();
                     return true;
                 }
-                if pr.confirm.take().is_some() {
+                if pr.confirm.is_some() {
+                    pr.disarm_confirm(None);
                     return true;
                 }
             }
@@ -1204,72 +1275,72 @@ impl TuiApp {
         false
     }
 
-    pub(crate) fn today_runs(&self) -> Vec<&RunView> {
-        let mut out: Vec<&RunView> = self
-            .runs
-            .iter()
-            .filter(|r| r.status == RunStatus::Waiting)
-            .collect();
-        out.extend(self.runs.iter().filter(|r| r.status == RunStatus::Running));
-        out
-    }
-
-    fn handle_today_key(&mut self, key: KeyEvent) -> UpdateOutcome {
-        let total = self.today_runs().len();
-        if total == 0 {
-            self.selected_today = 0;
-        } else {
-            self.selected_today = self.selected_today.min(total - 1);
+    fn handle_inbox_key(&mut self, key: KeyEvent) -> UpdateOutcome {
+        if self.filter_active {
+            return self.handle_runs_key(key);
         }
         match key.code {
             KeyCode::Char('q') => UpdateOutcome {
                 effects: Vec::new(),
                 handled: true,
                 exit: Some(TuiExit::Normal),
-                suspend: false,
+                foreground: None,
             },
             KeyCode::Char('1') | KeyCode::Esc => self.jump_cockpit_screen('1'),
-            KeyCode::Char(c @ ('2' | '3' | '4' | '5' | '6' | '7' | '8' | 'S' | 'M')) => {
-                self.jump_cockpit_screen(c)
-            }
-            KeyCode::Char('j') | KeyCode::Down => {
-                if total > 0 {
-                    self.selected_today = (self.selected_today + 1).min(total - 1);
-                }
+            KeyCode::Char(c @ ('2'..='8' | 'S' | 'M')) => self.jump_cockpit_screen(c),
+            KeyCode::Char('/') => {
+                self.prior_filter_text = self.run_filter.as_str().to_owned();
+                self.filter_active = true;
                 UpdateOutcome::handled(Vec::new())
             }
-            KeyCode::Char('k') | KeyCode::Up => {
-                self.selected_today = self.selected_today.saturating_sub(1);
+            KeyCode::Char('j' | 'k' | 'g' | 'G')
+            | KeyCode::Down
+            | KeyCode::Up
+            | KeyCode::Home
+            | KeyCode::End => {
+                let inbox = self.inbox();
+                let last = inbox.rows.len().saturating_sub(1);
+                let index = match key.code {
+                    KeyCode::Char('g') | KeyCode::Home => 0,
+                    KeyCode::Char('G') | KeyCode::End => last,
+                    KeyCode::Char('k') | KeyCode::Up => inbox.selected.saturating_sub(1),
+                    _ => (inbox.selected + 1).min(last),
+                };
+                self.inbox_selection = inbox.rows.get(index).map(crate::inbox::Row::key);
                 UpdateOutcome::handled(Vec::new())
             }
-            KeyCode::Enter => {
-                if let Some(run) = self.today_runs().get(self.selected_today).copied().cloned() {
-                    if run.status == RunStatus::Waiting {
-                        return self.open_decision_for_run(&run);
+            KeyCode::Enter | KeyCode::Char('d' | 'm' | 'v') => {
+                let inbox = self.inbox();
+                let Some(row) = inbox.rows.get(inbox.selected) else {
+                    return UpdateOutcome::handled(Vec::new());
+                };
+                let run = row.run.clone();
+                let decision = row.decision.map(|d| d.id.clone());
+                let receipt = row.section == crate::inbox::Section::Receipt;
+                self.inbox_selection = Some(row.key());
+                self.detail_origin = ScreenId::Inbox;
+                if key.code != KeyCode::Char('m') {
+                    if receipt {
+                        let mut out = self.open_run_map(&run);
+                        self.run_detail_tab = RunDetailTab::Receipt;
+                        out.effects.push(Effect::GetRunReceipt {
+                            run_id: run.id.clone(),
+                        });
+                        if key.code == KeyCode::Char('v') {
+                            out.effects.push(Effect::VerifyRun { run_id: run.id });
+                        }
+                        return out;
                     }
-                    return self.open_run_map(&run);
+                    if let Some(decision_id) = decision {
+                        self.set_active_run(Some(run.clone()));
+                        self.pending_open_decision = Some(decision_id.clone());
+                        return UpdateOutcome::handled(vec![Effect::GetDecision {
+                            run_id: run.id,
+                            decision_id,
+                        }]);
+                    }
                 }
-                self.screen = ScreenId::Runs;
-                UpdateOutcome::handled(Vec::new())
-            }
-            KeyCode::Char('d') => {
-                let target = self
-                    .today_runs()
-                    .get(self.selected_today)
-                    .copied()
-                    .filter(|r| r.status == RunStatus::Waiting)
-                    .cloned()
-                    .or_else(|| {
-                        self.runs
-                            .iter()
-                            .find(|r| r.status == RunStatus::Waiting)
-                            .cloned()
-                    });
-                if let Some(run) = target {
-                    return self.open_decision_for_run(&run);
-                }
-                self.screen = ScreenId::Runs;
-                UpdateOutcome::handled(Vec::new())
+                self.open_run_map(&run)
             }
             KeyCode::Char('s') => self.open_start_form(),
             KeyCode::Char('r') => {
@@ -1395,14 +1466,14 @@ impl TuiApp {
                 effects: Vec::new(),
                 handled: true,
                 exit: Some(TuiExit::Normal),
-                suspend: false,
+                foreground: None,
             },
             KeyCode::Char(' ') | KeyCode::Char('.') => {
                 self.space_chord = true;
                 UpdateOutcome::handled(Vec::new())
             }
             KeyCode::Char('t') => {
-                self.screen = ScreenId::Today;
+                self.screen = ScreenId::Inbox;
                 UpdateOutcome::handled(Vec::new())
             }
             KeyCode::Char(c @ ('1'..='8' | 'S' | 'M')) => self.jump_cockpit_screen(c),
@@ -1469,22 +1540,9 @@ impl TuiApp {
                 }
                 UpdateOutcome::handled(Vec::new())
             }
-            KeyCode::Char('x') if self.work_tab == WorkTab::Runs => {
+            KeyCode::Char(action @ ('x' | 'u')) if self.work_tab == WorkTab::Runs => {
                 if let Some(run) = self.selected_run().cloned() {
-                    if matches!(run.status, RunStatus::Running | RunStatus::Waiting) {
-                        return UpdateOutcome::handled(vec![Effect::StopRun { run_id: run.id }]);
-                    }
-                }
-                UpdateOutcome::handled(Vec::new())
-            }
-            KeyCode::Char('u') if self.work_tab == WorkTab::Runs => {
-                if let Some(run) = self.selected_run().cloned() {
-                    if run.status == RunStatus::Stopped {
-                        return UpdateOutcome::handled(vec![Effect::ResumeRun {
-                            run_id: run.id,
-                            runner: self.runner_override.clone(),
-                        }]);
-                    }
+                    return self.confirm_run_control(run, action == 'x');
                 }
                 UpdateOutcome::handled(Vec::new())
             }
@@ -1692,7 +1750,11 @@ impl TuiApp {
             KeyCode::Esc | KeyCode::Char('q') => {
                 self.pending_workflow_edit = None;
                 self.pending_config_edit = None;
-                self.screen = ScreenId::Runs;
+                self.screen = if self.restore_start_form() {
+                    ScreenId::RunMap
+                } else {
+                    ScreenId::Runs
+                };
                 UpdateOutcome::handled(Vec::new())
             }
             KeyCode::Tab => {
@@ -1933,6 +1995,23 @@ impl TuiApp {
                     return UpdateOutcome::handled(Vec::new());
                 };
                 let wf_name = wf.name.clone();
+                if let Some(correction) = &self.correction {
+                    if !self.can(Method::RunStart)
+                        || !self.connection.connected
+                        || self.connection.resyncing
+                        || correction.workflow != wf_name
+                        || report.workflow != wf_name
+                        || !self.runs.iter().any(|run| {
+                            run.id == correction.source && run.status == RunStatus::Stopped
+                        })
+                    {
+                        self.notice = Some(
+                            "Correction unavailable. Refresh the stopped run and check access."
+                                .into(),
+                        );
+                        return UpdateOutcome::handled(Vec::new());
+                    }
+                }
                 if let Some((field, msg)) = self.start_form.validate_form_inputs(&wf_name) {
                     self.start_form.focus = Some(field);
                     self.start_form.follow_focus = true;
@@ -1974,6 +2053,7 @@ impl TuiApp {
                 }
                 self.start_form.start_error = None;
                 UpdateOutcome::handled(vec![Effect::StartRun {
+                    corrects: self.correction_source().cloned(),
                     workflow: wf_name,
                     request,
                     gates,
@@ -2005,7 +2085,7 @@ impl TuiApp {
         }
         let Some(run) = self.active_run.clone() else {
             if matches!(key.code, KeyCode::Esc | KeyCode::Char('q' | 'h')) {
-                self.screen = ScreenId::Runs;
+                self.screen = self.detail_origin;
                 self.pending_open_run = None;
                 self.pending_open_decision_run = None;
                 return UpdateOutcome::handled(Vec::new());
@@ -2016,7 +2096,7 @@ impl TuiApp {
 
         match key.code {
             KeyCode::Esc | KeyCode::Char('q' | 'h') => {
-                self.screen = ScreenId::Runs;
+                self.screen = self.detail_origin;
                 self.pending_open_run = None;
                 self.pending_open_decision_run = None;
                 UpdateOutcome::handled(Vec::new())
@@ -2202,6 +2282,14 @@ impl TuiApp {
                 UpdateOutcome::handled(Vec::new())
             }
             KeyCode::Char('d') => self.open_decision_for_run(&run),
+            KeyCode::Char('v') if self.run_detail_tab == RunDetailTab::Receipt => {
+                if run.receipt.is_some() && self.can(Method::RunVerify) {
+                    self.verifications.remove(&run.id);
+                    return UpdateOutcome::handled(vec![Effect::VerifyRun { run_id: run.id }]);
+                }
+                self.notice = Some("Receipt verification is unavailable.".into());
+                UpdateOutcome::handled(Vec::new())
+            }
             KeyCode::Char('v') => {
                 self.screen = ScreenId::LiveSession;
                 UpdateOutcome::handled(Vec::new())
@@ -2225,17 +2313,8 @@ impl TuiApp {
                 };
                 UpdateOutcome::handled(Vec::new())
             }
-            KeyCode::Char('u') => {
-                if run.status == RunStatus::Stopped {
-                    UpdateOutcome::handled(vec![Effect::ResumeRun {
-                        run_id: run.id,
-                        runner: self.runner_override.clone(),
-                    }])
-                } else {
-                    self.notice = Some("Only stopped runs can be resumed.".to_string());
-                    UpdateOutcome::handled(Vec::new())
-                }
-            }
+            KeyCode::Char('u') => self.confirm_run_control(run, false),
+            KeyCode::Char('C') => self.start_correction(&run),
             KeyCode::Char('g') => {
                 if !matches!(run.status, RunStatus::Finished | RunStatus::Closed) {
                     UpdateOutcome::handled(vec![Effect::GrantRun {
@@ -2257,14 +2336,7 @@ impl TuiApp {
                     UpdateOutcome::handled(Vec::new())
                 }
             }
-            KeyCode::Char('x') => {
-                if matches!(run.status, RunStatus::Running | RunStatus::Waiting) {
-                    UpdateOutcome::handled(vec![Effect::StopRun { run_id: run.id }])
-                } else {
-                    self.notice = Some("Only active runs can be stopped.".to_string());
-                    UpdateOutcome::handled(Vec::new())
-                }
-            }
+            KeyCode::Char('x') => self.confirm_run_control(run, true),
             KeyCode::Char('c') => {
                 if !matches!(run.status, RunStatus::Finished | RunStatus::Closed) {
                     self.lifecycle_confirm = Some(LifecycleConfirm {
@@ -2493,6 +2565,11 @@ impl TuiApp {
     fn handle_plan_review_key(&mut self, key: KeyEvent, is_repeat: bool) -> UpdateOutcome {
         let terminal_focused = self.terminal_focused;
         let connected = self.connection.connected && !self.connection.resyncing;
+        let can_decide = self
+            .plan_review
+            .as_ref()
+            .is_some_and(|pr| self.can_answer(&pr.decision));
+        let can_note = can_decide && self.can(Method::DecisionNote);
 
         let Some(pr) = &mut self.plan_review else {
             self.screen = ScreenId::RunMap;
@@ -2502,11 +2579,24 @@ impl TuiApp {
         // 1. Inline note composer captures keys first.
         if pr.note_draft.is_some() {
             return match key.code {
+                KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    UpdateOutcome {
+                        foreground: Some(Foreground::EditNote),
+                        ..UpdateOutcome::handled(Vec::new())
+                    }
+                }
                 KeyCode::Esc => {
                     pr.cancel_note_keep_draft();
                     UpdateOutcome::handled(Vec::new())
                 }
                 KeyCode::Enter => {
+                    if !can_note || !connected || !pr.decision.open || !pr.review_rev_verified {
+                        pr.validation_error = Some(
+                            "Draft kept. Refresh the decision and check access before sending."
+                                .into(),
+                        );
+                        return UpdateOutcome::handled(Vec::new());
+                    }
                     let effects = pr
                         .submit_note(&mut self.next_note_submission_id)
                         .into_iter()
@@ -2617,7 +2707,7 @@ impl TuiApp {
                 }
                 KeyCode::Enter => {
                     let effects = pr
-                        .commit_confirm(is_repeat, terminal_focused, connected)
+                        .commit_confirm(is_repeat, terminal_focused, connected && can_decide)
                         .into_iter()
                         .collect();
                     UpdateOutcome::handled(effects)
@@ -2848,7 +2938,11 @@ impl TuiApp {
                     }
                     return UpdateOutcome::handled(Vec::new());
                 }
-                pr.arm_option(digit);
+                if can_decide && connected {
+                    pr.arm_option(digit);
+                } else {
+                    pr.validation_error = Some("Read only. Check access and connection.".into());
+                }
                 UpdateOutcome::handled(Vec::new())
             }
             _ => UpdateOutcome::ignored(),
@@ -2912,7 +3006,7 @@ impl TuiApp {
             KeyCode::Char(c @ ('1'..='8')) => self.jump_cockpit_screen(c),
             KeyCode::Char('S') => UpdateOutcome::handled(Vec::new()),
             KeyCode::Char('t') => {
-                self.screen = ScreenId::Today;
+                self.screen = ScreenId::Inbox;
                 UpdateOutcome::handled(Vec::new())
             }
             KeyCode::Tab => {
@@ -3127,7 +3221,20 @@ impl TuiApp {
         match news {
             News::ConnectedRole(role) => {
                 let was_admin = self.is_admin();
+                let changed = self.connected_role != role;
                 self.connected_role = role;
+                if changed {
+                    if let Some(pr) = &mut self.plan_review {
+                        pr.review_rev_verified = false;
+                        pr.disarm_confirm(Some(
+                            "Access changed. Review the current decision again.".into(),
+                        ));
+                        effects.push(Effect::GetDecision {
+                            run_id: pr.decision.run.clone(),
+                            decision_id: pr.decision.id.clone(),
+                        });
+                    }
+                }
                 if !self.is_admin() {
                     self.migrations.disarm_confirm();
                     if self
@@ -3372,16 +3479,23 @@ impl TuiApp {
                 self.last_error = None;
                 let mut existing_by_id: BTreeMap<RunId, RunView> =
                     self.runs.drain(..).map(|r| (r.id.clone(), r)).collect();
-                let mut merged = Vec::with_capacity(runs.len());
-                for incoming in runs {
+                let mut merged = BTreeMap::<RunId, RunView>::new();
+                for mut incoming in runs {
                     self.connection.last_revision =
                         self.connection.last_revision.max(incoming.revision);
-                    match existing_by_id.remove(&incoming.id) {
-                        Some(prev) if prev.revision > incoming.revision => merged.push(prev),
-                        _ => merged.push(incoming),
+                    let key = incoming.id.clone();
+                    let prev = merged.remove(&key).or_else(|| existing_by_id.remove(&key));
+                    if let Some(known) = prev.as_ref() {
+                        crate::inbox::carry_permissions(&known.decisions, &mut incoming.decisions);
                     }
+                    let newest = prev
+                        .filter(|row| row.revision > incoming.revision)
+                        .unwrap_or(incoming);
+                    merged.insert(key, newest);
                 }
+                let merged: Vec<_> = merged.into_values().collect();
                 let live_ids: BTreeSet<RunId> = merged.iter().map(|r| r.id.clone()).collect();
+                self.verifications.retain(|rid, _| live_ids.contains(rid));
                 self.run_graphs.retain(|rid, _| live_ids.contains(rid));
                 self.run_graph_revisions
                     .retain(|rid, _| live_ids.contains(rid));
@@ -3409,7 +3523,14 @@ impl TuiApp {
                 {
                     self.plan_review = None;
                 }
+                self.draft_reviews.retain(|id, review| {
+                    merged.iter().any(|run| {
+                        run.id == review.decision.run
+                            && run.decisions.iter().any(|d| d.open && d.id == *id)
+                    })
+                });
                 self.runs = merged;
+                effects.extend(self.refresh_changed_review());
                 self.sync_selected_run_after_filter();
                 effects.extend(self.preview_fetch_effects_for_selected());
             }
@@ -3420,9 +3541,18 @@ impl TuiApp {
                     self.start_form.workflow_detail = None;
                 } else {
                     self.start_form.selected_workflow = self
-                        .start_form
-                        .selected_workflow
-                        .min(self.workflows.len() - 1);
+                        .correction
+                        .as_ref()
+                        .and_then(|correction| {
+                            self.workflows
+                                .iter()
+                                .position(|w| w.name == correction.workflow)
+                        })
+                        .unwrap_or_else(|| {
+                            self.start_form
+                                .selected_workflow
+                                .min(self.workflows.len() - 1)
+                        });
                     if let Some(selected) = self.workflows.get(self.start_form.selected_workflow) {
                         let name = selected.name.clone();
                         effects.push(Effect::GetWorkflow { name: name.clone() });
@@ -3513,6 +3643,7 @@ impl TuiApp {
                 }
             }
             News::RunStarted(run) => {
+                self.restore_start_form();
                 self.upsert_run(run.clone());
                 self.selected_run_id = Some(run.id.clone());
                 self.set_active_run(Some(run.clone()));
@@ -3526,8 +3657,9 @@ impl TuiApp {
             }
             News::RunLoaded(run) => {
                 let run_id = run.id.clone();
-                let rev = run.revision;
-                self.upsert_run(run.clone());
+                if !self.upsert_run(run.clone()) {
+                    return effects;
+                }
                 if self.pending_open_run.as_ref() == Some(&run_id) {
                     self.pending_open_run = None;
                     self.set_active_run(Some(run.clone()));
@@ -3560,25 +3692,7 @@ impl TuiApp {
                     }
                 }
                 if !decision_requested {
-                    if let Some(pr) = &mut self.plan_review {
-                        if pr.decision.run == run_id {
-                            let same_open = run
-                                .decisions
-                                .iter()
-                                .any(|d| d.id == pr.decision.id && d.open);
-                            if !same_open || rev > pr.review_rev {
-                                if pr.confirm.is_some() {
-                                    pr.disarm_confirm(Some(format_plan_review_message(
-                                        PlanReviewMessage::ReviewChangedDisarmed,
-                                    )));
-                                }
-                                effects.push(Effect::GetDecision {
-                                    run_id: run_id.clone(),
-                                    decision_id: pr.decision.id.clone(),
-                                });
-                            }
-                        }
-                    }
+                    effects.extend(self.refresh_changed_review());
                 }
             }
             News::RunUpdated(run) => {
@@ -3612,30 +3726,12 @@ impl TuiApp {
                             effects.push(eff);
                         }
                     }
-                    // Immediately disarm any armed CONFIRM whenever the run's review revision advances
-                    // or the open decision changes, while keeping passage-keyed note drafts intact.
-                    if let Some(pr) = &mut self.plan_review {
-                        if pr.decision.run == run_id {
-                            let same_open = run
-                                .decisions
-                                .iter()
-                                .any(|d| d.id == pr.decision.id && d.open);
-                            if !same_open || rev > pr.review_rev {
-                                if pr.confirm.is_some() {
-                                    pr.disarm_confirm(Some(format_plan_review_message(
-                                        PlanReviewMessage::ReviewChangedDisarmed,
-                                    )));
-                                }
-                                effects.push(Effect::GetDecision {
-                                    run_id: run_id.clone(),
-                                    decision_id: pr.decision.id.clone(),
-                                });
-                            }
-                        }
-                    }
+                    effects.extend(self.refresh_changed_review());
                 }
             }
             News::RunDeleted(run_id) => {
+                self.draft_reviews
+                    .retain(|_, review| review.decision.run != run_id);
                 self.runs.retain(|r| r.id != run_id);
                 self.run_graphs.remove(&run_id);
                 self.run_graph_revisions.remove(&run_id);
@@ -3697,6 +3793,16 @@ impl TuiApp {
                     effects.push(Effect::ListRuns { all: true });
                 }
             }
+            News::RunVerified(report) => {
+                if self
+                    .active_run
+                    .as_ref()
+                    .is_some_and(|run| run.id == report.run_id)
+                {
+                    self.receipt_scroll = 0;
+                }
+                self.verifications.insert(report.run_id.clone(), report);
+            }
             News::RunReceiptLoaded { run_id, receipt } => {
                 self.active_receipt = Some((run_id, receipt));
             }
@@ -3711,6 +3817,28 @@ impl TuiApp {
                 let explicitly_requested = self.pending_open_decision.as_ref() == Some(&dec.id);
                 if explicitly_requested {
                     self.pending_open_decision = None;
+                    if self
+                        .plan_review
+                        .as_ref()
+                        .is_none_or(|current| current.decision.id != dec.id)
+                    {
+                        if let Some(mut current) = self.plan_review.take() {
+                            current.disarm_confirm(None);
+                            current.persist_active_draft_text();
+                            if current.decision.open && current.has_unsent_work() {
+                                self.draft_reviews
+                                    .insert(current.decision.id.clone(), current);
+                            }
+                        }
+                        self.plan_review = self
+                            .draft_reviews
+                            .remove(&dec.id)
+                            .filter(|draft| draft.decision.run == dec.run);
+                        if let Some(draft) = &mut self.plan_review {
+                            draft.on_resize(self.viewport.0, self.viewport.1);
+                            draft.review_rev_verified = false;
+                        }
+                    }
                 }
                 // Never let an unsolicited decision for a different decision clobber active
                 // PlanReview (and its draft), and never yank the operator onto PlanReview
@@ -3740,6 +3868,7 @@ impl TuiApp {
                                     live_run_rev.is_some_and(|live| live > snap_rev);
                                 existing.refresh_preserving_draft(dec.clone(), snap_rev);
                                 if stale_against_live {
+                                    existing.review_rev_verified = false;
                                     existing.disarm_confirm(Some(format_plan_review_message(
                                         PlanReviewMessage::ReviewSnapshotLagsLive,
                                     )));
@@ -3797,8 +3926,14 @@ impl TuiApp {
                         self.decision_rev_retry_count = 0;
                         self.decision_rev_retry_target = None;
                         let stale_against_live = live_run_rev.is_some_and(|live| live > snap_rev);
-                        let state = PlanReviewState::new(dec, snap_rev, self.viewport);
-                        effects.push(state.mark_active_place_effect());
+                        let mut state = PlanReviewState::new(dec, snap_rev, self.viewport);
+                        state.review_rev_verified = !stale_against_live;
+                        if self.can(Method::DecisionMarkOpened)
+                            && state.decision.open
+                            && self.can_answer(&state.decision)
+                        {
+                            effects.push(state.mark_active_place_effect());
+                        }
                         self.plan_review = Some(state);
                         self.screen = ScreenId::PlanReview;
                         if stale_against_live {
@@ -3815,7 +3950,12 @@ impl TuiApp {
                             self.decision_rev_retry_count = 0;
                         }
                         let mut state = PlanReviewState::new_unverified(dec, self.viewport);
-                        effects.push(state.mark_active_place_effect());
+                        if self.can(Method::DecisionMarkOpened)
+                            && state.decision.open
+                            && self.can_answer(&state.decision)
+                        {
+                            effects.push(state.mark_active_place_effect());
+                        }
                         if self.decision_rev_retry_count < MAX_UNVERIFIED_DECISION_RETRIES {
                             self.decision_rev_retry_count =
                                 self.decision_rev_retry_count.saturating_add(1);
@@ -3839,6 +3979,9 @@ impl TuiApp {
                 submission_id,
             } => {
                 let run_id = dec.run.clone();
+                if let Some(draft) = self.draft_reviews.get_mut(&dec.id) {
+                    draft.reconcile_note_submission(submission_id);
+                }
                 let live_run_rev = self.run_revision_for(&run_id);
                 effects.push(Effect::GetRun {
                     run_id: run_id.clone(),
@@ -3912,6 +4055,7 @@ impl TuiApp {
                 self.notice = Some("Note saved.".to_string());
             }
             News::DecisionResolved { decision_id, run } => {
+                self.draft_reviews.remove(&decision_id);
                 let same_run = self
                     .active_run
                     .as_ref()
@@ -3945,11 +4089,12 @@ impl TuiApp {
             News::DecisionRequested {
                 run_id,
                 revision,
-                decisions,
+                mut decisions,
             } => {
                 self.connection.last_revision = self.connection.last_revision.max(revision);
                 if let Some(run) = self.runs.iter_mut().find(|r| r.id == run_id) {
                     if revision >= run.revision {
+                        crate::inbox::carry_permissions(&run.decisions, &mut decisions);
                         run.decisions = decisions.clone();
                         run.revision = revision;
                     }
@@ -3960,28 +4105,7 @@ impl TuiApp {
                         active.revision = revision;
                     }
                 }
-                if let Some(pr) = &mut self.plan_review {
-                    if pr.decision.run == run_id {
-                        let matching = decisions.iter().find(|d| d.id == pr.decision.id);
-                        let still_open = matching.is_some_and(|d| d.open);
-                        if !still_open || revision > pr.review_rev {
-                            let reason = if !still_open {
-                                format_plan_review_message(
-                                    PlanReviewMessage::GateResolvedExternally,
-                                )
-                            } else {
-                                format_plan_review_message(PlanReviewMessage::ReviewChangedDisarmed)
-                            };
-                            if pr.confirm.is_some() {
-                                pr.disarm_confirm(Some(reason));
-                            }
-                            effects.push(Effect::GetDecision {
-                                run_id: run_id.clone(),
-                                decision_id: pr.decision.id.clone(),
-                            });
-                        }
-                    }
-                }
+                effects.extend(self.refresh_changed_review());
             }
             News::VoiceReceived(msg) => {
                 if self.active_run.as_ref().is_some_and(|r| r.id == msg.run_id)
@@ -4534,6 +4658,7 @@ impl TuiApp {
                     self.migrations.disarm_confirm();
                     self.in_flight_run_graphs.clear();
                     if let Some(pr) = &mut self.plan_review {
+                        pr.review_rev_verified = false;
                         let reason = if !connected {
                             format_plan_review_message(
                                 PlanReviewMessage::DaemonDisconnectedDisarmed,
@@ -4641,9 +4766,35 @@ impl TuiApp {
         effects
     }
 
+    fn refresh_changed_review(&mut self) -> Option<Effect> {
+        let review = self.plan_review.as_mut()?;
+        let run = self.runs.iter().find(|r| r.id == review.decision.run)?;
+        let current = run.decisions.iter().find(|d| d.id == review.decision.id);
+        let open = current.is_some_and(|d| d.open);
+        if current.is_some_and(|d| d.can_resolve == Some(false)) && review.confirm.is_some() {
+            review.disarm_confirm(Some("Access changed. This decision is read only.".into()));
+        }
+        if open && run.revision <= review.review_rev {
+            return None;
+        }
+        review.review_rev_verified = false;
+        if review.confirm.is_some() {
+            let message = if open {
+                PlanReviewMessage::ReviewChangedDisarmed
+            } else {
+                PlanReviewMessage::GateResolvedExternally
+            };
+            review.disarm_confirm(Some(format_plan_review_message(message)));
+        }
+        Some(Effect::GetDecision {
+            run_id: run.id.clone(),
+            decision_id: review.decision.id.clone(),
+        })
+    }
+
     /// Upserts `run` respecting monotonic revision order; returns `false` and
     /// records a stale-revision notice if an older revision arrives.
-    fn upsert_run(&mut self, run: RunView) -> bool {
+    fn upsert_run(&mut self, mut run: RunView) -> bool {
         self.connection.last_revision = self.connection.last_revision.max(run.revision);
         if let Some(slot) = self.runs.iter_mut().find(|r| r.id == run.id) {
             if run.revision < slot.revision {
@@ -4655,6 +4806,7 @@ impl TuiApp {
                 ));
                 return false;
             }
+            crate::inbox::carry_permissions(&slot.decisions, &mut run.decisions);
             *slot = run;
         } else {
             self.runs.push(run);
@@ -4678,6 +4830,10 @@ impl TuiApp {
     }
 
     fn sync_selected_run_after_filter(&mut self) {
+        if self.screen == ScreenId::Inbox {
+            let inbox = self.inbox();
+            self.inbox_selection = inbox.rows.get(inbox.selected).map(crate::inbox::Row::key);
+        }
         let visible = self.visible_runs();
         if visible.is_empty() {
             self.selected_run_id = None;
@@ -4804,6 +4960,11 @@ impl TuiApp {
     }
 
     fn open_run_map(&mut self, run: &RunView) -> UpdateOutcome {
+        self.detail_origin = if self.screen == ScreenId::Inbox {
+            ScreenId::Inbox
+        } else {
+            ScreenId::Runs
+        };
         self.set_active_run(Some(run.clone()));
         self.pending_open_run = Some(run.id.clone());
         self.screen = ScreenId::RunMap;
@@ -4883,6 +5044,9 @@ impl TuiApp {
     }
 
     fn open_decision_for_run(&mut self, run: &RunView) -> UpdateOutcome {
+        if self.screen == ScreenId::Runs {
+            self.detail_origin = ScreenId::Runs;
+        }
         if let Some(open_dec) = run.decisions.iter().find(|d| d.open) {
             self.set_active_run(Some(run.clone()));
             self.pending_open_decision = Some(open_dec.id.clone());
@@ -5065,7 +5229,86 @@ impl TuiApp {
         UpdateOutcome::handled(effects)
     }
 
+    fn confirm_run_control(&mut self, run: RunView, stop: bool) -> UpdateOutcome {
+        let (action, detail, effect) = match (stop, run.status) {
+            (true, RunStatus::Running | RunStatus::Waiting) => (
+                "Stop",
+                "End this attempt and keep its history.",
+                Effect::StopRun {
+                    run_id: run.id.clone(),
+                },
+            ),
+            (false, RunStatus::Stopped) => (
+                "Resume",
+                "Continue this run on the same base.",
+                Effect::ResumeRun {
+                    run_id: run.id.clone(),
+                    runner: self.runner_override.clone(),
+                },
+            ),
+            _ => {
+                self.notice = Some("This action is unavailable for the current run state.".into());
+                return UpdateOutcome::handled(Vec::new());
+            }
+        };
+        if !self.can(effect.method()) || !self.connection.connected || self.connection.resyncing {
+            self.notice = Some("Check your access and connection before changing the run.".into());
+            return UpdateOutcome::handled(Vec::new());
+        }
+        self.lifecycle_confirm = Some(LifecycleConfirm {
+            title: format!("{action} {}", run.workflow),
+            consequence: format!("{}  {detail} Enter confirms, Esc cancels.", run.id),
+            effect,
+        });
+        UpdateOutcome::handled(Vec::new())
+    }
+
+    pub(crate) fn correction_source(&self) -> Option<&RunId> {
+        self.correction.as_ref().map(|start| &start.source)
+    }
+
+    fn restore_start_form(&mut self) -> bool {
+        let Some(correction) = self.correction.take() else {
+            return false;
+        };
+        let sequence = self.start_form.preflight_seq;
+        self.start_form = correction.previous_form;
+        self.start_form.preflight_seq = sequence.wrapping_add(1);
+        true
+    }
+
+    fn start_correction(&mut self, run: &RunView) -> UpdateOutcome {
+        if run.status != RunStatus::Stopped
+            || !self.can(Method::RunStart)
+            || !self.connection.connected
+            || self.connection.resyncing
+        {
+            self.notice =
+                Some("Select a stopped run and check your access before correcting it.".into());
+            return UpdateOutcome::handled(Vec::new());
+        }
+        let Some(index) = self.workflows.iter().position(|wf| wf.name == run.workflow) else {
+            self.notice = Some("Open this run's project to start the same workflow.".into());
+            return UpdateOutcome::handled(vec![Effect::ListWorkflows]);
+        };
+        self.restore_start_form();
+        let previous_form = std::mem::take(&mut self.start_form);
+        self.start_form.preflight_seq = previous_form.preflight_seq;
+        self.start_form.selected_workflow = index;
+        self.start_form
+            .request
+            .set(run.request.clone().unwrap_or_default());
+        let outcome = self.open_start_form();
+        self.correction = Some(Correction {
+            source: run.id.clone(),
+            workflow: run.workflow.clone(),
+            previous_form,
+        });
+        outcome
+    }
+
     fn open_start_form(&mut self) -> UpdateOutcome {
+        self.restore_start_form();
         self.screen = ScreenId::StartForm;
         self.start_form.focus = Some(StartField::Workflow);
         self.start_form.typing = false;
@@ -5105,6 +5348,10 @@ impl TuiApp {
     }
 
     fn step_start_workflow(&mut self, delta: isize) -> UpdateOutcome {
+        if self.correction.is_some() {
+            self.notice = Some("A correction uses the same workflow. Esc cancels.".into());
+            return UpdateOutcome::handled(Vec::new());
+        }
         if self.workflows.is_empty() {
             return UpdateOutcome::handled(Vec::new());
         }
@@ -5449,9 +5696,9 @@ impl TuiApp {
             },
             PaletteItem {
                 category: "view",
-                label: "Today".to_string(),
+                label: "Inbox".to_string(),
                 hint: "t".to_string(),
-                action: PaletteAction::OpenToday,
+                action: PaletteAction::OpenInbox,
             },
             PaletteItem {
                 category: "action",
@@ -5802,8 +6049,8 @@ impl TuiApp {
             PaletteAction::OpenDaemon => self.jump_cockpit_screen('8'),
             PaletteAction::OpenMigrations => self.jump_cockpit_screen('M'),
             PaletteAction::OpenSettings => self.jump_cockpit_screen('S'),
-            PaletteAction::OpenToday => {
-                self.screen = ScreenId::Today;
+            PaletteAction::OpenInbox => {
+                self.screen = ScreenId::Inbox;
                 UpdateOutcome::handled(Vec::new())
             }
             PaletteAction::OpenStartForm => self.open_start_form(),
@@ -5895,7 +6142,7 @@ impl TuiApp {
             KeyCode::Esc | KeyCode::Char('q') => self.jump_cockpit_screen('1'),
             KeyCode::Char(c @ ('1'..='8' | 'S' | 'M')) => self.jump_cockpit_screen(c),
             KeyCode::Char('t') => {
-                self.screen = ScreenId::Today;
+                self.screen = ScreenId::Inbox;
                 UpdateOutcome::handled(Vec::new())
             }
             KeyCode::Char('j') | KeyCode::Down => {
@@ -5972,7 +6219,7 @@ impl TuiApp {
             KeyCode::Esc | KeyCode::Char('q') => self.jump_cockpit_screen('1'),
             KeyCode::Char(c @ ('1'..='8' | 'S' | 'M')) => self.jump_cockpit_screen(c),
             KeyCode::Char('t') => {
-                self.screen = ScreenId::Today;
+                self.screen = ScreenId::Inbox;
                 UpdateOutcome::handled(Vec::new())
             }
             KeyCode::Tab => {
@@ -6054,7 +6301,7 @@ impl TuiApp {
             KeyCode::Esc | KeyCode::Char('q') => self.jump_cockpit_screen('1'),
             KeyCode::Char(c @ ('1'..='8' | 'S' | 'M')) => self.jump_cockpit_screen(c),
             KeyCode::Char('t') => {
-                self.screen = ScreenId::Today;
+                self.screen = ScreenId::Inbox;
                 UpdateOutcome::handled(Vec::new())
             }
             KeyCode::Char('j') | KeyCode::Down => {
@@ -6085,7 +6332,7 @@ impl TuiApp {
             KeyCode::Esc | KeyCode::Char('q') => self.jump_cockpit_screen('1'),
             KeyCode::Char(c @ ('1'..='8' | 'S' | 'M')) => self.jump_cockpit_screen(c),
             KeyCode::Char('t') => {
-                self.screen = ScreenId::Today;
+                self.screen = ScreenId::Inbox;
                 UpdateOutcome::handled(Vec::new())
             }
             KeyCode::Char('j') | KeyCode::Down => {
@@ -6140,7 +6387,7 @@ impl TuiApp {
             KeyCode::Esc | KeyCode::Char('q') => self.jump_cockpit_screen('1'),
             KeyCode::Char(c @ ('1'..='8' | 'S' | 'M')) => self.jump_cockpit_screen(c),
             KeyCode::Char('t') => {
-                self.screen = ScreenId::Today;
+                self.screen = ScreenId::Inbox;
                 UpdateOutcome::handled(Vec::new())
             }
             KeyCode::Char('r') => {
@@ -6242,7 +6489,7 @@ impl TuiApp {
             KeyCode::Esc | KeyCode::Char('q') => self.jump_cockpit_screen('1'),
             KeyCode::Char(c @ ('1'..='8' | 'S' | 'M')) => self.jump_cockpit_screen(c),
             KeyCode::Char('t') => {
-                self.screen = ScreenId::Today;
+                self.screen = ScreenId::Inbox;
                 UpdateOutcome::handled(Vec::new())
             }
             KeyCode::Tab => {
@@ -6668,6 +6915,7 @@ pub fn seeded_app() -> TuiApp {
         },
         tasks: Vec::new(),
         decisions: vec![DecisionSummaryView {
+            can_resolve: None,
             id: dec_seeded.id.clone(),
             kind: DecisionKind::Gate,
             node: dec_seeded.node.clone(),
@@ -6694,6 +6942,8 @@ pub fn seeded_app() -> TuiApp {
         delivery: Vec::new(),
         pull_request: None,
         receipt: None,
+        failures: Vec::new(),
+        corrects: None,
         worker_recovery: None,
         work_item_fingerprint: None,
     };
@@ -6731,6 +6981,8 @@ pub fn seeded_app() -> TuiApp {
         delivery: Vec::new(),
         pull_request: None,
         receipt: None,
+        failures: Vec::new(),
+        corrects: None,
         worker_recovery: None,
         work_item_fingerprint: None,
     };
@@ -6757,6 +7009,8 @@ pub fn seeded_app() -> TuiApp {
         delivery: Vec::new(),
         pull_request: None,
         receipt: None,
+        failures: Vec::new(),
+        corrects: None,
         worker_recovery: None,
         work_item_fingerprint: None,
     };
@@ -6811,7 +7065,7 @@ pub fn seeded_app() -> TuiApp {
         vec!["approve".to_string(), "adjust".to_string()],
     );
 
-    let mut app = TuiApp::new();
+    let mut app = TuiApp::with_initial_view(InitialView::Runs);
     app.bootstrapped = true;
     app.connected_role = Some(Role::Admin);
     app.connection.last_revision = 4;

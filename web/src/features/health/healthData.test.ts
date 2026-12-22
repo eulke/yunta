@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 import type { RunView } from "../../protocol/generated";
-import { buildHealthData, computeCleanDeliveryPct, decodeUlidTimestampMs } from "./healthData";
+import {
+  buildHealthData,
+  comparePeriods,
+  computeCleanDeliveryPct,
+  decodeUlidTimestampMs,
+} from "./healthData";
 
 const CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
@@ -275,5 +280,57 @@ describe("buildHealthData arithmetic invariants", () => {
     expect(data.outcomes.finished).toBe(2);
     expect(data.outcomes.delivered).toBe(2);
     expect(computeCleanDeliveryPct(data)).toBe(100);
+  });
+});
+
+describe("Health periods", () => {
+  const sample = (start: number, ms: number, cents: number) => ({
+    window: { since_ms: start, until_ms: start + 100 },
+    flow: {
+      total_runs: 8,
+      finished_runs: 4,
+      delivered_runs: 3,
+      running_runs: 2,
+      waiting_runs: 2,
+      median_duration_ms: ms,
+    },
+    economics: {
+      estimated_cost_cents: cents,
+      total_weighted_tokens: 400,
+      total_cache_read_tokens: 100,
+      avg_weighted_tokens_per_run: 50,
+      cost_basis: "weighted_tokens" as const,
+    },
+  });
+  it("separates duration, completion rate and cost per run across adjacent periods", () => {
+    const result = comparePeriods(sample(100, 4000, 2400), sample(0, 8000, 1600), 0, 100);
+    expect(result?.find((row) => row.name === "Median duration")).toMatchObject({
+      change: "−50%",
+      direction: "better",
+    });
+    expect(result?.find((row) => row.name === "Cost per run")).toMatchObject({
+      change: "+50%",
+      direction: "worse",
+      current: "$3.00",
+    });
+    expect(result?.find((row) => row.name === "Delivery rate")?.current).toContain("3/4");
+  });
+  it("does not compare overlapping, shortened or unknown windows, hidden costs or missing finishes", () => {
+    const current = sample(100, 4000, 2400);
+    for (const prev of [
+      sample(50, 4000, 2000),
+      { ...sample(0, 4000, 2000), window: { since_ms: 23, until_ms: 100 } },
+      {},
+    ]) {
+      expect(comparePeriods(current, prev, 0, 100)).toBeNull();
+    }
+    const sparse = {
+      ...current,
+      flow: { ...current.flow, finished_runs: 0, delivered_runs: 0 },
+      economics: null,
+    };
+    expect(comparePeriods(sparse, sample(0, 4000, 1600), 0, 100)?.map((row) => row.name)).toEqual([
+      "Runs",
+    ]);
   });
 });

@@ -304,8 +304,8 @@ nodes:
         })
         .await;
 
-        // Open RunMap (`Enter`).
-        let open_step = app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
+        assert_eq!(app.screen, ScreenId::Inbox);
+        let open_step = app.handle_key(KeyEvent::plain(KeyCode::Char('m')), false);
         performer.dispatch_all(open_step.effects, &news_tx);
         drain_news_until(&mut app, &performer, &news_tx, &mut news_rx, |a| {
             a.screen == ScreenId::RunMap && a.active_run.as_ref().is_some_and(|r| r.id == run_id)
@@ -367,8 +367,21 @@ nodes:
         .await;
         assert!(app.last_error.is_none());
 
-        // 3. Press `x` (StopRun) -> transitions persisted RunStatus to Stopped.
-        let stop_step = app.handle_key(KeyEvent::plain(KeyCode::Char('x')), false);
+        let confirm_after_cancel = |app: &mut TuiApp, key: char| {
+            let key = KeyEvent::plain(KeyCode::Char(key));
+            assert!(app.handle_key(key, false).effects.is_empty());
+            assert!(app.lifecycle_confirm.is_some());
+            assert!(app
+                .handle_key(KeyEvent::plain(KeyCode::Esc), false)
+                .effects
+                .is_empty());
+            assert!(app.lifecycle_confirm.is_none());
+            assert!(app.handle_key(key, false).effects.is_empty());
+            let action = app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
+            assert_eq!(action.effects.len(), 1);
+            action
+        };
+        let stop_step = confirm_after_cancel(&mut app, 'x');
         performer.dispatch_all(stop_step.effects, &news_tx);
         drain_news_until(&mut app, &performer, &news_tx, &mut news_rx, |a| {
             a.last_error.is_some()
@@ -383,8 +396,7 @@ nodes:
             app.last_error
         );
 
-        // 4. Press `u` (ResumeRun) -> resumes stopped run cleanly without error.
-        let resume_step = app.handle_key(KeyEvent::plain(KeyCode::Char('u')), false);
+        let resume_step = confirm_after_cancel(&mut app, 'u');
         performer.dispatch_all(resume_step.effects, &news_tx);
         drain_news_until(&mut app, &performer, &news_tx, &mut news_rx, |a| {
             a.last_error.is_some()

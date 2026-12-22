@@ -388,6 +388,7 @@ function readPage(file) {
     if (!id || ids.has(id)) throw new Error(`${file}: ambiguous heading #${id}`);
     ids.add(id);
     heading.id = id;
+    heading.tabIndex = -1;
     if (heading.matches("h2, h3")) {
       const anchor = document.createElement("a");
       anchor.className = "heading-anchor";
@@ -556,6 +557,28 @@ const orderedPages = [
   ...groups.flatMap((group) => group.links),
 ];
 
+const practiceTasks = [
+  {
+    id: "practice-in-a-new-folder",
+    label: "Practice locally",
+    aliases: ["practice", "first run", "setup", "getting started"],
+  },
+  {
+    id: "recover-from-a-failed-command",
+    label: "Recover a failed check",
+    aliases: ["retry", "recovery", "failed run", "exit 7"],
+  },
+  {
+    id: "verify-the-receipt",
+    label: "Verify a receipt",
+    aliases: ["receipt", "verify receipt", "verification"],
+  },
+];
+const practicePage = files.find((file) =>
+  practiceTasks.every(({ id }) => pages.get(file).ids.has(id)),
+);
+if (!practicePage) throw new Error("Missing practice, recovery or verification heading");
+
 function sidebar(current, prefix) {
   function item({ file, label }) {
     const active = current === file ? ' aria-current="page"' : "";
@@ -563,6 +586,9 @@ function sidebar(current, prefix) {
   }
   return [
     `<p class="nav-group">Start</p>${item({ file: home, label: "Overview" })}`,
+    ...practiceTasks.map(
+      ({ id, label }) => `<a href="${prefix}${route(practicePage)}#${id}">${escapeHtml(label)}</a>`,
+    ),
     ...groups.map(
       (group) =>
         `<p class="nav-group">${escapeHtml(group.heading)}</p>${group.links.map(item).join("")}`,
@@ -607,6 +633,10 @@ for (const file of files) {
         .join("")
         .trim();
       section = { title, group, heading: cleanHeading, link: `${url}#${el.id}`, text: "" };
+      if (file === practicePage) {
+        const task = practiceTasks.find(({ id }) => id === el.id);
+        if (task) section.aliases = [task.label.toLowerCase(), ...task.aliases];
+      }
       sections.push(section);
       if (el.matches("h2")) {
         toc.push(`<a class="toc-h2" href="#${el.id}">${escapeHtml(cleanHeading)}</a>`);
@@ -666,7 +696,7 @@ for (const file of files) {
       <svg class="search-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
       <input type="search" placeholder="Search manual…" aria-label="Search the manual" aria-controls="results" autocomplete="off">
       <kbd class="search-kbd" aria-hidden="true">/</kbd>
-      <div id="results" hidden></div>
+      <div id="results" aria-live="polite" hidden></div>
     </div>
     <div class="header-actions">
       <button id="theme-toggle" type="button" aria-label="Switch color theme" title="Theme: auto">

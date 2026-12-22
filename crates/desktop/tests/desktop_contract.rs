@@ -511,6 +511,7 @@ async fn target_transport_streams_live_unix_push_and_epoch_fences_daemon_switche
                                     run_id: run_id.clone(),
                                     revision: 1,
                                     decisions: vec![DecisionSummaryView {
+                                        can_resolve: None,
                                         id: dec_id.clone(),
                                         node: NodePath::parse("plan-gate").unwrap(),
                                         kind: yunta_domain::event::DecisionKind::Gate,
@@ -902,7 +903,7 @@ async fn gpui_plan_review_canvas_and_all_six_factory_views_render_and_enforce_co
 
     // 4. Verify NoopNotificationService succeeds cleanly without side effects.
     assert!(yunta_desktop::NoopNotificationService
-        .notify_decision_waiting("69G5FAV", "plan-gate", "Approve?")
+        .notify_case(&yunta_desktop::inbox::InboxTarget::Run(run_id.clone()))
         .is_ok());
 }
 
@@ -1050,6 +1051,8 @@ async fn audit_regressions_questions_menu_readonly_guard_live_staleness_and_inpu
             }],
         }),
     };
+    live_store.connection_state = yunta_desktop::workspace::ConnectionState::Connected;
+    live_store.connected_role = Some(yunta_protocol::methods::Role::Approver);
     live_store.apply_decision_loaded(q_view);
     assert_eq!(
         live_store.preferred_arm_option(&dec_q, false),
@@ -1107,6 +1110,7 @@ async fn audit_regressions_questions_menu_readonly_guard_live_staleness_and_inpu
         run_id: run_id.clone(),
         revision: 2,
         decisions: vec![DecisionSummaryView {
+            can_resolve: None,
             id: dec_q.clone(),
             node: NodePath::parse("clarify").unwrap(),
             kind: DecisionKind::Questions,
@@ -8039,4 +8043,381 @@ fn providers_view_renders_gateway_metadata_and_gateway_unavailable_preflight(
             |i| matches!(&i.kind, PreflightIssueKind::GatewayUnavailable { gateway, .. } if gateway == "corp")
         )));
     });
+}
+
+/// A repeat snapshot, changing access and a planned stop leave the count tied to actions.
+/// Reached by: `crates/protocol/src/methods.rs`, `crates/protocol/src/views.rs`
+#[test]
+fn inbox_counts_actionable_cases_and_orders_real_deadlines() {
+    use yunta_domain::event::{RunStatus, StopReason};
+    use yunta_domain::id::{DecisionId, RunId, Timestamp};
+    use yunta_protocol::methods::Role;
+    let live = DaemonOption {
+        id: "local:test".into(),
+        label: "local".into(),
+        is_remote: false,
+        is_preview: false,
+    };
+    let mut store = DesktopStore::new(live.clone(), vec![live], Default::default(), None);
+    store.connected_role = Some(Role::Approver);
+    store.connection_state = yunta_desktop::workspace::ConnectionState::Connected;
+    let mut waiting = make_test_run(RunId::example(), RunStatus::Waiting, "review");
+    let mut second = waiting.decisions[0].clone();
+    second.id = DecisionId::parse("01ARZ3NDEKTSV4RRFFQ69G5FDY").unwrap();
+    second.expires_at = Some(Timestamp(4567));
+    waiting.decisions.push(second.clone());
+    let mut stopped = make_test_run(
+        RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FBW").unwrap(),
+        RunStatus::Stopped,
+        "check",
+    );
+    stopped.decisions.clear();
+    stopped.stop_reason = Some(StopReason::Person);
+    store.apply_runs_snapshot(vec![waiting.clone(), stopped.clone()]);
+    assert_eq!(store.pending_decision_count(), 2);
+    assert_eq!(store.all_open_decisions()[0].1.id, second.id);
+    stopped.stop_reason = Some(StopReason::Authentication);
+    store.apply_run_update(stopped.clone());
+    store.apply_run_update(stopped.clone());
+    assert_eq!(store.pending_decision_count(), 3);
+    store.connected_role = Some(Role::Runner);
+    assert_eq!(store.pending_decision_count(), 1);
+    store.connected_role = Some(Role::Viewer);
+    assert_eq!(store.pending_decision_count(), 0);
+    assert_eq!(store.all_open_decisions().len(), 2);
+    store.connected_role = Some(Role::Approver);
+    stopped.status = RunStatus::Running;
+    stopped.stop_reason = None;
+    store.apply_run_update(stopped);
+    assert_eq!(store.pending_decision_count(), 2);
+    second.can_resolve = Some(false);
+    waiting.decisions = vec![second.clone()];
+    waiting.revision += 1;
+    store.apply_run_update(waiting);
+    assert_eq!(store.pending_decision_count(), 0);
+    assert_eq!(store.all_open_decisions().len(), 1);
+    assert!(!store.can_answer_decision(&second.id));
+    assert!(store
+        .can_arm_confirmation(&second.id, &OptionId::parse("accept").unwrap())
+        .is_err());
+}
+
+/// A private note and a last-known badge survive a disconnect. A confirmation does not.
+#[test]
+fn inbox_interruption_keeps_private_text_and_blocks_stale_confirmation() {
+    use yunta_desktop::workspace::ConnectionState;
+    use yunta_protocol::methods::Role;
+    let option = DaemonOption {
+        id: "preview".into(),
+        label: "preview".into(),
+        is_remote: false,
+        is_preview: true,
+    };
+    let mut store = DesktopStore::new(option.clone(), vec![option], Default::default(), None);
+    let (run, decision) = store.all_open_decisions().remove(0);
+    let approve = OptionId::parse("approve").unwrap();
+    store.open_decision_tab(&run, &decision.id);
+    store.set_note_draft("line".into(), "private".into());
+    store.connection_state = ConnectionState::Disconnected("offline".into());
+    assert_eq!(store.pending_decision_count(), 1);
+    assert!(store.can_arm_confirmation(&decision.id, &approve).is_err());
+    store.connection_state = ConnectionState::Connected;
+    store.connected_role = Some(Role::Runner);
+    assert!(store.can_arm_confirmation(&decision.id, &approve).is_err());
+    store.connected_role = Some(Role::Approver);
+    let mut update = store.active_run().unwrap().clone();
+    store.mark_place_opened_for_decision(&run, &decision.id, "summary");
+    update.decisions[0].note_count += 1;
+    update.revision += 1;
+    store.apply_run_update(update);
+    assert!(store
+        .opened_places_for_decision(&run, &decision.id)
+        .is_empty());
+    assert_eq!(
+        store.active_session().unwrap().note_drafts["line"],
+        "private"
+    );
+}
+
+#[test]
+fn receipt_verification_cannot_move_to_another_delivery() {
+    use yunta_desktop::inbox::{Inbox, ReceiptCheck};
+    use yunta_domain::event::RunStatus;
+    use yunta_domain::id::{Digest, RunId};
+    use yunta_protocol::views::VerifyReport;
+    let mut run = make_test_run(RunId::example(), RunStatus::Finished, "check");
+    let original = Digest::of_bytes(b"one");
+    let next = Digest::of_bytes(b"two");
+    run.receipt = Some(original.clone());
+    let mut inbox = Inbox::default();
+    let report = VerifyReport {
+        run_id: run.id.clone(),
+        ok: true,
+        receipt_digest: Some(original.clone()),
+        reasons: vec![],
+        receipt: None,
+    };
+    inbox.begin_check(run.id.clone(), original.clone());
+    assert_eq!(inbox.check(&run), Some(&ReceiptCheck::Checking));
+    inbox.finish_check(&run.id, &original, Ok(report.clone()));
+    assert_eq!(inbox.check(&run), Some(&ReceiptCheck::Verified));
+    run.receipt = Some(next.clone());
+    assert_eq!(inbox.check(&run), None);
+    inbox.begin_check(run.id.clone(), next.clone());
+    inbox.finish_check(&run.id, &original, Ok(report.clone()));
+    assert_eq!(inbox.check(&run), Some(&ReceiptCheck::Checking));
+    inbox.finish_check(&run.id, &next, Ok(report));
+    assert!(matches!(inbox.check(&run), Some(ReceiptCheck::Failed(_))));
+}
+
+#[gpui::test]
+fn inbox_keyboard_handoff_returns_to_selected_private_text(cx: &mut TestAppContext) {
+    use yunta_domain::id::DecisionId;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (store, connection) = cx.update(|cx| {
+        cx.bind_keys(build_keybindings());
+        let preview = DaemonOption {
+            id: "preview".into(),
+            label: "Preview".into(),
+            is_remote: false,
+            is_preview: true,
+        };
+        let store =
+            cx.new(|_| DesktopStore::new(preview.clone(), vec![preview], Default::default(), None));
+        let connection = cx.new(|cx| {
+            DaemonConnection::new(
+                Arc::new(StubTransport),
+                rt.handle().clone(),
+                store.clone(),
+                cx,
+            )
+        });
+        (store, connection)
+    });
+    let main = cx.add_window(|window, cx| {
+        let view = MainWindow::new(store.clone(), connection.clone(), window, cx);
+        window.focus(&gpui::Focusable::focus_handle(&view, cx), cx);
+        view
+    });
+    let mut ui = VisualTestContext::from_window(main.into(), cx);
+    ui.run_until_parked();
+    ui.simulate_keystrokes("d n");
+    ui.simulate_input("keep this");
+    ui.simulate_keystrokes("shift-left shift-left shift-left shift-left");
+    let added = DecisionId::parse("01ARZ3NDEKTSV4RRFFQ69G5FDY").unwrap();
+    store.update(&mut ui, |s, cx| {
+        let mut run = s.active_run().unwrap().clone();
+        let mut summary = run.decisions[0].clone();
+        let mut new = s.loaded_decisions[&summary.id].clone();
+        assert_eq!(
+            s.active_session()
+                .unwrap()
+                .note_drafts
+                .values()
+                .next()
+                .map(String::as_str),
+            Some("keep this")
+        );
+        summary.id = added.clone();
+        new.id = added.clone();
+        run.decisions.push(summary);
+        run.revision += 1;
+        s.apply_run_update(run);
+        s.apply_decision_loaded(new);
+        cx.notify();
+    });
+    ui.run_until_parked();
+    ui.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-i down enter"
+    } else {
+        "ctrl-i down enter"
+    });
+    ui.run_until_parked();
+    store.read_with(&ui,|s,_| {
+        assert!(matches!(&s.active_session().unwrap().active_tab().unwrap().kind,yunta_desktop::TabKind::PlanReview{decision_id,..} if *decision_id==added));
+        assert_eq!(s.pending_decision_count(),2);
+    });
+    ui.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-shift-i"
+    } else {
+        "ctrl-shift-i"
+    });
+    ui.run_until_parked();
+    ui.simulate_input("selection");
+    ui.run_until_parked();
+    store.read_with(&ui, |s, _| {
+        let notes = &s.active_session().unwrap().note_drafts;
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes.values().next().unwrap(), "keep selection");
+    });
+}
+
+/// Reached by: `crates/domain/src/graph.rs`, `crates/domain/src/edit.rs`
+#[test]
+fn native_studio_projects_option_labels_and_rejects_cyclic_links_before_editing() {
+    use yunta_desktop::views::canvas::build_workflow_graph;
+    use yunta_desktop::workspace::WorkflowEditorState;
+    use yunta_domain::edit::WorkflowEdit;
+    use yunta_protocol::views::{WorkflowPlace, WorkflowSourceView};
+    let source = "version: 1\nnodes:\n  first: {kind: command, script: echo}\n  review:\n    kind: gate\n    after: [first]\n    options:\n      - { id: accept, label: Accept }\n      - { id: repeat, label: Again, to: first, max: 2 }\n";
+    let mut ed = WorkflowEditorState::from_source_view(WorkflowSourceView {
+        name: "flow".into(),
+        place: WorkflowPlace::Project,
+        source: source.into(),
+        revision: "expected".into(),
+        inputs: vec![],
+        gates: Default::default(),
+    });
+    let graph = build_workflow_graph(&ed.draft_source);
+    assert!(graph.edges.iter().any(|edge| edge.from == "review"
+        && edge.to == "first"
+        && edge.label.as_deref() == Some("repeat")));
+    let error = ed
+        .apply_workflow_edit(&WorkflowEdit::Connect {
+            from: "review".into(),
+            to: "first".into(),
+        })
+        .unwrap_err();
+    assert!(error.contains("first") && error.contains("review"));
+    assert_eq!(ed.draft_source, source);
+    assert!(!ed.is_dirty());
+}
+
+#[gpui::test]
+fn native_studio_toggles_focus_by_keyboard_without_disturbing_draft_or_camera(
+    cx: &mut TestAppContext,
+) {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (store, connection) = cx.update(|cx| {
+        cx.bind_keys(build_keybindings());
+        let preview = DaemonOption {
+            id: "preview".into(),
+            label: "Preview".into(),
+            is_remote: false,
+            is_preview: true,
+        };
+        let store =
+            cx.new(|_| DesktopStore::new(preview.clone(), vec![preview], Default::default(), None));
+        let connection = cx.new(|cx| {
+            DaemonConnection::new(
+                Arc::new(StubTransport),
+                rt.handle().clone(),
+                store.clone(),
+                cx,
+            )
+        });
+        (store, connection)
+    });
+    let (name,before) = store.update(cx,|s,cx| {
+        let(name,editor)=s.workflow_editors.iter_mut().next().unwrap();
+        editor.set_draft_source("version: 1\nnodes:\n  check:\n    kind: command\n    script: echo\n  review:\n    kind: gate\n    after: [check]\n    options:\n      - { id: accept, label: Accept }\n      - { id: repeat, label: Repeat, to: check, max: 2 }\n".to_owned());
+        editor.undo_stack.clear();
+        let snapshot=(name.clone(),editor.clone());
+        s.open_workflow_tab(snapshot.0.clone());
+        cx.notify();
+        snapshot
+    });
+    let main = cx.add_window(|window, cx| {
+        let view = MainWindow::new(store.clone(), connection.clone(), window, cx);
+        window.focus(&gpui::Focusable::focus_handle(&view, cx), cx);
+        view
+    });
+    let mut ui = VisualTestContext::from_window(main.into(), cx);
+    ui.run_until_parked();
+    ui.simulate_keystrokes("right f");
+    ui.run_until_parked();
+    store.read_with(&ui, |s, _| {
+        let editor = &s.workflow_editors[&name];
+        assert!(editor.focus_connections);
+        assert!(editor.selected_node.is_some());
+        assert_eq!(editor.draft_source, before.draft_source);
+    });
+    ui.simulate_keystrokes("f");
+    ui.run_until_parked();
+    store.read_with(&ui, |s, _| {
+        let editor = &s.workflow_editors[&name];
+        assert!(!editor.focus_connections);
+        assert_eq!(
+            (editor.pan_x, editor.pan_y, editor.zoom),
+            (before.pan_x, before.pan_y, before.zoom)
+        );
+        assert_eq!(editor.draft_source, before.draft_source);
+        assert!(editor.undo_stack.is_empty());
+    });
+    ui.simulate_keystrokes("right 2");
+    ui.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-a"
+    } else {
+        "ctrl-a"
+    });
+    ui.simulate_input("Run again");
+    ui.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-enter"
+    } else {
+        "ctrl-enter"
+    });
+    ui.run_until_parked();
+    store.read_with(&ui, |s, _| {
+        let editor = &s.workflow_editors[&name];
+        assert!(editor.draft_source.contains("Run again"));
+        assert_eq!(editor.undo_stack.len(), 1);
+    });
+    ui.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-z"
+    } else {
+        "ctrl-z"
+    });
+    ui.run_until_parked();
+    store.read_with(&ui, |s, _| {
+        assert_eq!(s.workflow_editors[&name].draft_source, before.draft_source)
+    });
+}
+
+/// Reached by: `crates/domain/src/graph.rs`, `crates/domain/src/edit.rs`
+#[test]
+fn native_studio_preserves_properties_and_treats_an_option_as_one_edit() {
+    use yunta_desktop::views::canvas::build_workflow_graph;
+    use yunta_desktop::workspace::WorkflowEditorState;
+    use yunta_domain::edit::WorkflowEdit;
+    use yunta_protocol::views::{WorkflowPlace, WorkflowSourceView};
+    let source = "# keep this comment\nversion: 1\nnodes:\n  first: {kind: command, script: echo}\n  review:\n    kind: gate\n    after: [first]\n    options:\n      - { id: accept, label: Accept }\n      - { id: repeat, label: Again, to: first, max: 2 }\n";
+    let mut editor = WorkflowEditorState::from_source_view(WorkflowSourceView {
+        name: "flow".into(),
+        place: WorkflowPlace::Project,
+        source: source.into(),
+        revision: "expected".into(),
+        inputs: vec![],
+        gates: Default::default(),
+    });
+    let edit = WorkflowEdit::UpdateOption {
+        gate: "review".into(),
+        from: "repeat".into(),
+        id: "check".into(),
+        label: "Run again".into(),
+        to: Some("first".into()),
+        max: Some(3),
+        requires: None,
+        fits: None,
+    };
+    editor.apply_workflow_edit(&edit).unwrap();
+    let graph = build_workflow_graph(&editor.draft_source);
+    assert!(graph.nodes[0]
+        .properties
+        .contains(&("script".into(), Some("echo".into()))));
+    assert_eq!(graph.nodes[1].options[1].label, "Run again");
+    assert_eq!(graph.nodes[1].options[1].max, Some(3));
+    assert_eq!(graph.nodes[1].options[1].id, "check");
+    assert!(editor.draft_source.contains("# keep this comment"));
+    editor.undo();
+    assert_eq!(editor.draft_source, source);
+    editor.redo();
+    assert_eq!(graph, build_workflow_graph(&editor.draft_source));
 }

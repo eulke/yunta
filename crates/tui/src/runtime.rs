@@ -1099,13 +1099,13 @@ pub async fn execute_effect(transport: &dyn TuiTransport, effect: Effect) -> New
     }
 }
 
-/// Runs [`TuiApp`] full-screen in the terminal starting on `InitialView::Runs`.
+/// Runs [`TuiApp`] full-screen in the terminal starting on `InitialView::Inbox`.
 pub fn run_tui<T: TuiTransport + 'static>(
     transport: Arc<T>,
     runtime: tokio::runtime::Handle,
     color: ColorWhen,
 ) -> Result<TuiExit, TuiError> {
-    run_tui_with_initial_view(transport, runtime, color, InitialView::Runs)
+    run_tui_with_initial_view(transport, runtime, color, InitialView::Inbox)
 }
 
 /// Runs [`TuiApp`] full-screen in the terminal starting on `initial` (`Runs`, `Run`, or `Decide`).
@@ -1333,9 +1333,40 @@ fn handle_tty_event<T: TuiTransport + 'static>(
             };
             let outcome = app.handle_key(key, is_repeat);
             performer.dispatch_all(outcome.effects, news_tx);
-            if outcome.suspend {
-                suspend_and_recover(terminal, reader, app)?;
-                return Ok(None);
+            match outcome.foreground {
+                Some(crate::state::Foreground::Suspend) => {
+                    suspend_and_recover(terminal, reader, app)?;
+                    return Ok(None);
+                }
+                Some(crate::state::Foreground::EditNote) => {
+                    if let Some(review) = &mut app.plan_review {
+                        if let Some(draft) = &mut review.note_draft {
+                            let edited = terminal
+                                .backend_mut()
+                                .sink_mut()
+                                .with_released_terminal(Some(reader), || {
+                                    crate::editor::edit_note(draft.buffer.as_str())
+                                })?;
+                            let text = match edited {
+                                Ok(text) => text,
+                                Err((text, error)) => {
+                                    review.validation_error = Some(error);
+                                    text
+                                }
+                            };
+                            draft
+                                .buffer
+                                .set(text.trim_end_matches(['\r', '\n']).to_string());
+                            review.persist_active_draft_text();
+                        }
+                    }
+                    if let Ok(sz) = terminal.size() {
+                        app.on_resize(sz.width, sz.height);
+                    }
+                    terminal.clear()?;
+                    return Ok(None);
+                }
+                None => {}
             }
             let ran_editor = run_pending_editor(terminal, reader, app, performer, news_tx)?;
             if ran_editor {
@@ -2269,6 +2300,7 @@ mod tests {
                             run.revision = 4;
                             run.decisions = vec![
                                 DecisionSummaryView {
+                                    can_resolve: None,
                                     id: self.dec1.clone(),
                                     kind: DecisionKind::Gate,
                                     node: NodePath::parse("first").unwrap(),
@@ -2278,6 +2310,7 @@ mod tests {
                                     resolved_option: None,
                                 },
                                 DecisionSummaryView {
+                                    can_resolve: None,
                                     id: self.dec2.clone(),
                                     kind: DecisionKind::Gate,
                                     node: NodePath::parse("second").unwrap(),

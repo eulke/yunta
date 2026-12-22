@@ -10,7 +10,7 @@ use surco_cli::{LiveRegion, TerminalEnv};
 use surco_core::{Block, Document, RichText};
 use surco_tokens::Tone;
 use yunta_domain::document::{split_lines, Part, Passage, QuestionType};
-use yunta_domain::event::RunStatus;
+use yunta_domain::event::{DecisionKind, RunStatus};
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::Method;
 use yunta_protocol::views::{DecisionSummaryView, DecisionView, Page, PreflightReport, RunView};
@@ -36,6 +36,55 @@ const DEFAULT_LIVE_REGION_WIDTH: u16 = 80;
 enum FollowResult {
     Settled(Value),
     Interrupted,
+}
+
+pub(super) fn append_next_command(
+    ctx: &CommandCtx<'_>,
+    method: Method,
+    val: &Value,
+    out: &mut String,
+) {
+    let can = |m| {
+        ctx.transport
+            .connected_role()
+            .is_none_or(|role| role.can_invoke(m))
+    };
+    match method {
+        Method::RunStart
+        | Method::RunGet
+        | Method::RunResume
+        | Method::RunStop
+        | Method::DecisionResolve => {
+            let Ok(run) = serde_json::from_value::<RunView>(val.clone()) else {
+                return;
+            };
+            let id = run.id;
+            let open = run.decisions.iter().filter(|d| d.open).collect::<Vec<_>>();
+            if !open.is_empty() {
+                out.push_str("Inspect the waiting decision.\n");
+                for decision in &open {
+                    out.push_str(&format!("  yunta decide {id}"));
+                    if open.len() > 1 {
+                        out.push_str(&format!(" --decision {}", decision.id));
+                    }
+                    out.push('\n');
+                }
+            } else if run.receipt.is_some() && can(Method::RunVerify) {
+                out.push_str(&format!("Verify the run receipt with yunta verify {id}\n"));
+            } else if run.status == RunStatus::Running {
+                out.push_str(&format!(
+                    "Follow progress with yunta status {id} --follow\n"
+                ));
+            } else if run.status == RunStatus::Stopped {
+                out.push_str(&format!("Inspect the stop with yunta events {id}\n"));
+            }
+        }
+        Method::ProjectInit if val.get("dry_run").and_then(Value::as_bool) == Some(true) => {
+            out.push_str("Apply this setup with yunta init\n")
+        }
+        Method::ProjectInit => out.push_str("Choose a workflow with yunta list\n"),
+        _ => {}
+    }
 }
 
 pub(super) async fn handle_run(ctx: &CommandCtx<'_>, args: RunArgs) -> CliOutput {
@@ -70,7 +119,7 @@ pub(super) async fn handle_run(ctx: &CommandCtx<'_>, args: RunArgs) -> CliOutput
         .collect();
     let ask_always = matches!(args.ask, Some(AskArg::Always));
 
-    let req = json!({
+    let mut req = json!({
         "workflow": args.workflow,
         "request": args.request,
         "inputs": inputs,
@@ -117,6 +166,9 @@ pub(super) async fn handle_run(ctx: &CommandCtx<'_>, args: RunArgs) -> CliOutput
         }
     }
 
+    if let (Some(original), Some(request)) = (args.corrects, req.as_object_mut()) {
+        request.insert("corrects".into(), json!(original));
+    }
     let start_val = match ctx.invoke(Method::RunStart, req).await {
         Ok(v) => v,
         Err(err) => {
@@ -510,6 +562,20 @@ pub(super) async fn handle_resume(
 }
 
 pub(super) async fn handle_decide(ctx: &CommandCtx<'_>, args: DecideArgs) -> CliOutput {
+    if let Some((id, option)) = args.run.split_at_checked(26) {
+        if !option.is_empty()
+            && yunta_domain::id::RunId::parse(id).is_ok()
+            && yunta_domain::id::OptionId::parse(option).is_ok()
+        {
+            return ctx.render_usage_error(
+                "joined_decision_option",
+                &format!(
+                    "Separate the run ID and option with a space. Try yunta decide {id} {option}\n"
+                ),
+                2,
+            );
+        }
+    }
     // 1. Validate EVERY `--note` address/body and `--answers` file atomically BEFORE any mutation.
     let (note_pairs, _) = args.notes.as_chunks::<2>();
     let mut parsed_notes: Vec<(Part, Option<Passage>, String)> =
@@ -749,9 +815,9 @@ pub(super) async fn handle_decide(ctx: &CommandCtx<'_>, args: DecideArgs) -> Cli
             )
             .await;
         if interactive && output.exit_code == 0 {
-            output.stdout.insert_str(0, &format!(
-                "Decision {target_decision} recorded. Follow with yunta status {canonical_run} --follow.\n"
-            ));
+            output
+                .stdout
+                .insert_str(0, &format!("Decision {target_decision} recorded.\n"));
         }
         output
     } else if let Some(val) = last_decision_val {
@@ -774,17 +840,90 @@ pub(super) async fn handle_decide(ctx: &CommandCtx<'_>, args: DecideArgs) -> Cli
                 return CliOutput::ok(out);
             }
         }
-        ctx.format_output(Method::DecisionNote, &val, None)
+        describe_decision(ctx, Method::DecisionNote, val).await
     } else {
-        ctx.exec(
-            Method::DecisionGet,
-            json!({
-                "run_id": args.run,
-                "decision_id": target_decision,
-            }),
-        )
-        .await
+        match ctx
+            .invoke(
+                Method::DecisionGet,
+                json!({
+                    "run_id": args.run,
+                    "decision_id": target_decision,
+                }),
+            )
+            .await
+        {
+            Ok(val) => describe_decision(ctx, Method::DecisionGet, val).await,
+            Err(error) => ctx.render_error(&error),
+        }
     }
+}
+
+async fn describe_decision(ctx: &CommandCtx<'_>, method: Method, value: Value) -> CliOutput {
+    let mut out = ctx.format_output(method, &value, None);
+    if ctx.flags.json || ctx.flags.tsv || out.exit_code != 0 {
+        return out;
+    }
+    let Ok(decision) = serde_json::from_value::<DecisionView>(value) else {
+        return out;
+    };
+    let id = &decision.run;
+    let snapshot = ctx
+        .invoke(Method::RunGet, json!({"run_id": id}))
+        .await
+        .ok()
+        .and_then(|v| serde_json::from_value::<RunView>(v).ok());
+    let summary = snapshot
+        .as_ref()
+        .and_then(|run| run.decisions.iter().find(|d| d.id == decision.id));
+    let offered = |option: &str| {
+        decision
+            .menu
+            .iter()
+            .any(|item| item.offered && item.option.as_str() == option)
+    };
+    let may_answer = decision.open
+        && summary.is_some_and(|d| d.open && d.can_resolve != Some(false))
+        && ctx
+            .transport
+            .connected_role()
+            .is_none_or(|role| role.can_invoke(Method::DecisionResolve));
+    if decision.kind == DecisionKind::Failure {
+        if let Some(attempt) = snapshot
+            .as_ref()
+            .and_then(|run| run.failures.iter().rev().find(|f| f.node == decision.node))
+        {
+            let exit = attempt
+                .exit_code
+                .map_or_else(String::new, |code| format!(", exit {code}"));
+            out.stdout.push_str(&format!(
+                "Attempt {} failed in {} ({}{exit}).\n",
+                attempt.visit,
+                attempt.node,
+                attempt.kind.as_str()
+            ));
+        }
+        out.stdout
+            .push_str("Details unavailable. Inspect the step before choosing.\n");
+        if may_answer && offered("retry") {
+            out.stdout.push_str("Retry repeats the step on the same commit. To use a fix, commit it and start a new run.\n");
+        }
+        if may_answer && offered("stop") {
+            out.stdout
+                .push_str("Stop ends this attempt and keeps its history.\n");
+        }
+    }
+    if may_answer {
+        for entry in decision.menu.iter().filter(|entry| entry.offered) {
+            out.stdout.push_str(&format!(
+                "  yunta decide {id} {} --decision {}\n",
+                entry.option, decision.id
+            ));
+        }
+    } else {
+        out.stdout
+            .push_str(&format!("Inspect the run with yunta status {id}\n"));
+    }
+    out
 }
 
 fn validate_decide_batch_against_view(
@@ -1121,7 +1260,7 @@ pub(super) async fn handle_open(ctx: &CommandCtx<'_>, run: Option<&str>) -> CliO
                         segs.push("runs").push(id);
                     }
                     None => {
-                        segs.push("today");
+                        segs.push("inbox");
                     }
                 }
             }
@@ -1130,14 +1269,12 @@ pub(super) async fn handle_open(ctx: &CommandCtx<'_>, run: Option<&str>) -> CliO
             let base = candidate.trim_end_matches('/');
             match run {
                 Some(id) => format!("{base}/runs/{id}"),
-                None => format!("{base}/today"),
+                None => format!("{base}/inbox"),
             }
         };
         let proto = ProtocolError::refused(
             "remote_web_uses_oidc",
-            format!(
-                "remote servers use browser OIDC login instead of local one-time web tokens; open {target} directly"
-            ),
+            format!("Open {target} in your browser and sign in with OIDC."),
         );
         return ctx.render_error(&proto);
     }

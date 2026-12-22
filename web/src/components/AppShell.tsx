@@ -19,6 +19,9 @@ import {
 import { DropdownMenu } from "radix-ui";
 import { lazy, type ReactNode, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import yuntaLogo from "../brand/yunta.svg?no-inline";
+import { Interruption } from "../features/inbox/Interruption";
+import { inboxFor } from "../features/inbox/inbox";
+import { SetupReturn } from "../features/work/SetupReturn";
 import { parseProjectEntry, useActiveProject } from "../lib/project";
 import { useTheme } from "../lib/theme";
 import { isTypingOrDialogOpen } from "../lib/ui-helpers";
@@ -52,7 +55,7 @@ const LazyStartRunDialog = lazy(async () => {
 });
 
 const PRIMARY_NAV = [
-  { to: "/today", label: "Today", icon: Inbox },
+  { to: "/inbox", label: "Inbox", icon: Inbox },
   { to: "/work", label: "Work", icon: GitBranch },
   { to: "/editor", label: "Studio", icon: FileCode2 },
   { to: "/health", label: "Health", icon: Activity },
@@ -123,10 +126,8 @@ export function AppShell({ children }: { children: ReactNode }) {
     }
   }, [maintenanceReason, queryClient]);
 
-  const waitingDecisionCount = (activeRunsQuery.data?.items ?? []).reduce(
-    (sum, run) => sum + run.decisions.filter((d) => d.open).length,
-    0,
-  );
+  const { actionable } = inboxFor(activeRunsQuery.data?.items ?? [], initQuery.data?.role);
+  const waitingDecisionCount = actionable.length;
 
   useEffect(() => {
     if (notificationsEnabled && waitingDecisionCount > 0) {
@@ -208,7 +209,7 @@ export function AppShell({ children }: { children: ReactNode }) {
     <div className="min-h-dvh bg-surface-canvas text-ink-body flex flex-col">
       <header className="sticky top-0 z-30 h-[52px] shrink-0 border-b border-border-subtle bg-surface-base px-4 md:px-6 flex items-center justify-between gap-3">
         <div className="flex items-center gap-5 min-w-0">
-          <Link to="/today" className="shrink-0 hover:opacity-90">
+          <Link to="/inbox" className="shrink-0 hover:opacity-90">
             <img src={yuntaLogo} alt="Yunta" width="92" height="24" />
           </Link>
 
@@ -231,7 +232,7 @@ export function AppShell({ children }: { children: ReactNode }) {
                     }`}
                   >
                     <span>{item.label}</span>
-                    {item.to === "/today" && waitingDecisionCount > 0 ? (
+                    {item.to === "/inbox" && waitingDecisionCount > 0 ? (
                       <span className="font-mono text-caption text-tone-warning-fg tabular-nums">
                         {waitingDecisionCount}
                       </span>
@@ -243,7 +244,12 @@ export function AppShell({ children }: { children: ReactNode }) {
           ) : null}
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex min-w-0 items-center gap-1 sm:gap-2">
+          <Interruption
+            key={`${initQuery.data?.actor_id}:${activeProject}`}
+            cases={actionable}
+            live={workspaceReady && connectionState === "connected" && !activeRunsQuery.isError}
+          />
           {registeredProjects.length > 0 || activeProject ? (
             <select
               aria-label="Active project"
@@ -282,7 +288,7 @@ export function AppShell({ children }: { children: ReactNode }) {
           >
             <Search className="h-3.5 w-3.5" />
             <span className="hidden sm:inline">Jump to…</span>
-            <kbd className="font-mono text-caption text-ink-muted">⌘K</kbd>
+            <kbd className="hidden sm:inline font-mono text-caption text-ink-muted">⌘K</kbd>
           </button>
 
           <span
@@ -388,9 +394,16 @@ export function AppShell({ children }: { children: ReactNode }) {
         </div>
       ) : null}
 
+      {initQuery.data?.actor_id && !isReadOnly ? (
+        <SetupReturn
+          key={JSON.stringify([initQuery.data.actor_id, activeProject])}
+          actor={initQuery.data.actor_id}
+          project={activeProject ?? null}
+        />
+      ) : null}
       <div className={`flex-1 min-w-0 ${isFocusRoute ? "" : "pb-16 md:pb-8"}`}>{children}</div>
 
-      {/* Mobile bottom navigation (< 768px): Today · Work · Health · Knowledge · More */}
+      {/* Mobile bottom navigation (< 768px): Inbox · Work · Health · Knowledge · More */}
       {!isFocusRoute ? (
         <nav
           aria-label="Mobile navigation"
@@ -411,7 +424,10 @@ export function AppShell({ children }: { children: ReactNode }) {
                 }`}
               >
                 <Icon className="h-4 w-4" />
-                <span>{item.label}</span>
+                <span>
+                  {item.label}
+                  {item.to === "/inbox" && waitingDecisionCount ? ` · ${waitingDecisionCount}` : ""}
+                </span>
               </Link>
             );
           })}

@@ -1,6 +1,15 @@
 import { useMemo, useSyncExternalStore } from "react";
 
+export interface ReviewAnchor {
+  place: string;
+  lines: string;
+  part: string;
+  revision: number;
+  selection?: { start: number; end: number; direction: "backward" | "forward" | "none" };
+}
+
 export interface DecisionDraftState {
+  anchor?: ReviewAnchor | undefined;
   noteDrafts: Record<string, string>;
   questionAnswers: Record<string, unknown>;
   answerText: string;
@@ -43,6 +52,14 @@ class DecisionDraftStore {
       if (raw) {
         const parsed = JSON.parse(raw) as Partial<DecisionDraftState>;
         const hydrated: DecisionDraftState = {
+          anchor:
+            parsed.anchor &&
+            typeof parsed.anchor.place === "string" &&
+            typeof parsed.anchor.lines === "string" &&
+            typeof parsed.anchor.part === "string" &&
+            Number.isSafeInteger(parsed.anchor.revision)
+              ? parsed.anchor
+              : undefined,
           noteDrafts: parsed.noteDrafts ?? {},
           questionAnswers: parsed.questionAnswers ?? {},
           answerText: typeof parsed.answerText === "string" ? parsed.answerText : "",
@@ -67,7 +84,7 @@ class DecisionDraftStore {
     this.emit();
   }
 
-  setNoteDraft(key: string, composerKey: string, text: string): void {
+  setNoteDraft(key: string, composerKey: string, text: string, anchor?: ReviewAnchor): void {
     const cur = this.get(key);
     const nextNotes = { ...cur.noteDrafts };
     if (text.length === 0) {
@@ -75,7 +92,29 @@ class DecisionDraftStore {
     } else {
       nextNotes[composerKey] = text;
     }
-    this.write(key, { ...cur, noteDrafts: nextNotes });
+    const previous = cur.anchor;
+    const nextAnchor =
+      text.length === 0
+        ? previous?.part === composerKey
+          ? undefined
+          : previous
+        : anchor && previous?.part === composerKey && previous.lines === anchor.lines
+          ? { ...anchor, revision: previous.revision }
+          : (anchor ?? previous);
+    this.write(key, { ...cur, noteDrafts: nextNotes, anchor: nextAnchor });
+  }
+
+  rememberSelection(key: string, selection: NonNullable<ReviewAnchor["selection"]>) {
+    const cur = this.get(key);
+    if (!cur.anchor) return;
+    const prior = cur.anchor.selection;
+    if (
+      prior?.start === selection.start &&
+      prior.end === selection.end &&
+      prior.direction === selection.direction
+    )
+      return;
+    this.write(key, { ...cur, anchor: { ...cur.anchor, selection } });
   }
 
   setQuestionAnswer(key: string, questionId: string, value: unknown): void {
@@ -108,6 +147,15 @@ class DecisionDraftStore {
     });
   }
 
+  resolve(key: string): void {
+    const { anchor, noteDrafts } = this.get(key);
+    if (Object.keys(noteDrafts).length === 0) {
+      this.clear(key);
+      return;
+    }
+    this.write(key, { ...EMPTY_DRAFT, anchor, noteDrafts });
+  }
+
   clear(key: string): void {
     this.cache.delete(key);
     try {
@@ -138,13 +186,15 @@ export function useDecisionDraft(actorId: string | undefined, runId: string, dec
   );
   const actions = useMemo(
     () => ({
-      setNoteDraft: (composerKey: string, text: string) =>
-        decisionDraftStore.setNoteDraft(key, composerKey, text),
+      setNoteDraft: (composerKey: string, text: string, anchor?: ReviewAnchor) =>
+        decisionDraftStore.setNoteDraft(key, composerKey, text, anchor),
+      rememberSelection: (selection: NonNullable<ReviewAnchor["selection"]>) =>
+        decisionDraftStore.rememberSelection(key, selection),
       setQuestionAnswer: (questionId: string, value: unknown) =>
         decisionDraftStore.setQuestionAnswer(key, questionId, value),
       setAnswerText: (text: string) => decisionDraftStore.setAnswerText(key, text),
       markPlaceOpened: (placeId: string) => decisionDraftStore.markPlaceOpened(key, placeId),
-      clear: () => decisionDraftStore.clear(key),
+      resolve: () => decisionDraftStore.resolve(key),
     }),
     [key],
   );

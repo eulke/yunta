@@ -37,10 +37,10 @@ use tokio::net::TcpListener;
 use tokio::sync::{watch, Mutex};
 use tokio::task::JoinHandle;
 use yunta_client::bridge::{
-    build_decision_link, compute_hmac_sha256_hex, execute_bridge_command, http_status_for_error,
-    parse_bridge_command, parse_bridge_command_args_with_run, primary_decision_anchor,
-    resolve_open_decision, run_event_poller, verify_prefixed_hmac_sha256, BridgeCommand,
-    MAX_BRIDGE_WEBHOOK_BODY_BYTES,
+    build_decision_link, build_run_link, compute_hmac_sha256_hex, execute_bridge_command,
+    http_status_for_error, parse_bridge_command, parse_bridge_command_args_with_run,
+    primary_decision_anchor, resolve_open_decision, run_event_poller, verify_prefixed_hmac_sha256,
+    BridgeCommand, MAX_BRIDGE_WEBHOOK_BODY_BYTES,
 };
 use yunta_client::http::HttpClient;
 use yunta_domain::document::Receipt;
@@ -822,6 +822,24 @@ struct PreparedSlackPost {
     has_slack_correlation: bool,
 }
 
+fn append_run_link(
+    plain: &mut String,
+    blocks: &mut Vec<Block<'static>>,
+    public_url: Option<&str>,
+    run_id: &RunId,
+    receipt: bool,
+) {
+    if let Some(link) = public_url.and_then(|base| build_run_link(base, run_id, receipt).ok()) {
+        let label = if receipt {
+            "Verify receipt"
+        } else {
+            "Open run"
+        };
+        *plain = format!("{label} {link}\n{plain}");
+        blocks.push(markdown_section_block(format!("<{link}|{label}>")));
+    }
+}
+
 async fn prepare_slack_public_event(
     client: &HttpClient,
     ev: &PublicEventRecord,
@@ -921,6 +939,9 @@ async fn prepare_slack_public_event(
                     },
                 )
                 .await?;
+            if !dec.open || dec.run != ev.run_id || dec.id != dec_id {
+                return Ok(None);
+            }
             let (anchor_place, anchor_lines) = primary_decision_anchor(&dec);
             let review_link = match public_url {
                 Some(base) if !base.trim().is_empty() => build_decision_link(
@@ -933,7 +954,30 @@ async fn prepare_slack_public_event(
                 .ok(),
                 _ => None,
             };
-            let card = build_decision_card(&dec, review_link.as_deref());
+            let mut card = build_decision_card(&dec, review_link.as_deref());
+            if dec.kind == yunta_domain::event::DecisionKind::Failure {
+                let run: RunView = client
+                    .call(
+                        "run.get",
+                        &RunIdParams {
+                            run_id: ev.run_id.clone(),
+                        },
+                    )
+                    .await?;
+                if !run.decisions.iter().any(|d| d.id == dec.id && d.open) {
+                    return Ok(None);
+                }
+                let detail = yunta_render::views::failure_summary(&run, Some(&dec.node))
+                    .unwrap_or_else(|| {
+                        "Diagnostic unavailable. Inspect this step in Yunta.".into()
+                    });
+                let headline = format!("Step failed · {detail}");
+                card.plain_fallback = format!("{headline}\n{}", card.plain_fallback);
+                card.blocks.insert(0, markdown_section_block(headline));
+            }
+            if let Some(link) = &review_link {
+                card.plain_fallback = format!("Review in Yunta {link}\n{}", card.plain_fallback);
+            }
             Ok(Some(PreparedSlackPost {
                 channel,
                 thread_ts,
@@ -942,8 +986,56 @@ async fn prepare_slack_public_event(
                 has_slack_correlation,
             }))
         }
+        "decision_resolved" => {
+            let Some(decision) = ev
+                .payload
+                .get("decision")
+                .or_else(|| ev.payload.get("decision_id"))
+                .and_then(Value::as_str)
+                .and_then(|id| DecisionId::parse(id).ok())
+            else {
+                return Ok(None);
+            };
+            let run: RunView = client
+                .call(
+                    "run.get",
+                    &RunIdParams {
+                        run_id: ev.run_id.clone(),
+                    },
+                )
+                .await?;
+            let Some(resolved) = run.decisions.iter().find(|d| d.id == decision && !d.open) else {
+                return Ok(None);
+            };
+            let Some(option) = resolved.resolved_option.as_ref() else {
+                return Ok(None);
+            };
+            let headline = format!(
+                "Decision recorded · {} · {}. Run {} is {}. Check the receipt for verification.",
+                resolved.node,
+                option,
+                run.id,
+                yunta_render::views::run_status_label(run.status)
+            );
+            let mut blocks = vec![markdown_section_block(headline.clone())];
+            let mut plain = headline;
+            append_run_link(
+                &mut plain,
+                &mut blocks,
+                public_url,
+                &run.id,
+                run.receipt.is_some(),
+            );
+            Ok(Some(PreparedSlackPost {
+                channel,
+                thread_ts,
+                plain,
+                blocks,
+                has_slack_correlation,
+            }))
+        }
         "run_finished" | "run_stopped" | "run_closed" => {
-            let (plain, blocks) = if ev.kind == "run_finished" {
+            let (mut plain, mut blocks) = if ev.kind == "run_finished" {
                 match client
                     .call::<_, Receipt>(
                         "run.receipt",
@@ -975,8 +1067,21 @@ async fn prepare_slack_public_event(
                         },
                     )
                     .await?;
-                build_run_status_blocks(&run)
+                let (mut text, mut sections) = build_run_status_blocks(&run);
+                if run.status == RunStatus::Stopped {
+                    let action="Run stopped. Inspect the cause before resuming. To test a new commit, prepare a correction.";
+                    text = format!("{action}\n{text}");
+                    sections.insert(0, markdown_section_block(action));
+                }
+                (text, sections)
             };
+            append_run_link(
+                &mut plain,
+                &mut blocks,
+                public_url,
+                &ev.run_id,
+                ev.kind == "run_finished",
+            );
             Ok(Some(PreparedSlackPost {
                 channel,
                 thread_ts,
@@ -3261,7 +3366,15 @@ async fn handle_slack_view_submission(
         .await;
     match res {
         Ok(_) => (StatusCode::OK, Json(json!({ "response_action": "clear" }))).into_response(),
-        Err(err) => view_submission_error_response(err.to_string()),
+        Err(err) => {
+            let remedy = match err.code {
+                ErrorCode::Forbidden => "An eligible project approver must sign this decision.",
+                ErrorCode::Conflict => "Open the latest decision before confirming again.",
+                ErrorCode::Unavailable => "Check the run in Yunta before trying again.",
+                _ => "Inspect the decision in Yunta.",
+            };
+            view_submission_error_response(format!("{err} {remedy}"))
+        }
     }
 }
 
@@ -3432,6 +3545,8 @@ mod tests {
                 delivery: Vec::new(),
                 pull_request: None,
                 receipt: None,
+                failures: Vec::new(),
+                corrects: None,
                 worker_recovery: None,
                 work_item_fingerprint: Some("slack:C-REC:1700000000.000100".into()),
                 project: None,
@@ -3600,6 +3715,8 @@ mod tests {
                 delivery: Vec::new(),
                 pull_request: None,
                 receipt: None,
+                failures: Vec::new(),
+                corrects: None,
                 worker_recovery: None,
                 work_item_fingerprint: Some(fp.into()),
                 project: None,
@@ -4293,6 +4410,8 @@ mod tests {
                 delivery: Vec::new(),
                 pull_request: None,
                 receipt: None,
+                failures: Vec::new(),
+                corrects: None,
                 worker_recovery: None,
                 work_item_fingerprint: Some(fp.into()),
                 project: None,
@@ -4598,6 +4717,8 @@ mod tests {
                 delivery: Vec::new(),
                 pull_request: None,
                 receipt: None,
+                failures: Vec::new(),
+                corrects: None,
                 worker_recovery: None,
                 work_item_fingerprint: Some(fp.into()),
                 project: None,
@@ -5858,6 +5979,8 @@ mod tests {
                 delivery: Vec::new(),
                 pull_request: None,
                 receipt: None,
+                failures: Vec::new(),
+                corrects: None,
                 worker_recovery: None,
                 work_item_fingerprint: fp.map(ToString::to_string),
                 project: None,
@@ -6110,6 +6233,8 @@ mod tests {
                 delivery: Vec::new(),
                 pull_request: None,
                 receipt: None,
+                failures: Vec::new(),
+                corrects: None,
                 worker_recovery: None,
                 work_item_fingerprint: fp.map(ToString::to_string),
                 project: None,
@@ -6117,12 +6242,22 @@ mod tests {
             .unwrap()
         };
         let run_a_json = make_run_json(&slack_run_a, Some("slack:C-DEFAULT:1700000000.000100"));
-        let run_b_json = make_run_json(&jira_run_b, Some("jira:acme:PAY-55"));
+        let mut run_b_json = make_run_json(&jira_run_b, Some("jira:acme:PAY-55"));
         let a_str = slack_run_a.to_string();
         let b_str = jira_run_b.to_string();
         let mut dec_view = yunta_render::stories::sample_plan_review_decision();
         dec_view.id = dec_id.clone();
         dec_view.run = jira_run_b.clone();
+        dec_view.kind = yunta_domain::event::DecisionKind::Failure;
+        let earlier = DecisionId::parse("01ARZ3NDEKTSV4RRFFQ69G5FG5").unwrap();
+        run_b_json["failures"] = json!([
+            {"node":dec_view.node,"visit":2,"at":1234,"kind":"command","exit_code":7},
+            {"node":"other","visit":1,"at":1235,"kind":"command","exit_code":42}
+        ]);
+        run_b_json["decisions"] = json!([
+            {"id":earlier,"kind":"gate","node":"plan","open":false,"note_count":0,"resolved_option":"approve"},
+            {"id":dec_id,"kind":"failure","node":dec_view.node,"open":true,"note_count":0}
+        ]);
         let dec_json = serde_json::to_value(&dec_view).unwrap();
 
         let list_entered = Arc::new(tokio::sync::Notify::new());
@@ -6290,6 +6425,35 @@ mod tests {
         .unwrap()
         .expect("follow-up post in broadcast thread");
         assert_eq!(second_post.thread_ts.as_deref(), Some("1700000001.000500"));
+        assert!(second_post.plain.contains("exit 7"));
+        assert!(!second_post.plain.contains("exit 42"));
+        assert!(serde_json::to_string(&second_post.blocks)
+            .unwrap()
+            .contains("exit 7"));
+        let resolved = PublicEventRecord {
+            position: 11,
+            kind: "decision_resolved".into(),
+            run_id: jira_run_b.clone(),
+            payload: json!({ "decision": earlier, "option": "approve" }),
+        };
+        let update = prepare_slack_public_event(
+            &client,
+            &resolved,
+            "C-DEFAULT",
+            &correlations,
+            Some(&cstate),
+            Some("https://yunta.example"),
+        )
+        .await
+        .unwrap()
+        .expect("resolved decision in original thread");
+        assert_eq!(update.thread_ts, second_post.thread_ts);
+        assert!(update.plain.contains("approve"));
+        assert!(update.plain.contains("https://yunta.example/runs/"));
+        assert!(!update.plain.contains("verified"));
+        assert!(!serde_json::to_string(&update.blocks)
+            .unwrap()
+            .contains("yunta:decide"));
         assert!(
             !second_post.has_slack_correlation,
             "cached default_channel broadcast must not masquerade as Slack-originated on follow-up events"

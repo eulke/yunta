@@ -6,6 +6,7 @@
 //! - `actions`: Native GPUI actions, cross-platform keybindings, and OS menu bars.
 //! - `connection`: Shared multi-window daemon client (`Unix` + authenticated `WSS` push) with epoch fencing.
 //! - `geometry`: Atomic persistence for window bounds, dock widths, zoom, theme, and session tabs.
+//! - `inbox` selects actionable decisions and stops, tracks return focus and binds receipt checks to a delivery.
 //! - `preview`: Deterministic offline seeded preview dataset used only with `--preview`.
 //! - `syntax`: Tree-sitter multi-language syntax highlighter and unified/split diff engine mapped to `surco-tokens`.
 //! - `terminal`: Embedded `cfg(unix)` worktree PTY terminal (`portable-pty` + `vt100`) and remote/Windows fallback.
@@ -18,6 +19,7 @@
 pub mod actions;
 pub mod connection;
 pub mod geometry;
+pub mod inbox;
 pub mod preview;
 pub mod syntax;
 pub mod terminal;
@@ -27,16 +29,14 @@ pub mod views;
 pub mod windows;
 pub mod workspace;
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use gpui::{
     point, px, size, App as GpuiApp, AppContext as _, Bounds, Focusable as _, SharedString,
     TitlebarOptions, WindowBounds, WindowOptions,
 };
-use yunta_domain::id::DecisionId;
 
 pub use actions::{build_app_menus, build_keybindings, PRIMARY_MOD_LABEL};
 pub use connection::{
@@ -65,9 +65,6 @@ const WINDOW_MIN_HEIGHT_PX: f32 = 520.0;
 
 /// Polling cadence in milliseconds for draining main-thread OS tray events (`150ms`).
 const TRAY_EVENT_POLL_MS: u64 = 150;
-
-/// Maximum wait in milliseconds for decision hydration before emitting a fallback OS notification (`2000ms`).
-const NOTIFY_HYDRATION_GRACE_MS: u64 = 2_000;
 
 /// Environment variable specifying an automatic clean quit timer in milliseconds
 /// for headless Xvfb and live runtime verification gates.
@@ -143,7 +140,7 @@ pub fn launch_desktop(config: DesktopConfig, runtime: tokio::runtime::Handle) {
         .unwrap_or_default();
 
     let cwd = std::env::current_dir().ok();
-    let (launch_project_root, needs_project_picker) =
+    let (launch_project_root, _) =
         resolve_launch_project_root(cwd.as_deref(), persisted.last_project_root.as_deref());
 
     let mut targets = config.available_targets;
@@ -189,7 +186,9 @@ pub fn launch_desktop(config: DesktopConfig, runtime: tokio::runtime::Handle) {
                 persisted.clone(),
                 geometry_path,
             );
-            st.needs_project_picker = needs_project_picker && !st.active_daemon.is_preview && !st.active_daemon.is_remote && !st.active_daemon.is_unconfigured();
+            if !st.active_daemon.is_preview {
+                st.open_inbox();
+            }
             st
         });
         let store_for_app_quit = store.clone();
@@ -197,7 +196,6 @@ pub fn launch_desktop(config: DesktopConfig, runtime: tokio::runtime::Handle) {
             store_for_app_quit.read(cx).persist_geometry();
             cx.quit();
         });
-        let runtime_for_notify = runtime.clone();
         let connection = cx.new(|cx| DaemonConnection::new(transport, runtime, store.clone(), cx));
 
         let display_rects: Vec<(f32, f32, f32, f32)> = cx
@@ -249,7 +247,6 @@ pub fn launch_desktop(config: DesktopConfig, runtime: tokio::runtime::Handle) {
         });
 
         let store_for_loop = store.clone();
-        let conn_for_loop = connection.clone();
         let store_for_quit = store.clone();
 
         cx.spawn(async move |cx: &mut gpui::AsyncApp| match open_task.await {
@@ -259,22 +256,14 @@ pub fn launch_desktop(config: DesktopConfig, runtime: tokio::runtime::Handle) {
                     if std::fs::write(path, "ready\n").is_err() {}
                 }
 
-                // Keep any main-thread TrayHandle alive and poll pending decisions + OS
-                // notifications independently of tray availability (dispatching blocking
-                // desktop notification RPCs on tokio's blocking pool, never the UI thread).
+                // Native notification callbacks may wait for a user indefinitely. Keep
+                // them outside the UI thread and the daemon runtime shutdown path.
                 {
                     let mut tray_opt = tray_handle;
                     let store_tray = store_for_loop.clone();
-                    let conn_tray = conn_for_loop.clone();
                     let main_handle = handle;
-                    let notifier_bg = Arc::clone(&notifier);
-                    let rt_bg = runtime_for_notify.clone();
-                    let mut seen_decisions: BTreeSet<DecisionId> = BTreeSet::new();
-                    let mut pending_notify: BTreeMap<
-                        DecisionId,
-                        (yunta_domain::id::RunId, String, Instant),
-                    > = BTreeMap::new();
-                    let mut seeded_daemon_id: Option<String> = None;
+                    let mut tracker = tray::NotificationTracker::default();
+                    let (tx, rx) = std::sync::mpsc::channel();
                     cx.spawn(async move |cx: &mut gpui::AsyncApp| loop {
                         cx.background_executor()
                             .timer(Duration::from_millis(TRAY_EVENT_POLL_MS))
@@ -285,121 +274,71 @@ pub fn launch_desktop(config: DesktopConfig, runtime: tokio::runtime::Handle) {
                                 should_break = true;
                                 return;
                             }
-                            let (
-                                pending_count,
-                                open_list,
-                                daemon_id,
-                                is_loading,
-                                questions_map,
-                            ) = {
-                                let s = store_tray.read(cx);
-                                let open = s.all_open_decisions();
-                                let qmap: BTreeMap<DecisionId, String> = open
-                                    .iter()
-                                    .filter_map(|(_, d)| {
-                                        s.loaded_decisions
-                                            .get(&d.id)
-                                            .map(|ld| (d.id.clone(), ld.question.clone()))
-                                    })
-                                    .collect();
-                                (
-                                    s.pending_decision_count(),
-                                    open,
-                                    s.active_daemon.id.clone(),
-                                    matches!(s.operational_state, OperationalState::Loading),
-                                    qmap,
-                                )
-                            };
-
+                            let s = store_tray.read(cx);
+                            let daemon = s.active_daemon.id.clone();
+                            let live = s.online() && !s.active_daemon.is_preview;
+                            let targets = s.attention();
                             if let Some(ref mut tray) = tray_opt {
-                                tray.update_pending(pending_count);
+                                tray.update_pending(targets.len());
                             }
-
-                            let live_ids: BTreeSet<DecisionId> =
-                                open_list.iter().map(|(_, d)| d.id.clone()).collect();
-                            if !is_loading {
-                                if seeded_daemon_id.as_deref() != Some(daemon_id.as_str()) {
-                                    // Seed pre-existing decisions on initial connect or daemon switch
-                                    // so startup never spams notifications for already-open decisions.
-                                    seen_decisions = live_ids;
-                                    pending_notify.clear();
-                                    seeded_daemon_id = Some(daemon_id);
-                                } else {
-                                    seen_decisions.retain(|id| live_ids.contains(id));
-                                    pending_notify.retain(|id, _| live_ids.contains(id));
-                                    let now = Instant::now();
-                                    let mut to_hydrate: Vec<(
-                                        yunta_domain::id::RunId,
-                                        DecisionId,
-                                    )> = Vec::new();
-                                    let mut ready_to_fire: Vec<(
-                                        DecisionId,
-                                        yunta_domain::id::RunId,
-                                        String,
-                                        String,
-                                    )> = Vec::new();
-
-                                    for (run_id, dec) in &open_list {
-                                        if seen_decisions.contains(&dec.id) {
-                                            continue;
-                                        }
-                                        if let Some(q) = questions_map
-                                            .get(&dec.id)
-                                            .filter(|q| !q.trim().is_empty())
-                                        {
-                                            ready_to_fire.push((
-                                                dec.id.clone(),
-                                                run_id.clone(),
-                                                dec.node.to_string(),
-                                                q.clone(),
-                                            ));
-                                        } else if let Some((_, _, first_seen)) =
-                                            pending_notify.get(&dec.id)
-                                        {
-                                            if now.saturating_duration_since(*first_seen)
-                                                >= Duration::from_millis(NOTIFY_HYDRATION_GRACE_MS)
-                                            {
-                                                ready_to_fire.push((
-                                                    dec.id.clone(),
-                                                    run_id.clone(),
-                                                    dec.node.to_string(),
-                                                    "Decision waiting for Layer 2 confirmation in Yunta."
-                                                        .to_string(),
-                                                ));
-                                            }
-                                        } else {
-                                            pending_notify.insert(
-                                                dec.id.clone(),
-                                                (run_id.clone(), dec.node.to_string(), now),
-                                            );
-                                            to_hydrate.push((run_id.clone(), dec.id.clone()));
-                                        }
-                                    }
-
-                                    for (rid, did) in to_hydrate {
-                                        conn_tray.update(cx, |c, cx| {
-                                            c.load_decision(rid, did, cx);
+                            if live {
+                                let fresh = tracker.reconcile(&daemon, &targets);
+                                if !fresh.is_empty()
+                                    || s.inbox
+                                        .notice
+                                        .as_ref()
+                                        .is_some_and(|notice| !targets.contains(notice))
+                                {
+                                    store_tray.update(cx, |s, cx| {
+                                        s.inbox.notice = fresh.first().cloned();
+                                        cx.notify();
+                                    });
+                                }
+                                for target in fresh {
+                                    let notifier = notifier.clone();
+                                    let tx = tx.clone();
+                                    let daemon = daemon.clone();
+                                    let spawned = std::thread::Builder::new()
+                                        .name("yunta-alert".into())
+                                        .spawn(move || {
+                                            let outcome = notifier.notify_case(&target);
+                                            tx.send((daemon, target, outcome))
                                         });
-                                    }
-
-                                    for (dec_id, run_id, node_name, body) in ready_to_fire {
-                                        pending_notify.remove(&dec_id);
-                                        if seen_decisions.insert(dec_id) {
-                                            let notifier_task = Arc::clone(&notifier_bg);
-                                            let run_short = run_id.short_id().to_string();
-                                            rt_bg.spawn_blocking(move || {
-                                                // best-effort: OS desktop notification is advisory only.
-                                                let _ = notifier_task.notify_decision_waiting(
-                                                    &run_short,
-                                                    &node_name,
-                                                    &body,
-                                                );
-                                            });
-                                        }
+                                    if spawned.is_err() {
+                                        store_tray.update(cx, |s, cx| {
+                                            s.inbox.alert_error = true;
+                                            cx.notify();
+                                        });
                                     }
                                 }
                             }
-
+                            for (source, target, result) in rx.try_iter() {
+                                if source != daemon || !live {
+                                    continue;
+                                }
+                                match result {
+                                    Ok(true) => {
+                                        cx.activate(true);
+                                        if main_handle
+                                            .update(cx, |view, window, cx| {
+                                                window.activate_window();
+                                                view.show_inbox(Some(target), window, cx);
+                                                view.connection
+                                                    .update(cx, |c, cx| c.refresh_all(cx));
+                                            })
+                                            .is_err()
+                                        {
+                                            should_break = true;
+                                            return;
+                                        }
+                                    }
+                                    Ok(false) => {}
+                                    Err(_) => store_tray.update(cx, |s, cx| {
+                                        s.inbox.alert_error = true;
+                                        cx.notify();
+                                    }),
+                                }
+                            }
                             if let Some(ref mut tray) = tray_opt {
                                 for cmd in tray.drain_commands() {
                                     match cmd {
@@ -410,22 +349,18 @@ pub fn launch_desktop(config: DesktopConfig, runtime: tokio::runtime::Handle) {
                                                 window.activate_window();
                                             });
                                         }
-                                        TrayCommand::OpenPendingDecisions => {
+                                        TrayCommand::OpenInbox => {
                                             cx.activate(true);
-                                            if let Some((rid, dec)) = open_list.first().cloned() {
-                                                store_tray.update(cx, |s, cx| {
-                                                    s.open_decision_tab(&rid, &dec.id);
-                                                    cx.notify();
-                                                });
-                                                conn_tray.update(cx, |c, cx| {
-                                                    c.watch_run(rid.clone(), cx);
-                                                    c.load_decision(rid, dec.id, cx);
-                                                });
+                                            if main_handle
+                                                .update(cx, |view, window, cx| {
+                                                    window.activate_window();
+                                                    view.show_inbox(None, window, cx);
+                                                })
+                                                .is_err()
+                                            {
+                                                should_break = true;
+                                                return;
                                             }
-                                            // best-effort: bring main window to front for Layer 2 review.
-                                            let _ = main_handle.update(cx, |_, window, _| {
-                                                window.activate_window();
-                                            });
                                         }
                                         TrayCommand::OpenPalette => {
                                             cx.activate(true);

@@ -74,11 +74,21 @@ impl SlackApiClient {
         plain_fallback: &str,
         blocks: &[Block<'_>],
     ) -> Result<String, ProtocolError> {
+        /// Slack accepts up to 50 blocks in one message.
+        const MAX_MESSAGE_BLOCKS: usize = 50;
+        /// Plain notifications stay within the readable fallback budget.
+        const MAX_PLAIN_CHARS: usize = 4000;
+        let fallback: String = plain_fallback.chars().take(MAX_PLAIN_CHARS).collect();
+        let mut visible: Vec<_> = blocks.iter().take(MAX_MESSAGE_BLOCKS).collect();
+        if blocks.len() > MAX_MESSAGE_BLOCKS {
+            visible.pop();
+            visible.extend(blocks.last());
+        }
         let payload = {
             let mut body = json!({
                 "channel": channel,
-                "text": plain_fallback,
-                "blocks": blocks,
+                "text": fallback,
+                "blocks": visible,
             });
             if let Some(ts) = thread_ts.filter(|s| !s.trim().is_empty()) {
                 if let Some(obj) = body.as_object_mut() {
@@ -88,11 +98,17 @@ impl SlackApiClient {
             body
         };
         let body = self.post_api_json("chat.postMessage", &payload).await?;
-        Ok(body
-            .get("ts")
+        body.get("ts")
             .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string())
+            .filter(|ts| !ts.trim().is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                ProtocolError::new(
+                    ErrorCode::Unavailable,
+                    Some("slack_ack_missing"),
+                    "Slack did not return a message timestamp. Check the thread before retrying.",
+                )
+            })
     }
 
     /// Opens a Block Kit confirmation modal via `views.open` and returns the

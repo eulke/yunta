@@ -287,6 +287,7 @@ pub fn project_call_state(
 
     RunState {
         run_id: root_state.run_id.clone(),
+        corrects: root_state.corrects.clone(),
         project: root_state.project.clone(),
         workflow: Some(frame.workflow.clone()),
         workflow_digest: Some(frame.workflow_digest.clone()),

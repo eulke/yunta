@@ -52,6 +52,7 @@ pub fn project_run_view(
             }
         }
     }
+    let mut failures = Vec::new();
     let mut deliveries: Vec<DeliveryView> = Vec::new();
     let mut trees_map: BTreeMap<String, TreeView> = BTreeMap::new();
     let mut pr_view: Option<PullRequestView> = None;
@@ -182,6 +183,7 @@ pub fn project_run_view(
                 decision_summaries.insert(
                     decision.clone(),
                     DecisionSummaryView {
+                        can_resolve: None,
                         id: decision.clone(),
                         kind: *decision_kind,
                         node: node.clone(),
@@ -357,10 +359,24 @@ pub fn project_run_view(
                 }
             }
             EventBody::NodeFailed {
-                failure: yunta_domain::event::Failure::Interrupted { .. },
-                ..
+                node,
+                visit,
+                failure,
+                retry_at,
             } => {
-                interrupted_non_repeatable = true;
+                use yunta_domain::event::Failure;
+                interrupted_non_repeatable |= matches!(failure, Failure::Interrupted { .. });
+                failures.push(yunta_protocol::views::NodeFailureView {
+                    node: node.clone(),
+                    visit: *visit,
+                    kind: failure.kind(),
+                    at: ev.at,
+                    exit_code: match failure {
+                        Failure::Command { exit_code, .. } => *exit_code,
+                        _ => None,
+                    },
+                    retry_at: *retry_at,
+                });
             }
             EventBody::WorkerLost {
                 worker_id, cause, ..
@@ -553,6 +569,8 @@ pub fn project_run_view(
         route: RouteView { nodes: route_nodes },
         tasks,
         decisions: decision_summaries.into_values().collect(),
+        failures,
+        corrects: state.corrects,
         findings: findings_map.into_values().collect(),
         sessions: sessions_map.into_values().collect(),
         usage,
@@ -2702,8 +2720,14 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
         } else {
             format!("{} questions on `{node}`", qdoc.questions.len())
         }
+    } else if kind == DecisionKind::Failure {
+        format!("How should Yunta recover from the failure in `{node}`?")
     } else {
-        format!("Decision on `{node}`")
+        gate_node_def
+            .and_then(|gate| gate.message.as_deref())
+            .map(str::trim)
+            .filter(|message| !message.is_empty())
+            .map_or_else(|| format!("Decision on `{node}`"), str::to_owned)
     };
 
     if let Some(round) = &previous_round {
@@ -3041,6 +3065,37 @@ mod tests {
     use yunta_domain::id::{OptionId, OutputName, Seq, Timestamp};
     use yunta_domain::workflow::parse_workflow;
     use yunta_store::blobs::LocalBlobStore;
+
+    #[test]
+    fn run_read_exposes_each_command_failure_without_private_output() {
+        let id = RunId::example();
+        let failed = |visit: u32, retry_at| Event {
+            run: id.clone(),
+            seq: Seq::new(visit.into()).unwrap(),
+            at: Timestamp::from_millis(visit.into()),
+            actor: Actor::engine(),
+            body: EventBody::NodeFailed {
+                node: NodePath::parse("check").unwrap(),
+                visit,
+                failure: yunta_domain::event::Failure::Command {
+                    exit_code: Some(7),
+                    rule: Some("private test detail".into()),
+                    output: None,
+                },
+                retry_at,
+            },
+        };
+        let events = [failed(1, Some(Timestamp(2))), failed(2, None)];
+        let read = serde_json::to_value(project_run_view(&id, &events, None, None)).unwrap();
+        assert_eq!(
+            read["failures"],
+            serde_json::json!([
+                {"node":"check", "visit":1, "at":1, "kind":"command", "exit_code":7,"retry_at":2},
+                {"node":"check", "visit":2, "at":2, "kind":"command", "exit_code":7}
+            ])
+        );
+        assert!(!read.to_string().contains("private test detail"));
+    }
 
     #[test]
     fn decision_projection_isolates_started_tasks_across_sibling_plans_with_colliding_ids() {

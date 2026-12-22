@@ -164,7 +164,7 @@ pub fn markdown_to_adf(markdown: &str) -> Value {
     if content.is_empty() {
         content.push(json!({
             "type": "paragraph",
-            "content": [{ "type": "text", "text": " " }]
+            "content": [{ "type": "text", "text": "No update details are available." }]
         }));
     }
 
@@ -323,6 +323,15 @@ fn finalize_container(container: Container) -> Option<Value> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_updates_have_visible_text_without_private_markers() {
+        for body in ["", " \n\n ", "<!-- yunta:bridge-jira -->"] {
+            let doc = markdown_to_adf(body);
+            let text = doc["content"][0]["content"][0]["text"].as_str().unwrap();
+            assert!(!text.trim().is_empty() && !text.contains("bridge-jira"));
+        }
+    }
 
     #[test]
     fn converts_rich_markdown_to_adf_and_strips_html_comments() {

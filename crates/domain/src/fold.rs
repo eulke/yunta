@@ -109,6 +109,8 @@ pub struct ActiveCallFrame {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunState {
     pub run_id: Option<RunId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corrects: Option<RunId>,
     pub project: Option<ProjectId>,
     pub workflow: Option<WorkflowName>,
     pub workflow_digest: Option<Digest>,
@@ -183,6 +185,7 @@ impl Default for RunState {
     fn default() -> Self {
         Self {
             run_id: None,
+            corrects: None,
             project: None,
             workflow: None,
             workflow_digest: None,
@@ -324,6 +327,7 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
     state.last_seq = event.seq.get();
 
     match &event.body {
+        EventBody::RunCorrectionLinked { original } => state.corrects = Some(original.clone()),
         EventBody::RunCreated {
             project,
             workflow,

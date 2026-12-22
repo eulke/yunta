@@ -466,7 +466,12 @@ nodes:
             let proj_c = proj.clone();
             tokio::task::spawn_blocking(move || {
                 let mut pty = LivePtyHarness::spawn(&sock_c, &proj_c, cols, rows, &[], &[]);
-                pty.wait_for("initial Runs cockpit with both seeded runs", |scr| {
+                pty.wait_for("Inbox opens with a decision", |scr| {
+                    let text = scr.contents();
+                    text.contains("Inbox") && text.contains("gated") && text.contains("Needs you")
+                });
+                pty.send(b"1");
+                pty.wait_for("Runs cockpit with both seeded runs", |scr| {
                     let txt = scr.contents();
                     scr.alternate_screen()
                         && txt.contains("Runs")
@@ -619,8 +624,27 @@ nodes:
         let sock = daemon.socket_path().to_path_buf();
         let run_id_c = run_id.clone();
 
+        let editor = tmp.path().join("note-editor.sh");
+        std::fs::write(
+            &editor,
+            r#"#!/bin/sh
+set -eu
+echo NOTE_EDITOR_READY
+IFS= read -r TEXT
+printf '%s' "$TEXT" >> "$1"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o755)).unwrap();
         tokio::task::spawn_blocking(move || {
-            let mut pty = LivePtyHarness::spawn(&sock, &proj, 120, 35, &["decide", &run_id_c], &[]);
+            let mut pty = LivePtyHarness::spawn(
+                &sock,
+                &proj,
+                120,
+                35,
+                &["decide", &run_id_c],
+                &[("VISUAL", editor.to_str().unwrap())],
+            );
             pty.wait_for("Plan Review Desk auto-opened", |scr| {
                 scr.contents().contains("Plan review") && scr.contents().contains("plan-gate")
             });
@@ -633,7 +657,23 @@ nodes:
                 txt.contains("Apply requested change") && txt.contains("File: README.md")
             });
             pty.send(b"jj");
-            pty.send(b"nLive PTY line note\r");
+            pty.send(b"nLive PTY \x05");
+            pty.wait_for("foreground editor receives cooked stdin", |scr| {
+                !scr.alternate_screen() && scr.contents().contains("NOTE_EDITOR_READY")
+            });
+            pty.send(b"line note\r");
+            pty.wait_for("note stays private on the same line", |scr| {
+                let txt = scr.contents();
+                scr.alternate_screen()
+                    && txt.contains("Live PTY line note")
+                    && txt.contains("4 notes")
+            });
+            pty.send(b"\x1b");
+            pty.wait_for("cancel retains the draft without sending", |scr| {
+                let txt = scr.contents();
+                !txt.contains("Live PTY line note") && txt.contains("4 notes")
+            });
+            pty.send(b"n\r");
             pty.wait_for("line-addressed note saved confirmation", |scr| {
                 let txt = scr.contents();
                 txt.contains("Live PTY line note") && txt.contains("5 notes")
@@ -1222,6 +1262,11 @@ fi
             pty.wait_for("CONFIRM footer shows answered count", |scr| {
                 let txt = scr.contents();
                 txt.contains("CONFIRM") && txt.contains("Answered 3 of 3 questions.")
+            });
+            pty.send(b"\x1b[B");
+            pty.wait_for("final answer visible before commit", |scr| {
+                let txt = scr.contents();
+                txt.contains("= Ready for canary") && !txt.contains("Read remaining consequences")
             });
             pty.send(b"\r");
             pty.wait_for("decision resolved and exited Plan Review", |scr| {

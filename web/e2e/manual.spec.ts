@@ -149,3 +149,60 @@ test("the project site keeps links, assets, and search under its Pages prefix", 
   );
   expect(failures).toEqual([]);
 });
+
+test("practice, failed commands and receipts are reachable from a nested guide", async ({
+  page,
+}) => {
+  const guide = new URL("guides/desktop.html", home);
+  const tasks = [
+    { label: "Practice locally", query: "first run", id: "practice-in-a-new-folder" },
+    { label: "Recover a failed check", query: "retry", id: "recover-from-a-failed-command" },
+    { label: "Verify a receipt", query: "receipt", id: "verify-the-receipt" },
+  ];
+  for (const { label, query, id } of tasks) {
+    await page.goto(guide.href);
+    const menu = page.getByRole("button", { name: "Toggle navigation" });
+    if (await menu.isVisible()) await menu.click();
+    const link = page.locator("#topics").getByRole("link", { name: label, exact: true });
+    await link.click({ timeout: 3000 });
+    await expect(page).toHaveURL(new URL(`tutorial.html#${id}`, home).href);
+    const heading = page.locator(`#${id}`);
+    await expect(heading).toBeInViewport();
+    await expect(heading).toBeFocused();
+
+    await page.goto(guide.href);
+    const search = page.getByRole("searchbox");
+    await search.fill(query);
+    const top = page.locator("#results a").first();
+    await expect(top).toHaveAttribute("href", `../tutorial.html#${id}`);
+    expect(
+      await top.evaluate((result) => {
+        const bounds = result.getBoundingClientRect();
+        return bounds.left >= 0 && bounds.right <= window.innerWidth;
+      }),
+    ).toBe(true);
+    await search.press("ArrowDown");
+    await expect(top).toBeFocused();
+    await top.press("Enter");
+    await expect(heading).toBeFocused();
+    await expect(heading).toBeInViewport();
+  }
+});
+
+test("recovery search supports punctuation, keyboard dismissal and the current page", async ({
+  page,
+}) => {
+  await page.goto(new URL("guides/desktop.html", home).href);
+  const search = page.getByRole("searchbox");
+  await search.fill("Retry-After");
+  const top = page.locator("#results a").first();
+  await expect(top).toContainText("Retry-After");
+  await search.press("Escape");
+  await expect(search).toBeFocused();
+  await expect(page.locator("#results")).toBeHidden();
+  await search.fill("stale confirmation");
+  await expect(top).toHaveAttribute("href", /desktop\.html#pick-up-a-review/);
+  await search.press("Enter");
+  await expect(page.locator("#pick-up-a-review")).toBeFocused();
+  await expect(page.locator("#results")).toBeHidden();
+});

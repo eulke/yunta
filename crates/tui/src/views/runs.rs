@@ -1,4 +1,4 @@
-//! `Today` and `Work` (`Runs`, `Queue`, `Initiatives`) Ratatui views.
+//! `Inbox` and `Work` (`Runs`, `Queue`, `Initiatives`) Ratatui views.
 
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::text::{Line, Span};
@@ -6,7 +6,6 @@ use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 use surco_tokens::Tone;
 use yunta_domain::event::RunStatus;
-use yunta_protocol::views::RunView;
 use yunta_render::views::{run_status_label, run_status_tone};
 
 use crate::geometry::{hard_wrap_tokens, pad_to_width, truncate_to_width};
@@ -26,8 +25,8 @@ const MEDIUM_LIST_COLS: u16 = 32;
 /// Upper list rows when stacked vertically at `60..79` columns.
 const STACKED_LIST_ROWS: u16 = 9;
 
-/// Renders the action-first `Today` overview screen.
-pub(crate) fn render_today(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, theme: &TuiTheme) {
+/// Renders the action-first `Inbox` overview screen.
+pub(crate) fn render_inbox(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, theme: &TuiTheme) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -48,116 +47,116 @@ pub(crate) fn render_today(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, 
 
     render_cockpit_header(frame, header_area, app, theme);
 
-    let waiting: Vec<&RunView> = app
-        .runs
-        .iter()
-        .filter(|r| r.status == RunStatus::Waiting)
-        .collect();
-    let running: Vec<&RunView> = app
-        .runs
-        .iter()
-        .filter(|r| r.status == RunStatus::Running)
-        .collect();
-    let stopped: Vec<&RunView> = app
-        .runs
-        .iter()
-        .filter(|r| r.status == RunStatus::Stopped)
-        .collect();
-
-    let selectable_total = waiting.len() + running.len();
-    if selectable_total == 0 {
-        app.selected_today = 0;
-    } else {
-        app.selected_today = app.selected_today.min(selectable_total - 1);
-    }
-
+    use crate::inbox::Section;
+    let inbox = app.inbox();
     let inner_w = usize::from(body_area.width.saturating_sub(2)).max(1);
     let inner_h = usize::from(body_area.height.saturating_sub(2)).max(1);
-    let mut header_lines: Vec<Line<'static>> = Vec::new();
-    header_lines.push(Line::from(Span::styled(
-        truncate_to_width(
-            &format!(
-                "Needs you: {}   Running: {}   Stopped: {}   Queue: {}   Initiatives: {}",
-                waiting.len(),
-                running.len(),
-                stopped.len(),
-                app.merge_queue.as_ref().map_or(0, |q| q.items.len()),
-                app.initiatives.len()
-            ),
-            inner_w,
-            theme.ellipsis(),
-        ),
-        theme.primary(),
-    )));
-    header_lines.push(Line::default());
-
-    let mut body_lines: Vec<Line<'static>> = Vec::new();
-    let mut selected_body_row: Option<usize> = None;
-    let mut item_idx = 0usize;
-
-    if waiting.is_empty() {
-        body_lines.push(Line::from(Span::styled(
-            "No runs are waiting for your decision.",
-            theme.muted(),
-        )));
+    let mut summary = if inbox.needs_you == 0 {
+        "Nothing needs your action".to_string()
     } else {
-        body_lines.push(Line::from(Span::styled(
-            "Needs your decision",
-            theme.tone(Tone::Warning),
+        format!("Needs you: {}", inbox.needs_you)
+    };
+    if inbox.stopped > 0 {
+        summary.push_str(&format!(" {} {} stopped", theme.sep(), inbox.stopped));
+    }
+    if !app.connection.connected || app.connection.resyncing {
+        summary.push_str(" (stale)");
+    }
+    let mut header_lines = vec![Line::from(Span::styled(
+        truncate_to_width(&summary, inner_w, theme.ellipsis()),
+        theme.primary(),
+    ))];
+    if app.filter_active || !app.run_filter.is_empty() {
+        let filter = format!("/ {}", app.run_filter.as_str());
+        header_lines.push(Line::from(Span::styled(
+            truncate_to_width(&filter, inner_w, theme.ellipsis()),
+            theme.tone(Tone::Accent),
         )));
-        for run in waiting {
-            let is_sel = item_idx == app.selected_today;
-            if is_sel {
-                selected_body_row = Some(body_lines.len());
-            }
-            let cursor = if is_sel { theme.cursor_glyph() } else { " " };
-            let row = format!(
-                "{cursor} {}  {}  {}",
-                run.id.short_id(),
-                run.workflow,
-                run.request.as_deref().unwrap_or("waiting at gate")
-            );
-            let style = if is_sel {
+    }
+    let mut body_lines = Vec::new();
+    let mut selected_body_row = None;
+    let mut group = None;
+    for (i, row) in inbox.rows.iter().enumerate() {
+        if group != Some(row.section) {
+            let (title, tone) = match row.section {
+                Section::NeedsYou => ("Review or recover", Tone::Warning),
+                Section::ReadOnly => ("Read only", Tone::Muted),
+                Section::Active => ("In progress", Tone::Info),
+                Section::Stopped => ("Paused or stopped", Tone::Muted),
+                Section::Receipt => ("Verify receipts", Tone::Info),
+            };
+            body_lines.push(Line::from(Span::styled(title, theme.tone(tone))));
+            group = Some(row.section);
+        }
+        let selected = inbox.selected == i;
+        if selected {
+            selected_body_row = Some(body_lines.len());
+        }
+        let cursor = if selected { theme.cursor_glyph() } else { " " };
+        let run = row.run;
+        let label = if let Some(d) = row.decision {
+            format!(
+                "{} {}",
+                yunta_render::views::decision_kind_label(d.kind),
+                d.node
+            )
+        } else {
+            run_status_label(run.status).to_string()
+        };
+        let title = format!(
+            "{cursor} {}  {label}  {}  {}",
+            run.id.short_id(),
+            run.workflow,
+            run.project.as_deref().unwrap_or("")
+        );
+        body_lines.push(Line::from(Span::styled(
+            pad_to_width(&title, inner_w, theme.ellipsis()),
+            if selected {
                 theme.selected()
             } else {
                 theme.body()
-            };
+            },
+        )));
+        let detail = if row.section == Section::Receipt {
+            "v verify the receipt for this run".into()
+        } else if let Some(failure) = run.failures.iter().rev().find(|failure| {
+            row.decision.is_none_or(|d| {
+                d.kind == yunta_domain::event::DecisionKind::Failure && d.node == failure.node
+            })
+        }) {
+            if let Some(at) = failure.retry_at.filter(|_| row.section == Section::Active) {
+                let delay = at.as_millis().saturating_sub(failure.at.as_millis()).max(0);
+                format!(
+                    "Attempt {} failed. Retry scheduled after {delay} ms.",
+                    failure.visit
+                )
+            } else {
+                crate::inbox::failure_summary(failure)
+            }
+        } else if let Some(d) = row.decision {
+            format!("{}  {}", d.id, run.request.as_deref().unwrap_or(""))
+        } else if let Some(reason) = run.stop_reason.as_ref() {
+            yunta_render::views::stop_reason_label(reason).to_string()
+        } else {
+            run.request.clone().unwrap_or_default()
+        };
+        if !detail.is_empty() {
             body_lines.push(Line::from(Span::styled(
-                pad_to_width(&row, inner_w, theme.ellipsis()),
-                style,
+                truncate_to_width(&format!("  {detail}"), inner_w, theme.ellipsis()),
+                theme.muted(),
             )));
-            item_idx += 1;
         }
     }
-
-    if !running.is_empty() {
-        body_lines.push(Line::default());
-        body_lines.push(Line::from(Span::styled(
-            "Active runs",
-            theme.tone(Tone::Info),
-        )));
-        for run in running {
-            let is_sel = item_idx == app.selected_today;
-            if is_sel {
-                selected_body_row = Some(body_lines.len());
-            }
-            let cursor = if is_sel { theme.cursor_glyph() } else { " " };
-            let row = format!(
-                "{cursor} {}  {}  {}",
-                run.id.short_id(),
-                run.workflow,
-                run.request.as_deref().unwrap_or("running")
-            );
-            let style = if is_sel {
-                theme.selected()
-            } else {
-                theme.body()
-            };
-            body_lines.push(Line::from(Span::styled(
-                pad_to_width(&row, inner_w, theme.ellipsis()),
-                style,
-            )));
-            item_idx += 1;
+    if inbox.rows.is_empty() {
+        let hint = if !app.run_filter.is_empty() {
+            "No matches. Press / to edit the filter or Ctrl+U in the filter to clear it."
+        } else if cfg!(unix) && app.target_label == "local" {
+            "Press s to choose a workflow or 1 to see all runs. For practice without an AI provider, quit with q and run yunta practice. For a team server, run yunta login --help."
+        } else {
+            "Press 1 to inspect runs or r to refresh."
+        };
+        for text in hard_wrap_tokens(hint, inner_w) {
+            body_lines.push(Line::from(Span::styled(text, theme.muted())));
         }
     }
 
@@ -166,7 +165,7 @@ pub(crate) fn render_today(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, 
     header_lines.extend(body_lines.into_iter().skip(offset).take(body_h));
 
     let block = Block::default()
-        .title(" Today ")
+        .title(" Inbox ")
         .borders(Borders::ALL)
         .border_set(theme.border_set())
         .border_style(theme.border(true))
@@ -176,9 +175,17 @@ pub(crate) fn render_today(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, 
     render_status_bar(
         frame,
         status_area,
-        "NORMAL",
-        "Today",
-        "j/k move  Enter open  d decide  s start  1 Runs  2 Queue  3 Packs  4 Health  r refresh  q quit",
+        if app.filter_active {
+            "FILTER"
+        } else {
+            "NORMAL"
+        },
+        "Inbox",
+        if app.filter_active {
+            "Enter apply  Esc undo  Ctrl+U clear"
+        } else {
+            "j/k move  / find  Enter open  ? help  q quit"
+        },
         theme,
     );
 }

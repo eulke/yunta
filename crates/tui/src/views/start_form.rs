@@ -57,15 +57,34 @@ pub(crate) fn render_start_form(
         )
     } else if let Some(notice) = &app.notice {
         (notice.clone(), theme.tone(Tone::Success))
+    } else if app.correction_source().is_some() {
+        (
+            "Commit the fix first. The original run stays stopped.".into(),
+            theme.muted(),
+        )
     } else {
         (
             "Pick a workflow, set gates or inputs, and press Enter to launch.".to_string(),
             theme.muted(),
         )
     };
+    let title = app.correction_source().map_or_else(
+        || "Start a run".to_string(),
+        |id| {
+            let base = app
+                .start_form
+                .preflight
+                .as_ref()
+                .map(|report| report.base_sha.as_str())
+                .filter(|sha| !sha.is_empty())
+                .unwrap_or("current");
+            let short = base.get(..12).unwrap_or(base);
+            format!("Correct {id}  ·  Base {short}")
+        },
+    );
     let header_lines = vec![
         Line::from(Span::styled(
-            truncate_to_width("Start a run", w, theme.ellipsis()),
+            truncate_to_width(&title, w, theme.ellipsis()),
             theme.primary(),
         )),
         Line::from(Span::styled(
@@ -106,6 +125,9 @@ pub(crate) fn render_start_form(
 }
 
 fn build_start_hints(app: &TuiApp) -> String {
+    if app.correction_source().is_some() && !app.start_form.typing {
+        return "Enter start correction  Esc cancel  Tab inputs".into();
+    }
     if app.start_form.typing {
         return "Type text | Enter/Esc finish field".to_string();
     }

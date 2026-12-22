@@ -1385,6 +1385,67 @@ fn postgres_projection_version_and_snapshot_fallback_contract() {
     assert!(!post.pending_projection_rebuild);
 }
 
+/// A run at the boundary contributes to exactly one period in its own project.
+/// Reached by: `crates/store/src/sqlite.rs`, `crates/store/src/postgres/learning_metrics.rs`
+fn check_period_boundaries(store: &yunta_store::backend::ControlStore) {
+    for (offset, project) in [
+        (0, "shop"),
+        (9, "shop"),
+        (10, "shop"),
+        (11, "other"),
+        (20, "shop"),
+    ] {
+        let mut event = run_created_event(&RunId::from_parts(1_700_000_100_000, 1 + offset));
+        event.at = Timestamp::from_millis(i64::try_from(offset).unwrap() + 1_700_000_100_000);
+        if let EventBody::RunCreated { spend_project, .. } = &mut event.body {
+            *spend_project = Some(project.to_owned());
+        }
+        store.append(&event).unwrap();
+    }
+    let period = |project: Option<&str>, from: i64, to: i64| {
+        store
+            .compute_metrics_summary_for_project_window(
+                project,
+                Some(1_700_000_100_000 + from),
+                Some(1_700_000_100_000 + to),
+            )
+            .unwrap()
+    };
+    let previous = period(Some("shop"), 0, 10);
+    let current = period(Some("shop"), 10, 20);
+    assert_eq!(previous.flow.unwrap().total_runs, 2);
+    let flow = current.flow.unwrap();
+    assert_eq!(
+        (flow.total_runs, flow.finished_runs, flow.median_duration_ms),
+        (1, 0, 0)
+    );
+    assert_eq!(current.economics.unwrap().estimated_cost_cents, 0);
+    assert_eq!(period(None, 0, 20).flow.unwrap().total_runs, 4);
+    assert_eq!(period(Some("other"), 0, 10).flow.unwrap().total_runs, 0);
+}
+
+#[test]
+fn sqlite_metrics_periods_are_disjoint_and_project_scoped() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store =
+        yunta_store::backend::ControlStore::open_sqlite(tmp.path().join("metrics.db")).unwrap();
+    check_period_boundaries(&store);
+}
+
+#[test]
+fn postgres_metrics_periods_are_disjoint_and_project_scoped() {
+    let Some(dsn) = require_or_skip_env("YUNTA_TEST_POSTGRES_URL") else {
+        return;
+    };
+    let store = yunta_store::backend::ControlStore::connect_postgres(PostgresConfig {
+        dsn,
+        schema: unique_test_schema("metrics"),
+        ..PostgresConfig::default()
+    })
+    .unwrap();
+    check_period_boundaries(&store);
+}
+
 /// Two drivers compute the same balance before either writes. A restart sees
 /// the single winning debit until the owning session supplies final usage.
 /// Reached by: `crates/engine/src/exec_loop/budget.rs`, `crates/domain/src/fold.rs`

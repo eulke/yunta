@@ -116,7 +116,7 @@ async fn main() -> ExitCode {
             return run_bridge_cmd(&flags, target).await;
         }
         Some(Command::Mcp) => return run_mcp_stdio(&flags).await,
-        Some(Command::Tui) => return run_tui_target(&flags, AutoOpenTarget::Runs, stream).await,
+        Some(Command::Tui) => return run_tui_target(&flags, AutoOpenTarget::Inbox, stream).await,
         Some(Command::Login {
             issuer,
             client_id,
@@ -394,10 +394,27 @@ async fn run_client_command(cli: Cli, stream: StreamContext) -> ExitCode {
         );
         let transport =
             yunta::SocketRpcTransport::new(socket, yunta_domain::event::Surface::Cli, !is_stop)
-                .with_cwd_project_root()
                 .with_quiet_notices(flags.json || flags.tsv)
                 .with_skip_upgrade_check(is_stop);
-        let out = execute_parsed(cli, &transport, stream).await;
+        let mut cli = cli;
+        let mut practice = None;
+        let transport = if let Some(Command::Practice(args)) = cli.command {
+            let (root, run) = match yunta::commands::prepare_practice(args, &flags, stream) {
+                Ok(project) => project,
+                Err(output) => return emit_cli_output(&output),
+            };
+            if !flags.json && !flags.tsv {
+                practice = Some(format!("Practice project in {}\n", root.display()));
+            }
+            cli.command = Some(Command::Run(run));
+            transport.with_project_root(Some(root))
+        } else {
+            transport.with_cwd_project_root()
+        };
+        let mut out = execute_parsed(cli, &transport, stream).await;
+        if let Some(location) = practice {
+            out.stdout.insert_str(0, &location);
+        }
         emit_cli_output(&out)
     }
 
@@ -483,7 +500,7 @@ async fn resolve_initial_tui_view<T: yunta_tui::TuiTransport>(
     stream: StreamContext,
 ) -> Result<yunta_tui::InitialView, ExitCode> {
     match target {
-        AutoOpenTarget::None | AutoOpenTarget::Runs => Ok(yunta_tui::InitialView::Runs),
+        AutoOpenTarget::None | AutoOpenTarget::Inbox => Ok(yunta_tui::InitialView::Inbox),
         AutoOpenTarget::Run(ref raw) | AutoOpenTarget::Decide(ref raw) => {
             let is_decide = matches!(target, AutoOpenTarget::Decide(_));
             match transport

@@ -309,6 +309,8 @@ export type ConfigSourceView = {
 
 export type ContentTrust = "internal" | "external_untrusted";
 
+export type CostBasis = "recorded" | "weighted_tokens";
+
 export type CriterionJudgment = {
   duration_ms: number;
   name: string;
@@ -428,6 +430,7 @@ export type DecisionResolveParams = {
 };
 
 export type DecisionSummaryView = {
+  can_resolve?: boolean | null | undefined;
   expires_at?: Timestamp | null | undefined;
   id: DecisionId;
   kind: DecisionKind;
@@ -528,6 +531,7 @@ export type DurationSpec = number;
 
 export type EconomicsMetrics = {
   avg_weighted_tokens_per_run: number;
+  cost_basis?: CostBasis | null | undefined;
   estimated_cost_cents: number;
   total_cache_read_tokens: number;
   total_weighted_tokens: number;
@@ -592,6 +596,9 @@ export type EventBody = {
   workflow_digest: Digest;
   workflow_pack?: string | null | undefined;
   workflow_pack_digest?: Digest | null | undefined;
+} | {
+  kind: "run_correction_linked";
+  original: RunId;
 } | {
   kind: "run_stopped";
   reason: StopReason;
@@ -1054,6 +1061,8 @@ export type Failure = {
   kind: "infra";
   retries: number;
 };
+
+export type FailureKind = "criteria" | "guards" | "scope" | "protected" | "silenced" | "document" | "findings" | "notes" | "command" | "merge" | "forge" | "session" | "contested" | "cap" | "checkout" | "interrupted" | "infra";
 
 export type FinalTiebreaker = "ulid" | "fail";
 
@@ -1614,6 +1623,7 @@ export type MetricsFlakyResult = {
 export type MetricsSummaryParams = {
   project?: string | null | undefined;
   since_ms?: number | null | undefined;
+  until_ms?: number | null | undefined;
 };
 
 export type MetricsSummaryView = {
@@ -1621,6 +1631,12 @@ export type MetricsSummaryView = {
   flow?: FlowMetrics | null | undefined;
   harness_health?: HarnessHealthMetrics | null | undefined;
   quality_rework?: QualityReworkMetrics | null | undefined;
+  window?: MetricsWindow | null | undefined;
+};
+
+export type MetricsWindow = {
+  since_ms?: number | null | undefined;
+  until_ms?: number | null | undefined;
 };
 
 export type MigrationApplyParams = {
@@ -1680,6 +1696,15 @@ export type NamingContext = {
 };
 
 export type NetworkCeiling = "none" | "allowlist" | "open";
+
+export type NodeFailureView = {
+  at: Timestamp;
+  exit_code?: number | null | undefined;
+  kind: FailureKind;
+  node: NodePath;
+  retry_at?: Timestamp | null | undefined;
+  visit: number;
+};
 
 export type NodePath = string;
 
@@ -2271,6 +2296,7 @@ export type RunPruneResult = {
 export type RunRequest = {
   ask_always?: boolean | undefined;
   base?: string | null | undefined;
+  corrects?: RunId | null | undefined;
   gates?: Record<string, OptionId> | undefined;
   idempotency_key?: string | null | undefined;
   inputs?: Record<string, string> | undefined;
@@ -2298,8 +2324,10 @@ export type RunStatus = "running" | "waiting" | "stopped" | "finished" | "closed
 export type RunView = {
   base_sha: string;
   branch?: string | null | undefined;
+  corrects?: RunId | null | undefined;
   decisions: Array<DecisionSummaryView>;
   delivery: Array<DeliveryView>;
+  failures?: Array<NodeFailureView> | undefined;
   findings: Array<FindingView>;
   head_commit: string;
   id: RunId;

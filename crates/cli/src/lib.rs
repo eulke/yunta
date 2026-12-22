@@ -357,6 +357,10 @@ impl HttpRpcTransport {
 }
 
 impl commands::CliTransport for HttpRpcTransport {
+    fn connected_role(&self) -> Option<Role> {
+        self.connected_role()
+    }
+
     fn invoke<'a>(
         &'a self,
         method: Method,
@@ -770,6 +774,10 @@ impl SocketRpcTransport {
 
 #[cfg(unix)]
 impl commands::CliTransport for SocketRpcTransport {
+    fn connected_role(&self) -> Option<Role> {
+        self.connected_role()
+    }
+
     fn invoke<'a>(
         &'a self,
         method: Method,

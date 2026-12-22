@@ -11,6 +11,7 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { createRef } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CodeDiffViewer } from "../../components/CodeDiffViewer";
+import { decisionDraftStore, makeDecisionDraftKey } from "../../lib/drafts";
 import { yuntaClient } from "../../protocol/client";
 import type {
   DaemonStatusView,
@@ -272,6 +273,11 @@ describe("CodeDiffViewer", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Line 4" }), { shiftKey: true });
     expect(onSelectRange).toHaveBeenCalledWith({ start: 2, end: 4 });
+    onSelectRange.mockClear();
+    fireEvent.click(screen.getByRole("button", { name: "Extend selection" }));
+    fireEvent.click(screen.getByRole("button", { name: "Line 4" }));
+    expect(onSelectRange).toHaveBeenCalledWith({ start: 2, end: 4 });
+    expect(screen.getByDisplayValue("Tighten check")).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: "Keep note" }));
     expect(onSubmitNote).toHaveBeenCalledWith(part, { start: 2, end: 2 }, "Tighten check");
@@ -376,6 +382,26 @@ describe("TaskPlace deep link line activation", () => {
 });
 
 describe("DecisionBar 2-step confirmation", () => {
+  it("keeps private notes in this tab after signing and clears only submitted answers", () => {
+    const key = makeDecisionDraftKey("signer", "first", "check");
+    const anchor = { place: "diff", lines: "1-2", part: "file", revision: 4 };
+    decisionDraftStore.setNoteDraft(key, "file", "Keep this draft", anchor);
+    decisionDraftStore.setNoteDraft(key, "proof", "Another unsent note");
+    decisionDraftStore.setAnswerText(key, "Ready");
+    decisionDraftStore.setQuestionAnswer(key, "signoff", true);
+    decisionDraftStore.resolve(key);
+    expect(decisionDraftStore.get(key)).toMatchObject({
+      anchor,
+      noteDrafts: { file: "Keep this draft", proof: "Another unsent note" },
+      questionAnswers: {},
+      answerText: "",
+    });
+    expect(
+      decisionDraftStore.get(makeDecisionDraftKey("observer", "first", "check")).noteDrafts,
+    ).toEqual({});
+    decisionDraftStore.clear(key);
+    expect(decisionDraftStore.get(key).noteDrafts).toEqual({});
+  });
   it("requires an explicit positive amount before signing a cap grant", () => {
     vi.useFakeTimers();
     const onResolve = vi.fn();

@@ -1399,6 +1399,16 @@ impl SqliteStore {
         project_id: Option<&str>,
         since_ms: Option<i64>,
     ) -> Result<yunta_domain::metrics::MetricsSummaryView, StoreError> {
+        self.compute_metrics_summary_for_project_window(project_id, since_ms, None)
+    }
+
+    /// Includes the start of the period and excludes its end.
+    pub fn compute_metrics_summary_for_project_window(
+        &self,
+        project_id: Option<&str>,
+        since_ms: Option<i64>,
+        until_ms: Option<i64>,
+    ) -> Result<yunta_domain::metrics::MetricsSummaryView, StoreError> {
         /// Reference baseline price in cents per 1M weighted tokens when per-run cost is unset.
         const BASELINE_CENTS_PER_MILLION_TOKENS: u64 = 300;
         /// One million tokens scaling divisor for cost estimation.
@@ -1422,6 +1432,7 @@ impl SqliteStore {
 
         let conn = self.lock_reader()?;
         let since_floor = since_ms.unwrap_or(i64::MIN);
+        let end = until_ms.unwrap_or(i64::MAX);
         let map_agg = |r: &rusqlite::Row<'_>| -> rusqlite::Result<RunMetricsAgg> {
             Ok(RunMetricsAgg {
                 total_runs: r.get(0)?,
@@ -1472,9 +1483,9 @@ impl SqliteStore {
              FROM runs r
              LEFT JOIN run_starters rs ON rs.run_id = r.run_id
              WHERE COALESCE(NULLIF(rs.project_id, ''), NULLIF(NULLIF(r.project_id, ''), '01J00000000000000000000000'), 'default') = ?1
-               AND r.created_at_ms >= ?2",
+               AND r.created_at_ms >= ?2 AND r.created_at_ms < ?3",
             )?
-            .query_row(params![proj, since_floor], map_agg)?
+            .query_row(params![proj, since_floor, end], map_agg)?
         } else {
             conn.prepare_cached(
                 "SELECT
@@ -1492,9 +1503,9 @@ impl SqliteStore {
                 COALESCE(SUM(cache_read_tokens), 0),
                 COALESCE(SUM(estimated_cost_cents), 0)
              FROM runs
-             WHERE created_at_ms >= ?1",
+             WHERE created_at_ms >= ?1 AND created_at_ms < ?2",
             )?
-            .query_row([since_floor], map_agg)?
+            .query_row([since_floor, end], map_agg)?
         };
 
         // True statistical median duration over finished runs using linear-time O(N) selection
@@ -1511,18 +1522,18 @@ impl SqliteStore {
                      LEFT JOIN run_starters rs ON rs.run_id = r.run_id
                      WHERE r.status = 'finished'
                        AND COALESCE(NULLIF(rs.project_id, ''), NULLIF(NULLIF(r.project_id, ''), '01J00000000000000000000000'), 'default') = ?1
-                       AND r.created_at_ms >= ?2",
+                       AND r.created_at_ms >= ?2 AND r.created_at_ms < ?3",
                 )?;
-                let mut rows = stmt.query(params![proj, since_floor])?;
+                let mut rows = stmt.query(params![proj, since_floor, end])?;
                 while let Some(row) = rows.next()? {
                     durs.push(row.get::<_, i64>(0)?);
                 }
             } else {
                 let mut stmt = conn.prepare_cached(
                     "SELECT CASE WHEN updated_at_ms >= created_at_ms THEN updated_at_ms - created_at_ms ELSE 0 END
-                     FROM runs WHERE status = 'finished' AND created_at_ms >= ?1",
+                     FROM runs WHERE status = 'finished' AND created_at_ms >= ?1 AND created_at_ms < ?2",
                 )?;
-                let mut rows = stmt.query([since_floor])?;
+                let mut rows = stmt.query([since_floor, end])?;
                 while let Some(row) = rows.next()? {
                     durs.push(row.get::<_, i64>(0)?);
                 }
@@ -1545,23 +1556,25 @@ impl SqliteStore {
         let quarantined_flaky: i64 = if let Some(proj) = project_id {
             conn.prepare_cached(
                 "SELECT COALESCE(SUM(CASE WHEN quarantined != 0 THEN 1 ELSE 0 END), 0)
-                 FROM flaky_tests WHERE project_id = ?1 AND last_seen_ms >= ?2",
+                 FROM flaky_tests WHERE project_id = ?1 AND last_seen_ms >= ?2 AND last_seen_ms < ?3",
             )?
-            .query_row(params![proj, since_floor], |r| r.get(0))?
+            .query_row(params![proj, since_floor, end], |r| r.get(0))?
         } else {
             conn.prepare_cached(
                 "SELECT COALESCE(SUM(CASE WHEN quarantined != 0 THEN 1 ELSE 0 END), 0)
-                 FROM flaky_tests WHERE last_seen_ms >= ?1",
+                 FROM flaky_tests WHERE last_seen_ms >= ?1 AND last_seen_ms < ?2",
             )?
-            .query_row([since_floor], |r| r.get(0))?
+            .query_row([since_floor, end], |r| r.get(0))?
         };
 
         // Audit rows are organization-wide; omit cross-tenant totals when filtered to one project.
         let policy_refusals: i64 = if project_id.is_some() {
             0
         } else {
-            conn.prepare_cached("SELECT COUNT(*) FROM audit WHERE allowed = 0 AND at_ms >= ?1")?
-                .query_row([since_floor], |r| r.get(0))?
+            conn.prepare_cached(
+                "SELECT COUNT(*) FROM audit WHERE allowed = 0 AND at_ms >= ?1 AND at_ms < ?2",
+            )?
+            .query_row([since_floor, end], |r| r.get(0))?
         };
 
         let total_u = u64::try_from(total_runs).unwrap_or(0);
@@ -1583,6 +1596,7 @@ impl SqliteStore {
             .unwrap_or(10_000);
 
         Ok(yunta_domain::metrics::MetricsSummaryView {
+            window: Some(yunta_domain::metrics::MetricsWindow { since_ms, until_ms }),
             flow: Some(yunta_domain::metrics::FlowMetrics {
                 total_runs: total_u,
                 running_runs: u64::try_from(running_runs).unwrap_or(0),
@@ -1604,6 +1618,11 @@ impl SqliteStore {
                 engine_faults: u64::try_from(engine_faults).unwrap_or(0),
             }),
             economics: Some(yunta_domain::metrics::EconomicsMetrics {
+                cost_basis: Some(if recorded_cost_u > 0 {
+                    yunta_domain::metrics::CostBasis::Recorded
+                } else {
+                    yunta_domain::metrics::CostBasis::WeightedTokens
+                }),
                 total_weighted_tokens: weighted_u,
                 total_cache_read_tokens: cache_u,
                 avg_weighted_tokens_per_run: avg_tokens,
@@ -4875,6 +4894,7 @@ pub(crate) fn event_digests(body: &EventBody) -> Vec<&Digest> {
             }
         }
         EventBody::RunStopped { .. }
+        | EventBody::RunCorrectionLinked { .. }
         | EventBody::RunResumed { .. }
         | EventBody::RunClosed
         | EventBody::GrantRecorded { .. }

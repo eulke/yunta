@@ -1,4 +1,6 @@
 import { execFileSync } from "node:child_process";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
 
 const BASE_URL = process.env.YUNTA_E2E_URL ?? "http://127.0.0.1:8787";
@@ -202,14 +204,14 @@ test.describe("Live Yunta Web Workspace", () => {
       await page.getByRole("button", { name: "Back" }).click();
     }
 
-    // Today
     await page.goto(`${BASE_URL}/today`, { waitUntil: "networkidle" });
+    await expect(page).toHaveURL(/\/inbox/);
     await expect(page.getByRole("heading", { level: 1 })).toBeVisible();
-    await maybeShot(page, testInfo.project.name, "today");
-    const overflowToday = await page.evaluate(
+    await maybeShot(page, testInfo.project.name, "inbox");
+    const overflowInbox = await page.evaluate(
       () => document.documentElement.scrollWidth - window.innerWidth,
     );
-    expect(overflowToday).toBeLessThanOrEqual(1);
+    expect(overflowInbox).toBeLessThanOrEqual(1);
 
     // Work
     await page.goto(`${BASE_URL}/work`, { waitUntil: "networkidle" });
@@ -818,4 +820,127 @@ test.describe("Live Yunta Web Workspace", () => {
     expect(consoleErrors).toEqual([]);
     expect(pageErrors).toEqual([]);
   });
+});
+
+test("recover a failed run without losing the open review", async ({ page }, info) => {
+  test.setTimeout(75000);
+  test.skip(
+    !BEARER_TOKEN || !YUNTA_E2E_REPO || !SEEDED_LINES,
+    "Requires the live workspace fixture",
+  );
+  const workflow = `recover-${info.project.name}`;
+  const check = `.yunta/workflows/${workflow}.yaml`;
+  const proof = `${workflow}.txt`;
+  const record = (name: string, contents: string) => {
+    writeFileSync(join(YUNTA_E2E_REPO, name), contents);
+    const git = (...args: string[]) => execFileSync("git", ["-C", YUNTA_E2E_REPO, ...args]);
+    git("add", "--", name);
+    git("commit", "-qm", `Add ${name}`, "--", name);
+  };
+  record(
+    check,
+    `version: 1
+defaults:
+  on_failure: { "*": { retry: 1 } }
+nodes:
+  check:
+    kind: command
+    script: |
+      test -s ${proof} || { echo 'Missing receipt' >&2; exit 7; }
+`,
+  );
+  const query = new URLSearchParams({
+    t: await mintFreshWebToken(),
+    place: SEEDED_PLACE,
+    lines: SEEDED_LINES,
+  });
+  await page.goto(`${BASE_URL}/runs/${SEEDED_RUN_ID}/decisions/${SEEDED_DECISION_ID}?${query}`, {
+    waitUntil: "networkidle",
+  });
+  const before = page.url();
+  const draft = page.getByLabel(`Add note on L${SEEDED_LINES}`);
+  const text = "Keep the review in progress";
+  await draft.fill(text);
+  await draft.evaluate((el) => (el as HTMLTextAreaElement).setSelectionRange(5, 15, "backward"));
+  const assertDraft = async () => {
+    await expect(draft).toBeFocused();
+    await expect(draft).toHaveValue(text);
+    expect(
+      await draft.evaluate((element) => {
+        const el = element as HTMLTextAreaElement;
+        return [el.selectionStart, el.selectionEnd, el.selectionDirection];
+      }),
+    ).toEqual([5, 15, "backward"]);
+    expect(page.url()).toBe(before);
+  };
+  const failed = await rpcCall<{ id: string; failures: { exit_code: number }[] }>("run.start", {
+    workflow,
+    ask_always: true,
+  });
+  expect(failed.failures.map((f) => f.exit_code)).toEqual([7, 7]);
+  const notice = page.getByRole("button", { name: /Review failures/ });
+  await expect(notice).toBeVisible({ timeout: 10000 });
+  await assertDraft();
+  await notice.click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByRole("listitem").filter({ hasText: "Exit 7" })).toHaveCount(2);
+  await maybeShot(page, info.project.name, "failure-review");
+  await dialog.getByRole("button", { name: "Stop run…" }).click();
+  await dialog.getByRole("button", { name: "Stop run", exact: true }).click();
+  await expect(dialog.getByRole("heading", { name: "Run stopped" })).toBeVisible();
+  const get = (run_id: string) =>
+    rpcCall<{ status: string; corrects?: string }>("run.get", { run_id });
+  expect((await get(failed.id)).status).toBe("stopped");
+  record(proof, "Receipt\n");
+  await dialog.getByRole("button", { name: "Prepare correction" }).click();
+  const setup = page.getByRole("dialog", { name: "Run a correction" });
+  await setup.getByRole("button", { name: "Start run" }).click();
+  await dialog.getByRole("button", { name: "Verify receipt" }).click();
+  await expect(dialog.getByText("Receipt verified", { exact: true })).toBeVisible();
+  const href = await dialog.getByRole("link", { name: "Open run details" }).getAttribute("href");
+  const corrected = href?.split("/").pop() ?? "";
+  expect(corrected).not.toBe(failed.id);
+  expect((await get(corrected)).corrects).toBe(failed.id);
+  expect((await get(failed.id)).status).toBe("stopped");
+  await maybeShot(page, info.project.name, "verified-correction");
+  if (info.project.name === "chromium-desktop")
+    await page.setViewportSize({ width: 390, height: 844 });
+  await dialog.getByRole("button", { name: "Back to my work" }).click();
+  await assertDraft();
+  await expect(draft).toBeInViewport();
+  await page.goto(`${BASE_URL}/inbox`, { waitUntil: "networkidle" });
+  await page.getByRole("link", { name: "Resume private note" }).click();
+  await expect(draft).toHaveValue(text);
+  await expect(draft).toBeFocused();
+  expect(await draft.evaluate((el) => (el as HTMLInputElement).selectionDirection)).toBe(
+    "backward",
+  );
+  await page
+    .getByRole("button", { name: /approve/i })
+    .first()
+    .click();
+  const sign = page.getByRole("button", { name: /sign approve/i });
+  await expect(sign).toBeVisible();
+  await expect(page.getByText(/One private note stays in this tab/)).toBeVisible();
+  const unopened = page.getByRole("checkbox");
+  if (await unopened.count()) await unopened.first().check();
+  await expect(sign).toBeEnabled();
+  await page.context().setOffline(true);
+  try {
+    await expect(sign).toBeDisabled();
+    await expect(page.getByText(/Signing is paused/)).toBeVisible();
+    await rpcCall("decision.note", {
+      run_id: SEEDED_RUN_ID,
+      decision_id: SEEDED_DECISION_ID,
+      part: { kind: "changed_file", path: SEEDED_PLACE.slice(5) },
+      text: "Recheck this diff before approval.",
+    });
+  } finally {
+    await page.context().setOffline(false);
+  }
+  await expect(page.getByText(/Cancel and inspect the updated state/i)).toBeVisible();
+  await expect(sign).toBeDisabled();
+  await page.getByRole("button", { name: "Back", exact: true }).click();
+  await expect(draft).toHaveValue(text);
+  await expect(page.getByText(/your private note is from revision/i)).toBeVisible();
 });

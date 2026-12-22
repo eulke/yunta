@@ -1594,18 +1594,28 @@ async fn multi_repo_rpc_params_oidc_browser_login_and_rest_rate_limit_contract()
         &unscoped_admin,
         "metrics.summary",
         json!(MetricsSummaryParams {
+            until_ms: None,
             since_ms: Some(FIXED_NOW_MS - 10_000),
             project: Some("proj-b".into()),
         }),
     )
     .await;
     assert_eq!(metrics_b["flow"]["total_runs"], 1);
+    let previous: Value = rpc_ok(
+        &disp,
+        &unscoped_admin,
+        "metrics.summary",
+        json!({ "since_ms": FIXED_NOW_MS - 20_000, "until_ms": FIXED_NOW_MS - 10_000, "project": "proj-b" }),
+    )
+    .await;
+    assert_eq!(previous["flow"]["total_runs"], 0);
 
     let metrics_future: Value = rpc_ok(
         &disp,
         &unscoped_admin,
         "metrics.summary",
         json!(MetricsSummaryParams {
+            until_ms: None,
             since_ms: Some(FIXED_NOW_MS + 10_000),
             project: Some("proj-b".into()),
         }),
@@ -1690,6 +1700,7 @@ async fn multi_repo_rpc_params_oidc_browser_login_and_rest_rate_limit_contract()
         &unscoped_admin,
         "metrics.summary",
         json!(MetricsSummaryParams {
+            until_ms: None,
             since_ms: None,
             project: Some("proj-c".into()),
         }),

@@ -112,6 +112,8 @@ fn sample_run_view(status: RunStatus) -> RunView {
         delivery: Vec::new(),
         pull_request: None,
         receipt: None,
+        failures: Vec::new(),
+        corrects: None,
         worker_recovery: None,
         work_item_fingerprint: None,
     }
@@ -947,6 +949,19 @@ async fn open_prints_token_query_param_matching_server() {
     )
     .await;
     assert_ne!(out_remote.exit_code, 0);
+    let inbox = run_cli_with_context(
+        &argv(&["--server", "https://yunta.example.com/team/", "open"]),
+        &tx_remote,
+        StreamContext::non_tty(),
+    )
+    .await;
+    assert!(
+        inbox
+            .stderr
+            .contains("https://yunta.example.com/team/inbox"),
+        "{}",
+        inbox.stderr
+    );
     assert!(
         tx_remote.recorded().is_empty(),
         "remote `yunta open --server` must not mint a local web token"
@@ -1600,7 +1615,7 @@ fn determine_auto_open_tui_respects_tty_env_and_non_interactive_flags() {
     // Interactive TTY auto-opens Runs, Run, and Decide.
     assert_eq!(
         determine_auto_open_tui(&parse(&[]), true, true, clean_env),
-        AutoOpenTarget::Runs
+        AutoOpenTarget::Inbox
     );
     assert_eq!(
         determine_auto_open_tui(&parse(&["status", "VWXY01"]), true, true, clean_env),

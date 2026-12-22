@@ -265,6 +265,27 @@ async fn policy_model_refusal_remote_only_no_self_approval_verified_check_and_au
     assert_eq!(disp.policy().step_network_calls(), 0);
     let dec_id = run.decisions.iter().find(|d| d.open).unwrap().id.clone();
 
+    for (client, allowed) in [(&alice, false), (&bob, true)] {
+        let params = json!({"run_id":run.id});
+        let detail: serde_json::Value = client.call("run.get", &params).await.unwrap();
+        let page: serde_json::Value = client.call("run.list", &json!({})).await.unwrap();
+        let row = page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == run.id.as_str())
+            .unwrap();
+        for item in [&detail, row] {
+            let decision = item["decisions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|d| d["id"] == dec_id.as_str())
+                .unwrap();
+            assert_eq!(decision["can_resolve"], allowed);
+        }
+    }
+
     // Self-approval by alice must be rejected with Forbidden (`no_self_approval`).
     let self_err = alice
         .call::<_, RunView>(

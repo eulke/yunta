@@ -36,4 +36,16 @@ Check that the workflow and repository match your intent. Then ask the assistant
 
 Ask the assistant for the status of that run, or open it in the [web app](web.md) with `yunta open <run-id>`. Use the same server and project. When a decision is ready, inspect the diff and the checks before you choose a route.
 
+## Review a failure with your assistant
+
+For local practice, run `yunta practice --failure` from a terminal and approve the proposed setup. Start the assistant from the example directory and give it the run ID.
+
+> Read this run using `run_get`. Show me the failed step, how many times it ran and its last exit status. Use `decision_get` to inspect the open decision. Preview retry and wait for my answer.
+
+The practice check exits with status 7 twice. A successful tool call means the assistant can read the result. The run still needs a decision. Retry uses the same commit. If the check needs a new commit, stop this attempt and [start a corrected run](../tutorial.md).
+
+The first `decision_resolve` call omits `confirmation_token`. Its `-32002` response contains the consequences, review revision and a single-use token. Check the option, input and consequences before you approve. The assistant repeats the same request with the token only after you agree.
+
+If another reviewer adds a note, ask the assistant to reread the decision and show the updated preview. A different option needs a separate preview. A closed decision needs no further confirmation. Read `run_get` to see what happened. When a receipt exists, ask the assistant to call `run_verify` and report `ok` and any reasons for failure.
+
 [Inspect the MCP tools and confirmation rules](../reference/protocol.md#control-mcp-server-yunta-mcp) · [How Yunta works](../concepts.md)

@@ -61,6 +61,15 @@ pub(crate) fn render_run_map(
     let mode = if app.steering { "STEER" } else { "NORMAL" };
     let hints = if app.steering {
         "Enter send steering  Esc cancel"
+    } else if run.status == yunta_domain::event::RunStatus::Stopped
+        && app.can(yunta_protocol::methods::Method::RunStart)
+    {
+        "C correct in a new run  u resume  Esc back"
+    } else if app.run_detail_tab == RunDetailTab::Receipt
+        && run.receipt.is_some()
+        && app.can(yunta_protocol::methods::Method::RunVerify)
+    {
+        "v verify receipt  j/k scroll  Esc back"
     } else {
         "1 DAG 2 Voice 3 Receipt 4 Events  j/k scroll  d decide  v live  m steer  ! interrupt  Esc back"
     };
@@ -234,6 +243,28 @@ fn render_dag_tab(
 
     let dag_inner_w = usize::from(dag_area.width.saturating_sub(2)).max(1);
     let mut dag_lines: Vec<Line<'static>> = Vec::new();
+    if let Some(original) = &run.corrects {
+        dag_lines.push(Line::from(Span::styled(
+            format!("Corrects {original}"),
+            theme.muted(),
+        )));
+    }
+    if let Some(reason) = &run.stop_reason {
+        dag_lines.push(Line::from(Span::styled(
+            format!(
+                "Stopped by {}",
+                yunta_render::views::stop_reason_label(reason)
+            ),
+            theme.tone(Tone::Warning),
+        )));
+    }
+    if let Some(failure) = run.failures.last() {
+        let detail = format!("Last failure  {}", crate::inbox::failure_summary(failure));
+        dag_lines.push(Line::from(Span::styled(
+            truncate_to_width(&detail, dag_inner_w, theme.ellipsis()),
+            theme.tone(Tone::Warning),
+        )));
+    }
     if let Some(graph) = app
         .run_graphs
         .get(&run.id)
@@ -432,6 +463,19 @@ fn render_receipt_tab(
     let inner_w = usize::from(area.width.saturating_sub(2)).max(1);
     let inner_h = usize::from(area.height.saturating_sub(2)).max(1);
     let mut lines: Vec<Line<'static>> = Vec::new();
+    if let Some(report) = app.verification(run) {
+        let (text, tone) = if report.ok {
+            ("Receipt verified".to_string(), Tone::Success)
+        } else {
+            (
+                format!("Verification failed. {}", report.reasons.join(" ")),
+                Tone::Danger,
+            )
+        };
+        for chunk in crate::geometry::hard_wrap_tokens(&text, inner_w) {
+            lines.push(Line::from(Span::styled(chunk, theme.tone(tone))));
+        }
+    }
     match &app.active_receipt {
         Some((rid, receipt)) if rid == &run.id => {
             lines.push(Line::from(Span::styled(
@@ -483,7 +527,11 @@ fn render_receipt_tab(
         }
         _ => {
             lines.push(Line::from(Span::styled(
-                "No receipt sealed yet for this run.",
+                if run.receipt.is_some() {
+                    "Loading receipt..."
+                } else {
+                    "No receipt sealed yet for this run."
+                },
                 theme.muted(),
             )));
         }

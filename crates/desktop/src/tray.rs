@@ -8,6 +8,7 @@
 //! - Neither the tray menu nor any OS notification ever approves a decision in one click:
 //!   every decision action brings the workstation forward and routes to Layer 2 confirmation.
 
+use crate::inbox::InboxTarget;
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
@@ -20,7 +21,7 @@ pub const DISABLE_TRAY_ENV: &str = "YUNTA_DESKTOP_DISABLE_TRAY";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayCommand {
     ShowMainWindow,
-    OpenPendingDecisions,
+    OpenInbox,
     OpenPalette,
     QuitApp,
 }
@@ -53,7 +54,7 @@ impl TrayHandle {
         let icon = build_tray_icon(false)?;
         let menu = Menu::new();
         let show_item = MenuItem::new("Show Yunta Workstation", true, None);
-        let pending_item = MenuItem::new("Pending Decisions (0)", true, None);
+        let pending_item = MenuItem::new("Inbox (0)", true, None);
         let palette_item = MenuItem::new("Switch Session...", true, None);
         let quit_item = MenuItem::new("Quit Yunta", true, None);
 
@@ -108,14 +109,14 @@ impl TrayHandle {
             return;
         }
         self.last_pending = count;
-        let label = format!("Pending Decisions ({count})");
+        let label = format!("Inbox ({count})");
         self.pending_item.set_text(label);
         let tip = if count == 0 {
             "Yunta Workstation".to_string()
         } else if count == 1 {
-            "Yunta Workstation: 1 decision waiting".to_string()
+            "Yunta Workstation: 1 action waiting".to_string()
         } else {
-            format!("Yunta Workstation: {count} decisions waiting")
+            format!("Yunta Workstation: {count} actions waiting")
         };
         // best-effort: tray daemon may restart independently of the workstation.
         let _ = self.tray.set_tooltip(Some(tip));
@@ -148,7 +149,7 @@ impl TrayHandle {
             if ev.id == self.show_id {
                 out.push(TrayCommand::ShowMainWindow);
             } else if ev.id == self.pending_id {
-                out.push(TrayCommand::OpenPendingDecisions);
+                out.push(TrayCommand::OpenInbox);
             } else if ev.id == self.palette_id {
                 out.push(TrayCommand::OpenPalette);
             } else if ev.id == self.quit_id {
@@ -206,66 +207,71 @@ fn build_tray_icon(has_pending: bool) -> Option<Icon> {
     Icon::from_rgba(mark.into_raw(), width, height).ok()
 }
 
-/// OS-abstracted desktop notification service routing attention strictly to Layer 2 confirmation.
+/// Emits a single passive alert for a newly actionable case. Only an explicit
+/// click opens Yunta. No question, log, draft or project path crosses the OS boundary.
 pub trait NotificationService: Send + Sync {
-    /// Emits an informational OS notification when a new decision awaits review.
-    ///
-    /// Never exposes a 1-click approve button; clicking or interacting focuses Yunta to review.
-    fn notify_decision_waiting(
-        &self,
-        run_short: &str,
-        node: &str,
-        question: &str,
-    ) -> Result<(), String>;
+    fn notify_case(&self, target: &InboxTarget) -> Result<bool, String>;
 }
 
-/// No-op notification service used in headless tests and timed smoke runs.
 #[derive(Debug, Default)]
 pub struct NoopNotificationService;
 
 impl NotificationService for NoopNotificationService {
-    fn notify_decision_waiting(
-        &self,
-        _run_short: &str,
-        _node: &str,
-        _question: &str,
-    ) -> Result<(), String> {
-        Ok(())
+    fn notify_case(&self, _target: &InboxTarget) -> Result<bool, String> {
+        Ok(false)
     }
 }
 
-/// Cross-platform OS notification service backed by `notify-rust` (`zbus` on Linux, native OS
-/// notifications on macOS and Windows) with graceful fallback when unbundled or headless.
 #[derive(Debug, Default)]
 pub struct OsNotificationService;
 
 impl NotificationService for OsNotificationService {
-    fn notify_decision_waiting(
-        &self,
-        run_short: &str,
-        node: &str,
-        question: &str,
-    ) -> Result<(), String> {
-        // On macOS, raw unbundled binaries outside a `.app` bundle cannot safely query
-        // NSUserNotificationCenter bundle identifiers without macOS logging errors; skip cleanly.
+    fn notify_case(&self, target: &InboxTarget) -> Result<bool, String> {
         #[cfg(target_os = "macos")]
+        if !std::env::current_exe()
+            .is_ok_and(|p| p.to_string_lossy().contains(".app/Contents/MacOS"))
         {
-            let in_app_bundle = std::env::current_exe()
-                .ok()
-                .is_some_and(|p| p.to_string_lossy().contains(".app/Contents/MacOS"));
-            if !in_app_bundle {
-                return Ok(());
-            }
+            return Err("Desktop alerts require a packaged app on macOS.".into());
         }
-
-        let summary = format!("Yunta decision waiting: r/{run_short} ({node})");
-        let body = format!("{question}\nOpen Yunta to review and confirm.");
-        notify_rust::Notification::new()
-            .summary(&summary)
-            .body(&body)
+        let summary = match target {
+            InboxTarget::Decision(..) => "Yunta · Decision waiting",
+            InboxTarget::Run(_) => "Yunta · Run stopped",
+        };
+        let handle = notify_rust::Notification::new()
+            .summary(summary)
+            .body(&format!(
+                "Open r/{} in Inbox to review your options.",
+                target.run().short_id()
+            ))
+            .action("review", "Review")
             .show()
-            .map(|_| ())
-            .map_err(|err| err.to_string())
+            .map_err(|err| err.to_string())?;
+        let mut open = false;
+        handle.wait_for_action(|action| open = matches!(action, "default" | "review" | "Review"));
+        Ok(open)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct NotificationTracker {
+    daemon: Option<String>,
+    live: std::collections::BTreeSet<InboxTarget>,
+}
+
+impl NotificationTracker {
+    pub fn reconcile(&mut self, daemon: &str, targets: &[InboxTarget]) -> Vec<InboxTarget> {
+        let fresh = if self.daemon.as_deref() == Some(daemon) {
+            targets
+                .iter()
+                .filter(|target| !self.live.contains(*target))
+                .cloned()
+                .collect()
+        } else {
+            self.daemon = Some(daemon.to_owned());
+            Vec::new()
+        };
+        self.live = targets.iter().cloned().collect();
+        fresh
     }
 }
 
@@ -293,8 +299,24 @@ mod tests {
     #[test]
     fn noop_notification_service_succeeds_silently_without_os_side_effects() {
         let svc = NoopNotificationService;
-        assert!(svc
-            .notify_decision_waiting("69G5FA", "plan-gate", "Approve plan?")
-            .is_ok());
+        let target = InboxTarget::Run(yunta_domain::id::RunId::example());
+        assert_eq!(svc.notify_case(&target), Ok(false));
+    }
+
+    #[test]
+    fn repeated_alerts_are_quiet_and_recovery_rearms_the_next_stop() {
+        use yunta_domain::id::{DecisionId, RunId};
+        let mut tracker = NotificationTracker::default();
+        let stop = InboxTarget::Run(RunId::example());
+        let decision = InboxTarget::Decision(RunId::example(), DecisionId::example());
+        let open = std::slice::from_ref(&decision);
+        let stopped = std::slice::from_ref(&stop);
+        assert!(tracker.reconcile("local", open).is_empty());
+        assert_eq!(tracker.reconcile("local", stopped), stopped);
+        assert!(tracker.reconcile("local", stopped).is_empty());
+        assert!(tracker.reconcile("local", &[]).is_empty());
+        assert_eq!(tracker.reconcile("local", stopped), stopped);
+        assert_eq!(tracker.reconcile("local", open), open);
+        assert!(tracker.reconcile("team", stopped).is_empty());
     }
 }

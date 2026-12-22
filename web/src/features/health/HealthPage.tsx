@@ -31,6 +31,8 @@ import {
   type HealthRange,
 } from "./healthData";
 
+import { PeriodComparison } from "./PeriodComparison";
+
 export interface HealthSearchParams {
   range?: HealthRange;
   project?: string;
@@ -53,13 +55,10 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
   const selectedProject =
     rawProjectParam === ALL_PROJECTS_SENTINEL ? null : (rawProjectParam ?? activeProject ?? null);
 
-  // Anchor `since_ms` to the current minute bucket and refresh every minute so rolling windows stay current.
-  const [nowMinuteMs, setNowMinuteMs] = useState(
-    () => Math.floor(Date.now() / MINUTE_MS) * MINUTE_MS,
-  );
+  const [nowMinuteMs, setNowMinuteMs] = useState(Date.now);
   useEffect(() => {
     const timer = setInterval(() => {
-      setNowMinuteMs(Math.floor(Date.now() / MINUTE_MS) * MINUTE_MS);
+      setNowMinuteMs(Date.now());
     }, MINUTE_MS);
     return () => clearInterval(timer);
   }, []);
@@ -74,11 +73,18 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
   const metricsParams = useMemo(
     () => ({
       since_ms: sinceMs,
+      until_ms: nowMinuteMs,
       ...(selectedProject ? { project: selectedProject } : {}),
     }),
-    [sinceMs, selectedProject],
+    [sinceMs, nowMinuteMs, selectedProject],
   );
   const metricsQuery = useMetricsSummary(workspaceReady, metricsParams);
+  const from = sinceMs - (nowMinuteMs - sinceMs);
+  const previous = useMetricsSummary(workspaceReady && !!metricsQuery.data?.window, {
+    ...metricsParams,
+    since_ms: from,
+    until_ms: sinceMs,
+  });
   const runsQuery = useRuns(true, workspaceReady, selectedProject);
 
   const metricsDisabled =
@@ -99,6 +105,7 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
     () =>
       buildHealthData({
         summary: metricsQuery.data,
+        denied: policyQuery.data?.policy.metrics_groups_deny ?? [],
         runs: runsQuery.data?.items ?? [],
         runsAvailable: runsQuery.isSuccess,
         flakyTests: flakyQuery.data?.tests ?? [],
@@ -109,6 +116,7 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
       }),
     [
       metricsQuery.data,
+      policyQuery.data?.policy.metrics_groups_deny,
       runsQuery.data?.items,
       runsQuery.isSuccess,
       flakyQuery.data?.tests,
@@ -617,7 +625,18 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
           {runsQuery.isError ? (
             <ErrorBanner error={runsQuery.error} onRetry={() => void runsQuery.refetch()} />
           ) : null}
-          {/* Clickable Outcome SummaryStrip with explicit denominator */}
+          {metricsQuery.data && !data.denied.has("flow") ? (
+            <PeriodComparison
+              data={data}
+              summary={metricsQuery.data}
+              previous={previous.data}
+              from={from}
+              split={sinceMs}
+              until={nowMinuteMs}
+              loading={previous.isLoading}
+              retry={previous.isError ? () => void previous.refetch() : undefined}
+            />
+          ) : null}
           {data.outcomesAvailable ? (
             <section aria-label="Outcome summary" className="space-y-3">
               <div className="flex flex-wrap items-baseline justify-between gap-2">
@@ -1011,7 +1030,7 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
                           {row.waiting}
                         </td>
                         <td className="py-2.5 pl-3 text-right font-mono tabular-nums text-ink-muted">
-                          {formatTokens(row.weightedTokens)}
+                          {data.denied.has("economics") ? "—" : formatTokens(row.weightedTokens)}
                         </td>
                       </tr>
                     ))}

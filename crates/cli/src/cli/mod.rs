@@ -27,6 +27,8 @@ pub use self::platform::{
     AdoptionAction, DeploymentAction, IngestAction, InitiativeAction, KnowledgeAction,
     LearningAction, MergeQueueAction, MetricsAction, WorkspaceAction,
 };
+#[cfg(unix)]
+pub use self::runs::PracticeArgs;
 pub use self::runs::{CheckArgs, DecideArgs, EventsAction, EventsArgs, RunArgs};
 
 /// Yunta: a workflow engine for software teams working with coding agents.
@@ -103,6 +105,10 @@ pub struct GlobalFlags {
 /// All top-level commands of the `yunta` CLI.
 #[derive(Debug, Clone, Subcommand)]
 pub enum Command {
+    /// Try a local Git project without an AI provider.
+    #[cfg(unix)]
+    Practice(PracticeArgs),
+
     /// Prepare the repository for Yunta.
     Init {
         /// Overwrite existing config and starter pack.

@@ -2,7 +2,7 @@
 //!
 //! Layout silhouette:
 //! - Unified `38px` custom transparent titlebar holding session tabs, quiet
-//!   pending-decision pill, multi-daemon switcher popover, and tear-off toggle.
+//!   Inbox, multi-daemon switcher popover, and tear-off toggle.
 //! - Left dock (`256px`, `Cmd+B`): repo/session tree with right-click context
 //!   menu, worktree Files tree, and native `ExternalPaths` folder drag-and-drop.
 //! - Center pane group (`surface_base`): `32px` tab strip, `24px` breadcrumb
@@ -21,8 +21,8 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     div, prelude::*, px, uniform_list, Context, Entity, ExternalPaths, FocusHandle, Focusable,
-    MouseButton, MouseMoveEvent, MouseUpEvent, Render, SharedString, UniformListScrollHandle,
-    Window, WindowControlArea,
+    KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent, Render, SharedString,
+    UniformListScrollHandle, Window, WindowControlArea,
 };
 use surco_tokens::{RadiusStep, Space, TypeRole};
 use yunta_domain::event::RunStatus;
@@ -32,9 +32,9 @@ use yunta_protocol::views::RunView;
 use crate::actions::{
     ArmAdjust, ArmApprove, CloseTab, CycleTheme, DismissOverlay, FocusAgent, FocusComposer,
     FocusFiles, FocusSessions, InterruptSession, MaximizeTerminal, NewSession, NextTab,
-    OpenInEditor, OpenPalette, OpenSettings, PrevTab, QuitApp, RefreshDaemon, SplitRight,
-    ToggleDiffMode, ToggleLeftDock, ToggleProofFold, ToggleRightDock, ToggleTearOff,
-    ToggleTerminal, ZoomIn, ZoomOut, ZoomReset, PRIMARY_MOD_LABEL,
+    OpenInEditor, OpenInbox, OpenPalette, OpenSettings, PrevTab, QuitApp, RefreshDaemon,
+    ReturnToWork, SplitRight, ToggleDiffMode, ToggleLeftDock, ToggleProofFold, ToggleRightDock,
+    ToggleTearOff, ToggleTerminal, VerifyReceipt, ZoomIn, ZoomOut, ZoomReset, PRIMARY_MOD_LABEL,
 };
 use crate::connection::DaemonConnection;
 use crate::geometry::{
@@ -177,6 +177,8 @@ pub struct MainWindow {
     split_workflow_canvas: Entity<WorkflowCanvasView>,
     split_factory_view: Entity<FactoryWorkspaceView>,
     files_scroll: UniformListScrollHandle,
+    interrupted_focus: Option<FocusHandle>,
+    reviews: std::collections::BTreeMap<String, Entity<PlanReviewView>>,
     focus: FocusHandle,
     sessions_focus: FocusHandle,
     files_focus: FocusHandle,
@@ -424,6 +426,8 @@ impl MainWindow {
             split_workflow_canvas,
             split_factory_view,
             files_scroll: UniformListScrollHandle::new(),
+            interrupted_focus: None,
+            reviews: Default::default(),
             focus: cx.focus_handle(),
             sessions_focus: cx.focus_handle(),
             files_focus: cx.focus_handle(),
@@ -557,6 +561,125 @@ impl MainWindow {
     pub fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.palette
             .update(cx, |p, cx| p.open_and_focus(window, cx));
+    }
+
+    pub fn show_inbox(
+        &mut self,
+        target: Option<crate::inbox::InboxTarget>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.store.read(cx).inbox.return_to.is_none() {
+            self.interrupted_focus = window.focused(cx);
+        }
+        self.store.update(cx, |s, cx| {
+            s.open_inbox();
+            s.needs_project_picker = false;
+            s.bottom_dock_maximized = false;
+            s.close_palette();
+            if let Some(target) = target {
+                s.open_case(&target);
+            }
+            cx.notify();
+        });
+        window.focus(&self.focus, cx);
+        self.connection
+            .update(cx, |c, cx| c.sync_active_session_data(cx));
+    }
+
+    fn return_to_work(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.store.update(cx, |s, cx| {
+            let restored = s.return_from_inbox();
+            cx.notify();
+            restored
+        }) {
+            let focus = self
+                .interrupted_focus
+                .take()
+                .unwrap_or_else(|| self.focus.clone());
+            window.focus(&focus, cx);
+            self.connection
+                .update(cx, |c, cx| c.sync_active_session_data(cx));
+        }
+    }
+
+    fn handle_workspace_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let s = self.store.read(cx);
+        let key = &event.keystroke;
+        if self.focus.is_focused(window)
+            && !s.palette_open
+            && s.armed_confirmation.is_none()
+            && matches!(
+                s.active_session()
+                    .and_then(|session| session.active_tab())
+                    .map(|tab| &tab.kind),
+                Some(TabKind::Workflow { .. })
+            )
+        {
+            self.workflow_canvas
+                .update(cx, |view, cx| view.handle_key_down(event, window, cx));
+            return;
+        }
+        if self.focus.is_focused(window)
+            && !s.palette_open
+            && s.armed_confirmation.is_none()
+            && matches!(
+                s.active_session()
+                    .and_then(|session| session.active_tab())
+                    .map(|tab| &tab.kind),
+                Some(TabKind::PlanReview { .. })
+            )
+        {
+            self.plan_review
+                .update(cx, |view, cx| view.handle_key_down(event, window, cx));
+            return;
+        }
+        if !self.focus.is_focused(window)
+            || key.modifiers.modified()
+            || s.palette_open
+            || s.armed_confirmation.is_some()
+            || s.armed_migration_confirmation.is_some()
+            || !matches!(
+                s.active_session()
+                    .and_then(|session| session.active_tab())
+                    .map(|tab| &tab.kind),
+                Some(TabKind::FactoryView {
+                    section: FactorySection::Inbox
+                })
+            )
+        {
+            return;
+        }
+        let cases = s.inbox_targets();
+        let ix = s
+            .inbox
+            .selection
+            .as_ref()
+            .and_then(|selected| cases.iter().position(|target| target == selected))
+            .unwrap_or(0);
+        let next = match key.key.as_str() {
+            "up" | "k" => ix.saturating_sub(1),
+            "down" | "j" => (ix + 1).min(cases.len().saturating_sub(1)),
+            "enter" if !event.is_held => {
+                if let Some(target) = cases.get(ix) {
+                    self.show_inbox(Some(target.clone()), window, cx);
+                }
+                cx.stop_propagation();
+                return;
+            }
+            _ => return,
+        };
+        self.store.update(cx, |s, cx| {
+            s.inbox.selection = cases.get(next).cloned();
+            cx.notify();
+        });
+        self.factory_view.read(cx).inbox_scroll.scroll_to_item(next);
+        cx.stop_propagation();
     }
 
     fn toggle_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -783,29 +906,52 @@ impl MainWindow {
             .flex_row()
             .items_center()
             .gap(theme.space(surco_tokens::Space::Sm))
-            .when(pending_count > 0, |row| {
+            .flex_shrink_0()
+            .when_some(s.inbox.return_to.as_ref(), |row, (session, _)| {
+                let label = s
+                    .runs
+                    .iter()
+                    .find(|run| run.id.as_str() == session)
+                    .map(|run| format!("Back to r/{}", run.id.short_id()))
+                    .unwrap_or_else(|| "Back to work".into());
                 row.child(
                     div()
-                        .id("titlebar-pending-pill")
+                        .id("inbox-return")
                         .cursor_pointer()
-                        .px(theme.space(surco_tokens::Space::Sm))
-                        .py(theme.space(surco_tokens::Space::Xs))
-                        .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
-                        .hover(|st| st.bg(theme.control_highlight()))
-                        .font_family(mono_font_family())
                         .text_size(theme.scaled(12.0))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme.tone_warning_fg())
-                        .child(SharedString::from(format!("◆ {pending_count}")))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.store.update(cx, |st, cx| {
-                                st.pending_popover_open = !st.pending_popover_open;
-                                st.daemon_popover_open = false;
-                                cx.notify();
-                            });
-                        })),
+                        .text_color(theme.tone_info_fg())
+                        .px(theme.space(Space::Sm))
+                        .child(label)
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.return_to_work(window, cx)),
+                        ),
                 )
             })
+            .child(
+                div()
+                    .id("titlebar-inbox")
+                    .cursor_pointer()
+                    .px(theme.space(Space::Sm))
+                    .py(theme.space(Space::Xs))
+                    .rounded(theme.radius(RadiusStep::Xs))
+                    .hover(|st| st.bg(theme.control_highlight()))
+                    .text_size(theme.scaled(12.0))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(if pending_count > 0 {
+                        theme.tone_warning_fg()
+                    } else {
+                        theme.ink_primary()
+                    })
+                    .child(format!(
+                        "Inbox  {pending_count}{}",
+                        if !s.online() && s.inbox.last_sync.is_some() {
+                            " · stale"
+                        } else {
+                            ""
+                        }
+                    ))
+                    .on_click(cx.listener(|this, _, window, cx| this.show_inbox(None, window, cx))),
+            )
             .child(
                 div()
                     .id("titlebar-daemon-chip")
@@ -833,7 +979,6 @@ impl MainWindow {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.store.update(cx, |st, cx| {
                             st.daemon_popover_open = !st.daemon_popover_open;
-                            st.pending_popover_open = false;
                             cx.notify();
                         });
                     })),
@@ -883,7 +1028,7 @@ impl MainWindow {
             .border_b_1()
             .border_color(theme.border_subtle())
             .window_control_area(WindowControlArea::Drag)
-            .child(tabs_row)
+            .child(tabs_row.flex_1().min_w_0())
             .child(right_controls)
             .into_any_element()
     }
@@ -1577,7 +1722,7 @@ impl MainWindow {
             .into_any_element()
     }
 
-    fn render_center_workspace(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn render_center_workspace(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let (
             theme,
             tabs,
@@ -1737,7 +1882,6 @@ impl MainWindow {
                             this.tab_overflow_open = !this.tab_overflow_open;
                             this.store.update(cx, |st, cx| {
                                 st.daemon_popover_open = false;
-                                st.pending_popover_open = false;
                                 cx.notify();
                             });
                             cx.notify();
@@ -1844,6 +1988,32 @@ impl MainWindow {
             });
 
         let active_session_id = self.store.read(cx).active_session_id.clone();
+        let s = self.store.read(cx);
+        self.reviews.retain(|id, _| {
+            s.sessions
+                .values()
+                .any(|session| session.open_tabs.iter().any(|tab| &tab.id == id))
+        });
+        if let Some(tab) = active_tab
+            .as_ref()
+            .filter(|tab| matches!(tab.kind, TabKind::PlanReview { .. }))
+        {
+            self.plan_review = self
+                .reviews
+                .entry(tab.id.clone())
+                .or_insert_with(|| {
+                    cx.new(|cx| {
+                        PlanReviewView::new(
+                            self.store.clone(),
+                            self.connection.clone(),
+                            Some(self.confirmation.clone()),
+                            WindowOrigin::Main,
+                            cx,
+                        )
+                    })
+                })
+                .clone();
+        }
         let primary_hosts = TabViewHosts {
             session_id: &active_session_id,
             plan_review: &self.plan_review,
@@ -2304,11 +2474,12 @@ impl MainWindow {
                             .child(SharedString::from(format!("⎇ {branch}"))),
                     )
                     .when(pending > 0, |row| {
-                        row.child(
-                            div()
-                                .text_color(theme.tone_warning_fg())
-                                .child(SharedString::from(format!("◆ {pending} pending"))),
-                        )
+                        row.child(div().text_color(theme.tone_warning_fg()).child(
+                            SharedString::from(format!(
+                                "◆ {pending} pending{}",
+                                if s.online() { "" } else { " · stale" }
+                            )),
+                        ))
                     })
                     .when(in_maintenance, |row| {
                         row.child(
@@ -2642,102 +2813,6 @@ impl MainWindow {
             );
         }
 
-        if s.pending_popover_open {
-            let pending = s.all_open_decisions();
-            let mut pop = div()
-                .id("pending-decisions-popover")
-                .absolute()
-                .top(theme.scaled(TITLEBAR_HEIGHT_PX + 2.0))
-                .right(theme.scaled(110.0))
-                .w(theme.scaled(320.0))
-                .p(theme.space(Space::Sm))
-                .rounded(theme.radius(RadiusStep::Md))
-                .bg(theme.surface_overlay())
-                .border_1()
-                .border_color(theme.border_default())
-                .shadow(theme.shadow(theme.tokens.shadows.md))
-                .flex()
-                .flex_col()
-                .gap(theme.space(surco_tokens::Space::Xs))
-                .child(
-                    div()
-                        .px(theme.space(surco_tokens::Space::Sm))
-                        .py(theme.space(surco_tokens::Space::Xxs))
-                        .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme.ink_muted())
-                        .child("WAITING FOR YOUR DECISION"),
-                );
-
-            for (run_id, dec) in pending {
-                let rid_c = run_id.clone();
-                let did_c = dec.id.clone();
-                let label = s
-                    .loaded_decisions
-                    .get(&dec.id)
-                    .map(|d| d.question.clone())
-                    .unwrap_or_else(|| format!("Decision at {}", dec.node));
-                pop = pop.child(
-                    div()
-                        .id(SharedString::from(format!("pending-dec-{}", dec.id)))
-                        .cursor_pointer()
-                        .px(theme.space(surco_tokens::Space::Sm))
-                        .py(theme.space(surco_tokens::Space::Sm))
-                        .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
-                        .hover(|st| st.bg(theme.control_highlight()))
-                        .flex()
-                        .flex_col()
-                        .gap(theme.space(surco_tokens::Space::Xxs))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.store.update(cx, |st, cx| {
-                                st.open_decision_tab(&rid_c, &did_c);
-                                cx.notify();
-                            });
-                            this.connection.update(cx, |c, cx| {
-                                c.watch_run(rid_c.clone(), cx);
-                                c.load_decision(rid_c.clone(), did_c.clone(), cx);
-                            });
-                        }))
-                        .child(
-                            div()
-                                .text_size(theme.scaled(12.5))
-                                .text_color(theme.ink_primary())
-                                .child(SharedString::from(label)),
-                        )
-                        .child(
-                            div()
-                                .font_family(mono_font_family())
-                                .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
-                                .text_color(theme.ink_muted())
-                                .child(SharedString::from(format!(
-                                    "r/{} | {}",
-                                    run_id.short_id(),
-                                    dec.node
-                                ))),
-                        ),
-                );
-            }
-            let store_dismiss = self.store.clone();
-            return Some(
-                div()
-                    .id("pending-popover-backdrop")
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .size_full()
-                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                        store_dismiss.update(cx, |st, cx| {
-                            st.pending_popover_open = false;
-                            cx.notify();
-                        });
-                    })
-                    .child(pop.on_mouse_down(MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                    }))
-                    .into_any_element(),
-            );
-        }
-
         None
     }
 }
@@ -2770,10 +2845,51 @@ impl Render for MainWindow {
         };
         let compact_focus_frame = f32::from(window.bounds().size.width) < FOCUS_FRAME_BREAKPOINT_PX;
         let show_left_inline = left_open && !compact_focus_frame;
-        let show_right_inline = right_open && !compact_focus_frame;
+        let show_right_inline =
+            right_open && !compact_focus_frame && self.store.read(cx).active_run().is_some();
         let show_left_drawer = left_open && compact_focus_frame;
         let show_right_drawer = right_open && compact_focus_frame;
 
+        let notice = self.store.read(cx).inbox.notice.clone().map(|target| {
+            let kind = match target {
+                crate::inbox::InboxTarget::Decision(..) => "Decision waiting",
+                crate::inbox::InboxTarget::Run(_) => "Run stopped",
+            };
+            div()
+                .id("inbox-new-case")
+                .flex()
+                .items_center()
+                .justify_between()
+                .px(theme.space(Space::Md))
+                .py(theme.space(Space::Xs))
+                .bg(theme.tone_warning_bg())
+                .text_color(theme.tone_warning_fg())
+                .text_size(theme.scaled(12.5))
+                .child(
+                    div()
+                        .id("review-inbox-notice")
+                        .cursor_pointer()
+                        .child(format!(
+                            "{kind} · r/{}    Review options  ›",
+                            target.run().short_id()
+                        ))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.show_inbox(Some(target.clone()), window, cx)
+                        })),
+                )
+                .child(
+                    div()
+                        .id("dismiss-inbox-notice")
+                        .cursor_pointer()
+                        .child("Dismiss")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.store.update(cx, |s, cx| {
+                                s.inbox.notice = None;
+                                cx.notify();
+                            })
+                        })),
+                )
+        });
         let titlebar = self.render_titlebar(cx);
         let maintenance_banner = maintenance_banner_info.map(|(reason, blocking_count)| {
             let suffix = if blocking_count == 1 {
@@ -2925,6 +3041,28 @@ impl Render for MainWindow {
             )
             .on_mouse_move(cx.listener(Self::handle_dock_drag_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_dock_drag_end))
+            .on_key_down(cx.listener(Self::handle_workspace_key_down))
+            .on_action(
+                cx.listener(|this, _: &OpenInbox, window, cx| this.show_inbox(None, window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &ReturnToWork, window, cx| this.return_to_work(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &VerifyReceipt, _, cx| {
+                let s = this.store.read(cx);
+                let target = s.active_run().map(|run| run.id.clone()).or_else(|| {
+                    let targets = s.inbox_targets();
+                    s.inbox
+                        .selection
+                        .as_ref()
+                        .filter(|target| targets.contains(target))
+                        .or(targets.first())
+                        .map(|target| target.run().clone())
+                });
+                if let Some(id) = target {
+                    this.connection.update(cx, |c, cx| c.verify_receipt(id, cx));
+                }
+            }))
             .on_action(cx.listener(|this, _: &OpenPalette, window, cx| {
                 this.toggle_palette(window, cx);
             }))
@@ -3147,12 +3285,8 @@ impl Render for MainWindow {
                             s.close_palette();
                         }
                         handled = true;
-                    } else if s.daemon_popover_open
-                        || s.pending_popover_open
-                        || s.context_menu_run.is_some()
-                    {
+                    } else if s.daemon_popover_open || s.context_menu_run.is_some() {
                         s.daemon_popover_open = false;
-                        s.pending_popover_open = false;
                         s.context_menu_run = None;
                         handled = true;
                     } else if s
@@ -3184,6 +3318,7 @@ impl Render for MainWindow {
             }))
             .child(titlebar)
             .children(maintenance_banner)
+            .children(notice)
             .child(
                 div()
                     .flex_1()

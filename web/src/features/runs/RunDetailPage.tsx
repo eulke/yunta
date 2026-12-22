@@ -13,7 +13,7 @@ import {
   Send,
   Square,
 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { ConfirmModal } from "../../components/ConfirmModal";
 import {
   EmptyState,
@@ -40,6 +40,10 @@ import {
 } from "../../protocol/queries";
 
 export type RunDetailTab = "map" | "logs" | "receipt" | "events";
+
+const StartRunDialog = lazy(async () => ({
+  default: (await import("../work/StartRunDialog")).StartRunDialog,
+}));
 
 function nodeStatusColor(status: string | null | undefined): string {
   switch (status) {
@@ -104,6 +108,8 @@ export function RunDetailPage({ runId, tab }: { runId: string; tab: RunDetailTab
 
   const canRun = hasMinimumRole(initQuery.data?.role, "runner");
   const [copiedId, setCopiedId] = useState(false);
+  const [correcting, setCorrecting] = useState(false);
+  const [stopping, setStopping] = useState(false);
   const [closeOpen, setCloseOpen] = useState(false);
   const [autoTail, setAutoTail] = useState(true);
   const [steerText, setSteerText] = useState("");
@@ -268,10 +274,15 @@ export function RunDetailPage({ runId, tab }: { runId: string; tab: RunDetailTab
               variant="secondary"
               size="sm"
               disabled={mutations.stopRun.isPending}
-              onClick={() => mutations.stopRun.mutate({ run_id: run.id })}
+              onClick={() => setStopping(true)}
             >
               <Square className="h-3.5 w-3.5" />
               Stop
+            </Button>
+          ) : null}
+          {canRun && run.status === "stopped" ? (
+            <Button size="sm" variant="secondary" onClick={() => setCorrecting(true)}>
+              Prepare correction
             </Button>
           ) : null}
           {canRun && run.status === "stopped" ? (
@@ -402,7 +413,7 @@ export function RunDetailPage({ runId, tab }: { runId: string; tab: RunDetailTab
         </details>
       )}
 
-      {mutations.stopRun.isError ? (
+      {mutations.stopRun.isError && !stopping ? (
         <div className="mt-4">
           <ErrorBanner error={mutations.stopRun.error} />
         </div>
@@ -429,6 +440,42 @@ export function RunDetailPage({ runId, tab }: { runId: string; tab: RunDetailTab
         </div>
       ) : null}
 
+      {run.corrects ? (
+        <p className="px-4 py-3 text-label">
+          Correction for{" "}
+          <Link
+            className="text-tone-accent-fg underline"
+            to="/runs/$runId"
+            params={{ runId: run.corrects }}
+          >
+            {shortRunId(run.corrects)}
+          </Link>
+        </p>
+      ) : null}
+      {run.failures?.length ? (
+        <details
+          open={run.status === "stopped" || pending.some((item) => item.kind === "failure")}
+          className="px-4 py-3 text-label [overflow-wrap:anywhere]"
+        >
+          <summary className="cursor-pointer font-semibold">
+            Failed attempts ({run.failures.length})
+          </summary>
+          <ol className="mt-2 space-y-2">
+            {run.failures.map((failure) => (
+              <li key={`${failure.node}:${failure.visit}:${failure.at}`}>
+                {new Date(failure.at).toLocaleString()} · {failure.node} · Attempt {failure.visit} ·{" "}
+                {failure.kind.replaceAll("_", " ")}
+                {failure.exit_code != null ? ` · Exit ${failure.exit_code}` : ""}
+              </li>
+            ))}
+          </ol>
+          {run.status === "stopped" ? (
+            <p className="mt-2 text-ink-muted">
+              Resume keeps this run’s base. To test a new commit, prepare a correction.
+            </p>
+          ) : null}
+        </details>
+      ) : null}
       {run.worker_recovery ? (
         <div className="mt-4 flex items-center gap-2.5 rounded-md border border-tone-warning-border bg-tone-warning-bg px-4 py-2.5 text-label text-tone-warning-fg">
           <AlertTriangle className="h-4 w-4 shrink-0" />
@@ -800,6 +847,30 @@ export function RunDetailPage({ runId, tab }: { runId: string; tab: RunDetailTab
         )}
       </div>
 
+      {correcting ? (
+        <Suspense fallback={<p role="status">Loading setup…</p>}>
+          <StartRunDialog open correction={run} onOpenChange={setCorrecting} />
+        </Suspense>
+      ) : null}
+      <ConfirmModal
+        open={stopping}
+        onOpenChange={setStopping}
+        title="Stop this run?"
+        description="This interrupts active work. Check the project and run before stopping."
+        confirmLabel="Stop run"
+        confirmTone="danger"
+        busy={mutations.stopRun.isPending}
+        disabled={!canRun || (run.status !== "running" && run.status !== "waiting")}
+        revisionKey={run.revision}
+        onConfirm={() =>
+          mutations.stopRun.mutate({ run_id: run.id }, { onSuccess: () => setStopping(false) })
+        }
+      >
+        <p className="text-body">
+          {run.project} · {run.workflow} · {shortRunId(run.id)}
+        </p>
+        {mutations.stopRun.isError ? <ErrorBanner error={mutations.stopRun.error} /> : null}
+      </ConfirmModal>
       <ConfirmModal
         open={closeOpen}
         onOpenChange={(open) => {

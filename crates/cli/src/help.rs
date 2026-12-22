@@ -63,7 +63,17 @@ const HELP_GAP: &str = "  ";
 /// Visible subcommands grouped in the order a person meets them.
 /// Every visible subcommand belongs to exactly one group.
 pub(crate) const GROUPS: [(&str, &[&str]); 6] = [
-    ("Start", &["init", "doctor", "login", "logout"]),
+    (
+        "Start",
+        &[
+            #[cfg(unix)]
+            "practice",
+            "init",
+            "doctor",
+            "login",
+            "logout",
+        ],
+    ),
     ("Workflows", &["new", "show", "check", "graph", "schema"]),
     (
         "Runs and decisions",

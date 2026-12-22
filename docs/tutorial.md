@@ -1,10 +1,58 @@
 # Run your first workflow in 5 minutes
 
-Create a temporary Git repository, run a shell check, answer a human decision gate, and verify the receipt. This quickstart uses only Git, a shell, and [Yunta on macOS or Linux](guides/configure.md#install-yunta)—no model provider, API key, or GitHub account required.
+Run a local check, make a decision and verify the receipt. You need Git, a shell and [Yunta on macOS or Linux](guides/configure.md#install-yunta). The example runs without an AI provider, API key or remote repository.
 
-**Your route:** Initialize a repository → Define a 2-node workflow → Run and pause at a gate → Decide → Verify the receipt
+## Practice in a new folder
 
-## 1. Prepare a disposable repository
+Choose a folder name that does not exist. Preview the files and the commit before you create the project.
+
+```sh
+yunta practice --directory intro-demo --dry-run
+yunta practice --directory intro-demo --yes
+```
+
+The check reads `README.md`. The run pauses with exit code `3` for your decision. Save the full run ID. Use it in place of `<run-id>` in the commands below.
+
+```sh
+cd intro-demo
+yunta open <run-id>
+```
+
+Choose **Check again** in the browser. The check runs again and opens a new decision on the same run. Choose **Accept**, then [verify the receipt](#verify-the-receipt). To stay in the terminal, use these commands.
+
+```sh
+yunta decide <run-id> repeat
+yunta decide <run-id> accept
+```
+
+## Recover from a failed command
+
+Start from a directory outside the first example. The recovery workflow expects a file that does not exist yet.
+
+```sh
+yunta practice --failure --directory receipt-demo --dry-run
+yunta practice --failure --directory receipt-demo --yes
+cd receipt-demo
+```
+
+Copy the full ID of this run as `<failed-run-id>`. The check exits with code `7` twice, then asks you to decide. Retry uses the same base commit. Stop this run before you check a new commit.
+
+```sh
+yunta status <failed-run-id>
+yunta decide <failed-run-id> stop
+printf '%s\\n' 'Example receipt' > receipt.txt
+git add receipt.txt
+git -c user.name=Practice -c user.email=practice@example.invalid commit -m "Add receipt"
+yunta run check-receipt --corrects <failed-run-id>
+```
+
+The new run links to the stopped run. Keep both IDs. [Verify the receipt](#verify-the-receipt) with the new ID. Use `yunta status <failed-run-id>` to see the original attempts.
+
+## Build the workflow by hand
+
+To see how the example works, start in a new directory and follow the steps below.
+
+### 1. Prepare a disposable repository
 
 Git requires a user name, email, and an initial commit on the base branch:
 
@@ -21,7 +69,7 @@ yunta list
 
 `yunta init --dry-run` previews every file before writing. Initialization creates `.yunta/config.yaml` and installs the starter pack (`yunta/fix` and `yunta/review`). Those starter workflows invoke an agent; the workflow below runs purely with a shell command and a gate.
 
-## 2. Add a check and a human gate
+### 2. Add a check and a human gate
 
 Create `.yunta/workflows/` (`mkdir -p .yunta/workflows`) and save `.yunta/workflows/intro.yaml`:
 
@@ -46,7 +94,7 @@ nodes:
 - `check` runs `test -s README.md` inside a clean worktree checked out at the base commit.
 - `review` waits on `after: [check]` and pauses for a person. Choosing `repeat` loops back to `check` at most twice.
 
-## 3. Check and start the run
+### 3. Check and start the run
 
 ```sh
 yunta check intro
@@ -58,7 +106,7 @@ yunta run intro --json
 > [!TIP]
 > Exit code `3` is a normal pause, not an error. In shell scripts with `set -e`, handle exit code `3` explicitly. If `check` fails instead of opening `review`, make sure `README.md` is committed on `main` and [check host readiness](guides/configure.md#check-readiness).
 
-## 4. Resolve the decision
+### 4. Resolve the decision
 
 Replace `<run-id>` with the ID from step 3 (any unique 4–26 character trailing suffix works):
 
@@ -69,7 +117,9 @@ yunta decide <run-id> accept
 
 To try the loop-back route first, resolve with `repeat` instead of `accept`, inspect the reopened decision, and then accept. You can also open the same waiting decision visually in the browser with `yunta open <run-id>`.
 
-## 5. Verify the receipt
+## Verify the receipt
+
+Replace `<run-id>` with the ID of a finished run.
 
 ```sh
 yunta receipt <run-id>

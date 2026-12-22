@@ -51,9 +51,14 @@ The relay identifies the service. Human actions also need a verified mapping to 
 
 Send issue and issue-comment webhooks to `POST /webhook`. The listener verifies `X-Hub-Signature-256`, tracks delivery IDs and ignores bot or marked replies. Enable the issue label trigger if you want to start from a label. Pull request reviews can request a forge sync.
 
+Post `/yunta note <anchor> <text>` on one line in its own comment. If the comment spans multiple lines, the bridge leaves the original text in GitHub and replies **Note not added**. To keep the line breaks, copy the note into **Add note** in the linked review. To try again in GitHub, post a new single-line comment. Edits to an existing comment do not trigger another attempt.
+
+On the pull request, compare the commit in **Yunta verification** with the head you intend to review. A pending result means the run has no current verdict for that commit. A reviewer’s approval does not count as a check. If a command fails, inspect the step, attempt and available exit code. Open the decision to see the evidence and current choices. A mapped reviewer with permission can also use the decision ID in the suggested reply. Open the receipt link after the run finishes to check what it delivers.
+
 ```bash
 yunta --server https://yunta.example --token "$YUNTA_TOKEN" bridge github \
   --workflow yunta/fix \
+  --public-url https://yunta.example \
   --listen 127.0.0.1:8781 \
   --webhook-secret "$YUNTA_GITHUB_WEBHOOK_SECRET" \
   --repo owner/repo \
@@ -64,9 +69,12 @@ yunta --server https://yunta.example --token "$YUNTA_TOKEN" bridge github \
 
 Send Jira issue and comment events to `POST /webhook`. Use a shared webhook secret or the supported Connect JWT verification. Configure the organization groups that can supply trusted content. The bridge can post formatted comments, PR links and configured issue transitions.
 
+Follow the issue comment to the open decision, stopped run or final receipt. If Jira denies a transition, the comment stays on the issue. Check the bridge log for the issue key and transition ID, confirm which transitions the service account can perform from the current status and move the issue manually if needed. Replaying a recorded comment leaves the issue status alone.
+
 ```bash
 yunta --server https://yunta.example --token "$YUNTA_TOKEN" bridge jira \
   --workflow yunta/fix \
+  --public-url https://yunta.example \
   --listen 127.0.0.1:8782 \
   --webhook-secret "$YUNTA_JIRA_WEBHOOK_SECRET" \
   --jira-url https://acme.atlassian.net \
@@ -88,6 +96,8 @@ yunta --server https://yunta.example --token "$YUNTA_TOKEN" bridge slack \
   --allowed-user U0123456789 \
   --channel C0123456789
 ```
+
+A failure card shows the step and the last available attempt for that step. Open the review to check the current choices. If another person acts first, the thread shows the recorded decision. Check the receipt separately to see what the run verifies. If Slack cannot acknowledge a post, check the thread before sending it again.
 
 ## Check the round trip
 

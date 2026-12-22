@@ -18,6 +18,7 @@ import { ActiveProjectProvider } from "../../lib/project";
 import { ThemeProvider } from "../../lib/theme";
 import { YuntaRpcError, yuntaClient } from "../../protocol/client";
 import type { Config, DaemonStatusView, InitializeResult } from "../../protocol/generated";
+import * as studioLayout from "./studioLayout";
 import { type EditorSearchParams, WorkflowStudioPage } from "./WorkflowStudioPage";
 
 if (typeof globalThis.ResizeObserver === "undefined") {
@@ -362,6 +363,8 @@ describe("WorkflowStudioPage", () => {
       expect(screen.getByRole("button", { name: /1 issue/i })).toBeTruthy();
     });
 
+    expect((screen.getByRole("button", { name: "Save" }) as HTMLButtonElement).disabled).toBe(true);
+
     // YAML editor DOM node remains mounted when switching Properties -> YAML -> Run -> YAML.
     const editorHostBefore = screen.getByLabelText("Workflow YAML editor");
     fireEvent.click(screen.getByRole("tab", { name: "YAML" }));
@@ -381,6 +384,99 @@ describe("WorkflowStudioPage", () => {
           (!el.getAttribute("data-handleid") || el.getAttribute("data-handleid") === "null"),
       ),
     ).toBe(true);
+  });
+
+  async function openWorkflow(engine: DomainWasmEngine, role: InitializeResult["role"] = "admin") {
+    setDomainWasmEngineForTest(engine);
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue({ ...ADMIN_INIT, role });
+    vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "config.get") return SAMPLE_CONFIG as never;
+      if (method === "workflow.check") return { ok: true, diagnostics: [] } as never;
+      if (method === "workflow.get")
+        return {
+          name: "work",
+          place: { kind: "project" },
+          revision: "rev-1",
+          gates: {},
+          inputs: [],
+          source: "version: 1\nnodes:\n  plan:\n    kind: command\n    script: echo current\n",
+        } as never;
+      return { items: [] } as never;
+    });
+    renderStudio("work", {}, new QueryClient({ defaultOptions: { queries: { retry: false } } }));
+    await screen.findByRole("option", { name: "plan" });
+  }
+
+  it("keeps the graph inspectable for viewers without a write path", async () => {
+    await openWorkflow(makeFakeEngine(), "viewer");
+    fireEvent.change(screen.getByLabelText("Select node"), { target: { value: "plan" } });
+    expect(screen.queryByRole("button", { name: /^(Save|Add node|Connect)$/ })).toBeNull();
+    expect(screen.queryByLabelText("Node ID")).toBeNull();
+    fireEvent.click(screen.getByRole("tab", { name: "YAML" }));
+    expect(
+      screen.getByRole("textbox", { name: "Workflow YAML" }).getAttribute("aria-readonly"),
+    ).toBe("true");
+  });
+
+  it("keeps the YAML and inspector available when graph layout fails", async () => {
+    const layout = vi.spyOn(studioLayout, "buildStudioFlowElements").mockImplementation(() => {
+      throw new Error("Cannot compute positions");
+    });
+    await openWorkflow(makeFakeEngine());
+    fireEvent.click(await screen.findByRole("button", { name: "Show YAML" }));
+    expect(screen.getByLabelText("Workflow YAML editor").textContent).toContain("echo current");
+    layout.mockRestore();
+    fireEvent.click(screen.getByRole("button", { name: "Retry canvas" }));
+    await waitFor(() => expect(document.querySelector(".react-flow__node")).toBeTruthy());
+  });
+
+  it("keeps pending values across inspector navigation and waits for Apply before renaming", async () => {
+    const engine = makeFakeEngine();
+    const parse = engine.parseAndCheckWorkflow;
+    engine.parseAndCheckWorkflow = (source) => {
+      const result = parse(source);
+      const node = result.graph?.nodes[0];
+      if (node) {
+        node.kind = "command";
+        node.options = [];
+        node.id = source.includes("prepare:") ? "prepare" : "plan";
+        node.properties = [["script", source.includes("echo next") ? "echo next" : "echo current"]];
+      }
+      return result;
+    };
+    engine.applyWorkflowEdit = (source, edit) => {
+      const op = Array.isArray(edit) ? edit[0] : edit;
+      return {
+        ok: true,
+        source:
+          op.op === "rename_node"
+            ? source.replace("plan:", "prepare:")
+            : source.replace("echo current", "echo next"),
+      };
+    };
+    await openWorkflow(engine);
+    const choose = screen.getByLabelText("Select node");
+    fireEvent.change(choose, { target: { value: "plan" } });
+    const click = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
+    const value = (label: string) => (screen.getByLabelText(label) as HTMLInputElement).value;
+    fireEvent.change(screen.getByLabelText("Script"), { target: { value: "echo next" } });
+    fireEvent.change(screen.getByLabelText("Node ID"), { target: { value: "prepare" } });
+    click("Rename");
+    expect(screen.getByText(/apply or cancel script/i)).toBeTruthy();
+    expect((screen.getByRole("button", { name: "Save" }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByRole("tab", { name: "YAML" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Properties" }));
+    expect(value("Script")).toBe("echo next");
+    expect(value("Node ID")).toBe("prepare");
+    click("Apply");
+    expect(value("Node ID")).toBe("prepare");
+    click("Rename");
+    click("Undo");
+    expect(value("Node ID")).toBe("plan");
+    expect(value("Script")).toBe("echo next");
+    click("Redo");
+    expect(value("Node ID")).toBe("prepare");
   });
 
   it("unifies structural and YAML undo/redo and requires 2-step confirmation before overwriting on conflict", async () => {

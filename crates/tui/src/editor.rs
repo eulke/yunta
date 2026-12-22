@@ -1,8 +1,7 @@
-//! Foreground `$VISUAL`/`$EDITOR` controller for lossless YAML workflow and
-//! configuration editing with span-accurate local diagnostics.
+//! Foreground `$VISUAL`/`$EDITOR` controller for unsent notes and lossless YAML edits.
 //!
 //! This module is the sole subprocess-spawning boundary inside `yunta-tui`.
-//! It stages exact YAML bytes into an owner-only temporary file, splits
+//! It stages the current text into an owner-only temporary file, splits
 //! `$VISUAL`/`$EDITOR` without invoking a shell, runs the editor directly while
 //! [`surco_tty::RawTerminal::with_released_terminal`] holds the paused reader
 //! and cooked terminal, and reads edited bytes back verbatim so comments,
@@ -161,98 +160,74 @@ pub fn append_editor_target_args(cmd: &mut Vec<String>, path: &Path, jump_line: 
 /// directly (no shell), reads back the exact bytes, and extracts span diagnostics.
 #[must_use]
 pub fn run_external_editor(req: &EditorRequest) -> EditorOutcome {
+    run_external_editor_with_argv(req, &editor_argv())
+}
+
+fn editor_argv() -> Vec<String> {
     let visual = std::env::var("VISUAL").ok();
     let editor = std::env::var("EDITOR").ok();
-    let argv = resolve_editor_argv(visual.as_deref(), editor.as_deref());
-    run_external_editor_with_argv(req, &argv)
+    resolve_editor_argv(visual.as_deref(), editor.as_deref())
+}
+
+pub(crate) fn edit_note(initial: &str) -> Result<String, (String, String)> {
+    edit_text(initial, ".txt", None, &editor_argv())
+}
+
+fn edit_text(
+    initial: &str,
+    suffix: &str,
+    jump_line: Option<usize>,
+    argv: &[String],
+) -> Result<String, (String, String)> {
+    let unchanged = |message: String| (initial.to_string(), message);
+    let mut staged = tempfile::Builder::new()
+        .prefix("yunta-edit-")
+        .suffix(suffix)
+        .tempfile()
+        .map_err(|err| unchanged(format!("Could not create recovery buffer: {err}")))?;
+    staged
+        .as_file_mut()
+        .write_all(initial.as_bytes())
+        .and_then(|()| staged.as_file_mut().flush())
+        .map_err(|err| unchanged(format!("Could not write the draft: {err}")))?;
+    let mut full_argv = argv.to_vec();
+    append_editor_target_args(&mut full_argv, staged.path(), jump_line);
+    let (program, args) = full_argv
+        .split_first()
+        .ok_or_else(|| unchanged("No editor command configured ($VISUAL or $EDITOR).".into()))?;
+    let status = Command::new(program)
+        .args(args)
+        .status()
+        .map_err(|err| unchanged(format!("Could not launch editor `{program}`: {err}")))?;
+    let edited = std::fs::read_to_string(staged.path())
+        .map_err(|err| unchanged(format!("Could not read the edited draft: {err}")))?;
+    if status.success() {
+        return Ok(edited);
+    }
+    let code = status
+        .code()
+        .map_or_else(|| "signal".to_string(), |c| c.to_string());
+    Err((
+        edited,
+        format!("Editor `{program}` exited with status {code}. Edited buffer retained."),
+    ))
 }
 
 /// Executes an explicit pre-split `argv` against a staged temporary file.
 #[must_use]
 pub fn run_external_editor_with_argv(req: &EditorRequest, base_argv: &[String]) -> EditorOutcome {
-    let mut staged = match tempfile::Builder::new()
-        .prefix("yunta-edit-")
-        .suffix(".yaml")
-        .tempfile()
-    {
-        Ok(f) => f,
-        Err(err) => {
+    let edited = match edit_text(&req.initial_source, ".yaml", req.jump_line, base_argv) {
+        Ok(text) => text,
+        Err((source, message)) => {
             return EditorOutcome::Failed {
                 target: req.target.clone(),
                 label: req.label.clone(),
-                source: req.initial_source.clone(),
+                source,
                 expected_revision: req.expected_revision.clone(),
-                message: format!("Could not create recovery buffer: {err}"),
-            };
+                message,
+            }
         }
     };
-    if let Err(err) = staged
-        .as_file_mut()
-        .write_all(req.initial_source.as_bytes())
-        .and_then(|()| staged.as_file_mut().flush())
-    {
-        return EditorOutcome::Failed {
-            target: req.target.clone(),
-            label: req.label.clone(),
-            source: req.initial_source.clone(),
-            expected_revision: req.expected_revision.clone(),
-            message: format!("Could not write staged YAML: {err}"),
-        };
-    }
-
-    let mut full_argv = base_argv.to_vec();
-    append_editor_target_args(&mut full_argv, staged.path(), req.jump_line);
-    let Some((program, args)) = full_argv.split_first() else {
-        return EditorOutcome::Failed {
-            target: req.target.clone(),
-            label: req.label.clone(),
-            source: req.initial_source.clone(),
-            expected_revision: req.expected_revision.clone(),
-            message: "No editor command configured ($VISUAL or $EDITOR).".to_string(),
-        };
-    };
-
-    let status = match Command::new(program).args(args).status() {
-        Ok(s) => s,
-        Err(err) => {
-            return EditorOutcome::Failed {
-                target: req.target.clone(),
-                label: req.label.clone(),
-                source: req.initial_source.clone(),
-                expected_revision: req.expected_revision.clone(),
-                message: format!("Could not launch editor `{program}`: {err}"),
-            };
-        }
-    };
-
-    let edited = match std::fs::read_to_string(staged.path()) {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            return EditorOutcome::Failed {
-                target: req.target.clone(),
-                label: req.label.clone(),
-                source: req.initial_source.clone(),
-                expected_revision: req.expected_revision.clone(),
-                message: format!("Could not read edited YAML buffer: {err}"),
-            };
-        }
-    };
-
-    if !status.success() {
-        let code = status
-            .code()
-            .map_or_else(|| "signal".to_string(), |c| c.to_string());
-        return EditorOutcome::Failed {
-            target: req.target.clone(),
-            label: req.label.clone(),
-            source: edited,
-            expected_revision: req.expected_revision.clone(),
-            message: format!(
-                "Editor `{program}` exited with status {code}; edited buffer retained."
-            ),
-        };
-    }
-
     if edited == req.initial_source && !req.save_unchanged {
         return EditorOutcome::Unchanged {
             label: req.label.clone(),

@@ -17,6 +17,8 @@ export interface WasmDiagnostic {
 export interface WasmGateOption {
   id: string;
   label: string;
+  requires?: string;
+  fits?: string;
   to?: string;
   max?: number;
 }
@@ -38,6 +40,7 @@ export interface WasmGraphNode {
   description?: string;
   runner?: string;
   detail?: string;
+  properties?: [string, string | null][];
   after: string[];
   reads: string[];
   writes: string[];
@@ -56,6 +59,7 @@ export interface WasmGraphEdge {
 }
 
 export interface WasmWorkflowGraph {
+  properties?: [string, string | null][];
   description: string;
   nodes: WasmGraphNode[];
   edges: WasmGraphEdge[];
@@ -84,7 +88,12 @@ export interface WasmNamingPreviewResult {
   error?: string;
 }
 
-/** Closed set of all 12 lossless structural workflow edits matching `yunta_domain::edit::WorkflowEdit`. */
+export type FailureAction =
+  | { action: "ask" }
+  | { action: "retry"; max: number }
+  | { action: "to"; target: string; max: number };
+
+/** Structural edits accepted by `yunta_domain::edit::WorkflowEdit`. */
 export type WorkflowEditOp =
   | { op: "add_node"; id: string; kind: string; detail: string }
   | { op: "remove_node"; id: string }
@@ -100,6 +109,24 @@ export type WorkflowEditOp =
       label: string;
       to: string | null;
       max: number | null;
+    }
+  | {
+      op: "update_option";
+      gate: string;
+      from: string;
+      id: string;
+      label: string;
+      to: string | null;
+      max: number | null;
+      requires: string | null;
+      fits: string | null;
+    }
+  | {
+      op: "edit_failure_route";
+      node: string;
+      from: string | null;
+      pattern: string;
+      route: FailureAction | null;
     }
   | { op: "remove_option"; gate: string; id: string }
   | { op: "move_option"; gate: string; id: string; index: number }

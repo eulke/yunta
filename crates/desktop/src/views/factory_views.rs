@@ -68,13 +68,14 @@ pub enum PendingDestructiveAction {
     OverwriteConfig(ConfigScope),
 }
 
-/// Stateful GPUI entity rendering all eight on-demand factory control-plane views.
+/// Stateful GPUI entity rendering the on-demand factory control-plane views.
 pub struct FactoryWorkspaceView {
     store: Entity<DesktopStore>,
     connection: Entity<DaemonConnection>,
     confirmation: Option<Entity<ConfirmationSheet>>,
     origin: WindowOrigin,
     active_section: FactorySection,
+    pub(crate) inbox_scroll: gpui::ScrollHandle,
     focus: FocusHandle,
     start_workflow_input: Entity<TextInput>,
     start_request_input: Entity<TextInput>,
@@ -243,6 +244,7 @@ impl FactoryWorkspaceView {
             confirmation: None,
             origin: WindowOrigin::Main,
             active_section: FactorySection::Work,
+            inbox_scroll: gpui::ScrollHandle::new(),
             focus: cx.focus_handle(),
             start_workflow_input,
             start_request_input,
@@ -4466,6 +4468,9 @@ impl Render for FactoryWorkspaceView {
         let header = self.render_header(&theme, cx);
         let body = match self.active_section {
             FactorySection::StartRun => self.render_start_run(&theme, cx),
+            FactorySection::Inbox => {
+                super::inbox::render(&self.store, &self.connection, &self.inbox_scroll, cx)
+            }
             FactorySection::Work => self.render_work(&theme, cx),
             FactorySection::Health => self.render_health(&theme, cx),
             FactorySection::Knowledge => self.render_knowledge(&theme, cx),
@@ -4483,7 +4488,9 @@ impl Render for FactoryWorkspaceView {
             .flex_col()
             .overflow_hidden()
             .bg(theme.surface_base())
-            .child(header)
+            .when(self.active_section != FactorySection::Inbox, |root| {
+                root.child(header)
+            })
             .child(body)
     }
 }
@@ -4891,7 +4898,7 @@ fn section_label(text: &str, theme: &DesktopTheme) -> gpui::Div {
         .child(SharedString::from(text.to_string()))
 }
 
-fn small_btn(
+pub(super) fn small_btn(
     id: &str,
     label: &str,
     enabled: bool,
@@ -4922,7 +4929,7 @@ fn small_btn(
     btn
 }
 
-fn primary_btn(
+pub(super) fn primary_btn(
     id: &str,
     label: &str,
     enabled: bool,

@@ -23,8 +23,26 @@ pub struct CheckArgs {
     pub profile: Option<CheckProfileArg>,
 }
 
-/// Arguments for `yunta run`.
+/// Arguments for local practice.
+#[cfg(unix)]
 #[derive(Debug, Clone, Args)]
+pub struct PracticeArgs {
+    /// New Git directory to create (defaults to a new temporary path).
+    #[arg(long, value_name = "PATH")]
+    pub directory: Option<PathBuf>,
+    /// Preview the files and stop before writing or starting a daemon.
+    #[arg(long, conflicts_with = "yes")]
+    pub dry_run: bool,
+    /// Create and run the example without a prompt. Required in scripts.
+    #[arg(long, short)]
+    pub yes: bool,
+    /// Practice recovery with a missing receipt.txt and one automatic retry.
+    #[arg(long)]
+    pub failure: bool,
+}
+
+/// Arguments for `yunta run`.
+#[derive(Debug, Default, Clone, Args)]
 pub struct RunArgs {
     /// Workflow name or `publisher/workflow` ref.
     pub workflow: String,
@@ -42,6 +60,9 @@ pub struct RunArgs {
     /// Git ref to use as the run base commit.
     #[arg(long, value_name = "REF")]
     pub base: Option<String>,
+    /// Link this launch to a stopped run of this workflow in this project.
+    #[arg(long, value_name = "RUN_ID")]
+    pub corrects: Option<yunta_domain::id::RunId>,
     /// Include uncommitted working tree changes.
     #[arg(long)]
     pub with_changes: bool,

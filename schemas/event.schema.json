@@ -944,6 +944,23 @@
           "type": "object"
         },
         {
+          "description": "The new run checks a correction to a stopped run in this project.",
+          "properties": {
+            "kind": {
+              "const": "run_correction_linked",
+              "type": "string"
+            },
+            "original": {
+              "$ref": "#/$defs/RunId"
+            }
+          },
+          "required": [
+            "kind",
+            "original"
+          ],
+          "type": "object"
+        },
+        {
           "properties": {
             "kind": {
               "const": "run_stopped",

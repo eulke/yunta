@@ -1008,6 +1008,16 @@ pub struct RunRequest {
     pub project: Option<String>,
 }
 
+/// Optional correction link on a normal run submission.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "RunRequest")]
+pub struct RunSubmission {
+    #[serde(flatten)]
+    pub run: RunRequest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corrects: Option<RunId>,
+}
+
 /// Validation scope for `run.preflight`.
 ///
 /// `Launch` (default) validates the complete run request including all required
@@ -1217,6 +1227,9 @@ pub struct WorkflowListParams {
 /// Parameters for `metrics.summary`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct MetricsSummaryParams {
+    /// Exclusive upper bound for adjacent time windows in Unix milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_ms: Option<i64>,
     /// Optional inclusive lower-bound timestamp in Unix milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since_ms: Option<i64>,
@@ -1572,7 +1585,7 @@ fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
             schema_val::<RunPreflightParams>(),
             schema_val::<PreflightReport>(),
         ),
-        Method::RunStart => (schema_val::<RunRequest>(), schema_val::<RunView>()),
+        Method::RunStart => (schema_val::<RunSubmission>(), schema_val::<RunView>()),
         Method::RunGet | Method::RunSync => (schema_val::<RunIdParams>(), schema_val::<RunView>()),
         Method::RunStop | Method::RunClose => {
             (schema_val::<RunActionParams>(), schema_val::<RunView>())

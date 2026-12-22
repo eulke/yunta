@@ -1,10 +1,10 @@
 # Use the desktop app
 
-Open `yunta-desktop --preview` for a sample workspace that needs no connection. For live work, select your daemon and open **Work**. Choose **Start Run**, select a workflow and enter your request. Check that the workflow is ready, then choose **Start Run** to launch it.
+Open `yunta-desktop` to see **Inbox**. **Needs you** counts decisions you can answer and unexpected stops you can address. A decision that covers a stop counts once. Read-only reviews and completed runs stay available below the actionable items. Opening an alert or dismissing it leaves the count unchanged.
 
-To review an existing run, select it in **Work** or follow a desktop notification. You can switch projects or daemons and return to the same review. You still confirm the action in the app.
+For a first local run, choose **Practice locally**. Copy `yunta practice --dry-run` into a terminal, inspect the destination, then run `yunta practice` and confirm. Use the same local daemon as the app. Refresh **Inbox**, open the README check and try **Check again**. Open the replacement decision, accept it, then choose **Verify receipt** on the finished run. The [practice guide](../tutorial.md#practice-in-a-new-folder) also shows how to use an explicit destination.
 
-Look for the ox in the system tray. An amber dot means a decision needs your attention. Choose **Pending Decisions** to open the review.
+To use a team server, choose **Join a team** or select a server at launch. For an offline walkthrough, use `yunta-desktop --preview`. In the sample review, compare the Retry-After question with the proof for the 30-second cap.
 
 ## Launching
 
@@ -42,10 +42,15 @@ On Windows, where there is no local Unix domain socket daemon, `yunta-desktop` c
 
 ## Pick up a review
 
-1. Use **Cmd+K** or **Ctrl+K** to find a decision, session, file or workflow. Switching sessions preserves scroll positions and draft notes.
-2. Inspect the summary, open the code diff and compare it with the proof. Toggle the diff layout with **Cmd+Shift+D** or **Ctrl+Shift+D**.
-3. Answer the required questions. Choose an option, read the confirmation sheet and confirm in the focused window. A newer revision requires a fresh review.
-4. To keep two tasks in view, move the active tab to its own window with **Cmd+Shift+O** or **Ctrl+Shift+O**. Closing that window returns the tab and cancels any pending confirmation there.
+Use **Cmd** on macOS and **Ctrl** on Linux and Windows for the shortcuts below.
+
+1. Press **Cmd+I** or choose **Inbox** from the tray. Use **↑** and **↓** to select a case and **Enter** to open it. Desktop alerts, where supported, open the case only when you select them. **Cmd+Shift+I** takes you back to the interrupted tab and its draft.
+2. With focus on the review, use **←** and **→** to move between sections, **D** for the diff and **Q** for questions. In the diff, move between lines with **↑** and **↓** and press **N** to draft a note. Toggle the diff layout with **Cmd+Shift+D**.
+3. Answer required questions and press the number beside an available option. Read the proposed action. **Space** acknowledges unopened items and **Tab** focuses adjustment instructions when available. Choose **Confirm** or press **Cmd+Enter** in the focused sheet. Plain **Enter** leaves the decision open.
+4. If the run changes, a stale confirmation closes. Review the current revision before choosing again. During a disconnect, the app keeps the last known count and your drafts. Reconnect before signing.
+5. Press **Cmd+Shift+O** to move the active tab to its own window. Closing that window returns the tab and cancels any pending confirmation there.
+
+A failed check shows the recorded attempts and available exit codes. Retry uses the same commit. If the files need to change, [stop and check the corrected commit](../tutorial.md#recover-from-a-failed-command). Select a finished run and press **Cmd+Shift+V** to [verify its receipt](../tutorial.md#verify-the-receipt) against the connected daemon.
 
 ## Inspect files and steer the agent
 
@@ -55,8 +60,10 @@ On a local macOS or Linux worktree, open a login shell with **Ctrl+backtick** or
 
 ## Start or edit work
 
-Use **Cmd+N** or **Ctrl+N** to start. Choose a workflow and inspect readiness. Readiness preflight checks repository configuration, providers, configured gateways, and workflow defaults without blocking on unsupplied form inputs, links unreachable gateways directly to **Providers** (which displays each profile's gateway origin, access class, and status badge), renders required inputs directly below **Request**, groups optional inputs under a collapsible **Workflow Inputs** section with typed chips and text fields, and updates launch availability immediately as you edit. Use **Recheck Preflight** after resolving a reported readiness problem. Open Settings with **Cmd+,** or **Ctrl+,** to inspect scopes and preview project edits. Saving project configuration requires administrator access.
+Choose **New run** or press **Cmd+N** or **Ctrl+N**. Select a workflow, enter the request and supply required inputs. **Workflow Inputs** contains optional values. If the readiness check reports an unreachable gateway, open **Providers**, check its origin and access, then choose **Recheck Preflight**. Choose **Start Run** when ready. Use **Cmd+,** or **Ctrl+,** for Settings. Only administrators can save project configuration.
 
-The workflow canvas lets you connect nodes and inspect YAML. Check the route and the save preview before applying a change. For an example, see [the same workflow in Studio](web.md#edit-a-workflow-in-studio).
+Open **Cmd+K** or **Ctrl+K** and select a workflow YAML file. Use the arrows to select a node. **F** toggles **Focus connections** to show just the selected node’s links. The layout and source stay in place. Press **C**, select another node and press **Enter** to link them or **Backspace** to disconnect them. Choose a dependency to reroute it.
+
+Select a gate and press the number next to an option. Change its label, destination or limit. Choose **Apply** or press **Cmd+Enter** or **Ctrl+Enter**. Review the YAML, undo any unwanted change, then choose **Check** and **Save**. If a property is still open, apply or cancel it first. See [the same workflow in Studio](web.md#edit-a-workflow-in-studio).
 
 [Find a desktop build](../compatibility.md#platform-and-artifact-matrix) · [Connect a team server](server.md) · [Review the same run in a browser](web.md)

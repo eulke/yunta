@@ -2074,13 +2074,17 @@
             "description": "Identifier of a gate option (`[a-z][a-z0-9_-]*`, including `changes_requested` for external PR gates).",
             "type": "string"
           },
+          "RunId": {
+            "description": "Unique ULID identifier of a workflow run.",
+            "type": "string"
+          },
           "RunnerName": {
             "description": "Identifier of a configured runner.",
             "type": "string"
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "description": "Parameter struct for `run.start`; `run.preflight` accepts [`RunPreflightParams`],\nwhich flattens `RunRequest` with an optional [`PreflightMode`].",
+        "description": "Optional correction link on a normal run submission.",
         "properties": {
           "ask_always": {
             "default": false,
@@ -2091,6 +2095,16 @@
             "type": [
               "string",
               "null"
+            ]
+          },
+          "corrects": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RunId"
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "gates": {
@@ -2193,6 +2207,13 @@
           "DecisionSummaryView": {
             "description": "Lightweight decision metadata embedded in [`RunView`] (full documents load via `decision.get`).",
             "properties": {
+              "can_resolve": {
+                "description": "The caller may resolve this decision. Shared notifications omit caller permissions.",
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
               "expires_at": {
                 "anyOf": [
                   {
@@ -2284,6 +2305,29 @@
             "description": "Content-addressed SHA-256 object digest (`sha256:<64 hex>`).",
             "type": "string"
           },
+          "FailureKind": {
+            "description": "Closed set of failure discriminants matching `on_failure` keys.",
+            "enum": [
+              "criteria",
+              "guards",
+              "scope",
+              "protected",
+              "silenced",
+              "document",
+              "findings",
+              "notes",
+              "command",
+              "merge",
+              "forge",
+              "session",
+              "contested",
+              "cap",
+              "checkout",
+              "interrupted",
+              "infra"
+            ],
+            "type": "string"
+          },
           "FindingId": {
             "description": "Unique ULID identifier of a review finding.",
             "type": "string"
@@ -2337,6 +2381,49 @@
               "severity",
               "summary",
               "settled"
+            ],
+            "type": "object"
+          },
+          "NodeFailureView": {
+            "description": "One recorded attempt. Only the command status is public, never its log or rule.",
+            "properties": {
+              "at": {
+                "$ref": "#/$defs/Timestamp"
+              },
+              "exit_code": {
+                "format": "int32",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "kind": {
+                "$ref": "#/$defs/FailureKind"
+              },
+              "node": {
+                "$ref": "#/$defs/NodePath"
+              },
+              "retry_at": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Timestamp"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "visit": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "node",
+              "visit",
+              "at",
+              "kind"
             ],
             "type": "object"
           },
@@ -3292,6 +3379,17 @@
               "null"
             ]
           },
+          "corrects": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RunId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A stopped run explicitly selected when starting this correction."
+          },
           "decisions": {
             "items": {
               "$ref": "#/$defs/DecisionSummaryView"
@@ -3301,6 +3399,13 @@
           "delivery": {
             "items": {
               "$ref": "#/$defs/DeliveryView"
+            },
+            "type": "array"
+          },
+          "failures": {
+            "description": "Attempts in event order, including steps that recover on retry.",
+            "items": {
+              "$ref": "#/$defs/NodeFailureView"
             },
             "type": "array"
           },
@@ -3522,6 +3627,13 @@
           "DecisionSummaryView": {
             "description": "Lightweight decision metadata embedded in [`RunView`] (full documents load via `decision.get`).",
             "properties": {
+              "can_resolve": {
+                "description": "The caller may resolve this decision. Shared notifications omit caller permissions.",
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
               "expires_at": {
                 "anyOf": [
                   {
@@ -3613,6 +3725,29 @@
             "description": "Content-addressed SHA-256 object digest (`sha256:<64 hex>`).",
             "type": "string"
           },
+          "FailureKind": {
+            "description": "Closed set of failure discriminants matching `on_failure` keys.",
+            "enum": [
+              "criteria",
+              "guards",
+              "scope",
+              "protected",
+              "silenced",
+              "document",
+              "findings",
+              "notes",
+              "command",
+              "merge",
+              "forge",
+              "session",
+              "contested",
+              "cap",
+              "checkout",
+              "interrupted",
+              "infra"
+            ],
+            "type": "string"
+          },
           "FindingId": {
             "description": "Unique ULID identifier of a review finding.",
             "type": "string"
@@ -3666,6 +3801,49 @@
               "severity",
               "summary",
               "settled"
+            ],
+            "type": "object"
+          },
+          "NodeFailureView": {
+            "description": "One recorded attempt. Only the command status is public, never its log or rule.",
+            "properties": {
+              "at": {
+                "$ref": "#/$defs/Timestamp"
+              },
+              "exit_code": {
+                "format": "int32",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "kind": {
+                "$ref": "#/$defs/FailureKind"
+              },
+              "node": {
+                "$ref": "#/$defs/NodePath"
+              },
+              "retry_at": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Timestamp"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "visit": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "node",
+              "visit",
+              "at",
+              "kind"
             ],
             "type": "object"
           },
@@ -4621,6 +4799,17 @@
               "null"
             ]
           },
+          "corrects": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RunId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A stopped run explicitly selected when starting this correction."
+          },
           "decisions": {
             "items": {
               "$ref": "#/$defs/DecisionSummaryView"
@@ -4630,6 +4819,13 @@
           "delivery": {
             "items": {
               "$ref": "#/$defs/DeliveryView"
+            },
+            "type": "array"
+          },
+          "failures": {
+            "description": "Attempts in event order, including steps that recover on retry.",
+            "items": {
+              "$ref": "#/$defs/NodeFailureView"
             },
             "type": "array"
           },
@@ -4865,6 +5061,13 @@
           "DecisionSummaryView": {
             "description": "Lightweight decision metadata embedded in [`RunView`] (full documents load via `decision.get`).",
             "properties": {
+              "can_resolve": {
+                "description": "The caller may resolve this decision. Shared notifications omit caller permissions.",
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
               "expires_at": {
                 "anyOf": [
                   {
@@ -4956,6 +5159,29 @@
             "description": "Content-addressed SHA-256 object digest (`sha256:<64 hex>`).",
             "type": "string"
           },
+          "FailureKind": {
+            "description": "Closed set of failure discriminants matching `on_failure` keys.",
+            "enum": [
+              "criteria",
+              "guards",
+              "scope",
+              "protected",
+              "silenced",
+              "document",
+              "findings",
+              "notes",
+              "command",
+              "merge",
+              "forge",
+              "session",
+              "contested",
+              "cap",
+              "checkout",
+              "interrupted",
+              "infra"
+            ],
+            "type": "string"
+          },
           "FindingId": {
             "description": "Unique ULID identifier of a review finding.",
             "type": "string"
@@ -5009,6 +5235,49 @@
               "severity",
               "summary",
               "settled"
+            ],
+            "type": "object"
+          },
+          "NodeFailureView": {
+            "description": "One recorded attempt. Only the command status is public, never its log or rule.",
+            "properties": {
+              "at": {
+                "$ref": "#/$defs/Timestamp"
+              },
+              "exit_code": {
+                "format": "int32",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "kind": {
+                "$ref": "#/$defs/FailureKind"
+              },
+              "node": {
+                "$ref": "#/$defs/NodePath"
+              },
+              "retry_at": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Timestamp"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "visit": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "node",
+              "visit",
+              "at",
+              "kind"
             ],
             "type": "object"
           },
@@ -5555,6 +5824,17 @@
                   "null"
                 ]
               },
+              "corrects": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "A stopped run explicitly selected when starting this correction."
+              },
               "decisions": {
                 "items": {
                   "$ref": "#/$defs/DecisionSummaryView"
@@ -5564,6 +5844,13 @@
               "delivery": {
                 "items": {
                   "$ref": "#/$defs/DeliveryView"
+                },
+                "type": "array"
+              },
+              "failures": {
+                "description": "Attempts in event order, including steps that recover on retry.",
+                "items": {
+                  "$ref": "#/$defs/NodeFailureView"
                 },
                 "type": "array"
               },
@@ -6245,6 +6532,13 @@
           "DecisionSummaryView": {
             "description": "Lightweight decision metadata embedded in [`RunView`] (full documents load via `decision.get`).",
             "properties": {
+              "can_resolve": {
+                "description": "The caller may resolve this decision. Shared notifications omit caller permissions.",
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
               "expires_at": {
                 "anyOf": [
                   {
@@ -6336,6 +6630,29 @@
             "description": "Content-addressed SHA-256 object digest (`sha256:<64 hex>`).",
             "type": "string"
           },
+          "FailureKind": {
+            "description": "Closed set of failure discriminants matching `on_failure` keys.",
+            "enum": [
+              "criteria",
+              "guards",
+              "scope",
+              "protected",
+              "silenced",
+              "document",
+              "findings",
+              "notes",
+              "command",
+              "merge",
+              "forge",
+              "session",
+              "contested",
+              "cap",
+              "checkout",
+              "interrupted",
+              "infra"
+            ],
+            "type": "string"
+          },
           "FindingId": {
             "description": "Unique ULID identifier of a review finding.",
             "type": "string"
@@ -6389,6 +6706,49 @@
               "severity",
               "summary",
               "settled"
+            ],
+            "type": "object"
+          },
+          "NodeFailureView": {
+            "description": "One recorded attempt. Only the command status is public, never its log or rule.",
+            "properties": {
+              "at": {
+                "$ref": "#/$defs/Timestamp"
+              },
+              "exit_code": {
+                "format": "int32",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "kind": {
+                "$ref": "#/$defs/FailureKind"
+              },
+              "node": {
+                "$ref": "#/$defs/NodePath"
+              },
+              "retry_at": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Timestamp"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "visit": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "node",
+              "visit",
+              "at",
+              "kind"
             ],
             "type": "object"
           },
@@ -7344,6 +7704,17 @@
               "null"
             ]
           },
+          "corrects": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RunId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A stopped run explicitly selected when starting this correction."
+          },
           "decisions": {
             "items": {
               "$ref": "#/$defs/DecisionSummaryView"
@@ -7353,6 +7724,13 @@
           "delivery": {
             "items": {
               "$ref": "#/$defs/DeliveryView"
+            },
+            "type": "array"
+          },
+          "failures": {
+            "description": "Attempts in event order, including steps that recover on retry.",
+            "items": {
+              "$ref": "#/$defs/NodeFailureView"
             },
             "type": "array"
           },
@@ -7628,6 +8006,13 @@
           "DecisionSummaryView": {
             "description": "Lightweight decision metadata embedded in [`RunView`] (full documents load via `decision.get`).",
             "properties": {
+              "can_resolve": {
+                "description": "The caller may resolve this decision. Shared notifications omit caller permissions.",
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
               "expires_at": {
                 "anyOf": [
                   {
@@ -7719,6 +8104,29 @@
             "description": "Content-addressed SHA-256 object digest (`sha256:<64 hex>`).",
             "type": "string"
           },
+          "FailureKind": {
+            "description": "Closed set of failure discriminants matching `on_failure` keys.",
+            "enum": [
+              "criteria",
+              "guards",
+              "scope",
+              "protected",
+              "silenced",
+              "document",
+              "findings",
+              "notes",
+              "command",
+              "merge",
+              "forge",
+              "session",
+              "contested",
+              "cap",
+              "checkout",
+              "interrupted",
+              "infra"
+            ],
+            "type": "string"
+          },
           "FindingId": {
             "description": "Unique ULID identifier of a review finding.",
             "type": "string"
@@ -7772,6 +8180,49 @@
               "severity",
               "summary",
               "settled"
+            ],
+            "type": "object"
+          },
+          "NodeFailureView": {
+            "description": "One recorded attempt. Only the command status is public, never its log or rule.",
+            "properties": {
+              "at": {
+                "$ref": "#/$defs/Timestamp"
+              },
+              "exit_code": {
+                "format": "int32",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "kind": {
+                "$ref": "#/$defs/FailureKind"
+              },
+              "node": {
+                "$ref": "#/$defs/NodePath"
+              },
+              "retry_at": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Timestamp"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "visit": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "node",
+              "visit",
+              "at",
+              "kind"
             ],
             "type": "object"
           },
@@ -8727,6 +9178,17 @@
               "null"
             ]
           },
+          "corrects": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RunId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A stopped run explicitly selected when starting this correction."
+          },
           "decisions": {
             "items": {
               "$ref": "#/$defs/DecisionSummaryView"
@@ -8736,6 +9198,13 @@
           "delivery": {
             "items": {
               "$ref": "#/$defs/DeliveryView"
+            },
+            "type": "array"
+          },
+          "failures": {
+            "description": "Attempts in event order, including steps that recover on retry.",
+            "items": {
+              "$ref": "#/$defs/NodeFailureView"
             },
             "type": "array"
           },
@@ -8987,6 +9456,13 @@
           "DecisionSummaryView": {
             "description": "Lightweight decision metadata embedded in [`RunView`] (full documents load via `decision.get`).",
             "properties": {
+              "can_resolve": {
+                "description": "The caller may resolve this decision. Shared notifications omit caller permissions.",
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
               "expires_at": {
                 "anyOf": [
                   {
@@ -9078,6 +9554,29 @@
             "description": "Content-addressed SHA-256 object digest (`sha256:<64 hex>`).",
             "type": "string"
           },
+          "FailureKind": {
+            "description": "Closed set of failure discriminants matching `on_failure` keys.",
+            "enum": [
+              "criteria",
+              "guards",
+              "scope",
+              "protected",
+              "silenced",
+              "document",
+              "findings",
+              "notes",
+              "command",
+              "merge",
+              "forge",
+              "session",
+              "contested",
+              "cap",
+              "checkout",
+              "interrupted",
+              "infra"
+            ],
+            "type": "string"
+          },
           "FindingId": {
             "description": "Unique ULID identifier of a review finding.",
             "type": "string"
@@ -9131,6 +9630,49 @@
               "severity",
               "summary",
               "settled"
+            ],
+            "type": "object"
+          },
+          "NodeFailureView": {
+            "description": "One recorded attempt. Only the command status is public, never its log or rule.",
+            "properties": {
+              "at": {
+                "$ref": "#/$defs/Timestamp"
+              },
+              "exit_code": {
+                "format": "int32",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "kind": {
+                "$ref": "#/$defs/FailureKind"
+              },
+              "node": {
+                "$ref": "#/$defs/NodePath"
+              },
+              "retry_at": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Timestamp"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "visit": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "node",
+              "visit",
+              "at",
+              "kind"
             ],
             "type": "object"
           },
@@ -10086,6 +10628,17 @@
               "null"
             ]
           },
+          "corrects": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RunId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A stopped run explicitly selected when starting this correction."
+          },
           "decisions": {
             "items": {
               "$ref": "#/$defs/DecisionSummaryView"
@@ -10095,6 +10648,13 @@
           "delivery": {
             "items": {
               "$ref": "#/$defs/DeliveryView"
+            },
+            "type": "array"
+          },
+          "failures": {
+            "description": "Attempts in event order, including steps that recover on retry.",
+            "items": {
+              "$ref": "#/$defs/NodeFailureView"
             },
             "type": "array"
           },
@@ -10535,6 +11095,13 @@
           "DecisionSummaryView": {
             "description": "Lightweight decision metadata embedded in [`RunView`] (full documents load via `decision.get`).",
             "properties": {
+              "can_resolve": {
+                "description": "The caller may resolve this decision. Shared notifications omit caller permissions.",
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
               "expires_at": {
                 "anyOf": [
                   {
@@ -10626,6 +11193,29 @@
             "description": "Content-addressed SHA-256 object digest (`sha256:<64 hex>`).",
             "type": "string"
           },
+          "FailureKind": {
+            "description": "Closed set of failure discriminants matching `on_failure` keys.",
+            "enum": [
+              "criteria",
+              "guards",
+              "scope",
+              "protected",
+              "silenced",
+              "document",
+              "findings",
+              "notes",
+              "command",
+              "merge",
+              "forge",
+              "session",
+              "contested",
+              "cap",
+              "checkout",
+              "interrupted",
+              "infra"
+            ],
+            "type": "string"
+          },
           "FindingId": {
             "description": "Unique ULID identifier of a review finding.",
             "type": "string"
@@ -10679,6 +11269,49 @@
               "severity",
               "summary",
               "settled"
+            ],
+            "type": "object"
+          },
+          "NodeFailureView": {
+            "description": "One recorded attempt. Only the command status is public, never its log or rule.",
+            "properties": {
+              "at": {
+                "$ref": "#/$defs/Timestamp"
+              },
+              "exit_code": {
+                "format": "int32",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "kind": {
+                "$ref": "#/$defs/FailureKind"
+              },
+              "node": {
+                "$ref": "#/$defs/NodePath"
+              },
+              "retry_at": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Timestamp"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "visit": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "node",
+              "visit",
+              "at",
+              "kind"
             ],
             "type": "object"
           },
@@ -11634,6 +12267,17 @@
               "null"
             ]
           },
+          "corrects": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RunId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A stopped run explicitly selected when starting this correction."
+          },
           "decisions": {
             "items": {
               "$ref": "#/$defs/DecisionSummaryView"
@@ -11643,6 +12287,13 @@
           "delivery": {
             "items": {
               "$ref": "#/$defs/DeliveryView"
+            },
+            "type": "array"
+          },
+          "failures": {
+            "description": "Attempts in event order, including steps that recover on retry.",
+            "items": {
+              "$ref": "#/$defs/NodeFailureView"
             },
             "type": "array"
           },
@@ -11864,6 +12515,13 @@
           "DecisionSummaryView": {
             "description": "Lightweight decision metadata embedded in [`RunView`] (full documents load via `decision.get`).",
             "properties": {
+              "can_resolve": {
+                "description": "The caller may resolve this decision. Shared notifications omit caller permissions.",
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
               "expires_at": {
                 "anyOf": [
                   {
@@ -11955,6 +12613,29 @@
             "description": "Content-addressed SHA-256 object digest (`sha256:<64 hex>`).",
             "type": "string"
           },
+          "FailureKind": {
+            "description": "Closed set of failure discriminants matching `on_failure` keys.",
+            "enum": [
+              "criteria",
+              "guards",
+              "scope",
+              "protected",
+              "silenced",
+              "document",
+              "findings",
+              "notes",
+              "command",
+              "merge",
+              "forge",
+              "session",
+              "contested",
+              "cap",
+              "checkout",
+              "interrupted",
+              "infra"
+            ],
+            "type": "string"
+          },
           "FindingId": {
             "description": "Unique ULID identifier of a review finding.",
             "type": "string"
@@ -12008,6 +12689,49 @@
               "severity",
               "summary",
               "settled"
+            ],
+            "type": "object"
+          },
+          "NodeFailureView": {
+            "description": "One recorded attempt. Only the command status is public, never its log or rule.",
+            "properties": {
+              "at": {
+                "$ref": "#/$defs/Timestamp"
+              },
+              "exit_code": {
+                "format": "int32",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "kind": {
+                "$ref": "#/$defs/FailureKind"
+              },
+              "node": {
+                "$ref": "#/$defs/NodePath"
+              },
+              "retry_at": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Timestamp"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "visit": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "node",
+              "visit",
+              "at",
+              "kind"
             ],
             "type": "object"
           },
@@ -12963,6 +13687,17 @@
               "null"
             ]
           },
+          "corrects": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RunId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A stopped run explicitly selected when starting this correction."
+          },
           "decisions": {
             "items": {
               "$ref": "#/$defs/DecisionSummaryView"
@@ -12972,6 +13707,13 @@
           "delivery": {
             "items": {
               "$ref": "#/$defs/DeliveryView"
+            },
+            "type": "array"
+          },
+          "failures": {
+            "description": "Attempts in event order, including steps that recover on retry.",
+            "items": {
+              "$ref": "#/$defs/NodeFailureView"
             },
             "type": "array"
           },
@@ -14134,6 +14876,23 @@
                   "workflow_digest",
                   "config",
                   "base_sha"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "The new run checks a correction to a stopped run in this project.",
+                "properties": {
+                  "kind": {
+                    "const": "run_correction_linked",
+                    "type": "string"
+                  },
+                  "original": {
+                    "$ref": "#/$defs/RunId"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "original"
                 ],
                 "type": "object"
               },
@@ -19477,6 +20236,13 @@
           "DecisionSummaryView": {
             "description": "Lightweight decision metadata embedded in [`RunView`] (full documents load via `decision.get`).",
             "properties": {
+              "can_resolve": {
+                "description": "The caller may resolve this decision. Shared notifications omit caller permissions.",
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
               "expires_at": {
                 "anyOf": [
                   {
@@ -22732,6 +23498,13 @@
           "DecisionSummaryView": {
             "description": "Lightweight decision metadata embedded in [`RunView`] (full documents load via `decision.get`).",
             "properties": {
+              "can_resolve": {
+                "description": "The caller may resolve this decision. Shared notifications omit caller permissions.",
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
               "expires_at": {
                 "anyOf": [
                   {
@@ -22823,6 +23596,29 @@
             "description": "Content-addressed SHA-256 object digest (`sha256:<64 hex>`).",
             "type": "string"
           },
+          "FailureKind": {
+            "description": "Closed set of failure discriminants matching `on_failure` keys.",
+            "enum": [
+              "criteria",
+              "guards",
+              "scope",
+              "protected",
+              "silenced",
+              "document",
+              "findings",
+              "notes",
+              "command",
+              "merge",
+              "forge",
+              "session",
+              "contested",
+              "cap",
+              "checkout",
+              "interrupted",
+              "infra"
+            ],
+            "type": "string"
+          },
           "FindingId": {
             "description": "Unique ULID identifier of a review finding.",
             "type": "string"
@@ -22876,6 +23672,49 @@
               "severity",
               "summary",
               "settled"
+            ],
+            "type": "object"
+          },
+          "NodeFailureView": {
+            "description": "One recorded attempt. Only the command status is public, never its log or rule.",
+            "properties": {
+              "at": {
+                "$ref": "#/$defs/Timestamp"
+              },
+              "exit_code": {
+                "format": "int32",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "kind": {
+                "$ref": "#/$defs/FailureKind"
+              },
+              "node": {
+                "$ref": "#/$defs/NodePath"
+              },
+              "retry_at": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Timestamp"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "visit": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "node",
+              "visit",
+              "at",
+              "kind"
             ],
             "type": "object"
           },
@@ -23831,6 +24670,17 @@
               "null"
             ]
           },
+          "corrects": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RunId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A stopped run explicitly selected when starting this correction."
+          },
           "decisions": {
             "items": {
               "$ref": "#/$defs/DecisionSummaryView"
@@ -23840,6 +24690,13 @@
           "delivery": {
             "items": {
               "$ref": "#/$defs/DeliveryView"
+            },
+            "type": "array"
+          },
+          "failures": {
+            "description": "Attempts in event order, including steps that recover on retry.",
+            "items": {
+              "$ref": "#/$defs/NodeFailureView"
             },
             "type": "array"
           },
@@ -31900,6 +32757,14 @@
               "integer",
               "null"
             ]
+          },
+          "until_ms": {
+            "description": "Exclusive upper bound for adjacent time windows in Unix milliseconds.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
           }
         },
         "title": "MetricsSummaryParams",
@@ -31907,6 +32772,14 @@
       },
       "result_schema": {
         "$defs": {
+          "CostBasis": {
+            "description": "Source of the aggregate cost estimate.",
+            "enum": [
+              "recorded",
+              "weighted_tokens"
+            ],
+            "type": "string"
+          },
           "EconomicsMetrics": {
             "description": "Economics and token usage quadrant summary metrics.",
             "properties": {
@@ -31914,6 +32787,16 @@
                 "format": "uint64",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "cost_basis": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/CostBasis"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "estimated_cost_cents": {
                 "format": "uint64",
@@ -32015,6 +32898,26 @@
             ],
             "type": "object"
           },
+          "MetricsWindow": {
+            "description": "Effective period after the organization applies retention.",
+            "properties": {
+              "since_ms": {
+                "format": "int64",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "until_ms": {
+                "format": "int64",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "type": "object"
+          },
           "QualityReworkMetrics": {
             "description": "Quality and rework quadrant summary metrics.",
             "properties": {
@@ -32085,6 +32988,16 @@
             "anyOf": [
               {
                 "$ref": "#/$defs/QualityReworkMetrics"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "window": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/MetricsWindow"
               },
               {
                 "type": "null"
@@ -32205,6 +33118,14 @@
       },
       "result_schema": {
         "$defs": {
+          "CostBasis": {
+            "description": "Source of the aggregate cost estimate.",
+            "enum": [
+              "recorded",
+              "weighted_tokens"
+            ],
+            "type": "string"
+          },
           "EconomicsMetrics": {
             "description": "Economics and token usage quadrant summary metrics.",
             "properties": {
@@ -32212,6 +33133,16 @@
                 "format": "uint64",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "cost_basis": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/CostBasis"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "estimated_cost_cents": {
                 "format": "uint64",
@@ -32354,6 +33285,36 @@
                   {
                     "type": "null"
                   }
+                ]
+              },
+              "window": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/MetricsWindow"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "type": "object"
+          },
+          "MetricsWindow": {
+            "description": "Effective period after the organization applies retention.",
+            "properties": {
+              "since_ms": {
+                "format": "int64",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "until_ms": {
+                "format": "int64",
+                "type": [
+                  "integer",
+                  "null"
                 ]
               }
             },
@@ -37082,6 +38043,23 @@
                   "workflow_digest",
                   "config",
                   "base_sha"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "The new run checks a correction to a stopped run in this project.",
+                "properties": {
+                  "kind": {
+                    "const": "run_correction_linked",
+                    "type": "string"
+                  },
+                  "original": {
+                    "$ref": "#/$defs/RunId"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "original"
                 ],
                 "type": "object"
               },
@@ -42147,6 +43125,13 @@
           "DecisionSummaryView": {
             "description": "Lightweight decision metadata embedded in [`RunView`] (full documents load via `decision.get`).",
             "properties": {
+              "can_resolve": {
+                "description": "The caller may resolve this decision. Shared notifications omit caller permissions.",
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
               "expires_at": {
                 "anyOf": [
                   {
@@ -42236,6 +43221,29 @@
           },
           "Digest": {
             "description": "Content-addressed SHA-256 object digest (`sha256:<64 hex>`).",
+            "type": "string"
+          },
+          "FailureKind": {
+            "description": "Closed set of failure discriminants matching `on_failure` keys.",
+            "enum": [
+              "criteria",
+              "guards",
+              "scope",
+              "protected",
+              "silenced",
+              "document",
+              "findings",
+              "notes",
+              "command",
+              "merge",
+              "forge",
+              "session",
+              "contested",
+              "cap",
+              "checkout",
+              "interrupted",
+              "infra"
+            ],
             "type": "string"
           },
           "FindingId": {
@@ -42468,6 +43476,49 @@
               "mode",
               "paused",
               "items"
+            ],
+            "type": "object"
+          },
+          "NodeFailureView": {
+            "description": "One recorded attempt. Only the command status is public, never its log or rule.",
+            "properties": {
+              "at": {
+                "$ref": "#/$defs/Timestamp"
+              },
+              "exit_code": {
+                "format": "int32",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "kind": {
+                "$ref": "#/$defs/FailureKind"
+              },
+              "node": {
+                "$ref": "#/$defs/NodePath"
+              },
+              "retry_at": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Timestamp"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "visit": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "node",
+              "visit",
+              "at",
+              "kind"
             ],
             "type": "object"
           },
@@ -43036,6 +44087,17 @@
                   "null"
                 ]
               },
+              "corrects": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "A stopped run explicitly selected when starting this correction."
+              },
               "decisions": {
                 "items": {
                   "$ref": "#/$defs/DecisionSummaryView"
@@ -43045,6 +44107,13 @@
               "delivery": {
                 "items": {
                   "$ref": "#/$defs/DeliveryView"
+                },
+                "type": "array"
+              },
+              "failures": {
+                "description": "Attempts in event order, including steps that recover on retry.",
+                "items": {
+                  "$ref": "#/$defs/NodeFailureView"
                 },
                 "type": "array"
               },

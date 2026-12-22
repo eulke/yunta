@@ -5,6 +5,10 @@
 //! `decision_resolve`, `workflow_check`), returning both the raw protocol JSON
 //! view (`structuredContent`) and a Markdown summary rendered through
 //! `yunta-render` and `surco-markdown`.
+//!
+//! A decision preview binds the actor, option, input and live revision to
+//! one confirmation in this server process. A receipt needs a separate
+//! `run_verify` call even when the decision submission succeeds.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -102,7 +106,7 @@ pub fn mcp_tools() -> Vec<Tool> {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
-            let description = match schema_desc {
+            let mut description = match schema_desc {
                 Some(summary) => format!(
                     "{summary} (protocol method `{}`, minimum role: `{}`)",
                     spec.method,
@@ -114,6 +118,13 @@ pub fn mcp_tools() -> Vec<Tool> {
                     role_label(spec.min_role)
                 ),
             };
+            match name.as_str() {
+                "run_get" => description.push_str(" Inspect status, authorized failure attempts and waiting decisions. A successful read can still describe a failed step."),
+                "decision_get" => description.push_str(" Review the question, offered options, notes, findings and available proof before choosing."),
+                "decision_resolve" => description.push_str(" Omit confirmation_token to preview consequences. Show the preview to the user and wait for approval. Then repeat the same request with the single-use token from error -32002. Read run_get after submission."),
+                "run_verify" => description.push_str(" Check a finished run's receipt. Inspect ok and reasons separately from tool success."),
+                _ => {}
+            }
             let mut input_schema = normalize_mcp_input_schema(spec.params_schema);
             augment_mcp_tool_schema(&name, &mut input_schema);
             Some(Tool::new(name, description, Arc::new(input_schema)))
@@ -453,7 +464,16 @@ fn map_protocol_error(method: Method, err: &ProtocolError) -> McpError {
             if method == Method::DecisionResolve
                 && err.rule.as_deref() == Some("stale_review_revision")
             {
-                McpError::new(JsonRpcErrorCode(JSONRPC_CONFIRMATION_REQUIRED), msg, data)
+                let mut data = data;
+                let remedy = "Read run_get and decision_get again, then request a new preview at the current revision.";
+                if let Some(Value::Object(fields)) = &mut data {
+                    fields.insert("remedy".into(), json!(remedy));
+                }
+                McpError::new(
+                    JsonRpcErrorCode(JSONRPC_CONFIRMATION_REQUIRED),
+                    format!("{msg} {remedy}"),
+                    data,
+                )
             } else {
                 McpError::new(JsonRpcErrorCode(JSONRPC_UNAVAILABLE_ACTION), msg, data)
             }
@@ -1165,6 +1185,20 @@ async fn handle_decision_resolve_call<T: McpTransport>(
     })?;
 
     if !dec.open {
+        if let Some(token) = confirmation_token {
+            pending_confirms.lock().await.remove(&token);
+            let remedy = "Read run_get to inspect the recorded result. Use run_verify when a receipt is available.";
+            return Err(McpError::new(
+                JsonRpcErrorCode(JSONRPC_CONFIRMATION_REQUIRED),
+                format!("The decision is closed. {remedy}"),
+                Some(json!({
+                    "code": "invalid_confirmation_token",
+                    "run_id": run.id,
+                    "decision_id": dec.id,
+                    "remedy": remedy,
+                })),
+            ));
+        }
         // Delegate already-resolved calls to the engine so identical replays remain
         // idempotent while conflicting options surface `-32005` (`decision_already_resolved`).
         return match transport.invoke(Method::DecisionResolve, clean_val).await {
@@ -1177,6 +1211,19 @@ async fn handle_decision_resolve_call<T: McpTransport>(
             }
             Err(err) => Err(map_protocol_error(Method::DecisionResolve, &err)),
         };
+    }
+    if run
+        .decisions
+        .iter()
+        .any(|d| d.id == dec.id && d.can_resolve == Some(false))
+    {
+        return Err(McpError::new(
+            JsonRpcErrorCode(JSONRPC_POLICY_OR_AUTH_REFUSED),
+            "This decision is read only. Ask an authorized approver to review it.",
+            Some(
+                json!({"code":"forbidden", "rule":"decision_read_only", "run_id":run.id, "decision_id":dec.id}),
+            ),
+        ));
     }
     if let Some(expected_rev) = params.expected_revision {
         if expected_rev != run.revision {
@@ -1280,19 +1327,35 @@ async fn handle_decision_resolve_call<T: McpTransport>(
         }
     }
 
-    let consequences =
+    let mut consequences =
         yunta_render::plan::format_confirm_consequences(ordinal + 1, entry, &dec, &[]);
+    let failure = if dec.kind == yunta_domain::event::DecisionKind::Failure {
+        if let Some(summary) = yunta_render::views::failure_summary(&run, Some(&dec.node)) {
+            consequences.push(summary);
+        }
+        run.failures.iter().rev().find(|f| f.node == dec.node)
+    } else {
+        None
+    };
 
-    let mint_token = |guard: &mut BTreeMap<String, PendingMcpConfirm>| -> String {
+    let preview = |guard: &mut BTreeMap<String, PendingMcpConfirm>,
+                   code: &str,
+                   headline: &str,
+                   remedy: &str| {
+        let mut bytes = [0u8; 16];
+        if getrandom::fill(&mut bytes).is_err() {
+            return McpError::internal_error(
+                "Cannot prepare a confirmation. Try the preview again.",
+                None,
+            );
+        }
         if guard.len() >= MAX_PENDING_MCP_CONFIRMS {
-            if let Some(oldest) = guard.keys().next().cloned() {
-                guard.remove(&oldest);
-            }
+            guard.pop_first();
         }
         let seq = confirm_seq.fetch_add(1, Ordering::Relaxed);
-        let tok = format!("mcp-confirm-{seq:020}-r{}", run.revision);
+        let token = format!("mcp-confirm-{seq:020}-{:032x}", u128::from_be_bytes(bytes));
         guard.insert(
-            tok.clone(),
+            token.clone(),
             PendingMcpConfirm {
                 run_id: params.run_id.as_str().to_string(),
                 decision_id: params.decision_id.as_str().to_string(),
@@ -1304,51 +1367,41 @@ async fn handle_decision_resolve_call<T: McpTransport>(
                 note_count: dec.notes.len(),
             },
         );
-        tok
-    };
-
-    let Some(token) = confirmation_token else {
-        let mut guard = pending_confirms.lock().await;
-        let fresh_token = mint_token(&mut guard);
-        let headline = format!(
-            "step-2 confirmation required before committing `{}` on decision `{}` (review r{})",
-            params.option, params.decision_id, run.revision
-        );
-        return Err(McpError::new(
+        let mut data = json!({
+            "code": code,
+            "confirmation_token": token,
+            "run_id": run.id,
+            "decision_id": dec.id,
+            "option": params.option,
+            "review_rev": run.revision,
+            "note_count": dec.notes.len(),
+            "consequences": consequences,
+            "remedy": remedy,
+        });
+        if let (Some(failure), Some(fields)) = (failure, data.as_object_mut()) {
+            fields.insert("failure".into(), json!(failure));
+        }
+        McpError::new(
             JsonRpcErrorCode(JSONRPC_CONFIRMATION_REQUIRED),
-            format_confirm_error_message(&headline, &fresh_token, &consequences),
-            Some(json!({
-                "code": "confirmation_required",
-                "confirmation_token": fresh_token,
-                "run_id": params.run_id,
-                "decision_id": params.decision_id,
-                "option": params.option,
-                "review_rev": run.revision,
-                "note_count": dec.notes.len(),
-                "consequences": consequences,
-            })),
-        ));
+            format_confirm_error_message(&format!("{headline} {remedy}"), &token, &consequences),
+            Some(data),
+        )
     };
 
     {
         let mut guard = pending_confirms.lock().await;
-        let Some(pending) = guard.get(&token).cloned() else {
-            let fresh_token = mint_token(&mut guard);
-            let headline = "unknown, expired, or already-used confirmation_token; re-confirm with the fresh token";
-            return Err(McpError::new(
-                JsonRpcErrorCode(JSONRPC_CONFIRMATION_REQUIRED),
-                format_confirm_error_message(headline, &fresh_token, &consequences),
-                Some(json!({
-                    "code": "invalid_confirmation_token",
-                    "confirmation_token": fresh_token,
-                    "run_id": params.run_id,
-                    "decision_id": params.decision_id,
-                    "option": params.option,
-                    "review_rev": run.revision,
-                    "note_count": dec.notes.len(),
-                    "consequences": consequences,
-                })),
-            ));
+        let Some(token) = confirmation_token else {
+            let headline = format!(
+                "Confirm `{}` on decision `{}` (review r{}).",
+                params.option, params.decision_id, run.revision
+            );
+            return Err(preview(&mut guard, "confirmation_required", &headline,
+                "Review the consequences with the user. After approval, repeat the request with confirmation_token."));
+        };
+        let Some(pending) = guard.get(&token) else {
+            return Err(preview(&mut guard, "invalid_confirmation_token",
+                "This token is unknown, expired or already used.",
+                "Check run_get and decision_get. Ask for approval of this new preview before confirming."));
         };
         if pending.run_id != params.run_id.as_str()
             || pending.decision_id != params.decision_id.as_str()
@@ -1357,40 +1410,29 @@ async fn handle_decision_resolve_call<T: McpTransport>(
             || pending.answers != params.answers
             || pending.delegated_actor != bound_delegated
         {
+            let remedy =
+                "Request a new preview without confirmation_token for the changed choice or input.";
             return Err(McpError::new(
                 JsonRpcErrorCode(JSONRPC_CONFIRMATION_REQUIRED),
-                "confirmation_token does not match requested run_id, decision_id, option, text, answers, and delegated_actor",
+                format!("This request differs from the preview. {remedy}"),
                 Some(json!({
                     "code": "confirmation_token_mismatch",
                     "run_id": params.run_id,
                     "decision_id": params.decision_id,
                     "option": params.option,
+                    "remedy": remedy,
                 })),
             ));
         }
         if pending.review_rev != run.revision || pending.note_count != dec.notes.len() {
-            guard.remove(&token);
-            let fresh_token = mint_token(&mut guard);
             let headline = format!(
-                "confirmation_token is stale (token r{}, live r{}); review updated consequences and re-confirm",
+                "The review changed from r{} to r{}.",
                 pending.review_rev, run.revision
             );
-            return Err(McpError::new(
-                JsonRpcErrorCode(JSONRPC_CONFIRMATION_REQUIRED),
-                format_confirm_error_message(&headline, &fresh_token, &consequences),
-                Some(json!({
-                    "code": "stale_confirmation_token",
-                    "confirmation_token": fresh_token,
-                    "run_id": params.run_id,
-                    "decision_id": params.decision_id,
-                    "option": params.option,
-                    "review_rev": run.revision,
-                    "note_count": dec.notes.len(),
-                    "consequences": consequences,
-                })),
-            ));
+            guard.remove(&token);
+            return Err(preview(&mut guard, "stale_confirmation_token", &headline,
+                "Read decision_get again and ask for approval of this new preview before confirming."));
         }
-        // Single-use consume before invoking mutation.
         guard.remove(&token);
     }
 
@@ -1741,6 +1783,8 @@ mod tests {
             delivery: Vec::new(),
             pull_request: None,
             receipt: None,
+            failures: Vec::new(),
+            corrects: None,
             worker_recovery: None,
             work_item_fingerprint: None,
         };

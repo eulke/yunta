@@ -666,6 +666,10 @@ pub enum EventBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         workflow_pack_digest: Option<Digest>,
     },
+    /// The new run checks a correction to a stopped run in this project.
+    RunCorrectionLinked {
+        original: RunId,
+    },
     RunStopped {
         reason: StopReason,
     },
@@ -1149,6 +1153,7 @@ impl EventBody {
     pub fn kind_name(&self) -> &str {
         match self {
             Self::RunCreated { .. } => "run_created",
+            Self::RunCorrectionLinked { .. } => "run_correction_linked",
             Self::RunStopped { .. } => "run_stopped",
             Self::RunResumed { .. } => "run_resumed",
             Self::RunFinished { .. } => "run_finished",

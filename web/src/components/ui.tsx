@@ -79,6 +79,7 @@ export function ModalDialog({
   children,
   footer,
   dismissDisabled = false,
+  onCloseAutoFocus,
   maxWidthClass = "max-w-[32rem]",
 }: {
   open: boolean;
@@ -88,6 +89,7 @@ export function ModalDialog({
   children: ReactNode;
   footer?: ReactNode;
   dismissDisabled?: boolean;
+  onCloseAutoFocus?: (event: Event) => void;
   maxWidthClass?: string;
 }) {
   const handleOpenChange = (next: boolean) => {
@@ -101,6 +103,7 @@ export function ModalDialog({
       <RadixDialog.Portal>
         <RadixDialog.Overlay className="fixed inset-0 z-50 bg-surface-scrim" />
         <RadixDialog.Content
+          onCloseAutoFocus={onCloseAutoFocus}
           {...(description ? {} : { "aria-describedby": undefined })}
           onEscapeKeyDown={(e) => {
             if (dismissDisabled) {

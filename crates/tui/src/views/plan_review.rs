@@ -37,7 +37,7 @@ use crate::views::render_status_bar;
 const RAIL_WIDTH_PERCENT: u16 = 28;
 
 /// Fixed minimum rows reserved for the pinned decision bar footer.
-const DECISION_BAR_MIN_ROWS: u16 = 3;
+const DECISION_BAR_MIN_ROWS: u16 = 4;
 
 /// Fixed rows reserved for the inline note composer footer.
 const NOTE_COMPOSER_ROWS: u16 = 4;
@@ -115,10 +115,10 @@ pub(crate) fn render_plan_review(
             render_places_rail(frame, rail_area, pr, &places, theme);
         }
         if let Some(&reading_area) = split.get(1) {
-            render_reading_pane(frame, reading_area, pr, theme);
+            render_reading_pane(frame, reading_area, app, pr, theme);
         }
     } else {
-        render_reading_pane(frame, body_area, pr, theme);
+        render_reading_pane(frame, body_area, app, pr, theme);
     }
 
     render_pinned_footer(frame, footer_area, app, pr, theme);
@@ -135,18 +135,19 @@ pub(crate) fn render_plan_review(
         "PLAN"
     };
     let scope = format!(
-        "Plan review {} rev {}",
+        "{} {} rev {}",
+        review_title(pr),
         short_decision_id(&pr.decision.id),
         pr.review_rev
     );
     let hints = if pr.note_draft.is_some() {
-        "Enter save | Esc keep draft | Up/Down target | Tab span"
+        "Ctrl+E editor | Enter send | Esc keep draft | Up/Down target | Tab span"
     } else if pr.confirm.is_some() {
         "j/k scroll | Enter confirm | Esc back"
     } else if pr.active_place_kind() == PlanPlaceKind::Questions {
         "j/k question | y/n/a/1-9 answer | [/] place | q back"
     } else {
-        "[/] place | j/k line | h/l pan | p proof | v range | n note | 1-9 decide"
+        "1-9 choose | ? keys | Tab place | n note | p proof | v range | j/k line"
     };
     render_status_bar(frame, status_area, mode, &scope, hints, theme);
 }
@@ -167,6 +168,16 @@ fn compute_footer_height(pr: &PlanReviewState, total_height: u16) -> u16 {
         .min(max_footer)
 }
 
+fn review_title(pr: &PlanReviewState) -> &'static str {
+    if pr.decision.kind == yunta_domain::event::DecisionKind::Failure {
+        "Failure review"
+    } else if pr.decision.plan.is_some() || pr.decision.questions.is_some() {
+        "Plan review"
+    } else {
+        "Decision"
+    }
+}
+
 fn render_header(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -179,7 +190,8 @@ fn render_header(
     let w = usize::from(area.width);
     let state_tag = if pr.decision.open { "open" } else { "resolved" };
     let title = format!(
-        "Plan review {} {} ({state_tag}) {} node {}",
+        "{} {} {} ({state_tag}) {} node {}",
+        review_title(pr),
         theme.sep(),
         short_decision_id(&pr.decision.id),
         theme.sep(),
@@ -224,7 +236,23 @@ fn render_header(
             }
         )
     };
-    let r1_text = format!("{} {} {pan_badge}", pr.decision.question, theme.sep());
+    let r1_text = if let Some(run) = app
+        .active_run
+        .as_ref()
+        .filter(|run| run.id == pr.decision.run)
+    {
+        format!(
+            "{} {} {} {} {} {} {pan_badge}",
+            run.project.as_deref().unwrap_or("local"),
+            theme.sep(),
+            run.workflow,
+            theme.sep(),
+            run.id.short_id(),
+            theme.sep()
+        )
+    } else {
+        format!("{} {} {pan_badge}", pr.decision.question, theme.sep())
+    };
     let r1 = Line::from(Span::styled(
         truncate_to_width(&r1_text, w, theme.ellipsis()),
         theme.muted(),
@@ -346,7 +374,13 @@ fn render_places_rail(
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
-fn render_reading_pane(frame: &mut Frame<'_>, area: Rect, pr: &PlanReviewState, theme: &TuiTheme) {
+fn render_reading_pane(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    app: &TuiApp,
+    pr: &PlanReviewState,
+    theme: &TuiTheme,
+) {
     let place_title = pr
         .places()
         .get(pr.selected_place)
@@ -362,7 +396,7 @@ fn render_reading_pane(frame: &mut Frame<'_>, area: Rect, pr: &PlanReviewState, 
     let inner_h = usize::from(inner.height).max(1);
 
     let (all_lines, focus_span) = match pr.active_place_kind() {
-        PlanPlaceKind::TheChange => (build_the_change_lines(pr, inner_w, theme), None),
+        PlanPlaceKind::TheChange => (build_the_change_lines(app, pr, inner_w, theme), None),
         PlanPlaceKind::Questions => build_questions_lines(pr, inner_w, theme),
         PlanPlaceKind::Task(idx) => (build_task_lines(pr, idx, inner_w, theme), None),
         PlanPlaceKind::DecidedForYou => (build_choices_lines(pr, inner_w, theme), None),
@@ -434,6 +468,7 @@ fn push_wrapped(
 }
 
 fn build_the_change_lines(
+    app: &TuiApp,
     pr: &PlanReviewState,
     width: usize,
     theme: &TuiTheme,
@@ -441,6 +476,45 @@ fn build_the_change_lines(
     let mut lines = Vec::new();
     let dec = &pr.decision;
 
+    if dec.kind == yunta_domain::event::DecisionKind::Failure {
+        if let Some(run) = app.active_run.as_ref().filter(|run| run.id == dec.run) {
+            for failure in run
+                .failures
+                .iter()
+                .filter(|attempt| attempt.node == dec.node)
+                .rev()
+            {
+                push_wrapped(
+                    &mut lines,
+                    &crate::inbox::failure_summary(failure),
+                    width,
+                    theme.tone(Tone::Danger),
+                );
+            }
+            push_wrapped(
+                &mut lines,
+                &format!("Base {}", run.base_sha),
+                width,
+                theme.muted(),
+            );
+        }
+        push_wrapped(
+            &mut lines,
+            "Command output unavailable. Inspect the step before choosing.",
+            width,
+            theme.body(),
+        );
+        if app.can_answer(&pr.decision) && dec.open {
+            for entry in dec.menu.iter().filter(|item| item.offered) {
+                match entry.option.as_str() {
+                    "retry" => push_wrapped(&mut lines, "Retry repeats this step on the same commit. Commit any fix and start a new run to use it.", width, theme.body()),
+                    "stop" => push_wrapped(&mut lines, "Stop ends this attempt and keeps its history.", width, theme.body()),
+                    _ => {}
+                }
+            }
+        }
+        lines.push(Line::default());
+    }
     if let Some(rec) = &dec.recommendation {
         push_wrapped(
             &mut lines,
@@ -1263,6 +1337,16 @@ fn render_pinned_footer(
         )));
     }
 
+    if !app.can_answer(&pr.decision) || !pr.decision.open {
+        let message = if pr.decision.open {
+            "Read only. An approver can answer this decision."
+        } else {
+            "Decision closed. Press Esc to inspect the run."
+        };
+        lines.push(Line::from(Span::styled(message, theme.muted())));
+        frame.render_widget(Paragraph::new(lines).block(block), area);
+        return;
+    }
     let menu_text = pr
         .decision
         .menu
@@ -1271,7 +1355,20 @@ fn render_pinned_footer(
         .map(|(i, e)| format_menu_entry(i + 1, e, &pr.decision))
         .collect::<Vec<_>>()
         .join(" | ");
-    for chunk in hard_wrap_tokens(&menu_text, inner_w) {
+    let mut chunks = hard_wrap_tokens(&menu_text, inner_w);
+    if chunks.len() + lines.len() > usize::from(inner.height) {
+        let options = pr
+            .decision
+            .menu
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.offered)
+            .map(|(i, e)| format!("{}. {}", i + 1, e.option))
+            .collect::<Vec<_>>()
+            .join(" | ");
+        chunks = hard_wrap_tokens(&options, inner_w);
+    }
+    for chunk in chunks {
         lines.push(Line::from(Span::styled(chunk, theme.body())));
     }
     frame.render_widget(Paragraph::new(lines).block(block), area);

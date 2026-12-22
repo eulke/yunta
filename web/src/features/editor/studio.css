@@ -1,0 +1,82 @@
+.studio-page {
+  color: var(--s-ink-body);
+  overflow-wrap: anywhere;
+}
+.studio-graph {
+  min-height: 20rem;
+}
+.studio-split {
+  min-height: 26rem;
+}
+.studio-inspector section + section {
+  border-top: 1px solid var(--s-border-subtle);
+  padding-top: 1rem;
+}
+.studio-inspector label {
+  display: block;
+  min-width: 0;
+  font-weight: 500;
+}
+.studio-inspector :is(input, select, textarea) {
+  width: 100%;
+  min-width: 0;
+  padding: 0.44rem 0.56rem;
+  background: var(--s-surface-base);
+  color: var(--s-ink-primary);
+  border: 1px solid var(--s-border-default);
+  border-radius: 5px;
+  font-weight: 400;
+}
+.studio-inspector textarea {
+  display: block;
+  resize: vertical;
+  line-height: 1.5;
+}
+.studio-inspector button {
+  cursor: pointer;
+  min-height: 2rem;
+  flex-shrink: 0;
+  height: auto;
+}
+.studio-inspector button:disabled {
+  cursor: default;
+}
+.studio-skip {
+  position: absolute;
+  left: -10000px;
+}
+.studio-skip:focus {
+  left: 0.5rem;
+  z-index: 6;
+  padding: 0.6rem;
+  background: var(--s-surface-base);
+  color: var(--s-ink-primary);
+  border: 2px solid var(--s-border-focus);
+  border-radius: 4px;
+}
+.studio-page .react-flow__handle::after {
+  content: "";
+  position: absolute;
+  inset: -9px;
+}
+@media (width < 64rem) {
+  .studio-graph {
+    min-height: 15rem;
+  }
+  .studio-aside {
+    height: 46dvh;
+    min-height: 18rem;
+  }
+  .studio-split {
+    min-height: max(33rem, calc(15rem + 46dvh));
+  }
+  .studio-page .react-flow__minimap {
+    display: none;
+  }
+  .studio-page button {
+    min-height: 2.25rem;
+  }
+  .studio-page .react-flow__controls button {
+    width: 2.25rem;
+  }
+}

@@ -1350,6 +1350,12 @@ type RunDrivers = Arc<Mutex<BTreeMap<RunId, std::sync::Weak<tokio::sync::Mutex<(
 
 type ActiveLeaseMap = Arc<Mutex<BTreeMap<(RunId, LeaseId), (TreeLease, bool)>>>;
 
+enum RunOrigin {
+    Requested(Option<RunId>),
+    Reserved(RunId),
+    MergeRepair(String),
+}
+
 struct PendingWorkerSignals {
     worker_id: String,
     epoch: u64,
@@ -3071,6 +3077,23 @@ impl Engine {
         project_filter: Option<&str>,
         since_ms: Option<i64>,
     ) -> Result<MetricsSummaryView, ProtocolError> {
+        self.metrics_summary_for_project_window(policy, project_filter, since_ms, None)
+    }
+
+    /// Includes the start of the period and excludes its end.
+    pub fn metrics_summary_for_project_window(
+        &self,
+        policy: Option<&OrgPolicy>,
+        project_filter: Option<&str>,
+        since_ms: Option<i64>,
+        until_ms: Option<i64>,
+    ) -> Result<MetricsSummaryView, ProtocolError> {
+        if matches!((since_ms,until_ms), (Some(start),Some(end)) if end <= start) {
+            return Err(ProtocolError::invalid(
+                "metrics_window",
+                "Choose a period that ends after it starts.",
+            ));
+        }
         if policy.is_some_and(|p| !p.metrics_allowed) {
             return Err(ProtocolError::refused(
                 "feature_disabled",
@@ -3098,7 +3121,7 @@ impl Engine {
             since_ms
         };
         let raw = store
-            .compute_metrics_summary_for_project_since(project_filter, effective_since)
+            .compute_metrics_summary_for_project_window(project_filter, effective_since, until_ms)
             .map_err(store_err)?;
         let denied = policy
             .map(|p| p.metrics_groups_deny.as_slice())
@@ -6797,8 +6820,7 @@ impl Engine {
             project_key,
             actor,
             allow_person,
-            None,
-            Some(reserved_run_id),
+            RunOrigin::Reserved(reserved_run_id),
         )
         .await
     }
@@ -6812,6 +6834,31 @@ impl Engine {
         actor: Actor,
         allow_person: bool,
     ) -> Result<RunView, ProtocolError> {
+        self.start_run_with_origin(req, project_key, actor, allow_person, None)
+            .await
+    }
+
+    /// Start a run from a fresh base, optionally linking the stopped run it corrects.
+    pub async fn start_run_with_origin(
+        &self,
+        req: &RunRequest,
+        project_key: Option<&str>,
+        actor: Actor,
+        allow_person: bool,
+        corrects: Option<RunId>,
+    ) -> Result<RunView, ProtocolError> {
+        if let Some(original) = &corrects {
+            let previous = self.get_run(original)?;
+            if previous.project.as_deref() != Some(project_key.unwrap_or("default")) {
+                return Err(ProtocolError::not_found("run", original.as_str()));
+            }
+            if previous.status != RunStatus::Stopped || previous.workflow != req.workflow {
+                return Err(ProtocolError::invalid(
+                    "correction_source",
+                    "Choose a stopped run of this workflow.",
+                ));
+            }
+        }
         if req.inputs.contains_key("merge-repair-item-id")
             || req.inputs.contains_key("merge_repair_item_id")
         {
@@ -6832,8 +6879,14 @@ impl Engine {
                 ),
             ));
         }
-        self.start_run_internal(req, project_key, actor, allow_person, None, None)
-            .await
+        self.start_run_internal(
+            req,
+            project_key,
+            actor,
+            allow_person,
+            RunOrigin::Requested(corrects),
+        )
+        .await
     }
 
     async fn start_run_internal(
@@ -6842,9 +6895,13 @@ impl Engine {
         project_key: Option<&str>,
         actor: Actor,
         allow_person: bool,
-        merge_repair_item_id: Option<String>,
-        reserved_run_id: Option<RunId>,
+        origin: RunOrigin,
     ) -> Result<RunView, ProtocolError> {
+        let (merge_repair_item_id, reserved_run_id, corrects) = match origin {
+            RunOrigin::Requested(previous) => (None, None, previous),
+            RunOrigin::Reserved(id) => (None, Some(id), None),
+            RunOrigin::MergeRepair(item) => (Some(item), None, None),
+        };
         if let Some(ref rid) = reserved_run_id {
             if let Ok(existing) = self.get_run(rid) {
                 return Ok(existing);
@@ -6868,7 +6925,14 @@ impl Engine {
                 .ok()
                 .and_then(|map| map.get(&(idempotency_scope.clone(), key.clone())).cloned());
             if let Some(existing_id) = existing_id {
-                return self.get_run(&existing_id);
+                let existing = self.get_run(&existing_id)?;
+                if existing.corrects != corrects {
+                    return Err(ProtocolError::invalid(
+                        "correction_source",
+                        "This request key belongs to a different run. Use a fresh key.",
+                    ));
+                }
+                return Ok(existing);
             }
         }
 
@@ -7089,13 +7153,12 @@ impl Engine {
                     "organization policy changed concurrently before run creation; retry",
                 ))
             } else {
+                let mut batch = vec![(created.actor, created.body)];
+                if let Some(original) = corrects {
+                    batch.push((actor.clone(), EventBody::RunCorrectionLinked { original }));
+                }
                 self.store
-                    .append_admitted_batch(
-                        &run_id,
-                        created.at,
-                        vec![(created.actor, created.body)],
-                        cfg.limits.parallel_runs,
-                    )
+                    .append_admitted_batch(&run_id, created.at, batch, cfg.limits.parallel_runs)
                     .map(|_| ())
                     .map_err(store_err)
             }
@@ -11221,6 +11284,16 @@ impl Engine {
                 })
             });
         let mut view = project_run_view(run_id, &events, wf, req);
+        if let Some(original) = &view.corrects {
+            if self
+                .store_arc()
+                .get_run_status(original.as_str())
+                .map_err(store_err)?
+                .is_none()
+            {
+                view.corrects = None;
+            }
+        }
         if let Some(checked) = checked.as_ref() {
             let state = events.iter().fold(RunState::default(), fold);
             let reasons = yunta_domain::scheduler::excluded_reasons(&state, checked);
@@ -14196,8 +14269,7 @@ impl Engine {
                     Some(&item.project_id),
                     Actor::engine(),
                     allow_person,
-                    Some(item.item_id.clone()),
-                    None,
+                    RunOrigin::MergeRepair(item.item_id.clone()),
                 )
                 .await
             {

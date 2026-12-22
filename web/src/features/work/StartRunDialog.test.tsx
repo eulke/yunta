@@ -19,6 +19,7 @@ import type {
   ProjectInitView,
   WorkflowSummaryView,
 } from "../../protocol/generated";
+import { SetupReturn } from "./SetupReturn";
 import { StartRunDialog } from "./StartRunDialog";
 
 afterEach(() => {
@@ -29,9 +30,9 @@ afterEach(() => {
 
 function renderWithRouter(ui: ReactNode, queryClient: QueryClient) {
   const rootRoute = createRootRoute({ component: () => <>{ui}</> });
-  const todayRoute = createRoute({
+  const inboxRoute = createRoute({
     getParentRoute: () => rootRoute,
-    path: "/today",
+    path: "/inbox",
     component: () => null,
   });
   const settingsRoute = createRoute({
@@ -56,13 +57,13 @@ function renderWithRouter(ui: ReactNode, queryClient: QueryClient) {
   });
   const router = createRouter({
     routeTree: rootRoute.addChildren([
-      todayRoute,
+      inboxRoute,
       settingsRoute,
       daemonRoute,
       providersRoute,
       runDetailRoute,
     ]),
-    history: createMemoryHistory({ initialEntries: ["/today"] }),
+    history: createMemoryHistory({ initialEntries: ["/inbox"] }),
   });
 
   return {
@@ -944,6 +945,20 @@ describe("StartRunDialog", () => {
       expect(screen.getByText("gateway unavailable")).toBeTruthy();
       expect(screen.getByText("claude / corp")).toBeTruthy();
     });
-    expect(screen.getByRole("button", { name: "Open Providers" })).toBeTruthy();
+    fireEvent.change(screen.getByLabelText(/^Request/), {
+      target: { value: "Do not lose the shipping request" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Open Providers" }));
+    cleanup();
+    renderWithRouter(<SetupReturn actor="bob" project={null} />, queryClient);
+    expect(screen.queryByRole("button", { name: "Recheck and continue" })).toBeNull();
+    cleanup();
+    renderWithRouter(<SetupReturn actor="alice" project={null} />, queryClient);
+    fireEvent.click(await screen.findByRole("button", { name: "Recheck and continue" }));
+    expect(await screen.findByDisplayValue("Do not lose the shipping request")).toBeTruthy();
+    expect(await screen.findByText("gateway unavailable")).toBeTruthy();
+    expect(
+      vi.mocked(yuntaClient.call).mock.calls.filter(([m]) => m === "run.preflight"),
+    ).toHaveLength(2);
   });
 });

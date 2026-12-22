@@ -670,23 +670,6 @@ pub fn render_tab_body(
                 })),
             );
         }
-        OperationalState::Error(ref msg)
-            if !matches!(
-                tab.kind,
-                TabKind::File { .. } | TabKind::Workflow { .. } | TabKind::FactoryView { .. }
-            ) =>
-        {
-            let conn = connection.clone();
-            return render_state_panel(
-                &theme,
-                "Daemon connection interrupted",
-                msg,
-                Some("Retry now"),
-                Some(std::rc::Rc::new(move |cx: &mut App| {
-                    conn.update(cx, |c, cx| c.refresh_all(cx));
-                })),
-            );
-        }
         _ => {}
     }
 
@@ -731,7 +714,7 @@ pub fn render_tab_body(
             });
             hosts.plan_review.clone().into_any_element()
         }
-        TabKind::Session { run_id } => render_session_pane(run_id, store, &theme, cx),
+        TabKind::Session { run_id } => render_session_pane(run_id, store, connection, &theme, cx),
         TabKind::File { path, line } => {
             hosts.file_inspector.update(cx, |view, _| {
                 view.bind(hosts.session_id.to_string(), path.clone(), *line);
@@ -824,6 +807,7 @@ fn render_state_panel(
 fn render_session_pane(
     run_id: &yunta_domain::id::RunId,
     store: &Entity<DesktopStore>,
+    connection: &Entity<DaemonConnection>,
     theme: &DesktopTheme,
     cx: &App,
 ) -> gpui::AnyElement {
@@ -877,6 +861,81 @@ fn render_session_pane(
                 ),
         );
 
+    col = col.child(
+        div()
+            .text_size(theme.scaled(13.0))
+            .child(format!("Status · {}", run.status.as_str())),
+    );
+    if let Some(digest) = &run.receipt {
+        col = col
+            .child(crate::views::inbox::receipt(&run, s, connection))
+            .child(
+                div()
+                    .text_size(theme.scaled(12.0))
+                    .text_color(theme.ink_muted())
+                    .child(format!("Receipt · {digest}")),
+            );
+    }
+    if run.status == yunta_domain::event::RunStatus::Stopped {
+        col = col.child(
+            div()
+                .text_color(theme.tone_warning_fg())
+                .child(crate::inbox::stop_summary(run.stop_reason.as_ref())),
+        );
+        if s.can_resume() && s.online() {
+            let conn = connection.clone();
+            let id = run.id.clone();
+            col = col.child(
+                div()
+                    .id("session-resume")
+                    .cursor_pointer()
+                    .text_color(theme.tone_info_fg())
+                    .child("Resume this run")
+                    .on_click(move |_, _, cx| {
+                        conn.update(cx, |c, cx| {
+                            c.run_lifecycle_action(
+                                yunta_protocol::methods::Method::RunResume,
+                                id.clone(),
+                                cx,
+                            )
+                        })
+                    }),
+            );
+        }
+    }
+    for failure in run.failures.iter().rev() {
+        col = col.child(
+            div()
+                .text_size(theme.scaled(13.0))
+                .child(crate::inbox::attempt_summary(failure)),
+        );
+    }
+    for other in &s.runs {
+        let relation = if run.corrects.as_ref() == Some(&other.id) {
+            "Original run"
+        } else if other.corrects.as_ref() == Some(run_id) {
+            "Corrective run"
+        } else {
+            continue;
+        };
+        let target = crate::inbox::InboxTarget::Run(other.id.clone());
+        let store = store.clone();
+        let conn = connection.clone();
+        col = col.child(
+            div()
+                .id(SharedString::from(format!("linked-{}", other.id)))
+                .cursor_pointer()
+                .text_color(theme.tone_info_fg())
+                .child(format!("{relation} · r/{}  ›", other.id.short_id()))
+                .on_click(move |_, _, cx| {
+                    store.update(cx, |s, cx| {
+                        s.open_case(&target);
+                        cx.notify();
+                    });
+                    conn.update(cx, |c, cx| c.sync_active_session_data(cx));
+                }),
+        );
+    }
     let mut route_col = div()
         .border_t_1()
         .border_color(theme.border_subtle())

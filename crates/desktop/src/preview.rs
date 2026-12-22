@@ -150,6 +150,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
             },
         ],
         decisions: vec![DecisionSummaryView {
+            can_resolve: None,
             id: dec_plan.clone(),
             kind: DecisionKind::Gate,
             node: node_gate.clone(),
@@ -199,6 +200,8 @@ pub fn build_preview_dataset() -> PreviewDataset {
         delivery: Vec::new(),
         pull_request: None,
         receipt: None,
+        failures: Vec::new(),
+        corrects: None,
         worker_recovery: None,
         work_item_fingerprint: None,
     };
@@ -280,6 +283,8 @@ pub fn build_preview_dataset() -> PreviewDataset {
         delivery: Vec::new(),
         pull_request: None,
         receipt: None,
+        failures: Vec::new(),
+        corrects: None,
         worker_recovery: None,
         work_item_fingerprint: None,
     };
@@ -697,6 +702,7 @@ nodes:
     );
 
     let metrics_summary = MetricsSummaryView {
+        window: None,
         flow: Some(FlowMetrics {
             total_runs: 42,
             running_runs: 2,
@@ -718,6 +724,7 @@ nodes:
             engine_faults: 0,
         }),
         economics: Some(EconomicsMetrics {
+            cost_basis: None,
             total_weighted_tokens: 4_820_000,
             total_cache_read_tokens: 3_615_000,
             avg_weighted_tokens_per_run: 114_760,

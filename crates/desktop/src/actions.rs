@@ -9,6 +9,9 @@ actions!(
     yunta_desktop,
     [
         OpenPalette,
+        OpenInbox,
+        ReturnToWork,
+        VerifyReceipt,
         OpenSettings,
         ToggleDiffMode,
         ToggleProofFold,
@@ -65,6 +68,9 @@ pub fn build_keybindings() -> Vec<KeyBinding> {
 
     #[cfg(target_os = "macos")]
     let bindings = vec![
+        KeyBinding::new("cmd-i", OpenInbox, None),
+        KeyBinding::new("cmd-shift-i", ReturnToWork, None),
+        KeyBinding::new("cmd-shift-v", VerifyReceipt, None),
         KeyBinding::new("cmd-k", OpenPalette, None),
         KeyBinding::new("cmd-,", OpenSettings, None),
         KeyBinding::new("cmd-shift-d", ToggleDiffMode, None),
@@ -105,6 +111,9 @@ pub fn build_keybindings() -> Vec<KeyBinding> {
 
     #[cfg(not(target_os = "macos"))]
     let bindings = vec![
+        KeyBinding::new("ctrl-i", OpenInbox, non_terminal),
+        KeyBinding::new("ctrl-shift-i", ReturnToWork, non_terminal),
+        KeyBinding::new("ctrl-shift-v", VerifyReceipt, non_terminal),
         KeyBinding::new("ctrl-k", OpenPalette, non_terminal),
         KeyBinding::new("ctrl-,", OpenSettings, non_terminal),
         KeyBinding::new("ctrl-shift-d", ToggleDiffMode, non_terminal),
@@ -154,6 +163,9 @@ pub fn build_keybindings() -> Vec<KeyBinding> {
 pub fn build_app_menus() -> Vec<Menu> {
     vec![
         Menu::new("Yunta").items(vec![
+            MenuItem::action("Inbox", OpenInbox),
+            MenuItem::action("Return to Work", ReturnToWork),
+            MenuItem::action("Verify Receipt", VerifyReceipt),
             MenuItem::action("Switch Session or Jump...", OpenPalette),
             MenuItem::action("Settings...", OpenSettings),
             MenuItem::separator(),

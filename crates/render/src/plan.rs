@@ -1710,6 +1710,16 @@ pub fn format_confirm_consequences_with_answers(
     answered_questions: Option<(usize, usize)>,
 ) -> Vec<String> {
     let mut lines = vec![format_menu_entry(ordinal, entry, view)];
+    if view.kind == yunta_domain::event::DecisionKind::Failure {
+        match entry.option.as_str() {
+            "retry" => lines.push(format!(
+                "Repeat {} on the same commit. It can fail again.",
+                view.node
+            )),
+            "stop" => lines.push("Stop this run and keep the failure in its history.".into()),
+            _ => {}
+        }
+    }
     if let Some((answered, total)) = answered_questions {
         if total > 0 {
             let noun = if total == 1 { "question" } else { "questions" };

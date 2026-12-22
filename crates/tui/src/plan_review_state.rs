@@ -203,6 +203,7 @@ pub struct PlanReviewState {
     pub typing_question: Option<TextEditBuffer>,
     pub prior_question_answer: Option<String>,
     pub confirm: Option<ConfirmState>,
+    feedback: BTreeMap<OptionId, TextEditBuffer>,
     pub validation_error: Option<String>,
     pub focus_decision_bar: bool,
     pub viewport: (u16, u16),
@@ -275,6 +276,7 @@ impl PlanReviewState {
             typing_question: None,
             prior_question_answer: None,
             confirm: None,
+            feedback: BTreeMap::new(),
             validation_error: None,
             focus_decision_bar: false,
             viewport,
@@ -306,7 +308,14 @@ impl PlanReviewState {
                 .count();
             out.push(PlanPlace {
                 kind: PlanPlaceKind::TheChange,
-                label: "the change".to_string(),
+                label: if self.decision.kind == yunta_domain::event::DecisionKind::Failure {
+                    "failed step"
+                } else if self.decision.plan.is_none() {
+                    "decision"
+                } else {
+                    "the change"
+                }
+                .to_string(),
                 caution: has_major_finding,
                 note_count: plan_notes,
             });
@@ -982,8 +991,10 @@ impl PlanReviewState {
         self.decision = fresh;
         self.review_rev = new_review_rev;
         self.review_rev_verified = true;
-        if changed {
-            self.confirm = None;
+        if changed && self.confirm.is_some() {
+            self.disarm_confirm(Some(format_plan_review_message(
+                PlanReviewMessage::ReviewChangedDisarmed,
+            )));
         }
         if matches!(
             self.validation_error.as_deref(),
@@ -1095,9 +1106,21 @@ impl PlanReviewState {
         }
     }
 
+    pub(crate) fn has_unsent_work(&self) -> bool {
+        !self.saved_drafts.is_empty()
+            || !self.feedback.is_empty()
+            || !self.question_answers.is_empty()
+            || self.typing_question.is_some()
+            || !self.in_flight_notes.is_empty()
+    }
+
     /// Disarms any active confirmation (for example on disconnect or `Ctrl+Z` suspend).
     pub fn disarm_confirm(&mut self, reason: Option<String>) {
-        self.confirm = None;
+        if let Some(confirm) = self.confirm.take() {
+            if !confirm.answer_text.is_empty() {
+                self.feedback.insert(confirm.option, confirm.answer_text);
+            }
+        }
         if let Some(msg) = reason {
             self.validation_error = Some(msg);
         }
@@ -1196,7 +1219,7 @@ impl PlanReviewState {
                 .count();
             Some((answered, qdoc.questions.len()))
         });
-        let consequences = format_confirm_consequences_with_answers(
+        let mut consequences = format_confirm_consequences_with_answers(
             ordinal,
             entry,
             &self.decision,
@@ -1204,10 +1227,29 @@ impl PlanReviewState {
             answered_questions,
         );
 
+        if !self.saved_drafts.is_empty() {
+            let count = self.saved_drafts.len();
+            let label = if count == 1 {
+                "private draft stays"
+            } else {
+                "private drafts stay"
+            };
+            consequences.push(format!("{count} {label} unsent."));
+        }
+        if let Some(questions) = &self.decision.questions {
+            for question in &questions.questions {
+                if let Some(answer) = self.question_answers.get(question.id.as_str()) {
+                    let assumption = question.assumes.as_deref().filter(|v| *v != answer);
+                    let change =
+                        assumption.map_or_else(String::new, |was| format!(" (assumption: {was})"));
+                    consequences.push(format!("{} = {answer}{change}", question.id));
+                }
+            }
+        }
         let mut confirm = ConfirmState {
             option_index: idx,
             option: entry.option.clone(),
-            answer_text: TextEditBuffer::new(),
+            answer_text: self.feedback.remove(&entry.option).unwrap_or_default(),
             consequences,
             wrapped_lines: Vec::new(),
             footer_scroll: 0,
@@ -1287,7 +1329,7 @@ impl PlanReviewState {
         }
         let text = (!trimmed_text.is_empty()).then_some(trimmed_text);
         let option = confirm.option.clone();
-        self.confirm = None;
+        self.disarm_confirm(None);
         self.validation_error = None;
         Some(Effect::ResolveDecision {
             run_id: self.decision.run.clone(),

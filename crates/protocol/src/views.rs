@@ -11,7 +11,7 @@ use yunta_domain::document::{
     FindingSeverity, PackManifest, Part, Passage, QuestionsDocument, Receipt, TasksDocument,
     TokenTotals,
 };
-use yunta_domain::event::{DecisionKind, RunOutcome, RunStatus, StopReason};
+use yunta_domain::event::{DecisionKind, FailureKind, RunOutcome, RunStatus, StopReason};
 use yunta_domain::id::{DecisionId, Digest, NodePath, OptionId, RunId, SessionId, Timestamp};
 
 pub use yunta_domain::event::Surface as RunViewSurface;
@@ -22,6 +22,19 @@ pub struct Page<T> {
     pub items: Vec<T>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
+}
+
+/// One recorded attempt. Only the command status is public, never its log or rule.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct NodeFailureView {
+    pub node: NodePath,
+    pub visit: u32,
+    pub at: Timestamp,
+    pub kind: FailureKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_at: Option<Timestamp>,
 }
 
 /// Complete folded snapshot of one run returned by `run.get` and `run:<id>` attach.
@@ -44,6 +57,12 @@ pub struct RunView {
     pub route: RouteView,
     pub tasks: Vec<TaskView>,
     pub decisions: Vec<DecisionSummaryView>,
+    /// Attempts in event order, including steps that recover on retry.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failures: Vec<NodeFailureView>,
+    /// A stopped run explicitly selected when starting this correction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corrects: Option<RunId>,
     pub findings: Vec<FindingView>,
     pub sessions: Vec<SessionView>,
     pub usage: UsageView,
@@ -147,6 +166,9 @@ pub struct TaskView {
 /// Lightweight decision metadata embedded in [`RunView`] (full documents load via `decision.get`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct DecisionSummaryView {
+    /// The caller may resolve this decision. Shared notifications omit caller permissions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub can_resolve: Option<bool>,
     pub id: DecisionId,
     pub kind: DecisionKind,
     pub node: NodePath,

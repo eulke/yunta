@@ -1,3 +1,4 @@
+import { useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { AlertTriangle, Check, ChevronRight, Lock, Wrench } from "lucide-react";
 import { type ReactNode, useEffect, useState } from "react";
@@ -10,6 +11,7 @@ import type {
   PreflightIssue,
   PreflightReport,
   ProjectInitView,
+  RunView,
   WorkflowInputView,
 } from "../../protocol/generated";
 import {
@@ -21,6 +23,7 @@ import {
   useRunPreflight,
   useWorkflows,
 } from "../../protocol/queries";
+import { type SetupDraft, setupKey } from "./SetupReturn";
 import {
   buildRunStartPayload,
   effectiveInputValue,
@@ -43,12 +46,21 @@ function formatConfigInvalidLocation(
 export function StartRunDialog({
   open,
   onOpenChange,
+  correction,
+  onStarted,
+  resume,
 }: {
+  resume?: SetupDraft;
+  correction?: RunView;
+  onStarted?: (run: RunView) => void;
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }) {
   const navigate = useNavigate();
-  const { activeProject } = useActiveProject();
+  const client = useQueryClient();
+  const { activeProject: selectedProject } = useActiveProject();
+  const activeProject = correction?.project ?? selectedProject;
+  const [requestKey] = useState(() => (correction ? crypto.randomUUID() : undefined));
   const { initQuery, maintenanceReason } = useMaintenanceState(open);
   const role = initQuery.data?.role;
   const isReadOnly = isReadOnlyRole(role) || !hasMinimumRole(role, "runner");
@@ -60,17 +72,21 @@ export function StartRunDialog({
   const initProjectMutation = useProjectInitMutation();
 
   const workflows = workflowsQuery.data?.items ?? [];
-  const [selectedWorkflow, setSelectedWorkflow] = useState("");
-  const [request, setRequest] = useState("");
-  const [askAlways, setAskAlways] = useState(false);
+  const [selectedWorkflow, setSelectedWorkflow] = useState(resume?.workflow ?? "");
+  const [request, setRequest] = useState(resume?.request ?? correction?.request ?? "");
+  const [askAlways, setAskAlways] = useState(resume?.askAlways ?? false);
   const [initSuccessNotice, setInitSuccessNotice] = useState<string | null>(null);
   const [inputOverridesByScope, setInputOverridesByScope] = useState<
     Record<string, Record<string, string>>
-  >({});
-  const [touchedByScope, setTouchedByScope] = useState<Record<string, Record<string, boolean>>>({});
-  const [optionalOpenByScope, setOptionalOpenByScope] = useState<Record<string, boolean>>({});
+  >(resume?.inputs ?? {});
+  const [touchedByScope, setTouchedByScope] = useState<Record<string, Record<string, boolean>>>(
+    resume?.touched ?? {},
+  );
+  const [optionalOpenByScope, setOptionalOpenByScope] = useState<Record<string, boolean>>(
+    resume?.optional ?? {},
+  );
 
-  const effectiveWorkflow = selectedWorkflow || workflows[0]?.name || "";
+  const effectiveWorkflow = correction?.workflow || selectedWorkflow || workflows[0]?.name || "";
   const scopeKey = `${activeProject ?? ""}::${effectiveWorkflow}`;
   const preflightQuery = useRunPreflight(
     effectiveWorkflow,
@@ -114,27 +130,43 @@ export function StartRunDialog({
 
   const mutationBusy = startRun.isPending || initProjectMutation.isPending;
 
+  const key = setupKey(initQuery.data?.actor_id, selectedProject);
+  const pauseSetup = () => {
+    if (initQuery.data?.actor_id) {
+      client.setQueryData<SetupDraft>(key, {
+        workflow: effectiveWorkflow,
+        request,
+        askAlways,
+        correction,
+        inputs: inputOverridesByScope,
+        touched: touchedByScope,
+        optional: optionalOpenByScope,
+      });
+    }
+    onOpenChange(false);
+  };
+
   const closeAndOpenSettings = (scope: "project" | "person") => {
     if (mutationBusy) return;
-    onOpenChange(false);
+    pauseSetup();
     void navigate({ to: "/settings/$scope", params: { scope } });
   };
 
   const closeAndOpenDaemon = () => {
     if (mutationBusy) return;
-    onOpenChange(false);
+    pauseSetup();
     void navigate({ to: "/daemon" });
   };
 
   const closeAndOpenProviders = () => {
     if (mutationBusy) return;
-    onOpenChange(false);
+    pauseSetup();
     void navigate({ to: "/providers" });
   };
 
   const closeAndOpenWorkflow = (workflowName: string, exists: boolean) => {
     if (mutationBusy) return;
-    onOpenChange(false);
+    pauseSetup();
     if (exists) {
       if (workflowName.includes("/")) {
         if (activeProject) {
@@ -171,7 +203,7 @@ export function StartRunDialog({
 
   const closeAndOpenPacks = () => {
     if (mutationBusy) return;
-    onOpenChange(false);
+    pauseSetup();
     void navigate({ to: "/packs" });
   };
 
@@ -255,8 +287,12 @@ export function StartRunDialog({
       inputOverrides: currentOverrides,
     });
     const submittedScopeKey = scopeKey;
-    startRun.mutate(payload, {
+    const submission = correction
+      ? { ...payload, corrects: correction.id, idempotency_key: requestKey }
+      : payload;
+    startRun.mutate(submission, {
       onSuccess: (run) => {
+        if (resume) client.setQueryData(key, null);
         setRequest("");
         setAskAlways(false);
         setInitSuccessNotice(null);
@@ -276,7 +312,8 @@ export function StartRunDialog({
           return next;
         });
         onOpenChange(false);
-        void navigate({ to: "/runs/$runId", params: { runId: run.id } });
+        if (onStarted) onStarted(run);
+        else void navigate({ to: "/runs/$runId", params: { runId: run.id } });
       },
     });
   };
@@ -325,16 +362,25 @@ export function StartRunDialog({
         if (!next && mutationBusy) {
           return;
         }
-        onOpenChange(next);
+        if (!next && resume) pauseSetup();
+        else onOpenChange(next);
       }}
       dismissDisabled={mutationBusy}
-      title="Start a run"
-      description="Launch a workflow on the current repository."
+      title={correction ? "Run a correction" : "Start a run"}
+      description={
+        correction
+          ? `Check ${correction.workflow} on the current project base. Commit the correction before starting. The original run stays stopped. Review the inputs for this new run.`
+          : "Launch a workflow on the current repository."
+      }
       maxWidthClass="max-w-[38rem]"
       footer={
         <>
-          <Button variant="secondary" disabled={mutationBusy} onClick={() => onOpenChange(false)}>
-            Cancel
+          <Button
+            variant="secondary"
+            disabled={mutationBusy}
+            onClick={() => (resume ? pauseSetup() : onOpenChange(false))}
+          >
+            {resume ? "Keep for later" : "Cancel"}
           </Button>
           <Button
             variant="primary"
@@ -395,7 +441,9 @@ export function StartRunDialog({
           <select
             id="start-workflow"
             value={effectiveWorkflow}
-            disabled={Boolean(maintenanceReason) || workflowsQuery.isLoading || mutationBusy}
+            disabled={
+              !!correction || Boolean(maintenanceReason) || workflowsQuery.isLoading || mutationBusy
+            }
             onChange={(e) => {
               if (mutationBusy) return;
               setSelectedWorkflow(e.target.value);

@@ -1205,9 +1205,15 @@ impl DaemonConnection {
                         };
                         if let SubscriptionEvent::RunChanged { ref change, .. } = event {
                             let gap = core.record_revision(change.run_id.as_str(), change.revision);
-                            if gap {
+                            let missing_rights = change
+                                .snapshot
+                                .decisions
+                                .iter()
+                                .any(|d| d.open && d.can_resolve.is_none());
+                            if gap || missing_rights {
                                 if let Ok(val) = transport
-                                    .invoke(
+                                    .invoke_for_generation(
+                                        cur_epoch,
                                         Method::RunGet,
                                         json!(RunIdParams {
                                             run_id: change.run_id.clone()
@@ -1429,12 +1435,12 @@ impl DaemonConnection {
                                         transport.connected_role().or(role),
                                     ) =>
                             {
-                                (Vec::new(), false)
+                                (Vec::new(), true)
                             }
                             Err(err) => return Err(err),
                         }
                     } else {
-                        (Vec::new(), false)
+                        (Vec::new(), true)
                     };
 
                     let eff_role = transport.connected_role().or(role);
@@ -1520,6 +1526,9 @@ impl DaemonConnection {
                         role,
                         handoff_notice,
                     })) => {
+                        if s.connected_role != role {
+                            s.invalidate_review_arm();
+                        }
                         s.connection_state = ConnectionState::Connected;
                         s.latency_ms = Some(latency);
                         s.daemon_status = daemon_status;
@@ -1557,6 +1566,9 @@ impl DaemonConnection {
                         handoff_notice,
                     })) => {
                         let was_in_maintenance = s.maintenance_reason.is_some();
+                        if s.connected_role != role {
+                            s.invalidate_review_arm();
+                        }
                         s.connection_state = ConnectionState::Connected;
                         s.latency_ms = Some(latency);
                         s.daemon_status = daemon_status;
@@ -1575,6 +1587,7 @@ impl DaemonConnection {
                                 s.start_run_workflow = first.name.clone();
                             }
                         }
+                        s.inbox.last_sync = Some(Instant::now());
                         s.apply_projects_list(projects);
                         apply_role_operational_state(s, role);
                         let closed =
@@ -1591,7 +1604,18 @@ impl DaemonConnection {
                         closed
                     }
                     Ok(Err(err)) => {
+                        let closed = if matches!(
+                            err.code,
+                            ErrorCode::Forbidden | ErrorCode::Unauthenticated
+                        ) {
+                            let handles = s.apply_daemon_switched(s.active_daemon.clone());
+                            s.connected_role = None;
+                            handles
+                        } else {
+                            Vec::new()
+                        };
                         let msg = err.to_string();
+                        s.invalidate_review_arm();
                         s.connection_state = ConnectionState::Disconnected(msg.clone());
                         s.operational_state = OperationalState::Error(msg.clone());
                         s.status_notice = Some(StatusNotice {
@@ -1599,10 +1623,11 @@ impl DaemonConnection {
                             is_error: true,
                         });
                         cx.notify();
-                        Vec::new()
+                        closed
                     }
                     Err(join_err) => {
                         let msg = format!("daemon task failed: {join_err}");
+                        s.invalidate_review_arm();
                         s.connection_state = ConnectionState::Disconnected(msg.clone());
                         s.operational_state = OperationalState::Error(msg.clone());
                         s.status_notice = Some(StatusNotice {
@@ -1727,6 +1752,7 @@ impl DaemonConnection {
                     {
                         let msg = err.to_string();
                         store.update(cx, |s, cx| {
+                            s.invalidate_review_arm();
                             s.connection_state = ConnectionState::Disconnected(msg.clone());
                             s.operational_state = OperationalState::Error(msg.clone());
                             s.status_notice = Some(StatusNotice {
@@ -1792,6 +1818,7 @@ impl DaemonConnection {
                         FactorySection::Migrations => {
                             s.migration_plan.is_none() && s.migration_plan_error.is_none()
                         }
+                        FactorySection::Inbox => false,
                         FactorySection::Work => {
                             s.maintenance_reason.is_none() && s.merge_queue.is_none()
                         }
@@ -2575,7 +2602,12 @@ impl DaemonConnection {
         if self.store.read(cx).active_daemon.is_preview {
             self.store.update(cx, |s, cx| {
                 s.disarm_confirmation();
-                s.open_decisions.remove(&run_id);
+                if let Some(open) = s.open_decisions.get_mut(&run_id) {
+                    open.retain(|d| d.id != decision_id);
+                    if open.is_empty() {
+                        s.open_decisions.remove(&run_id);
+                    }
+                }
                 if let Some(dec) = s.loaded_decisions.get_mut(&decision_id) {
                     dec.open = false;
                     dec.resolved_option = Some(option.clone());
@@ -2607,7 +2639,7 @@ impl DaemonConnection {
         let dec_id_clone = decision_id.clone();
         let opt_label = option.to_string();
         let short = run_id.short_id().to_string();
-        cx.spawn(async move |_entity, cx| {
+        cx.spawn(async move |entity, cx| {
             let res = runtime
                 .spawn(async move {
                     transport
@@ -2635,6 +2667,7 @@ impl DaemonConnection {
                 return;
             }
             cx.update(|cx: &mut App| {
+                let refresh = matches!(&res,Ok(Err(error)) if matches!(error.code,ErrorCode::Conflict | ErrorCode::Forbidden | ErrorCode::Unauthenticated));
                 store.update(cx, |s, cx| {
                     match res {
                         Ok(Ok(val)) => {
@@ -2652,7 +2685,12 @@ impl DaemonConnection {
                             });
                         }
                         Ok(Err(err)) => {
-                            s.cancel_submit_confirmation();
+                            if refresh {
+                                s.invalidate_review_arm();
+                                s.mark_decision_stale(dec_id_clone);
+                            } else {
+                                s.cancel_submit_confirmation();
+                            }
                             s.status_notice = Some(StatusNotice {
                                 message: err.to_string(),
                                 is_error: true,
@@ -2664,6 +2702,17 @@ impl DaemonConnection {
                     }
                     cx.notify();
                 });
+                if refresh {
+                    if let Some(connection) = entity.upgrade() {
+                        connection.update(cx, |conn, cx| {
+                            let notice = StatusNotice {
+                                message: "Decision or access changed. Review the current state before confirming again.".into(),
+                                is_error: true,
+                            };
+                            conn.refresh_all_with_notice(Some(notice), cx)
+                        });
+                    }
+                }
             });
         })
         .detach();
@@ -2836,6 +2885,63 @@ impl DaemonConnection {
                     });
                 }
             });
+        })
+        .detach();
+    }
+
+    /// Validate the current receipt on its daemon. A response for a replaced digest
+    /// cannot mark a later delivery verified.
+    pub fn verify_receipt(&self, run_id: RunId, cx: &mut Context<Self>) {
+        let s = self.store.read(cx);
+        let Some(run) = s.runs.iter().find(|r| r.id == run_id) else {
+            return;
+        };
+        let Some(digest) = run.receipt.clone() else {
+            return;
+        };
+        if !s.online()
+            || s.active_daemon.is_preview
+            || !s
+                .connected_role
+                .is_some_and(|role| role.can_invoke(Method::RunVerify))
+            || matches!(
+                s.inbox.check(run),
+                Some(crate::inbox::ReceiptCheck::Checking)
+            )
+        {
+            return;
+        }
+        self.store.update(cx, |s, cx| {
+            s.inbox.begin_check(run_id.clone(), digest.clone());
+            cx.notify();
+        });
+        let transport = self.transport.clone();
+        let epoch = self.epoch.clone();
+        let expected = epoch.load(Ordering::Acquire);
+        let params = json!(RunIdParams {
+            run_id: run_id.clone()
+        });
+        let task = self.runtime.spawn(async move {
+            let value = transport
+                .invoke_for_generation(expected, Method::RunVerify, params)
+                .await
+                .map_err(|error| error.to_string())?;
+            serde_json::from_value(value).map_err(|error| error.to_string())
+        });
+        let store = self.store.clone();
+        cx.spawn(async move |_, cx| {
+            let result = task
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|result| result);
+            if epoch.load(Ordering::Acquire) == expected {
+                cx.update(|cx| {
+                    store.update(cx, |s, cx| {
+                        s.inbox.finish_check(&run_id, &digest, result);
+                        cx.notify();
+                    })
+                });
+            }
         })
         .detach();
     }
@@ -4794,6 +4900,7 @@ impl DaemonConnection {
                 self.run_preflight(wf, cx);
             }
             _ if in_maintenance => {}
+            FactorySection::Inbox => {}
             FactorySection::Work => {
                 self.load_merge_queue(cx);
                 self.load_initiatives(cx);

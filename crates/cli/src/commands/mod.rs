@@ -6,6 +6,10 @@
 
 mod ops;
 mod platform;
+#[cfg(unix)]
+mod practice;
+#[cfg(unix)]
+pub use self::practice::prepare_practice;
 mod runs;
 #[cfg(test)]
 mod tests;
@@ -97,6 +101,11 @@ impl StreamContext {
 
 /// Async transport used by CLI commands to invoke daemon RPC methods.
 pub trait CliTransport: Send + Sync {
+    /// Role of the active connection, if the handshake advertises one.
+    fn connected_role(&self) -> Option<yunta_protocol::methods::Role> {
+        None
+    }
+
     fn invoke<'a>(
         &'a self,
         method: Method,
@@ -235,7 +244,11 @@ impl<'a> CommandCtx<'a> {
         val: &Value,
         graph_format: Option<&str>,
     ) -> CliOutput {
-        format_method_output(method, val, self.flags, self.stream, graph_format)
+        let mut out = format_method_output(method, val, self.flags, self.stream, graph_format);
+        if !self.flags.json && !self.flags.tsv && out.exit_code == 0 {
+            runs::append_next_command(self, method, val, &mut out.stdout);
+        }
+        out
     }
 
     pub(crate) fn render_error(&self, err: &ProtocolError) -> CliOutput {
@@ -268,8 +281,8 @@ impl<'a> CommandCtx<'a> {
 pub enum AutoOpenTarget {
     /// Stay strictly non-interactive and execute as a CLI command.
     None,
-    /// Open the interactive TUI on the default Runs screen (`yunta`).
-    Runs,
+    /// Open the interactive Inbox.
+    Inbox,
     /// Open the interactive TUI directly on the target run's map (`yunta status <run>`).
     Run(String),
     /// Open the interactive TUI directly on the target run's waiting decision (`yunta decide <run>`).
@@ -310,7 +323,7 @@ pub fn determine_auto_open_tui(
     }
 
     match &cli.command {
-        None => AutoOpenTarget::Runs,
+        None => AutoOpenTarget::Inbox,
         Some(Command::Status {
             run,
             follow: false,
@@ -834,6 +847,12 @@ pub async fn execute_parsed(
         ),
         Command::Tui | Command::Mcp => CliOutput::err(
             "interactive `tui` and `mcp` commands must be started via the `yunta` binary\n".into(),
+            2,
+        ),
+        #[cfg(unix)]
+        Command::Practice(_) => ctx.render_usage_error(
+            "local_practice_only",
+            "Practice needs a local daemon. Omit --server and unset YUNTA_SERVER.\n",
             2,
         ),
         #[cfg(unix)]

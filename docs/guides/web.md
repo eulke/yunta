@@ -9,7 +9,7 @@ yunta open <run-id>
 
 ## Navigate the workspace
 
-- **Today:** Lists every open decision waiting on a human. Choose **Start run** to check workflow readiness (config, providers, and defaults) and fill declared inputs—required inputs appear directly while optional inputs stay grouped under **Workflow inputs**, with drafts isolated per project and workflow.
+- **Inbox** shows decisions you can resolve, cases for another operator, stopped runs and receipts. Choose **Getting started** for [local practice](../tutorial.md#practice-in-a-new-folder), an existing repository or a team connection. **Start run** checks prerequisites and keeps input drafts separate for each workflow and project.
 - **Project switcher:** On multi-repository daemons, use the header selector to scope runs, workflows, settings, packs, merge queue, knowledge, and Health metrics to one project.
 - **Work → Runs:** Inspect active and past runs, follow live voice output, send steering messages, verify receipts, and read the event trail behind any decision.
 
@@ -19,12 +19,32 @@ Decision Desk places changed files and proof artifacts under **Places** on the l
 
 ![Decision Desk displays changed files, inline line-anchored review notes, and the pinned Approve and Adjust decision bar.](../assets/decision.png)
 
-1. Select a file under **Places** and click a line (or **Shift+click** for a range).
+1. Select a file under **Places** and tap a line number. To select a range, choose **Extend selection** and tap the other line. A keyboard also supports **Shift+click**.
 2. Write concrete revision feedback—for example, *“Cap backoff at 30 seconds and cover attempt 64 overflow.”*—and choose **Keep note**. Saving a note keeps the decision open.
 3. Inspect each option's destination before clicking (here, **Adjust** routes to `revise` while **Approve** continues to `ship`).
 4. Review the confirmation sheet and confirm. If another actor resolves or updates the decision while you read, reload to inspect the live revision.
 
 Use **Copy link** to share a deep link preserving `?place=` and `?lines=` (recipients still authenticate with their own permissions).
+
+Signing pauses if the browser loses its connection. After you reconnect, review any changes before confirming. If another person replies first, the decision shows their recorded choice.
+
+Inbox offers **Resume private note** when you leave a draft on a passage. It restores the passage and selection in the same tab. Signing sends your answers. Any unsent notes stay private under **Private notes** in the closed decision. You can copy the text or discard each note.
+
+If you leave the start dialog to fix a prerequisite, choose **Recheck and continue** to check the same inputs again. In **Work**, confirm the run and revision before you stop or resume it. A budget grant increases the chosen limit. Resume a stopped run separately.
+
+## Handle a failure during a review
+
+1. Choose **Review failures** when a different run needs help. The alert leaves your current editor open.
+2. Check the project, workflow, step, attempts and exit code. If details are missing, refresh them before you confirm.
+3. **Retry step** uses the same base. **Stop run** ends this attempt. To check a new commit, stop the run, commit the fix and choose **Prepare correction**.
+4. Review the inputs and start the correction. When it finishes, choose **Verify receipt**. The original run keeps its history.
+5. Choose **Back to my work** to return to the open review and its text selection.
+
+[Practice with a missing file](../tutorial.md#recover-from-a-failed-command)
+
+## Compare periods in Health
+
+Select a project and a period. Health compares runs that start in adjacent periods of equal length. Each boundary belongs to the later period. Open **Inspect** to check the current runs. The delivery rate and median duration use finished runs. Cost per run includes all starts. A change in pricing basis, limited history or missing permissions can leave a comparison unavailable.
 
 ## Edit a workflow in Studio
 
@@ -33,6 +53,9 @@ Choose **Studio** and open a workflow. Gray edges represent `after` ordering; ro
 ![Workflow Studio shows the workflow graph, standby revision branch, and live Properties, YAML, and Run inspector.](../assets/studio.png)
 
 - Select any node to inspect **Properties**, switch to **YAML** to edit text directly, or use **Overlay run** to compare a live execution against the graph.
+- Select **Connect** to link steps. In **Properties**, check **Runs after** and **Runs before**. Use **Edit option** for gate choices and **Add failure route** for recovery.
+- Turn on **Focus connections** to emphasize the selected step and its neighbors. Turn it off to see the entire graph again.
+- **Apply** keeps pending changes in your draft. **Cancel** discards the pending edit. If the saved revision changes, use **Download YAML** before you reconcile the two copies.
 - Studio checks the workflow instantly in the browser via `yunta-domain-wasm` and confirms with the daemon before showing **Valid**.
 - Canvas edits and YAML text edits share one undo/redo stack and preserve YAML comments and key ordering. Pack-provided workflows open read-only; project saves enforce compare-and-swap revisions so concurrent edits never overwrite silently.
 

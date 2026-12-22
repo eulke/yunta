@@ -4,6 +4,8 @@ Yunta is a workflow engine for software teams working with coding agents. Keep s
 
 ![A workflow in Git runs a confined editing agent inside an OS sandbox scoped to src/**, runs invariant tests outside the agent, and opens human review only on passing checks.](assets/flow.svg)
 
+[Try a local check](tutorial.md#practice-in-a-new-folder) · [Recover from a failed command](tutorial.md#recover-from-a-failed-command) · [Verify a receipt](tutorial.md#verify-the-receipt)
+
 ## The mental model in four pieces
 
 | Concept | What it is | Why it matters |

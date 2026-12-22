@@ -17,7 +17,7 @@ use yunta_domain::event::{
     CriterionPhase, CriterionVerdict, DecisionKind, Event, EventBody, RunOutcome, RunStatus,
     StopReason,
 };
-use yunta_domain::id::{Digest, RunId};
+use yunta_domain::id::{Digest, NodePath, RunId};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::views::{
     DaemonStatusView, MigrationApplyResult, MigrationDomain, MigrationPlanView, MigrationRisk,
@@ -39,6 +39,32 @@ pub use crate::method_views::{
 
 /// Maximum node columns per horizontal band before wrapping wide workflow graphs.
 const WORKFLOW_GRAPH_MAX_COLUMNS: usize = 5;
+
+/// Last failed attempt for the selected step, or for the entire run when no step is selected.
+#[must_use]
+pub fn failure_summary(run: &RunView, node: Option<&NodePath>) -> Option<String> {
+    let failure = run
+        .failures
+        .iter()
+        .rev()
+        .find(|f| node.is_none_or(|path| &f.node == path))?;
+    let mut parts = vec![
+        failure.node.to_string(),
+        failure.kind.as_str().replace('_', " "),
+        format!("visit {}", failure.visit),
+    ];
+    if let Some(code) = failure.exit_code {
+        parts.push(format!("exit {code}"));
+    }
+    if let Some(next) = failure.retry_at {
+        let delay = next
+            .as_millis()
+            .saturating_sub(failure.at.as_millis())
+            .max(0);
+        parts.push(format!("retry scheduled after {delay} ms"));
+    }
+    Some(parts.join(" · "))
+}
 
 /// Renders a single [`RunView`] as a status page with header badges, facts,
 /// node route table, open decisions, and delivery verdicts.
@@ -104,6 +130,12 @@ pub fn render_run_status(run: &RunView) -> Document {
     }
     if let Some(branch) = &run.branch {
         facts.push(kv_code("branch", branch));
+    }
+    if let Some(original) = &run.corrects {
+        facts.push(kv_code("corrects", original.as_str()));
+    }
+    if let Some(detail) = failure_summary(run, None) {
+        facts.push(kv("last failure", detail));
     }
     if let Some(reason) = &run.stop_reason {
         facts.push(kv("stopped", stop_reason_label(reason)));
@@ -1832,6 +1864,8 @@ mod tests {
             delivery: Vec::new(),
             pull_request: None,
             receipt: None,
+            failures: Vec::new(),
+            corrects: None,
             worker_recovery: None,
             work_item_fingerprint: None,
         };

@@ -132,6 +132,7 @@ pub fn is_spa_route(clean_path: &str) -> bool {
     if matches!(
         clean_path,
         "/" | "/index.html"
+            | "/inbox"
             | "/today"
             | "/work"
             | "/runs"
@@ -190,14 +191,14 @@ fn has_static_extension(path: &str) -> bool {
 #[must_use]
 pub fn sanitize_next_path(raw: Option<&str>) -> String {
     let Some(candidate) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return "/today".to_string();
+        return "/inbox".to_string();
     };
     if !candidate.starts_with('/')
         || candidate.starts_with("//")
         || candidate.contains('\\')
         || candidate.chars().any(char::is_control)
     {
-        return "/today".to_string();
+        return "/inbox".to_string();
     }
     candidate.to_string()
 }
@@ -400,6 +401,7 @@ mod tests {
         for route in [
             "/",
             "/index.html",
+            "/inbox",
             "/today",
             "/work",
             "/runs",
@@ -443,14 +445,14 @@ mod tests {
 
     #[test]
     fn sanitize_next_path_blocks_open_redirects() {
-        assert_eq!(sanitize_next_path(None), "/today");
+        assert_eq!(sanitize_next_path(None), "/inbox");
         assert_eq!(
             sanitize_next_path(Some("/runs/r1/decisions/d1?place=task:auth&lines=12-24")),
             "/runs/r1/decisions/d1?place=task:auth&lines=12-24"
         );
-        assert_eq!(sanitize_next_path(Some("https://evil.example")), "/today");
-        assert_eq!(sanitize_next_path(Some("//evil.example")), "/today");
-        assert_eq!(sanitize_next_path(Some("/today\r\nX-Inject: 1")), "/today");
+        assert_eq!(sanitize_next_path(Some("https://evil.example")), "/inbox");
+        assert_eq!(sanitize_next_path(Some("//evil.example")), "/inbox");
+        assert_eq!(sanitize_next_path(Some("/today\r\nX-Inject: 1")), "/inbox");
     }
 
     #[test]

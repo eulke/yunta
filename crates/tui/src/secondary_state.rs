@@ -608,7 +608,7 @@ pub enum PaletteAction {
     OpenRuns,
     OpenQueue,
     OpenInitiatives,
-    OpenToday,
+    OpenInbox,
     OpenHealth,
     OpenKnowledge,
     OpenPacks,

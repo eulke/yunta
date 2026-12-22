@@ -293,6 +293,8 @@ pub fn all_stories() -> Vec<Story> {
         delivery: Vec::new(),
         pull_request: None,
         receipt: None,
+        failures: Vec::new(),
+        corrects: None,
         worker_recovery: None,
         work_item_fingerprint: None,
     };

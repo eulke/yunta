@@ -41,16 +41,21 @@ export type StudioFlowNode =
 export type StudioFlowEdge = Edge<WorkflowEdgeData, "workflowEdge">;
 
 function estimateNodeHeight(node: WasmGraphNode): number {
-  const gateExtra = node.options.length > 0 ? node.options.length * 24 + 8 : 0;
+  const gateExtra = node.options.length > 0 ? node.options.length * 28 + 8 : 0;
   return NODE_BASE_HEIGHT + gateExtra;
 }
 
-export function buildStudioFlowElements(args: {
+export interface StudioLayoutInput {
   graph: WasmWorkflowGraph | undefined;
   diagnostics: readonly WasmDiagnostic[];
   selectedNodeId: string | null;
   overlayRun?: RunView | undefined;
-}): { nodes: StudioFlowNode[]; edges: StudioFlowEdge[] } {
+}
+
+export function buildStudioFlowElements(args: StudioLayoutInput): {
+  nodes: StudioFlowNode[];
+  edges: StudioFlowEdge[];
+} {
   const { graph, diagnostics, selectedNodeId, overlayRun } = args;
   if (!graph || graph.nodes.length === 0) {
     return { nodes: [], edges: [] };
@@ -104,8 +109,11 @@ export function buildStudioFlowElements(args: {
     const runInfo = runNodeMap.get(n.id);
     flowNodes.push({
       id: n.id,
+      ariaLabel: `${n.id}, ${n.kind}`,
       type: "workflowNode",
       position: { x, y },
+      initialWidth: NODE_WIDTH,
+      initialHeight: height,
       selected: n.id === selectedNodeId,
       data: {
         node: n,
@@ -141,8 +149,11 @@ export function buildStudioFlowElements(args: {
       const runInfo = runNodeMap.get(n.id);
       flowNodes.push({
         id: n.id,
+        ariaLabel: `${n.id}, ${n.kind}`,
         type: "workflowNode",
         parentId: STANDBY_GROUP_ID,
+        initialWidth: NODE_WIDTH,
+        initialHeight: estimateNodeHeight(n),
         extent: "parent",
         position: {
           x: STANDBY_PAD_X + idx * (NODE_WIDTH + STANDBY_GAP_X),
@@ -183,4 +194,55 @@ export function buildStudioFlowElements(args: {
     });
 
   return { nodes: flowNodes, edges: flowEdges };
+}
+
+/** A proposed after edge closes a cycle only through forward dependencies. */
+export function dependencyCycle(
+  edges: readonly WasmGraphEdge[],
+  from: string,
+  to: string,
+): string[] | null {
+  const outgoing = new Map<string, string[]>();
+  for (const edge of edges) {
+    if (edge.kind !== "read" && edge.kind !== "after") continue;
+    const targets = outgoing.get(edge.from) ?? [];
+    targets.push(edge.to);
+    outgoing.set(edge.from, targets);
+  }
+  const queue = [to];
+  const parent = new Map<string, string | null>([[to, null]]);
+  for (const id of queue) {
+    if (id === from) {
+      const path = [];
+      for (let at: string | null = from; at !== null; at = parent.get(at) ?? null) path.push(at);
+      return [from, ...path.reverse()];
+    }
+    for (const next of outgoing.get(id) ?? []) {
+      if (parent.has(next)) continue;
+      parent.set(next, id);
+      queue.push(next);
+    }
+  }
+  return null;
+}
+
+/** Focus is a view over the full layout so hidden edges never change ranks or positions. */
+export function focusConnections(
+  flow: ReturnType<typeof buildStudioFlowElements>,
+  selected: string | null,
+) {
+  if (!selected || !flow.nodes.some((n) => n.id === selected)) return flow;
+  const visible = new Set([selected]);
+  const edges = flow.edges.filter((edge) => {
+    if (edge.source !== selected && edge.target !== selected) return false;
+    visible.add(edge.source);
+    visible.add(edge.target);
+    return true;
+  });
+  const nodes = flow.nodes.map((n) =>
+    n.type === "standbyGroup" || visible.has(n.id)
+      ? n
+      : { ...n, style: { ...n.style, opacity: 0.32 } },
+  );
+  return { nodes, edges };
 }

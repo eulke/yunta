@@ -7008,6 +7008,7 @@ dependencies = [
  "yunta-store",
  "yunta-testkit",
  "yunta-tui",
+ "yunta-workspace",
 ]
 
 [[package]]
@@ -7265,6 +7266,7 @@ name = "yunta-mcp"
 version = "0.1.1"
 dependencies = [
  "futures-util",
+ "getrandom 0.4.4",
  "rmcp",
  "serde_json",
  "surco-markdown",

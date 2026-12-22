@@ -5,7 +5,7 @@ import { CodeDiffViewer } from "../../components/CodeDiffViewer";
 import { ErrorBanner, LoadingSkeleton, MaintenanceNotice } from "../../components/StateNotice";
 import { Button, EvidenceDrawer, TonePill } from "../../components/ui";
 import { splitNumberedLines } from "../../lib/diff";
-import { useDecisionDraft } from "../../lib/drafts";
+import { decisionDraftStore, useDecisionDraft } from "../../lib/drafts";
 import { formatLinesParam, parseLinesParam, partKey, shortRunId } from "../../lib/format";
 import { isTypingOrDialogOpen } from "../../lib/ui-helpers";
 import { hasMinimumRole, YuntaRpcError } from "../../protocol/client";
@@ -21,6 +21,7 @@ import {
   useRunEvents,
   useRunTopicSubscription,
 } from "../../protocol/queries";
+import { failureDetail } from "../inbox/inbox";
 import { DecisionBar } from "./DecisionBar";
 import {
   buildDecisionPlaces,
@@ -99,7 +100,15 @@ export function DecisionDeskPage({
   useRunTopicSubscription(workspaceReady ? runId : undefined, false, runQuery.data?.revision);
 
   const actorId = initQuery.data?.actor_id;
-  const canApprove = hasMinimumRole(initQuery.data?.role, "approver");
+  const canApprove =
+    hasMinimumRole(initQuery.data?.role, "approver") &&
+    runQuery.data?.decisions.find((item) => item.id === decisionId)?.can_resolve !== false;
+  const signingIssue =
+    connectionState !== "connected"
+      ? "Signing is paused until you reconnect. Your draft stays in this tab."
+      : runQuery.isError || decisionQuery.isError
+        ? "Signing is paused. Reload the run to check the current decision."
+        : undefined;
   const draft = useDecisionDraft(actorId, runId, decisionId);
   const decision = decisionQuery.data;
   const run = runQuery.data;
@@ -141,13 +150,7 @@ export function DecisionDeskPage({
   const [mobileShowPlaces, setMobileShowPlaces] = useState(false);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [showProof, setShowProof] = useState(false);
-  const handleConfirmOpenChange = useCallback((open: boolean) => {
-    setConfirmOpen(open);
-    if (open) {
-      setSelectedRange(null);
-      setSelectedBlockKey(null);
-    }
-  }, []);
+  const handleConfirmOpenChange = setConfirmOpen;
   const [selectedBlockKey, setSelectedBlockKey] = useState<string | null>(null);
   const [selectedRange, setSelectedRange] = useState<Passage | null>(() =>
     parseLinesParam(search.lines),
@@ -166,6 +169,54 @@ export function DecisionDeskPage({
   useEffect(() => {
     setSelectedRange(parseLinesParam(search.lines));
   }, [search.lines]);
+
+  const restoredKey = useRef("");
+  const saved = draft.state.anchor;
+  const unsent = Object.entries(draft.state.noteDrafts);
+  useEffect(() => {
+    if (!decision?.open || !actorId || restoredKey.current === draft.key) return;
+    restoredKey.current = draft.key;
+    if (
+      !saved ||
+      saved.place !== activePlaceId ||
+      !draft.state.noteDrafts[saved.part] ||
+      (search.lines && search.lines !== saved.lines)
+    )
+      return;
+    setSelectedBlockKey(saved.part);
+    setSelectedRange(parseLinesParam(saved.lines));
+  }, [
+    actorId,
+    activePlaceId,
+    decision?.open,
+    draft.key,
+    draft.state.noteDrafts,
+    saved,
+    search.lines,
+  ]);
+
+  const focused = useRef("");
+  useEffect(() => {
+    if (confirmOpen) {
+      focused.current = "";
+      return;
+    }
+    if (
+      !saved ||
+      focused.current === draft.key ||
+      !decision?.open ||
+      !saved.selection ||
+      !selectedRange ||
+      activePlaceId !== saved.place
+    )
+      return;
+    const field = cardScrollRef.current?.querySelector<HTMLInputElement>("[data-note-part]");
+    if (!field || field.dataset.notePart !== saved.part) return;
+    focused.current = draft.key;
+    const { start, end, direction } = saved.selection;
+    field.focus({ preventScroll: true });
+    field.setSelectionRange(start, end, direction);
+  }, [activePlaceId, decision?.open, draft.key, confirmOpen, saved, selectedRange]);
 
   // Reset reading scroll whenever the active place changes unless an explicit line range is targeted.
   const hasExplicitRangeRef = useRef(Boolean(search.lines));
@@ -445,6 +496,29 @@ export function DecisionDeskPage({
   const questions = decision.questions?.questions ?? [];
   const missingReq = missingRequiredQuestions(questions, draft.state.questionAnswers);
 
+  const recordSelection = (field: EventTarget) => {
+    if (
+      !(field instanceof HTMLInputElement) ||
+      !saved ||
+      field.dataset.notePart !== saved.part ||
+      field.selectionStart == null ||
+      field.selectionEnd == null
+    )
+      return;
+    draft.rememberSelection({
+      start: field.selectionStart,
+      end: field.selectionEnd,
+      direction: field.selectionDirection ?? "none",
+    });
+  };
+  const editNote = (part: string, text: string) => {
+    const lines = formatLinesParam(selectedRange);
+    draft.setNoteDraft(
+      part,
+      text,
+      lines && run ? { part, lines, place: activePlaceId, revision: run.revision } : undefined,
+    );
+  };
   const handleSubmitNote = (
     part: Part,
     passage: Passage | null,
@@ -462,6 +536,8 @@ export function DecisionDeskPage({
       },
       {
         onSuccess: () => {
+          if (decisionDraftStore.get(draft.key).noteDrafts[cKey] !== draft.state.noteDrafts[cKey])
+            return;
           draft.setNoteDraft(cKey, "");
           setSelectedBlockKey(null);
           setSelectedRange(null);
@@ -566,6 +642,30 @@ export function DecisionDeskPage({
               : decision.plan?.summary || decision.question,
           )}
         </p>
+        {decision.kind === "failure" && run ? (
+          <p className="mt-1 text-label text-tone-danger-fg">{failureDetail(run, decision.node)}</p>
+        ) : null}
+        {saved && decision.open && run && saved.revision !== run.revision ? (
+          <p role="status" className="mt-1 text-label text-tone-warning-fg">
+            Your private note is from revision {saved.revision}. Review revision {run.revision}{" "}
+            before sharing it.
+          </p>
+        ) : null}
+        {unsent.length > 0 && !decision.open ? (
+          <details className="text-label">
+            <summary className="cursor-pointer">Private notes · {unsent.length} unsent</summary>
+            <ul className="max-h-36 overflow-y-auto divide-y divide-border-default">
+              {unsent.map(([part, text]) => (
+                <li className="py-2" key={part}>
+                  <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">{text}</p>
+                  <Button size="sm" variant="ghost" onClick={() => draft.setNoteDraft(part, "")}>
+                    Discard private note
+                  </Button>
+                </li>
+              ))}
+            </ul>
+          </details>
+        ) : null}
         {risk && (
           <p role="status" className="mt-1 text-caption text-tone-warning-fg">
             {remainingTokens.toLocaleString()} weighted tokens left. At the current average,
@@ -639,6 +739,8 @@ export function DecisionDeskPage({
         ) : (
           <main
             ref={cardScrollRef}
+            onSelectCapture={(event) => recordSelection(event.target)}
+            onBlurCapture={(event) => recordSelection(event.target)}
             className="min-w-0 flex-1 overflow-y-auto px-4 py-5 md:px-8 md:py-6"
           >
             <div className="mx-auto w-full max-w-[76ch] space-y-5">
@@ -656,7 +758,7 @@ export function DecisionDeskPage({
                   showProof={showProof}
                   onToggleProof={() => setShowProof((prev) => !prev)}
                   selectedBlockKey={selectedBlockKey}
-                  selectedRange={selectedRange}
+                  selectedRange={confirmOpen ? null : selectedRange}
                   noteDrafts={draft.state.noteDrafts}
                   canComment={canComment}
                   savingNote={mutations.addNote.isPending}
@@ -664,7 +766,7 @@ export function DecisionDeskPage({
                     setSelectedBlockKey(range ? bKey : null);
                     setSelectedRange(range);
                   }}
-                  onDraftChange={draft.setNoteDraft}
+                  onDraftChange={editNote}
                   onSubmitNote={handleSubmitNote}
                   onDeleteNote={handleDeleteNote}
                   onOpenProofDrawer={(taskId, path, content) =>
@@ -675,7 +777,7 @@ export function DecisionDeskPage({
                 <ChangedFilePlace
                   decision={decision}
                   path={activePlaceId.slice(5)}
-                  selectedRange={selectedRange}
+                  selectedRange={confirmOpen ? null : selectedRange}
                   noteDrafts={draft.state.noteDrafts}
                   canComment={canComment}
                   savingNote={mutations.addNote.isPending}
@@ -683,7 +785,7 @@ export function DecisionDeskPage({
                     setSelectedBlockKey(range ? `changed_file:${activePlaceId.slice(5)}` : null);
                     setSelectedRange(range);
                   }}
-                  onDraftChange={draft.setNoteDraft}
+                  onDraftChange={editNote}
                   onSubmitNote={handleSubmitNote}
                   onDeleteNote={handleDeleteNote}
                 />
@@ -754,8 +856,10 @@ export function DecisionDeskPage({
       <DecisionBar
         decision={decision}
         actorKey={actorId}
-        runRevision={run?.revision}
+        runRevision={runQuery.isFetching || decisionQuery.isFetching ? undefined : run?.revision}
+        signingIssue={signingIssue}
         noteCount={decision.notes?.length ?? 0}
+        unsentCount={unsent.length}
         places={places}
         openedPlaces={mergedOpenedPlaces}
         missingQuestions={missingReq}
@@ -791,7 +895,7 @@ export function DecisionDeskPage({
             },
             {
               onSuccess: () => {
-                draft.clear();
+                draft.resolve();
               },
             },
           );

@@ -29,8 +29,9 @@ use yunta_protocol::methods::{
     MergeQueueEvictParams, MergeQueueItemIdParams, MergeQueueStatusView, Method,
     MetricsFlakyResult, PackParams, PolicyStatusView, PreflightMode, ProjectInitParams, Role,
     RunDeleteParams, RunGrantParams, RunListParams, RunPreflightParams, RunPruneParams,
-    RunPruneResult, RunRequest, RunResumeParams, SessionMessageParams, WorkflowCheckParams,
-    WorkflowGetParams, WorkflowGraphParams, WorkflowSaveParams, WorkflowSaveResult,
+    RunPruneResult, RunRequest, RunResumeParams, RunSubmission, SessionMessageParams,
+    WorkflowCheckParams, WorkflowGetParams, WorkflowGraphParams, WorkflowSaveParams,
+    WorkflowSaveResult,
 };
 use yunta_protocol::rpc::RpcNotification;
 use yunta_protocol::views::{
@@ -110,6 +111,9 @@ pub enum Effect {
     GetRun {
         run_id: RunId,
     },
+    VerifyRun {
+        run_id: RunId,
+    },
     GetRunReceipt {
         run_id: RunId,
     },
@@ -133,6 +137,7 @@ pub enum Effect {
     },
     GetProviderModels,
     StartRun {
+        corrects: Option<RunId>,
         workflow: String,
         request: Option<String>,
         gates: BTreeMap<String, String>,
@@ -270,6 +275,7 @@ impl Effect {
             Self::GetWorkflow { .. } => Method::WorkflowGet,
             Self::GetWorkflowGraph { .. } => Method::WorkflowGraph,
             Self::GetRun { .. } => Method::RunGet,
+            Self::VerifyRun { .. } => Method::RunVerify,
             Self::GetRunReceipt { .. } => Method::RunReceipt,
             Self::GetRunEvents { .. } => Method::RunEvents,
             Self::RunPreflight { .. } => Method::RunPreflight,
@@ -322,6 +328,7 @@ impl Effect {
     pub fn target_run_id(&self) -> Option<&RunId> {
         match self {
             Self::GetRun { run_id }
+            | Self::VerifyRun { run_id }
             | Self::GetRunReceipt { run_id }
             | Self::GetRunEvents { run_id }
             | Self::StopRun { run_id }
@@ -361,6 +368,7 @@ impl Effect {
                 project: None,
             }),
             Self::GetRun { run_id }
+            | Self::VerifyRun { run_id }
             | Self::GetRunReceipt { run_id }
             | Self::GetRunEvents { run_id }
             | Self::StopRun { run_id }
@@ -397,11 +405,12 @@ impl Effect {
             }),
             Self::GetProviderModels => json!({}),
             Self::StartRun {
+                corrects,
                 workflow,
                 request,
                 gates,
                 inputs,
-            } => to_run_request_json(workflow, request, gates, inputs),
+            } => to_run_request_json(workflow, request, gates, inputs, corrects.as_ref()),
             Self::ResumeRun { run_id, runner } => to_json(RunResumeParams {
                 run_id: run_id.clone(),
                 grant_tokens: None,
@@ -597,6 +606,7 @@ impl Effect {
                 })
             }
             Self::GetRun { .. } => decode_or_err::<RunView>(val, News::RunLoaded),
+            Self::VerifyRun { .. } => decode_or_err(val, News::RunVerified),
             Self::GetRunReceipt { run_id } => {
                 let rid = run_id.clone();
                 decode_or_err::<Receipt>(val, |receipt| News::RunReceiptLoaded {
@@ -863,17 +873,21 @@ fn to_run_request_json(
     request: &Option<String>,
     gates: &BTreeMap<String, String>,
     inputs: &BTreeMap<String, String>,
+    corrects: Option<&RunId>,
 ) -> Value {
     let typed_gates = gates
         .iter()
         .filter_map(|(k, v)| Some((GateId::parse(k).ok()?, OptionId::parse(v).ok()?)))
         .collect();
-    to_json(RunRequest {
-        workflow: workflow.to_string(),
-        request: request.clone(),
-        inputs: inputs.clone(),
-        gates: typed_gates,
-        ..RunRequest::default()
+    to_json(RunSubmission {
+        corrects: corrects.cloned(),
+        run: RunRequest {
+            workflow: workflow.to_string(),
+            request: request.clone(),
+            inputs: inputs.clone(),
+            gates: typed_gates,
+            ..RunRequest::default()
+        },
     })
 }
 
@@ -936,6 +950,7 @@ pub enum News {
     RunUpdated(RunView),
     RunDeleted(RunId),
     PruneCompleted(RunPruneResult),
+    RunVerified(yunta_protocol::views::VerifyReport),
     RunReceiptLoaded {
         run_id: RunId,
         receipt: Receipt,
@@ -1306,6 +1321,9 @@ mod tests {
             Effect::GetRun {
                 run_id: run_id.clone(),
             },
+            Effect::VerifyRun {
+                run_id: RunId::example(),
+            },
             Effect::GetRunReceipt {
                 run_id: run_id.clone(),
             },
@@ -1327,6 +1345,7 @@ mod tests {
             },
             Effect::GetProviderModels,
             Effect::StartRun {
+                corrects: None,
                 workflow: "w".into(),
                 request: None,
                 gates: BTreeMap::new(),

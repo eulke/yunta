@@ -9,14 +9,13 @@ import {
   type EdgeProps,
   getBezierPath,
   getSmoothStepPath,
+  getViewportForBounds,
   Handle,
   MarkerType,
   MiniMap,
   type NodeProps,
   Position,
   ReactFlow,
-  type ReactFlowInstance,
-  useNodesInitialized,
   useReactFlow,
 } from "@xyflow/react";
 import {
@@ -28,14 +27,18 @@ import {
   Terminal,
   Workflow,
 } from "lucide-react";
-import { memo, useEffect, useMemo, useRef } from "react";
+import { Component, memo, useEffect, useMemo, useRef } from "react";
+import { Button } from "../../components/ui";
 import { useTheme } from "../../lib/theme";
 import type { SurcoThemeTokens } from "../../tokens/surco";
 import {
+  buildStudioFlowElements,
+  focusConnections,
   NODE_WIDTH,
   type StandbyGroupData,
   type StudioFlowEdge,
   type StudioFlowNode,
+  type StudioLayoutInput,
   type WorkflowEdgeData,
   type WorkflowNodeData,
 } from "./studioLayout";
@@ -118,8 +121,8 @@ const WorkflowNodeCard = memo(function WorkflowNodeCard({
         type="target"
         position={Position.Left}
         style={{
-          width: 10,
-          height: 10,
+          width: 12,
+          height: 12,
           backgroundColor: tokens.surfaces.base,
           border: `1.5px solid ${tokens.borders.strong}`,
         }}
@@ -179,8 +182,8 @@ const WorkflowNodeCard = memo(function WorkflowNodeCard({
         type="source"
         position={Position.Right}
         style={{
-          width: 10,
-          height: 10,
+          width: 12,
+          height: 12,
           ...(node.options.length > 0 ? { top: 20 } : {}),
           backgroundColor: tokens.surfaces.base,
           border: `1.5px solid ${tokens.borders.strong}`,
@@ -193,7 +196,7 @@ const WorkflowNodeCard = memo(function WorkflowNodeCard({
           {node.options.map((opt) => (
             <div
               key={opt.id}
-              className="relative flex items-center justify-between px-3 py-0.5 text-caption"
+              className="relative flex items-center justify-between px-3 min-h-7 text-caption"
             >
               <span className="truncate text-ink-muted">{opt.label}</span>
               <span className="font-mono text-ink-primary">{opt.id}</span>
@@ -202,9 +205,8 @@ const WorkflowNodeCard = memo(function WorkflowNodeCard({
                 id={`opt:${opt.id}`}
                 position={Position.Right}
                 style={{
-                  width: 9,
-                  height: 9,
-                  right: -5,
+                  width: 12,
+                  height: 12,
                   backgroundColor: opt.to ? tokens.tones.accent.solid : tokens.surfaces.base,
                   border: `1.5px solid ${opt.to ? tokens.tones.accent.solid : tokens.borders.strong}`,
                 }}
@@ -257,6 +259,7 @@ const WorkflowEdge = memo(function WorkflowEdge({
   sourcePosition,
   targetPosition,
   data,
+  markerEnd,
   selected,
 }: EdgeProps & { data?: WorkflowEdgeData }) {
   const { tokens } = useTheme();
@@ -317,6 +320,7 @@ const WorkflowEdge = memo(function WorkflowEdge({
       <BaseEdge
         id={id}
         path={edgePath}
+        {...(markerEnd ? { markerEnd } : {})}
         style={{
           stroke,
           strokeWidth,
@@ -356,13 +360,13 @@ const EDGE_TYPES = {
 };
 
 export interface CanvasFocusRequest {
-  id: string;
+  ids: string[];
   nonce: number;
 }
 
-export interface WorkflowCanvasProps {
-  nodes: StudioFlowNode[];
-  edges: StudioFlowEdge[];
+interface WorkflowCanvasProps extends StudioLayoutInput {
+  focusEnabled: boolean;
+  onShowYaml: () => void;
   focusRequest: CanvasFocusRequest | null;
   readOnly?: boolean;
   onSelectNode: (nodeId: string | null) => void;
@@ -384,69 +388,107 @@ function CanvasViewportSync({
   focusRequest: CanvasFocusRequest | null;
   reducedMotion: boolean;
 }) {
-  const { fitView } = useReactFlow<StudioFlowNode, StudioFlowEdge>();
-  const nodesInitialized = useNodesInitialized();
+  const { getNodes, getNodesBounds, setViewport } = useReactFlow<StudioFlowNode, StudioFlowEdge>();
   const fittedSigRef = useRef<string | null>(null);
   const lastFocusNonceRef = useRef<number>(-1);
 
   useEffect(() => {
-    if (!nodesInitialized || !layoutSignature) return;
-    if (fittedSigRef.current === layoutSignature) return;
-    const isInitialFit = fittedSigRef.current === null;
-    fittedSigRef.current = layoutSignature;
-    // Only auto-fit whole graph on initial mount or when no explicit node focus is pending.
-    if (!isInitialFit && focusRequest && focusRequest.nonce !== lastFocusNonceRef.current) {
-      return;
-    }
-    const raf = requestAnimationFrame(() => {
-      void fitView({ padding: 0.22, duration: 0, maxZoom: 1.05 });
-    });
-    return () => cancelAnimationFrame(raf);
-  }, [nodesInitialized, layoutSignature, focusRequest, fitView]);
-
-  // Refit once when the canvas container's initial measured width settles (e.g. beside inspector).
-  useEffect(() => {
     const el = containerRef.current;
-    if (!el || typeof ResizeObserver === "undefined") return;
-    let lastWidth = Math.round(el.getBoundingClientRect().width);
-    const observer = new ResizeObserver((entries) => {
-      const nextWidth = Math.round(entries[0]?.contentRect.width ?? 0);
-      if (nextWidth > 0 && Math.abs(nextWidth - lastWidth) >= 24 && nodesInitialized) {
-        lastWidth = nextWidth;
-        void fitView({ padding: 0.22, duration: 0, maxZoom: 1.05 });
-      }
-    });
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, [containerRef, nodesInitialized, fitView]);
-
-  // Pan smoothly once per explicit focus request (never hijack later clicks or edits).
-  useEffect(() => {
-    if (!focusRequest || focusRequest.nonce === lastFocusNonceRef.current) return;
-    if (!nodesInitialized) return;
-    lastFocusNonceRef.current = focusRequest.nonce;
-    void fitView({
-      nodes: [{ id: focusRequest.id }],
-      duration: reducedMotion ? 0 : 220,
-      padding: 0.45,
-      maxZoom: 1.15,
-    });
-  }, [focusRequest, nodesInitialized, fitView, reducedMotion]);
+    if (!el || !layoutSignature) return;
+    let frame = 0;
+    const sync = () => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => {
+        const { width, height } = el.getBoundingClientRect();
+        if (width <= 0 || height <= 0) {
+          fittedSigRef.current = null;
+          return;
+        }
+        const signature = `${layoutSignature}:${width}:${height}`;
+        const requested = focusRequest && lastFocusNonceRef.current !== focusRequest.nonce;
+        if (!requested && fittedSigRef.current === signature) return;
+        // Controlled graphs can report uninitialized nodes even after measurement. Check the bounds directly.
+        const bounds = getNodesBounds(requested ? focusRequest.ids : getNodes());
+        if (!bounds.width || !bounds.height) return;
+        fittedSigRef.current = signature;
+        if (requested) lastFocusNonceRef.current = focusRequest.nonce;
+        const viewport = getViewportForBounds(
+          bounds,
+          width,
+          height,
+          0.01,
+          requested ? 1.15 : 1.05,
+          0.22,
+        );
+        void setViewport(viewport, { duration: requested && !reducedMotion ? 180 : 0 });
+      });
+    };
+    sync();
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(sync);
+    observer?.observe(el);
+    return () => {
+      observer?.disconnect();
+      cancelAnimationFrame(frame);
+    };
+  }, [
+    containerRef,
+    layoutSignature,
+    focusRequest,
+    getNodes,
+    getNodesBounds,
+    setViewport,
+    reducedMotion,
+  ]);
 
   return null;
 }
 
-export function WorkflowCanvas({
-  nodes,
-  edges,
+export class WorkflowCanvas extends Component<WorkflowCanvasProps, { failed: boolean }> {
+  override state = { failed: false };
+
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+
+  override render() {
+    if (!this.state.failed) return <CanvasView {...this.props} />;
+    return (
+      <div role="alert" className="p-5 space-y-3 text-body">
+        <p>The canvas cannot display this workflow. You can keep editing in Properties or YAML.</p>
+        <div className="flex flex-wrap gap-2">
+          <Button size="sm" onClick={() => this.setState({ failed: false })}>
+            Retry canvas
+          </Button>
+          <Button size="sm" onClick={this.props.onShowYaml}>
+            Show YAML
+          </Button>
+        </div>
+      </div>
+    );
+  }
+}
+
+function CanvasView({
+  graph,
+  diagnostics,
+  selectedNodeId,
+  overlayRun,
+  focusEnabled,
   focusRequest,
   readOnly = false,
   onSelectNode,
   onConnectNodes,
 }: WorkflowCanvasProps) {
   const { tokens, resolvedTheme, reducedMotion } = useTheme();
+  const layout = useMemo(
+    () => buildStudioFlowElements({ graph, diagnostics, selectedNodeId, overlayRun }),
+    [graph, diagnostics, selectedNodeId, overlayRun],
+  );
+  const { nodes, edges } = useMemo(
+    () => focusConnections(layout, focusEnabled ? selectedNodeId : null),
+    [layout, selectedNodeId, focusEnabled],
+  );
   const containerRef = useRef<HTMLDivElement>(null);
-  const instanceRef = useRef<ReactFlowInstance<StudioFlowNode, StudioFlowEdge> | null>(null);
 
   const layoutSignature = useMemo(
     () =>
@@ -484,22 +526,18 @@ export function WorkflowCanvas({
   };
 
   return (
-    <div ref={containerRef} className="relative h-full w-full min-h-[360px] bg-surface-canvas">
+    <div ref={containerRef} className="relative h-full w-full bg-surface-canvas">
       <ReactFlow
         nodes={nodes}
         edges={styledEdges}
         nodeTypes={NODE_TYPES}
         edgeTypes={EDGE_TYPES}
-        fitView
-        fitViewOptions={{ padding: 0.22, maxZoom: 1.05 }}
-        minZoom={0.25}
+        minZoom={0.01}
         maxZoom={1.75}
         nodesConnectable={!readOnly}
         nodesDraggable={false}
         elementsSelectable
-        onInit={(inst) => {
-          instanceRef.current = inst;
-        }}
+        deleteKeyCode={null}
         onNodeClick={(_, node) => {
           if (node.type === "workflowNode") {
             onSelectNode(node.id);

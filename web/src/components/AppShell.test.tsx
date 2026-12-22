@@ -44,7 +44,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-function renderAppShell(queryClient: QueryClient, initialPath = "/today") {
+function renderAppShell(queryClient: QueryClient, initialPath = "/inbox") {
   (globalThis as unknown as { WebSocket: typeof IdleMockWebSocket }).WebSocket = IdleMockWebSocket;
 
   const rootRoute = createRootRoute({
@@ -54,10 +54,10 @@ function renderAppShell(queryClient: QueryClient, initialPath = "/today") {
       </AppShell>
     ),
   });
-  const todayRoute = createRoute({
+  const inboxRoute = createRoute({
     getParentRoute: () => rootRoute,
-    path: "/today",
-    component: () => <div>Today workspace body</div>,
+    path: "/inbox",
+    component: () => <div>Inbox workspace body</div>,
   });
   const daemonRoute = createRoute({
     getParentRoute: () => rootRoute,
@@ -65,7 +65,7 @@ function renderAppShell(queryClient: QueryClient, initialPath = "/today") {
     component: () => <div>Daemon view</div>,
   });
   const router = createRouter({
-    routeTree: rootRoute.addChildren([todayRoute, daemonRoute]),
+    routeTree: rootRoute.addChildren([inboxRoute, daemonRoute]),
     history: createMemoryHistory({ initialEntries: [initialPath] }),
   });
 
@@ -153,7 +153,7 @@ describe("AppShell maintenance gating and auth retry", () => {
     allowAuth = true;
     fireEvent.click(screen.getByRole("button", { name: /retry session/i }));
     await waitFor(() => {
-      expect(screen.getByText("Today workspace body")).toBeTruthy();
+      expect(screen.getByText("Inbox workspace body")).toBeTruthy();
     });
     expect(callSpy).toHaveBeenCalledWith("daemon.status", {});
   });

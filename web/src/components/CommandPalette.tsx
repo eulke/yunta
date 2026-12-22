@@ -75,8 +75,8 @@ export function CommandPalette({
                 heading="Navigate"
                 className="[&_[cmdk-group-heading]]:px-2 [&_[cmdk-group-heading]]:py-1.5 [&_[cmdk-group-heading]]:text-caption [&_[cmdk-group-heading]]:font-medium [&_[cmdk-group-heading]]:text-ink-muted"
               >
-                <PaletteItem onSelect={() => go("/today")} icon={<Inbox className="h-4 w-4" />}>
-                  Today
+                <PaletteItem onSelect={() => go("/inbox")} icon={<Inbox className="h-4 w-4" />}>
+                  Inbox
                 </PaletteItem>
                 <PaletteItem onSelect={() => go("/work")} icon={<GitBranch className="h-4 w-4" />}>
                   Work — Runs, Merge Queue, Initiatives

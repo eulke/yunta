@@ -2612,7 +2612,11 @@ impl Dispatcher {
                 to_val(report)
             }
             "run.start" => {
-                let p: RunRequest = parse_params(params)?;
+                let submission: yunta_protocol::methods::RunSubmission = parse_params(params)?;
+                let p = submission.run;
+                if let Some(original) = &submission.corrects {
+                    self.require_run_project_access(auth, original, "start a correction")?;
+                }
                 let (project_id, target_engine) = self.resolve_project_override_engine(
                     auth,
                     local_ctx,
@@ -2640,7 +2644,13 @@ impl Dispatcher {
                     now_epoch_ms(),
                 )?;
                 let run = target_engine
-                    .start_run_for_project_scoped(&p, Some(&project_id), actor, !auth.remote)
+                    .start_run_with_origin(
+                        &p,
+                        Some(&project_id),
+                        actor,
+                        !auth.remote,
+                        submission.corrects,
+                    )
                     .await?;
                 if auth.remote {
                     self.maybe_publish_verified_check(&run);
@@ -2653,7 +2663,9 @@ impl Dispatcher {
                 let p: RunIdParams = parse_params(params)?;
                 let eng =
                     self.engine_for_run_store_backed_authorized(auth, &p.run_id, "read run")?;
-                to_val(eng.get_run(&p.run_id)?)
+                let mut run = eng.get_run(&p.run_id)?;
+                self.show_decision_permissions(auth, &mut run);
+                to_val(run)
             }
             "run.list" => {
                 let mut p: RunListParams = parse_params(params)?;
@@ -2686,6 +2698,9 @@ impl Dispatcher {
                 } else {
                     None
                 };
+                for run in &mut runs {
+                    self.show_decision_permissions(auth, run);
+                }
                 to_val(Page {
                     items: runs,
                     next_cursor,
@@ -5201,10 +5216,11 @@ impl Dispatcher {
                 };
                 let active_policy = self.policy.active_policy();
                 let project_filter = explicit_proj.as_deref().or(auth.project.as_deref());
-                to_val(target_engine.metrics_summary_for_project_since(
+                to_val(target_engine.metrics_summary_for_project_window(
                     active_policy.as_ref(),
                     project_filter,
                     p.since_ms,
+                    p.until_ms,
                 )?)
             }
             "metrics.flaky" => {
@@ -8139,6 +8155,43 @@ impl Dispatcher {
 
     fn run_belongs_to_project(&self, run_id: &RunId, scoped: &str) -> bool {
         self.resolve_run_spend_project(run_id).as_deref() == Some(scoped)
+    }
+
+    fn show_decision_permissions(
+        &self,
+        auth: &AuthContext,
+        run: &mut yunta_protocol::views::RunView,
+    ) {
+        use yunta_protocol::methods::Role;
+        if !run.decisions.iter().any(|decision| decision.open) {
+            return;
+        }
+        let eligible = matches!(auth.role, Role::Admin | Role::Approver)
+            && self
+                .resolve_run_starter(&run.id)
+                .and_then(|starter| {
+                    self.policy
+                        .check_decision_approver(starter.as_deref(), &auth.actor_id)
+                })
+                .is_ok();
+        for decision in run.decisions.iter_mut().filter(|decision| decision.open) {
+            decision.can_resolve = Some(
+                eligible
+                    && match decision.kind {
+                        yunta_domain::event::DecisionKind::Gate
+                        | yunta_domain::event::DecisionKind::Reopen => self
+                            .engine
+                            .check_decision_gate_approvers(
+                                &run.id,
+                                &decision.id,
+                                &auth.actor_id,
+                                &auth.groups,
+                            )
+                            .is_ok(),
+                        _ => true,
+                    },
+            );
+        }
     }
 
     fn require_run_project_access(
