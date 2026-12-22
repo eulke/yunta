@@ -2230,3 +2230,238 @@ async fn doctor_box_provider_and_gateway_status_readiness() {
         out_doc.stdout
     );
 }
+
+#[tokio::test]
+async fn workspace_work_and_initiative_cli_normal_output_shows_named_values_and_keeps_json_tsv() {
+    use std::collections::BTreeMap;
+    use yunta_domain::initiative::{
+        InitiativeStageRuntime, InitiativeStageStatus, InitiativeState, InitiativeView,
+    };
+    use yunta_domain::routing::{
+        DiagnosisMode, WorkDiagnoseResult, WorkDiagnosisSuggestion, WorkspaceWorkflowEntry,
+        WorkspaceWorkflowsResult,
+    };
+    use yunta_domain::workspaces::{
+        Access, OperationContract, WorkExplanation, WorkHistoryEntry, WorkItem, WorkStatus,
+        Workspace, WorkspaceListResult,
+    };
+    use yunta_protocol::views::Page;
+
+    let ws_list = serde_json::to_value(WorkspaceListResult {
+        items: vec![Workspace {
+            id: "checkout".into(),
+            name: "Checkout".into(),
+            revision: 2,
+            organization: Some("acme".into()),
+            projects: vec!["shop".into()],
+            available_operations: vec!["reconcile".into()],
+            available_contracts: vec![OperationContract {
+                name: "reconcile".into(),
+                inputs: vec!["order-id".into()],
+                outputs: vec!["ledger-ref".into()],
+            }],
+            can_manage: Some(false),
+            can_configure: Some(false),
+            project_access: Some(BTreeMap::from([("shop".into(), Access::Run)])),
+            ..Default::default()
+        }],
+        can_manage: false,
+    })
+    .unwrap();
+    let wf_list = serde_json::to_value(WorkspaceWorkflowsResult {
+        workspace: "checkout".into(),
+        items: vec![WorkspaceWorkflowEntry {
+            project: "shop".into(),
+            workflow: "yunta/fix".into(),
+            description: "Fix checkout regressions".into(),
+            access: Access::Run,
+            can_run: true,
+        }],
+    })
+    .unwrap();
+    let diag = serde_json::to_value(WorkDiagnoseResult {
+        workspace: "checkout".into(),
+        mode: DiagnosisMode::Deterministic,
+        read_only: true,
+        requires_confirmation: true,
+        suggestions: vec![WorkDiagnosisSuggestion {
+            project: "shop".into(),
+            workflow: "yunta/fix".into(),
+            reason: "request mentions project `shop`".into(),
+            score: 80,
+            matched_rule: Some("rule-shop".into()),
+        }],
+        summary: Some("Review and confirm before starting a run.".into()),
+    })
+    .unwrap();
+    let work_show = serde_json::to_value(Page {
+        items: vec![WorkItem {
+            id: "work-item-42".into(),
+            suggested_project: None,
+            preview: None,
+            initiative_id: Some("rollout-1".into()),
+            source: None,
+            workspace: "checkout".into(),
+            request: "Reconcile order 42".into(),
+            workflow: String::new(),
+            project: Some("shop".into()),
+            operation: Some("reconcile".into()),
+            choices: vec![],
+            actor: "alice".into(),
+            status: WorkStatus::Finished,
+            run_id: None,
+            can_respond: false,
+            outputs: BTreeMap::from([("ledger-ref".into(), "LEDGER-42".into())]),
+            history: vec![WorkHistoryEntry {
+                revision: 1,
+                status: WorkStatus::Requested,
+                kind: "submitted".into(),
+                at_ms: Some(1_700_000_000_000),
+                actor: Some("alice".into()),
+                summary: Some("Submitted published operation `reconcile`.".into()),
+                project: Some("shop".into()),
+                workflow: None,
+                operation: Some("reconcile".into()),
+                stage_id: Some("pay".into()),
+                run_id: None,
+                initiative_id: Some("rollout-1".into()),
+                catalog_revision: Some(2),
+            }],
+            runs: vec![],
+            explanation: Some(WorkExplanation {
+                audience: "requester".into(),
+                origin: "Submitted from CLI.".into(),
+                decision: "Dispatched published operation `reconcile`.".into(),
+                current_access: Some(Access::Run),
+                catalog_revision: Some(2),
+                revision: Some(1),
+                granted_projects: vec!["shop".into()],
+            }),
+        }],
+        next_cursor: None,
+    })
+    .unwrap();
+    let initiative = serde_json::to_value(InitiativeView {
+        id: "rollout-1".into(),
+        description: "Cross-workspace rollout".into(),
+        state: InitiativeState::Running,
+        stages: vec![InitiativeStageRuntime {
+            id: "pay".into(),
+            project_id: "shop".into(),
+            workflow: String::new(),
+            operation: Some("reconcile".into()),
+            status: InitiativeStageStatus::Running,
+            attempt: 1,
+            run_id: None,
+            work_item_id: Some("work-item-42".into()),
+            operation_status: Some(WorkStatus::Requested),
+            pr_url: None,
+            head_sha: None,
+            merge_sha: None,
+            outputs: BTreeMap::new(),
+            failure_reason: None,
+        }],
+        updated_at_ms: 1_700_000_000_000,
+    })
+    .unwrap();
+
+    // Normal non-TTY CLI output renders named values instead of generic counts.
+    let tx = RecordingTransport::with_responses(vec![
+        Ok(ws_list.clone()),
+        Ok(wf_list),
+        Ok(diag),
+        Ok(work_show),
+        Ok(initiative),
+    ]);
+    let out_ws =
+        run_cli_with_context(&argv(&["workspace", "list"]), &tx, StreamContext::non_tty()).await;
+    assert_eq!(out_ws.exit_code, 0);
+    assert!(!out_ws.stdout.contains("1 items"), "{}", out_ws.stdout);
+    assert!(out_ws.stdout.contains("checkout"), "{}", out_ws.stdout);
+    assert!(out_ws.stdout.contains("shop (run)"), "{}", out_ws.stdout);
+    assert!(out_ws.stdout.contains("reconcile"), "{}", out_ws.stdout);
+
+    let out_wf = run_cli_with_context(
+        &argv(&["workspace", "workflows", "checkout"]),
+        &tx,
+        StreamContext::non_tty(),
+    )
+    .await;
+    assert_eq!(out_wf.exit_code, 0);
+    assert!(!out_wf.stdout.contains("1 items"), "{}", out_wf.stdout);
+    assert!(out_wf.stdout.contains("yunta/fix"), "{}", out_wf.stdout);
+    assert!(
+        out_wf.stdout.contains("Fix checkout regressions"),
+        "{}",
+        out_wf.stdout
+    );
+
+    let out_diag = run_cli_with_context(
+        &argv(&["work", "diagnose", "checkout", "Fix shop"]),
+        &tx,
+        StreamContext::non_tty(),
+    )
+    .await;
+    assert_eq!(out_diag.exit_code, 0);
+    assert!(!out_diag.stdout.contains("1 items"), "{}", out_diag.stdout);
+    assert!(out_diag.stdout.contains("rule-shop"), "{}", out_diag.stdout);
+    assert!(
+        out_diag.stdout.contains("request mentions project `shop`"),
+        "{}",
+        out_diag.stdout
+    );
+
+    let out_show = run_cli_with_context(
+        &argv(&["work", "show", "work-item-42"]),
+        &tx,
+        StreamContext::non_tty(),
+    )
+    .await;
+    assert_eq!(out_show.exit_code, 0);
+    assert!(!out_show.stdout.contains("1 items"), "{}", out_show.stdout);
+    assert!(out_show.stdout.contains("LEDGER-42"), "{}", out_show.stdout);
+    assert!(
+        out_show.stdout.contains("Submitted from CLI."),
+        "{}",
+        out_show.stdout
+    );
+
+    let out_init = run_cli_with_context(
+        &argv(&["initiative", "get", "rollout-1"]),
+        &tx,
+        StreamContext::non_tty(),
+    )
+    .await;
+    assert_eq!(out_init.exit_code, 0);
+    assert!(
+        out_init.stdout.contains("operation: reconcile"),
+        "{}",
+        out_init.stdout
+    );
+    assert!(
+        out_init.stdout.contains("running (operation: requested)"),
+        "{}",
+        out_init.stdout
+    );
+
+    // `--json` and `--tsv` contracts remain intact.
+    let tx_fmt = RecordingTransport::with_responses(vec![Ok(ws_list.clone()), Ok(ws_list)]);
+    let out_json = run_cli_with_context(
+        &argv(&["--json", "workspace", "list"]),
+        &tx_fmt,
+        StreamContext::non_tty(),
+    )
+    .await;
+    assert_eq!(out_json.exit_code, 0);
+    let parsed: Value = serde_json::from_str(&out_json.stdout).expect("valid JSON");
+    assert_eq!(parsed["items"][0]["id"], "checkout");
+
+    let out_tsv = run_cli_with_context(
+        &argv(&["--tsv", "workspace", "list"]),
+        &tx_fmt,
+        StreamContext::non_tty(),
+    )
+    .await;
+    assert_eq!(out_tsv.exit_code, 0);
+    assert!(out_tsv.stdout.contains("checkout\t"), "{}", out_tsv.stdout);
+}

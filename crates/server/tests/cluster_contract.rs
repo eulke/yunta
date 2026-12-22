@@ -481,6 +481,7 @@ async fn initiatives_dag_skip_abort_compensation_and_adoption_level3_demotion() 
                 id: "proto".into(),
                 project_id: "acme/auth-proto".into(),
                 workflow: "fragua".into(),
+                operation: None,
                 wait_for: StageWaitFor::Merged,
                 after: Vec::new(),
                 on_upstream_no_changes: UpstreamNoChangesPolicy::Skip,
@@ -490,6 +491,7 @@ async fn initiatives_dag_skip_abort_compensation_and_adoption_level3_demotion() 
                 id: "api".into(),
                 project_id: "acme/payments-api".into(),
                 workflow: "fragua".into(),
+                operation: None,
                 wait_for: StageWaitFor::Merged,
                 after: vec!["proto".into()],
                 on_upstream_no_changes: UpstreamNoChangesPolicy::Skip,
@@ -502,7 +504,10 @@ async fn initiatives_dag_skip_abort_compensation_and_adoption_level3_demotion() 
     let unregistered_chk: InitiativeCheckResult = admin
         .call(
             "initiative.check",
-            &InitiativeDefineParams { spec: spec.clone() },
+            &InitiativeDefineParams {
+                spec: spec.clone(),
+                workspace: None,
+            },
         )
         .await
         .unwrap();
@@ -551,7 +556,10 @@ async fn initiatives_dag_skip_abort_compensation_and_adoption_level3_demotion() 
     let chk: InitiativeCheckResult = admin
         .call(
             "initiative.check",
-            &InitiativeDefineParams { spec: spec.clone() },
+            &InitiativeDefineParams {
+                spec: spec.clone(),
+                workspace: None,
+            },
         )
         .await
         .unwrap();
@@ -562,7 +570,13 @@ async fn initiatives_dag_skip_abort_compensation_and_adoption_level3_demotion() 
     );
 
     let defined: InitiativeView = admin
-        .call("initiative.define", &InitiativeDefineParams { spec })
+        .call(
+            "initiative.define",
+            &InitiativeDefineParams {
+                spec,
+                workspace: None,
+            },
+        )
         .await
         .unwrap();
     assert_eq!(defined.state, InitiativeState::Defined);

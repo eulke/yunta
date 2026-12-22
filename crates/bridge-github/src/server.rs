@@ -1102,17 +1102,27 @@ async fn dispatch_github_event_inner(
             if issue_body.contains(GITHUB_BRIDGE_MARKER) {
                 return Ok(json!({ "ok": true, "ignored": "bridge_marker" }));
             }
-            let trigger_matched = match payload.action.as_str() {
-                "labeled" => payload
-                    .label
-                    .as_ref()
-                    .is_some_and(|l| l.name.eq_ignore_ascii_case(&state.config.trigger_label)),
-                "opened" => issue
-                    .labels
-                    .iter()
-                    .any(|l| l.name.eq_ignore_ascii_case(&state.config.trigger_label)),
-                _ => false,
-            };
+            let server_routed_issue = state.config.trigger_label.trim().is_empty()
+                && matches!(payload.action.as_str(), "opened" | "labeled")
+                && matches!(
+                    state
+                        .client
+                        .call::<_, bool>("workspace.enabled", &json!({}))
+                        .await,
+                    Ok(true)
+                );
+            let trigger_matched = server_routed_issue
+                || match payload.action.as_str() {
+                    "labeled" => payload
+                        .label
+                        .as_ref()
+                        .is_some_and(|l| l.name.eq_ignore_ascii_case(&state.config.trigger_label)),
+                    "opened" => issue
+                        .labels
+                        .iter()
+                        .any(|l| l.name.eq_ignore_ascii_case(&state.config.trigger_label)),
+                    _ => false,
+                };
             if !trigger_matched {
                 return Ok(json!({ "ok": true, "ignored": "untriggered_issue_action" }));
             }

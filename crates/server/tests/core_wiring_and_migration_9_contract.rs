@@ -8402,6 +8402,7 @@ nodes:
             id: "s1".into(),
             project_id: "default".into(),
             workflow: "wf-deliver".into(),
+            operation: None,
             wait_for: StageWaitFor::Merged,
             after: Vec::new(),
             inputs: BTreeMap::new(),
@@ -8412,7 +8413,10 @@ nodes:
         &disp,
         &admin,
         "initiative.define",
-        json!(InitiativeDefineParams { spec: init_spec }),
+        json!(InitiativeDefineParams {
+            spec: init_spec,
+            workspace: None,
+        }),
     )
     .await;
     let _: Value = rpc_ok(
@@ -10579,12 +10583,14 @@ nodes:
                             id: "s1".into(),
                             project_id: "default".into(),
                             workflow: "wf-gate".into(),
+                            operation: None,
                             after: Vec::new(),
                             inputs: BTreeMap::new(),
                             wait_for: StageWaitFor::Merged,
                             on_upstream_no_changes: UpstreamNoChangesPolicy::Skip,
                         }],
                     },
+                    workspace: None,
                 }),
             )
             .await;

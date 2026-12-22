@@ -11,11 +11,13 @@
 //!
 //! Modules:
 //! - [`api`]: Slack Web API client (`chat.postMessage`, `views.open` with jittered retries).
+//! - `mentions`: natural Slack `@yunta` mentions with private ephemeral replies.
 //! - `workspaces`: private Slack intake, project confirmation and scoped status.
 //! - [`blocks`]: validated Block Kit decision card, review-link button, confirmation modal, and receipt builders.
 
 pub mod api;
 pub mod blocks;
+mod mentions;
 mod workspaces;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -2210,6 +2212,8 @@ struct SlackEventEnvelope {
     #[serde(rename = "type")]
     kind: String,
     #[serde(default)]
+    team_id: Option<String>,
+    #[serde(default)]
     challenge: Option<String>,
     #[serde(default)]
     event_id: Option<String>,
@@ -2225,6 +2229,8 @@ struct SlackInnerEvent {
     subtype: Option<String>,
     #[serde(default)]
     bot_id: Option<String>,
+    #[serde(default)]
+    team: Option<String>,
     #[serde(default)]
     user: Option<String>,
     #[serde(default)]
@@ -2281,9 +2287,26 @@ async fn handle_slack_events(
     if ev.kind != "message" && ev.kind != "app_mention" {
         return (StatusCode::OK, Json(json!({ "ok": true }))).into_response();
     }
-    let (Some(user), Some(channel)) = (ev.user, ev.channel) else {
+    let (Some(user), Some(channel)) = (ev.user.clone(), ev.channel.clone()) else {
         return (StatusCode::OK, Json(json!({ "ok": true }))).into_response();
     };
+    if ev.kind == "app_mention" {
+        match workspaces::enabled(&state.client).await {
+            Ok(true) => {
+                return mentions::handle_workspace_mention(
+                    &state,
+                    env.team_id.as_deref(),
+                    env.event_id.as_deref(),
+                    &user,
+                    &channel,
+                    &ev,
+                )
+                .await;
+            }
+            Ok(false) => {}
+            Err(err) => return map_err_response(err),
+        }
+    }
     let Some(thread_ts) = ev.thread_ts else {
         return (
             StatusCode::OK,

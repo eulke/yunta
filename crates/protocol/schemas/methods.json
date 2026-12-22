@@ -637,6 +637,531 @@
       }
     },
     {
+      "method": "organization.list",
+      "mcp_tool": "organization_list",
+      "internal": false,
+      "min_role": "viewer",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
+      ],
+      "params_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Empty parameter object for parameterless methods.",
+        "title": "EmptyParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "Organization": {
+            "description": "Persistent organization owning a disjoint set of registered projects.",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "owners": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "projects": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "revision": {
+                "default": 0,
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "id",
+              "name"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Result of `organization.list`.",
+        "properties": {
+          "can_create": {
+            "default": false,
+            "description": "Derived for the caller. `true` only for an unscoped global administrator.",
+            "type": "boolean"
+          },
+          "can_manage": {
+            "type": "boolean"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/$defs/Organization"
+            },
+            "type": "array"
+          },
+          "managed_ids": {
+            "default": [],
+            "description": "Derived for the caller. Sorted organization IDs this caller may manage.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "items",
+          "can_manage"
+        ],
+        "title": "OrganizationListResult",
+        "type": "object"
+      }
+    },
+    {
+      "method": "organization.save",
+      "mcp_tool": "organization_save",
+      "internal": false,
+      "min_role": "viewer",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
+      ],
+      "params_schema": {
+        "$defs": {
+          "Organization": {
+            "description": "Persistent organization owning a disjoint set of registered projects.",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "owners": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "projects": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "revision": {
+                "default": 0,
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "id",
+              "name"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Parameters for `organization.save`.",
+        "properties": {
+          "organization": {
+            "$ref": "#/$defs/Organization"
+          }
+        },
+        "required": [
+          "organization"
+        ],
+        "title": "OrganizationSaveParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Persistent organization owning a disjoint set of registered projects.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "owners": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "projects": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "revision": {
+            "default": 0,
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "name"
+        ],
+        "title": "Organization",
+        "type": "object"
+      }
+    },
+    {
+      "method": "organization.remove",
+      "mcp_tool": "organization_remove",
+      "internal": false,
+      "min_role": "admin",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
+      ],
+      "params_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Parameters for `organization.remove`.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "revision": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "revision"
+        ],
+        "title": "OrganizationRemoveParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Simple acknowledgment object returned by mutation methods.",
+        "properties": {
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok"
+        ],
+        "title": "AckResult",
+        "type": "object"
+      }
+    },
+    {
+      "method": "team.list",
+      "mcp_tool": "team_list",
+      "internal": false,
+      "min_role": "viewer",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
+      ],
+      "params_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Parameters for `team.list`.",
+        "properties": {
+          "organization": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "title": "TeamListParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "Team": {
+            "description": "Persistent team belonging to one organization with user or OIDC-group members\nand exclusive ownership of registered projects inside that organization.",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "members": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "name": {
+                "type": "string"
+              },
+              "organization": {
+                "type": "string"
+              },
+              "projects": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "revision": {
+                "default": 0,
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "id",
+              "name",
+              "organization"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Result of `team.list`.",
+        "properties": {
+          "can_manage": {
+            "type": "boolean"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/$defs/Team"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "items",
+          "can_manage"
+        ],
+        "title": "TeamListResult",
+        "type": "object"
+      }
+    },
+    {
+      "method": "team.save",
+      "mcp_tool": "team_save",
+      "internal": false,
+      "min_role": "viewer",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
+      ],
+      "params_schema": {
+        "$defs": {
+          "Team": {
+            "description": "Persistent team belonging to one organization with user or OIDC-group members\nand exclusive ownership of registered projects inside that organization.",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "members": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "name": {
+                "type": "string"
+              },
+              "organization": {
+                "type": "string"
+              },
+              "projects": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "revision": {
+                "default": 0,
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "id",
+              "name",
+              "organization"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Parameters for `team.save`.",
+        "properties": {
+          "team": {
+            "$ref": "#/$defs/Team"
+          }
+        },
+        "required": [
+          "team"
+        ],
+        "title": "TeamSaveParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Persistent team belonging to one organization with user or OIDC-group members\nand exclusive ownership of registered projects inside that organization.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "members": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "name": {
+            "type": "string"
+          },
+          "organization": {
+            "type": "string"
+          },
+          "projects": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "revision": {
+            "default": 0,
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "organization"
+        ],
+        "title": "Team",
+        "type": "object"
+      }
+    },
+    {
+      "method": "team.remove",
+      "mcp_tool": "team_remove",
+      "internal": false,
+      "min_role": "viewer",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
+      ],
+      "params_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Parameters for `team.remove`.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "revision": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "revision"
+        ],
+        "title": "TeamRemoveParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Simple acknowledgment object returned by mutation methods.",
+        "properties": {
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok"
+        ],
+        "title": "AckResult",
+        "type": "object"
+      }
+    },
+    {
       "method": "workflow.list",
       "mcp_tool": "workflow_list",
       "internal": false,
@@ -1830,6 +2355,15 @@
             "description": "Stable project identifier derived by hashing the git remote URL (or canonical local path).",
             "type": "string"
           },
+          "ReadMode": {
+            "description": "Home read confinement mode ordered from loosest (`Open`) to strictest (`Allowlist`).",
+            "enum": [
+              "open",
+              "private-home",
+              "allowlist"
+            ],
+            "type": "string"
+          },
           "RemediationAction": {
             "description": "Actionable client remediation hint attached to a [`PreflightIssue`].",
             "oneOf": [
@@ -1904,10 +2438,17 @@
             ]
           },
           "RunTarget": {
-            "description": "The destination selected before launch, with observed paths supplied by replay.",
+            "description": "The destination selected before launch, with observed paths supplied by replay.\nNot a delivery guarantee: `changed_paths` and `rejected_paths` record tree-audit\nobservations, while delivery is determined by `RunView.outcome` and `Receipt.delivered_commit`.",
             "properties": {
               "changed_paths": {
                 "description": "Paths observed by tree audits, including edits that do not reach delivery.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "delivery_conditions": {
+                "description": "Declared delivery gates, guards, invariants, and publication targets across reachable workflows.",
                 "items": {
                   "type": "string"
                 },
@@ -1917,9 +2458,48 @@
                 "description": "Tasks or run-relative scopes select additional paths during execution.",
                 "type": "boolean"
               },
+              "knowledge_sources": {
+                "description": "Knowledge and RAG source identifiers authorized for reachable workflows.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
               "project_id": {
                 "description": "Registration key used for routing and authorization.",
                 "type": "string"
+              },
+              "protected_paths": {
+                "description": "Repository-relative patterns protected from writes by engine, organization, or project policy.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "read_mode": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ReadMode"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Host read confinement policy active for this run."
+              },
+              "read_paths": {
+                "description": "Repository file or glob paths declared as workflow read context.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "rejected_paths": {
+                "description": "Observed paths rejected as out of scope or protected during execution.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
               },
               "repository": {
                 "description": "Display name only. Local repositories have no public remote name.",
@@ -2933,6 +3513,15 @@
             ],
             "type": "object"
           },
+          "ReadMode": {
+            "description": "Home read confinement mode ordered from loosest (`Open`) to strictest (`Allowlist`).",
+            "enum": [
+              "open",
+              "private-home",
+              "allowlist"
+            ],
+            "type": "string"
+          },
           "RouteView": {
             "description": "Derived walk graph of a run so interfaces render maps without evaluating expressions.",
             "properties": {
@@ -2972,10 +3561,17 @@
             "type": "string"
           },
           "RunTarget": {
-            "description": "The destination selected before launch, with observed paths supplied by replay.",
+            "description": "The destination selected before launch, with observed paths supplied by replay.\nNot a delivery guarantee: `changed_paths` and `rejected_paths` record tree-audit\nobservations, while delivery is determined by `RunView.outcome` and `Receipt.delivered_commit`.",
             "properties": {
               "changed_paths": {
                 "description": "Paths observed by tree audits, including edits that do not reach delivery.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "delivery_conditions": {
+                "description": "Declared delivery gates, guards, invariants, and publication targets across reachable workflows.",
                 "items": {
                   "type": "string"
                 },
@@ -2985,9 +3581,48 @@
                 "description": "Tasks or run-relative scopes select additional paths during execution.",
                 "type": "boolean"
               },
+              "knowledge_sources": {
+                "description": "Knowledge and RAG source identifiers authorized for reachable workflows.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
               "project_id": {
                 "description": "Registration key used for routing and authorization.",
                 "type": "string"
+              },
+              "protected_paths": {
+                "description": "Repository-relative patterns protected from writes by engine, organization, or project policy.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "read_mode": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ReadMode"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Host read confinement policy active for this run."
+              },
+              "read_paths": {
+                "description": "Repository file or glob paths declared as workflow read context.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "rejected_paths": {
+                "description": "Observed paths rejected as out of scope or protected during execution.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
               },
               "repository": {
                 "description": "Display name only. Local repositories have no public remote name.",
@@ -4334,6 +4969,15 @@
             ],
             "type": "object"
           },
+          "ReadMode": {
+            "description": "Home read confinement mode ordered from loosest (`Open`) to strictest (`Allowlist`).",
+            "enum": [
+              "open",
+              "private-home",
+              "allowlist"
+            ],
+            "type": "string"
+          },
           "RouteView": {
             "description": "Derived walk graph of a run so interfaces render maps without evaluating expressions.",
             "properties": {
@@ -4373,10 +5017,17 @@
             "type": "string"
           },
           "RunTarget": {
-            "description": "The destination selected before launch, with observed paths supplied by replay.",
+            "description": "The destination selected before launch, with observed paths supplied by replay.\nNot a delivery guarantee: `changed_paths` and `rejected_paths` record tree-audit\nobservations, while delivery is determined by `RunView.outcome` and `Receipt.delivered_commit`.",
             "properties": {
               "changed_paths": {
                 "description": "Paths observed by tree audits, including edits that do not reach delivery.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "delivery_conditions": {
+                "description": "Declared delivery gates, guards, invariants, and publication targets across reachable workflows.",
                 "items": {
                   "type": "string"
                 },
@@ -4386,9 +5037,48 @@
                 "description": "Tasks or run-relative scopes select additional paths during execution.",
                 "type": "boolean"
               },
+              "knowledge_sources": {
+                "description": "Knowledge and RAG source identifiers authorized for reachable workflows.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
               "project_id": {
                 "description": "Registration key used for routing and authorization.",
                 "type": "string"
+              },
+              "protected_paths": {
+                "description": "Repository-relative patterns protected from writes by engine, organization, or project policy.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "read_mode": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ReadMode"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Host read confinement policy active for this run."
+              },
+              "read_paths": {
+                "description": "Repository file or glob paths declared as workflow read context.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "rejected_paths": {
+                "description": "Observed paths rejected as out of scope or protected during execution.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
               },
               "repository": {
                 "description": "Display name only. Local repositories have no public remote name.",
@@ -5749,6 +6439,15 @@
             ],
             "type": "object"
           },
+          "ReadMode": {
+            "description": "Home read confinement mode ordered from loosest (`Open`) to strictest (`Allowlist`).",
+            "enum": [
+              "open",
+              "private-home",
+              "allowlist"
+            ],
+            "type": "string"
+          },
           "RouteView": {
             "description": "Derived walk graph of a run so interfaces render maps without evaluating expressions.",
             "properties": {
@@ -5788,10 +6487,17 @@
             "type": "string"
           },
           "RunTarget": {
-            "description": "The destination selected before launch, with observed paths supplied by replay.",
+            "description": "The destination selected before launch, with observed paths supplied by replay.\nNot a delivery guarantee: `changed_paths` and `rejected_paths` record tree-audit\nobservations, while delivery is determined by `RunView.outcome` and `Receipt.delivered_commit`.",
             "properties": {
               "changed_paths": {
                 "description": "Paths observed by tree audits, including edits that do not reach delivery.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "delivery_conditions": {
+                "description": "Declared delivery gates, guards, invariants, and publication targets across reachable workflows.",
                 "items": {
                   "type": "string"
                 },
@@ -5801,9 +6507,48 @@
                 "description": "Tasks or run-relative scopes select additional paths during execution.",
                 "type": "boolean"
               },
+              "knowledge_sources": {
+                "description": "Knowledge and RAG source identifiers authorized for reachable workflows.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
               "project_id": {
                 "description": "Registration key used for routing and authorization.",
                 "type": "string"
+              },
+              "protected_paths": {
+                "description": "Repository-relative patterns protected from writes by engine, organization, or project policy.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "read_mode": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ReadMode"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Host read confinement policy active for this run."
+              },
+              "read_paths": {
+                "description": "Repository file or glob paths declared as workflow read context.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "rejected_paths": {
+                "description": "Observed paths rejected as out of scope or protected during execution.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
               },
               "repository": {
                 "description": "Display name only. Local repositories have no public remote name.",
@@ -7201,6 +7946,15 @@
             ],
             "type": "object"
           },
+          "ReadMode": {
+            "description": "Home read confinement mode ordered from loosest (`Open`) to strictest (`Allowlist`).",
+            "enum": [
+              "open",
+              "private-home",
+              "allowlist"
+            ],
+            "type": "string"
+          },
           "RouteView": {
             "description": "Derived walk graph of a run so interfaces render maps without evaluating expressions.",
             "properties": {
@@ -7240,10 +7994,17 @@
             "type": "string"
           },
           "RunTarget": {
-            "description": "The destination selected before launch, with observed paths supplied by replay.",
+            "description": "The destination selected before launch, with observed paths supplied by replay.\nNot a delivery guarantee: `changed_paths` and `rejected_paths` record tree-audit\nobservations, while delivery is determined by `RunView.outcome` and `Receipt.delivered_commit`.",
             "properties": {
               "changed_paths": {
                 "description": "Paths observed by tree audits, including edits that do not reach delivery.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "delivery_conditions": {
+                "description": "Declared delivery gates, guards, invariants, and publication targets across reachable workflows.",
                 "items": {
                   "type": "string"
                 },
@@ -7253,9 +8014,48 @@
                 "description": "Tasks or run-relative scopes select additional paths during execution.",
                 "type": "boolean"
               },
+              "knowledge_sources": {
+                "description": "Knowledge and RAG source identifiers authorized for reachable workflows.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
               "project_id": {
                 "description": "Registration key used for routing and authorization.",
                 "type": "string"
+              },
+              "protected_paths": {
+                "description": "Repository-relative patterns protected from writes by engine, organization, or project policy.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "read_mode": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ReadMode"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Host read confinement policy active for this run."
+              },
+              "read_paths": {
+                "description": "Repository file or glob paths declared as workflow read context.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "rejected_paths": {
+                "description": "Observed paths rejected as out of scope or protected during execution.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
               },
               "repository": {
                 "description": "Display name only. Local repositories have no public remote name.",
@@ -8656,6 +9456,15 @@
             ],
             "type": "object"
           },
+          "ReadMode": {
+            "description": "Home read confinement mode ordered from loosest (`Open`) to strictest (`Allowlist`).",
+            "enum": [
+              "open",
+              "private-home",
+              "allowlist"
+            ],
+            "type": "string"
+          },
           "RouteView": {
             "description": "Derived walk graph of a run so interfaces render maps without evaluating expressions.",
             "properties": {
@@ -8695,10 +9504,17 @@
             "type": "string"
           },
           "RunTarget": {
-            "description": "The destination selected before launch, with observed paths supplied by replay.",
+            "description": "The destination selected before launch, with observed paths supplied by replay.\nNot a delivery guarantee: `changed_paths` and `rejected_paths` record tree-audit\nobservations, while delivery is determined by `RunView.outcome` and `Receipt.delivered_commit`.",
             "properties": {
               "changed_paths": {
                 "description": "Paths observed by tree audits, including edits that do not reach delivery.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "delivery_conditions": {
+                "description": "Declared delivery gates, guards, invariants, and publication targets across reachable workflows.",
                 "items": {
                   "type": "string"
                 },
@@ -8708,9 +9524,48 @@
                 "description": "Tasks or run-relative scopes select additional paths during execution.",
                 "type": "boolean"
               },
+              "knowledge_sources": {
+                "description": "Knowledge and RAG source identifiers authorized for reachable workflows.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
               "project_id": {
                 "description": "Registration key used for routing and authorization.",
                 "type": "string"
+              },
+              "protected_paths": {
+                "description": "Repository-relative patterns protected from writes by engine, organization, or project policy.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "read_mode": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ReadMode"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Host read confinement policy active for this run."
+              },
+              "read_paths": {
+                "description": "Repository file or glob paths declared as workflow read context.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "rejected_paths": {
+                "description": "Observed paths rejected as out of scope or protected during execution.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
               },
               "repository": {
                 "description": "Display name only. Local repositories have no public remote name.",
@@ -10087,6 +10942,15 @@
             ],
             "type": "object"
           },
+          "ReadMode": {
+            "description": "Home read confinement mode ordered from loosest (`Open`) to strictest (`Allowlist`).",
+            "enum": [
+              "open",
+              "private-home",
+              "allowlist"
+            ],
+            "type": "string"
+          },
           "RouteView": {
             "description": "Derived walk graph of a run so interfaces render maps without evaluating expressions.",
             "properties": {
@@ -10126,10 +10990,17 @@
             "type": "string"
           },
           "RunTarget": {
-            "description": "The destination selected before launch, with observed paths supplied by replay.",
+            "description": "The destination selected before launch, with observed paths supplied by replay.\nNot a delivery guarantee: `changed_paths` and `rejected_paths` record tree-audit\nobservations, while delivery is determined by `RunView.outcome` and `Receipt.delivered_commit`.",
             "properties": {
               "changed_paths": {
                 "description": "Paths observed by tree audits, including edits that do not reach delivery.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "delivery_conditions": {
+                "description": "Declared delivery gates, guards, invariants, and publication targets across reachable workflows.",
                 "items": {
                   "type": "string"
                 },
@@ -10139,9 +11010,48 @@
                 "description": "Tasks or run-relative scopes select additional paths during execution.",
                 "type": "boolean"
               },
+              "knowledge_sources": {
+                "description": "Knowledge and RAG source identifiers authorized for reachable workflows.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
               "project_id": {
                 "description": "Registration key used for routing and authorization.",
                 "type": "string"
+              },
+              "protected_paths": {
+                "description": "Repository-relative patterns protected from writes by engine, organization, or project policy.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "read_mode": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ReadMode"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Host read confinement policy active for this run."
+              },
+              "read_paths": {
+                "description": "Repository file or glob paths declared as workflow read context.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "rejected_paths": {
+                "description": "Observed paths rejected as out of scope or protected during execution.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
               },
               "repository": {
                 "description": "Display name only. Local repositories have no public remote name.",
@@ -11707,6 +12617,15 @@
             ],
             "type": "object"
           },
+          "ReadMode": {
+            "description": "Home read confinement mode ordered from loosest (`Open`) to strictest (`Allowlist`).",
+            "enum": [
+              "open",
+              "private-home",
+              "allowlist"
+            ],
+            "type": "string"
+          },
           "RouteView": {
             "description": "Derived walk graph of a run so interfaces render maps without evaluating expressions.",
             "properties": {
@@ -11746,10 +12665,17 @@
             "type": "string"
           },
           "RunTarget": {
-            "description": "The destination selected before launch, with observed paths supplied by replay.",
+            "description": "The destination selected before launch, with observed paths supplied by replay.\nNot a delivery guarantee: `changed_paths` and `rejected_paths` record tree-audit\nobservations, while delivery is determined by `RunView.outcome` and `Receipt.delivered_commit`.",
             "properties": {
               "changed_paths": {
                 "description": "Paths observed by tree audits, including edits that do not reach delivery.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "delivery_conditions": {
+                "description": "Declared delivery gates, guards, invariants, and publication targets across reachable workflows.",
                 "items": {
                   "type": "string"
                 },
@@ -11759,9 +12685,48 @@
                 "description": "Tasks or run-relative scopes select additional paths during execution.",
                 "type": "boolean"
               },
+              "knowledge_sources": {
+                "description": "Knowledge and RAG source identifiers authorized for reachable workflows.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
               "project_id": {
                 "description": "Registration key used for routing and authorization.",
                 "type": "string"
+              },
+              "protected_paths": {
+                "description": "Repository-relative patterns protected from writes by engine, organization, or project policy.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "read_mode": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ReadMode"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Host read confinement policy active for this run."
+              },
+              "read_paths": {
+                "description": "Repository file or glob paths declared as workflow read context.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "rejected_paths": {
+                "description": "Observed paths rejected as out of scope or protected during execution.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
               },
               "repository": {
                 "description": "Display name only. Local repositories have no public remote name.",
@@ -13108,6 +14073,15 @@
             ],
             "type": "object"
           },
+          "ReadMode": {
+            "description": "Home read confinement mode ordered from loosest (`Open`) to strictest (`Allowlist`).",
+            "enum": [
+              "open",
+              "private-home",
+              "allowlist"
+            ],
+            "type": "string"
+          },
           "RouteView": {
             "description": "Derived walk graph of a run so interfaces render maps without evaluating expressions.",
             "properties": {
@@ -13147,10 +14121,17 @@
             "type": "string"
           },
           "RunTarget": {
-            "description": "The destination selected before launch, with observed paths supplied by replay.",
+            "description": "The destination selected before launch, with observed paths supplied by replay.\nNot a delivery guarantee: `changed_paths` and `rejected_paths` record tree-audit\nobservations, while delivery is determined by `RunView.outcome` and `Receipt.delivered_commit`.",
             "properties": {
               "changed_paths": {
                 "description": "Paths observed by tree audits, including edits that do not reach delivery.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "delivery_conditions": {
+                "description": "Declared delivery gates, guards, invariants, and publication targets across reachable workflows.",
                 "items": {
                   "type": "string"
                 },
@@ -13160,9 +14141,48 @@
                 "description": "Tasks or run-relative scopes select additional paths during execution.",
                 "type": "boolean"
               },
+              "knowledge_sources": {
+                "description": "Knowledge and RAG source identifiers authorized for reachable workflows.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
               "project_id": {
                 "description": "Registration key used for routing and authorization.",
                 "type": "string"
+              },
+              "protected_paths": {
+                "description": "Repository-relative patterns protected from writes by engine, organization, or project policy.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "read_mode": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ReadMode"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Host read confinement policy active for this run."
+              },
+              "read_paths": {
+                "description": "Repository file or glob paths declared as workflow read context.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "rejected_paths": {
+                "description": "Observed paths rejected as out of scope or protected during execution.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
               },
               "repository": {
                 "description": "Display name only. Local repositories have no public remote name.",
@@ -18652,10 +19672,17 @@
             "type": "string"
           },
           "RunTarget": {
-            "description": "The destination selected before launch, with observed paths supplied by replay.",
+            "description": "The destination selected before launch, with observed paths supplied by replay.\nNot a delivery guarantee: `changed_paths` and `rejected_paths` record tree-audit\nobservations, while delivery is determined by `RunView.outcome` and `Receipt.delivered_commit`.",
             "properties": {
               "changed_paths": {
                 "description": "Paths observed by tree audits, including edits that do not reach delivery.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "delivery_conditions": {
+                "description": "Declared delivery gates, guards, invariants, and publication targets across reachable workflows.",
                 "items": {
                   "type": "string"
                 },
@@ -18665,9 +19692,48 @@
                 "description": "Tasks or run-relative scopes select additional paths during execution.",
                 "type": "boolean"
               },
+              "knowledge_sources": {
+                "description": "Knowledge and RAG source identifiers authorized for reachable workflows.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
               "project_id": {
                 "description": "Registration key used for routing and authorization.",
                 "type": "string"
+              },
+              "protected_paths": {
+                "description": "Repository-relative patterns protected from writes by engine, organization, or project policy.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "read_mode": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ReadMode"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Host read confinement policy active for this run."
+              },
+              "read_paths": {
+                "description": "Repository file or glob paths declared as workflow read context.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "rejected_paths": {
+                "description": "Observed paths rejected as out of scope or protected during execution.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
               },
               "repository": {
                 "description": "Display name only. Local repositories have no public remote name.",
@@ -19509,6 +20575,15 @@
             "description": "Identifier of a configured provider.",
             "type": "string"
           },
+          "ReadMode": {
+            "description": "Home read confinement mode ordered from loosest (`Open`) to strictest (`Allowlist`).",
+            "enum": [
+              "open",
+              "private-home",
+              "allowlist"
+            ],
+            "type": "string"
+          },
           "ReceiptSession": {
             "description": "Provider and confinement summary recorded per session in a [`Receipt`].",
             "properties": {
@@ -19541,10 +20616,17 @@
             "type": "string"
           },
           "RunTarget": {
-            "description": "The destination selected before launch, with observed paths supplied by replay.",
+            "description": "The destination selected before launch, with observed paths supplied by replay.\nNot a delivery guarantee: `changed_paths` and `rejected_paths` record tree-audit\nobservations, while delivery is determined by `RunView.outcome` and `Receipt.delivered_commit`.",
             "properties": {
               "changed_paths": {
                 "description": "Paths observed by tree audits, including edits that do not reach delivery.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "delivery_conditions": {
+                "description": "Declared delivery gates, guards, invariants, and publication targets across reachable workflows.",
                 "items": {
                   "type": "string"
                 },
@@ -19554,9 +20636,48 @@
                 "description": "Tasks or run-relative scopes select additional paths during execution.",
                 "type": "boolean"
               },
+              "knowledge_sources": {
+                "description": "Knowledge and RAG source identifiers authorized for reachable workflows.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
               "project_id": {
                 "description": "Registration key used for routing and authorization.",
                 "type": "string"
+              },
+              "protected_paths": {
+                "description": "Repository-relative patterns protected from writes by engine, organization, or project policy.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "read_mode": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ReadMode"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Host read confinement policy active for this run."
+              },
+              "read_paths": {
+                "description": "Repository file or glob paths declared as workflow read context.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "rejected_paths": {
+                "description": "Observed paths rejected as out of scope or protected during execution.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
               },
               "repository": {
                 "description": "Display name only. Local repositories have no public remote name.",
@@ -19714,7 +20835,8 @@
               {
                 "type": "null"
               }
-            ]
+            ],
+            "description": "Destination, authorized scopes, delivery conditions, and audited observations frozen for replay.\nSeparate from `delivered_commit`, which certifies the delivered commit."
           },
           "through": {
             "$ref": "#/$defs/Seq"
@@ -20017,6 +21139,15 @@
             "description": "Identifier of a configured provider.",
             "type": "string"
           },
+          "ReadMode": {
+            "description": "Home read confinement mode ordered from loosest (`Open`) to strictest (`Allowlist`).",
+            "enum": [
+              "open",
+              "private-home",
+              "allowlist"
+            ],
+            "type": "string"
+          },
           "Receipt": {
             "description": "Typed evidence receipt covering a run up to sequence `through`.",
             "properties": {
@@ -20079,7 +21210,8 @@
                   {
                     "type": "null"
                   }
-                ]
+                ],
+                "description": "Destination, authorized scopes, delivery conditions, and audited observations frozen for replay.\nSeparate from `delivered_commit`, which certifies the delivered commit."
               },
               "through": {
                 "$ref": "#/$defs/Seq"
@@ -20133,10 +21265,17 @@
             "type": "string"
           },
           "RunTarget": {
-            "description": "The destination selected before launch, with observed paths supplied by replay.",
+            "description": "The destination selected before launch, with observed paths supplied by replay.\nNot a delivery guarantee: `changed_paths` and `rejected_paths` record tree-audit\nobservations, while delivery is determined by `RunView.outcome` and `Receipt.delivered_commit`.",
             "properties": {
               "changed_paths": {
                 "description": "Paths observed by tree audits, including edits that do not reach delivery.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "delivery_conditions": {
+                "description": "Declared delivery gates, guards, invariants, and publication targets across reachable workflows.",
                 "items": {
                   "type": "string"
                 },
@@ -20146,9 +21285,48 @@
                 "description": "Tasks or run-relative scopes select additional paths during execution.",
                 "type": "boolean"
               },
+              "knowledge_sources": {
+                "description": "Knowledge and RAG source identifiers authorized for reachable workflows.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
               "project_id": {
                 "description": "Registration key used for routing and authorization.",
                 "type": "string"
+              },
+              "protected_paths": {
+                "description": "Repository-relative patterns protected from writes by engine, organization, or project policy.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "read_mode": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ReadMode"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Host read confinement policy active for this run."
+              },
+              "read_paths": {
+                "description": "Repository file or glob paths declared as workflow read context.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "rejected_paths": {
+                "description": "Observed paths rejected as out of scope or protected during execution.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
               },
               "repository": {
                 "description": "Display name only. Local repositories have no public remote name.",
@@ -24262,6 +25440,15 @@
             ],
             "type": "object"
           },
+          "ReadMode": {
+            "description": "Home read confinement mode ordered from loosest (`Open`) to strictest (`Allowlist`).",
+            "enum": [
+              "open",
+              "private-home",
+              "allowlist"
+            ],
+            "type": "string"
+          },
           "RouteView": {
             "description": "Derived walk graph of a run so interfaces render maps without evaluating expressions.",
             "properties": {
@@ -24301,10 +25488,17 @@
             "type": "string"
           },
           "RunTarget": {
-            "description": "The destination selected before launch, with observed paths supplied by replay.",
+            "description": "The destination selected before launch, with observed paths supplied by replay.\nNot a delivery guarantee: `changed_paths` and `rejected_paths` record tree-audit\nobservations, while delivery is determined by `RunView.outcome` and `Receipt.delivered_commit`.",
             "properties": {
               "changed_paths": {
                 "description": "Paths observed by tree audits, including edits that do not reach delivery.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "delivery_conditions": {
+                "description": "Declared delivery gates, guards, invariants, and publication targets across reachable workflows.",
                 "items": {
                   "type": "string"
                 },
@@ -24314,9 +25508,48 @@
                 "description": "Tasks or run-relative scopes select additional paths during execution.",
                 "type": "boolean"
               },
+              "knowledge_sources": {
+                "description": "Knowledge and RAG source identifiers authorized for reachable workflows.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
               "project_id": {
                 "description": "Registration key used for routing and authorization.",
                 "type": "string"
+              },
+              "protected_paths": {
+                "description": "Repository-relative patterns protected from writes by engine, organization, or project policy.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "read_mode": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ReadMode"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Host read confinement policy active for this run."
+              },
+              "read_paths": {
+                "description": "Repository file or glob paths declared as workflow read context.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "rejected_paths": {
+                "description": "Observed paths rejected as out of scope or protected during execution.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
               },
               "repository": {
                 "description": "Display name only. Local repositories have no public remote name.",
@@ -31735,6 +32968,318 @@
       }
     },
     {
+      "method": "workspace.workflows",
+      "mcp_tool": "workspace_workflows",
+      "internal": false,
+      "min_role": "viewer",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
+      ],
+      "params_schema": {
+        "$defs": {
+          "SlackOrigin": {
+            "properties": {
+              "channel_id": {
+                "type": "string"
+              },
+              "team_id": {
+                "type": "string"
+              },
+              "thread_ts": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "trigger_id": {
+                "type": "string"
+              },
+              "user_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "team_id",
+              "channel_id",
+              "user_id",
+              "trigger_id"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Parameters for `workspace.workflows`.",
+        "properties": {
+          "slack": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/SlackOrigin"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional signed Slack origin when invoked by a `bridge_relay` service token."
+          },
+          "workspace": {
+            "description": "Target workspace identifier; optional for signed Slack relay calls bound to one channel.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "title": "WorkspaceWorkflowsParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "Access": {
+            "enum": [
+              "read",
+              "run",
+              "approve"
+            ],
+            "type": "string"
+          },
+          "WorkspaceWorkflowEntry": {
+            "description": "One authorized workflow entry returned by `workspace.workflows`.",
+            "properties": {
+              "access": {
+                "$ref": "#/$defs/Access",
+                "description": "Caller's effective access level on `project` after intersecting role, token scope, and grants."
+              },
+              "can_run": {
+                "description": "Whether the caller may launch this workflow on `project`.",
+                "type": "boolean"
+              },
+              "description": {
+                "type": "string"
+              },
+              "project": {
+                "type": "string"
+              },
+              "workflow": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "project",
+              "workflow",
+              "description",
+              "access",
+              "can_run"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Result of `workspace.workflows`.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/$defs/WorkspaceWorkflowEntry"
+            },
+            "type": "array"
+          },
+          "workspace": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "workspace",
+          "items"
+        ],
+        "title": "WorkspaceWorkflowsResult",
+        "type": "object"
+      }
+    },
+    {
+      "method": "work.diagnose",
+      "mcp_tool": "work_diagnose",
+      "internal": false,
+      "min_role": "viewer",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
+      ],
+      "params_schema": {
+        "$defs": {
+          "SlackOrigin": {
+            "properties": {
+              "channel_id": {
+                "type": "string"
+              },
+              "team_id": {
+                "type": "string"
+              },
+              "thread_ts": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "trigger_id": {
+                "type": "string"
+              },
+              "user_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "team_id",
+              "channel_id",
+              "user_id",
+              "trigger_id"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Parameters for read-only `work.diagnose`.",
+        "properties": {
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "request": {
+            "type": "string"
+          },
+          "slack": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/SlackOrigin"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "workflow": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "workspace": {
+            "description": "Target workspace identifier; optional for signed Slack relay calls bound to one channel.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "request"
+        ],
+        "title": "WorkDiagnoseParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "DiagnosisMode": {
+            "description": "Execution mode used to rank read-only `work.diagnose` suggestions.",
+            "enum": [
+              "model_assisted",
+              "deterministic"
+            ],
+            "type": "string"
+          },
+          "WorkDiagnosisSuggestion": {
+            "description": "One read-only project and workflow recommendation from `work.diagnose`.",
+            "properties": {
+              "matched_rule": {
+                "description": "Matching workspace automation rule identifier when a declarative rule qualified.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "project": {
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "score": {
+                "description": "Normalized relevance score (`0..=100`) used for deterministic ranking.",
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "workflow": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "project",
+              "workflow",
+              "reason",
+              "score"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Result of read-only `work.diagnose`. Never starts a run or requests approval.",
+        "properties": {
+          "mode": {
+            "$ref": "#/$defs/DiagnosisMode"
+          },
+          "read_only": {
+            "description": "Always `true`; diagnosis performs zero side effects.",
+            "type": "boolean"
+          },
+          "requires_confirmation": {
+            "description": "Always `true`; suggestions require explicit human confirmation before execution.",
+            "type": "boolean"
+          },
+          "suggestions": {
+            "items": {
+              "$ref": "#/$defs/WorkDiagnosisSuggestion"
+            },
+            "type": "array"
+          },
+          "summary": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "workspace": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "workspace",
+          "mode",
+          "read_only",
+          "requires_confirmation",
+          "suggestions"
+        ],
+        "title": "WorkDiagnoseResult",
+        "type": "object"
+      }
+    },
+    {
       "method": "work.respond",
       "mcp_tool": "work_respond",
       "internal": false,
@@ -31825,19 +33370,66 @@
       },
       "result_schema": {
         "$defs": {
+          "Access": {
+            "enum": [
+              "read",
+              "run",
+              "approve"
+            ],
+            "type": "string"
+          },
+          "Digest": {
+            "description": "Content-addressed SHA-256 object digest (`sha256:<64 hex>`).",
+            "type": "string"
+          },
           "ProjectId": {
             "description": "Stable project identifier derived by hashing the git remote URL (or canonical local path).",
+            "type": "string"
+          },
+          "ReadMode": {
+            "description": "Home read confinement mode ordered from loosest (`Open`) to strictest (`Allowlist`).",
+            "enum": [
+              "open",
+              "private-home",
+              "allowlist"
+            ],
             "type": "string"
           },
           "RunId": {
             "description": "Unique ULID identifier of a workflow run.",
             "type": "string"
           },
+          "RunOutcome": {
+            "description": "Terminal outcome of a finished run.",
+            "enum": [
+              "delivered",
+              "no_changes"
+            ],
+            "type": "string"
+          },
+          "RunStatus": {
+            "description": "Lifecycle state of a run derived by folding the event log.",
+            "enum": [
+              "running",
+              "waiting",
+              "stopped",
+              "finished",
+              "closed"
+            ],
+            "type": "string"
+          },
           "RunTarget": {
-            "description": "The destination selected before launch, with observed paths supplied by replay.",
+            "description": "The destination selected before launch, with observed paths supplied by replay.\nNot a delivery guarantee: `changed_paths` and `rejected_paths` record tree-audit\nobservations, while delivery is determined by `RunView.outcome` and `Receipt.delivered_commit`.",
             "properties": {
               "changed_paths": {
                 "description": "Paths observed by tree audits, including edits that do not reach delivery.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "delivery_conditions": {
+                "description": "Declared delivery gates, guards, invariants, and publication targets across reachable workflows.",
                 "items": {
                   "type": "string"
                 },
@@ -31847,9 +33439,48 @@
                 "description": "Tasks or run-relative scopes select additional paths during execution.",
                 "type": "boolean"
               },
+              "knowledge_sources": {
+                "description": "Knowledge and RAG source identifiers authorized for reachable workflows.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
               "project_id": {
                 "description": "Registration key used for routing and authorization.",
                 "type": "string"
+              },
+              "protected_paths": {
+                "description": "Repository-relative patterns protected from writes by engine, organization, or project policy.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "read_mode": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ReadMode"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Host read confinement policy active for this run."
+              },
+              "read_paths": {
+                "description": "Repository file or glob paths declared as workflow read context.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "rejected_paths": {
+                "description": "Observed paths rejected as out of scope or protected during execution.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
               },
               "repository": {
                 "description": "Display name only. Local repositories have no public remote name.",
@@ -31891,6 +33522,147 @@
             ],
             "type": "object"
           },
+          "WorkExplanation": {
+            "description": "Audience-safe explanation of a work item's origin, destination decision, and live grants.",
+            "properties": {
+              "audience": {
+                "type": "string"
+              },
+              "catalog_revision": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "current_access": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Access"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "decision": {
+                "type": "string"
+              },
+              "granted_projects": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "origin": {
+                "type": "string"
+              },
+              "revision": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "audience",
+              "origin",
+              "decision"
+            ],
+            "type": "object"
+          },
+          "WorkHistoryEntry": {
+            "description": "One chronological revision or transition of a work item, projected for the caller's audience.",
+            "properties": {
+              "actor": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "at_ms": {
+                "format": "int64",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "catalog_revision": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "initiative_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "kind": {
+                "type": "string"
+              },
+              "operation": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "project": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "revision": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "run_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "stage_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "status": {
+                "$ref": "#/$defs/WorkStatus"
+              },
+              "summary": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "workflow": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "revision",
+              "status",
+              "kind"
+            ],
+            "type": "object"
+          },
           "WorkItemSource": {
             "description": "Origin system of an ingested work item.",
             "enum": [
@@ -31905,6 +33677,96 @@
               "schedule"
             ],
             "type": "string"
+          },
+          "WorkRunSummary": {
+            "description": "Audience-filtered summary of one run related to a work item or its initiative.",
+            "properties": {
+              "attempt": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "merge_sha": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "outcome": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunOutcome"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "pr_number": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "pr_url": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "project": {
+                "type": "string"
+              },
+              "receipt": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Digest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "relation": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "run_id": {
+                "$ref": "#/$defs/RunId"
+              },
+              "stage_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "status": {
+                "$ref": "#/$defs/RunStatus"
+              },
+              "verified": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "workflow": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "run_id",
+              "project",
+              "workflow",
+              "status"
+            ],
+            "type": "object"
           },
           "WorkStatus": {
             "enum": [
@@ -31934,6 +33796,24 @@
             },
             "type": "array"
           },
+          "explanation": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WorkExplanation"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Origin and decision explanation under the caller's live grants (populated on detail queries)."
+          },
+          "history": {
+            "description": "Chronological revisions and lifecycle milestones (populated on detail queries).",
+            "items": {
+              "$ref": "#/$defs/WorkHistoryEntry"
+            },
+            "type": "array"
+          },
           "id": {
             "type": "string"
           },
@@ -31948,6 +33828,13 @@
               "string",
               "null"
             ]
+          },
+          "outputs": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Declared safe outputs returned by a completed published operation.",
+            "type": "object"
           },
           "preview": {
             "anyOf": [
@@ -31977,6 +33864,13 @@
                 "type": "null"
               }
             ]
+          },
+          "runs": {
+            "description": "Audience-authorized runs linked to this work item or its initiative (populated on detail queries).",
+            "items": {
+              "$ref": "#/$defs/WorkRunSummary"
+            },
+            "type": "array"
           },
           "source": {
             "anyOf": [
@@ -32071,6 +33965,12 @@
           "idempotency_key": {
             "type": "string"
           },
+          "inputs": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
           "operation": {
             "type": [
               "string",
@@ -32116,19 +34016,66 @@
       },
       "result_schema": {
         "$defs": {
+          "Access": {
+            "enum": [
+              "read",
+              "run",
+              "approve"
+            ],
+            "type": "string"
+          },
+          "Digest": {
+            "description": "Content-addressed SHA-256 object digest (`sha256:<64 hex>`).",
+            "type": "string"
+          },
           "ProjectId": {
             "description": "Stable project identifier derived by hashing the git remote URL (or canonical local path).",
+            "type": "string"
+          },
+          "ReadMode": {
+            "description": "Home read confinement mode ordered from loosest (`Open`) to strictest (`Allowlist`).",
+            "enum": [
+              "open",
+              "private-home",
+              "allowlist"
+            ],
             "type": "string"
           },
           "RunId": {
             "description": "Unique ULID identifier of a workflow run.",
             "type": "string"
           },
+          "RunOutcome": {
+            "description": "Terminal outcome of a finished run.",
+            "enum": [
+              "delivered",
+              "no_changes"
+            ],
+            "type": "string"
+          },
+          "RunStatus": {
+            "description": "Lifecycle state of a run derived by folding the event log.",
+            "enum": [
+              "running",
+              "waiting",
+              "stopped",
+              "finished",
+              "closed"
+            ],
+            "type": "string"
+          },
           "RunTarget": {
-            "description": "The destination selected before launch, with observed paths supplied by replay.",
+            "description": "The destination selected before launch, with observed paths supplied by replay.\nNot a delivery guarantee: `changed_paths` and `rejected_paths` record tree-audit\nobservations, while delivery is determined by `RunView.outcome` and `Receipt.delivered_commit`.",
             "properties": {
               "changed_paths": {
                 "description": "Paths observed by tree audits, including edits that do not reach delivery.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "delivery_conditions": {
+                "description": "Declared delivery gates, guards, invariants, and publication targets across reachable workflows.",
                 "items": {
                   "type": "string"
                 },
@@ -32138,9 +34085,48 @@
                 "description": "Tasks or run-relative scopes select additional paths during execution.",
                 "type": "boolean"
               },
+              "knowledge_sources": {
+                "description": "Knowledge and RAG source identifiers authorized for reachable workflows.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
               "project_id": {
                 "description": "Registration key used for routing and authorization.",
                 "type": "string"
+              },
+              "protected_paths": {
+                "description": "Repository-relative patterns protected from writes by engine, organization, or project policy.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "read_mode": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ReadMode"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Host read confinement policy active for this run."
+              },
+              "read_paths": {
+                "description": "Repository file or glob paths declared as workflow read context.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "rejected_paths": {
+                "description": "Observed paths rejected as out of scope or protected during execution.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
               },
               "repository": {
                 "description": "Display name only. Local repositories have no public remote name.",
@@ -32182,6 +34168,147 @@
             ],
             "type": "object"
           },
+          "WorkExplanation": {
+            "description": "Audience-safe explanation of a work item's origin, destination decision, and live grants.",
+            "properties": {
+              "audience": {
+                "type": "string"
+              },
+              "catalog_revision": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "current_access": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Access"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "decision": {
+                "type": "string"
+              },
+              "granted_projects": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "origin": {
+                "type": "string"
+              },
+              "revision": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "audience",
+              "origin",
+              "decision"
+            ],
+            "type": "object"
+          },
+          "WorkHistoryEntry": {
+            "description": "One chronological revision or transition of a work item, projected for the caller's audience.",
+            "properties": {
+              "actor": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "at_ms": {
+                "format": "int64",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "catalog_revision": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "initiative_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "kind": {
+                "type": "string"
+              },
+              "operation": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "project": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "revision": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "run_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "stage_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "status": {
+                "$ref": "#/$defs/WorkStatus"
+              },
+              "summary": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "workflow": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "revision",
+              "status",
+              "kind"
+            ],
+            "type": "object"
+          },
           "WorkItemSource": {
             "description": "Origin system of an ingested work item.",
             "enum": [
@@ -32196,6 +34323,96 @@
               "schedule"
             ],
             "type": "string"
+          },
+          "WorkRunSummary": {
+            "description": "Audience-filtered summary of one run related to a work item or its initiative.",
+            "properties": {
+              "attempt": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "merge_sha": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "outcome": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunOutcome"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "pr_number": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "pr_url": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "project": {
+                "type": "string"
+              },
+              "receipt": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Digest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "relation": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "run_id": {
+                "$ref": "#/$defs/RunId"
+              },
+              "stage_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "status": {
+                "$ref": "#/$defs/RunStatus"
+              },
+              "verified": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "workflow": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "run_id",
+              "project",
+              "workflow",
+              "status"
+            ],
+            "type": "object"
           },
           "WorkStatus": {
             "enum": [
@@ -32225,6 +34442,24 @@
             },
             "type": "array"
           },
+          "explanation": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WorkExplanation"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Origin and decision explanation under the caller's live grants (populated on detail queries)."
+          },
+          "history": {
+            "description": "Chronological revisions and lifecycle milestones (populated on detail queries).",
+            "items": {
+              "$ref": "#/$defs/WorkHistoryEntry"
+            },
+            "type": "array"
+          },
           "id": {
             "type": "string"
           },
@@ -32239,6 +34474,13 @@
               "string",
               "null"
             ]
+          },
+          "outputs": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Declared safe outputs returned by a completed published operation.",
+            "type": "object"
           },
           "preview": {
             "anyOf": [
@@ -32268,6 +34510,13 @@
                 "type": "null"
               }
             ]
+          },
+          "runs": {
+            "description": "Audience-authorized runs linked to this work item or its initiative (populated on detail queries).",
+            "items": {
+              "$ref": "#/$defs/WorkRunSummary"
+            },
+            "type": "array"
           },
           "source": {
             "anyOf": [
@@ -32387,19 +34636,66 @@
       },
       "result_schema": {
         "$defs": {
+          "Access": {
+            "enum": [
+              "read",
+              "run",
+              "approve"
+            ],
+            "type": "string"
+          },
+          "Digest": {
+            "description": "Content-addressed SHA-256 object digest (`sha256:<64 hex>`).",
+            "type": "string"
+          },
           "ProjectId": {
             "description": "Stable project identifier derived by hashing the git remote URL (or canonical local path).",
+            "type": "string"
+          },
+          "ReadMode": {
+            "description": "Home read confinement mode ordered from loosest (`Open`) to strictest (`Allowlist`).",
+            "enum": [
+              "open",
+              "private-home",
+              "allowlist"
+            ],
             "type": "string"
           },
           "RunId": {
             "description": "Unique ULID identifier of a workflow run.",
             "type": "string"
           },
+          "RunOutcome": {
+            "description": "Terminal outcome of a finished run.",
+            "enum": [
+              "delivered",
+              "no_changes"
+            ],
+            "type": "string"
+          },
+          "RunStatus": {
+            "description": "Lifecycle state of a run derived by folding the event log.",
+            "enum": [
+              "running",
+              "waiting",
+              "stopped",
+              "finished",
+              "closed"
+            ],
+            "type": "string"
+          },
           "RunTarget": {
-            "description": "The destination selected before launch, with observed paths supplied by replay.",
+            "description": "The destination selected before launch, with observed paths supplied by replay.\nNot a delivery guarantee: `changed_paths` and `rejected_paths` record tree-audit\nobservations, while delivery is determined by `RunView.outcome` and `Receipt.delivered_commit`.",
             "properties": {
               "changed_paths": {
                 "description": "Paths observed by tree audits, including edits that do not reach delivery.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "delivery_conditions": {
+                "description": "Declared delivery gates, guards, invariants, and publication targets across reachable workflows.",
                 "items": {
                   "type": "string"
                 },
@@ -32409,9 +34705,48 @@
                 "description": "Tasks or run-relative scopes select additional paths during execution.",
                 "type": "boolean"
               },
+              "knowledge_sources": {
+                "description": "Knowledge and RAG source identifiers authorized for reachable workflows.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
               "project_id": {
                 "description": "Registration key used for routing and authorization.",
                 "type": "string"
+              },
+              "protected_paths": {
+                "description": "Repository-relative patterns protected from writes by engine, organization, or project policy.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "read_mode": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ReadMode"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Host read confinement policy active for this run."
+              },
+              "read_paths": {
+                "description": "Repository file or glob paths declared as workflow read context.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "rejected_paths": {
+                "description": "Observed paths rejected as out of scope or protected during execution.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
               },
               "repository": {
                 "description": "Display name only. Local repositories have no public remote name.",
@@ -32453,6 +34788,147 @@
             ],
             "type": "object"
           },
+          "WorkExplanation": {
+            "description": "Audience-safe explanation of a work item's origin, destination decision, and live grants.",
+            "properties": {
+              "audience": {
+                "type": "string"
+              },
+              "catalog_revision": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "current_access": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Access"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "decision": {
+                "type": "string"
+              },
+              "granted_projects": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "origin": {
+                "type": "string"
+              },
+              "revision": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "audience",
+              "origin",
+              "decision"
+            ],
+            "type": "object"
+          },
+          "WorkHistoryEntry": {
+            "description": "One chronological revision or transition of a work item, projected for the caller's audience.",
+            "properties": {
+              "actor": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "at_ms": {
+                "format": "int64",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "catalog_revision": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "initiative_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "kind": {
+                "type": "string"
+              },
+              "operation": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "project": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "revision": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "run_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "stage_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "status": {
+                "$ref": "#/$defs/WorkStatus"
+              },
+              "summary": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "workflow": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "revision",
+              "status",
+              "kind"
+            ],
+            "type": "object"
+          },
           "WorkItem": {
             "properties": {
               "actor": {
@@ -32464,6 +34940,24 @@
               "choices": {
                 "items": {
                   "type": "string"
+                },
+                "type": "array"
+              },
+              "explanation": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WorkExplanation"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Origin and decision explanation under the caller's live grants (populated on detail queries)."
+              },
+              "history": {
+                "description": "Chronological revisions and lifecycle milestones (populated on detail queries).",
+                "items": {
+                  "$ref": "#/$defs/WorkHistoryEntry"
                 },
                 "type": "array"
               },
@@ -32481,6 +34975,13 @@
                   "string",
                   "null"
                 ]
+              },
+              "outputs": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "description": "Declared safe outputs returned by a completed published operation.",
+                "type": "object"
               },
               "preview": {
                 "anyOf": [
@@ -32510,6 +35011,13 @@
                     "type": "null"
                   }
                 ]
+              },
+              "runs": {
+                "description": "Audience-authorized runs linked to this work item or its initiative (populated on detail queries).",
+                "items": {
+                  "$ref": "#/$defs/WorkRunSummary"
+                },
+                "type": "array"
               },
               "source": {
                 "anyOf": [
@@ -32564,6 +35072,96 @@
             ],
             "type": "string"
           },
+          "WorkRunSummary": {
+            "description": "Audience-filtered summary of one run related to a work item or its initiative.",
+            "properties": {
+              "attempt": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "merge_sha": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "outcome": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunOutcome"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "pr_number": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "pr_url": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "project": {
+                "type": "string"
+              },
+              "receipt": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Digest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "relation": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "run_id": {
+                "$ref": "#/$defs/RunId"
+              },
+              "stage_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "status": {
+                "$ref": "#/$defs/RunStatus"
+              },
+              "verified": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "workflow": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "run_id",
+              "project",
+              "workflow",
+              "status"
+            ],
+            "type": "object"
+          },
           "WorkStatus": {
             "enum": [
               "needs_selection",
@@ -32605,7 +35203,7 @@
       "method": "workspace.remove",
       "mcp_tool": "workspace_remove",
       "internal": false,
-      "min_role": "admin",
+      "min_role": "viewer",
       "errors": [
         "invalid",
         "not_found",
@@ -32661,7 +35259,7 @@
       "method": "workspace.save",
       "mcp_tool": "workspace_save",
       "internal": false,
-      "min_role": "admin",
+      "min_role": "viewer",
       "errors": [
         "invalid",
         "not_found",
@@ -32680,6 +35278,100 @@
               "read",
               "run",
               "approve"
+            ],
+            "type": "string"
+          },
+          "AutomationConditions": {
+            "additionalProperties": false,
+            "description": "Explicit source-validated conditions narrowing when an [`AutomationRule`] matches.",
+            "properties": {
+              "channel_id": {
+                "description": "Bound Slack channel identifier (valid only for `source == slack`).",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "issue_key_prefix": {
+                "description": "Jira issue key prefix such as `PAY-` or `PAY` (valid only for `source == jira`).",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "issue_type": {
+                "description": "Required issue type such as `Bug` or `Issue` (`github` or `jira`).",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "labels": {
+                "description": "Required issue labels; every listed label must match case-insensitively (`github` or `jira`).",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "repository": {
+                "description": "GitHub `owner/repo` slug (valid only for `source == github`).",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "site_id": {
+                "description": "Jira site identifier matching `jira:<site_id>:` fingerprints (valid only for `source == jira`).",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "type": "object"
+          },
+          "AutomationRule": {
+            "additionalProperties": false,
+            "description": "Declarative workspace routing and automation rule connecting an origin trigger\nand explicit conditions to a workspace project and installed workflow.",
+            "properties": {
+              "conditions": {
+                "$ref": "#/$defs/AutomationConditions"
+              },
+              "enabled": {
+                "default": true,
+                "type": "boolean"
+              },
+              "id": {
+                "type": "string"
+              },
+              "pattern": {
+                "type": "string"
+              },
+              "project": {
+                "type": "string"
+              },
+              "source": {
+                "$ref": "#/$defs/AutomationSource"
+              },
+              "workflow": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "source",
+              "pattern",
+              "project",
+              "workflow"
+            ],
+            "type": "object"
+          },
+          "AutomationSource": {
+            "description": "Origin system accepted by workspace automation and routing rules.",
+            "enum": [
+              "slack",
+              "github",
+              "jira"
             ],
             "type": "string"
           },
@@ -32737,8 +35429,22 @@
                 },
                 "type": "array"
               },
+              "inputs": {
+                "description": "Declared input keys accepted from authorized consumer workspaces.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
               "name": {
                 "type": "string"
+              },
+              "outputs": {
+                "description": "Declared scalar output keys exported back to consumers after success.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
               },
               "project": {
                 "type": "string"
@@ -32755,14 +35461,74 @@
             ],
             "type": "object"
           },
+          "OperationContract": {
+            "description": "Consumer-visible contract for a published operation targeting this workspace.\nExposes only the operation slug and declared input/output keys, never the owning\nworkspace, target project, workflow name, or sibling consumers.",
+            "properties": {
+              "inputs": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "name": {
+                "type": "string"
+              },
+              "outputs": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "type": "object"
+          },
           "Workspace": {
             "properties": {
+              "administrators": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "automations": {
+                "description": "Declarative workspace routing and automation rules. Only callers with configuration permission view or modify them.",
+                "items": {
+                  "$ref": "#/$defs/AutomationRule"
+                },
+                "type": "array"
+              },
+              "available_contracts": {
+                "description": "Derived for the caller. Published operation contracts targeting this workspace without\nrevealing owner workspaces, projects, workflows, or sibling consumers.",
+                "items": {
+                  "$ref": "#/$defs/OperationContract"
+                },
+                "type": "array"
+              },
               "available_operations": {
                 "description": "Derived for the caller. Only administrators see the full definitions.",
                 "items": {
                   "type": "string"
                 },
                 "type": "array"
+              },
+              "can_configure": {
+                "description": "Derived for the caller. Indicates whether the caller can configure all workspace fields and delete this workspace.",
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "can_manage": {
+                "description": "Derived for the caller. Indicates whether the caller can edit members and channels on this workspace.\nNot `can_configure`, which covers full workspace configuration and deletion.",
+                "type": [
+                  "boolean",
+                  "null"
+                ]
               },
               "channels": {
                 "default": [],
@@ -32797,6 +35563,22 @@
                   "$ref": "#/$defs/Operation"
                 },
                 "type": "array"
+              },
+              "organization": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "project_access": {
+                "additionalProperties": {
+                  "$ref": "#/$defs/Access"
+                },
+                "description": "Derived for the caller. Effective access per project after global role, token scope, and\nexpanded team/group grants. Omitted entries carry no access; managers with zero grants\nreceive an explicit empty map.",
+                "type": [
+                  "object",
+                  "null"
+                ]
               },
               "projects": {
                 "items": {
@@ -32841,6 +35623,100 @@
             ],
             "type": "string"
           },
+          "AutomationConditions": {
+            "additionalProperties": false,
+            "description": "Explicit source-validated conditions narrowing when an [`AutomationRule`] matches.",
+            "properties": {
+              "channel_id": {
+                "description": "Bound Slack channel identifier (valid only for `source == slack`).",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "issue_key_prefix": {
+                "description": "Jira issue key prefix such as `PAY-` or `PAY` (valid only for `source == jira`).",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "issue_type": {
+                "description": "Required issue type such as `Bug` or `Issue` (`github` or `jira`).",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "labels": {
+                "description": "Required issue labels; every listed label must match case-insensitively (`github` or `jira`).",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "repository": {
+                "description": "GitHub `owner/repo` slug (valid only for `source == github`).",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "site_id": {
+                "description": "Jira site identifier matching `jira:<site_id>:` fingerprints (valid only for `source == jira`).",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "type": "object"
+          },
+          "AutomationRule": {
+            "additionalProperties": false,
+            "description": "Declarative workspace routing and automation rule connecting an origin trigger\nand explicit conditions to a workspace project and installed workflow.",
+            "properties": {
+              "conditions": {
+                "$ref": "#/$defs/AutomationConditions"
+              },
+              "enabled": {
+                "default": true,
+                "type": "boolean"
+              },
+              "id": {
+                "type": "string"
+              },
+              "pattern": {
+                "type": "string"
+              },
+              "project": {
+                "type": "string"
+              },
+              "source": {
+                "$ref": "#/$defs/AutomationSource"
+              },
+              "workflow": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "source",
+              "pattern",
+              "project",
+              "workflow"
+            ],
+            "type": "object"
+          },
+          "AutomationSource": {
+            "description": "Origin system accepted by workspace automation and routing rules.",
+            "enum": [
+              "slack",
+              "github",
+              "jira"
+            ],
+            "type": "string"
+          },
           "Channel": {
             "properties": {
               "channel_id": {
@@ -32895,8 +35771,22 @@
                 },
                 "type": "array"
               },
+              "inputs": {
+                "description": "Declared input keys accepted from authorized consumer workspaces.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
               "name": {
                 "type": "string"
+              },
+              "outputs": {
+                "description": "Declared scalar output keys exported back to consumers after success.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
               },
               "project": {
                 "type": "string"
@@ -32912,16 +35802,76 @@
               "consumers"
             ],
             "type": "object"
+          },
+          "OperationContract": {
+            "description": "Consumer-visible contract for a published operation targeting this workspace.\nExposes only the operation slug and declared input/output keys, never the owning\nworkspace, target project, workflow name, or sibling consumers.",
+            "properties": {
+              "inputs": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "name": {
+                "type": "string"
+              },
+              "outputs": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "type": "object"
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "properties": {
+          "administrators": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "automations": {
+            "description": "Declarative workspace routing and automation rules. Only callers with configuration permission view or modify them.",
+            "items": {
+              "$ref": "#/$defs/AutomationRule"
+            },
+            "type": "array"
+          },
+          "available_contracts": {
+            "description": "Derived for the caller. Published operation contracts targeting this workspace without\nrevealing owner workspaces, projects, workflows, or sibling consumers.",
+            "items": {
+              "$ref": "#/$defs/OperationContract"
+            },
+            "type": "array"
+          },
           "available_operations": {
             "description": "Derived for the caller. Only administrators see the full definitions.",
             "items": {
               "type": "string"
             },
             "type": "array"
+          },
+          "can_configure": {
+            "description": "Derived for the caller. Indicates whether the caller can configure all workspace fields and delete this workspace.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "can_manage": {
+            "description": "Derived for the caller. Indicates whether the caller can edit members and channels on this workspace.\nNot `can_configure`, which covers full workspace configuration and deletion.",
+            "type": [
+              "boolean",
+              "null"
+            ]
           },
           "channels": {
             "default": [],
@@ -32956,6 +35906,22 @@
               "$ref": "#/$defs/Operation"
             },
             "type": "array"
+          },
+          "organization": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "project_access": {
+            "additionalProperties": {
+              "$ref": "#/$defs/Access"
+            },
+            "description": "Derived for the caller. Effective access per project after global role, token scope, and\nexpanded team/group grants. Omitted entries carry no access; managers with zero grants\nreceive an explicit empty map.",
+            "type": [
+              "object",
+              "null"
+            ]
           },
           "projects": {
             "items": {
@@ -33039,6 +36005,100 @@
             ],
             "type": "string"
           },
+          "AutomationConditions": {
+            "additionalProperties": false,
+            "description": "Explicit source-validated conditions narrowing when an [`AutomationRule`] matches.",
+            "properties": {
+              "channel_id": {
+                "description": "Bound Slack channel identifier (valid only for `source == slack`).",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "issue_key_prefix": {
+                "description": "Jira issue key prefix such as `PAY-` or `PAY` (valid only for `source == jira`).",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "issue_type": {
+                "description": "Required issue type such as `Bug` or `Issue` (`github` or `jira`).",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "labels": {
+                "description": "Required issue labels; every listed label must match case-insensitively (`github` or `jira`).",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "repository": {
+                "description": "GitHub `owner/repo` slug (valid only for `source == github`).",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "site_id": {
+                "description": "Jira site identifier matching `jira:<site_id>:` fingerprints (valid only for `source == jira`).",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "type": "object"
+          },
+          "AutomationRule": {
+            "additionalProperties": false,
+            "description": "Declarative workspace routing and automation rule connecting an origin trigger\nand explicit conditions to a workspace project and installed workflow.",
+            "properties": {
+              "conditions": {
+                "$ref": "#/$defs/AutomationConditions"
+              },
+              "enabled": {
+                "default": true,
+                "type": "boolean"
+              },
+              "id": {
+                "type": "string"
+              },
+              "pattern": {
+                "type": "string"
+              },
+              "project": {
+                "type": "string"
+              },
+              "source": {
+                "$ref": "#/$defs/AutomationSource"
+              },
+              "workflow": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "source",
+              "pattern",
+              "project",
+              "workflow"
+            ],
+            "type": "object"
+          },
+          "AutomationSource": {
+            "description": "Origin system accepted by workspace automation and routing rules.",
+            "enum": [
+              "slack",
+              "github",
+              "jira"
+            ],
+            "type": "string"
+          },
           "Channel": {
             "properties": {
               "channel_id": {
@@ -33093,8 +36153,22 @@
                 },
                 "type": "array"
               },
+              "inputs": {
+                "description": "Declared input keys accepted from authorized consumer workspaces.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
               "name": {
                 "type": "string"
+              },
+              "outputs": {
+                "description": "Declared scalar output keys exported back to consumers after success.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
               },
               "project": {
                 "type": "string"
@@ -33111,14 +36185,74 @@
             ],
             "type": "object"
           },
+          "OperationContract": {
+            "description": "Consumer-visible contract for a published operation targeting this workspace.\nExposes only the operation slug and declared input/output keys, never the owning\nworkspace, target project, workflow name, or sibling consumers.",
+            "properties": {
+              "inputs": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "name": {
+                "type": "string"
+              },
+              "outputs": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "type": "object"
+          },
           "Workspace": {
             "properties": {
+              "administrators": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "automations": {
+                "description": "Declarative workspace routing and automation rules. Only callers with configuration permission view or modify them.",
+                "items": {
+                  "$ref": "#/$defs/AutomationRule"
+                },
+                "type": "array"
+              },
+              "available_contracts": {
+                "description": "Derived for the caller. Published operation contracts targeting this workspace without\nrevealing owner workspaces, projects, workflows, or sibling consumers.",
+                "items": {
+                  "$ref": "#/$defs/OperationContract"
+                },
+                "type": "array"
+              },
               "available_operations": {
                 "description": "Derived for the caller. Only administrators see the full definitions.",
                 "items": {
                   "type": "string"
                 },
                 "type": "array"
+              },
+              "can_configure": {
+                "description": "Derived for the caller. Indicates whether the caller can configure all workspace fields and delete this workspace.",
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "can_manage": {
+                "description": "Derived for the caller. Indicates whether the caller can edit members and channels on this workspace.\nNot `can_configure`, which covers full workspace configuration and deletion.",
+                "type": [
+                  "boolean",
+                  "null"
+                ]
               },
               "channels": {
                 "default": [],
@@ -33153,6 +36287,22 @@
                   "$ref": "#/$defs/Operation"
                 },
                 "type": "array"
+              },
+              "organization": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "project_access": {
+                "additionalProperties": {
+                  "$ref": "#/$defs/Access"
+                },
+                "description": "Derived for the caller. Effective access per project after global role, token scope, and\nexpanded team/group grants. Omitted entries carry no access; managers with zero grants\nreceive an explicit empty map.",
+                "type": [
+                  "object",
+                  "null"
+                ]
               },
               "projects": {
                 "items": {
@@ -36789,7 +39939,7 @@
             "type": "object"
           },
           "InitiativeStageSpec": {
-            "description": "One stage inside a multi-repository [`InitiativeSpec`].",
+            "description": "One stage inside a multi-repository [`InitiativeSpec`].\n\nA stage either runs `workflow` directly in `project_id`, or invokes a published\ncross-workspace `operation` on behalf of the consumer `project_id` without naming\nthe owner's private repository or workflow.",
             "properties": {
               "after": {
                 "default": [],
@@ -36812,6 +39962,12 @@
                 "$ref": "#/$defs/UpstreamNoChangesPolicy",
                 "default": "skip"
               },
+              "operation": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "project_id": {
                 "type": "string"
               },
@@ -36820,13 +39976,13 @@
                 "default": "merged"
               },
               "workflow": {
+                "default": "",
                 "type": "string"
               }
             },
             "required": [
               "id",
-              "project_id",
-              "workflow"
+              "project_id"
             ],
             "type": "object"
           },
@@ -36853,6 +40009,12 @@
         "properties": {
           "spec": {
             "$ref": "#/$defs/InitiativeSpec"
+          },
+          "workspace": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -36866,6 +40028,19 @@
           "InitiativeStageRuntime": {
             "description": "Runtime snapshot of one stage.",
             "properties": {
+              "attempt": {
+                "default": 1,
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "failure_reason": {
+                "description": "Audience-safe failure or decline detail when this stage fails.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "head_sha": {
                 "default": null,
                 "type": [
@@ -36882,6 +40057,30 @@
                   "string",
                   "null"
                 ]
+              },
+              "operation": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "operation_status": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WorkStatus"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Safe lifecycle status of a published operation stage."
+              },
+              "outputs": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "description": "Declared safe outputs exported by a completed operation stage.",
+                "type": "object"
               },
               "pr_url": {
                 "default": null,
@@ -36903,14 +40102,21 @@
               "status": {
                 "$ref": "#/$defs/InitiativeStageStatus"
               },
+              "work_item_id": {
+                "description": "Safe work-item identifier linking a published operation handoff without exposing owner runs.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "workflow": {
+                "default": "",
                 "type": "string"
               }
             },
             "required": [
               "id",
               "project_id",
-              "workflow",
               "status"
             ],
             "type": "object"
@@ -36937,6 +40143,19 @@
               "completed",
               "aborted",
               "failed"
+            ],
+            "type": "string"
+          },
+          "WorkStatus": {
+            "enum": [
+              "needs_selection",
+              "ready",
+              "requested",
+              "running",
+              "finished",
+              "declined",
+              "stopped",
+              "closed"
             ],
             "type": "string"
           }
@@ -37017,7 +40236,7 @@
             "type": "object"
           },
           "InitiativeStageSpec": {
-            "description": "One stage inside a multi-repository [`InitiativeSpec`].",
+            "description": "One stage inside a multi-repository [`InitiativeSpec`].\n\nA stage either runs `workflow` directly in `project_id`, or invokes a published\ncross-workspace `operation` on behalf of the consumer `project_id` without naming\nthe owner's private repository or workflow.",
             "properties": {
               "after": {
                 "default": [],
@@ -37040,6 +40259,12 @@
                 "$ref": "#/$defs/UpstreamNoChangesPolicy",
                 "default": "skip"
               },
+              "operation": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "project_id": {
                 "type": "string"
               },
@@ -37048,13 +40273,13 @@
                 "default": "merged"
               },
               "workflow": {
+                "default": "",
                 "type": "string"
               }
             },
             "required": [
               "id",
-              "project_id",
-              "workflow"
+              "project_id"
             ],
             "type": "object"
           },
@@ -37081,6 +40306,12 @@
         "properties": {
           "spec": {
             "$ref": "#/$defs/InitiativeSpec"
+          },
+          "workspace": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -37134,6 +40365,13 @@
           "id": {
             "type": "string"
           },
+          "work_item": {
+            "description": "Existing work item to continue into this initiative while preserving work identity.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "workspace": {
             "type": [
               "string",
@@ -37152,6 +40390,19 @@
           "InitiativeStageRuntime": {
             "description": "Runtime snapshot of one stage.",
             "properties": {
+              "attempt": {
+                "default": 1,
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "failure_reason": {
+                "description": "Audience-safe failure or decline detail when this stage fails.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "head_sha": {
                 "default": null,
                 "type": [
@@ -37168,6 +40419,30 @@
                   "string",
                   "null"
                 ]
+              },
+              "operation": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "operation_status": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WorkStatus"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Safe lifecycle status of a published operation stage."
+              },
+              "outputs": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "description": "Declared safe outputs exported by a completed operation stage.",
+                "type": "object"
               },
               "pr_url": {
                 "default": null,
@@ -37189,14 +40464,21 @@
               "status": {
                 "$ref": "#/$defs/InitiativeStageStatus"
               },
+              "work_item_id": {
+                "description": "Safe work-item identifier linking a published operation handoff without exposing owner runs.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "workflow": {
+                "default": "",
                 "type": "string"
               }
             },
             "required": [
               "id",
               "project_id",
-              "workflow",
               "status"
             ],
             "type": "object"
@@ -37223,6 +40505,19 @@
               "completed",
               "aborted",
               "failed"
+            ],
+            "type": "string"
+          },
+          "WorkStatus": {
+            "enum": [
+              "needs_selection",
+              "ready",
+              "requested",
+              "running",
+              "finished",
+              "declined",
+              "stopped",
+              "closed"
             ],
             "type": "string"
           }
@@ -37296,6 +40591,19 @@
           "InitiativeStageRuntime": {
             "description": "Runtime snapshot of one stage.",
             "properties": {
+              "attempt": {
+                "default": 1,
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "failure_reason": {
+                "description": "Audience-safe failure or decline detail when this stage fails.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "head_sha": {
                 "default": null,
                 "type": [
@@ -37312,6 +40620,30 @@
                   "string",
                   "null"
                 ]
+              },
+              "operation": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "operation_status": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WorkStatus"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Safe lifecycle status of a published operation stage."
+              },
+              "outputs": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "description": "Declared safe outputs exported by a completed operation stage.",
+                "type": "object"
               },
               "pr_url": {
                 "default": null,
@@ -37333,14 +40665,21 @@
               "status": {
                 "$ref": "#/$defs/InitiativeStageStatus"
               },
+              "work_item_id": {
+                "description": "Safe work-item identifier linking a published operation handoff without exposing owner runs.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "workflow": {
+                "default": "",
                 "type": "string"
               }
             },
             "required": [
               "id",
               "project_id",
-              "workflow",
               "status"
             ],
             "type": "object"
@@ -37367,6 +40706,19 @@
               "completed",
               "aborted",
               "failed"
+            ],
+            "type": "string"
+          },
+          "WorkStatus": {
+            "enum": [
+              "needs_selection",
+              "ready",
+              "requested",
+              "running",
+              "finished",
+              "declined",
+              "stopped",
+              "closed"
             ],
             "type": "string"
           }
@@ -37432,6 +40784,19 @@
           "InitiativeStageRuntime": {
             "description": "Runtime snapshot of one stage.",
             "properties": {
+              "attempt": {
+                "default": 1,
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "failure_reason": {
+                "description": "Audience-safe failure or decline detail when this stage fails.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "head_sha": {
                 "default": null,
                 "type": [
@@ -37448,6 +40813,30 @@
                   "string",
                   "null"
                 ]
+              },
+              "operation": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "operation_status": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WorkStatus"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Safe lifecycle status of a published operation stage."
+              },
+              "outputs": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "description": "Declared safe outputs exported by a completed operation stage.",
+                "type": "object"
               },
               "pr_url": {
                 "default": null,
@@ -37469,14 +40858,21 @@
               "status": {
                 "$ref": "#/$defs/InitiativeStageStatus"
               },
+              "work_item_id": {
+                "description": "Safe work-item identifier linking a published operation handoff without exposing owner runs.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "workflow": {
+                "default": "",
                 "type": "string"
               }
             },
             "required": [
               "id",
               "project_id",
-              "workflow",
               "status"
             ],
             "type": "object"
@@ -37537,6 +40933,19 @@
               "updated_at_ms"
             ],
             "type": "object"
+          },
+          "WorkStatus": {
+            "enum": [
+              "needs_selection",
+              "ready",
+              "requested",
+              "running",
+              "finished",
+              "declined",
+              "stopped",
+              "closed"
+            ],
+            "type": "string"
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -37591,6 +41000,19 @@
           "InitiativeStageRuntime": {
             "description": "Runtime snapshot of one stage.",
             "properties": {
+              "attempt": {
+                "default": 1,
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "failure_reason": {
+                "description": "Audience-safe failure or decline detail when this stage fails.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "head_sha": {
                 "default": null,
                 "type": [
@@ -37607,6 +41029,30 @@
                   "string",
                   "null"
                 ]
+              },
+              "operation": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "operation_status": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WorkStatus"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Safe lifecycle status of a published operation stage."
+              },
+              "outputs": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "description": "Declared safe outputs exported by a completed operation stage.",
+                "type": "object"
               },
               "pr_url": {
                 "default": null,
@@ -37628,14 +41074,21 @@
               "status": {
                 "$ref": "#/$defs/InitiativeStageStatus"
               },
+              "work_item_id": {
+                "description": "Safe work-item identifier linking a published operation handoff without exposing owner runs.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "workflow": {
+                "default": "",
                 "type": "string"
               }
             },
             "required": [
               "id",
               "project_id",
-              "workflow",
               "status"
             ],
             "type": "object"
@@ -37662,6 +41115,19 @@
               "completed",
               "aborted",
               "failed"
+            ],
+            "type": "string"
+          },
+          "WorkStatus": {
+            "enum": [
+              "needs_selection",
+              "ready",
+              "requested",
+              "running",
+              "finished",
+              "declined",
+              "stopped",
+              "closed"
             ],
             "type": "string"
           }
@@ -37735,6 +41201,19 @@
           "InitiativeStageRuntime": {
             "description": "Runtime snapshot of one stage.",
             "properties": {
+              "attempt": {
+                "default": 1,
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "failure_reason": {
+                "description": "Audience-safe failure or decline detail when this stage fails.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "head_sha": {
                 "default": null,
                 "type": [
@@ -37751,6 +41230,30 @@
                   "string",
                   "null"
                 ]
+              },
+              "operation": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "operation_status": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WorkStatus"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Safe lifecycle status of a published operation stage."
+              },
+              "outputs": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "description": "Declared safe outputs exported by a completed operation stage.",
+                "type": "object"
               },
               "pr_url": {
                 "default": null,
@@ -37772,14 +41275,21 @@
               "status": {
                 "$ref": "#/$defs/InitiativeStageStatus"
               },
+              "work_item_id": {
+                "description": "Safe work-item identifier linking a published operation handoff without exposing owner runs.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "workflow": {
+                "default": "",
                 "type": "string"
               }
             },
             "required": [
               "id",
               "project_id",
-              "workflow",
               "status"
             ],
             "type": "object"
@@ -37806,6 +41316,19 @@
               "completed",
               "aborted",
               "failed"
+            ],
+            "type": "string"
+          },
+          "WorkStatus": {
+            "enum": [
+              "needs_selection",
+              "ready",
+              "requested",
+              "running",
+              "finished",
+              "declined",
+              "stopped",
+              "closed"
             ],
             "type": "string"
           }
@@ -37879,6 +41402,19 @@
           "InitiativeStageRuntime": {
             "description": "Runtime snapshot of one stage.",
             "properties": {
+              "attempt": {
+                "default": 1,
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "failure_reason": {
+                "description": "Audience-safe failure or decline detail when this stage fails.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "head_sha": {
                 "default": null,
                 "type": [
@@ -37895,6 +41431,30 @@
                   "string",
                   "null"
                 ]
+              },
+              "operation": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "operation_status": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WorkStatus"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Safe lifecycle status of a published operation stage."
+              },
+              "outputs": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "description": "Declared safe outputs exported by a completed operation stage.",
+                "type": "object"
               },
               "pr_url": {
                 "default": null,
@@ -37916,14 +41476,21 @@
               "status": {
                 "$ref": "#/$defs/InitiativeStageStatus"
               },
+              "work_item_id": {
+                "description": "Safe work-item identifier linking a published operation handoff without exposing owner runs.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "workflow": {
+                "default": "",
                 "type": "string"
               }
             },
             "required": [
               "id",
               "project_id",
-              "workflow",
               "status"
             ],
             "type": "object"
@@ -37984,6 +41551,19 @@
               "updated_at_ms"
             ],
             "type": "object"
+          },
+          "WorkStatus": {
+            "enum": [
+              "needs_selection",
+              "ready",
+              "requested",
+              "running",
+              "finished",
+              "declined",
+              "stopped",
+              "closed"
+            ],
+            "type": "string"
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -43383,10 +46963,17 @@
             "type": "string"
           },
           "RunTarget": {
-            "description": "The destination selected before launch, with observed paths supplied by replay.",
+            "description": "The destination selected before launch, with observed paths supplied by replay.\nNot a delivery guarantee: `changed_paths` and `rejected_paths` record tree-audit\nobservations, while delivery is determined by `RunView.outcome` and `Receipt.delivered_commit`.",
             "properties": {
               "changed_paths": {
                 "description": "Paths observed by tree audits, including edits that do not reach delivery.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "delivery_conditions": {
+                "description": "Declared delivery gates, guards, invariants, and publication targets across reachable workflows.",
                 "items": {
                   "type": "string"
                 },
@@ -43396,9 +46983,48 @@
                 "description": "Tasks or run-relative scopes select additional paths during execution.",
                 "type": "boolean"
               },
+              "knowledge_sources": {
+                "description": "Knowledge and RAG source identifiers authorized for reachable workflows.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
               "project_id": {
                 "description": "Registration key used for routing and authorization.",
                 "type": "string"
+              },
+              "protected_paths": {
+                "description": "Repository-relative patterns protected from writes by engine, organization, or project policy.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "read_mode": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ReadMode"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Host read confinement policy active for this run."
+              },
+              "read_paths": {
+                "description": "Repository file or glob paths declared as workflow read context.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "rejected_paths": {
+                "description": "Observed paths rejected as out of scope or protected during execution.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
               },
               "repository": {
                 "description": "Display name only. Local repositories have no public remote name.",
@@ -45493,6 +49119,15 @@
             ],
             "type": "object"
           },
+          "ReadMode": {
+            "description": "Home read confinement mode ordered from loosest (`Open`) to strictest (`Allowlist`).",
+            "enum": [
+              "open",
+              "private-home",
+              "allowlist"
+            ],
+            "type": "string"
+          },
           "RouteView": {
             "description": "Derived walk graph of a run so interfaces render maps without evaluating expressions.",
             "properties": {
@@ -45554,10 +49189,17 @@
             "type": "string"
           },
           "RunTarget": {
-            "description": "The destination selected before launch, with observed paths supplied by replay.",
+            "description": "The destination selected before launch, with observed paths supplied by replay.\nNot a delivery guarantee: `changed_paths` and `rejected_paths` record tree-audit\nobservations, while delivery is determined by `RunView.outcome` and `Receipt.delivered_commit`.",
             "properties": {
               "changed_paths": {
                 "description": "Paths observed by tree audits, including edits that do not reach delivery.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "delivery_conditions": {
+                "description": "Declared delivery gates, guards, invariants, and publication targets across reachable workflows.",
                 "items": {
                   "type": "string"
                 },
@@ -45567,9 +49209,48 @@
                 "description": "Tasks or run-relative scopes select additional paths during execution.",
                 "type": "boolean"
               },
+              "knowledge_sources": {
+                "description": "Knowledge and RAG source identifiers authorized for reachable workflows.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
               "project_id": {
                 "description": "Registration key used for routing and authorization.",
                 "type": "string"
+              },
+              "protected_paths": {
+                "description": "Repository-relative patterns protected from writes by engine, organization, or project policy.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "read_mode": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ReadMode"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Host read confinement policy active for this run."
+              },
+              "read_paths": {
+                "description": "Repository file or glob paths declared as workflow read context.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "rejected_paths": {
+                "description": "Observed paths rejected as out of scope or protected during execution.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
               },
               "repository": {
                 "description": "Display name only. Local repositories have no public remote name.",

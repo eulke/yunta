@@ -1824,6 +1824,7 @@ async fn wss_client_tls13_mtls_receives_unified_push_empty_decisions_and_initiat
             id: "stage-a".to_string(),
             project_id: "default".to_string(),
             workflow: "wss-push-wf".to_string(),
+            operation: None,
             after: Vec::new(),
             inputs: std::collections::BTreeMap::new(),
             wait_for: yunta_domain::initiative::StageWaitFor::PrOpened,

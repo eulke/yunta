@@ -47,6 +47,9 @@ const GATEWAY_JWT_AUDIENCE: &str = "yunta-model-gateway";
 /// Explicit token-use discriminator preventing confusion with other Ed25519-signed tokens.
 const GATEWAY_JWT_TOKEN_USE: &str = "gateway_run";
 
+/// Maximum UTF-8 byte length accepted for an explicit `YUNTA_DIAGNOSIS_MODEL` opt-in pin.
+const MAX_DIAGNOSIS_MODEL_LEN: usize = 128;
+
 /// Claims carried inside a short-lived RFC 7515 EdDSA JWT gateway run token.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunTokenClaims {
@@ -116,6 +119,20 @@ impl GatewayConfig {
             "claude" => is_anthropic,
             "codex" | "acp" => is_openai,
             _ => false,
+        }
+    }
+
+    /// Returns the canonical organization policy provider identifier for this gateway's
+    /// configured `upstream_path` (`"claude"` for Anthropic Messages, `"codex"` for OpenAI
+    /// Responses or Chat Completions), or `None` for unsupported paths.
+    #[must_use]
+    pub fn canonical_provider_kind(&self) -> Option<&'static str> {
+        if self.serves_provider_kind("claude") {
+            Some("claude")
+        } else if self.serves_provider_kind("codex") {
+            Some("codex")
+        } else {
+            None
         }
     }
 
@@ -604,6 +621,7 @@ impl Stream for SseUsageStream {
 /// and signs/verifies short-lived RFC 7515 EdDSA JWT run tokens.
 pub struct GatewayState {
     config: Mutex<GatewayConfig>,
+    diagnosis_model: Mutex<Option<String>>,
     http: Mutex<reqwest::Client>,
     usage_by_run: Arc<Mutex<BTreeMap<String, RunTokenBudget>>>,
     store: RwLock<Option<Arc<ControlStore>>>,
@@ -622,6 +640,7 @@ impl GatewayState {
         let client = build_gateway_client(None).unwrap_or_else(|_| reqwest::Client::new());
         Self {
             config: Mutex::new(GatewayConfig::default()),
+            diagnosis_model: Mutex::new(diagnosis_model_from_env()),
             http: Mutex::new(client),
             usage_by_run: Arc::new(Mutex::new(BTreeMap::new())),
             store: RwLock::new(None),
@@ -672,6 +691,30 @@ impl GatewayState {
     #[must_use]
     pub fn snapshot(&self) -> GatewayConfig {
         self.config.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    /// Sets or clears the explicit operator opt-in model for read-only `work.diagnose`.
+    /// Empty, `"auto"`, whitespace-containing, control-character, or oversized values disable opt-in.
+    pub fn set_diagnosis_model(&self, model: Option<String>) {
+        let normalized = model.as_deref().and_then(normalize_diagnosis_model);
+        if let Ok(mut g) = self.diagnosis_model.lock() {
+            *g = normalized;
+        }
+    }
+
+    /// Returns the explicit operator opt-in model configured for read-only `work.diagnose`, if any.
+    #[must_use]
+    pub fn diagnosis_model(&self) -> Option<String> {
+        self.diagnosis_model.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// Returns a clone of the configured HTTP/HTTPS client (including any custom CA bundle).
+    #[must_use]
+    pub(crate) fn http_client(&self) -> reqwest::Client {
+        self.http
+            .lock()
+            .map(|h| h.clone())
+            .unwrap_or_else(|_| reqwest::Client::new())
     }
 
     /// Returns cumulative upstream token usage settled by the gateway for `run_id`.
@@ -1158,6 +1201,25 @@ impl GatewayState {
     }
 }
 
+fn normalize_diagnosis_model(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("auto")
+        || trimmed.len() > MAX_DIAGNOSIS_MODEL_LEN
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn diagnosis_model_from_env() -> Option<String> {
+    std::env::var("YUNTA_DIAGNOSIS_MODEL")
+        .ok()
+        .as_deref()
+        .and_then(normalize_diagnosis_model)
+}
+
 fn build_gateway_client(ca_pem: Option<&[u8]>) -> Result<reqwest::Client, ProtocolError> {
     let mut builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(GATEWAY_CONNECT_TIMEOUT_SECS))
@@ -1561,6 +1623,44 @@ mod tests {
         );
         bad.provider_header = "x-api-key".into();
         assert!(bad.validate().is_ok());
+    }
+
+    #[test]
+    fn diagnosis_model_opt_in_rejects_invalid_and_maps_canonical_providers() {
+        let gw = GatewayState::new();
+        gw.set_diagnosis_model(None);
+        assert_eq!(gw.diagnosis_model(), None);
+
+        for invalid in ["", "   ", "auto", "AUTO", "bad model", "bad\nmodel"] {
+            gw.set_diagnosis_model(Some(invalid.into()));
+            assert_eq!(gw.diagnosis_model(), None, "must reject `{invalid}`");
+        }
+        gw.set_diagnosis_model(Some("x".repeat(MAX_DIAGNOSIS_MODEL_LEN + 1)));
+        assert_eq!(gw.diagnosis_model(), None);
+
+        gw.set_diagnosis_model(Some("  claude-sonnet-4-20250514  ".into()));
+        assert_eq!(
+            gw.diagnosis_model().as_deref(),
+            Some("claude-sonnet-4-20250514")
+        );
+
+        let claude_cfg = GatewayConfig {
+            upstream_path: "/v1/messages".into(),
+            ..GatewayConfig::default()
+        };
+        assert_eq!(claude_cfg.canonical_provider_kind(), Some("claude"));
+
+        let codex_cfg = GatewayConfig {
+            upstream_path: "/v1/responses".into(),
+            ..GatewayConfig::default()
+        };
+        assert_eq!(codex_cfg.canonical_provider_kind(), Some("codex"));
+
+        let unknown_cfg = GatewayConfig {
+            upstream_path: "/v1/other".into(),
+            ..GatewayConfig::default()
+        };
+        assert_eq!(unknown_cfg.canonical_provider_kind(), None);
     }
 
     #[tokio::test]

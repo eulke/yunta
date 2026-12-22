@@ -954,6 +954,8 @@ pub struct AcceptedCapabilities {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Receipt {
     pub run: RunId,
+    /// Destination, authorized scopes, delivery conditions, and audited observations frozen for replay.
+    /// Separate from `delivered_commit`, which certifies the delivered commit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<crate::event::RunTarget>,
     pub through: Seq,

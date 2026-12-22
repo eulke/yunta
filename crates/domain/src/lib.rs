@@ -22,8 +22,10 @@
 //! - `merge_queue`: PR-only merge queue state model, protected-branch direct-push guard, repair re-approval checks, and polling backoff.
 //! - `metrics`: Zero-phone-home four-quadrant organization metrics and shared flaky test quarantine rules.
 //! - `naming`: Configurable `${...}` workspace branch and worktree naming with 7-step git ref normalization and collision fallbacks.
+//! - `organizations`: Persistent organizations, teams, subject validation, and project ownership invariants.
 //! - `policy`: Organization policy ceilings, ceiling-monotonic clamping, and Ed25519 signed policy bundles.
 //! - `rag`: Federated `kind: rag` source configuration, anti-SSRF validation, deterministic replay keys, and chunk capping.
+//! - `routing`: Declarative workspace automation rules, pure routing matchers, workflow catalog views, and read-only diagnosis.
 //! - `shell`: POSIX/bash shell AST analyzer (`brush-parser`) and precompiled command policy matcher (`globset::GlobSet`).
 //! - `workspaces`: Project grants, channel bindings and work request resolution.
 //! - `workflow`: Workflow AST and parser for all six node kinds.
@@ -52,8 +54,10 @@ pub mod learning;
 pub mod merge_queue;
 pub mod metrics;
 pub mod naming;
+pub mod organizations;
 pub mod policy;
 pub mod rag;
+pub mod routing;
 pub mod scheduler;
 #[cfg(feature = "full")]
 pub mod shell;

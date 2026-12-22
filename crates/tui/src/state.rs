@@ -800,7 +800,7 @@ impl TuiApp {
         }
         let ranked = fuzzy_rank(query, &base, |r| {
             format!(
-                "{} {} {} {} {}",
+                "{} {} {} {} {} {}",
                 r.id.as_str(),
                 r.id.short_id(),
                 r.workflow,
@@ -808,7 +808,11 @@ impl TuiApp {
                 r.target
                     .as_ref()
                     .map(yunta_render::views::run_target_label)
-                    .unwrap_or_default()
+                    .unwrap_or_default(),
+                r.target
+                    .as_ref()
+                    .map(|t| t.repository_id.as_str())
+                    .unwrap_or("")
             )
         });
         ranked

@@ -4,7 +4,9 @@
 mod core;
 mod labels;
 mod ops;
+mod organizations;
 mod platform;
+mod workspaces;
 
 use serde_json::Value;
 use surco_core::{Document, IconKind};
@@ -16,6 +18,9 @@ use yunta_domain::learning::LearningProposal;
 use yunta_domain::merge_queue::MergeQueueItem;
 use yunta_domain::metrics::MetricsSummaryView;
 use yunta_domain::naming::ResolvedWorkspaceNames;
+use yunta_domain::organizations::{Organization, OrganizationListResult, Team, TeamListResult};
+use yunta_domain::routing::{WorkDiagnoseResult, WorkspaceWorkflowsResult};
+use yunta_domain::workspaces::{WorkItem, Workspace, WorkspaceListResult};
 use yunta_protocol::methods::{
     AckResult, AdoptionStatusView, AuditExportPage, BoxRunResult, DeploymentStatusResult,
     DiagnoseBundle, EventsSincePage, IngestionSubmitResult, InitiativeAbortResult,
@@ -54,6 +59,9 @@ pub use self::ops::{
     render_public_events, render_schedule_entry, render_schedule_fire, render_schedule_list,
     render_token_created, render_token_list, render_webhook_entry, render_webhook_list,
 };
+pub use self::organizations::{
+    render_organization, render_organization_list, render_team, render_team_list,
+};
 pub use self::platform::{
     render_adoption_status, render_deployment_status, render_ingestion_submit, render_initiative,
     render_initiative_abort, render_initiative_check, render_initiative_list, render_knowledge_get,
@@ -62,6 +70,10 @@ pub use self::platform::{
     render_learning_signals, render_learning_trigger, render_merge_queue_item,
     render_merge_queue_status, render_merge_queue_verify, render_metrics_export,
     render_metrics_flaky, render_metrics_summary, render_workspace_preview,
+};
+pub use self::workspaces::{
+    render_work_diagnose, render_work_item, render_work_list, render_workspace,
+    render_workspace_enabled, render_workspace_list, render_workspace_workflows,
 };
 
 /// Renders the protocol result JSON of any non-internal [`Method`] as a Surco
@@ -160,12 +172,26 @@ pub fn render_method_typed(method: Method, val: &Value) -> Option<Document> {
         Method::ProjectList => serde_json::from_value::<Page<String>>(val.clone())
             .ok()
             .map(|p| render_project_list(&p.items)),
+        Method::OrganizationList => serde_json::from_value::<OrganizationListResult>(val.clone())
+            .ok()
+            .map(|res| render_organization_list(&res)),
+        Method::OrganizationSave => serde_json::from_value::<Organization>(val.clone())
+            .ok()
+            .map(|org| render_organization(&org)),
+        Method::TeamList => serde_json::from_value::<TeamListResult>(val.clone())
+            .ok()
+            .map(|res| render_team_list(&res)),
+        Method::TeamSave => serde_json::from_value::<Team>(val.clone())
+            .ok()
+            .map(|team| render_team(&team)),
         Method::ProjectInit => serde_json::from_value::<ProjectInitView>(val.clone())
             .ok()
             .map(|v| render_project_init(&v)),
         Method::ProjectAdd
         | Method::ProjectRemove
         | Method::ProjectGet
+        | Method::OrganizationRemove
+        | Method::TeamRemove
         | Method::DecisionMarkOpened
         | Method::SessionSteer
         | Method::SessionInterrupt
@@ -253,37 +279,35 @@ pub fn render_method_typed(method: Method, val: &Value) -> Option<Document> {
         Method::AuditExport => serde_json::from_value::<AuditExportPage>(val.clone())
             .ok()
             .map(|p| render_audit_export(&p)),
-        Method::WorkspaceList => {
-            serde_json::from_value::<yunta_domain::workspaces::WorkspaceListResult>(val.clone())
-                .ok()
-                .map(|_| render_generic_value(method.name(), val))
-        }
+        Method::WorkspaceList => serde_json::from_value::<WorkspaceListResult>(val.clone())
+            .ok()
+            .map(|res| render_workspace_list(&res)),
         Method::WorkspaceEnabled => serde_json::from_value::<bool>(val.clone())
             .ok()
-            .map(|_| render_generic_value(method.name(), val)),
-        Method::WorkspaceSave => {
-            serde_json::from_value::<yunta_domain::workspaces::Workspace>(val.clone())
-                .ok()
-                .map(|_| render_generic_value(method.name(), val))
-        }
-        Method::WorkspaceRemove => {
-            serde_json::from_value::<yunta_protocol::methods::AckResult>(val.clone())
-                .ok()
-                .map(|_| render_generic_value(method.name(), val))
-        }
-        Method::WorkSubmit | Method::WorkRespond => {
-            serde_json::from_value::<yunta_domain::workspaces::WorkItem>(val.clone())
-                .ok()
-                .map(|_| render_generic_value(method.name(), val))
-        }
-        Method::WorkList => serde_json::from_value::<
-            yunta_protocol::views::Page<yunta_domain::workspaces::WorkItem>,
-        >(val.clone())
-        .ok()
-        .map(|_| render_generic_value(method.name(), val)),
+            .map(render_workspace_enabled),
+        Method::WorkspaceSave => serde_json::from_value::<Workspace>(val.clone())
+            .ok()
+            .map(|ws| render_workspace(&ws)),
+        Method::WorkspaceRemove => serde_json::from_value::<AckResult>(val.clone())
+            .ok()
+            .map(|a| render_ack(ack_heading(method), &a)),
+        Method::WorkSubmit | Method::WorkRespond => serde_json::from_value::<WorkItem>(val.clone())
+            .ok()
+            .map(|item| render_work_item(&item)),
+        Method::WorkList => serde_json::from_value::<Page<WorkItem>>(val.clone())
+            .ok()
+            .map(|p| render_work_list(&p.items)),
         Method::WorkspacePreview => serde_json::from_value::<ResolvedWorkspaceNames>(val.clone())
             .ok()
             .map(|w| render_workspace_preview(&w)),
+        Method::WorkspaceWorkflows => {
+            serde_json::from_value::<WorkspaceWorkflowsResult>(val.clone())
+                .ok()
+                .map(|res| render_workspace_workflows(&res))
+        }
+        Method::WorkDiagnose => serde_json::from_value::<WorkDiagnoseResult>(val.clone())
+            .ok()
+            .map(|res| render_work_diagnose(&res)),
         Method::KnowledgeSources => serde_json::from_value::<KnowledgeSourcesResult>(val.clone())
             .ok()
             .map(|k| render_knowledge_sources(&k)),
@@ -367,6 +391,9 @@ fn ack_heading(method: Method) -> &'static str {
         Method::ProjectInit => "Project initialized",
         Method::ProjectAdd => "Project added",
         Method::ProjectRemove => "Project removed",
+        Method::OrganizationRemove => "Organization removed",
+        Method::TeamRemove => "Team removed",
+        Method::WorkspaceRemove => "Workspace removed",
         Method::ProjectGet => "Project",
         Method::DecisionMarkOpened => "Review place recorded",
         Method::SessionSteer => "Message queued",

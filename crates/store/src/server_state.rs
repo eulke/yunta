@@ -384,19 +384,20 @@ pub(crate) const APPEND_WORKSPACE_EVENT: &str =
 
 impl SqliteStore {
     pub fn workspace_head(&self, stream: &str) -> Result<Option<(i64, String)>, StoreError> {
-        Ok(self
-            .lock()?
-            .query_row(WORKSPACE_HEAD, [stream], |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })
-            .optional()?)
+        let conn = self.lock_reader()?;
+        let row = conn
+            .prepare_cached(WORKSPACE_HEAD)?
+            .query_row([stream], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?;
+        Ok(row)
     }
 
     pub fn workspace_items(&self) -> Result<Vec<String>, StoreError> {
-        let conn = self.lock()?;
-        let mut stmt = conn.prepare(WORKSPACE_ITEMS)?;
+        let conn = self.lock_reader()?;
+        let mut stmt = conn.prepare_cached(WORKSPACE_ITEMS)?;
         let rows = stmt.query_map([], |r| r.get(0))?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        let out = rows.collect::<Result<_, _>>()?;
+        Ok(out)
     }
 
     pub fn append_workspace_event(
@@ -405,10 +406,12 @@ impl SqliteStore {
         revision: i64,
         body: &str,
     ) -> Result<bool, StoreError> {
-        Ok(self.lock()?.execute(
-            APPEND_WORKSPACE_EVENT,
-            rusqlite::params![stream, revision, body],
-        )? == 1)
+        let conn = self.lock()?;
+        let inserted = conn
+            .prepare_cached(APPEND_WORKSPACE_EVENT)?
+            .execute(rusqlite::params![stream, revision, body])?
+            == 1;
+        Ok(inserted)
     }
 
     /// Runs `PRAGMA integrity_check` on the live SQLite connection.

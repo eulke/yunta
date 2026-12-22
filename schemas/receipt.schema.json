@@ -109,6 +109,15 @@
       "description": "Identifier of a configured provider.",
       "type": "string"
     },
+    "ReadMode": {
+      "description": "Home read confinement mode ordered from loosest (`Open`) to strictest (`Allowlist`).",
+      "enum": [
+        "open",
+        "private-home",
+        "allowlist"
+      ],
+      "type": "string"
+    },
     "ReceiptSession": {
       "description": "Provider and confinement summary recorded per session in a [`Receipt`].",
       "properties": {
@@ -141,10 +150,17 @@
       "type": "string"
     },
     "RunTarget": {
-      "description": "The destination selected before launch, with observed paths supplied by replay.",
+      "description": "The destination selected before launch, with observed paths supplied by replay.\nNot a delivery guarantee: `changed_paths` and `rejected_paths` record tree-audit\nobservations, while delivery is determined by `RunView.outcome` and `Receipt.delivered_commit`.",
       "properties": {
         "changed_paths": {
           "description": "Paths observed by tree audits, including edits that do not reach delivery.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "delivery_conditions": {
+          "description": "Declared delivery gates, guards, invariants, and publication targets across reachable workflows.",
           "items": {
             "type": "string"
           },
@@ -154,9 +170,48 @@
           "description": "Tasks or run-relative scopes select additional paths during execution.",
           "type": "boolean"
         },
+        "knowledge_sources": {
+          "description": "Knowledge and RAG source identifiers authorized for reachable workflows.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "project_id": {
           "description": "Registration key used for routing and authorization.",
           "type": "string"
+        },
+        "protected_paths": {
+          "description": "Repository-relative patterns protected from writes by engine, organization, or project policy.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "read_mode": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ReadMode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Host read confinement policy active for this run."
+        },
+        "read_paths": {
+          "description": "Repository file or glob paths declared as workflow read context.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "rejected_paths": {
+          "description": "Observed paths rejected as out of scope or protected during execution.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "repository": {
           "description": "Display name only. Local repositories have no public remote name.",
@@ -314,7 +369,8 @@
         {
           "type": "null"
         }
-      ]
+      ],
+      "description": "Destination, authorized scopes, delivery conditions, and audited observations frozen for replay.\nSeparate from `delivered_commit`, which certifies the delivered commit."
     },
     "through": {
       "$ref": "#/$defs/Seq"

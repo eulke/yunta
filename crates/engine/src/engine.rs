@@ -627,6 +627,48 @@ pub struct ResolvedIngestionRoute {
 /// Resolved per-stage input maps produced when an initiative stage unlocks downstream stages.
 pub type StageInputMap = BTreeMap<String, BTreeMap<String, String>>;
 
+/// Terminal outcome and metadata recorded when completing one initiative stage.
+#[derive(Debug, Clone)]
+pub struct StageCompletion {
+    pub status: yunta_domain::initiative::InitiativeStageStatus,
+    pub expected_attempt: Option<u32>,
+    pub pr_url: Option<String>,
+    pub head_sha: Option<String>,
+    pub merge_sha: Option<String>,
+    pub outputs: BTreeMap<String, String>,
+    pub operation_status: Option<yunta_domain::workspaces::WorkStatus>,
+    pub failure_reason: Option<String>,
+}
+
+impl StageCompletion {
+    /// Creates a stage completion payload with `status` and empty optional metadata.
+    #[must_use]
+    pub fn new(status: yunta_domain::initiative::InitiativeStageStatus) -> Self {
+        Self {
+            status,
+            expected_attempt: None,
+            pr_url: None,
+            head_sha: None,
+            merge_sha: None,
+            outputs: BTreeMap::new(),
+            operation_status: None,
+            failure_reason: None,
+        }
+    }
+}
+
+/// Declared published-operation contract and supplied inputs validated against an owner workflow.
+#[derive(Debug, Clone, Copy)]
+pub struct OperationContractCheck<'a> {
+    pub operation_name: &'a str,
+    pub workflow: &'a str,
+    pub allowed_inputs: &'a [String],
+    pub declared_outputs: &'a [String],
+    pub supplied: &'a BTreeMap<String, String>,
+    pub check_literal_values: bool,
+    pub allow_person: bool,
+}
+
 /// Maximum blob size accepted for engine-stored documents and notes (4 MiB).
 const DEFAULT_MAX_OBJECT_BYTES: u64 = MAX_STORED_OUTPUT_BYTES;
 
@@ -6347,7 +6389,12 @@ impl Engine {
                         reachable_wfs.push(cur);
                     }
                 }
-                let project = req.project.as_deref().unwrap_or("default");
+                let project = req
+                    .project
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("default");
                 let level = self.launch_adoption_level(
                     project,
                     &req.workflow,
@@ -16191,6 +16238,15 @@ impl Engine {
             if !projects.is_empty() {
                 let by_id: BTreeMap<String, String> = projects.into_iter().collect();
                 for stage in &spec.stages {
+                    if stage.operation.is_some() {
+                        if stage.project_id != "default" && !by_id.contains_key(&stage.project_id) {
+                            errors.push(format!(
+                                "stage `{}` targets unregistered project `{}`",
+                                stage.id, stage.project_id
+                            ));
+                        }
+                        continue;
+                    }
                     if stage.project_id == "default" {
                         if let Err(err) =
                             self.workflows
@@ -16275,9 +16331,27 @@ impl Engine {
             .get_initiative(id)
             .map_err(store_err)?
             .ok_or_else(|| ProtocolError::not_found("initiative", id))?;
-        if let Some(rt) = view.stages.iter_mut().find(|s| s.id == stage_id) {
-            rt.run_id = Some(run_id.to_string());
+        let Some(rt) = view.stages.iter_mut().find(|s| s.id == stage_id) else {
+            return Err(ProtocolError::not_found("initiative_stage", stage_id));
+        };
+        if rt.run_id.as_deref() == Some(run_id) {
+            return Ok(view);
         }
+        if rt.status != yunta_domain::initiative::InitiativeStageStatus::Running {
+            return Err(ProtocolError::conflict(
+                "initiative_stage_state",
+                serde_json::json!({ "stage_id": stage_id, "status": rt.status }),
+                format!("stage `{stage_id}` is no longer running"),
+            ));
+        }
+        if let Some(existing) = rt.run_id.as_deref() {
+            return Err(ProtocolError::conflict(
+                "initiative_stage_run",
+                serde_json::json!({ "stage_id": stage_id, "existing_run_id": existing }),
+                format!("stage `{stage_id}` is already linked to run `{existing}`"),
+            ));
+        }
+        rt.run_id = Some(run_id.to_string());
         view.updated_at_ms = now_ms;
         store.upsert_initiative(&spec, &view).map_err(store_err)?;
         store
@@ -16287,6 +16361,91 @@ impl Engine {
                 &format!("stage `{stage_id}` spawned child run `{run_id}`"),
             )
             .map_err(store_err)?;
+        Ok(view)
+    }
+
+    /// Associates a safe published-operation work item with an initiative stage without
+    /// storing any owner repository, workflow, or private run identifier.
+    pub fn initiative_set_stage_operation(
+        &self,
+        id: &str,
+        stage_id: &str,
+        work_item_id: &str,
+        operation_status: yunta_domain::workspaces::WorkStatus,
+    ) -> Result<yunta_domain::initiative::InitiativeView, ProtocolError> {
+        let now_ms = (self.clock)().as_millis();
+        let store = &*self.store;
+        let (spec, mut view) = store
+            .get_initiative(id)
+            .map_err(store_err)?
+            .ok_or_else(|| ProtocolError::not_found("initiative", id))?;
+        let Some(rt) = view.stages.iter_mut().find(|s| s.id == stage_id) else {
+            return Err(ProtocolError::not_found("initiative_stage", stage_id));
+        };
+        if rt.work_item_id.as_deref() == Some(work_item_id)
+            && rt.operation_status == Some(operation_status)
+            && rt.run_id.is_none()
+        {
+            return Ok(view);
+        }
+        if rt.status != yunta_domain::initiative::InitiativeStageStatus::Running {
+            return Err(ProtocolError::conflict(
+                "initiative_stage_state",
+                serde_json::json!({ "stage_id": stage_id, "status": rt.status }),
+                format!("stage `{stage_id}` is no longer running"),
+            ));
+        }
+        if let Some(existing) = rt.work_item_id.as_deref() {
+            if existing != work_item_id {
+                return Err(ProtocolError::conflict(
+                    "initiative_stage_operation",
+                    serde_json::json!({ "stage_id": stage_id, "existing_work_item_id": existing }),
+                    format!("stage `{stage_id}` is already linked to work item `{existing}`"),
+                ));
+            }
+        }
+        rt.run_id = None;
+        rt.work_item_id = Some(work_item_id.to_string());
+        rt.operation_status = Some(operation_status);
+        view.updated_at_ms = now_ms;
+        store.upsert_initiative(&spec, &view).map_err(store_err)?;
+        store
+            .append_initiative_event(
+                id,
+                now_ms,
+                &format!("stage `{stage_id}` linked operation work item `{work_item_id}`"),
+            )
+            .map_err(store_err)?;
+        Ok(view)
+    }
+
+    /// Updates the safe operation lifecycle status of a running operation stage when changed.
+    pub fn initiative_update_stage_operation_status(
+        &self,
+        id: &str,
+        stage_id: &str,
+        operation_status: yunta_domain::workspaces::WorkStatus,
+    ) -> Result<yunta_domain::initiative::InitiativeView, ProtocolError> {
+        let now_ms = (self.clock)().as_millis();
+        let store = &*self.store;
+        let (spec, mut view) = store
+            .get_initiative(id)
+            .map_err(store_err)?
+            .ok_or_else(|| ProtocolError::not_found("initiative", id))?;
+        let mut changed = false;
+        if let Some(rt) = view.stages.iter_mut().find(|s| s.id == stage_id) {
+            if rt.status == yunta_domain::initiative::InitiativeStageStatus::Running
+                && rt.operation_status != Some(operation_status)
+            {
+                rt.operation_status = Some(operation_status);
+                changed = true;
+            }
+        }
+        if !changed {
+            return Ok(view);
+        }
+        view.updated_at_ms = now_ms;
+        store.upsert_initiative(&spec, &view).map_err(store_err)?;
         Ok(view)
     }
 
@@ -16314,6 +16473,11 @@ impl Engine {
             .append_initiative_event(id, now_ms, "initiative started")
             .map_err(store_err)?;
         Ok(view)
+    }
+
+    /// Returns the engine clock timestamp in epoch milliseconds for initiative and work records.
+    pub fn initiative_now_ms(&self) -> i64 {
+        (self.clock)().as_millis()
     }
 
     /// Loads one initiative view.
@@ -16358,7 +16522,7 @@ impl Engine {
         Ok(view)
     }
 
-    /// Resumes a paused initiative.
+    /// Resumes a paused initiative or retries failed stages without duplicating completed stages.
     pub fn initiative_resume(
         &self,
         id: &str,
@@ -16369,7 +16533,46 @@ impl Engine {
             .get_initiative(id)
             .map_err(store_err)?
             .ok_or_else(|| ProtocolError::not_found("initiative", id))?;
-        view.state = yunta_domain::initiative::InitiativeState::Running;
+        match view.state {
+            yunta_domain::initiative::InitiativeState::Completed
+            | yunta_domain::initiative::InitiativeState::Aborted => {
+                return Err(ProtocolError::invalid(
+                    "initiative_not_resumable",
+                    "completed or aborted initiatives cannot be resumed",
+                ));
+            }
+            yunta_domain::initiative::InitiativeState::Failed => {
+                for rt in &mut view.stages {
+                    if rt.status == yunta_domain::initiative::InitiativeStageStatus::Failed {
+                        rt.status = yunta_domain::initiative::InitiativeStageStatus::Pending;
+                        rt.attempt = rt.attempt.saturating_add(1);
+                        rt.run_id = None;
+                        rt.work_item_id = None;
+                        rt.operation_status = None;
+                        rt.failure_reason = None;
+                        rt.outputs.clear();
+                    }
+                }
+                view.state = yunta_domain::initiative::InitiativeState::Running;
+                let ready = yunta_domain::initiative::ready_stage_ids(&spec, &view);
+                for stage_id in ready {
+                    if let Some(rt) = view.stages.iter_mut().find(|s| s.id == stage_id) {
+                        rt.status = yunta_domain::initiative::InitiativeStageStatus::Running;
+                    }
+                }
+            }
+            yunta_domain::initiative::InitiativeState::Paused
+            | yunta_domain::initiative::InitiativeState::Defined => {
+                view.state = yunta_domain::initiative::InitiativeState::Running;
+                let ready = yunta_domain::initiative::ready_stage_ids(&spec, &view);
+                for stage_id in ready {
+                    if let Some(rt) = view.stages.iter_mut().find(|s| s.id == stage_id) {
+                        rt.status = yunta_domain::initiative::InitiativeStageStatus::Running;
+                    }
+                }
+            }
+            yunta_domain::initiative::InitiativeState::Running => return Ok(view),
+        }
         view.updated_at_ms = now_ms;
         store.upsert_initiative(&spec, &view).map_err(store_err)?;
         store
@@ -16419,41 +16622,117 @@ impl Engine {
         head_sha: Option<String>,
         merge_sha: Option<String>,
     ) -> Result<(yunta_domain::initiative::InitiativeView, StageInputMap), ProtocolError> {
+        self.initiative_complete_stage_detailed(
+            id,
+            stage_id,
+            StageCompletion {
+                status,
+                expected_attempt: None,
+                pr_url,
+                head_sha,
+                merge_sha,
+                outputs: BTreeMap::new(),
+                operation_status: None,
+                failure_reason: None,
+            },
+        )
+    }
+
+    /// Records stage completion including safe declared outputs, operation status, and failure
+    /// detail, propagating skips and unlocking ready downstream stages.
+    pub fn initiative_complete_stage_detailed(
+        &self,
+        id: &str,
+        stage_id: &str,
+        completion: StageCompletion,
+    ) -> Result<(yunta_domain::initiative::InitiativeView, StageInputMap), ProtocolError> {
         let now_ms = (self.clock)().as_millis();
         let store = &*self.store;
         let (spec, mut view) = store
             .get_initiative(id)
             .map_err(store_err)?
             .ok_or_else(|| ProtocolError::not_found("initiative", id))?;
-        if let Some(rt) = view.stages.iter_mut().find(|s| s.id == stage_id) {
-            rt.status = status;
-            rt.pr_url = pr_url;
-            rt.head_sha = head_sha;
-            rt.merge_sha = merge_sha;
+        let StageCompletion {
+            status,
+            expected_attempt,
+            pr_url,
+            head_sha,
+            merge_sha,
+            outputs,
+            operation_status,
+            failure_reason,
+        } = completion;
+        let Some(rt) = view.stages.iter_mut().find(|s| s.id == stage_id) else {
+            return Err(ProtocolError::not_found("initiative_stage", stage_id));
+        };
+        if let Some(expected) = expected_attempt {
+            if rt.attempt != expected {
+                return Err(ProtocolError::conflict(
+                    "initiative_stage_attempt",
+                    serde_json::json!({
+                        "stage_id": stage_id,
+                        "expected_attempt": expected,
+                        "current_attempt": rt.attempt,
+                    }),
+                    format!(
+                        "stage `{stage_id}` is on attempt {}, not attempt {expected}",
+                        rt.attempt
+                    ),
+                ));
+            }
         }
-        yunta_domain::initiative::propagate_no_changes_and_skips(&spec, &mut view);
-        let ready = yunta_domain::initiative::ready_stage_ids(&spec, &view);
+        if rt.status != yunta_domain::initiative::InitiativeStageStatus::Running {
+            if rt.status == status {
+                return Ok((view, BTreeMap::new()));
+            }
+            return Err(ProtocolError::conflict(
+                "initiative_stage_state",
+                serde_json::json!({ "stage_id": stage_id, "status": rt.status }),
+                format!("stage `{stage_id}` is no longer running"),
+            ));
+        }
+        rt.status = status;
+        rt.pr_url = pr_url;
+        rt.head_sha = head_sha;
+        rt.merge_sha = merge_sha;
+        rt.outputs = outputs;
+        if let Some(op_status) = operation_status {
+            rt.operation_status = Some(op_status);
+        }
+        rt.failure_reason = failure_reason;
         let mut rendered_inputs = BTreeMap::new();
-        for next_id in &ready {
-            if let Some(stage_spec) = spec.stages.iter().find(|s| s.id == *next_id) {
-                let inputs = yunta_domain::initiative::render_stage_inputs(stage_spec, &view)
-                    .map_err(|e| ProtocolError::invalid("initiative_inputs", e))?;
-                rendered_inputs.insert(next_id.clone(), inputs);
+        if status == yunta_domain::initiative::InitiativeStageStatus::Failed {
+            let any_running = view
+                .stages
+                .iter()
+                .any(|s| s.status == yunta_domain::initiative::InitiativeStageStatus::Running);
+            if !any_running {
+                view.state = yunta_domain::initiative::InitiativeState::Failed;
             }
-            if let Some(rt) = view.stages.iter_mut().find(|s| s.id == *next_id) {
-                rt.status = yunta_domain::initiative::InitiativeStageStatus::Running;
+        } else {
+            yunta_domain::initiative::propagate_no_changes_and_skips(&spec, &mut view);
+            let ready = yunta_domain::initiative::ready_stage_ids(&spec, &view);
+            for next_id in &ready {
+                if let Some(stage_spec) = spec.stages.iter().find(|s| s.id == *next_id) {
+                    let inputs = yunta_domain::initiative::render_stage_inputs(stage_spec, &view)
+                        .map_err(|e| ProtocolError::invalid("initiative_inputs", e))?;
+                    rendered_inputs.insert(next_id.clone(), inputs);
+                }
+                if let Some(rt) = view.stages.iter_mut().find(|s| s.id == *next_id) {
+                    rt.status = yunta_domain::initiative::InitiativeStageStatus::Running;
+                }
             }
-        }
-        let all_terminal = view.stages.iter().all(|s| {
-            matches!(
-                s.status,
-                yunta_domain::initiative::InitiativeStageStatus::Succeeded
-                    | yunta_domain::initiative::InitiativeStageStatus::NoChanges
-                    | yunta_domain::initiative::InitiativeStageStatus::Skipped
-            )
-        });
-        if all_terminal {
-            view.state = yunta_domain::initiative::InitiativeState::Completed;
+            let all_terminal = view.stages.iter().all(|s| {
+                matches!(
+                    s.status,
+                    yunta_domain::initiative::InitiativeStageStatus::Succeeded
+                        | yunta_domain::initiative::InitiativeStageStatus::NoChanges
+                        | yunta_domain::initiative::InitiativeStageStatus::Skipped
+                )
+            });
+            if all_terminal {
+                view.state = yunta_domain::initiative::InitiativeState::Completed;
+            }
         }
         view.updated_at_ms = now_ms;
         store.upsert_initiative(&spec, &view).map_err(store_err)?;
@@ -16461,6 +16740,316 @@ impl Engine {
             .append_initiative_event(id, now_ms, &format!("stage `{stage_id}` finished"))
             .map_err(store_err)?;
         Ok((view, rendered_inputs))
+    }
+
+    /// Validates a published operation's input/output contract against the owner workflow without
+    /// leaking private workflow structure in returned messages.
+    pub fn validate_operation_contract(
+        &self,
+        check: OperationContractCheck<'_>,
+    ) -> Result<BTreeMap<String, String>, String> {
+        let OperationContractCheck {
+            operation_name,
+            workflow,
+            allowed_inputs,
+            declared_outputs,
+            supplied,
+            check_literal_values,
+            allow_person,
+        } = check;
+        let (_, wf, wf_path) = self
+            .workflows
+            .get_with_path_scoped(workflow, None, allow_person)
+            .map_err(|_| {
+                format!("published operation `{operation_name}` is currently unavailable")
+            })?;
+        let cfg = self.load_config();
+        let check_ctx = self.workflows.build_check_context_for_workflow(
+            &wf,
+            Some(workflow),
+            Some(&wf_path),
+            CheckProfile::Standard,
+            allow_person,
+            cfg.limits.call_depth,
+        );
+        let checked = yunta_domain::check::check_workflow(wf, &cfg, &check_ctx).map_err(|_| {
+            format!("published operation `{operation_name}` is currently unavailable")
+        })?;
+        for out_key in declared_outputs {
+            let out_id = OutputName::parse(out_key).map_err(|_| {
+                format!(
+                    "published operation `{operation_name}` declares invalid output `{out_key}`"
+                )
+            })?;
+            let Some((_, target_ref)) = checked.workflow.outputs.get(&out_id) else {
+                return Err(format!(
+                    "published operation `{operation_name}` output `{out_key}` is unavailable"
+                ));
+            };
+            if !Self::workflow_output_is_safe_scalar(&checked, target_ref) {
+                return Err(format!(
+                    "published operation `{operation_name}` output `{out_key}` is not a safe scalar output"
+                ));
+            }
+        }
+        for in_key in allowed_inputs {
+            if in_key == "request" {
+                continue;
+            }
+            let in_id = yunta_domain::id::InputName::parse(in_key).map_err(|_| {
+                format!("published operation `{operation_name}` declares invalid input `{in_key}`")
+            })?;
+            let Some(decl) = checked.workflow.inputs.get(&in_id) else {
+                return Err(format!(
+                    "published operation `{operation_name}` input `{in_key}` is unavailable"
+                ));
+            };
+            if matches!(decl.kind, yunta_domain::workflow::InputType::Document(_)) {
+                return Err(format!(
+                    "published operation `{operation_name}` input `{in_key}` is not a scalar input"
+                ));
+            }
+        }
+        for key in supplied.keys() {
+            if key != "request" && !allowed_inputs.iter().any(|allowed| allowed == key) {
+                return Err(format!(
+                    "input `{key}` is not allowed by published operation `{operation_name}`"
+                ));
+            }
+        }
+        let mut sanitized = BTreeMap::new();
+        for in_key in allowed_inputs {
+            let Some(raw) = supplied.get(in_key) else {
+                return Err(format!(
+                    "missing required input `{in_key}` for published operation `{operation_name}`"
+                ));
+            };
+            if raw.trim().is_empty() {
+                return Err(format!(
+                    "input `{in_key}` for published operation `{operation_name}` must not be empty"
+                ));
+            }
+            let is_template = raw.contains("${stages.");
+            if check_literal_values && !is_template && in_key != "request" {
+                if let Ok(in_id) = yunta_domain::id::InputName::parse(in_key) {
+                    if let Some(decl) = checked.workflow.inputs.get(&in_id) {
+                        Self::check_scalar_input_value(operation_name, in_key, decl, raw)?;
+                    }
+                }
+            }
+            sanitized.insert(in_key.clone(), raw.clone());
+        }
+        Ok(sanitized)
+    }
+
+    fn workflow_output_is_safe_scalar(
+        checked: &yunta_domain::check::CheckedWorkflow,
+        target_ref: &str,
+    ) -> bool {
+        let trimmed = target_ref.trim().trim_end_matches('?');
+        let is_plain_ref = trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
+        if is_plain_ref {
+            if let Some(rest) = trimmed.strip_prefix("nodes.") {
+                return rest.split_once('.').is_some_and(|(nid_s, out_s)| {
+                    NodeId::parse(nid_s)
+                        .ok()
+                        .zip(OutputName::parse(out_s).ok())
+                        .and_then(|(nid, on)| checked.declared_outputs_for(&nid).get(&on).copied())
+                        .is_some_and(|ty| {
+                            matches!(
+                                ty,
+                                yunta_domain::workflow::OutputType::Text
+                                    | yunta_domain::workflow::OutputType::Bool
+                                    | yunta_domain::workflow::OutputType::Int
+                            )
+                        })
+                });
+            }
+            if let Some(in_s) = trimmed.strip_prefix("inputs.") {
+                return yunta_domain::id::InputName::parse(in_s)
+                    .ok()
+                    .and_then(|in_id| checked.workflow.inputs.get(&in_id))
+                    .is_some_and(|decl| {
+                        !matches!(decl.kind, yunta_domain::workflow::InputType::Document(_))
+                    });
+            }
+            if trimmed.starts_with("gates.") {
+                return true;
+            }
+        }
+        true
+    }
+
+    fn check_scalar_input_value(
+        operation_name: &str,
+        key: &str,
+        decl: &yunta_domain::workflow::WorkflowInput,
+        raw: &str,
+    ) -> Result<(), String> {
+        let valid = match decl.kind {
+            yunta_domain::workflow::InputType::Text => true,
+            yunta_domain::workflow::InputType::Bool => matches!(raw, "true" | "false"),
+            yunta_domain::workflow::InputType::Int => raw.parse::<i64>().is_ok(),
+            yunta_domain::workflow::InputType::Enum => decl.values.iter().any(|v| v == raw),
+            yunta_domain::workflow::InputType::Document(_) => false,
+        };
+        if !valid {
+            return Err(format!(
+                "input `{key}` does not satisfy published operation `{operation_name}` contract"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Evaluates ONLY the declared safe scalar workflow outputs for a finished run so published
+    /// operations never leak private artifacts, file paths, or undeclared workflow outputs.
+    pub fn evaluate_declared_outputs(
+        &self,
+        run_id: &RunId,
+        allowed_outputs: &[String],
+        allow_person: bool,
+    ) -> Result<BTreeMap<String, String>, ProtocolError> {
+        /// Maximum UTF-8 byte length of one scalar output exported across workspace boundaries.
+        const MAX_OPERATION_OUTPUT_BYTES: usize = 4096;
+
+        let events = self.events_for_run(run_id)?;
+        let mut state = yunta_domain::fold::RunState::default();
+        for ev in &events {
+            state = yunta_domain::fold::fold(state, ev);
+        }
+        if state.status != yunta_domain::event::RunStatus::Finished {
+            return Err(ProtocolError::invalid(
+                "operation_incomplete",
+                "published operation run has not finished",
+            ));
+        }
+        if allowed_outputs.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let wf_name = state
+            .workflow
+            .as_ref()
+            .map(yunta_domain::id::WorkflowName::as_str)
+            .ok_or_else(|| {
+                ProtocolError::invalid("operation_outputs", "missing workflow on finished run")
+            })?;
+        let (_, wf, wf_path) = self
+            .workflows
+            .get_with_path_scoped(wf_name, None, allow_person)?;
+        let cfg = self.load_config();
+        let check_ctx = self.workflows.build_check_context_for_workflow(
+            &wf,
+            Some(wf_name),
+            Some(&wf_path),
+            CheckProfile::Standard,
+            allow_person,
+            cfg.limits.call_depth,
+        );
+        let checked = yunta_domain::check::check_workflow(wf, &cfg, &check_ctx).map_err(|_| {
+            ProtocolError::invalid("operation_outputs", "invalid operation workflow")
+        })?;
+        let env = yunta_domain::scheduler::value_env_from_state(&state, &checked);
+        let active_nodes = yunta_domain::scheduler::active_walk_nodes(&state, &checked);
+        let mut exported = BTreeMap::new();
+        for key in allowed_outputs {
+            let out_id = OutputName::parse(key).map_err(|_| {
+                ProtocolError::invalid("operation_outputs", "invalid declared output name")
+            })?;
+            let (_, target_ref) = checked.workflow.outputs.get(&out_id).ok_or_else(|| {
+                ProtocolError::invalid("operation_outputs", "declared output missing from workflow")
+            })?;
+            if !Self::workflow_output_is_safe_scalar(&checked, target_ref) {
+                return Err(ProtocolError::invalid(
+                    "operation_outputs",
+                    "declared output is not a safe scalar",
+                ));
+            }
+            let trimmed = target_ref.trim().trim_end_matches('?');
+            let is_plain_ref = trimmed
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
+            let scalar = if is_plain_ref && trimmed.starts_with("nodes.") {
+                trimmed
+                    .strip_prefix("nodes.")
+                    .and_then(|rest| rest.split_once('.'))
+                    .and_then(|(nid_s, out_s)| {
+                        let nid = NodeId::parse(nid_s).ok()?;
+                        let on = OutputName::parse(out_s).ok()?;
+                        if !active_nodes.contains(&nid) {
+                            return None;
+                        }
+                        let ns = state.nodes.get(&NodePath::from_node(&nid))?;
+                        Self::json_scalar_to_string(ns.outputs.get(&on)?)
+                    })
+            } else if is_plain_ref && trimmed.starts_with("inputs.") {
+                trimmed.strip_prefix("inputs.").and_then(|in_s| {
+                    let in_id = yunta_domain::id::InputName::parse(in_s).ok()?;
+                    state
+                        .inputs
+                        .get(in_s)
+                        .or_else(|| {
+                            checked
+                                .workflow
+                                .inputs
+                                .get(&in_id)
+                                .and_then(|d| d.default.as_ref())
+                        })
+                        .cloned()
+                })
+            } else if is_plain_ref && trimmed.starts_with("gates.") {
+                trimmed.strip_prefix("gates.").and_then(|gate_s| {
+                    let gid = yunta_domain::id::GateId::parse(gate_s).ok()?;
+                    state
+                        .gates
+                        .get(&gid)
+                        .or_else(|| state.given_gates.get(&gid))
+                        .map(|opt| opt.as_str().to_string())
+                })
+            } else if let Some(ev) = env.values.get(trimmed) {
+                Self::expr_scalar_to_string(ev)
+            } else if let Ok(parsed) = yunta_domain::expr::parse_expr(trimmed) {
+                yunta_domain::expr::eval_expr(&parsed, &env)
+                    .ok()
+                    .flatten()
+                    .and_then(|ev| Self::expr_scalar_to_string(&ev))
+            } else {
+                None
+            };
+            let value = scalar.ok_or_else(|| {
+                ProtocolError::invalid(
+                    "operation_outputs",
+                    format!("published operation did not produce declared output `{key}`"),
+                )
+            })?;
+            if value.len() > MAX_OPERATION_OUTPUT_BYTES {
+                return Err(ProtocolError::invalid(
+                    "operation_outputs",
+                    format!("declared output `{key}` exceeds size limit"),
+                ));
+            }
+            exported.insert(key.clone(), value);
+        }
+        Ok(exported)
+    }
+
+    fn json_scalar_to_string(val: &serde_json::Value) -> Option<String> {
+        match val {
+            serde_json::Value::String(s) => Some(s.clone()),
+            serde_json::Value::Bool(b) => Some(b.to_string()),
+            serde_json::Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        }
+    }
+
+    fn expr_scalar_to_string(val: &yunta_domain::expr::ExprValue) -> Option<String> {
+        match val {
+            yunta_domain::expr::ExprValue::Text(s) => Some(s.clone()),
+            yunta_domain::expr::ExprValue::Bool(b) => Some(b.to_string()),
+            yunta_domain::expr::ExprValue::Int(i) => Some(i.to_string()),
+            _ => None,
+        }
     }
 
     /// Records `deployment.status` (`deployer` token), correlates with `tracked_prs`,
@@ -19417,7 +20006,303 @@ nodes:
         assert!(local.repository.is_none());
         assert!(!serde_json::to_string(&local).unwrap().contains("/Users/"));
         assert_ne!(local.repository_id, target.repository_id);
-        assert_eq!(engine.get_run(&run.id).unwrap().target, Some(target));
+        assert_eq!(
+            engine.get_run(&run.id).unwrap().target,
+            Some(target.clone())
+        );
+
+        git.run(root, &["remote", "remove", "origin"]).unwrap();
+        let removed = engine.preflight(&request).unwrap().target.unwrap();
+        assert!(removed.repository.is_none());
+        assert_eq!(removed.repository_id, local.repository_id);
+        assert_eq!(
+            engine.get_run(&run.id).unwrap().target,
+            Some(target.clone())
+        );
+
+        // Exercise live `.git/remotes/<name>` edits and deletion when the local Git binary supports it.
+        let remotes_dir = root.join(".git/remotes");
+        std::fs::create_dir_all(&remotes_dir).unwrap();
+        let remote_file = remotes_dir.join("origin");
+        std::fs::write(&remote_file, "URL: https://example.test/acme/before.git\n").unwrap();
+        if git
+            .run(root, &["remote", "get-url", "--", "origin"])
+            .is_ok_and(|out| out.stdout.trim() == "https://example.test/acme/before.git")
+        {
+            let before = engine.preflight(&request).unwrap().target.unwrap();
+            assert_eq!(before.repository.as_deref(), Some("acme/before"));
+            assert_ne!(before.repository_id, local.repository_id);
+            let before_run = engine
+                .start_run(&request, Actor::person("alice", Surface::Cli))
+                .await
+                .unwrap();
+            assert_eq!(before_run.target.as_ref(), Some(&before));
+
+            std::fs::write(&remote_file, "URL: https://example.test/acme/after.git\n").unwrap();
+            let after = engine.preflight(&request).unwrap().target.unwrap();
+            assert_eq!(after.repository.as_deref(), Some("acme/after"));
+            assert_ne!(after.repository_id, before.repository_id);
+            assert_eq!(
+                engine.get_run(&before_run.id).unwrap().target,
+                Some(before.clone())
+            );
+
+            std::fs::remove_file(&remote_file).unwrap();
+            let deleted = engine.preflight(&request).unwrap().target.unwrap();
+            assert!(deleted.repository.is_none());
+            assert_eq!(deleted.repository_id, local.repository_id);
+            assert_eq!(engine.get_run(&before_run.id).unwrap().target, Some(before));
+            assert_eq!(engine.get_run(&run.id).unwrap().target, Some(target));
+        }
+    }
+
+    /// Project aliases keep separate spend attribution while sharing one stable repository
+    /// identity, and preflight/replay/receipt preserve read context, protected scope, and
+    /// delivery conditions even after remote or alias changes.
+    /// Reached by: `crates/engine/src/target.rs`, `crates/engine/src/projection.rs`, `crates/domain/src/fold.rs`
+    #[tokio::test]
+    async fn run_target_captures_read_context_protected_scope_delivery_conditions_and_alias_stability(
+    ) {
+        let (_temp, engine, _) = open_test_engine();
+        let git = engine.workspace().git();
+        let root = engine.project_root();
+        git.run(
+            root,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://alice:secret-tok@example.test/acme/ledger.git?sig=hidden",
+            ],
+        )
+        .unwrap();
+        std::fs::write(
+            root.join(".yunta/config.yaml"),
+            r#"version: 1
+commands:
+  check:
+    cmd: "true"
+guards: [check]
+judges: ["tests/judges/**"]
+permissions:
+  read:
+    mode: allowlist
+  paths:
+    deny: ["secrets/**"]
+"#,
+        )
+        .unwrap();
+        engine
+            .workflows()
+            .save(
+                "release",
+                &WorkflowPlace::Project,
+                r#"version: 1
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  verify:
+    kind: command
+    invariant: true
+    run: check
+  review:
+    kind: gate
+    ask: always
+    options: [{ id: ok, label: Approve }]
+  edit:
+    kind: command
+    after: [review]
+    permissions: edit
+    scope: ["src/**"]
+    context:
+      - { file: "docs/arch.md", optional: true }
+      - { files: "specs/*.md", optional: true }
+    script: "true"
+  pr:
+    kind: pull_request
+    after: [edit]
+    draft: true
+    base: main
+"#,
+                &ExpectedRevision::Absent,
+            )
+            .unwrap();
+
+        let payments_req = RunRequest {
+            project: Some("payments".into()),
+            workflow: "release".into(),
+            workspace: Some("finance".into()),
+            work_item: Some("FIN-7".into()),
+            ..Default::default()
+        };
+        let preflight_target = engine.preflight(&payments_req).unwrap().target.unwrap();
+        assert_eq!(preflight_target.project_id, "payments");
+        assert_eq!(preflight_target.repository.as_deref(), Some("acme/ledger"));
+        assert_eq!(
+            preflight_target.read_mode,
+            Some(yunta_domain::config::ReadMode::Allowlist)
+        );
+        assert_eq!(preflight_target.read_paths, ["docs/arch.md", "specs/*.md"]);
+        assert_eq!(preflight_target.writable_paths, ["src/**"]);
+        assert!(!preflight_target.dynamic_scope);
+        for expected in [
+            ".git",
+            ".yunta",
+            "AGENTS.md",
+            "CLAUDE.md",
+            "secrets/**",
+            "tests/judges/**",
+        ] {
+            assert!(
+                preflight_target
+                    .protected_paths
+                    .iter()
+                    .any(|p| p == expected),
+                "missing protected pattern `{expected}` in {:?}",
+                preflight_target.protected_paths
+            );
+        }
+        assert_eq!(
+            preflight_target.delivery_conditions,
+            [
+                "guard:check",
+                "invariant:verify",
+                "gate:review (always)",
+                "pull_request (draft -> main)",
+            ]
+        );
+
+        let actor = Actor::person("alice", Surface::Cli);
+        let payments_run = engine
+            .start_run_for_project(&payments_req, Some("payments"), actor.clone())
+            .await
+            .unwrap();
+        assert_eq!(payments_run.target.as_ref(), Some(&preflight_target));
+        let payments_events = engine.events_for_run(&payments_run.id).unwrap();
+        let payments_json = serde_json::to_string(&payments_events).unwrap();
+        assert!(!payments_json.contains("secret-tok") && !payments_json.contains("sig=hidden"));
+        let EventBody::RunCreated {
+            project: payments_repo_id,
+            spend_project: payments_spend,
+            ..
+        } = &payments_events[0].body
+        else {
+            panic!("expected RunCreated");
+        };
+        assert_eq!(payments_repo_id, &preflight_target.repository_id);
+        assert_eq!(payments_spend.as_deref(), Some("payments"));
+
+        // Switching remote protocol and project alias keeps the same repository_id while
+        // separating project_id and spend_project.
+        git.run(
+            root,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "git@example.test:acme/ledger.git",
+            ],
+        )
+        .unwrap();
+        let billing_req = RunRequest {
+            project: Some("billing".into()),
+            workflow: "release".into(),
+            workspace: Some("finance".into()),
+            work_item: Some("FIN-8".into()),
+            ..Default::default()
+        };
+        let billing_run = engine
+            .start_run_for_project(&billing_req, Some("billing"), actor)
+            .await
+            .unwrap();
+        let billing_target = billing_run.target.as_ref().unwrap();
+        assert_eq!(billing_target.project_id, "billing");
+        assert_eq!(billing_target.repository_id, preflight_target.repository_id);
+        assert_eq!(billing_target.repository.as_deref(), Some("acme/ledger"));
+        let billing_events = engine.events_for_run(&billing_run.id).unwrap();
+        let EventBody::RunCreated {
+            spend_project: billing_spend,
+            ..
+        } = &billing_events[0].body
+        else {
+            panic!("expected RunCreated");
+        };
+        assert_eq!(billing_spend.as_deref(), Some("billing"));
+
+        git.run(
+            root,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "https://example.test/acme/other.git",
+            ],
+        )
+        .unwrap();
+        let moved = engine.preflight(&billing_req).unwrap().target.unwrap();
+        assert_eq!(moved.repository.as_deref(), Some("acme/other"));
+        assert_ne!(moved.repository_id, preflight_target.repository_id);
+        assert_eq!(
+            engine.get_run(&payments_run.id).unwrap().target.as_ref(),
+            Some(&preflight_target)
+        );
+    }
+
+    /// A rejected write against a protected path records observed and rejected paths without
+    /// delivering any commit, keeping attempted edits distinct from delivered changes.
+    /// Reached by: `crates/domain/src/fold.rs`, `crates/engine/src/target.rs`, `crates/engine/src/projection.rs`
+    #[tokio::test]
+    async fn protected_scope_rejection_distinguishes_observed_attempts_from_delivered_changes() {
+        let (_temp, engine, _) = open_test_engine();
+        let root = engine.project_root();
+        std::fs::write(
+            root.join(".yunta/config.yaml"),
+            r#"version: 1
+permissions:
+  paths:
+    deny: ["secrets/**"]
+"#,
+        )
+        .unwrap();
+        engine
+            .workflows()
+            .save(
+                "touch-protected",
+                &WorkflowPlace::Project,
+                r#"version: 1
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  edit:
+    kind: command
+    permissions: edit
+    scope: ["**"]
+    script: "mkdir -p secrets && echo leaked > secrets/prod.env"
+"#,
+                &ExpectedRevision::Absent,
+            )
+            .unwrap();
+
+        let request = RunRequest {
+            workflow: "touch-protected".into(),
+            ..Default::default()
+        };
+        let run = engine
+            .start_run(&request, Actor::person("alice", Surface::Cli))
+            .await
+            .unwrap();
+        assert_ne!(
+            run.outcome,
+            Some(yunta_domain::event::RunOutcome::Delivered)
+        );
+        assert_eq!(run.head_commit, run.base_sha);
+        let target = run.target.as_ref().expect("run target");
+        assert!(target.protected_paths.iter().any(|p| p == "secrets/**"));
+        assert!(target.changed_paths.iter().any(|p| p == "secrets/prod.env"));
+        assert!(target
+            .rejected_paths
+            .iter()
+            .any(|p| p == "secrets/prod.env"));
     }
 
     async fn open_approval_case(source: &str) -> (TempDir, Engine, yunta_protocol::views::RunView) {

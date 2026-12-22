@@ -1,14 +1,54 @@
 # Set policy across projects
 
-A team wants every repository to use approved providers and protect the same checks. Put those limits in an organization policy. Project owners can narrow them. Without a policy bundle, a developer can start with [project configuration](configure.md).
+A team wants every repository to use approved providers and protect the same checks. Put those limits in an organization policy; project owners can narrow them. Solo and local developers do not need organizations, teams, or workspaces—start directly with [project configuration](configure.md).
 
 **Rollout order** · Define the limits → Sign the bundle → Verify the active policy → Check a representative workflow → Inspect the audit trail
 
+## Organizations, teams, and delegated workspace administration
+
+Organizations, teams, and workspaces are optional for solo or local use. Until the first organization or workspace is saved, the server allows access without workspace grants. One server-wide signed policy stays in effect across every organization and workspace.
+
+**Plan a brief rollout window before the first save.** Saving the first organization or workspace immediately activates workspace grant checks across the entire server, including unassigned projects. Non-admin callers lose access to projects without a workspace grant until matching workspaces are saved, and checks stay active even after all organizations, teams, and workspaces are removed:
+
+1. Confirm an unscoped server administrator token is available, check `yunta workspace enabled`, and choose a short rollout window.
+2. Prepare organization, team, and workspace JSON files beforehand so every active registered project has an owning organization, team, and workspace grants ready.
+3. Run the organization, team, and workspace save commands back to back to minimize the access gap, then verify access with a non-admin account.
+
+### Ownership and isolation
+
+- An **organization** owns a disjoint set of registered projects and lists owners (`<user>` or `group:<name>`).
+- A **team** belongs to one organization, lists `<user>` or `group:<name>` members, and owns projects exclusively within that organization. **Team ownership or membership alone grants no project access**—grant access through a [workspace](workspace-and-knowledge.md) (for example, to `team:<id>`).
+- A **workspace** binds to at most one organization, shares projects owned by that organization across sibling workspaces, grants project access to users, `group:<name>` groups, or same-organization `team:<id>` subjects, and names delegated workspace administrators.
+- The server refuses cross-organization project sharing, `team:<id>` grants, and published operation consumers, as well as organization reassignment, stale revisions, and deletions of referenced records.
+- Non-owner reads hide unrelated organizations and teams, redact owner and teammate identities, and filter projects to authorized scope. Consumer workspaces see only published operation names and declared input/output contracts—never owning workspaces, target projects, workflows, or sibling consumers.
+- Team membership updates and revocations take effect immediately across reads, runs, work requests, and live subscriptions.
+
+### Authority boundaries
+
+- **Global administrator** (`Admin` role with an unscoped token) holds implicit full project rights and controls creating or deleting organizations, assigning registered projects, teams, workspaces, and server-wide policy.
+- **Organization owner** (listed in `owners` with an unscoped token) updates an organization's name and owners and manages teams and workspaces (including published operations and [automations](bridges.md#route-work-with-workspace-automations)) inside owned organizations, but cannot create or delete organizations or change registered project assignments. Ownership alone grants no project access.
+- **Delegated workspace administrator** (listed in `administrators` with an unscoped token) updates only `members` and `channels` on that workspace. Delegation grants no project access, hides automation rules, refuses changes to all other workspace fields or deletion, and blocks granting or elevating the administrator's own access directly, through a group, or through a team.
+- Token role, project scope, and the server-wide signed policy always cap effective access; project-scoped tokens never hold administrative rights.
+
+### Manage organizations and teams from the CLI
+
+```bash
+yunta organization list
+yunta organization save --id acme --name "Acme" --owner olivia --project shop --project mobile
+yunta organization remove acme --revision 1
+
+yunta team list --organization acme
+yunta team save --id checkout --name "Checkout" --organization acme --member alice --member group:web --project shop
+yunta team remove checkout --revision 2
+```
+
+Both `yunta organization save` and `yunta team save` also accept `--file <path.json>` with the corresponding resource object.
+
 ## Grant project access
 
-Create a [workspace](workspace-and-knowledge.md) to grant a person or an identity provider group access to a project. A person's strongest matching grant applies within that workspace. The token role and project scope still restrict each action. An unscoped administrator manages the catalog.
+Create a [workspace](workspace-and-knowledge.md) to grant a person, an identity provider group (`group:<name>`), or a same-organization team (`team:<id>`) access to a project. A person's strongest matching grant applies within that workspace. The token role and project scope still restrict each action. An unscoped administrator manages the catalog, and organization owners or delegated workspace administrators manage their authorized scope.
 
-A reader can inspect a project. A runner can also start work. An approver can also answer decisions and accept [requests from other teams](cluster-and-initiatives.md#request-work-from-another-team). Organization policy still governs providers, budget and approvals.
+A reader can inspect a project. A runner can also start work. An approver can also answer decisions and accept [requests from other teams](cluster-and-initiatives.md#request-work-from-another-team). The server-wide signed policy still governs providers, budget, and approvals.
 
 Project history follows the registered project across workspaces. Share a project only with people who may see its runs. To share an operation without that visibility, publish it from the owning workspace. Workspace knowledge selection limits the sources a session can use. Each source still applies its own project and group rules.
 
@@ -63,4 +103,4 @@ yunta audit export --jsonl
 
 [Containerfile](../../deploy/Containerfile) packages the `yunta` server binary as a non-root user (`uid 10001`) with `bubblewrap` (`bwrap`) installed so each session runs inside the same Linux confinement box as on bare metal. Grant unprivileged user namespaces in your container runtime profile (`seccomp` and `apparmor` settings matching the Linux confinement guide) so `bwrap` can mount session sandboxes cleanly.
 
-[Configure authentication](server.md) · [Classify incoming work](ingestion-and-adoption.md) · [Understand the security model](../../SECURITY.md)
+[Organize workspaces](workspace-and-knowledge.md) · [Configure authentication](server.md) · [Classify incoming work](ingestion-and-adoption.md) · [Understand the security model](../../SECURITY.md)

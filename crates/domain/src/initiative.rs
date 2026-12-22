@@ -25,12 +25,26 @@ pub enum UpstreamNoChangesPolicy {
     Continue,
 }
 
+/// Initial execution attempt number for a freshly created initiative stage.
+pub const INITIAL_STAGE_ATTEMPT: u32 = 1;
+
+fn default_stage_attempt() -> u32 {
+    INITIAL_STAGE_ATTEMPT
+}
+
 /// One stage inside a multi-repository [`InitiativeSpec`].
+///
+/// A stage either runs `workflow` directly in `project_id`, or invokes a published
+/// cross-workspace `operation` on behalf of the consumer `project_id` without naming
+/// the owner's private repository or workflow.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct InitiativeStageSpec {
     pub id: String,
     pub project_id: String,
+    #[serde(default)]
     pub workflow: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<String>,
     #[serde(default)]
     pub wait_for: StageWaitFor,
     #[serde(default)]
@@ -80,16 +94,33 @@ pub enum InitiativeStageStatus {
 pub struct InitiativeStageRuntime {
     pub id: String,
     pub project_id: String,
+    #[serde(default)]
     pub workflow: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<String>,
     pub status: InitiativeStageStatus,
+    #[serde(default = "default_stage_attempt")]
+    pub attempt: u32,
     #[serde(default)]
     pub run_id: Option<String>,
+    /// Safe work-item identifier linking a published operation handoff without exposing owner runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_item_id: Option<String>,
+    /// Safe lifecycle status of a published operation stage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_status: Option<crate::workspaces::WorkStatus>,
     #[serde(default)]
     pub pr_url: Option<String>,
     #[serde(default)]
     pub head_sha: Option<String>,
     #[serde(default)]
     pub merge_sha: Option<String>,
+    /// Declared safe outputs exported by a completed operation stage.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub outputs: BTreeMap<String, String>,
+    /// Audience-safe failure or decline detail when this stage fails.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_reason: Option<String>,
 }
 
 /// Durable runtime view of a multi-repository initiative.
@@ -126,11 +157,35 @@ pub fn check_initiative_spec(spec: &InitiativeSpec) -> Result<(), Vec<String>> {
         } else if by_id.insert(s.id.as_str(), s).is_some() {
             errors.push(format!("duplicate stage id `{}`", s.id));
         }
-        if s.project_id.trim().is_empty() || s.workflow.trim().is_empty() {
+        if s.project_id.trim().is_empty() {
             errors.push(format!(
-                "stage `{}` must specify non-empty `project_id` and `workflow`",
+                "stage `{}` must specify non-empty `project_id`",
                 s.id
             ));
+        }
+        match s.operation.as_deref() {
+            Some(op) => {
+                if op.trim().is_empty() {
+                    errors.push(format!(
+                        "stage `{}` must specify a non-empty `operation` name",
+                        s.id
+                    ));
+                }
+                if !s.workflow.trim().is_empty() {
+                    errors.push(format!(
+                        "operation stage `{}` must not specify `workflow`",
+                        s.id
+                    ));
+                }
+            }
+            None => {
+                if s.workflow.trim().is_empty() {
+                    errors.push(format!(
+                        "stage `{}` must specify non-empty `workflow` or `operation`",
+                        s.id
+                    ));
+                }
+            }
         }
     }
 
@@ -151,17 +206,36 @@ pub fn check_initiative_spec(spec: &InitiativeSpec) -> Result<(), Vec<String>> {
                         s.id
                     )),
                     Some(upstream) => {
-                        if ref_field == "merge_sha" && upstream.wait_for != StageWaitFor::Merged {
-                            errors.push(format!(
-                                "stage `{}` references `${{stages.{ref_stage}.merge_sha}}`, but upstream `{ref_stage}` has `wait_for: pr_opened` (only `pr_url` and `head_sha` are exposed)",
-                                s.id
-                            ));
-                        }
-                        if !matches!(ref_field.as_str(), "merge_sha" | "pr_url" | "head_sha") {
-                            errors.push(format!(
-                                "stage `{}` references unsupported field `{ref_field}` on stage `{ref_stage}`",
-                                s.id
-                            ));
+                        if upstream.operation.is_some() {
+                            match ref_field.strip_prefix("outputs.") {
+                                Some(out_key) if crate::id::OutputName::parse(out_key).is_ok() => {
+                                    if !depends_transitively(&by_id, s.id.as_str(), ref_stage.as_str())
+                                    {
+                                        errors.push(format!(
+                                            "stage `{}` references operation stage `{ref_stage}` output `{out_key}` without depending on `{ref_stage}` in `after`",
+                                            s.id
+                                        ));
+                                    }
+                                }
+                                _ => errors.push(format!(
+                                    "stage `{}` references unsupported field `{ref_field}` on operation stage `{ref_stage}` (use `${{stages.{ref_stage}.outputs.<name>}}`)",
+                                    s.id
+                                )),
+                            }
+                        } else {
+                            if ref_field == "merge_sha" && upstream.wait_for != StageWaitFor::Merged
+                            {
+                                errors.push(format!(
+                                    "stage `{}` references `${{stages.{ref_stage}.merge_sha}}`, but upstream `{ref_stage}` has `wait_for: pr_opened` (only `pr_url` and `head_sha` are exposed)",
+                                    s.id
+                                ));
+                            }
+                            if !matches!(ref_field.as_str(), "merge_sha" | "pr_url" | "head_sha") {
+                                errors.push(format!(
+                                    "stage `{}` references unsupported field `{ref_field}` on stage `{ref_stage}`",
+                                    s.id
+                                ));
+                            }
                         }
                     }
                 }
@@ -230,11 +304,17 @@ pub fn initial_initiative_view(spec: &InitiativeSpec, now_ms: i64) -> Initiative
                 id: s.id.clone(),
                 project_id: s.project_id.clone(),
                 workflow: s.workflow.clone(),
+                operation: s.operation.clone(),
                 status: InitiativeStageStatus::Pending,
+                attempt: INITIAL_STAGE_ATTEMPT,
                 run_id: None,
+                work_item_id: None,
+                operation_status: None,
                 pr_url: None,
                 head_sha: None,
                 merge_sha: None,
+                outputs: BTreeMap::new(),
+                failure_reason: None,
             })
             .collect(),
         updated_at_ms: now_ms,
@@ -280,11 +360,17 @@ pub fn render_stage_inputs(
             let rt = by_id
                 .get(ref_stage.as_str())
                 .ok_or_else(|| format!("missing upstream stage `{ref_stage}`"))?;
-            let val = match ref_field.as_str() {
-                "merge_sha" => rt.merge_sha.as_deref(),
-                "pr_url" => rt.pr_url.as_deref(),
-                "head_sha" => rt.head_sha.as_deref(),
-                _ => None,
+            let val = if let Some(out_key) = ref_field.strip_prefix("outputs.") {
+                rt.outputs.get(out_key).map(String::as_str)
+            } else if rt.operation.is_some() {
+                None
+            } else {
+                match ref_field.as_str() {
+                    "merge_sha" => rt.merge_sha.as_deref(),
+                    "pr_url" => rt.pr_url.as_deref(),
+                    "head_sha" => rt.head_sha.as_deref(),
+                    _ => None,
+                }
             }
             .ok_or_else(|| {
                 format!("upstream stage `{ref_stage}` has not produced `{ref_field}`")
@@ -355,7 +441,9 @@ pub fn abort_with_compensation(view: &mut InitiativeView, now_ms: i64) -> Vec<(S
     to_revert
 }
 
-fn extract_stage_refs(text: &str) -> Vec<(String, String)> {
+/// Extracts unique `(stage_id, field)` placeholders of the form `${stages.<id>.<field>}`.
+#[must_use]
+pub fn extract_stage_refs(text: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
     let mut rest = text;
@@ -374,6 +462,29 @@ fn extract_stage_refs(text: &str) -> Vec<(String, String)> {
     out
 }
 
+fn depends_transitively(
+    by_id: &BTreeMap<&str, &InitiativeStageSpec>,
+    stage_id: &str,
+    target_ancestor: &str,
+) -> bool {
+    let mut stack: Vec<&str> = by_id
+        .get(stage_id)
+        .map(|s| s.after.iter().map(String::as_str).collect())
+        .unwrap_or_default();
+    let mut visited = BTreeSet::new();
+    while let Some(cur) = stack.pop() {
+        if cur == target_ancestor {
+            return true;
+        }
+        if visited.insert(cur) {
+            if let Some(node) = by_id.get(cur) {
+                stack.extend(node.after.iter().map(String::as_str));
+            }
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -388,6 +499,7 @@ mod tests {
                     id: "a".into(),
                     project_id: "acme/a".into(),
                     workflow: "fragua".into(),
+                    operation: None,
                     wait_for: StageWaitFor::Merged,
                     after: vec!["b".into()],
                     on_upstream_no_changes: UpstreamNoChangesPolicy::Skip,
@@ -397,6 +509,7 @@ mod tests {
                     id: "b".into(),
                     project_id: "acme/b".into(),
                     workflow: "fragua".into(),
+                    operation: None,
                     wait_for: StageWaitFor::Merged,
                     after: vec!["a".into()],
                     on_upstream_no_changes: UpstreamNoChangesPolicy::Skip,
@@ -416,6 +529,7 @@ mod tests {
                     id: "proto".into(),
                     project_id: "acme/proto".into(),
                     workflow: "fragua".into(),
+                    operation: None,
                     wait_for: StageWaitFor::PrOpened,
                     after: Vec::new(),
                     on_upstream_no_changes: UpstreamNoChangesPolicy::Skip,
@@ -425,6 +539,7 @@ mod tests {
                     id: "api".into(),
                     project_id: "acme/api".into(),
                     workflow: "fragua".into(),
+                    operation: None,
                     wait_for: StageWaitFor::Merged,
                     after: vec!["proto".into()],
                     on_upstream_no_changes: UpstreamNoChangesPolicy::Skip,
@@ -445,6 +560,7 @@ mod tests {
                     id: "s1".into(),
                     project_id: "acme/p1".into(),
                     workflow: "fragua".into(),
+                    operation: None,
                     wait_for: StageWaitFor::Merged,
                     after: Vec::new(),
                     on_upstream_no_changes: UpstreamNoChangesPolicy::Skip,
@@ -454,6 +570,7 @@ mod tests {
                     id: "s2".into(),
                     project_id: "acme/p2".into(),
                     workflow: "fragua".into(),
+                    operation: None,
                     wait_for: StageWaitFor::Merged,
                     after: vec!["s1".into()],
                     on_upstream_no_changes: UpstreamNoChangesPolicy::Skip,
@@ -463,6 +580,7 @@ mod tests {
                     id: "s3".into(),
                     project_id: "acme/p3".into(),
                     workflow: "fragua".into(),
+                    operation: None,
                     wait_for: StageWaitFor::Merged,
                     after: vec!["s2".into()],
                     on_upstream_no_changes: UpstreamNoChangesPolicy::Skip,
@@ -489,5 +607,61 @@ mod tests {
             view_abort.stages[0].status,
             InitiativeStageStatus::MergedNeedsCompensation
         );
+    }
+
+    #[test]
+    fn operation_stage_validates_outputs_and_blocks_private_git_fields() {
+        let mut downstream_inputs = BTreeMap::new();
+        downstream_inputs.insert(
+            "request".into(),
+            "Ship ledger ref ${stages.pay.outputs.ledger-ref}".into(),
+        );
+        let valid = InitiativeSpec {
+            id: "op-rollout".into(),
+            description: "Coordinate private operation".into(),
+            stages: vec![
+                InitiativeStageSpec {
+                    id: "pay".into(),
+                    project_id: "shop".into(),
+                    workflow: String::new(),
+                    operation: Some("reconcile".into()),
+                    wait_for: StageWaitFor::Merged,
+                    after: Vec::new(),
+                    on_upstream_no_changes: UpstreamNoChangesPolicy::Skip,
+                    inputs: BTreeMap::from([("order-id".into(), "42".into())]),
+                },
+                InitiativeStageSpec {
+                    id: "ship".into(),
+                    project_id: "shop".into(),
+                    workflow: "review".into(),
+                    operation: None,
+                    wait_for: StageWaitFor::PrOpened,
+                    after: vec!["pay".into()],
+                    on_upstream_no_changes: UpstreamNoChangesPolicy::Continue,
+                    inputs: downstream_inputs,
+                },
+            ],
+        };
+        assert!(check_initiative_spec(&valid).is_ok());
+
+        let mut view = initial_initiative_view(&valid, 1000);
+        view.stages[0].status = InitiativeStageStatus::Succeeded;
+        view.stages[0]
+            .outputs
+            .insert("ledger-ref".into(), "LEDGER-42".into());
+        let rendered = render_stage_inputs(&valid.stages[1], &view).unwrap();
+        assert_eq!(rendered["request"], "Ship ledger ref LEDGER-42");
+
+        // Referencing private merge_sha on an operation stage is rejected.
+        let mut bad = valid.clone();
+        bad.stages[1]
+            .inputs
+            .insert("request".into(), "Leak ${stages.pay.merge_sha}".into());
+        assert!(check_initiative_spec(&bad).is_err());
+
+        // Specifying both workflow and operation on one stage is rejected.
+        let mut both = valid;
+        both.stages[0].workflow = "secret".into();
+        assert!(check_initiative_spec(&both).is_err());
     }
 }

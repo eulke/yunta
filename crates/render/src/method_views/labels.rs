@@ -1,6 +1,7 @@
 //! Human-readable label helpers for protocol and domain enums rendered by
 //! [`super::render_method_result`].
 
+use surco_tokens::Tone;
 use yunta_domain::cluster::DeploymentOutcome;
 use yunta_domain::config::{AskPolicy, LoadsPolicy, ReadMode};
 use yunta_domain::ingestion::AdoptionLevel;
@@ -8,6 +9,8 @@ use yunta_domain::initiative::{InitiativeStageStatus, InitiativeState};
 use yunta_domain::knowledge::{KnowledgeMode, KnowledgeSourceKind};
 use yunta_domain::learning::{LearningProposalStatus, LearningSignalKind};
 use yunta_domain::merge_queue::MergeQueueMode;
+use yunta_domain::routing::DiagnosisMode;
+use yunta_domain::workspaces::{Access, WorkStatus};
 use yunta_protocol::methods::{Role, ScheduleCatchup, ScheduleOverlap, TokenPurpose};
 use yunta_protocol::views::WorkflowPlace;
 
@@ -150,6 +153,59 @@ pub(super) fn initiative_stage_label(status: InitiativeStageStatus) -> &'static 
         InitiativeStageStatus::Skipped => "skipped",
         InitiativeStageStatus::Failed => "failed",
         InitiativeStageStatus::MergedNeedsCompensation => "merged_needs_compensation",
+    }
+}
+
+pub(super) fn initiative_stage_tone(status: InitiativeStageStatus) -> Tone {
+    match status {
+        InitiativeStageStatus::Succeeded => Tone::Success,
+        InitiativeStageStatus::Running => Tone::Info,
+        InitiativeStageStatus::Pending
+        | InitiativeStageStatus::NoChanges
+        | InitiativeStageStatus::Skipped => Tone::Muted,
+        InitiativeStageStatus::Failed | InitiativeStageStatus::MergedNeedsCompensation => {
+            Tone::Danger
+        }
+    }
+}
+
+pub(super) fn access_label(access: Access) -> &'static str {
+    match access {
+        Access::Read => "read",
+        Access::Run => "run",
+        Access::Approve => "approve",
+    }
+}
+
+pub(super) fn work_status_label(status: WorkStatus) -> &'static str {
+    match status {
+        WorkStatus::NeedsSelection => "needs_selection",
+        WorkStatus::Ready => "ready",
+        WorkStatus::Requested => "requested",
+        WorkStatus::Running => "running",
+        WorkStatus::Finished => "finished",
+        WorkStatus::Declined => "declined",
+        WorkStatus::Stopped => "stopped",
+        WorkStatus::Closed => "closed",
+    }
+}
+
+pub(super) fn work_status_tone(status: WorkStatus) -> Tone {
+    match status {
+        WorkStatus::Finished => Tone::Success,
+        WorkStatus::Running => Tone::Info,
+        WorkStatus::NeedsSelection
+        | WorkStatus::Ready
+        | WorkStatus::Requested
+        | WorkStatus::Stopped => Tone::Warning,
+        WorkStatus::Declined | WorkStatus::Closed => Tone::Danger,
+    }
+}
+
+pub(super) fn diagnosis_mode_label(mode: DiagnosisMode) -> &'static str {
+    match mode {
+        DiagnosisMode::ModelAssisted => "model_assisted",
+        DiagnosisMode::Deterministic => "deterministic",
     }
 }
 

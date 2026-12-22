@@ -14,6 +14,8 @@ On a [managed server](workspace-and-knowledge.md), the server checks the GitHub 
 
 A [Slack request](bridges.md) uses a signed team and channel binding. Its private reply can ask the sender to choose a project before confirming the run.
 
+Each accepted run freezes its destination (`project_id`, stable `repository_id`, optional public repository name, workspace, and work item) alongside its authorized read context, declared and dynamic write scope, protected path patterns, and delivery conditions. Replay, preflight, and receipts keep that launch snapshot even if a project alias or Git remote changes later, while tree-audit paths remain labeled as observed changes separate from `delivered_commit` and rejected scope or protected attempts.
+
 ## Normalized ingestion and deduplication
 
 External bridges submit normalized `WorkItemEnvelope` payloads carrying:

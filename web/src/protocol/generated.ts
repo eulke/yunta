@@ -125,6 +125,27 @@ export type AuditRecord = {
   timestamp_ms: number;
 };
 
+export type AutomationConditions = {
+  channel_id?: string | null | undefined;
+  issue_key_prefix?: string | null | undefined;
+  issue_type?: string | null | undefined;
+  labels?: Array<string> | undefined;
+  repository?: string | null | undefined;
+  site_id?: string | null | undefined;
+};
+
+export type AutomationRule = {
+  conditions?: AutomationConditions | undefined;
+  enabled?: boolean | undefined;
+  id: string;
+  pattern: string;
+  project: string;
+  source: AutomationSource;
+  workflow: string;
+};
+
+export type AutomationSource = "slack" | "github" | "jira";
+
 export type BackupParams = {
   destination: string;
 };
@@ -515,6 +536,8 @@ export type DiagnoseBundle = {
 export type DiagnoseParams = {
   run_id?: RunId | null | undefined;
 };
+
+export type DiagnosisMode = "model_assisted" | "deterministic";
 
 export type Digest = string;
 
@@ -1269,6 +1292,7 @@ export type InitiativeCheckResult = {
 
 export type InitiativeDefineParams = {
   spec: InitiativeSpec;
+  workspace?: string | null | undefined;
 };
 
 export type InitiativeIdParams = {
@@ -1286,14 +1310,20 @@ export type InitiativeSpec = {
 };
 
 export type InitiativeStageRuntime = {
+  attempt?: number | undefined;
+  failure_reason?: string | null | undefined;
   head_sha?: string | null | undefined;
   id: string;
   merge_sha?: string | null | undefined;
+  operation?: string | null | undefined;
+  operation_status?: WorkStatus | null | undefined;
+  outputs?: Record<string, string> | undefined;
   pr_url?: string | null | undefined;
   project_id: string;
   run_id?: string | null | undefined;
   status: InitiativeStageStatus;
-  workflow: string;
+  work_item_id?: string | null | undefined;
+  workflow?: string | undefined;
 };
 
 export type InitiativeStageSpec = {
@@ -1301,15 +1331,17 @@ export type InitiativeStageSpec = {
   id: string;
   inputs?: Record<string, string> | undefined;
   on_upstream_no_changes?: UpstreamNoChangesPolicy | undefined;
+  operation?: string | null | undefined;
   project_id: string;
   wait_for?: StageWaitFor | undefined;
-  workflow: string;
+  workflow?: string | undefined;
 };
 
 export type InitiativeStageStatus = "pending" | "running" | "succeeded" | "no_changes" | "skipped" | "failed" | "merged_needs_compensation";
 
 export type InitiativeStartParams = {
   id: string;
+  work_item?: string | null | undefined;
   workspace?: string | null | undefined;
 };
 
@@ -1760,9 +1792,17 @@ export type NoteView = {
 
 export type Operation = {
   consumers: Array<string>;
+  inputs?: Array<string> | undefined;
   name: string;
+  outputs?: Array<string> | undefined;
   project: string;
   workflow: string;
+};
+
+export type OperationContract = {
+  inputs?: Array<string> | undefined;
+  name: string;
+  outputs?: Array<string> | undefined;
 };
 
 export type OptionId = string;
@@ -1804,6 +1844,30 @@ export type OrgPolicy = {
   trusted_identity_mapping?: boolean | undefined;
   untrusted_allowed_workflows?: Array<string> | undefined;
   untrusted_mode?: UntrustedMode | undefined;
+};
+
+export type Organization = {
+  id: string;
+  name: string;
+  owners?: Array<string> | undefined;
+  projects?: Array<string> | undefined;
+  revision?: number | undefined;
+};
+
+export type OrganizationListResult = {
+  can_create?: boolean | undefined;
+  can_manage: boolean;
+  items: Array<Organization>;
+  managed_ids?: Array<string> | undefined;
+};
+
+export type OrganizationRemoveParams = {
+  id: string;
+  revision: number;
+};
+
+export type OrganizationSaveParams = {
+  organization: Organization;
 };
 
 export type OutputName = string;
@@ -2336,8 +2400,14 @@ export type RunStatus = "running" | "waiting" | "stopped" | "finished" | "closed
 
 export type RunTarget = {
   changed_paths: Array<string>;
+  delivery_conditions?: Array<string> | undefined;
   dynamic_scope: boolean;
+  knowledge_sources?: Array<string> | undefined;
   project_id: string;
+  protected_paths?: Array<string> | undefined;
+  read_mode?: ReadMode | null | undefined;
+  read_paths?: Array<string> | undefined;
+  rejected_paths?: Array<string> | undefined;
   repository?: string | null | undefined;
   repository_id: ProjectId;
   work_item?: string | null | undefined;
@@ -2666,6 +2736,33 @@ export type TasksDocument = {
   tasks: Array<TaskItem>;
 };
 
+export type Team = {
+  id: string;
+  members?: Array<string> | undefined;
+  name: string;
+  organization: string;
+  projects?: Array<string> | undefined;
+  revision?: number | undefined;
+};
+
+export type TeamListParams = {
+  organization?: string | null | undefined;
+};
+
+export type TeamListResult = {
+  can_manage: boolean;
+  items: Array<Team>;
+};
+
+export type TeamRemoveParams = {
+  id: string;
+  revision: number;
+};
+
+export type TeamSaveParams = {
+  team: Team;
+};
+
 export type Timestamp = number;
 
 export type TokenCreateParams = {
@@ -2782,17 +2879,72 @@ export type WebhookSetParams = {
 
 export type WorkAction = "select" | "start" | "accept" | "decline";
 
+export type WorkDiagnoseParams = {
+  project?: string | null | undefined;
+  request: string;
+  slack?: SlackOrigin | null | undefined;
+  workflow?: string | null | undefined;
+  workspace?: string | null | undefined;
+};
+
+export type WorkDiagnoseResult = {
+  mode: DiagnosisMode;
+  read_only: boolean;
+  requires_confirmation: boolean;
+  suggestions: Array<WorkDiagnosisSuggestion>;
+  summary?: string | null | undefined;
+  workspace: string;
+};
+
+export type WorkDiagnosisSuggestion = {
+  matched_rule?: string | null | undefined;
+  project: string;
+  reason: string;
+  score: number;
+  workflow: string;
+};
+
+export type WorkExplanation = {
+  audience: string;
+  catalog_revision?: number | null | undefined;
+  current_access?: Access | null | undefined;
+  decision: string;
+  granted_projects?: Array<string> | undefined;
+  origin: string;
+  revision?: number | null | undefined;
+};
+
+export type WorkHistoryEntry = {
+  actor?: string | null | undefined;
+  at_ms?: number | null | undefined;
+  catalog_revision?: number | null | undefined;
+  initiative_id?: string | null | undefined;
+  kind: string;
+  operation?: string | null | undefined;
+  project?: string | null | undefined;
+  revision: number;
+  run_id?: RunId | null | undefined;
+  stage_id?: string | null | undefined;
+  status: WorkStatus;
+  summary?: string | null | undefined;
+  workflow?: string | null | undefined;
+};
+
 export type WorkItem = {
   actor: string;
   can_respond: boolean;
   choices: Array<string>;
+  explanation?: WorkExplanation | null | undefined;
+  history?: Array<WorkHistoryEntry> | undefined;
   id: string;
   initiative_id?: string | null | undefined;
   operation?: string | null | undefined;
+  outputs?: Record<string, string> | undefined;
   preview?: RunTarget | null | undefined;
   project?: string | null | undefined;
   request: string;
   run_id?: RunId | null | undefined;
+  runs?: Array<WorkRunSummary> | undefined;
   source?: WorkItemSource | null | undefined;
   status: WorkStatus;
   suggested_project?: string | null | undefined;
@@ -2860,10 +3012,27 @@ export type WorkRespondParams = {
   slack?: SlackOrigin | null | undefined;
 };
 
+export type WorkRunSummary = {
+  attempt?: number | null | undefined;
+  merge_sha?: string | null | undefined;
+  outcome?: RunOutcome | null | undefined;
+  pr_number?: number | null | undefined;
+  pr_url?: string | null | undefined;
+  project: string;
+  receipt?: Digest | null | undefined;
+  relation?: string | null | undefined;
+  run_id: RunId;
+  stage_id?: string | null | undefined;
+  status: RunStatus;
+  verified?: boolean | null | undefined;
+  workflow: string;
+};
+
 export type WorkStatus = "needs_selection" | "ready" | "requested" | "running" | "finished" | "declined" | "stopped" | "closed";
 
 export type WorkSubmitParams = {
   idempotency_key: string;
+  inputs?: Record<string, string> | undefined;
   operation?: string | null | undefined;
   project?: string | null | undefined;
   request: string;
@@ -3098,13 +3267,20 @@ export type WorkflowSummaryView = {
 };
 
 export type Workspace = {
+  administrators?: Array<string> | undefined;
+  automations?: Array<AutomationRule> | undefined;
+  available_contracts?: Array<OperationContract> | undefined;
   available_operations?: Array<string> | undefined;
+  can_configure?: boolean | null | undefined;
+  can_manage?: boolean | null | undefined;
   channels?: Array<Channel> | undefined;
   id: string;
   knowledge?: Array<string> | undefined;
   members?: Array<Member> | undefined;
   name: string;
   operations?: Array<Operation> | undefined;
+  organization?: string | null | undefined;
+  project_access?: Record<string, Access> | null | undefined;
   projects: Array<string>;
   revision?: number | undefined;
 };
@@ -3153,6 +3329,24 @@ export type WorkspaceVarSpec = {
   map?: Record<string, string> | undefined;
 };
 
+export type WorkspaceWorkflowEntry = {
+  access: Access;
+  can_run: boolean;
+  description: string;
+  project: string;
+  workflow: string;
+};
+
+export type WorkspaceWorkflowsParams = {
+  slack?: SlackOrigin | null | undefined;
+  workspace?: string | null | undefined;
+};
+
+export type WorkspaceWorkflowsResult = {
+  items: Array<WorkspaceWorkflowEntry>;
+  workspace: string;
+};
+
 export type WorktreeNamingConfig = {
   fallback_rel_path?: string | null | undefined;
   rel_path: string;
@@ -3168,6 +3362,12 @@ export const PROTOCOL_METHODS = [
   "project.add",
   "project.remove",
   "project.get",
+  "organization.list",
+  "organization.save",
+  "organization.remove",
+  "team.list",
+  "team.save",
+  "team.remove",
   "workflow.list",
   "workflow.get",
   "workflow.check",
@@ -3234,6 +3434,8 @@ export const PROTOCOL_METHODS = [
   "policy.save",
   "audit.export",
   "workspace.preview",
+  "workspace.workflows",
+  "work.diagnose",
   "work.respond",
   "work.submit",
   "work.list",
@@ -3334,6 +3536,42 @@ export interface MethodMap {
   };
   "project.get": {
     params: ProjectParams;
+    result: AckResult;
+    minRole: "viewer";
+    errors: ProtocolErrorCode;
+  };
+  "organization.list": {
+    params: EmptyParams;
+    result: OrganizationListResult;
+    minRole: "viewer";
+    errors: ProtocolErrorCode;
+  };
+  "organization.save": {
+    params: OrganizationSaveParams;
+    result: Organization;
+    minRole: "viewer";
+    errors: ProtocolErrorCode;
+  };
+  "organization.remove": {
+    params: OrganizationRemoveParams;
+    result: AckResult;
+    minRole: "admin";
+    errors: ProtocolErrorCode;
+  };
+  "team.list": {
+    params: TeamListParams;
+    result: TeamListResult;
+    minRole: "viewer";
+    errors: ProtocolErrorCode;
+  };
+  "team.save": {
+    params: TeamSaveParams;
+    result: Team;
+    minRole: "viewer";
+    errors: ProtocolErrorCode;
+  };
+  "team.remove": {
+    params: TeamRemoveParams;
     result: AckResult;
     minRole: "viewer";
     errors: ProtocolErrorCode;
@@ -3758,6 +3996,18 @@ export interface MethodMap {
     minRole: "viewer";
     errors: ProtocolErrorCode;
   };
+  "workspace.workflows": {
+    params: WorkspaceWorkflowsParams;
+    result: WorkspaceWorkflowsResult;
+    minRole: "viewer";
+    errors: ProtocolErrorCode;
+  };
+  "work.diagnose": {
+    params: WorkDiagnoseParams;
+    result: WorkDiagnoseResult;
+    minRole: "viewer";
+    errors: ProtocolErrorCode;
+  };
   "work.respond": {
     params: WorkRespondParams;
     result: WorkItem;
@@ -3782,13 +4032,13 @@ export interface MethodMap {
   "workspace.remove": {
     params: WorkspaceRemoveParams;
     result: AckResult;
-    minRole: "admin";
+    minRole: "viewer";
     errors: ProtocolErrorCode;
   };
   "workspace.save": {
     params: WorkspaceSaveParams;
     result: Workspace;
-    minRole: "admin";
+    minRole: "viewer";
     errors: ProtocolErrorCode;
   };
   "workspace.enabled": {

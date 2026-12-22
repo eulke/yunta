@@ -1156,16 +1156,25 @@ async fn dispatch_jira_event(
         return Ok(JiraWebhookOutcome::IgnoredNoTrigger);
     }
 
-    let has_label = ev
-        .labels
-        .iter()
-        .any(|l| l.eq_ignore_ascii_case(&config.trigger_label));
+    let server_routed_issue = config.trigger_label.trim().is_empty()
+        && config.trigger_status.is_none()
+        && matches!(
+            client
+                .call::<_, bool>("workspace.enabled", &json!({}))
+                .await,
+            Ok(true)
+        );
+    let has_label = !config.trigger_label.trim().is_empty()
+        && ev
+            .labels
+            .iter()
+            .any(|l| l.eq_ignore_ascii_case(&config.trigger_label));
     let has_status = config.trigger_status.as_deref().is_some_and(|want| {
         ev.status_name
             .as_deref()
             .is_some_and(|got| got.eq_ignore_ascii_case(want))
     });
-    if !has_label && !has_status {
+    if !server_routed_issue && !has_label && !has_status {
         return Ok(JiraWebhookOutcome::IgnoredNoTrigger);
     }
 

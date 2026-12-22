@@ -629,6 +629,8 @@ pub struct CallInputDocument {
 }
 
 /// The destination selected before launch, with observed paths supplied by replay.
+/// Not a delivery guarantee: `changed_paths` and `rejected_paths` record tree-audit
+/// observations, while delivery is determined by `RunView.outcome` and `Receipt.delivered_commit`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RunTarget {
     /// Registration key used for routing and authorization.
@@ -642,12 +644,30 @@ pub struct RunTarget {
     pub workspace: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_item: Option<String>,
+    /// Host read confinement policy active for this run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_mode: Option<crate::config::ReadMode>,
+    /// Repository file or glob paths declared as workflow read context.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read_paths: Vec<String>,
+    /// Knowledge and RAG source identifiers authorized for reachable workflows.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub knowledge_sources: Vec<String>,
     /// Declared write patterns across reachable workflows, before protected-path checks.
     pub writable_paths: Vec<String>,
     /// Tasks or run-relative scopes select additional paths during execution.
     pub dynamic_scope: bool,
+    /// Repository-relative patterns protected from writes by engine, organization, or project policy.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub protected_paths: Vec<String>,
+    /// Declared delivery gates, guards, invariants, and publication targets across reachable workflows.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delivery_conditions: Vec<String>,
     /// Paths observed by tree audits, including edits that do not reach delivery.
     pub changed_paths: Vec<String>,
+    /// Observed paths rejected as out of scope or protected during execution.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rejected_paths: Vec<String>,
 }
 
 /// Closed set of run event bodies stored in the append-only log.

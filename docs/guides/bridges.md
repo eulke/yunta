@@ -30,9 +30,71 @@ In Slack, put the essential request in the slash command. Yunta does not fetch t
 In a channel connected to a Yunta workspace, replies are visible only to you. The Slack team and channel identify the workspace. Your access and the installed workflow determine which projects you can choose.
 
 1. Send `/yunta run yunta/fix Cap webhook retry backoff at 30s`. To name a destination, use `/yunta run yunta/fix --workspace store --project checkout Cap webhook retry backoff at 30s`.
-2. If several projects qualify, use the work ID in the reply and choose one with `/yunta select <work-id> checkout`. A project name in the request can prompt a suggestion. You still choose the project. A missing or inaccessible destination stops the request.
-3. Check the workspace, project, workflow and write scope in the private reply. Use `/yunta start <work-id>` to start the run.
-4. Check progress with `/yunta status <work-id>` or `/yunta --run <run-id> status` in the same channel. When Slack supplies a thread, `/yunta status` finds your request there across restarts. Supply its ID if the thread contains several requests.
+2. You can also mention `@yunta` in a bound channel—for example, `@yunta Cap webhook retry backoff at 30s`, `@yunta workflows`, `@yunta diagnose webhook retries stall`, or `@yunta status` inside an existing thread. The bridge forwards the signed Slack context to the server and replies privately so decisions and project names stay out of public channel messages.
+3. If several projects qualify, use the work ID in the reply and choose one with `/yunta select <work-id> checkout`. A project name in the request can prompt a suggestion. You still choose the project. A missing or inaccessible destination stops the request.
+4. Check the workspace, project, workflow and write scope in the private reply. Use `/yunta start <work-id>` to start the run.
+5. Check progress with `/yunta status <work-id>`, `@yunta status` in the originating thread, or `/yunta --run <run-id> status` in the same channel. When Slack supplies a thread, status lookup resolves your persisted request there across restarts. Supply its ID if the thread contains several requests.
+
+To inspect workflows you can run in a workspace or ask for a read-only routing suggestion before submitting work, use the CLI or Slack commands:
+
+```sh
+yunta workspace workflows store
+yunta work diagnose store "Webhook retries stall in checkout"
+```
+
+In Slack, `/yunta workflows` and `/yunta diagnose <request>` return the same caller-filtered results privately. Diagnosis is read-only and never starts a run, creates a work item, or requests approval on its own—you still review and confirm any destination explicitly.
+
+- **Deterministic by default:** Ranks suggestions locally using only workspace metadata your account can access (authorized projects, installed workflows, matching automation rules, bounded `README.md` headings respecting `permissions_paths_deny`, and workspace knowledge IDs).
+- **Explicit model opt-in:** Model-assisted ranking requires both `YUNTA_DIAGNOSIS_MODEL` on the server and an enabled [model gateway](organizations.md#key-through-gateway-and-jwks) configured for Anthropic Messages (policy provider `claude`) or OpenAI Responses or Chat Completions (policy provider `codex`).
+- **Policy limits and fallback:** Enforces the active signed organization policy (valid bundle, `providers_allow`, `models_allow`, `network_ceiling`, and `network_hosts_deny`), redacts and bounds outbound candidate metadata, and rechecks live grants and workflows before replying. Diagnosis falls back deterministically whenever opt-in is absent, the gateway path is unsupported, spend or per-run token ceilings are configured, or the upstream is unavailable.
+
+## Route work with workspace automations
+
+Unscoped server administrators and owners of the workspace's organization can define optional `automations` rules on a [workspace](workspace-and-knowledge.md) to map `slack`, `github`, and `jira` triggers to a member project and an installed workflow:
+
+```json
+{
+  "id": "gh-checkout-bugs",
+  "source": "github",
+  "pattern": "*retry*",
+  "project": "checkout",
+  "workflow": "yunta/fix",
+  "enabled": true,
+  "conditions": {
+    "repository": "acme/checkout",
+    "labels": ["bug"],
+    "issue_type": "Issue"
+  }
+}
+```
+
+Optional `conditions` narrow when a rule matches:
+
+- `slack`: a `channel_id` bound to the workspace.
+- `github`: `repository` (`owner/repo`), required `labels`, and `issue_type`.
+- `jira`: `issue_key_prefix`, `site_id`, required `labels`, and `issue_type`.
+
+The bridge forwards the signed origin and issue context while the server evaluates rules centrally:
+
+- An explicit permitted destination always takes priority over automation rules.
+- A denied explicit destination or a rule matching an unauthorized project fails closed and never redirects to another project or reveals private repositories.
+- Conflicting matching rules never pick arbitrarily; Slack requests ask you to select among authorized projects, and issue ingestion refuses ambiguous matches until narrowed.
+- Only unscoped server administrators and owners of the workspace's organization can view and edit `automations`. Delegated workspace administrators cannot see or change them (see [authority boundaries](organizations.md#authority-boundaries)).
+- Matched issue automations run through the same actor identity mapping, preflight checks, untrusted-content approval gate, deduplication, and idempotency checks as direct ingestion, recording the matched rule, workspace, and source in the run's immutable inputs.
+
+Because omitting `--project`, `--workflow`, or `--trigger-label` uses bridge defaults (`default`, `yunta/bugfix-repro`, and `ai-ready`), pass explicit empty values when using centralized workspace automations—and omit `--trigger-status` on Jira. Set each bridge's webhook secret and optional platform configuration through environment variables (`YUNTA_GITHUB_WEBHOOK_SECRET`, `YUNTA_GITHUB_REPO`, `GITHUB_TOKEN`; or `YUNTA_JIRA_WEBHOOK_SECRET`, `YUNTA_JIRA_URL`, `YUNTA_JIRA_EMAIL`, `YUNTA_JIRA_API_TOKEN`) or pass the corresponding flags shown below:
+
+```sh
+# GitHub
+yunta --server https://yunta.example --token "$YUNTA_TOKEN" bridge github \
+  --project "" --workflow "" --trigger-label ""
+
+# Jira (omit --trigger-status)
+yunta --server https://yunta.example --token "$YUNTA_TOKEN" bridge jira \
+  --project "" --workflow "" --trigger-label ""
+```
+
+Use an unscoped `bridge_relay` token (omit `--project` on `yunta token create`) when one bridge routes across multiple projects.
 
 For work another team owns, ask for an operation they publish to your workspace, such as `/yunta request reconcile Check the totals for order 42`. The owning team reviews the request in Yunta. You can track the request with its work ID without access to their project.
 
@@ -52,7 +114,7 @@ On a server without workspace configuration, the bridge starts runs directly. A 
 
 Run the bridge as a separate process. It needs a reachable [server](server.md), a `bridge_relay` service token, credentials for the host platform and a route to a project with the chosen workflow. The commands below bind a local listener. Expose its callback paths through your HTTPS ingress and probe `GET /healthz` before sending an event.
 
-On the server, an administrator can create a scoped token for the relay. Store the result securely as `YUNTA_TOKEN` in the bridge environment. Use a separate token for each bridge and substitute the registered project ID for `default`.
+On the server, an administrator can create a scoped token for the relay. Store the result securely as `YUNTA_TOKEN` in the bridge environment. Use a separate token for each bridge, substitute the registered project ID for `default`, or omit `--project` when routing across multiple projects with workspace automations.
 
 ```sh
 yunta token create issue-bridge --role bridge_relay --project default
@@ -121,4 +183,4 @@ yunta events ack github-bridge 42
 
 For push delivery, use `yunta webhook set <name> <url> <secret>`. Verify the HMAC-SHA256 signature over `{timestamp_ms}.{body}`. Check `/healthz` and `/metrics` for exhausted deliveries.
 
-[Route a custom work item](ingestion-and-adoption.md) · [Follow a run through the protocol](../reference/protocol.md)
+[Manage organizations and access](organizations.md) · [Route a custom work item](ingestion-and-adoption.md) · [Follow a run through the protocol](../reference/protocol.md)

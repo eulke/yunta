@@ -1,0 +1,1916 @@
+//! End-to-end contract tests for organizations, teams, workspace projections,
+//! delegated administration, contract redaction, and catalog activation.
+#![cfg(unix)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use serde_json::{json, Value};
+use tempfile::TempDir;
+use yunta_domain::{
+    event::Surface,
+    id::Timestamp,
+    knowledge::{KnowledgeMode, KnowledgeSourceKind, KnowledgeSourceSpec},
+    policy::OrgPolicy,
+};
+use yunta_engine::engine::Engine;
+use yunta_forge::port::InMemoryForge;
+use yunta_protocol::{
+    error::{ErrorCode, ProtocolError},
+    methods::{PolicySaveParams, Role},
+    rpc::{RpcId, RpcRequest},
+    views::SubscriptionEvent,
+};
+use yunta_server::{auth::AuthContext, dispatch::Dispatcher};
+
+fn open(tmp: &TempDir) -> Dispatcher {
+    let data = tmp.path().join("data");
+    let engine = Engine::open(
+        tmp.path().join("shop"),
+        tmp.path().join("person"),
+        data.clone(),
+        Arc::new(InMemoryForge::new()),
+        Arc::new(|| Timestamp::from_millis(1_760_000_000_000)),
+        true,
+    )
+    .unwrap();
+    Dispatcher::new(Arc::new(engine), data.join("daemon.sock"), "admin".into()).unwrap()
+}
+
+fn user(id: &str, role: Role) -> AuthContext {
+    AuthContext::remote_principal(id.to_owned(), role, None)
+}
+
+fn user_with_groups(id: &str, role: Role, groups: &[&str]) -> AuthContext {
+    let mut ctx = user(id, role);
+    ctx.groups = groups.iter().map(|g| (*g).to_owned()).collect();
+    ctx
+}
+
+async fn rpc(
+    d: &Dispatcher,
+    auth: &AuthContext,
+    method: &str,
+    p: Value,
+) -> Result<Value, ProtocolError> {
+    let r = d
+        .handle_with_auth(
+            RpcRequest::new(RpcId::Number(1), method, p),
+            Surface::Web,
+            auth,
+        )
+        .await;
+    if let Some(e) = r.error {
+        return Err(e.data);
+    }
+    Ok(r.result.unwrap())
+}
+
+async fn admin(d: &Dispatcher, method: &str, p: Value) -> Value {
+    rpc(d, &user("admin", Role::Admin), method, p)
+        .await
+        .map_err(|e| format!("{method} failed: {e:?}"))
+        .unwrap()
+}
+
+async fn fixture() -> (TempDir, Dispatcher) {
+    let tmp = TempDir::new().unwrap();
+    std::fs::create_dir_all(tmp.path().join("person")).unwrap();
+    for name in ["shop", "mobile", "vault", "billing"] {
+        let root = tmp.path().join(name);
+        std::fs::create_dir_all(root.join(".yunta/workflows")).unwrap();
+        std::fs::write(root.join(".yunta/config.yaml"), "version: 1\n").unwrap();
+        std::fs::write(
+            root.join(".yunta/workflows/review.yaml"),
+            r#"version: 1
+inputs: {review: {type: bool, default: false}}
+nodes:
+  approve:
+    kind: gate
+    when: inputs.review
+    ask: always
+    options: [{id: approve, label: Approve}]
+"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("README.md"), name).unwrap();
+        for args in [
+            &["init", "-b", "main"][..],
+            &["add", "."][..],
+            &[
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "user.name=Test",
+                "commit",
+                "-m",
+                "init",
+            ][..],
+        ] {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .output()
+                .unwrap();
+            assert!(status.status.success());
+        }
+    }
+    let d = open(&tmp);
+    for name in ["shop", "mobile", "vault", "billing"] {
+        admin(
+            &d,
+            "project.add",
+            json!({"name": name, "path": tmp.path().join(name)}),
+        )
+        .await;
+    }
+    (tmp, d)
+}
+
+/// Enforces organization and team project exclusivity, cross-org isolation,
+/// expanded `team:` grants, and immediate revocation across reads and live updates.
+/// Reached by: `crates/domain/src/organizations.rs`, `crates/domain/src/workspaces.rs`, `crates/server/src/dispatch/organizations.rs`, `crates/server/src/dispatch/workspaces.rs`, `crates/server/src/dispatch/access.rs`.
+#[tokio::test]
+async fn organization_team_isolation_effective_grants_and_revocation_revalidation() {
+    let (tmp, d) = fixture().await;
+
+    let acme = admin(
+        &d,
+        "organization.save",
+        json!({"organization": {
+            "id": "acme",
+            "name": "Acme",
+            "revision": 0,
+            "owners": ["olivia", "group:acme-owners"],
+            "projects": ["shop", "mobile"]
+        }}),
+    )
+    .await;
+    assert_eq!(acme["revision"], 1);
+
+    let beta = admin(
+        &d,
+        "organization.save",
+        json!({"organization": {
+            "id": "beta",
+            "name": "Beta",
+            "revision": 0,
+            "owners": ["bruce"],
+            "projects": ["vault"]
+        }}),
+    )
+    .await;
+    assert_eq!(beta["revision"], 2);
+
+    let dup_org = rpc(
+        &d,
+        &user("admin", Role::Admin),
+        "organization.save",
+        json!({"organization": {
+            "id": "gamma",
+            "name": "Gamma",
+            "revision": 0,
+            "owners": [],
+            "projects": ["shop"]
+        }}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(dup_org.code, ErrorCode::Invalid);
+
+    let olivia = user("olivia", Role::Viewer);
+    let checkout_team = rpc(
+        &d,
+        &olivia,
+        "team.save",
+        json!({"team": {
+            "id": "checkout",
+            "name": "Checkout",
+            "revision": 0,
+            "organization": "acme",
+            "members": ["alice", "group:web-eng"],
+            "projects": ["shop"]
+        }}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(checkout_team["organization"], "acme");
+
+    let cross_team = rpc(
+        &d,
+        &olivia,
+        "team.save",
+        json!({"team": {
+            "id": "sneaky",
+            "name": "Sneaky",
+            "revision": 0,
+            "organization": "beta",
+            "members": ["olivia"],
+            "projects": ["vault"]
+        }}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(cross_team.code, ErrorCode::Forbidden);
+
+    let cross_proj = rpc(
+        &d,
+        &olivia,
+        "team.save",
+        json!({"team": {
+            "id": "acme-bad",
+            "name": "Acme Bad",
+            "revision": 0,
+            "organization": "acme",
+            "members": ["alice"],
+            "projects": ["vault"]
+        }}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(cross_proj.code, ErrorCode::Invalid);
+
+    let dup_team_owner = rpc(
+        &d,
+        &olivia,
+        "team.save",
+        json!({"team": {
+            "id": "dup-owner",
+            "name": "Dup Owner",
+            "revision": 0,
+            "organization": "acme",
+            "members": ["bob"],
+            "projects": ["shop"]
+        }}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(dup_team_owner.code, ErrorCode::Invalid);
+
+    let mut grab = acme.clone();
+    grab["projects"] = json!(["shop", "mobile", "billing"]);
+    let grab_err = rpc(
+        &d,
+        &olivia,
+        "organization.save",
+        json!({"organization": grab}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(grab_err.code, ErrorCode::Forbidden);
+    assert_eq!(grab_err.rule.as_deref(), Some("organization_admin_scope"));
+
+    let rm_org_err = rpc(
+        &d,
+        &olivia,
+        "organization.remove",
+        json!({"id": "acme", "revision": acme["revision"]}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(rm_org_err.code, ErrorCode::Forbidden);
+
+    rpc(
+        &d,
+        &olivia,
+        "team.save",
+        json!({"team": {
+            "id": "ios",
+            "name": "iOS",
+            "revision": 0,
+            "organization": "acme",
+            "members": ["carol"],
+            "projects": ["mobile"]
+        }}),
+    )
+    .await
+    .unwrap();
+
+    let bruce = user("bruce", Role::Viewer);
+    rpc(
+        &d,
+        &bruce,
+        "team.save",
+        json!({"team": {
+            "id": "treasury",
+            "name": "Treasury",
+            "revision": 0,
+            "organization": "beta",
+            "members": ["pay"],
+            "projects": ["vault"]
+        }}),
+    )
+    .await
+    .unwrap();
+
+    let ws1 = rpc(
+        &d,
+        &olivia,
+        "workspace.save",
+        json!({"workspace": {
+            "id": "acme-dev",
+            "name": "Acme Dev",
+            "revision": 0,
+            "organization": "acme",
+            "projects": ["shop", "mobile"],
+            "members": [
+                {"subject": "team:checkout", "project": "shop", "access": "run"}
+            ]
+        }}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ws1["can_manage"], true);
+    assert_eq!(ws1["can_configure"], true);
+    assert_eq!(ws1["project_access"], json!({}));
+
+    let ws2 = rpc(
+        &d,
+        &olivia,
+        "workspace.save",
+        json!({"workspace": {
+            "id": "acme-ops",
+            "name": "Acme Ops",
+            "revision": 0,
+            "organization": "acme",
+            "projects": ["shop"],
+            "members": [
+                {"subject": "team:checkout", "project": "shop", "access": "read"}
+            ]
+        }}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ws2["organization"], "acme");
+
+    let beta_ws = rpc(
+        &d,
+        &bruce,
+        "workspace.save",
+        json!({"workspace": {
+            "id": "beta-bank",
+            "name": "Beta Bank",
+            "revision": 0,
+            "organization": "beta",
+            "projects": ["vault"],
+            "members": [
+                {"subject": "team:treasury", "project": "vault", "access": "approve"}
+            ]
+        }}),
+    )
+    .await
+    .unwrap();
+
+    let mut bad_beta = beta_ws.clone();
+    bad_beta["operations"] = json!([{
+        "name": "reconcile",
+        "project": "vault",
+        "workflow": "review",
+        "consumers": ["acme-dev"]
+    }]);
+    let cross_op = rpc(&d, &bruce, "workspace.save", json!({"workspace": bad_beta}))
+        .await
+        .unwrap_err();
+    assert_eq!(cross_op.code, ErrorCode::Invalid);
+
+    let mut bad_grant = beta_ws.clone();
+    bad_grant["members"] = json!([
+        {"subject": "team:checkout", "project": "vault", "access": "read"}
+    ]);
+    let cross_grant = rpc(
+        &d,
+        &bruce,
+        "workspace.save",
+        json!({"workspace": bad_grant}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(cross_grant.code, ErrorCode::Invalid);
+
+    let mut moved_team = checkout_team.clone();
+    moved_team["organization"] = json!("beta");
+    moved_team["projects"] = json!([]);
+    assert_eq!(
+        rpc(
+            &d,
+            &user("admin", Role::Admin),
+            "team.save",
+            json!({"team": moved_team})
+        )
+        .await
+        .unwrap_err()
+        .code,
+        ErrorCode::Invalid
+    );
+    let mut moved_ws = ws2.clone();
+    moved_ws["organization"] = json!("beta");
+    moved_ws["projects"] = json!(["vault"]);
+    moved_ws["members"] = json!([]);
+    assert_eq!(
+        rpc(
+            &d,
+            &user("admin", Role::Admin),
+            "workspace.save",
+            json!({"workspace": moved_ws})
+        )
+        .await
+        .unwrap_err()
+        .code,
+        ErrorCode::Invalid
+    );
+
+    let alice = user("alice", Role::Runner);
+    let alice_orgs = rpc(&d, &alice, "organization.list", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(alice_orgs["can_manage"], false);
+    assert_eq!(alice_orgs["can_create"], false);
+    assert_eq!(alice_orgs["managed_ids"], json!([]));
+    assert_eq!(alice_orgs["items"].as_array().unwrap().len(), 1);
+    assert_eq!(alice_orgs["items"][0]["id"], "acme");
+    assert_eq!(alice_orgs["items"][0]["owners"], json!([]));
+    assert_eq!(alice_orgs["items"][0]["projects"], json!(["shop"]));
+    assert!(!alice_orgs.to_string().contains("olivia"));
+    assert!(!alice_orgs.to_string().contains("beta"));
+    assert!(!alice_orgs.to_string().contains("mobile"));
+
+    let alice_teams = rpc(&d, &alice, "team.list", json!({})).await.unwrap();
+    assert_eq!(alice_teams["can_manage"], false);
+    assert_eq!(alice_teams["items"].as_array().unwrap().len(), 1);
+    assert_eq!(alice_teams["items"][0]["id"], "checkout");
+    assert_eq!(alice_teams["items"][0]["members"], json!(["alice"]));
+    assert_eq!(alice_teams["items"][0]["projects"], json!(["shop"]));
+    assert!(!alice_teams.to_string().contains("carol"));
+    assert!(!alice_teams.to_string().contains("ios"));
+    assert!(!alice_teams.to_string().contains("treasury"));
+
+    let eve = user_with_groups("eve", Role::Runner, &["web-eng"]);
+    let eve_projects = rpc(&d, &eve, "project.list", json!({})).await.unwrap();
+    assert_eq!(eve_projects["items"], json!(["shop="]));
+
+    let run = rpc(
+        &d,
+        &eve,
+        "run.start",
+        json!({"project": "shop", "workflow": "review", "inputs": {"review": "true"}, "idempotency_key": "eve-1"}),
+    )
+    .await
+    .unwrap();
+    let run_id = run["id"].as_str().unwrap().to_string();
+    assert_eq!(run["target"]["workspace"], "acme-dev");
+
+    drop(d);
+    let d = open(&tmp);
+    let persisted_ws = rpc(&d, &olivia, "workspace.list", json!({})).await.unwrap();
+    let dev_ws = persisted_ws["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["id"] == "acme-dev")
+        .unwrap();
+    assert_eq!(
+        dev_ws["members"],
+        json!([{"subject": "team:checkout", "project": "shop", "access": "run"}])
+    );
+
+    assert!(rpc(&d, &eve, "run.get", json!({"run_id": &run_id}))
+        .await
+        .is_ok());
+    assert!(rpc(
+        &d,
+        &eve,
+        "subscribe",
+        json!({"topic": format!("run:{run_id}")})
+    )
+    .await
+    .is_ok());
+    let notif = SubscriptionEvent::DecisionsChanged {
+        topic: format!("run:{run_id}"),
+        run_id: yunta_domain::id::RunId::parse(&run_id).unwrap(),
+        revision: 1,
+        decisions: Vec::new(),
+    }
+    .into_notification();
+    let subs: HashSet<String> = [format!("run:{run_id}")].into_iter().collect();
+    assert!(d
+        .filter_notification_for_auth(&eve, &subs, notif.clone())
+        .is_some());
+
+    let mut updated_team = checkout_team.clone();
+    updated_team["members"] = json!(["alice"]);
+    rpc(&d, &olivia, "team.save", json!({"team": updated_team}))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        rpc(&d, &eve, "run.get", json!({"run_id": &run_id}))
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Forbidden
+    );
+    assert_eq!(
+        rpc(&d, &eve, "run.list", json!({"all": true}))
+            .await
+            .unwrap()["items"],
+        json!([])
+    );
+    assert_eq!(
+        rpc(&d, &eve, "decision.list", json!({})).await.unwrap()["items"],
+        json!([])
+    );
+    assert_eq!(
+        rpc(
+            &d,
+            &eve,
+            "subscribe",
+            json!({"topic": format!("run:{run_id}")})
+        )
+        .await
+        .unwrap_err()
+        .code,
+        ErrorCode::Forbidden
+    );
+    assert!(d.filter_notification_for_auth(&eve, &subs, notif).is_none());
+
+    let team_now = rpc(&d, &olivia, "team.list", json!({"organization": "acme"}))
+        .await
+        .unwrap();
+    let checkout_rev = team_now["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == "checkout")
+        .unwrap()["revision"]
+        .as_u64()
+        .unwrap();
+    let rm_team_err = rpc(
+        &d,
+        &olivia,
+        "team.remove",
+        json!({"id": "checkout", "revision": checkout_rev}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(rm_team_err.code, ErrorCode::Refused);
+    assert_eq!(rm_team_err.rule.as_deref(), Some("team_in_use"));
+
+    let rm_org_ref = rpc(
+        &d,
+        &user("admin", Role::Admin),
+        "organization.remove",
+        json!({"id": "acme", "revision": acme["revision"]}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(rm_org_ref.code, ErrorCode::Refused);
+    assert_eq!(rm_org_ref.rule.as_deref(), Some("organization_in_use"));
+
+    let rm_proj_ref = rpc(
+        &d,
+        &user("admin", Role::Admin),
+        "project.remove",
+        json!({"name": "shop"}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(rm_proj_ref.code, ErrorCode::Refused);
+}
+
+/// Delegated workspace administration allows editing members and channels only,
+/// hides automation rules while preserving them on membership-only saves,
+/// ignores client-supplied derived fields, and blocks any self-grant or elevation.
+/// Reached by: `crates/domain/src/workspaces.rs`, `crates/server/src/dispatch/organizations.rs`, `crates/server/src/dispatch/workspaces.rs`.
+#[tokio::test]
+async fn delegated_workspace_admin_manages_members_and_channels_without_execution_or_self_elevation(
+) {
+    let (tmp, d) = fixture().await;
+
+    admin(
+        &d,
+        "organization.save",
+        json!({"organization": {
+            "id": "acme",
+            "name": "Acme",
+            "revision": 0,
+            "owners": ["olivia"],
+            "projects": ["shop", "mobile"]
+        }}),
+    )
+    .await;
+    admin(
+        &d,
+        "team.save",
+        json!({"team": {
+            "id": "ops",
+            "name": "Ops",
+            "revision": 0,
+            "organization": "acme",
+            "members": ["dana"],
+            "projects": []
+        }}),
+    )
+    .await;
+    let ws = admin(
+        &d,
+        "workspace.save",
+        json!({"workspace": {
+            "id": "storefront",
+            "name": "Storefront",
+            "revision": 0,
+            "organization": "acme",
+            "projects": ["shop"],
+            "administrators": ["dana"],
+            "members": [
+                {"subject": "alice", "project": "shop", "access": "read"}
+            ],
+            "automations": [{
+                "id": "gh-shop",
+                "source": "github",
+                "pattern": "checkout",
+                "project": "shop",
+                "workflow": "review",
+                "enabled": true
+            }]
+        }}),
+    )
+    .await;
+    assert_eq!(ws["can_configure"], true);
+    assert_eq!(ws["project_access"], json!({"shop": "approve"}));
+
+    let dana = user_with_groups("dana", Role::Viewer, &["support"]);
+    let list = rpc(&d, &dana, "workspace.list", json!({})).await.unwrap();
+    assert_eq!(list["can_manage"], false);
+    assert_eq!(list["items"].as_array().unwrap().len(), 1);
+    let dana_ws = &list["items"][0];
+    assert_eq!(dana_ws["id"], "storefront");
+    assert_eq!(dana_ws["can_manage"], true);
+    assert_eq!(dana_ws["can_configure"], false);
+    assert_eq!(dana_ws["project_access"], json!({}));
+    assert!(dana_ws.get("automations").is_none());
+
+    assert_eq!(
+        rpc(&d, &dana, "project.list", json!({})).await.unwrap()["items"],
+        json!([])
+    );
+    assert_eq!(
+        rpc(
+            &d,
+            &dana,
+            "run.start",
+            json!({"workspace": "storefront", "project": "shop", "workflow": "review"})
+        )
+        .await
+        .unwrap_err()
+        .code,
+        ErrorCode::Forbidden
+    );
+
+    let mut edited = dana_ws.clone();
+    edited["members"] = json!([
+        {"subject": "alice", "project": "shop", "access": "run"}
+    ]);
+    edited["channels"] = json!([
+        {"team_id": "T1", "channel_id": "C1", "project": "shop"}
+    ]);
+    edited["can_configure"] = json!(true);
+    edited["project_access"] = json!({"shop": "approve"});
+    let saved = rpc(&d, &dana, "workspace.save", json!({"workspace": edited}))
+        .await
+        .unwrap();
+    assert_eq!(saved["channels"].as_array().unwrap().len(), 1);
+    assert_eq!(saved["can_manage"], true);
+    assert_eq!(saved["can_configure"], false);
+    assert_eq!(saved["project_access"], json!({}));
+    assert!(saved.get("automations").is_none());
+
+    // Derived response fields never enter the persisted catalog record.
+    let (_, persisted_catalog) = d
+        .engine()
+        .store_arc()
+        .workspace_head("catalog")
+        .unwrap()
+        .unwrap();
+    for derived_field in [
+        "\"can_manage\"",
+        "\"can_configure\"",
+        "\"project_access\"",
+        "\"available_operations\"",
+        "\"available_contracts\"",
+    ] {
+        assert!(
+            !persisted_catalog.contains(derived_field),
+            "persisted catalog must omit derived field {derived_field}"
+        );
+    }
+
+    drop(d);
+    let d = open(&tmp);
+    let admin_after = admin(&d, "workspace.list", json!({})).await;
+    assert_eq!(
+        admin_after["items"][0]["automations"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(admin_after["items"][0]["automations"][0]["id"], "gh-shop");
+
+    for (field, value) in [
+        (
+            "automations",
+            json!([{
+                "id": "sneaky-rule",
+                "source": "github",
+                "pattern": "urgent",
+                "project": "shop",
+                "workflow": "review",
+                "enabled": true
+            }]),
+        ),
+        (
+            "automations",
+            admin_after["items"][0]["automations"].clone(),
+        ),
+        ("projects", json!(["shop", "mobile"])),
+        ("administrators", json!(["dana", "mallory"])),
+    ] {
+        let mut forbidden_edit = saved.clone();
+        forbidden_edit[field] = value;
+        let err = rpc(
+            &d,
+            &dana,
+            "workspace.save",
+            json!({"workspace": forbidden_edit}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Forbidden);
+        assert_eq!(err.rule.as_deref(), Some("workspace_admin_scope"));
+    }
+
+    for self_subject in ["dana", "group:support", "team:ops"] {
+        let mut attempt = saved.clone();
+        attempt["members"] = json!([
+            {"subject": "alice", "project": "shop", "access": "run"},
+            {"subject": self_subject, "project": "shop", "access": "read"}
+        ]);
+        let err = rpc(&d, &dana, "workspace.save", json!({"workspace": attempt}))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Forbidden);
+        assert_eq!(err.rule.as_deref(), Some("workspace_self_elevation"));
+    }
+
+    let rm_err = rpc(
+        &d,
+        &dana,
+        "workspace.remove",
+        json!({"id": "storefront", "revision": saved["revision"]}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(rm_err.code, ErrorCode::Forbidden);
+
+    let mut scoped_dana = dana.clone();
+    scoped_dana.project = Some("shop".into());
+    let scoped_err = rpc(
+        &d,
+        &scoped_dana,
+        "workspace.save",
+        json!({"workspace": saved}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(scoped_err.code, ErrorCode::Forbidden);
+    assert_eq!(scoped_err.rule.as_deref(), Some("project_scope_denied"));
+
+    let stale_err = rpc(&d, &dana, "workspace.save", json!({"workspace": ws}))
+        .await
+        .unwrap_err();
+    assert_eq!(stale_err.code, ErrorCode::Conflict);
+}
+
+/// Preserves unmanaged access before catalog activation, supports org-less workspaces,
+/// and applies organization policy rate limits to directory RPCs.
+/// Reached by: `crates/server/src/dispatch/organizations.rs`, `crates/server/src/dispatch/workspaces.rs`, `crates/server/src/dispatch.rs`.
+#[tokio::test]
+async fn policy_limits_and_historical_catalog_compatibility_hold_with_organizations() {
+    let (_tmp, d) = fixture().await;
+
+    assert_eq!(admin(&d, "workspace.enabled", json!({})).await, false);
+    assert_eq!(
+        rpc(&d, &user("alice", Role::Viewer), "project.list", json!({}))
+            .await
+            .unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        5
+    );
+
+    let unscoped_ws = admin(
+        &d,
+        "workspace.save",
+        json!({"workspace": {
+            "id": "classic",
+            "name": "Classic",
+            "projects": ["billing"],
+            "members": [{"subject": "group:finance", "project": "billing", "access": "run"}]
+        }}),
+    )
+    .await;
+    assert_eq!(unscoped_ws.get("organization"), None);
+    let fin = user_with_groups("fiona", Role::Runner, &["finance"]);
+    assert_eq!(
+        rpc(&d, &fin, "project.list", json!({})).await.unwrap()["items"],
+        json!(["billing="])
+    );
+
+    let conflict_org = rpc(
+        &d,
+        &user("admin", Role::Admin),
+        "organization.save",
+        json!({"organization": {
+            "id": "acme",
+            "name": "Acme",
+            "revision": 0,
+            "owners": [],
+            "projects": ["billing"]
+        }}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(conflict_org.code, ErrorCode::Invalid);
+
+    admin(
+        &d,
+        "policy.save",
+        json!(PolicySaveParams {
+            policy: OrgPolicy {
+                rate_limit_per_minute: Some(2),
+                ..OrgPolicy::default()
+            },
+            ttl_ms: Some(60_000),
+        }),
+    )
+    .await;
+    let viewer = user("rate-test", Role::Viewer);
+    rpc(&d, &viewer, "organization.list", json!({}))
+        .await
+        .unwrap();
+    rpc(&d, &viewer, "team.list", json!({})).await.unwrap();
+    let limited = rpc(&d, &viewer, "organization.list", json!({}))
+        .await
+        .unwrap_err();
+    assert_eq!(limited.code, ErrorCode::Refused);
+    assert_eq!(limited.rule.as_deref(), Some("rate_limited"));
+}
+
+/// Server-derived workspace projections report effective role/scope/team-capped
+/// `project_access`, distinguish `can_configure` from `can_manage`, and redact
+/// published operation contracts to `{name, inputs, outputs}` without leaking owner metadata.
+/// Reached by: `crates/domain/src/workspaces.rs`, `crates/server/src/dispatch/organizations.rs`, `crates/server/src/dispatch/workspaces.rs`.
+#[tokio::test]
+async fn workspace_projections_respect_roles_scoped_tokens_and_redact_operation_contracts() {
+    let (_tmp, d) = fixture().await;
+
+    admin(
+        &d,
+        "organization.save",
+        json!({"organization": {
+            "id": "acme",
+            "name": "Acme",
+            "revision": 0,
+            "owners": ["olivia"],
+            "projects": ["shop", "mobile"]
+        }}),
+    )
+    .await;
+    admin(
+        &d,
+        "organization.save",
+        json!({"organization": {
+            "id": "beta",
+            "name": "Beta",
+            "revision": 0,
+            "owners": ["bruce"],
+            "projects": ["vault"]
+        }}),
+    )
+    .await;
+    admin(
+        &d,
+        "team.save",
+        json!({"team": {
+            "id": "checkout",
+            "name": "Checkout",
+            "revision": 0,
+            "organization": "acme",
+            "members": ["group:web-eng"],
+            "projects": ["shop"]
+        }}),
+    )
+    .await;
+    admin(
+        &d,
+        "workspace.save",
+        json!({"workspace": {
+            "id": "acme-dev",
+            "name": "Acme Dev",
+            "revision": 0,
+            "organization": "acme",
+            "projects": ["shop", "mobile"],
+            "administrators": ["dana"],
+            "members": [
+                {"subject": "bob", "project": "shop", "access": "read"},
+                {"subject": "alice", "project": "shop", "access": "run"},
+                {"subject": "team:checkout", "project": "shop", "access": "approve"},
+                {"subject": "olivia", "project": "shop", "access": "approve"},
+                {"subject": "olivia", "project": "mobile", "access": "run"}
+            ],
+            "automations": [{
+                "id": "secret-mobile-rule",
+                "source": "github",
+                "pattern": "crash",
+                "project": "mobile",
+                "workflow": "review",
+                "enabled": true
+            }]
+        }}),
+    )
+    .await;
+    admin(
+        &d,
+        "workspace.save",
+        json!({"workspace": {
+            "id": "acme-sibling",
+            "name": "Acme Sibling",
+            "revision": 0,
+            "organization": "acme",
+            "projects": ["mobile"]
+        }}),
+    )
+    .await;
+    admin(
+        &d,
+        "workspace.save",
+        json!({"workspace": {
+            "id": "acme-bank",
+            "name": "Acme Bank",
+            "revision": 0,
+            "organization": "acme",
+            "projects": ["mobile"],
+            "operations": [{
+                "name": "reconcile",
+                "project": "mobile",
+                "workflow": "review",
+                "consumers": ["acme-dev", "acme-sibling"],
+                "inputs": ["order-id"],
+                "outputs": ["ledger-ref"]
+            }]
+        }}),
+    )
+    .await;
+    admin(
+        &d,
+        "workspace.save",
+        json!({"workspace": {
+            "id": "beta-ws",
+            "name": "Beta WS",
+            "revision": 0,
+            "organization": "beta",
+            "projects": ["vault"]
+        }}),
+    )
+    .await;
+
+    let bob = user("bob", Role::Viewer);
+    let bob_list = rpc(&d, &bob, "workspace.list", json!({})).await.unwrap();
+    assert_eq!(bob_list["can_manage"], false);
+    assert_eq!(bob_list["items"].as_array().unwrap().len(), 1);
+    let bob_ws = &bob_list["items"][0];
+    assert_eq!(bob_ws["id"], "acme-dev");
+    assert_eq!(bob_ws["projects"], json!(["shop"]));
+    assert_eq!(bob_ws["can_manage"], false);
+    assert_eq!(bob_ws["can_configure"], false);
+    assert_eq!(bob_ws["project_access"], json!({"shop": "read"}));
+    assert_eq!(bob_ws["available_operations"], json!(["reconcile"]));
+    assert_eq!(
+        bob_ws["available_contracts"],
+        json!([{"name": "reconcile", "inputs": ["order-id"], "outputs": ["ledger-ref"]}])
+    );
+    assert!(bob_ws.get("automations").is_none());
+    let bob_raw = bob_list.to_string();
+    for forbidden in [
+        "acme-bank",
+        "acme-sibling",
+        "mobile",
+        "review",
+        "secret-mobile-rule",
+        "beta",
+    ] {
+        assert!(
+            !bob_raw.contains(forbidden),
+            "leaked `{forbidden}` to reader"
+        );
+    }
+
+    let alice_viewer = user("alice", Role::Viewer);
+    let alice_ws = &rpc(&d, &alice_viewer, "workspace.list", json!({}))
+        .await
+        .unwrap()["items"][0];
+    assert_eq!(alice_ws["project_access"], json!({"shop": "read"}));
+
+    let eve_runner = user_with_groups("eve", Role::Runner, &["web-eng"]);
+    let eve_ws = &rpc(&d, &eve_runner, "workspace.list", json!({}))
+        .await
+        .unwrap()["items"][0];
+    assert_eq!(eve_ws["project_access"], json!({"shop": "run"}));
+
+    let admin_list = admin(&d, "workspace.list", json!({})).await;
+    let admin_dev = admin_list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["id"] == "acme-dev")
+        .unwrap();
+    assert_eq!(admin_dev["can_configure"], true);
+    assert_eq!(admin_dev["can_manage"], true);
+    assert_eq!(
+        admin_dev["project_access"],
+        json!({"mobile": "approve", "shop": "approve"})
+    );
+    assert_eq!(admin_dev["automations"].as_array().unwrap().len(), 1);
+
+    let scoped_admin =
+        AuthContext::remote_principal("admin".into(), Role::Admin, Some("shop".into()));
+    let scoped_admin_ws = rpc(&d, &scoped_admin, "workspace.list", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(scoped_admin_ws["can_manage"], false);
+    assert_eq!(scoped_admin_ws["items"], json!([]));
+    let scoped_admin_orgs = rpc(&d, &scoped_admin, "organization.list", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(scoped_admin_orgs["can_create"], false);
+    assert_eq!(scoped_admin_orgs["can_manage"], false);
+    assert_eq!(scoped_admin_orgs["managed_ids"], json!([]));
+    assert_eq!(scoped_admin_orgs["items"], json!([]));
+
+    let scoped_olivia =
+        AuthContext::remote_principal("olivia".into(), Role::Approver, Some("shop".into()));
+    let scoped_ws_list = rpc(&d, &scoped_olivia, "workspace.list", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(scoped_ws_list["can_manage"], false);
+    assert_eq!(scoped_ws_list["items"].as_array().unwrap().len(), 1);
+    let scoped_ws = &scoped_ws_list["items"][0];
+    assert_eq!(scoped_ws["projects"], json!(["shop"]));
+    assert_eq!(scoped_ws["can_manage"], false);
+    assert_eq!(scoped_ws["can_configure"], false);
+    assert_eq!(scoped_ws["project_access"], json!({"shop": "approve"}));
+    assert!(scoped_ws.get("automations").is_none());
+
+    let scoped_orgs = rpc(&d, &scoped_olivia, "organization.list", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(scoped_orgs["can_create"], false);
+    assert_eq!(scoped_orgs["can_manage"], false);
+    assert_eq!(scoped_orgs["managed_ids"], json!([]));
+    assert_eq!(scoped_orgs["items"].as_array().unwrap().len(), 1);
+    assert_eq!(scoped_orgs["items"][0]["id"], "acme");
+    assert_eq!(scoped_orgs["items"][0]["owners"], json!([]));
+    assert_eq!(scoped_orgs["items"][0]["projects"], json!(["shop"]));
+
+    let mut scoped_eve = user_with_groups("eve", Role::Runner, &["web-eng"]);
+    scoped_eve.project = Some("vault".into());
+    assert_eq!(
+        rpc(&d, &scoped_eve, "organization.list", json!({}))
+            .await
+            .unwrap()["items"],
+        json!([])
+    );
+    assert_eq!(
+        rpc(&d, &scoped_eve, "team.list", json!({})).await.unwrap()["items"],
+        json!([])
+    );
+}
+
+/// Multi-org owners receive `can_create: false`, only their own sorted `managed_ids`,
+/// full configuration only on owned-org workspaces (with empty `project_access` when
+/// ungranted), and redacted non-owner views of any other readable organization.
+/// Reached by: `crates/domain/src/organizations.rs`, `crates/server/src/dispatch/organizations.rs`, `crates/server/src/dispatch/workspaces.rs`.
+#[tokio::test]
+async fn multi_org_owner_receives_scoped_managed_ids_and_redacted_non_owner_orgs() {
+    let (_tmp, d) = fixture().await;
+
+    for (id, name, owners, projects) in [
+        ("acme", "Acme", json!(["olivia"]), json!(["shop", "mobile"])),
+        (
+            "beta",
+            "Beta",
+            json!(["group:beta-owners"]),
+            json!(["vault"]),
+        ),
+        ("gamma", "Gamma", json!(["grace"]), json!(["billing"])),
+    ] {
+        admin(
+            &d,
+            "organization.save",
+            json!({"organization": {
+                "id": id,
+                "name": name,
+                "revision": 0,
+                "owners": owners,
+                "projects": projects
+            }}),
+        )
+        .await;
+    }
+    admin(
+        &d,
+        "workspace.save",
+        json!({"workspace": {
+            "id": "acme-ws",
+            "name": "Acme WS",
+            "revision": 0,
+            "organization": "acme",
+            "projects": ["shop"],
+            "automations": [{
+                "id": "acme-rule",
+                "source": "github",
+                "pattern": "bug",
+                "project": "shop",
+                "workflow": "review",
+                "enabled": true
+            }]
+        }}),
+    )
+    .await;
+    admin(
+        &d,
+        "workspace.save",
+        json!({"workspace": {
+            "id": "gamma-ws",
+            "name": "Gamma WS",
+            "revision": 0,
+            "organization": "gamma",
+            "projects": ["billing"],
+            "members": [{"subject": "olivia", "project": "billing", "access": "read"}],
+            "automations": [{
+                "id": "gamma-rule",
+                "source": "github",
+                "pattern": "invoice",
+                "project": "billing",
+                "workflow": "review",
+                "enabled": true
+            }]
+        }}),
+    )
+    .await;
+
+    let admin_orgs = admin(&d, "organization.list", json!({})).await;
+    assert_eq!(admin_orgs["can_create"], true);
+    assert_eq!(admin_orgs["can_manage"], true);
+    assert_eq!(admin_orgs["managed_ids"], json!(["acme", "beta", "gamma"]));
+
+    let olivia = user_with_groups("olivia", Role::Viewer, &["beta-owners"]);
+    let olivia_orgs = rpc(&d, &olivia, "organization.list", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(olivia_orgs["can_create"], false);
+    assert_eq!(olivia_orgs["can_manage"], true);
+    assert_eq!(olivia_orgs["managed_ids"], json!(["acme", "beta"]));
+    let org_items = olivia_orgs["items"].as_array().unwrap();
+    assert_eq!(org_items.len(), 3);
+    assert_eq!(org_items[0]["owners"], json!(["olivia"]));
+    assert_eq!(org_items[1]["owners"], json!(["group:beta-owners"]));
+    assert_eq!(org_items[2]["id"], "gamma");
+    assert_eq!(org_items[2]["owners"], json!([]));
+    assert_eq!(org_items[2]["projects"], json!(["billing"]));
+    assert!(!olivia_orgs.to_string().contains("grace"));
+
+    let olivia_ws = rpc(&d, &olivia, "workspace.list", json!({})).await.unwrap();
+    assert_eq!(olivia_ws["can_manage"], true);
+    let acme_ws = olivia_ws["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["id"] == "acme-ws")
+        .unwrap();
+    assert_eq!(acme_ws["can_configure"], true);
+    assert_eq!(acme_ws["can_manage"], true);
+    assert_eq!(acme_ws["project_access"], json!({}));
+    assert_eq!(acme_ws["automations"].as_array().unwrap().len(), 1);
+
+    let gamma_ws = olivia_ws["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["id"] == "gamma-ws")
+        .unwrap();
+    assert_eq!(gamma_ws["can_configure"], false);
+    assert_eq!(gamma_ws["can_manage"], false);
+    assert_eq!(gamma_ws["project_access"], json!({"billing": "read"}));
+    assert!(gamma_ws.get("automations").is_none());
+
+    assert_eq!(
+        rpc(&d, &olivia, "team.list", json!({"organization": "beta"}))
+            .await
+            .unwrap()["can_manage"],
+        true
+    );
+    assert_eq!(
+        rpc(&d, &olivia, "team.list", json!({"organization": "gamma"}))
+            .await
+            .unwrap()["can_manage"],
+        false
+    );
+}
+
+/// Creating the first organization activates server-wide catalog checks for unassigned
+/// projects even without workspaces, and checks remain sticky after removing the last record.
+/// Reached by: `crates/server/src/dispatch/organizations.rs`, `crates/server/src/dispatch/workspaces.rs`, `crates/server/src/dispatch/access.rs`.
+#[tokio::test]
+async fn first_organization_activates_catalog_checks_and_stays_sticky_after_removal() {
+    let (tmp, d) = fixture().await;
+    let alice = user("alice", Role::Viewer);
+
+    assert_eq!(admin(&d, "workspace.enabled", json!({})).await, false);
+    assert_eq!(
+        rpc(&d, &alice, "project.list", json!({})).await.unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        5
+    );
+
+    let org = admin(
+        &d,
+        "organization.save",
+        json!({"organization": {
+            "id": "acme",
+            "name": "Acme",
+            "revision": 0,
+            "owners": ["olivia"],
+            "projects": ["shop"]
+        }}),
+    )
+    .await;
+    assert_eq!(admin(&d, "workspace.enabled", json!({})).await, true);
+    assert_eq!(
+        rpc(&d, &alice, "project.list", json!({})).await.unwrap()["items"],
+        json!([])
+    );
+
+    admin(
+        &d,
+        "organization.remove",
+        json!({"id": "acme", "revision": org["revision"]}),
+    )
+    .await;
+    assert_eq!(admin(&d, "workspace.enabled", json!({})).await, true);
+    assert_eq!(
+        rpc(&d, &alice, "project.list", json!({})).await.unwrap()["items"],
+        json!([])
+    );
+
+    drop(d);
+    let d = open(&tmp);
+    assert_eq!(admin(&d, "workspace.enabled", json!({})).await, true);
+    assert_eq!(
+        admin(&d, "organization.list", json!({})).await["items"],
+        json!([])
+    );
+    assert_eq!(
+        rpc(&d, &alice, "project.list", json!({})).await.unwrap()["items"],
+        json!([])
+    );
+}
+
+fn register_local_source(
+    engine: &Engine,
+    source_id: &str,
+    rel_dir: &str,
+    file_name: &str,
+    body: &str,
+    allowed_groups: &[&str],
+) {
+    let dir = engine.project_root().join(rel_dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(file_name), body).unwrap();
+    engine
+        .knowledge()
+        .register_project_source(KnowledgeSourceSpec {
+            source_id: source_id.into(),
+            kind: KnowledgeSourceKind::Local,
+            location: rel_dir.into(),
+            git_ref: None,
+            precedence: 100,
+            mode: KnowledgeMode::Both,
+            required: false,
+            allowed_projects: Vec::new(),
+            allowed_groups: allowed_groups.iter().map(|g| (*g).to_owned()).collect(),
+            pinned_sha: None,
+        })
+        .unwrap();
+}
+
+fn source_ids(resp: &Value) -> Vec<String> {
+    resp["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["source_id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// Public `knowledge.sources`, `knowledge.resolve`, `knowledge.search`, and `knowledge.get`
+/// RPCs bind to the selected project, filter by `workspace.knowledge` and live team grants,
+/// ignore remote client-supplied `actor_groups`, cut access on membership removal, and
+/// preserve unmanaged local/no-catalog behavior.
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/server/src/dispatch/access.rs`, `crates/server/src/dispatch/workspaces.rs`, `crates/server/src/dispatch/organizations.rs`.
+#[tokio::test]
+async fn project_knowledge_rpc_binds_selected_project_workspace_attachments_and_live_team_grants() {
+    let (tmp, d) = fixture().await;
+    let mobile_engine = d.engine_for_local_root(&tmp.path().join("mobile")).unwrap();
+
+    register_local_source(
+        d.engine(),
+        "shop-attached",
+        "kb/attached",
+        "guide.md",
+        "Shop attached guide: shop-attached-token\n",
+        &[],
+    );
+    register_local_source(
+        d.engine(),
+        "shop-unattached",
+        "kb/unattached",
+        "secret.md",
+        "Shop unattached secret: shop-unattached-token\n",
+        &[],
+    );
+    register_local_source(
+        &mobile_engine,
+        "mobile-attached",
+        "kb/attached",
+        "handbook.md",
+        "Mobile attached handbook: mobile-attached-token\n",
+        &[],
+    );
+    register_local_source(
+        &mobile_engine,
+        "mobile-unattached",
+        "kb/unattached",
+        "private.md",
+        "Mobile unattached private: mobile-unattached-token\n",
+        &[],
+    );
+    register_local_source(
+        &mobile_engine,
+        "mobile-sec",
+        "kb/restricted",
+        "ops.md",
+        "Mobile group secret: mobile-group-secret-token\n",
+        &["sec-ops"],
+    );
+
+    // Local/no-catalog behavior before any organization or workspace exists.
+    let local_admin = AuthContext::local_admin("admin".into());
+    assert_eq!(
+        source_ids(
+            &rpc(&d, &local_admin, "knowledge.sources", json!({}))
+                .await
+                .unwrap()
+        ),
+        vec!["shop-attached", "shop-unattached"]
+    );
+    let default_get = rpc(
+        &d,
+        &local_admin,
+        "knowledge.get",
+        json!({"source_id": "shop-unattached", "path": "secret.md"}),
+    )
+    .await
+    .unwrap();
+    assert!(default_get["content"]
+        .as_str()
+        .unwrap()
+        .contains("shop-unattached-token"));
+
+    assert_eq!(
+        source_ids(
+            &rpc(
+                &d,
+                &local_admin,
+                "knowledge.sources",
+                json!({"project_id": "mobile"})
+            )
+            .await
+            .unwrap()
+        ),
+        vec!["mobile-attached", "mobile-sec", "mobile-unattached"]
+    );
+    let unmanaged_mobile_resolve = rpc(
+        &d,
+        &local_admin,
+        "knowledge.resolve",
+        json!({"project_id": "mobile"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        unmanaged_mobile_resolve["compiled"]["injected_docs"],
+        json!([
+            "mobile-attached:handbook.md",
+            "mobile-unattached:private.md"
+        ])
+    );
+    let unmanaged_mobile_search = rpc(
+        &d,
+        &local_admin,
+        "knowledge.search",
+        json!({"project_id": "mobile", "query": "mobile-attached-token"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(unmanaged_mobile_search["hits"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        unmanaged_mobile_search["hits"][0]["source_id"],
+        "mobile-attached"
+    );
+    let unmanaged_mobile_get = rpc(
+        &d,
+        &local_admin,
+        "knowledge.get",
+        json!({"project_id": "mobile", "source_id": "mobile-attached", "path": "handbook.md"}),
+    )
+    .await
+    .unwrap();
+    assert!(unmanaged_mobile_get["content"]
+        .as_str()
+        .unwrap()
+        .contains("mobile-attached-token"));
+
+    let unmanaged_remote = user("bob", Role::Viewer);
+    let spoofed_unmanaged = rpc(
+        &d,
+        &unmanaged_remote,
+        "knowledge.search",
+        json!({
+            "project_id": "mobile",
+            "query": "mobile-group-secret-token",
+            "actor_groups": ["sec-ops"]
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(spoofed_unmanaged["hits"], json!([]));
+
+    // Admin sets up organization, teams, and two project workspaces with explicit knowledge attachments.
+    admin(
+        &d,
+        "organization.save",
+        json!({"organization": {
+            "id": "acme",
+            "name": "Acme",
+            "revision": 0,
+            "owners": ["olivia"],
+            "projects": ["shop", "mobile"]
+        }}),
+    )
+    .await;
+    admin(
+        &d,
+        "team.save",
+        json!({"team": {
+            "id": "checkout",
+            "name": "Checkout",
+            "revision": 0,
+            "organization": "acme",
+            "members": ["alice"],
+            "projects": ["shop"]
+        }}),
+    )
+    .await;
+    let ios_team = admin(
+        &d,
+        "team.save",
+        json!({"team": {
+            "id": "ios",
+            "name": "iOS",
+            "revision": 0,
+            "organization": "acme",
+            "members": ["carol", "group:mobile-eng"],
+            "projects": ["mobile"]
+        }}),
+    )
+    .await;
+    admin(
+        &d,
+        "workspace.save",
+        json!({"workspace": {
+            "id": "ws-shop",
+            "name": "Shop Workspace",
+            "revision": 0,
+            "organization": "acme",
+            "projects": ["shop"],
+            "members": [
+                {"subject": "team:checkout", "project": "shop", "access": "read"}
+            ],
+            "knowledge": ["shop-attached"]
+        }}),
+    )
+    .await;
+    let ws_mobile = admin(
+        &d,
+        "workspace.save",
+        json!({"workspace": {
+            "id": "ws-mobile",
+            "name": "Mobile Workspace",
+            "revision": 0,
+            "organization": "acme",
+            "projects": ["mobile"],
+            "members": [
+                {"subject": "team:ios", "project": "mobile", "access": "read"}
+            ],
+            "knowledge": ["mobile-attached", "mobile-sec"]
+        }}),
+    )
+    .await;
+
+    // Admin sees and retrieves selected project knowledge across projects.
+    assert_eq!(
+        source_ids(&admin(&d, "knowledge.sources", json!({"project_id": "mobile"})).await),
+        vec!["mobile-attached", "mobile-sec", "mobile-unattached"]
+    );
+    let admin_mobile_get = admin(
+        &d,
+        "knowledge.get",
+        json!({"project_id": "mobile", "source_id": "mobile-unattached", "path": "private.md"}),
+    )
+    .await;
+    assert!(admin_mobile_get["content"]
+        .as_str()
+        .unwrap()
+        .contains("mobile-unattached-token"));
+
+    // Member authorized via live team grant sees attached source and excludes unattached sources.
+    let eve = user_with_groups("eve", Role::Viewer, &["mobile-eng"]);
+    assert_eq!(
+        source_ids(
+            &rpc(
+                &d,
+                &eve,
+                "knowledge.sources",
+                json!({"project_id": "mobile"})
+            )
+            .await
+            .unwrap()
+        ),
+        vec!["mobile-attached"]
+    );
+    let eve_resolve = rpc(
+        &d,
+        &eve,
+        "knowledge.resolve",
+        json!({"project_id": "mobile"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        eve_resolve["compiled"]["injected_docs"],
+        json!(["mobile-attached:handbook.md"])
+    );
+    let eve_md = eve_resolve["compiled"]["markdown"].as_str().unwrap();
+    assert!(eve_md.contains("mobile-attached-token"));
+    assert!(!eve_md.contains("mobile-unattached-token"));
+    assert!(!eve_md.contains("mobile-group-secret-token"));
+    assert!(!eve_md.contains("shop-attached-token"));
+    assert!(!eve_resolve["pins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["source_id"] == "mobile-unattached"));
+
+    let eve_search = rpc(
+        &d,
+        &eve,
+        "knowledge.search",
+        json!({"project_id": "mobile", "query": "mobile-attached-token"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(eve_search["hits"].as_array().unwrap().len(), 1);
+    assert_eq!(eve_search["hits"][0]["source_id"], "mobile-attached");
+
+    let eve_unattached_search = rpc(
+        &d,
+        &eve,
+        "knowledge.search",
+        json!({"project_id": "mobile", "query": "mobile-unattached-token"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(eve_unattached_search["hits"], json!([]));
+
+    assert_eq!(
+        rpc(
+            &d,
+            &eve,
+            "knowledge.search",
+            json!({
+                "project_id": "mobile",
+                "source_id": "mobile-unattached",
+                "query": "mobile-unattached-token"
+            }),
+        )
+        .await
+        .unwrap_err()
+        .code,
+        ErrorCode::Forbidden
+    );
+    let eve_get = rpc(
+        &d,
+        &eve,
+        "knowledge.get",
+        json!({"project_id": "mobile", "source_id": "mobile-attached", "path": "handbook.md"}),
+    )
+    .await
+    .unwrap();
+    assert!(eve_get["content"]
+        .as_str()
+        .unwrap()
+        .contains("mobile-attached-token"));
+    assert_eq!(
+        rpc(
+            &d,
+            &eve,
+            "knowledge.get",
+            json!({"project_id": "mobile", "source_id": "mobile-unattached", "path": "private.md"}),
+        )
+        .await
+        .unwrap_err()
+        .code,
+        ErrorCode::Forbidden
+    );
+
+    // Cross-project requests stay denied while shop member sees only shop's attached source.
+    for (method, payload) in [
+        ("knowledge.sources", json!({"project_id": "shop"})),
+        ("knowledge.resolve", json!({"project_id": "shop"})),
+        (
+            "knowledge.search",
+            json!({"project_id": "shop", "query": "shop-attached-token"}),
+        ),
+        (
+            "knowledge.get",
+            json!({"project_id": "shop", "source_id": "shop-attached", "path": "guide.md"}),
+        ),
+    ] {
+        assert_eq!(
+            rpc(&d, &eve, method, payload).await.unwrap_err().code,
+            ErrorCode::Forbidden,
+            "eve must not reach shop via {method}"
+        );
+    }
+
+    let alice = user("alice", Role::Viewer);
+    assert_eq!(
+        source_ids(
+            &rpc(
+                &d,
+                &alice,
+                "knowledge.sources",
+                json!({"project_id": "shop"})
+            )
+            .await
+            .unwrap()
+        ),
+        vec!["shop-attached"]
+    );
+    let alice_get = rpc(
+        &d,
+        &alice,
+        "knowledge.get",
+        json!({"project_id": "shop", "source_id": "shop-attached", "path": "guide.md"}),
+    )
+    .await
+    .unwrap();
+    assert!(alice_get["content"]
+        .as_str()
+        .unwrap()
+        .contains("shop-attached-token"));
+    assert_eq!(
+        rpc(
+            &d,
+            &alice,
+            "knowledge.sources",
+            json!({"project_id": "mobile"})
+        )
+        .await
+        .unwrap_err()
+        .code,
+        ErrorCode::Forbidden
+    );
+
+    // Remote client-supplied actor_groups never grant access to restricted sources or teams.
+    let spoofed_resolve = rpc(
+        &d,
+        &eve,
+        "knowledge.resolve",
+        json!({"project_id": "mobile", "actor_groups": ["sec-ops"]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        spoofed_resolve["compiled"]["injected_docs"],
+        json!(["mobile-attached:handbook.md"])
+    );
+    assert!(!spoofed_resolve["compiled"]["markdown"]
+        .as_str()
+        .unwrap()
+        .contains("mobile-group-secret-token"));
+    let spoofed_search = rpc(
+        &d,
+        &eve,
+        "knowledge.search",
+        json!({
+            "project_id": "mobile",
+            "query": "mobile-group-secret-token",
+            "actor_groups": ["sec-ops"]
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(spoofed_search["hits"], json!([]));
+    assert_eq!(
+        rpc(
+            &d,
+            &eve,
+            "knowledge.get",
+            json!({
+                "project_id": "mobile",
+                "source_id": "mobile-sec",
+                "path": "ops.md",
+                "actor_groups": ["sec-ops"]
+            }),
+        )
+        .await
+        .unwrap_err()
+        .code,
+        ErrorCode::Forbidden
+    );
+
+    let mallory = user("mallory", Role::Viewer);
+    for (method, payload) in [
+        (
+            "knowledge.resolve",
+            json!({"project_id": "mobile", "actor_groups": ["mobile-eng"]}),
+        ),
+        (
+            "knowledge.search",
+            json!({
+                "project_id": "mobile",
+                "query": "mobile-attached-token",
+                "actor_groups": ["mobile-eng"]
+            }),
+        ),
+        (
+            "knowledge.get",
+            json!({
+                "project_id": "mobile",
+                "source_id": "mobile-attached",
+                "path": "handbook.md",
+                "actor_groups": ["mobile-eng"]
+            }),
+        ),
+    ] {
+        assert_eq!(
+            rpc(&d, &mallory, method, payload).await.unwrap_err().code,
+            ErrorCode::Forbidden,
+            "spoofed remote actor_groups must not grant team access via {method}"
+        );
+    }
+
+    let sec_eve = user_with_groups("eve", Role::Viewer, &["mobile-eng", "sec-ops"]);
+    assert_eq!(
+        source_ids(
+            &rpc(
+                &d,
+                &sec_eve,
+                "knowledge.sources",
+                json!({"project_id": "mobile"})
+            )
+            .await
+            .unwrap()
+        ),
+        vec!["mobile-attached", "mobile-sec"]
+    );
+    let sec_get = rpc(
+        &d,
+        &sec_eve,
+        "knowledge.get",
+        json!({"project_id": "mobile", "source_id": "mobile-sec", "path": "ops.md"}),
+    )
+    .await
+    .unwrap();
+    assert!(sec_get["content"]
+        .as_str()
+        .unwrap()
+        .contains("mobile-group-secret-token"));
+
+    // Removing team membership cuts access immediately across all knowledge RPCs.
+    let mut updated_ios = ios_team.clone();
+    updated_ios["members"] = json!(["carol"]);
+    admin(&d, "team.save", json!({"team": updated_ios})).await;
+
+    for (method, payload) in [
+        ("knowledge.sources", json!({"project_id": "mobile"})),
+        ("knowledge.resolve", json!({"project_id": "mobile"})),
+        (
+            "knowledge.search",
+            json!({"project_id": "mobile", "query": "mobile-attached-token"}),
+        ),
+        (
+            "knowledge.get",
+            json!({"project_id": "mobile", "source_id": "mobile-attached", "path": "handbook.md"}),
+        ),
+    ] {
+        assert_eq!(
+            rpc(&d, &eve, method, payload).await.unwrap_err().code,
+            ErrorCode::Forbidden,
+            "removed member must lose access via {method}"
+        );
+    }
+
+    // Remaining team member keeps access until the workspace detaches the source.
+    let carol = user("carol", Role::Viewer);
+    assert_eq!(
+        source_ids(
+            &rpc(
+                &d,
+                &carol,
+                "knowledge.sources",
+                json!({"project_id": "mobile"})
+            )
+            .await
+            .unwrap()
+        ),
+        vec!["mobile-attached"]
+    );
+    let mut detached_ws = ws_mobile.clone();
+    detached_ws["knowledge"] = json!([]);
+    admin(&d, "workspace.save", json!({"workspace": detached_ws})).await;
+
+    assert_eq!(
+        source_ids(
+            &rpc(
+                &d,
+                &carol,
+                "knowledge.sources",
+                json!({"project_id": "mobile"})
+            )
+            .await
+            .unwrap()
+        ),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        rpc(
+            &d,
+            &carol,
+            "knowledge.resolve",
+            json!({"project_id": "mobile"})
+        )
+        .await
+        .unwrap()["compiled"]["injected_docs"],
+        json!([])
+    );
+    assert_eq!(
+        rpc(
+            &d,
+            &carol,
+            "knowledge.search",
+            json!({"project_id": "mobile", "query": "mobile-attached-token"}),
+        )
+        .await
+        .unwrap()["hits"],
+        json!([])
+    );
+    assert_eq!(
+        rpc(
+            &d,
+            &carol,
+            "knowledge.get",
+            json!({"project_id": "mobile", "source_id": "mobile-attached", "path": "handbook.md"}),
+        )
+        .await
+        .unwrap_err()
+        .code,
+        ErrorCode::Forbidden
+    );
+}

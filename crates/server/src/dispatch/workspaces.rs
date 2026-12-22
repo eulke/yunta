@@ -6,11 +6,138 @@ use serde::{Deserialize, Serialize};
 use yunta_domain::workspaces::*;
 use yunta_protocol::methods::Role;
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default)]
 pub(super) struct Catalog {
     pub revision: i64,
     pub items: Vec<Workspace>,
+    pub organizations: Vec<Organization>,
+    pub teams: Vec<Team>,
+    pub(super) actor: String,
+    pub(super) raw_items: Vec<Workspace>,
+}
+
+/// On-disk workspace schema excluding caller-derived response fields.
+#[derive(Serialize, Deserialize)]
+struct PersistedWorkspace {
+    id: String,
+    name: String,
+    #[serde(default)]
+    revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    organization: Option<String>,
+    projects: Vec<String>,
+    #[serde(default)]
+    members: Vec<Member>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    administrators: Vec<String>,
+    #[serde(default)]
+    channels: Vec<Channel>,
+    #[serde(default)]
+    knowledge: Vec<String>,
+    #[serde(default)]
+    operations: Vec<Operation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    automations: Vec<yunta_domain::routing::AutomationRule>,
+}
+
+impl From<&Workspace> for PersistedWorkspace {
+    fn from(w: &Workspace) -> Self {
+        let Workspace {
+            id,
+            name,
+            revision,
+            organization,
+            projects,
+            members,
+            administrators,
+            channels,
+            knowledge,
+            operations,
+            automations,
+            available_operations: _,
+            available_contracts: _,
+            can_manage: _,
+            can_configure: _,
+            project_access: _,
+        } = w;
+        Self {
+            id: id.clone(),
+            name: name.clone(),
+            revision: *revision,
+            organization: organization.clone(),
+            projects: projects.clone(),
+            members: members.clone(),
+            administrators: administrators.clone(),
+            channels: channels.clone(),
+            knowledge: knowledge.clone(),
+            operations: operations.clone(),
+            automations: automations.clone(),
+        }
+    }
+}
+
+impl From<PersistedWorkspace> for Workspace {
+    fn from(w: PersistedWorkspace) -> Self {
+        Self {
+            id: w.id,
+            name: w.name,
+            revision: w.revision,
+            organization: w.organization,
+            projects: w.projects,
+            members: w.members,
+            administrators: w.administrators,
+            channels: w.channels,
+            knowledge: w.knowledge,
+            operations: w.operations,
+            automations: w.automations,
+            available_operations: Vec::new(),
+            available_contracts: Vec::new(),
+            can_manage: None,
+            can_configure: None,
+            project_access: None,
+        }
+    }
+}
+
+/// On-disk catalog snapshot written to the `catalog` stream.
+#[derive(Serialize, Deserialize)]
+struct PersistedCatalog {
+    revision: i64,
+    items: Vec<PersistedWorkspace>,
+    #[serde(default)]
+    organizations: Vec<Organization>,
+    #[serde(default)]
+    teams: Vec<Team>,
     actor: String,
+}
+
+impl From<&Catalog> for PersistedCatalog {
+    fn from(catalog: &Catalog) -> Self {
+        Self {
+            revision: catalog.revision,
+            items: catalog
+                .raw_workspaces()
+                .iter()
+                .map(PersistedWorkspace::from)
+                .collect(),
+            organizations: catalog.organizations.clone(),
+            teams: catalog.teams.clone(),
+            actor: catalog.actor.clone(),
+        }
+    }
+}
+
+impl From<PersistedCatalog> for Catalog {
+    fn from(persisted: PersistedCatalog) -> Self {
+        Self {
+            revision: persisted.revision,
+            items: persisted.items.into_iter().map(Workspace::from).collect(),
+            organizations: persisted.organizations,
+            teams: persisted.teams,
+            actor: persisted.actor,
+            raw_items: Vec::new(),
+        }
+    }
 }
 
 pub(super) fn denied() -> ProtocolError {
@@ -41,6 +168,29 @@ pub(super) fn manager(auth: &AuthContext) -> bool {
     auth.role == Role::Admin && auth.project.is_none()
 }
 
+pub(super) fn role_access_cap(role: Role) -> Option<Access> {
+    match role {
+        Role::Viewer => Some(Access::Read),
+        Role::Runner => Some(Access::Run),
+        Role::Approver | Role::Admin => Some(Access::Approve),
+        Role::Worker | Role::BridgeRelay | Role::Deployer => None,
+    }
+}
+
+pub(super) fn effective_access(w: &Workspace, auth: &AuthContext, project: &str) -> Option<Access> {
+    if !w.projects.iter().any(|p| p == project)
+        || auth.project.as_deref().is_some_and(|s| s != project)
+    {
+        return None;
+    }
+    if manager(auth) {
+        return Some(Access::Approve);
+    }
+    let cap = role_access_cap(auth.role)?;
+    let grant = w.grant(&auth.actor_id, &auth.groups, project)?;
+    Some(grant.min(cap))
+}
+
 pub(super) fn permitted(w: &Workspace, auth: &AuthContext, project: &str, level: Access) -> bool {
     w.projects.iter().any(|p| p == project)
         && auth.project.as_deref().is_none_or(|s| s == project)
@@ -50,6 +200,14 @@ pub(super) fn permitted(w: &Workspace, auth: &AuthContext, project: &str, level:
 }
 
 impl Catalog {
+    pub(super) fn raw_workspaces(&self) -> &[Workspace] {
+        if self.raw_items.is_empty() {
+            &self.items
+        } else {
+            &self.raw_items
+        }
+    }
+
     pub fn get(&self, id: &str) -> Result<&Workspace, ProtocolError> {
         self.items.iter().find(|w| w.id == id).ok_or_else(denied)
     }
@@ -59,8 +217,10 @@ impl Catalog {
         consumer: &str,
         name: &str,
     ) -> Result<(&Workspace, &Operation), ProtocolError> {
+        let consumer_ws = self.get(consumer)?;
         self.items
             .iter()
+            .filter(|owner| owner.organization == consumer_ws.organization)
             .find_map(|owner| {
                 owner
                     .operations
@@ -80,56 +240,91 @@ impl Catalog {
                 .any(|w| permitted(w, auth, project, level))
     }
 
-    fn visible(&self, auth: &AuthContext) -> WorkspaceListResult {
-        let can_manage = manager(auth);
-        let items = self
-            .items
+    pub(super) fn project_workspace(
+        &self,
+        raw_w: &Workspace,
+        effective_w: &Workspace,
+        auth: &AuthContext,
+    ) -> Option<Workspace> {
+        role_access_cap(auth.role)?;
+        let ws_configure = self.can_configure_workspace(raw_w, auth);
+        let ws_manage = ws_configure || self.is_workspace_admin(raw_w, auth);
+        let project_access: BTreeMap<String, Access> = raw_w
+            .projects
             .iter()
-            .filter_map(|w| {
-                let mut out = w.clone();
-                if !can_manage {
-                    out.projects.retain(|p| permitted(w, auth, p, Access::Read));
-                    if out.projects.is_empty() {
-                        return None;
-                    }
-                    out.members = w
-                        .projects
-                        .iter()
-                        .filter(|p| out.projects.contains(p))
-                        .filter_map(|project| {
-                            let grant = w.grant(&auth.actor_id, &auth.groups, project)?;
-                            let cap = match auth.role {
-                                Role::Viewer => Access::Read,
-                                Role::Runner => Access::Run,
-                                _ => Access::Approve,
-                            };
-                            Some(Member {
-                                subject: auth.actor_id.clone(),
-                                slack_user_id: None,
-                                project: project.clone(),
-                                access: grant.min(cap),
-                            })
-                        })
-                        .collect();
-                    out.operations.clear();
-                    out.channels.clear();
-                }
-                out.available_operations = self
-                    .items
-                    .iter()
-                    .flat_map(|o| &o.operations)
-                    .filter(|op| op.consumers.contains(&w.id))
-                    .map(|op| op.name.clone())
-                    .collect();
-                Some(out)
+            .filter_map(|project| {
+                effective_access(effective_w, auth, project).map(|access| (project.clone(), access))
             })
+            .collect();
+        if !ws_manage && project_access.is_empty() {
+            return None;
+        }
+        let mut out = raw_w.clone();
+        out.clear_derived();
+        if !ws_manage {
+            out.projects.retain(|p| project_access.contains_key(p));
+            out.members = out
+                .projects
+                .iter()
+                .filter_map(|project| {
+                    project_access.get(project).copied().map(|access| Member {
+                        subject: auth.actor_id.clone(),
+                        slack_user_id: None,
+                        project: project.clone(),
+                        access,
+                    })
+                })
+                .collect();
+            out.administrators.clear();
+            out.operations.clear();
+            out.automations.clear();
+            out.channels.clear();
+        } else if !ws_configure {
+            out.automations.clear();
+        }
+        out.can_manage = Some(ws_manage);
+        out.can_configure = Some(ws_configure);
+        out.project_access = Some(project_access);
+        let raw_list = self.raw_workspaces();
+        let mut published: Vec<&Operation> = raw_list
+            .iter()
+            .filter(|o| o.organization == raw_w.organization)
+            .flat_map(|o| &o.operations)
+            .filter(|op| op.consumers.contains(&raw_w.id))
+            .collect();
+        published.sort_by(|a, b| a.name.cmp(&b.name));
+        out.available_operations = published.iter().map(|op| op.name.clone()).collect();
+        out.available_contracts = published
+            .iter()
+            .map(|op| OperationContract {
+                name: op.name.clone(),
+                inputs: op.inputs.clone(),
+                outputs: op.outputs.clone(),
+            })
+            .collect();
+        Some(out)
+    }
+
+    fn visible(&self, auth: &AuthContext) -> WorkspaceListResult {
+        if role_access_cap(auth.role).is_none() {
+            return WorkspaceListResult {
+                items: Vec::new(),
+                can_manage: false,
+            };
+        }
+        let can_manage = manager(auth) || self.owns_any_organization(auth);
+        let raw_list = self.raw_workspaces();
+        let items = raw_list
+            .iter()
+            .zip(self.items.iter())
+            .filter_map(|(raw_w, effective_w)| self.project_workspace(raw_w, effective_w, auth))
             .collect();
         WorkspaceListResult { items, can_manage }
     }
 }
 
 impl Dispatcher {
-    pub(super) fn catalog(&self) -> Result<Catalog, ProtocolError> {
+    pub(super) fn load_persisted_catalog(&self) -> Result<Catalog, ProtocolError> {
         let Some((_, body)) = self
             .engine
             .store_arc()
@@ -138,19 +333,39 @@ impl Dispatcher {
         else {
             return Ok(Catalog::default());
         };
-        serde_json::from_str(&body).map_err(storage_error)
+        let persisted: PersistedCatalog = serde_json::from_str(&body).map_err(storage_error)?;
+        Ok(persisted.into())
+    }
+
+    pub(super) fn save_catalog(&self, catalog: &Catalog) -> Result<(), ProtocolError> {
+        let persisted = PersistedCatalog::from(catalog);
+        self.append_record("catalog", catalog.revision, &persisted)
+    }
+
+    pub(super) fn catalog(&self) -> Result<Catalog, ProtocolError> {
+        let mut catalog = self.load_persisted_catalog()?;
+        catalog.expand_in_memory();
+        Ok(catalog)
     }
 
     pub(super) fn require_unbound_project(&self, project: &str) -> Result<(), ProtocolError> {
-        if self
-            .catalog()?
+        let catalog = self.load_persisted_catalog()?;
+        let in_workspace = catalog
             .items
             .iter()
-            .any(|w| w.projects.iter().any(|p| p == project))
-        {
+            .any(|w| w.projects.iter().any(|p| p == project));
+        let in_org = catalog
+            .organizations
+            .iter()
+            .any(|o| o.projects.iter().any(|p| p == project));
+        let in_team = catalog
+            .teams
+            .iter()
+            .any(|t| t.projects.iter().any(|p| p == project));
+        if in_workspace || in_org || in_team {
             return Err(ProtocolError::refused(
                 "workspace_project_in_use",
-                "Remove all workspace references before changing this project registration.",
+                "Remove all organization, team, and workspace references before changing this project registration.",
             ));
         }
         Ok(())
@@ -163,40 +378,25 @@ impl Dispatcher {
         auth: &AuthContext,
     ) -> Result<Value, ProtocolError> {
         let _guard = self.project_register_lock.lock().map_err(|_| conflict())?;
-        let mut catalog = self.catalog()?;
         match method {
-            "workspace.list" => return to_val(catalog.visible(auth)),
-            "workspace.enabled" => return to_val(catalog.revision > 0),
-            _ if !manager(auth) => return Err(denied()),
+            "workspace.list" => {
+                let catalog = self.catalog()?;
+                return to_val(catalog.visible(auth));
+            }
+            "workspace.enabled" => {
+                let catalog = self.load_persisted_catalog()?;
+                return to_val(catalog.revision > 0);
+            }
             _ => {}
         }
-        catalog.revision = catalog.revision.checked_add(1).ok_or_else(conflict)?;
-        catalog.actor = auth.actor_id.clone();
+        let mut catalog = self.load_persisted_catalog()?;
         let result = if method == "workspace.save" {
-            let WorkspaceSaveParams { mut workspace } = parse_params(params)?;
-            let expected = catalog
-                .items
-                .iter()
-                .find(|w| w.id == workspace.id)
-                .map_or(0, |w| w.revision);
-            if workspace.revision != expected {
-                return Err(conflict());
-            }
-            workspace.available_operations.clear();
+            let WorkspaceSaveParams { workspace } = parse_params(params)?;
+            let mut workspace = self.prepare_workspace_save(&catalog, workspace, auth)?;
             workspace
-                .validate(&catalog.items)
+                .validate_directory(&catalog.items, &catalog.organizations, &catalog.teams)
                 .map_err(|msg| ProtocolError::invalid("workspace", msg))?;
-            for project in &workspace.projects {
-                if self
-                    .engine
-                    .store_arc()
-                    .get_project(project)
-                    .map_err(store_err)?
-                    .is_none()
-                {
-                    return Err(ProtocolError::not_found("project", project));
-                }
-            }
+            self.verify_registered_projects(&workspace.projects)?;
             for op in &workspace.operations {
                 if !self.workflow_available(&op.project, &op.workflow)? {
                     return Err(ProtocolError::invalid(
@@ -205,16 +405,34 @@ impl Dispatcher {
                     ));
                 }
             }
+            for rule in &workspace.automations {
+                if !self.workflow_available(&rule.project, &rule.workflow)? {
+                    return Err(ProtocolError::invalid(
+                        "automation_workflow",
+                        "Choose an installed project workflow for each automation rule.",
+                    ));
+                }
+            }
+            catalog.revision = catalog.revision.checked_add(1).ok_or_else(conflict)?;
+            catalog.actor = auth.actor_id.clone();
             workspace.revision = catalog.revision.unsigned_abs();
             catalog.items.retain(|w| w.id != workspace.id);
             catalog.items.push(workspace.clone());
             catalog.items.sort_by(|a, b| a.id.cmp(&b.id));
-            to_val(workspace)?
+            self.save_catalog(&catalog)?;
+            let mut effective_w = workspace.clone();
+            super::organizations::expand_workspace_teams(&mut effective_w, &catalog.teams);
+            let projected = catalog
+                .project_workspace(&workspace, &effective_w, auth)
+                .unwrap_or_else(|| {
+                    let mut fallback = workspace;
+                    fallback.clear_derived();
+                    fallback
+                });
+            return to_val(projected);
         } else {
             let p: WorkspaceRemoveParams = parse_params(params)?;
-            if catalog.get(&p.id)?.revision != p.revision {
-                return Err(conflict());
-            }
+            self.authorize_workspace_remove(&catalog, &p.id, p.revision, auth)?;
             if catalog
                 .items
                 .iter()
@@ -226,13 +444,15 @@ impl Dispatcher {
                     "Remove published operation references first.",
                 ));
             }
+            catalog.revision = catalog.revision.checked_add(1).ok_or_else(conflict)?;
+            catalog.actor = auth.actor_id.clone();
             catalog.items.retain(|w| w.id != p.id);
             to_val(AckResult {
                 ok: true,
                 detail: None,
             })?
         };
-        self.append_record("catalog", catalog.revision, &catalog)?;
+        self.save_catalog(&catalog)?;
         Ok(result)
     }
 

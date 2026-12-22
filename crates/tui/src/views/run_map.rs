@@ -447,11 +447,34 @@ fn render_receipt_tab(
     let mut lines: Vec<Line<'static>> = Vec::new();
     if let Some(target) = &run.target {
         lines.extend(super::target_lines(target, inner_w, theme));
+        let delivered = run.outcome == Some(yunta_domain::event::RunOutcome::Delivered)
+            || app
+                .active_receipt
+                .as_ref()
+                .is_some_and(|(rid, receipt)| rid == &run.id && receipt.delivered_commit.is_some());
         if !target.changed_paths.is_empty() {
-            lines.push(Line::from(Span::styled("Audited changes", theme.primary())));
+            let heading = if delivered {
+                "Audited changes (observed, not guaranteed delivered)"
+            } else {
+                "Audited changes (observed, not delivered)"
+            };
+            for chunk in hard_wrap_tokens(heading, inner_w) {
+                lines.push(Line::from(Span::styled(chunk, theme.primary())));
+            }
             for path in &target.changed_paths {
                 for chunk in hard_wrap_tokens(path, inner_w) {
                     lines.push(Line::from(Span::styled(chunk, theme.body())));
+                }
+            }
+        }
+        if !target.rejected_paths.is_empty() {
+            for chunk in hard_wrap_tokens("Rejected attempts (out of scope or protected)", inner_w)
+            {
+                lines.push(Line::from(Span::styled(chunk, theme.tone(Tone::Warning))));
+            }
+            for path in &target.rejected_paths {
+                for chunk in hard_wrap_tokens(path, inner_w) {
+                    lines.push(Line::from(Span::styled(chunk, theme.tone(Tone::Warning))));
                 }
             }
         }

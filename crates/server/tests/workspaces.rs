@@ -54,12 +54,20 @@ async fn rpc(
 }
 
 async fn admin(d: &Dispatcher, method: &str, p: Value) -> Value {
-    rpc(d, &user("admin", Role::Admin), method, p)
-        .await
-        .unwrap()
+    rpc_ok(d, &user("admin", Role::Admin), method, p).await
 }
 
-async fn fixture() -> (TempDir, Dispatcher, Value) {
+async fn rpc_ok(d: &Dispatcher, auth: &AuthContext, method: &str, p: Value) -> Value {
+    rpc(d, auth, method, p).await.unwrap()
+}
+
+fn assert_no_leaks(payload: &str, secrets: &[&str]) {
+    for secret in secrets {
+        assert!(!payload.contains(secret), "leaked `{secret}`: {payload}");
+    }
+}
+
+async fn registered_repos() -> (TempDir, Dispatcher) {
     let tmp = TempDir::new().unwrap();
     std::fs::create_dir_all(tmp.path().join("person")).unwrap();
     for name in ["shop", "mobile", "vault"] {
@@ -69,7 +77,9 @@ async fn fixture() -> (TempDir, Dispatcher, Value) {
         std::fs::write(
             root.join(".yunta/workflows/review.yaml"),
             r#"version: 1
-inputs: {review: {type: bool, default: false}}
+inputs:
+  request: {type: text, required: false}
+  review: {type: bool, default: false}
 nodes:
   approve:
     kind: gate
@@ -79,6 +89,27 @@ nodes:
 "#,
         )
         .unwrap();
+        if name == "vault" {
+            std::fs::write(
+                root.join(".yunta/workflows/check-order.yaml"),
+                r#"version: 1
+inputs:
+  request: {type: text, required: false}
+  order-id: {type: text, required: true}
+  review: {type: bool, default: false}
+outputs:
+  ledger-ref: inputs.order-id
+  internal-secret: "'vault-only-secret'"
+nodes:
+  approve:
+    kind: gate
+    when: inputs.review
+    ask: always
+    options: [{id: approve, label: Approve}]
+"#,
+            )
+            .unwrap();
+        }
         std::fs::write(root.join("README.md"), name).unwrap();
         for args in [
             &["init", "-b", "main"][..],
@@ -110,6 +141,11 @@ nodes:
         )
         .await;
     }
+    (tmp, d)
+}
+
+async fn fixture() -> (TempDir, Dispatcher, Value) {
+    let (tmp, d) = registered_repos().await;
     let consumer=admin(&d,"workspace.save",json!({"workspace":{"id":"checkout","name":"Checkout","projects":["shop","mobile"],"members":[
         {"subject":"alice","project":"shop","access":"run"},
         {"subject":"group:web","project":"mobile","access":"run"},
@@ -428,4 +464,390 @@ async fn issue_ingestion_records_the_granted_destination_and_preserves_untrusted
             .iter()
             .any(|i| i["run_id"] == reopened["run_id"] && i["id"] != row["id"]));
     }
+}
+
+/// An enterprise workspace journey keeps team grants, read-only diagnosis, published operation
+/// handoffs, downstream initiative runs, durable history, and live revocation isolated across actors.
+/// Reached by: `crates/server/src/dispatch/organizations.rs`, `crates/server/src/dispatch/routing.rs`, `crates/server/src/dispatch/initiative_ops.rs`, `crates/server/src/dispatch/work.rs`.
+#[tokio::test]
+async fn enterprise_workspace_journey_from_team_grants_through_operation_initiative_and_revocation()
+{
+    let (tmp, d) = registered_repos().await;
+
+    admin(
+        &d,
+        "organization.save",
+        json!({"organization": {
+            "id": "acme", "name": "Acme", "revision": 0,
+            "owners": ["olivia"], "projects": ["shop", "mobile", "vault"]
+        }}),
+    )
+    .await;
+    let olivia = user("olivia", Role::Viewer);
+    let commerce_team = rpc_ok(
+        &d,
+        &olivia,
+        "team.save",
+        json!({"team": {
+            "id": "commerce", "name": "Commerce", "revision": 0, "organization": "acme",
+            "members": ["alice", "group:mobile-eng"], "projects": ["shop", "mobile"]
+        }}),
+    )
+    .await;
+    let treasury_team = rpc_ok(
+        &d,
+        &olivia,
+        "team.save",
+        json!({"team": {
+            "id": "treasury", "name": "Treasury", "revision": 0, "organization": "acme",
+            "members": ["treasurer", "group:treasury-approvers"], "projects": ["vault"]
+        }}),
+    )
+    .await;
+    for ws in [
+        json!({
+            "id": "checkout", "name": "Checkout", "revision": 0, "organization": "acme",
+            "projects": ["shop", "mobile"],
+            "members": [
+                {"subject": "team:commerce", "project": "shop", "access": "run"},
+                {"subject": "team:commerce", "project": "mobile", "access": "run"}
+            ],
+            "automations": [{
+                "id": "order-mobile", "source": "slack", "pattern": "ORD-",
+                "project": "mobile", "workflow": "review"
+            }]
+        }),
+        json!({
+            "id": "bank", "name": "Bank", "revision": 0, "organization": "acme",
+            "projects": ["vault"],
+            "members": [{"subject": "team:treasury", "project": "vault", "access": "approve"}],
+            "operations": [{
+                "name": "reconcile", "project": "vault", "workflow": "check-order",
+                "consumers": ["checkout"], "inputs": ["order-id"], "outputs": ["ledger-ref"]
+            }]
+        }),
+    ] {
+        rpc_ok(&d, &olivia, "workspace.save", json!({"workspace": ws})).await;
+    }
+
+    let mut eve = user("eve", Role::Runner);
+    eve.groups.push("mobile-eng".into());
+    let alice = user("alice", Role::Runner);
+    let treasurer = user("treasurer", Role::Approver);
+
+    let visible = rpc_ok(&d, &eve, "workspace.list", json!({})).await;
+    assert_eq!(visible["items"].as_array().unwrap().len(), 1);
+    assert_eq!(visible["items"][0]["id"], "checkout");
+    assert_eq!(
+        visible["items"][0]["available_operations"],
+        json!(["reconcile"])
+    );
+    let workflows = rpc_ok(
+        &d,
+        &eve,
+        "workspace.workflows",
+        json!({"workspace": "checkout"}),
+    )
+    .await;
+    let wf_pairs: Vec<_> = workflows["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            (
+                e["project"].as_str().unwrap(),
+                e["workflow"].as_str().unwrap(),
+                e["can_run"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        wf_pairs,
+        vec![("mobile", "review", true), ("shop", "review", true)]
+    );
+
+    let diagnosis = rpc_ok(
+        &d,
+        &eve,
+        "work.diagnose",
+        json!({"workspace": "checkout", "request": "Reconcile order ORD-42 and ship mobile review"}),
+    )
+    .await;
+    assert_eq!(diagnosis["read_only"], true);
+    assert_eq!(diagnosis["requires_confirmation"], true);
+    assert_eq!(diagnosis["mode"], "deterministic");
+    assert_eq!(diagnosis["suggestions"][0]["project"], "mobile");
+    assert_eq!(diagnosis["suggestions"][0]["workflow"], "review");
+    assert_eq!(diagnosis["suggestions"][0]["matched_rule"], "order-mobile");
+
+    let base_secrets = ["vault", "bank", "check-order", "treasury", "treasurer"];
+    assert_no_leaks(&format!("{visible}{workflows}{diagnosis}"), &base_secrets);
+    for actor in [&eve, &treasurer] {
+        assert_eq!(
+            rpc_ok(&d, actor, "work.list", json!({})).await["items"],
+            json!([])
+        );
+    }
+    assert_eq!(
+        admin(&d, "run.list", json!({"all": true})).await["items"],
+        json!([])
+    );
+
+    let submitted = rpc_ok(
+        &d,
+        &eve,
+        "work.submit",
+        json!({
+            "workspace": "checkout",
+            "request": "Reconcile order ORD-42 and ship mobile review",
+            "workflow": "",
+            "idempotency_key": "enterprise-order-42"
+        }),
+    )
+    .await;
+    let work_id = submitted["id"].as_str().unwrap().to_string();
+    assert_eq!(submitted["status"], "ready");
+    assert_eq!(submitted["project"], "mobile");
+    assert_eq!(submitted["workflow"], "review");
+    assert!(submitted["run_id"].is_null());
+
+    let spec = json!({
+        "id": "order-release",
+        "description": "Reconcile order ORD-42 before shipping mobile",
+        "stages": [
+            {
+                "id": "pay", "project_id": "shop", "operation": "reconcile",
+                "inputs": {"order-id": "ORD-42", "request": "Reconcile order ORD-42"}
+            },
+            {
+                "id": "ship", "project_id": "mobile", "workflow": "review",
+                "after": ["pay"], "on_upstream_no_changes": "continue",
+                "inputs": {"request": "Ship mobile for ${stages.pay.outputs.ledger-ref}"}
+            }
+        ]
+    });
+    rpc_ok(
+        &d,
+        &eve,
+        "initiative.define",
+        json!({"spec": spec, "workspace": "checkout"}),
+    )
+    .await;
+    let started = rpc_ok(
+        &d,
+        &eve,
+        "initiative.start",
+        json!({"id": "order-release", "workspace": "checkout", "work_item": work_id}),
+    )
+    .await;
+    assert_eq!(started["stages"][0]["status"], "running");
+    assert_eq!(started["stages"][0]["operation"], "reconcile");
+    assert_eq!(started["stages"][0]["operation_status"], "requested");
+    assert!(started["stages"][0]["run_id"].is_null());
+    assert_eq!(started["stages"][1]["status"], "pending");
+    let handoff_id = started["stages"][0]["work_item_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    d.tick_initiatives().await;
+    assert_eq!(
+        admin(&d, "run.list", json!({"all": true})).await["items"],
+        json!([])
+    );
+    for action in ["accept", "start"] {
+        assert_eq!(
+            rpc(
+                &d,
+                &eve,
+                "work.respond",
+                json!({"id": handoff_id, "action": action})
+            )
+            .await,
+            Err(ErrorCode::Forbidden)
+        );
+    }
+
+    let owner_inbox = rpc_ok(&d, &treasurer, "work.list", json!({})).await;
+    let owner_item = owner_inbox["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == handoff_id)
+        .unwrap();
+    assert_eq!(owner_item["workspace"], "bank");
+    assert_eq!(owner_item["project"], "vault");
+    assert_eq!(owner_item["workflow"], "check-order");
+    assert_eq!(owner_item["can_respond"], true);
+
+    let accepted = rpc_ok(
+        &d,
+        &treasurer,
+        "work.respond",
+        json!({"id": handoff_id, "action": "accept"}),
+    )
+    .await;
+    let owner_run_id = accepted["run_id"].as_str().unwrap().to_string();
+    let owner_run = rpc_ok(&d, &treasurer, "run.get", json!({"run_id": owner_run_id})).await;
+    assert_eq!(owner_run["status"], "waiting");
+    let decision_id = owner_run["decisions"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        rpc_ok(&d, &eve, "work.list", json!({"target": owner_run_id})).await["items"],
+        json!([])
+    );
+
+    // Restart mid-flight, resolve the owner approval gate, then restart again to finish downstream.
+    drop(d);
+    let d = open(&tmp);
+    d.tick_initiatives().await;
+    rpc_ok(
+        &d,
+        &treasurer,
+        "decision.resolve",
+        json!({"run_id": owner_run_id, "decision_id": decision_id, "option": "approve-run"}),
+    )
+    .await;
+    d.tick_initiatives().await;
+
+    drop(d);
+    let d = open(&tmp);
+    d.tick_initiatives().await;
+
+    let completed = rpc_ok(&d, &eve, "initiative.get", json!({"id": "order-release"})).await;
+    assert_eq!(completed["state"], "completed");
+    assert_eq!(completed["stages"][0]["status"], "succeeded");
+    assert_eq!(completed["stages"][0]["operation_status"], "finished");
+    assert_eq!(
+        completed["stages"][0]["outputs"],
+        json!({"ledger-ref": "ORD-42"})
+    );
+    assert!(completed["stages"][0]["run_id"].is_null());
+    let ship_run_id = completed["stages"][1]["run_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    assert_eq!(
+        admin(&d, "run.list", json!({"all": true})).await["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let eve_runs = rpc_ok(&d, &eve, "run.list", json!({"all": true})).await;
+    assert_eq!(eve_runs["items"].as_array().unwrap().len(), 1);
+    assert_eq!(eve_runs["items"][0]["id"], ship_run_id);
+
+    let ship_run = rpc_ok(&d, &eve, "run.get", json!({"run_id": ship_run_id})).await;
+    assert_eq!(ship_run["request"], "Ship mobile for ORD-42");
+    assert_eq!(ship_run["target"]["workspace"], "checkout");
+    assert_eq!(ship_run["target"]["project_id"], "mobile");
+    assert_eq!(ship_run["target"]["work_item"], work_id);
+
+    let detail_by_work = rpc_ok(&d, &eve, "work.list", json!({"target": work_id})).await;
+    let detail_by_run = rpc_ok(&d, &eve, "work.list", json!({"target": ship_run_id})).await;
+    assert_eq!(detail_by_work["items"].as_array().unwrap().len(), 1);
+    assert_eq!(detail_by_run["items"].as_array().unwrap().len(), 1);
+    assert_eq!(detail_by_run["items"][0]["id"], work_id);
+    let item = &detail_by_work["items"][0];
+    assert_eq!(item["id"], work_id);
+    assert_eq!(item["initiative_id"], "order-release");
+    assert_eq!(item["status"], "finished");
+    assert_eq!(item["explanation"]["audience"], "requester");
+    assert_eq!(item["runs"].as_array().unwrap().len(), 1);
+    assert_eq!(item["runs"][0]["run_id"], ship_run_id);
+    assert_eq!(item["runs"][0]["project"], "mobile");
+    assert_eq!(item["runs"][0]["stage_id"], "ship");
+    let kinds: Vec<_> = item["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["kind"].as_str())
+        .collect();
+    for expected in [
+        "submitted",
+        "initiative_started",
+        "operation_requested",
+        "operation_accepted",
+        "operation_succeeded",
+        "stage_started",
+        "run_finished",
+    ] {
+        assert!(
+            kinds.contains(&expected),
+            "missing `{expected}` in {kinds:?}"
+        );
+    }
+
+    assert_no_leaks(
+        &format!("{completed}{detail_by_work}{ship_run}{eve_runs}"),
+        &[
+            "vault",
+            "bank",
+            "check-order",
+            "treasury",
+            "treasurer",
+            "vault-only-secret",
+            owner_run_id.as_str(),
+        ],
+    );
+
+    for (mut team, members) in [
+        (commerce_team, json!(["alice"])),
+        (treasury_team, json!(["group:treasury-approvers"])),
+    ] {
+        team["members"] = members;
+        rpc_ok(&d, &olivia, "team.save", json!({"team": team})).await;
+    }
+
+    for (method, params) in [
+        ("workspace.workflows", json!({"workspace": "checkout"})),
+        (
+            "work.diagnose",
+            json!({"workspace": "checkout", "request": "Ship mobile"}),
+        ),
+        (
+            "work.submit",
+            json!({
+                "workspace": "checkout", "operation": "reconcile",
+                "request": "Reconcile after revoke", "workflow": "",
+                "idempotency_key": "after-revoke", "inputs": {"order-id": "ORD-43"}
+            }),
+        ),
+        (
+            "run.start",
+            json!({"workspace": "checkout", "project": "mobile", "workflow": "review"}),
+        ),
+        ("run.get", json!({"run_id": ship_run_id})),
+    ] {
+        assert_eq!(
+            rpc(&d, &eve, method, params).await,
+            Err(ErrorCode::Forbidden)
+        );
+    }
+    for (actor, method, params, key) in [
+        (&eve, "workspace.list", json!({}), "items"),
+        (&eve, "work.list", json!({"target": work_id}), "items"),
+        (&eve, "initiative.list", json!({}), "initiatives"),
+        (&treasurer, "workspace.list", json!({}), "items"),
+        (
+            &treasurer,
+            "work.list",
+            json!({"target": owner_run_id}),
+            "items",
+        ),
+    ] {
+        assert_eq!(rpc_ok(&d, actor, method, params).await[key], json!([]));
+    }
+    assert_eq!(
+        rpc(&d, &treasurer, "run.get", json!({"run_id": owner_run_id})).await,
+        Err(ErrorCode::Forbidden)
+    );
+    assert_eq!(
+        rpc_ok(&d, &alice, "workspace.list", json!({})).await["items"][0]["id"],
+        "checkout"
+    );
 }

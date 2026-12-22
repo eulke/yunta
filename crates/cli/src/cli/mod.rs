@@ -3,6 +3,7 @@
 
 mod args;
 mod ops;
+mod organizations;
 mod platform;
 mod runs;
 
@@ -23,6 +24,7 @@ pub use self::ops::{
 };
 #[cfg(unix)]
 pub use self::ops::{BridgeTarget, DaemonStartArgs};
+pub use self::organizations::{OrganizationAction, TeamAction};
 pub use self::platform::{
     AdoptionAction, DeploymentAction, IngestAction, InitiativeAction, KnowledgeAction,
     LearningAction, MergeQueueAction, MetricsAction, WorkAction, WorkspaceAction,
@@ -117,6 +119,19 @@ pub enum Command {
     Project {
         #[command(subcommand)]
         action: ProjectAction,
+    },
+
+    /// Manage organizations and project ownership.
+    #[command(visible_alias = "org")]
+    Organization {
+        #[command(subcommand)]
+        action: OrganizationAction,
+    },
+
+    /// Manage teams and member directories.
+    Team {
+        #[command(subcommand)]
+        action: TeamAction,
     },
 
     /// Create a workflow from a skeleton.

@@ -93,9 +93,15 @@ mod tests {
             repository: Some("acme/api".into()),
             workspace: Some("billing".into()),
             work_item: Some("PAY-42".into()),
+            read_mode: Some(yunta_domain::config::ReadMode::PrivateHome),
+            read_paths: vec!["docs/**".into()],
+            knowledge_sources: vec!["handbook".into()],
             writable_paths: vec!["src/**".into()],
             dynamic_scope: false,
+            protected_paths: vec![".yunta".into(), "secrets/**".into()],
+            delivery_conditions: vec!["guard:check".into(), "gate:review (always)".into()],
             changed_paths: vec!["src/invoice.rs".into()],
+            rejected_paths: vec!["secrets/key.pem".into()],
         };
         let run = app.runs.first_mut().unwrap();
         run.target = Some(target);
@@ -107,8 +113,13 @@ mod tests {
         for theme in [TuiTheme::plain_ascii(), TuiTheme::plain_unicode()] {
             let text = assert_exact_grid_geometry(&mut app, 60, 24, &theme);
             assert!(text.contains("billing / api (acme/api) [PAY-42]"), "{text}");
+            assert!(text.contains("Read context: docs/**"), "{text}");
             assert!(text.contains("Write scope: src/**"), "{text}");
+            assert!(text.contains("Protected: .yunta, secrets/**"), "{text}");
+            assert!(text.contains("Delivery: guard:check"), "{text}");
+            assert!(text.contains("not delivered"), "{text}");
             assert!(text.contains("src/invoice.rs"), "{text}");
+            assert!(text.contains("secrets/key.pem"), "{text}");
         }
     }
 

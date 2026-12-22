@@ -7,6 +7,9 @@ use axum::Json;
 use clap::{Parser, Subcommand};
 use serde_json::json;
 use yunta_client::http::HttpClient;
+use yunta_domain::routing::{
+    WorkDiagnoseParams, WorkDiagnoseResult, WorkspaceWorkflowsParams, WorkspaceWorkflowsResult,
+};
 use yunta_domain::workspaces::{
     SlackOrigin, WorkAction, WorkItem, WorkListParams, WorkRespondParams, WorkStatus,
     WorkSubmitParams,
@@ -15,6 +18,7 @@ use yunta_protocol::error::ProtocolError;
 use yunta_protocol::views::Page;
 use yunta_render::views::run_scope_label;
 
+use super::mentions::{format_diagnose_private, format_workflows_private};
 use super::{map_err_response, SlackServerState, SlackSlashForm, SLACK_TEXT_LIMIT};
 
 #[derive(Parser)]
@@ -61,6 +65,20 @@ enum Command {
     Status {
         id: Option<String>,
     },
+    Workflows {
+        #[arg(long)]
+        workspace: Option<String>,
+    },
+    Diagnose {
+        #[arg(long)]
+        workspace: Option<String>,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        workflow: Option<String>,
+        #[arg(required = true)]
+        text: Vec<String>,
+    },
     #[command(external_subcommand)]
     Live(Vec<String>),
 }
@@ -79,25 +97,32 @@ pub(super) async fn ignore_live_event(client: &HttpClient) -> Option<Response> {
     }
 }
 
-fn private(text: &str) -> Response {
-    let text = if text.chars().count() > SLACK_TEXT_LIMIT {
+pub(super) fn clamp_private_text(text: &str) -> String {
+    if text.chars().count() > SLACK_TEXT_LIMIT {
         "Open Yunta to review the full request. The details exceed Slack's message limit."
+            .to_string()
     } else {
-        text
-    };
+        text.to_string()
+    }
+}
+
+fn private(text: &str) -> Response {
+    let text = clamp_private_text(text);
     Json(json!({"response_type":"ephemeral", "mrkdwn":false, "text": text})).into_response()
 }
 
-fn unavailable() -> Response {
-    private(
-        "This request is unavailable here. Check the workspace, channel and your access in Yunta.",
-    )
+pub(super) fn unavailable_text() -> &'static str {
+    "This request is unavailable here. Check the workspace, channel and your access in Yunta."
 }
 
-fn receipt(item: &WorkItem) -> Response {
+fn unavailable() -> Response {
+    private(unavailable_text())
+}
+
+pub(super) fn receipt_text(item: &WorkItem) -> String {
     let id = &item.id;
     if matches!(item.status, WorkStatus::NeedsSelection | WorkStatus::Ready) && !item.can_respond {
-        return unavailable();
+        return unavailable_text().to_string();
     }
     let summary = match item.status {
         WorkStatus::NeedsSelection => {
@@ -137,10 +162,14 @@ fn receipt(item: &WorkItem) -> Response {
         .run_id
         .as_ref()
         .map_or_else(String::new, |run| format!(" Run {run}."));
-    private(&format!(
+    clamp_private_text(&format!(
         "Workspace {}{project}{operation}\n{summary}{run}\n/yunta status {id}",
         item.workspace
     ))
+}
+
+fn receipt(item: &WorkItem) -> Response {
+    private(&receipt_text(item))
 }
 
 async fn status(state: &SlackServerState, origin: SlackOrigin, id: Option<String>) -> Response {
@@ -204,6 +233,7 @@ pub(super) async fn handle_command(
             origin.team_id, origin.channel_id, origin.user_id, origin.trigger_id
         ),
         slack: Some(origin.clone()),
+        ..Default::default()
     };
     let respond = |id, action, project| WorkRespondParams {
         id,
@@ -265,6 +295,43 @@ pub(super) async fn handle_command(
                     .await
             }
             Command::Status { id } => return Some(status(state, origin, id.or(args.run)).await),
+            Command::Workflows { workspace } => {
+                let params = WorkspaceWorkflowsParams {
+                    workspace,
+                    slack: Some(origin),
+                };
+                return match state
+                    .client
+                    .call::<_, WorkspaceWorkflowsResult>("workspace.workflows", &params)
+                    .await
+                {
+                    Ok(res) => Some(private(&format_workflows_private(&res))),
+                    Err(_) => Some(unavailable()),
+                };
+            }
+            Command::Diagnose {
+                workspace,
+                project,
+                workflow,
+                text,
+            } => {
+                let request = text.join(" ");
+                let params = WorkDiagnoseParams {
+                    workspace,
+                    request: request.clone(),
+                    workflow,
+                    project,
+                    slack: Some(origin),
+                };
+                return match state
+                    .client
+                    .call::<_, WorkDiagnoseResult>("work.diagnose", &params)
+                    .await
+                {
+                    Ok(res) => Some(private(&format_diagnose_private(&res, &request))),
+                    Err(_) => Some(unavailable()),
+                };
+            }
             Command::Live(tokens) => return match enabled(&state.client).await {
                 Ok(true) if tokens.first().is_some_and(|name| name == "decide") => Some(private(
                     "Open Yunta to review decisions for this workspace.",
