@@ -297,17 +297,25 @@ impl PlanReviewState {
                 )
         });
 
-        if self.decision.plan.is_some() || self.decision.questions.is_none() {
+        if self.decision.plan.is_some()
+            || self.decision.questions.is_none()
+            || !self.decision.operation_inputs.is_empty()
+        {
             let plan_notes = self
                 .decision
                 .notes
                 .iter()
                 .filter(|n| matches!(n.part, Part::Plan))
                 .count();
+            let has_operation_inputs = !self.decision.operation_inputs.is_empty();
             out.push(PlanPlace {
                 kind: PlanPlaceKind::TheChange,
-                label: "the change".to_string(),
-                caution: has_major_finding,
+                label: if self.decision.plan.is_none() && has_operation_inputs {
+                    "operation inputs".to_string()
+                } else {
+                    "the change".to_string()
+                },
+                caution: has_major_finding || has_operation_inputs,
                 note_count: plan_notes,
             });
         }
@@ -978,7 +986,8 @@ impl PlanReviewState {
             || self.decision.notes != fresh.notes
             || self.decision.findings != fresh.findings
             || self.decision.open != fresh.open
-            || self.decision.menu != fresh.menu;
+            || self.decision.menu != fresh.menu
+            || self.decision.operation_inputs != fresh.operation_inputs;
         self.decision = fresh;
         self.review_rev = new_review_rev;
         self.review_rev_verified = true;

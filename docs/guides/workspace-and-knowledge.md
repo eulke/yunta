@@ -55,7 +55,7 @@ On Desktop, open **Work → Work Items** to handle requests:
 
 1. Filter by workspace or choose **New work item** to submit a local workflow or a published team operation with any declared inputs.
 2. Choose **Diagnose target** to preview matching projects and workflows without starting a run.
-3. Select an item to inspect its history and linked runs, select a project, confirm preflight before starting or accepting/declining a handoff, or continue it into a defined initiative.
+3. Select an item to inspect its history and linked runs, select a project, confirm preflight before starting or accepting/declining a handoff, or continue it into a defined initiative. When an owning team receives a published operation request, Desktop shows the server-supplied operation inputs read-only in the work item detail, before **Accept and run**, and in decision review before approving a pending external data gate.
 
 Open **Work → Initiatives** to define and check initiatives with local or published-operation stages, reference public `${stages.<id>.outputs.<key>}` values, start an initiative standalone or from a work item, and track stage status and exported outputs.
 

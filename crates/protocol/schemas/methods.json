@@ -22880,6 +22880,13 @@
           "open": {
             "type": "boolean"
           },
+          "operation_inputs": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Server-derived validated inputs for a published operation handoff, shown only to authorized owner approvers.",
+            "type": "object"
+          },
           "plan": {
             "anyOf": [
               {
@@ -24558,6 +24565,13 @@
           },
           "open": {
             "type": "boolean"
+          },
+          "operation_inputs": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Server-derived validated inputs for a published operation handoff, shown only to authorized owner approvers.",
+            "type": "object"
           },
           "plan": {
             "anyOf": [
@@ -33829,6 +33843,13 @@
               "null"
             ]
           },
+          "operation_inputs": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Server-derived validated inputs for a published operation handoff, shown only to authorized owner approvers.",
+            "type": "object"
+          },
           "outputs": {
             "additionalProperties": {
               "type": "string"
@@ -34475,6 +34496,13 @@
               "null"
             ]
           },
+          "operation_inputs": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Server-derived validated inputs for a published operation handoff, shown only to authorized owner approvers.",
+            "type": "object"
+          },
           "outputs": {
             "additionalProperties": {
               "type": "string"
@@ -34975,6 +35003,13 @@
                   "string",
                   "null"
                 ]
+              },
+              "operation_inputs": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "description": "Server-derived validated inputs for a published operation handoff, shown only to authorized owner approvers.",
+                "type": "object"
               },
               "outputs": {
                 "additionalProperties": {

@@ -2311,6 +2311,7 @@ async fn workspace_work_and_initiative_cli_normal_output_shows_named_values_and_
             status: WorkStatus::Finished,
             run_id: None,
             can_respond: false,
+            operation_inputs: BTreeMap::new(),
             outputs: BTreeMap::from([("ledger-ref".into(), "LEDGER-42".into())]),
             history: vec![WorkHistoryEntry {
                 revision: 1,
@@ -2464,4 +2465,210 @@ async fn workspace_work_and_initiative_cli_normal_output_shows_named_values_and_
     .await;
     assert_eq!(out_tsv.exit_code, 0);
     assert!(out_tsv.stdout.contains("checkout\t"), "{}", out_tsv.stdout);
+}
+
+#[tokio::test]
+async fn cli_work_show_and_decide_render_quoted_operation_inputs_when_present_and_omit_when_absent()
+{
+    use std::collections::BTreeMap;
+    use yunta_domain::event::DecisionKind;
+    use yunta_domain::id::{DecisionId, NodePath, OptionId, RunId};
+    use yunta_domain::workspaces::{Access, WorkExplanation, WorkItem, WorkStatus};
+    use yunta_protocol::views::{DecisionMenuEntry, DecisionSummaryView, DecisionView, Page};
+
+    let long_tail = "CLI_LONG_TAIL_99";
+    let long_val = format!("CLI_HEAD_{}_{long_tail}", "a".repeat(160));
+    let inputs = BTreeMap::from([
+        ("order-id".to_string(), "42".to_string()),
+        (
+            "note".to_string(),
+            "line1\n\x1b[31mspoof\x1b[0m\u{202e}x".to_string(),
+        ),
+        ("memo".to_string(), long_val),
+    ]);
+
+    let make_work_show = |op_inputs: BTreeMap<String, String>| {
+        serde_json::to_value(Page {
+            items: vec![WorkItem {
+                id: "work-handoff-7".into(),
+                suggested_project: None,
+                preview: None,
+                initiative_id: Some("rollout-pay".into()),
+                source: None,
+                workspace: "payments".into(),
+                request: "Reconcile order 42".into(),
+                workflow: "check-order".into(),
+                project: Some("ledger".into()),
+                operation: Some("reconcile".into()),
+                choices: vec![],
+                actor: "alice".into(),
+                status: WorkStatus::Requested,
+                run_id: None,
+                can_respond: true,
+                operation_inputs: op_inputs,
+                outputs: BTreeMap::new(),
+                history: vec![],
+                runs: vec![],
+                explanation: Some(WorkExplanation {
+                    audience: "owner".into(),
+                    origin: "Submitted from workspace `checkout`.".into(),
+                    decision: "Awaiting owner approval.".into(),
+                    current_access: Some(Access::Approve),
+                    catalog_revision: Some(2),
+                    revision: Some(1),
+                    granted_projects: vec!["ledger".into()],
+                }),
+            }],
+            next_cursor: None,
+        })
+        .unwrap()
+    };
+
+    let run_id = RunId::from_parts(100, 9);
+    let dec_id = DecisionId::from_parts(100, 10);
+    let dec_list = serde_json::to_value(Page {
+        items: vec![DecisionSummaryView {
+            id: dec_id.clone(),
+            kind: DecisionKind::Gate,
+            node: NodePath::parse("untrusted-entry").unwrap(),
+            open: true,
+            note_count: 0,
+            resolved_option: None,
+            expires_at: None,
+        }],
+        next_cursor: None,
+    })
+    .unwrap();
+    let make_dec_view = |op_inputs: BTreeMap<String, String>| {
+        serde_json::to_value(DecisionView {
+            id: dec_id.clone(),
+            run: run_id.clone(),
+            kind: DecisionKind::Gate,
+            node: NodePath::parse("untrusted-entry").unwrap(),
+            open: true,
+            question: "Approve untrusted external input before opening any agent session?".into(),
+            menu: vec![DecisionMenuEntry {
+                option: OptionId::parse("approve").unwrap(),
+                offered: true,
+                not_offered_reason: None,
+                to_node: None,
+                next_round: None,
+                max_rounds: None,
+                next_nodes: vec![],
+                next_task_count: None,
+                settles_findings: BTreeMap::new(),
+                note_routing: vec![],
+                recommended: false,
+            }],
+            recommendation: None,
+            plan: None,
+            questions: None,
+            document_deliverers: BTreeMap::new(),
+            base_criteria: vec![],
+            proof_files: BTreeMap::new(),
+            diff_files: BTreeMap::new(),
+            findings: vec![],
+            notes: vec![],
+            previous_round: None,
+            resolved_option: None,
+            resolved_text: None,
+            operation_inputs: op_inputs,
+        })
+        .unwrap()
+    };
+
+    let tx = RecordingTransport::with_responses(vec![
+        Ok(make_work_show(inputs.clone())),
+        Ok(make_work_show(BTreeMap::new())),
+        Ok(dec_list.clone()),
+        Ok(make_dec_view(inputs)),
+        Ok(dec_list),
+        Ok(make_dec_view(BTreeMap::new())),
+    ]);
+
+    let show_present = run_cli_with_context(
+        &argv(&["work", "show", "work-handoff-7"]),
+        &tx,
+        StreamContext::non_tty(),
+    )
+    .await;
+    assert_eq!(show_present.exit_code, 0);
+    let show_joined: String = show_present.stdout.lines().map(str::trim).collect();
+    assert!(
+        show_present.stdout.contains("Operation inputs"),
+        "{}",
+        show_present.stdout
+    );
+    assert!(
+        !show_present.stdout.contains('\x1b'),
+        "{}",
+        show_present.stdout
+    );
+    assert!(
+        show_joined.contains("order-id = \"42\""),
+        "{}",
+        show_present.stdout
+    );
+    assert!(
+        show_joined.contains("note = \"line1\\n\\u{1b}[31mspoof\\u{1b}[0m\\u{202e}x\""),
+        "{}",
+        show_present.stdout
+    );
+    assert!(show_joined.contains(long_tail), "{}", show_present.stdout);
+
+    let show_absent = run_cli_with_context(
+        &argv(&["work", "show", "work-handoff-7"]),
+        &tx,
+        StreamContext::non_tty(),
+    )
+    .await;
+    assert_eq!(show_absent.exit_code, 0);
+    assert!(
+        !show_absent.stdout.contains("Operation inputs"),
+        "{}",
+        show_absent.stdout
+    );
+
+    let dec_present = run_cli_with_context(
+        &argv(&["decide", run_id.as_str()]),
+        &tx,
+        StreamContext::non_tty(),
+    )
+    .await;
+    assert_eq!(dec_present.exit_code, 0);
+    let dec_joined: String = dec_present.stdout.lines().map(str::trim).collect();
+    assert!(
+        dec_present.stdout.contains("Operation inputs"),
+        "{}",
+        dec_present.stdout
+    );
+    assert!(
+        !dec_present.stdout.contains('\x1b'),
+        "{}",
+        dec_present.stdout
+    );
+    assert!(
+        dec_joined.contains("order-id = \"42\""),
+        "{}",
+        dec_present.stdout
+    );
+    assert!(
+        dec_joined.contains("note = \"line1\\n\\u{1b}[31mspoof\\u{1b}[0m\\u{202e}x\""),
+        "{}",
+        dec_present.stdout
+    );
+    assert!(dec_joined.contains(long_tail), "{}", dec_present.stdout);
+
+    let dec_absent = run_cli_with_context(
+        &argv(&["decide", run_id.as_str()]),
+        &tx,
+        StreamContext::non_tty(),
+    )
+    .await;
+    assert_eq!(dec_absent.exit_code, 0);
+    assert!(
+        !dec_absent.stdout.contains("Operation inputs"),
+        "{}",
+        dec_absent.stdout
+    );
 }

@@ -1039,6 +1039,7 @@ async fn audit_regressions_questions_menu_readonly_guard_live_staleness_and_inpu
         diff_files: BTreeMap::new(),
         proof_files: BTreeMap::new(),
         notes: Vec::new(),
+        operation_inputs: BTreeMap::new(),
         questions: Some(QuestionsDocument {
             questions: vec![QuestionItem {
                 id: TaskId::parse("target-env").unwrap(),
@@ -6172,6 +6173,7 @@ fn gpui_steer_rollback_run_delete_resync_and_decision_mark_opened_hold(cx: &mut 
                                     passage_status: None,
                                 }],
                                 questions: None,
+                                operation_inputs: std::collections::BTreeMap::new(),
                             }))
                         }
                     }

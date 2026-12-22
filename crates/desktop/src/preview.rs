@@ -557,6 +557,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
         }),
         resolved_option: None,
         resolved_text: None,
+        operation_inputs: BTreeMap::new(),
     };
 
     let mut decisions = BTreeMap::new();
@@ -1138,6 +1139,7 @@ nodes:
             status: WorkStatus::NeedsSelection,
             run_id: None,
             can_respond: true,
+            operation_inputs: BTreeMap::new(),
             outputs: BTreeMap::new(),
             history: vec![WorkHistoryEntry {
                 revision: 1,
@@ -1173,6 +1175,7 @@ nodes:
             status: WorkStatus::Ready,
             run_id: None,
             can_respond: true,
+            operation_inputs: BTreeMap::new(),
             outputs: BTreeMap::new(),
             history: vec![
                 WorkHistoryEntry {
@@ -1226,6 +1229,7 @@ nodes:
             status: WorkStatus::Requested,
             run_id: None,
             can_respond: true,
+            operation_inputs: BTreeMap::from([("service".to_string(), "payments-api".to_string())]),
             outputs: BTreeMap::new(),
             history: vec![WorkHistoryEntry {
                 revision: 1,
@@ -1261,6 +1265,7 @@ nodes:
             status: WorkStatus::Running,
             run_id: Some(run_pay.clone()),
             can_respond: false,
+            operation_inputs: BTreeMap::new(),
             outputs: BTreeMap::new(),
             history: vec![
                 WorkHistoryEntry {

@@ -19,17 +19,18 @@ use serde_json::{json, Value};
 use tokio::sync::Notify;
 use yunta_desktop::workspace::WorkspaceCreationNotice;
 use yunta_desktop::workspaces_model::{
-    effective_project_access, runnable_projects, AdminEditorMode, AutomationRule,
-    InitiativeEditorDraft, Operation, OperationContract, Organization, OrganizationEditorDraft,
-    Team, TeamEditorDraft, WorkDiagnosisSuggestion, WorkHistoryEntry, WorkInboxState, WorkItem,
-    WorkRunSummary, Workspace, WorkspaceAdminTab, WorkspaceEditorDraft, WorkspaceWorkflowEntry,
+    effective_project_access, format_operation_inputs_for_display, runnable_projects,
+    AdminEditorMode, AutomationRule, InitiativeEditorDraft, Operation, OperationContract,
+    Organization, OrganizationEditorDraft, Team, TeamEditorDraft, WorkDiagnosisSuggestion,
+    WorkHistoryEntry, WorkInboxState, WorkItem, WorkRunSummary, Workspace, WorkspaceAdminTab,
+    WorkspaceEditorDraft, WorkspaceWorkflowEntry,
 };
 use yunta_desktop::{
     DaemonConnection, DaemonOption, DesktopStore, DesktopTransport, FactorySection, MainWindow,
-    PersistedWorkspaceGeometry, WorkSubtab,
+    PersistedWorkspaceGeometry, WindowOrigin, WorkSubtab,
 };
-use yunta_domain::event::{RunOutcome, RunStatus, RunTarget};
-use yunta_domain::id::{ProjectId, RunId};
+use yunta_domain::event::{DecisionKind, RunOutcome, RunStatus, RunTarget};
+use yunta_domain::id::{DecisionId, NodePath, OptionId, ProjectId, RunId};
 use yunta_domain::initiative::{
     check_initiative_spec, initial_initiative_view, InitiativeSpec, InitiativeStageSpec,
     InitiativeStageStatus, InitiativeState, InitiativeView, StageWaitFor, UpstreamNoChangesPolicy,
@@ -39,8 +40,8 @@ use yunta_domain::workspaces::{Access, Channel, Member, WorkAction, WorkExplanat
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{InitiativeCheckResult, Method, Role};
 use yunta_protocol::views::{
-    DaemonStatusView, MigrationPlanView, Page, PreflightReport, RouteView, RunTargetView, RunView,
-    UsageView,
+    DaemonStatusView, DecisionMenuEntry, DecisionSummaryView, DecisionView, MigrationPlanView,
+    Page, PreflightReport, RouteView, RunTargetView, RunView, UsageView,
 };
 
 fn test_daemon_status() -> Value {
@@ -1324,6 +1325,10 @@ fn operation_inputs_work_item_detail_and_initiative_operation_lifecycle_hold(
                                 status: WorkStatus::Requested,
                                 run_id: None,
                                 can_respond: true,
+                                operation_inputs: BTreeMap::from([
+                                    ("service".into(), "payments".into()),
+                                    ("env".into(), "prod".into()),
+                                ]),
                                 outputs: BTreeMap::new(),
                                 history: vec![WorkHistoryEntry {
                                     revision: 1,
@@ -1411,6 +1416,7 @@ fn operation_inputs_work_item_detail_and_initiative_operation_lifecycle_hold(
                             },
                             run_id: None,
                             can_respond: op.is_none(),
+                            operation_inputs: BTreeMap::new(),
                             outputs: BTreeMap::new(),
                             history: vec![WorkHistoryEntry {
                                 revision: 1,
@@ -1562,6 +1568,7 @@ fn operation_inputs_work_item_detail_and_initiative_operation_lifecycle_hold(
             status: WorkStatus::Ready,
             run_id: None,
             can_respond: true,
+            operation_inputs: BTreeMap::new(),
             outputs: BTreeMap::new(),
             history: Vec::new(),
             runs: Vec::new(),
@@ -1583,6 +1590,7 @@ fn operation_inputs_work_item_detail_and_initiative_operation_lifecycle_hold(
             status: WorkStatus::Requested,
             run_id: None,
             can_respond: true,
+            operation_inputs: BTreeMap::from([("service".into(), "billing".into())]),
             outputs: BTreeMap::new(),
             history: Vec::new(),
             runs: Vec::new(),
@@ -1927,6 +1935,22 @@ fn operation_inputs_work_item_detail_and_initiative_operation_lifecycle_hold(
         },
         "initiative stage succeeded with exported public outputs after owner accept",
     );
+    {
+        let accept_call = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(m, _)| *m == Method::WorkRespond)
+            .map(|(_, p)| p.clone())
+            .unwrap();
+        assert_eq!(accept_call["id"], json!("wi-init-op-handoff"));
+        assert_eq!(accept_call["action"], json!("accept"));
+        assert!(
+            accept_call.get("operation_inputs").is_none() && accept_call.get("inputs").is_none(),
+            "approver work.respond must never send operation_inputs back to the server"
+        );
+    }
 
     connection.update(&mut main_cx, |c, cx| {
         c.respond_work_item("wi-op-decline".into(), WorkAction::Decline, None, cx);
@@ -2075,6 +2099,7 @@ fn work_item_detail_matches_page_by_exact_id_clears_stale_and_enforces_freshness
             status: WorkStatus::Ready,
             run_id: None,
             can_respond,
+            operation_inputs: BTreeMap::new(),
             outputs: BTreeMap::new(),
             history: if with_history {
                 vec![WorkHistoryEntry {
@@ -2651,4 +2676,648 @@ fn work_item_detail_matches_page_by_exact_id_clears_stale_and_enforces_freshness
         );
         assert!(s.work_inbox.selected_detail.is_none());
     });
+}
+
+#[gpui::test]
+fn owner_approval_operation_inputs_work_review_and_decision_contract_holds(
+    cx: &mut TestAppContext,
+) {
+    let owner_run_id =
+        RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FBE").unwrap_or_else(|_| RunId::example());
+    let ext_dec_id =
+        DecisionId::parse("01ARZ3NDEKTSV4RRFFQ69G5FBF").unwrap_or_else(|_| DecisionId::example());
+    let long_value = "chunk=value-".repeat(64);
+    let rich_inputs = BTreeMap::from([
+        (
+            "config".into(),
+            "mode=\"strict\" fallback='allow=all' a=b=c".into(),
+        ),
+        ("payload".into(), long_value.clone()),
+        (
+            "untrusted\nkey".into(),
+            "first line\nsecond line\r\t\x1b[31mANSI\x1b[0m\0\u{202e}rlo".into(),
+        ),
+    ]);
+
+    #[derive(Clone, Copy)]
+    enum AccessPhase {
+        OwnerFull,
+        RedactedViewer,
+        DecisionForbidden,
+    }
+
+    struct ApprovalInputsTransport {
+        phase: Arc<Mutex<AccessPhase>>,
+        rich_inputs: BTreeMap<String, String>,
+        owner_run_id: RunId,
+        ext_dec_id: DecisionId,
+        calls: Arc<Mutex<Vec<(Method, Value)>>>,
+        notify: Arc<Notify>,
+    }
+
+    impl DesktopTransport for ApprovalInputsTransport {
+        fn connected_role(&self) -> Option<Role> {
+            match *self.phase.lock().unwrap() {
+                AccessPhase::OwnerFull => Some(Role::Approver),
+                AccessPhase::RedactedViewer | AccessPhase::DecisionForbidden => Some(Role::Viewer),
+            }
+        }
+
+        fn invoke<'a>(
+            &'a self,
+            method: Method,
+            params: Value,
+        ) -> futures_util::future::BoxFuture<'a, Result<Value, ProtocolError>> {
+            let phase = *self.phase.lock().unwrap();
+            let rich_inputs = self.rich_inputs.clone();
+            let owner_run_id = self.owner_run_id.clone();
+            let ext_dec_id = self.ext_dec_id.clone();
+            let calls = Arc::clone(&self.calls);
+            let notify = Arc::clone(&self.notify);
+            Box::pin(async move {
+                calls.lock().unwrap().push((method, params.clone()));
+                notify.notify_waiters();
+                let make_owner_item = |with_inputs: bool, can_respond: bool| WorkItem {
+                    id: "wi-owner-op".into(),
+                    suggested_project: None,
+                    preview: None,
+                    initiative_id: None,
+                    source: None,
+                    workspace: "security".into(),
+                    request: "Execute published operation `rotate-keys`".into(),
+                    workflow: "vault-rotate".into(),
+                    project: Some("vault".into()),
+                    operation: Some("rotate-keys".into()),
+                    choices: Vec::new(),
+                    actor: "consumer-bob".into(),
+                    status: WorkStatus::Requested,
+                    run_id: Some(owner_run_id.clone()),
+                    can_respond,
+                    operation_inputs: if with_inputs {
+                        rich_inputs.clone()
+                    } else {
+                        BTreeMap::new()
+                    },
+                    outputs: BTreeMap::new(),
+                    history: Vec::new(),
+                    runs: Vec::new(),
+                    explanation: None,
+                };
+                let make_plain_item = || WorkItem {
+                    id: "wi-local-plain".into(),
+                    suggested_project: None,
+                    preview: None,
+                    initiative_id: None,
+                    source: None,
+                    workspace: "security".into(),
+                    request: "Local vault audit without operation inputs".into(),
+                    workflow: "vault-audit".into(),
+                    project: Some("vault".into()),
+                    operation: None,
+                    choices: Vec::new(),
+                    actor: "alice".into(),
+                    status: WorkStatus::Ready,
+                    run_id: None,
+                    can_respond: matches!(phase, AccessPhase::OwnerFull),
+                    operation_inputs: BTreeMap::new(),
+                    outputs: BTreeMap::new(),
+                    history: Vec::new(),
+                    runs: Vec::new(),
+                    explanation: None,
+                };
+                let owner_run_view = RunView {
+                    id: owner_run_id.clone(),
+                    target: None,
+                    revision: 4,
+                    workflow: "vault-rotate".into(),
+                    status: RunStatus::Waiting,
+                    stop_reason: None,
+                    outcome: None,
+                    request: Some("Rotate vault keys for external operation".into()),
+                    base_sha: "abc1234".into(),
+                    head_commit: "abc1234".into(),
+                    branch: Some("yunta/vault-rotate".into()),
+                    route: RouteView::default(),
+                    tasks: Vec::new(),
+                    decisions: vec![DecisionSummaryView {
+                        id: ext_dec_id.clone(),
+                        kind: DecisionKind::Gate,
+                        node: NodePath::parse("external-data-gate").unwrap(),
+                        open: true,
+                        note_count: 0,
+                        resolved_option: None,
+                        expires_at: None,
+                    }],
+                    findings: Vec::new(),
+                    sessions: Vec::new(),
+                    usage: UsageView {
+                        tokens: Default::default(),
+                        weighted_tokens: 0,
+                        cap: 100_000,
+                        cache_hit_rate: 0.0,
+                    },
+                    trees: Vec::new(),
+                    delivery: Vec::new(),
+                    pull_request: None,
+                    receipt: None,
+                    worker_recovery: None,
+                    work_item_fingerprint: None,
+                    project: Some("vault".into()),
+                };
+
+                match method {
+                    Method::DaemonStatus => Ok(test_daemon_status()),
+                    Method::MigrationPlan => Ok(test_migration_plan()),
+                    Method::ProjectList => Ok(json!({ "items": ["vault=/srv/vault"] })),
+                    Method::WorkflowList | Method::DecisionList => {
+                        Ok(json!({ "items": [], "next_cursor": null }))
+                    }
+                    Method::RunList => Ok(json!({
+                        "items": [owner_run_view],
+                        "next_cursor": null
+                    })),
+                    Method::RunGet => Ok(serde_json::to_value(owner_run_view).unwrap()),
+                    Method::MergeQueueStatus => Ok(json!({
+                        "mode": "pr_api_strict",
+                        "paused": false,
+                        "items": []
+                    })),
+                    Method::InitiativeList => Ok(json!({ "initiatives": [] })),
+                    Method::WorkspaceList => Ok(json!({
+                        "can_manage": false,
+                        "items": [Workspace {
+                            id: "security".into(),
+                            name: "Security".into(),
+                            revision: 1,
+                            projects: vec!["vault".into()],
+                            project_access: Some(BTreeMap::from([(
+                                "vault".into(),
+                                if matches!(phase, AccessPhase::OwnerFull) {
+                                    Access::Approve
+                                } else {
+                                    Access::Read
+                                },
+                            )])),
+                            ..Default::default()
+                        }]
+                    })),
+                    Method::WorkList => {
+                        let with_inputs = matches!(phase, AccessPhase::OwnerFull);
+                        let all =
+                            vec![make_owner_item(with_inputs, with_inputs), make_plain_item()];
+                        if let Some(target) = params["target"].as_str() {
+                            let filtered: Vec<_> =
+                                all.into_iter().filter(|i| i.id == target).collect();
+                            Ok(json!({ "items": filtered, "next_cursor": null }))
+                        } else {
+                            Ok(json!({ "items": all, "next_cursor": null }))
+                        }
+                    }
+                    Method::RunPreflight => Ok(serde_json::to_value(PreflightReport {
+                        target: Some(RunTargetView {
+                            project_id: "vault".into(),
+                            repository_id: ProjectId::example(),
+                            repository: Some("vault".into()),
+                            workspace: Some("security".into()),
+                            work_item: None,
+                            read_mode: None,
+                            read_paths: Vec::new(),
+                            knowledge_sources: Vec::new(),
+                            writable_paths: vec!["keys/".into()],
+                            dynamic_scope: false,
+                            protected_paths: Vec::new(),
+                            delivery_conditions: Vec::new(),
+                            changed_paths: Vec::new(),
+                            rejected_paths: Vec::new(),
+                        }),
+                        ok: true,
+                        workflow: "vault-rotate".into(),
+                        base_sha: "abc1234".into(),
+                        errors: Vec::new(),
+                        warnings: Vec::new(),
+                        issues: Vec::new(),
+                        project_initialized: true,
+                        inputs: Vec::new(),
+                    })
+                    .unwrap()),
+                    Method::WorkRespond => {
+                        let mut accepted = make_owner_item(true, false);
+                        accepted.status = WorkStatus::Running;
+                        Ok(serde_json::to_value(accepted).unwrap())
+                    }
+                    Method::DecisionGet => match phase {
+                        AccessPhase::DecisionForbidden => Err(ProtocolError::new(
+                            ErrorCode::Forbidden,
+                            Some("access_denied"),
+                            "owner approval grant revoked",
+                        )),
+                        AccessPhase::OwnerFull | AccessPhase::RedactedViewer => {
+                            let op_inputs = if matches!(phase, AccessPhase::OwnerFull) {
+                                rich_inputs
+                            } else {
+                                BTreeMap::new()
+                            };
+                            Ok(serde_json::to_value(DecisionView {
+                                id: ext_dec_id,
+                                run: owner_run_id,
+                                kind: DecisionKind::Gate,
+                                node: NodePath::parse("external-data-gate").unwrap(),
+                                open: true,
+                                question: "Approve external operation data before running?".into(),
+                                menu: vec![DecisionMenuEntry {
+                                    option: OptionId::parse("approve").unwrap(),
+                                    offered: true,
+                                    not_offered_reason: None,
+                                    to_node: Some(NodePath::parse("execute").unwrap()),
+                                    next_round: None,
+                                    max_rounds: None,
+                                    next_nodes: vec![NodePath::parse("execute").unwrap()],
+                                    next_task_count: Some(1),
+                                    settles_findings: BTreeMap::new(),
+                                    note_routing: Vec::new(),
+                                    recommended: true,
+                                }],
+                                recommendation: None,
+                                plan: None,
+                                questions: None,
+                                document_deliverers: BTreeMap::new(),
+                                base_criteria: Vec::new(),
+                                proof_files: BTreeMap::new(),
+                                diff_files: BTreeMap::new(),
+                                findings: Vec::new(),
+                                notes: Vec::new(),
+                                previous_round: None,
+                                resolved_option: None,
+                                resolved_text: None,
+                                operation_inputs: op_inputs,
+                            })
+                            .unwrap())
+                        }
+                    },
+                    Method::DecisionResolve => {
+                        let mut resolved_run = owner_run_view;
+                        resolved_run.status = RunStatus::Running;
+                        resolved_run.decisions[0].open = false;
+                        resolved_run.decisions[0].resolved_option =
+                            Some(OptionId::parse("approve").unwrap());
+                        Ok(serde_json::to_value(resolved_run).unwrap())
+                    }
+                    _ => Ok(json!({ "ok": true })),
+                }
+            })
+        }
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let phase = Arc::new(Mutex::new(AccessPhase::OwnerFull));
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let notify = Arc::new(Notify::new());
+    let transport = Arc::new(ApprovalInputsTransport {
+        phase: Arc::clone(&phase),
+        rich_inputs: rich_inputs.clone(),
+        owner_run_id: owner_run_id.clone(),
+        ext_dec_id: ext_dec_id.clone(),
+        calls: Arc::clone(&calls),
+        notify: Arc::clone(&notify),
+    });
+
+    let live_opt = DaemonOption {
+        id: "local:/tmp/yunta-approval-inputs.sock".into(),
+        label: "local".into(),
+        is_remote: false,
+        is_preview: false,
+    };
+    let (store, connection) = cx.update(|cx| {
+        let store = cx.new(|_| {
+            DesktopStore::new(
+                live_opt.clone(),
+                vec![live_opt],
+                PersistedWorkspaceGeometry::default(),
+                None,
+            )
+        });
+        let conn =
+            cx.new(|cx| DaemonConnection::new(transport, rt.handle().clone(), store.clone(), cx));
+        (store, conn)
+    });
+
+    let main_handle =
+        cx.add_window(|window, cx| MainWindow::new(store.clone(), connection.clone(), window, cx));
+    let mut main_cx = VisualTestContext::from_window(main_handle.into(), cx);
+
+    wait_until(
+        &rt,
+        &mut main_cx,
+        &store,
+        &notify,
+        &|s| s.workspace_admin.workspaces.len() == 1 && s.runs.len() == 1,
+        "workspace catalog and owner run loaded",
+    );
+
+    store.update(&mut main_cx, |s, cx| {
+        s.work_subtab = WorkSubtab::WorkItems;
+        s.open_factory_tab(FactorySection::Work);
+        cx.notify();
+    });
+    connection.update(&mut main_cx, |c, cx| {
+        c.hydrate_factory_section(FactorySection::Work, cx);
+    });
+    wait_until(
+        &rt,
+        &mut main_cx,
+        &store,
+        &notify,
+        &|s| {
+            !s.work_inbox.detail_loading
+                && s.work_inbox
+                    .selected_detail
+                    .as_ref()
+                    .is_some_and(|d| d.id == "wi-owner-op" && d.operation_inputs.len() == 3)
+        },
+        "owner operation work item detail hydrated with authoritative operation_inputs",
+    );
+    main_cx.run_until_parked();
+
+    store.read_with(&main_cx, |s, _| {
+        let detail = s.work_inbox.active_item().unwrap();
+        assert_eq!(detail.operation_inputs, rich_inputs);
+        let rows = format_operation_inputs_for_display(&detail.operation_inputs);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].key, "config");
+        assert_eq!(rows[0].value, "mode=\"strict\" fallback='allow=all' a=b=c");
+        assert_eq!(rows[1].key, "payload");
+        assert_eq!(rows[1].value, long_value);
+        assert_eq!(rows[2].key, "untrusted\\nkey");
+        assert!(rows[2].had_control_chars);
+        assert!(rows[2].value.contains("\\u{001b}[31mANSI\\u{001b}[0m"));
+        assert!(rows[2].value.contains("\\u{202e}rlo"));
+    });
+
+    connection.update(&mut main_cx, |c, cx| {
+        c.begin_review_work_item("wi-owner-op".into(), cx);
+    });
+    wait_until(
+        &rt,
+        &mut main_cx,
+        &store,
+        &notify,
+        &|s| {
+            s.work_inbox.review_item_id.as_deref() == Some("wi-owner-op")
+                && s.work_inbox.review_preflight.as_ref().is_some_and(|p| p.ok)
+        },
+        "owner preflight completed for Accept and run review",
+    );
+    main_cx.run_until_parked();
+    {
+        let preflight_call = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(m, _)| *m == Method::RunPreflight)
+            .map(|(_, p)| p.clone())
+            .unwrap();
+        let preflight_json = preflight_call.to_string();
+        assert!(
+            !preflight_json.contains("mode=\\\"strict\\\"")
+                && !preflight_json.contains("operation_inputs"),
+            "general run.preflight RPC must not receive operation_inputs"
+        );
+    }
+
+    connection.update(&mut main_cx, |c, cx| {
+        c.load_work_item_detail("wi-local-plain".into(), cx);
+    });
+    store.read_with(&main_cx, |s, _| {
+        assert_eq!(s.work_inbox.selected_id.as_deref(), Some("wi-local-plain"));
+        assert!(s.work_inbox.selected_detail.is_none());
+        assert!(s.work_inbox.review_item_id.is_none());
+        assert!(s
+            .work_inbox
+            .active_item()
+            .is_some_and(|i| i.id == "wi-local-plain" && i.operation_inputs.is_empty()));
+    });
+    wait_until(
+        &rt,
+        &mut main_cx,
+        &store,
+        &notify,
+        &|s| {
+            !s.work_inbox.detail_loading
+                && s.work_inbox
+                    .selected_detail
+                    .as_ref()
+                    .is_some_and(|d| d.id == "wi-local-plain")
+        },
+        "plain work item detail loaded with empty operation_inputs",
+    );
+
+    connection.update(&mut main_cx, |c, cx| {
+        c.begin_review_work_item("wi-owner-op".into(), cx);
+    });
+    wait_until(
+        &rt,
+        &mut main_cx,
+        &store,
+        &notify,
+        &|s| {
+            s.work_inbox.review_item_id.as_deref() == Some("wi-owner-op")
+                && s.work_inbox.review_preflight.as_ref().is_some_and(|p| p.ok)
+        },
+        "owner review reopened before permission change",
+    );
+    *phase.lock().unwrap() = AccessPhase::RedactedViewer;
+    connection.update(&mut main_cx, |c, cx| {
+        c.load_work_items(None, cx);
+    });
+    wait_until(
+        &rt,
+        &mut main_cx,
+        &store,
+        &notify,
+        &|s| {
+            !s.work_inbox.loading
+                && !s.work_inbox.detail_loading
+                && s.connected_role == Some(Role::Viewer)
+                && s.work_inbox
+                    .active_item()
+                    .is_some_and(|i| i.id == "wi-owner-op" && i.operation_inputs.is_empty())
+        },
+        "redacted work.list cleared stale operation_inputs and closed review",
+    );
+    store.read_with(&main_cx, |s, _| {
+        assert!(s.work_inbox.review_item_id.is_none());
+        assert!(s
+            .work_inbox
+            .active_item()
+            .is_some_and(|i| i.operation_inputs.is_empty()));
+    });
+
+    *phase.lock().unwrap() = AccessPhase::OwnerFull;
+    store.update(&mut main_cx, |s, cx| {
+        s.connected_role = Some(Role::Approver);
+        s.open_decision_tab(&owner_run_id, &ext_dec_id);
+        cx.notify();
+    });
+    connection.update(&mut main_cx, |c, cx| {
+        c.load_decision(owner_run_id.clone(), ext_dec_id.clone(), cx);
+    });
+    wait_until(
+        &rt,
+        &mut main_cx,
+        &store,
+        &notify,
+        &|s| {
+            s.loaded_decisions
+                .get(&ext_dec_id)
+                .is_some_and(|d| d.operation_inputs == rich_inputs)
+        },
+        "owner external-data DecisionView hydrated with authoritative operation_inputs",
+    );
+    main_cx.run_until_parked();
+
+    store.update(&mut main_cx, |s, cx| {
+        s.arm_confirmation(
+            owner_run_id.clone(),
+            ext_dec_id.clone(),
+            OptionId::parse("approve").unwrap(),
+            WindowOrigin::Main,
+            Instant::now(),
+        );
+        cx.notify();
+    });
+    main_cx.run_until_parked();
+
+    *phase.lock().unwrap() = AccessPhase::RedactedViewer;
+    connection.update(&mut main_cx, |c, cx| {
+        c.load_decision(owner_run_id.clone(), ext_dec_id.clone(), cx);
+    });
+    wait_until(
+        &rt,
+        &mut main_cx,
+        &store,
+        &notify,
+        &|s| {
+            s.loaded_decisions
+                .get(&ext_dec_id)
+                .is_some_and(|d| d.operation_inputs.is_empty())
+        },
+        "redacted DecisionView cleared stale operation_inputs",
+    );
+    store.read_with(&main_cx, |s, _| {
+        assert!(
+            s.armed_confirmation.is_none(),
+            "changing/redacting decision operation_inputs must invalidate armed confirmation"
+        );
+    });
+
+    *phase.lock().unwrap() = AccessPhase::OwnerFull;
+    store.update(&mut main_cx, |s, cx| {
+        s.connected_role = Some(Role::Approver);
+        cx.notify();
+    });
+    connection.update(&mut main_cx, |c, cx| {
+        c.load_decision(owner_run_id.clone(), ext_dec_id.clone(), cx);
+    });
+    wait_until(
+        &rt,
+        &mut main_cx,
+        &store,
+        &notify,
+        &|s| {
+            s.loaded_decisions
+                .get(&ext_dec_id)
+                .is_some_and(|d| d.operation_inputs == rich_inputs)
+        },
+        "owner DecisionView restored before Forbidden eviction check",
+    );
+    store.update(&mut main_cx, |s, cx| {
+        s.arm_confirmation(
+            owner_run_id.clone(),
+            ext_dec_id.clone(),
+            OptionId::parse("approve").unwrap(),
+            WindowOrigin::Main,
+            Instant::now(),
+        );
+        cx.notify();
+    });
+    *phase.lock().unwrap() = AccessPhase::DecisionForbidden;
+    connection.update(&mut main_cx, |c, cx| {
+        c.load_decision(owner_run_id.clone(), ext_dec_id.clone(), cx);
+    });
+    wait_until(
+        &rt,
+        &mut main_cx,
+        &store,
+        &notify,
+        &|s| !s.loaded_decisions.contains_key(&ext_dec_id),
+        "Forbidden decision.get evicted stale DecisionView and operation_inputs",
+    );
+    store.read_with(&main_cx, |s, _| {
+        assert!(s.armed_confirmation.is_none());
+    });
+
+    *phase.lock().unwrap() = AccessPhase::OwnerFull;
+    store.update(&mut main_cx, |s, cx| {
+        s.connected_role = Some(Role::Approver);
+        cx.notify();
+    });
+    connection.update(&mut main_cx, |c, cx| {
+        c.load_decision(owner_run_id.clone(), ext_dec_id.clone(), cx);
+    });
+    wait_until(
+        &rt,
+        &mut main_cx,
+        &store,
+        &notify,
+        &|s| {
+            s.loaded_decisions
+                .get(&ext_dec_id)
+                .is_some_and(|d| d.operation_inputs == rich_inputs)
+        },
+        "owner DecisionView loaded for resolve check",
+    );
+    connection.update(&mut main_cx, |c, cx| {
+        c.resolve_decision(
+            owner_run_id.clone(),
+            ext_dec_id.clone(),
+            OptionId::parse("approve").unwrap(),
+            None,
+            BTreeMap::new(),
+            Some(4),
+            cx,
+        );
+    });
+    wait_until(
+        &rt,
+        &mut main_cx,
+        &store,
+        &notify,
+        &|s| {
+            s.loaded_decisions
+                .get(&ext_dec_id)
+                .is_some_and(|d| !d.open && d.operation_inputs.is_empty())
+        },
+        "resolved decision cleared local operation_inputs",
+    );
+    {
+        let resolve_call = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(m, _)| *m == Method::DecisionResolve)
+            .map(|(_, p)| p.clone())
+            .unwrap();
+        let serialized = resolve_call.to_string();
+        assert!(
+            !serialized.contains("operation_inputs")
+                && !serialized.contains("mode=\\\"strict\\\"")
+                && !serialized.contains("chunk=value-"),
+            "approver decision.resolve must never send operation_inputs back to the server"
+        );
+    }
 }

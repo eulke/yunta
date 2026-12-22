@@ -1289,6 +1289,7 @@ mod tests {
             previous_round: None,
             resolved_option: None,
             resolved_text: None,
+            operation_inputs: BTreeMap::new(),
         }
     }
 

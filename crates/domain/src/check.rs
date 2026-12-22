@@ -149,6 +149,7 @@ pub struct CheckedWorkflow {
     pub call_outputs: IndexMap<NodeId, IndexMap<OutputName, OutputType>>,
     /// Calls whose forward walk can edit, including through a nested call.
     writing_calls: BTreeSet<NodeId>,
+    scalar_outputs: BTreeSet<OutputName>,
 }
 
 /// Traverse either the structural graph or the graph including predicate producers.
@@ -190,6 +191,14 @@ impl CheckedWorkflow {
         self.required_reads
             .get(node)
             .is_some_and(|reqs| reqs.contains(producer))
+    }
+
+    /// Returns whether `name` is a declared workflow output whose statically checked type is a
+    /// publishable scalar (`bool`, `int`, `text`, or `enum`, including optional scalar
+    /// expressions). Returns `false` for undeclared outputs and non-scalar types (`paths`,
+    /// `list<text>`, or documents).
+    pub fn is_scalar_output(&self, name: &OutputName) -> bool {
+        self.scalar_outputs.contains(name)
     }
 }
 
@@ -282,6 +291,8 @@ struct WorkflowAnalysis {
     invariants: Vec<NodeId>,
     required_reads: IndexMap<NodeId, BTreeSet<NodeId>>,
     call_outputs: IndexMap<NodeId, IndexMap<OutputName, OutputType>>,
+    scalar_outputs: BTreeSet<OutputName>,
+    call_non_scalar_outputs: BTreeMap<NodeId, BTreeSet<OutputName>>,
 }
 
 impl WorkflowAnalysis {
@@ -295,7 +306,14 @@ impl WorkflowAnalysis {
             ignore_given_gates: false,
             call_outputs: self.call_outputs,
             writing_calls: self.writing_calls,
+            scalar_outputs: self.scalar_outputs,
         }
+    }
+
+    fn is_call_non_scalar_output(&self, node: &NodeId, output: &OutputName) -> bool {
+        self.call_non_scalar_outputs
+            .get(node)
+            .is_some_and(|outs| outs.contains(output))
     }
 
     fn declared_outputs_for(
@@ -373,6 +391,7 @@ fn call_memo_key(path: Option<&NodePath>, target: &str, depth: u32) -> String {
 #[derive(Clone)]
 struct CachedCallCheck {
     can_edit: bool,
+    non_scalar_outputs: BTreeSet<OutputName>,
     reachable: BTreeSet<String>,
     required_ancestors: BTreeSet<String>,
 }
@@ -624,6 +643,8 @@ fn workflow_graph<'a, const WITH_CALLEES: bool>(
         invariants,
         required_reads,
         call_outputs,
+        scalar_outputs: BTreeSet::new(),
+        call_non_scalar_outputs: BTreeMap::new(),
     };
 
     let type_env = WorkflowTypeEnv::<WITH_CALLEES>::new(
@@ -684,7 +705,7 @@ fn check_workflow_inner<const WITH_CALLEES: bool>(
         check_gate_rules(id, node, workflow, &checked_stub, ctx, &mut diags);
         check_failure_routed::<WITH_CALLEES>(id, node, workflow, ctx, frame, &mut diags);
     }
-    check_workflow_outputs(workflow, &checked_stub, &type_env, &mut diags);
+    check_workflow_outputs(workflow, &mut checked_stub, &type_env, &mut diags);
 
     // Check `when` reads only earlier nodes (no self, standby, invariant, or downstream read).
     for (id, node) in &workflow.nodes {
@@ -794,9 +815,31 @@ fn check_workflow_inner<const WITH_CALLEES: bool>(
     (res, subtree_reachable, cycle_targets)
 }
 
+fn output_type_is_scalar(ty: OutputType) -> bool {
+    match ty {
+        OutputType::Text | OutputType::Bool | OutputType::Int => true,
+        OutputType::Paths | OutputType::Document(_) => false,
+    }
+}
+
+fn input_type_is_scalar(ty: InputType) -> bool {
+    match ty {
+        InputType::Text | InputType::Bool | InputType::Int | InputType::Enum => true,
+        InputType::Document(_) => false,
+    }
+}
+
+fn expr_type_is_scalar(ty: &ExprType) -> bool {
+    match ty {
+        ExprType::Bool | ExprType::Int | ExprType::Text | ExprType::Enum(_) => true,
+        ExprType::Paths | ExprType::ListText | ExprType::Document(_) => false,
+        ExprType::Optional(inner) => expr_type_is_scalar(inner),
+    }
+}
+
 fn check_workflow_outputs<const WITH_CALLEES: bool>(
     workflow: &Workflow,
-    checked: &WorkflowAnalysis,
+    checked: &mut WorkflowAnalysis,
     type_env: &WorkflowTypeEnv<'_, WITH_CALLEES>,
     diags: &mut Vec<CheckDiagnostic>,
 ) {
@@ -818,46 +861,61 @@ fn check_workflow_outputs<const WITH_CALLEES: bool>(
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
         if is_plain_ref {
             if let Some(rest) = trimmed.strip_prefix("nodes.") {
-                let valid = rest.split_once('.').is_some_and(|(nid_s, out_s)| {
-                    NodeId::parse(nid_s)
-                        .ok()
-                        .zip(OutputName::parse(out_s).ok())
-                        .is_some_and(|(nid, on)| {
-                            checked
-                                .declared_outputs_for(workflow, &nid)
-                                .contains_key(&on)
-                        })
+                let resolved = rest.split_once('.').and_then(|(nid_s, out_s)| {
+                    let nid = NodeId::parse(nid_s).ok()?;
+                    let on = OutputName::parse(out_s).ok()?;
+                    let ty = checked
+                        .declared_outputs_for(workflow, &nid)
+                        .get(&on)
+                        .copied()?;
+                    Some((nid, on, ty))
                 });
-                if !valid {
-                    diags.push(CheckDiagnostic {
-                        rule: CheckRule::ReadsResolve,
-                        span: *span,
-                        node: None,
-                        message: format!(
-                            "workflow output `{out_name}` references unknown node output `{trimmed}`"
-                        ),
-                        fix: "reference an existing node and declared output in `outputs:`"
-                            .to_string(),
-                    });
+                match resolved {
+                    Some((nid, on, ty)) => {
+                        if output_type_is_scalar(ty)
+                            && !checked.is_call_non_scalar_output(&nid, &on)
+                        {
+                            checked.scalar_outputs.insert(out_name.clone());
+                        }
+                    }
+                    None => {
+                        diags.push(CheckDiagnostic {
+                            rule: CheckRule::ReadsResolve,
+                            span: *span,
+                            node: None,
+                            message: format!(
+                                "workflow output `{out_name}` references unknown node output `{trimmed}`"
+                            ),
+                            fix: "reference an existing node and declared output in `outputs:`"
+                                .to_string(),
+                        });
+                    }
                 }
                 continue;
             }
             if let Some(in_s) = trimmed.strip_prefix("inputs.") {
-                let valid = crate::id::InputName::parse(in_s)
+                let resolved = crate::id::InputName::parse(in_s)
                     .ok()
-                    .is_some_and(|in_id| workflow.inputs.contains_key(&in_id));
-                if !valid {
-                    diags.push(CheckDiagnostic {
-                        rule: CheckRule::KnownNames,
-                        span: *span,
-                        node: None,
-                        message: format!(
-                            "workflow output `{out_name}` references unknown input `{in_s}`"
-                        ),
-                        fix: format!(
-                            "declare `{in_s}` under `inputs:` or update `outputs.{out_name}`"
-                        ),
-                    });
+                    .and_then(|in_id| workflow.inputs.get(&in_id));
+                match resolved {
+                    Some(inp) => {
+                        if input_type_is_scalar(inp.kind) {
+                            checked.scalar_outputs.insert(out_name.clone());
+                        }
+                    }
+                    None => {
+                        diags.push(CheckDiagnostic {
+                            rule: CheckRule::KnownNames,
+                            span: *span,
+                            node: None,
+                            message: format!(
+                                "workflow output `{out_name}` references unknown input `{in_s}`"
+                            ),
+                            fix: format!(
+                                "declare `{in_s}` under `inputs:` or update `outputs.{out_name}`"
+                            ),
+                        });
+                    }
                 }
                 continue;
             }
@@ -866,7 +924,9 @@ fn check_workflow_outputs<const WITH_CALLEES: bool>(
                     .ok()
                     .and_then(|nid| workflow.nodes.get(&nid))
                     .is_some_and(|n| matches!(n.kind, NodeKind::Gate(_)));
-                if !valid {
+                if valid {
+                    checked.scalar_outputs.insert(out_name.clone());
+                } else {
                     diags.push(CheckDiagnostic {
                         rule: CheckRule::KnownNames,
                         span: *span,
@@ -894,7 +954,26 @@ fn check_workflow_outputs<const WITH_CALLEES: bool>(
                             .to_string(),
                     });
                 }
-                Ok(_) => {}
+                Ok(ty) => {
+                    let call_non_scalar = matches!(
+                        &expr,
+                        Expr::Ref(path)
+                            if path.root == "nodes"
+                                && matches!(
+                                    path.segments.as_slice(),
+                                    [nid_s, out_s]
+                                        if NodeId::parse(nid_s)
+                                            .ok()
+                                            .zip(OutputName::parse(out_s).ok())
+                                            .is_some_and(|(nid, on)| {
+                                                checked.is_call_non_scalar_output(&nid, &on)
+                                            })
+                                )
+                    );
+                    if expr_type_is_scalar(&ty) && !call_non_scalar {
+                        checked.scalar_outputs.insert(out_name.clone());
+                    }
+                }
                 Err(err) => {
                     diags.push(CheckDiagnostic {
                         rule: CheckRule::ExprType,
@@ -2316,6 +2395,11 @@ fn check_known_names<const WITH_CALLEES: bool>(
                     if cached.can_edit {
                         checked.writing_calls.insert(id.clone());
                     }
+                    if !cached.non_scalar_outputs.is_empty() {
+                        checked
+                            .call_non_scalar_outputs
+                            .insert(id.clone(), cached.non_scalar_outputs);
+                    }
                     subtree_reachable.extend(cached.reachable);
                     cycle_targets.extend(cached.required_ancestors);
                     return;
@@ -2362,6 +2446,22 @@ fn check_known_names<const WITH_CALLEES: bool>(
                 if can_edit {
                     checked.writing_calls.insert(id.clone());
                 }
+                let non_scalar_outputs: BTreeSet<OutputName> = child_res
+                    .as_ref()
+                    .map(|child| {
+                        callee
+                            .outputs
+                            .keys()
+                            .filter(|name| !child.scalar_outputs.contains(*name))
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !non_scalar_outputs.is_empty() {
+                    checked
+                        .call_non_scalar_outputs
+                        .insert(id.clone(), non_scalar_outputs.clone());
+                }
                 let child_diags = match child_res {
                     Ok(_) => Vec::new(),
                     Err(ds) => ds,
@@ -2381,6 +2481,7 @@ fn check_known_names<const WITH_CALLEES: bool>(
                     }) {
                         entries.push(CachedCallCheck {
                             can_edit,
+                            non_scalar_outputs,
                             reachable: child_reachable,
                             required_ancestors,
                         });
@@ -4763,5 +4864,160 @@ nodes:
                 .any(|d| d.rule == CheckRule::ExprType && d.message.contains("findings")),
             "expected ExprType diagnostic for malformed findings literal, got: {diags:?}"
         );
+    }
+
+    #[test]
+    fn checked_workflow_classifies_scalar_and_non_scalar_outputs_across_expressions_and_calls() {
+        let mut cfg = Config::default();
+        cfg.runners.insert(
+            RunnerName::parse("r").unwrap(),
+            crate::config::RunnerConfig {
+                provider: crate::id::ProviderId::parse("claude").unwrap(),
+                model: None,
+                effort: None,
+                fallback: Vec::new(),
+            },
+        );
+        cfg.limits.call_depth = 3;
+
+        let child_yaml = r#"version: 1
+description: Child exporting scalar and non-scalar outputs
+defaults:
+  runner: r
+  on_failure: { "*": ask }
+inputs:
+  ticket: { type: text, required: true }
+  flag: { type: bool, default: false }
+  retries: { type: int, default: 1 }
+  mode: { type: enum, values: [fast, safe], default: fast }
+  brief: { type: spec, required: false }
+outputs:
+  in-text: inputs.ticket
+  in-bool: inputs.flag
+  in-int: inputs.retries
+  in-enum: inputs.mode
+  in-doc: inputs.brief
+  gate-choice: gates.approve
+  node-text: nodes.work.summary?
+  node-bool: nodes.work.ok
+  node-int: nodes.work.count
+  node-paths: nodes.work.files
+  node-doc: nodes.work.spec-doc
+  run-id: run.short_id
+  proj-slug: project.slug
+  wf-name: workflow.name
+  var-env: vars.env
+  opt-title: work_item.title
+  opt-title-q: work_item.title?
+  opt-attr: attributes.tier
+  expr-present: present(work_item.labels)
+  expr-coalesce: coalesce(work_item.title, "none")
+  expr-count: count(run.changed)
+  expr-cmp: inputs.retries > 0
+  non-scalar-labels: work_item.labels
+  non-scalar-labels-q: work_item.labels?
+  non-scalar-paths: run.changed
+nodes:
+  work:
+    kind: agent
+    prompt: p
+    outputs:
+      summary: text
+      ok: bool
+      count: int
+      files: paths
+      spec-doc: spec
+  approve:
+    kind: gate
+    ask: always
+    options:
+      - { id: approve, label: Approve }
+"#;
+        let child_wf = crate::workflow::parse_workflow(child_yaml).unwrap();
+        let checked_child = check_local_workflow(child_wf.clone(), &cfg, CheckProfile::Standard)
+            .expect("child workflow with mixed scalar and non-scalar outputs must check cleanly");
+
+        for scalar in [
+            "in-text",
+            "in-bool",
+            "in-int",
+            "in-enum",
+            "gate-choice",
+            "node-text",
+            "node-bool",
+            "node-int",
+            "run-id",
+            "proj-slug",
+            "wf-name",
+            "var-env",
+            "opt-title",
+            "opt-title-q",
+            "opt-attr",
+            "expr-present",
+            "expr-coalesce",
+            "expr-count",
+            "expr-cmp",
+        ] {
+            let name = OutputName::parse(scalar).unwrap();
+            assert!(
+                checked_child.is_scalar_output(&name),
+                "expected `{scalar}` to be classified as a publishable scalar output"
+            );
+        }
+
+        for non_scalar in [
+            "in-doc",
+            "node-paths",
+            "node-doc",
+            "non-scalar-labels",
+            "non-scalar-labels-q",
+            "non-scalar-paths",
+            "undeclared",
+        ] {
+            let name = OutputName::parse(non_scalar).unwrap();
+            assert!(
+                !checked_child.is_scalar_output(&name),
+                "expected `{non_scalar}` to be rejected as non-scalar or undeclared"
+            );
+        }
+
+        let parent_yaml = r#"version: 1
+description: Parent re-exporting called workflow outputs across two arms
+defaults:
+  on_failure: { "*": ask }
+inputs:
+  ticket: { type: text, required: true }
+outputs:
+  fwd-scalar: nodes.first.opt-title
+  fwd-labels: nodes.first.non-scalar-labels
+  fwd-labels-paren: (nodes.second.non-scalar-labels)
+  fwd-paths: nodes.second.non-scalar-paths
+  fwd-doc: nodes.second.node-doc
+nodes:
+  first:
+    kind: call
+    workflow: child
+    inputs:
+      ticket: inputs.ticket
+  second:
+    kind: call
+    workflow: child
+    inputs:
+      ticket: inputs.ticket
+"#;
+        let parent_wf = crate::workflow::parse_workflow(parent_yaml).unwrap();
+        let mut ctx = CheckContext::default();
+        ctx.called_workflows.insert("child".into(), child_wf);
+        let checked_parent = check_workflow(parent_wf, &cfg, &ctx)
+            .expect("parent calling child workflow must check cleanly");
+
+        assert!(checked_parent.is_scalar_output(&OutputName::parse("fwd-scalar").unwrap()));
+        for non_scalar in ["fwd-labels", "fwd-labels-paren", "fwd-paths", "fwd-doc"] {
+            let name = OutputName::parse(non_scalar).unwrap();
+            assert!(
+                !checked_parent.is_scalar_output(&name),
+                "called workflow non-scalar output `{non_scalar}` must not fall back to scalar"
+            );
+        }
     }
 }

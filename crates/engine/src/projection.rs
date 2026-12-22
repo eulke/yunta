@@ -2741,6 +2741,7 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
             previous_round,
             resolved_option,
             resolved_text,
+            operation_inputs: BTreeMap::new(),
         },
         DecisionSlotContext {
             shown_slots,

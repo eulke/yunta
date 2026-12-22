@@ -59,12 +59,14 @@ pub use workspace::{
     TearOffToggleOutcome, WindowOrigin, WorkSubtab,
 };
 pub use workspaces_model::{
-    effective_project_access, operation_contract, runnable_projects, AdminEditorMode,
-    AutomationRule, InitiativeEditorDraft, InitiativePanelState, Operation, OperationContract,
-    Organization, OrganizationEditorDraft, OrganizationListResult, Team, TeamEditorDraft,
-    TeamListResult, WorkDiagnoseResult, WorkDiagnosisSuggestion, WorkHistoryEntry, WorkInboxState,
-    WorkItem, WorkRunSummary, WorkSubmitDraft, Workspace, WorkspaceAdminState, WorkspaceAdminTab,
-    WorkspaceEditorDraft, WorkspaceListResult, WorkspaceWorkflowEntry, WorkspaceWorkflowsResult,
+    effective_project_access, format_operation_inputs_for_display, operation_contract,
+    runnable_projects, sanitize_operation_input_text, AdminEditorMode, AutomationRule,
+    DisplayOperationInput, InitiativeEditorDraft, InitiativePanelState, Operation,
+    OperationContract, Organization, OrganizationEditorDraft, OrganizationListResult, Team,
+    TeamEditorDraft, TeamListResult, WorkDiagnoseResult, WorkDiagnosisSuggestion, WorkHistoryEntry,
+    WorkInboxState, WorkItem, WorkRunSummary, WorkSubmitDraft, Workspace, WorkspaceAdminState,
+    WorkspaceAdminTab, WorkspaceEditorDraft, WorkspaceListResult, WorkspaceWorkflowEntry,
+    WorkspaceWorkflowsResult,
 };
 
 /// Minimum window width enforced by the OS window manager (`728px` Focus Frame floor).

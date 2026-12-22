@@ -372,15 +372,16 @@ impl Dispatcher {
                 ));
                 continue;
             };
-            if let Err(msg) = owner_engine.validate_operation_contract(OperationContractCheck {
-                operation_name: op_name,
-                workflow: &op.workflow,
-                allowed_inputs: &op.inputs,
-                declared_outputs: &op.outputs,
-                supplied: &stage.inputs,
-                check_literal_values: true,
-                allow_person,
-            }) {
+            if let Err(msg) =
+                owner_engine.validate_operation_contract_plan(OperationContractCheck {
+                    operation_name: op_name,
+                    workflow: &op.workflow,
+                    allowed_inputs: &op.inputs,
+                    declared_outputs: &op.outputs,
+                    supplied: &stage.inputs,
+                    allow_person,
+                })
+            {
                 errors.push(format!("stage `{}`: {msg}", stage.id));
             }
             for downstream in &spec.stages {
@@ -482,7 +483,6 @@ impl Dispatcher {
                 allowed_inputs: &op.inputs,
                 declared_outputs: &op.outputs,
                 supplied: &rendered_inputs,
-                check_literal_values: true,
                 allow_person: !remote,
             })
             .map_err(|msg| ProtocolError::invalid("operation_contract", msg))?;
@@ -531,6 +531,7 @@ impl Dispatcher {
                 status: WorkStatus::Requested,
                 run_id: None,
                 can_respond: false,
+                operation_inputs: BTreeMap::new(),
                 outputs: BTreeMap::new(),
                 history: vec![],
                 runs: vec![],
@@ -1213,13 +1214,12 @@ impl Dispatcher {
                     let (_, op) = catalog.operation(ws, op_name)?;
                     let owner_engine = self.engine_for_project(&op.project)?;
                     owner_engine
-                        .validate_operation_contract(OperationContractCheck {
+                        .validate_operation_contract_plan(OperationContractCheck {
                             operation_name: op_name,
                             workflow: &op.workflow,
                             allowed_inputs: &op.inputs,
                             declared_outputs: &op.outputs,
                             supplied: &stage_spec.inputs,
-                            check_literal_values: false,
                             allow_person: !auth.remote,
                         })
                         .map_err(|msg| ProtocolError::invalid("operation_contract", msg))?;
@@ -2074,6 +2074,7 @@ mod tests {
                 status: WorkStatus::Running,
                 run_id: None,
                 can_respond: false,
+                operation_inputs: BTreeMap::new(),
                 outputs: BTreeMap::new(),
                 history: vec![],
                 runs: vec![],

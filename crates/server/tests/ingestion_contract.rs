@@ -165,7 +165,9 @@ nodes:
     let route = yunta_engine::engine::ResolvedIngestionRoute {
         project_id: "default".into(),
         workflow: "review".into(),
-        input_map: [("review".into(), "payload.title".into())].into(),
+        inputs: yunta_domain::ingestion::IngestionInputBindings::Expressions(
+            [("review".into(), "payload.title".into())].into(),
+        ),
     };
     let submit = |params: IngestionSubmitParams| {
         let route = route.clone();

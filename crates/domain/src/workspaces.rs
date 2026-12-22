@@ -290,6 +290,9 @@ pub struct WorkItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<RunId>,
     pub can_respond: bool,
+    /// Server-derived validated inputs for a published operation handoff, shown only to authorized owner approvers.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub operation_inputs: BTreeMap<String, String>,
     /// Declared safe outputs returned by a completed published operation.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub outputs: BTreeMap<String, String>,

@@ -1232,7 +1232,20 @@ impl DaemonConnection {
     ) {
         let (workspace, can_fetch) = self.store.update(cx, |s, cx| {
             if let Some(explicit) = workspace_filter {
-                s.work_inbox.workspace_filter = explicit;
+                if s.work_inbox.workspace_filter != explicit {
+                    s.work_inbox.workspace_filter = explicit;
+                    let filter_mismatch = s.work_inbox.active_item().is_some_and(|it| {
+                        s.work_inbox
+                            .workspace_filter
+                            .as_deref()
+                            .is_some_and(|f| it.workspace != f)
+                    });
+                    if filter_mismatch {
+                        s.work_inbox.selected_id = None;
+                        s.work_inbox.selected_detail = None;
+                        s.work_inbox.close_review();
+                    }
+                }
             }
             let f = s.work_inbox.workspace_filter.clone();
             let can_fetch = !s.active_daemon.is_preview
@@ -1308,6 +1321,7 @@ impl DaemonConnection {
                                                 || d.project != fresh.project
                                                 || d.run_id != fresh.run_id
                                                 || d.initiative_id != fresh.initiative_id
+                                                || d.operation_inputs != fresh.operation_inputs
                                                 || d.outputs != fresh.outputs
                                         });
                                     if stale_detail {
@@ -1363,6 +1377,9 @@ impl DaemonConnection {
             let selection_changed = s.work_inbox.selected_id.as_deref() != Some(id.as_str());
             s.work_inbox.selected_id = Some(id.clone());
             s.work_inbox.detail_error = None;
+            if selection_changed && s.work_inbox.review_item_id.as_deref() != Some(id.as_str()) {
+                s.work_inbox.close_review();
+            }
             let can_fetch = !s.active_daemon.is_preview
                 && !s.active_daemon.is_unconfigured()
                 && s.maintenance_reason.is_none();
@@ -1681,6 +1698,7 @@ impl DaemonConnection {
                     status,
                     run_id: None,
                     can_respond: params.operation.is_none(),
+                    operation_inputs: BTreeMap::new(),
                     outputs: BTreeMap::new(),
                     history: vec![WorkHistoryEntry {
                         revision: 1,
@@ -1794,11 +1812,19 @@ impl DaemonConnection {
                 return None;
             }
             s.work_inbox.selected_id = Some(id.clone());
+            if s.work_inbox
+                .selected_detail
+                .as_ref()
+                .is_some_and(|d| d.id != id)
+            {
+                s.work_inbox.selected_detail = None;
+            }
             s.work_inbox.review_item_id = Some(id.clone());
             s.work_inbox.review_preflight = None;
             s.work_inbox.review_preflight_error = None;
             s.work_inbox.respond_error = None;
             if s.active_daemon.is_preview {
+                s.work_inbox.selected_detail = Some(item.clone());
                 s.work_inbox.review_preflight_loading = false;
                 s.work_inbox.review_preflight = Some(PreflightReport {
                     target: item.project.as_ref().map(|proj| {

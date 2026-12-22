@@ -404,6 +404,17 @@ impl Dispatcher {
                         "Choose an installed project workflow.",
                     ));
                 }
+                self.engine_for_project(&op.project)?
+                    .validate_operation_contract_definition(
+                        yunta_engine::engine::OperationContractDefinition {
+                            operation_name: &op.name,
+                            workflow: &op.workflow,
+                            allowed_inputs: &op.inputs,
+                            declared_outputs: &op.outputs,
+                            allow_person: false,
+                        },
+                    )
+                    .map_err(|msg| ProtocolError::invalid("operation_contract", msg))?;
             }
             for rule in &workspace.automations {
                 if !self.workflow_available(&rule.project, &rule.workflow)? {

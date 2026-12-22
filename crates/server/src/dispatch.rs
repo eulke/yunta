@@ -3093,7 +3093,15 @@ impl Dispatcher {
                     &p.run_id,
                     "read decision for run",
                 )?;
-                to_val(eng.get_decision(&p.run_id, &p.decision_id)?)
+                let mut decision = eng.get_decision(&p.run_id, &p.decision_id)?;
+                self.project_handoff_entry_gate_decision(
+                    &catalog,
+                    auth,
+                    &eng,
+                    &p.run_id,
+                    &mut decision,
+                )?;
+                to_val(decision)
             }
             "decision.note" => {
                 let req_note: DecisionNoteRequest = parse_params(params)?;
@@ -3236,6 +3244,7 @@ impl Dispatcher {
                 self.policy
                     .check_decision_approver(starter.as_deref(), &approver_id)?;
                 self.check_delegated_replay_not_seen(replay.as_ref())?;
+                self.authorize_handoff_entry_gate_resolve(&catalog, auth, &eng, p)?;
                 let continue_run = eng.commit_decision(
                     &request,
                     effective_actor.clone(),
@@ -6618,7 +6627,7 @@ impl Dispatcher {
             }
             let allow_person = !auth.remote;
             let is_remote = auth.remote;
-            let (resolved_project, resolved_wf, resolved_prio, resolved_input_map) = if catalog
+            let (resolved_project, resolved_wf, resolved_prio, resolved_inputs) = if catalog
                 .revision
                 > 0
             {
@@ -6654,7 +6663,7 @@ impl Dispatcher {
                     routed.project_id,
                     routed.workflow,
                     routed.priority,
-                    routed.input_map,
+                    yunta_domain::ingestion::IngestionInputBindings::Literals(routed.input_map),
                 )
             } else {
                 let env_for_route = p.envelope.clone();
@@ -6685,7 +6694,12 @@ impl Dispatcher {
                 if p.envelope.target.workspace.is_some() {
                     return Err(workspaces::denied());
                 }
-                resolved
+                (
+                    resolved.0,
+                    resolved.1,
+                    resolved.2,
+                    yunta_domain::ingestion::IngestionInputBindings::Expressions(resolved.3),
+                )
             };
             let target_engine = self.engine_for_project(&resolved_project)?;
             let same_engine = target_engine.project_root() == root_engine.project_root();
@@ -6733,7 +6747,7 @@ impl Dispatcher {
             let resolved_route = yunta_engine::engine::ResolvedIngestionRoute {
                 project_id: resolved_project,
                 workflow: resolved_wf,
-                input_map: resolved_input_map,
+                inputs: resolved_inputs,
             };
             target_engine
                 .ingest_work_item_with_resolved_route(

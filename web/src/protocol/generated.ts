@@ -477,6 +477,7 @@ export type DecisionView = {
   node: NodePath;
   notes?: Array<NoteView> | undefined;
   open: boolean;
+  operation_inputs?: Record<string, string> | undefined;
   plan?: TasksDocument | null | undefined;
   previous_round?: RoundComparisonView | null | undefined;
   proof_files?: Record<string, string> | undefined;
@@ -2939,6 +2940,7 @@ export type WorkItem = {
   id: string;
   initiative_id?: string | null | undefined;
   operation?: string | null | undefined;
+  operation_inputs?: Record<string, string> | undefined;
   outputs?: Record<string, string> | undefined;
   preview?: RunTarget | null | undefined;
   project?: string | null | undefined;

@@ -874,7 +874,24 @@ async fn policy_limits_and_historical_catalog_compatibility_hold_with_organizati
 /// Reached by: `crates/domain/src/workspaces.rs`, `crates/server/src/dispatch/organizations.rs`, `crates/server/src/dispatch/workspaces.rs`.
 #[tokio::test]
 async fn workspace_projections_respect_roles_scoped_tokens_and_redact_operation_contracts() {
-    let (_tmp, d) = fixture().await;
+    let (tmp, d) = fixture().await;
+    std::fs::write(
+        tmp.path().join("mobile/.yunta/workflows/review.yaml"),
+        r#"version: 1
+inputs:
+  review: {type: bool, default: false}
+  order-id: {type: text, default: ORD-0}
+outputs:
+  ledger-ref: inputs.order-id
+nodes:
+  approve:
+    kind: gate
+    when: inputs.review
+    ask: always
+    options: [{id: approve, label: Approve}]
+"#,
+    )
+    .unwrap();
 
     admin(
         &d,

@@ -462,6 +462,31 @@ pub fn extract_stage_refs(text: &str) -> Vec<(String, String)> {
     out
 }
 
+/// Returns whether `text` contains at least one syntactically valid `${stages.<id>.<field>}`
+/// reference (using the placeholders accepted by [`check_initiative_spec`]) and no malformed
+/// `${stages.` fragments. Not a full DAG or declared-output check; callers still validate
+/// upstream stage presence and output declarations against the [`InitiativeSpec`].
+#[must_use]
+pub fn has_valid_stage_reference_template(text: &str) -> bool {
+    let refs = extract_stage_refs(text);
+    if refs.is_empty() {
+        return false;
+    }
+    let mut remaining = text.to_owned();
+    for (stage_id, field) in &refs {
+        let valid_stage = !stage_id.trim().is_empty() && !stage_id.contains(char::is_whitespace);
+        let valid_field = matches!(field.as_str(), "merge_sha" | "pr_url" | "head_sha")
+            || field
+                .strip_prefix("outputs.")
+                .is_some_and(|out| crate::id::OutputName::parse(out).is_ok());
+        if !valid_stage || !valid_field {
+            return false;
+        }
+        remaining = remaining.replace(&format!("${{stages.{stage_id}.{field}}}"), "");
+    }
+    !remaining.contains("${stages.")
+}
+
 fn depends_transitively(
     by_id: &BTreeMap<&str, &InitiativeStageSpec>,
     stage_id: &str,

@@ -5,6 +5,7 @@
 //! buttons + optional bookmarkable `review_link` URL button) alongside stripped plain-text
 //! fallback strings for Slack notifications and screen readers.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 use serde_json::{json, Value};
@@ -93,12 +94,23 @@ pub fn decision_review_places(decision: &DecisionView) -> Vec<String> {
     places
 }
 
+fn decision_without_operation_inputs(decision: &DecisionView) -> Cow<'_, DecisionView> {
+    if decision.operation_inputs.is_empty() {
+        Cow::Borrowed(decision)
+    } else {
+        let mut sanitized = decision.clone();
+        sanitized.operation_inputs.clear();
+        Cow::Owned(sanitized)
+    }
+}
+
 /// Formats a [`DecisionView`] as a [`SlackDecisionCard`] with validated `slack-blocks`
 /// Block Kit blocks, option buttons (bounded to 24 characters), optional bookmarkable
 /// `review_link` URL button, and plain-text notification fallback.
 #[must_use]
 pub fn build_decision_card(decision: &DecisionView, gate_link: Option<&str>) -> SlackDecisionCard {
-    let doc = yunta_render::plan::render_decision(decision);
+    let decision_for_slack = decision_without_operation_inputs(decision);
+    let doc = yunta_render::plan::render_decision(decision_for_slack.as_ref());
     let rendered: Vec<Message> = surco_markdown::chat(&doc, Limits::SLACK);
     let markdown_body = rendered
         .first()
@@ -203,7 +215,8 @@ pub fn build_confirmation_modal(
     let opened_count = all_places.len().saturating_sub(unopened_places.len());
     let total_places = all_places.len();
 
-    let consequences = decision
+    let decision_for_slack = decision_without_operation_inputs(decision);
+    let consequences = decision_for_slack
         .menu
         .iter()
         .enumerate()
@@ -212,7 +225,7 @@ pub fn build_confirmation_modal(
             yunta_render::plan::format_confirm_consequences(
                 idx + 1,
                 entry,
-                decision,
+                decision_for_slack.as_ref(),
                 &unopened_places,
             )
         })
@@ -477,6 +490,7 @@ mod tests {
             previous_round: None,
             resolved_option: None,
             resolved_text: None,
+            operation_inputs: Default::default(),
         };
         let places = decision_review_places(&decision);
         assert_eq!(places.first().map(String::as_str), Some("overview"));
@@ -585,6 +599,7 @@ mod tests {
             previous_round: None,
             resolved_option: None,
             resolved_text: None,
+            operation_inputs: Default::default(),
         };
 
         let modal = build_confirmation_modal(
@@ -617,6 +632,67 @@ mod tests {
         assert!(
             routing_text.contains("builder cannot edit proof files"),
             "proof warnings must remain visible in the note-routing block: {routing_text}"
+        );
+    }
+
+    #[test]
+    fn decision_card_and_modal_never_print_operation_inputs() {
+        let decision = DecisionView {
+            id: DecisionId::example(),
+            run: RunId::example(),
+            kind: DecisionKind::Gate,
+            node: NodePath::parse("approve").expect("node"),
+            open: true,
+            question: "Approve?".into(),
+            menu: vec![DecisionMenuEntry {
+                option: OptionId::parse("approve").expect("opt"),
+                offered: true,
+                not_offered_reason: None,
+                to_node: None,
+                next_round: None,
+                max_rounds: None,
+                next_nodes: Vec::new(),
+                next_task_count: None,
+                settles_findings: BTreeMap::new(),
+                note_routing: Vec::new(),
+                recommended: false,
+            }],
+            recommendation: None,
+            plan: None,
+            questions: None,
+            document_deliverers: BTreeMap::new(),
+            base_criteria: Vec::new(),
+            proof_files: BTreeMap::new(),
+            diff_files: BTreeMap::new(),
+            findings: Vec::new(),
+            notes: Vec::new(),
+            previous_round: None,
+            resolved_option: None,
+            resolved_text: None,
+            operation_inputs: BTreeMap::from([(
+                "order-id".to_string(),
+                "SECRET_OPERATION_INPUT_99".to_string(),
+            )]),
+        };
+
+        let card = build_decision_card(&decision, None);
+        let card_json = serde_json::to_string(&card).expect("serialize card");
+        assert!(
+            !card_json.contains("SECRET_OPERATION_INPUT_99"),
+            "Slack decision card must never print operation_inputs: {card_json}"
+        );
+
+        let modal = build_confirmation_modal(
+            &decision,
+            &OptionId::parse("approve").expect("opt"),
+            1,
+            &BTreeSet::new(),
+            "{}",
+        );
+        let modal_json = serde_json::to_string(&modal).expect("serialize modal");
+        assert!(
+            !modal_json.contains("SECRET_OPERATION_INPUT_99"),
+            "Slack confirmation modal must never print operation_inputs: {modal_json}"
         );
     }
 }

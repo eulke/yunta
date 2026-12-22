@@ -3271,4 +3271,130 @@ nodes:
             "TUI StartForm must render [P] Check Providers for GatewayUnavailable:\n{gw_start_txt}"
         );
     }
+
+    #[test]
+    fn tui_plan_review_renders_quoted_operation_inputs_gates_long_confirm_and_omits_when_absent() {
+        use std::collections::BTreeMap;
+        use yunta_domain::event::DecisionKind;
+        use yunta_domain::id::{DecisionId, NodePath, OptionId, RunId};
+        use yunta_protocol::views::{DecisionMenuEntry, DecisionView};
+
+        let long_tail = "TUI_TAIL_MARKER_77";
+        let long_val = format!("TUI_HEAD_{}_{long_tail}", "q".repeat(260));
+        let mut inputs = BTreeMap::new();
+        inputs.insert("order-id".to_string(), "42".to_string());
+        inputs.insert(
+            "note".to_string(),
+            "line1\n\x1b[31mspoof\x1b[0m\u{202e}x".to_string(),
+        );
+        inputs.insert("memo".to_string(), long_val);
+
+        let dec = DecisionView {
+            id: DecisionId::example(),
+            run: RunId::example(),
+            kind: DecisionKind::Gate,
+            node: NodePath::parse("untrusted-entry").unwrap(),
+            open: true,
+            question: "Approve untrusted external input before opening any agent session?".into(),
+            menu: vec![
+                DecisionMenuEntry {
+                    option: OptionId::parse("approve").unwrap(),
+                    offered: true,
+                    not_offered_reason: None,
+                    to_node: None,
+                    next_round: None,
+                    max_rounds: None,
+                    next_nodes: Vec::new(),
+                    next_task_count: None,
+                    settles_findings: BTreeMap::new(),
+                    note_routing: Vec::new(),
+                    recommended: false,
+                },
+                DecisionMenuEntry {
+                    option: OptionId::parse("deny").unwrap(),
+                    offered: true,
+                    not_offered_reason: None,
+                    to_node: None,
+                    next_round: None,
+                    max_rounds: None,
+                    next_nodes: Vec::new(),
+                    next_task_count: None,
+                    settles_findings: BTreeMap::new(),
+                    note_routing: Vec::new(),
+                    recommended: false,
+                },
+            ],
+            recommendation: None,
+            plan: None,
+            questions: None,
+            document_deliverers: BTreeMap::new(),
+            base_criteria: Vec::new(),
+            proof_files: BTreeMap::new(),
+            diff_files: BTreeMap::new(),
+            findings: Vec::new(),
+            notes: Vec::new(),
+            previous_round: None,
+            resolved_option: None,
+            resolved_text: None,
+            operation_inputs: inputs,
+        };
+
+        let mut app = seeded_app();
+        app.screen = ScreenId::PlanReview;
+        app.plan_review = Some(PlanReviewState::new(dec.clone(), 1, (100, 32)));
+        let uni = TuiTheme::plain_unicode();
+        let rendered = assert_exact_grid_geometry(&mut app, 100, 32, &uni);
+        let joined: String = rendered.lines().map(str::trim).collect();
+        assert!(
+            rendered.contains("Operation inputs (untrusted)"),
+            "TUI must show Operation inputs heading:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("operation inputs"),
+            "TUI place title should reflect operation inputs:\n{rendered}"
+        );
+        assert!(
+            !rendered.contains('\x1b') && !rendered.contains('\u{202e}'),
+            "raw control/bidi bytes must not appear:\n{rendered}"
+        );
+        assert!(
+            joined.contains("order-id = \"42\""),
+            "exact quoted order-id must render:\n{rendered}"
+        );
+        assert!(
+            joined.contains("\\u{1b}[31mspoof\\u{1b}[0m") && joined.contains("\\u{202e}x"),
+            "escaped control/bidi characters must be visible rather than silently stripped:\n{rendered}"
+        );
+        assert!(
+            joined.contains(long_tail),
+            "long operation input value must wrap without clipping:\n{rendered}"
+        );
+
+        let pr = app.plan_review.as_mut().unwrap();
+        assert!(pr.arm_option(1));
+        assert!(
+            !pr.confirm.as_ref().unwrap().read_all,
+            "long operation input disclosures must require scrolling before confirmation"
+        );
+        assert!(pr.commit_confirm(false, true, true).is_none());
+
+        let mut mutated = dec.clone();
+        mutated
+            .operation_inputs
+            .insert("order-id".to_string(), "999".to_string());
+        pr.refresh_preserving_draft(mutated, 1);
+        assert!(
+            pr.confirm.is_none(),
+            "changing operation_inputs on refresh must disarm armed confirmation"
+        );
+
+        let mut empty_dec = dec;
+        empty_dec.operation_inputs.clear();
+        app.plan_review = Some(PlanReviewState::new(empty_dec, 1, (100, 32)));
+        let empty_rendered = assert_exact_grid_geometry(&mut app, 100, 32, &uni);
+        assert!(
+            !empty_rendered.contains("Operation inputs"),
+            "empty operation_inputs must not render section in TUI:\n{empty_rendered}"
+        );
+    }
 }

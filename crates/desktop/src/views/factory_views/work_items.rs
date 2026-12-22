@@ -23,12 +23,16 @@ use super::{
     PendingDestructiveAction,
 };
 use crate::theme::mono_font_family;
+use crate::views::render_operation_inputs_card;
 use crate::views::text_input::{TextInput, TextInputEvent};
 use crate::workspace::{format_run_status, WorkSubtab};
 use crate::workspaces_model::{
     available_operation_names, format_access, format_work_status, operation_contract,
     runnable_projects, work_item_can_continue_in_initiative, WorkInboxState, WorkSubmitDraft,
 };
+
+/// Maximum scrollable height in logical pixels for read-only operation inputs in Work detail and review (`220px`).
+const WORK_OPERATION_INPUTS_MAX_HEIGHT_PX: f32 = 220.0;
 
 impl FactoryWorkspaceView {
     /// Returns a managed Work Items published-operation input `TextInput` entity for `key`.
@@ -1335,11 +1339,25 @@ impl FactoryWorkspaceView {
             }
         }
 
-        // Inline confirmation review panel for `Ready` or `Requested`
-        if is_reviewing
+        let show_review_panel = is_reviewing
             && can_respond
-            && matches!(item.status, WorkStatus::Ready | WorkStatus::Requested)
-        {
+            && matches!(item.status, WorkStatus::Ready | WorkStatus::Requested);
+
+        if !show_review_panel {
+            if let Some(op_inputs_card) = render_operation_inputs_card(
+                &format!("wi-detail-op-inputs-{}", item.id),
+                "OPERATION INPUTS",
+                Some("Authoritative inputs supplied for this published operation."),
+                &item.operation_inputs,
+                WORK_OPERATION_INPUTS_MAX_HEIGHT_PX,
+                theme,
+            ) {
+                card = card.child(op_inputs_card);
+            }
+        }
+
+        // Inline confirmation review panel for `Ready` or `Requested`
+        if show_review_panel {
             let is_accept = item.status == WorkStatus::Requested;
             let wrong_target = review_preflight.is_some_and(|report| {
                 report.ok
@@ -1417,6 +1435,21 @@ impl FactoryWorkspaceView {
                         theme,
                     ));
                 }
+            }
+
+            if let Some(op_inputs_card) = render_operation_inputs_card(
+                &format!("wi-review-op-inputs-{}", item.id),
+                "OPERATION INPUTS",
+                Some(if is_accept {
+                    "Authoritative external inputs passed to this operation when you accept and run."
+                } else {
+                    "Authoritative inputs supplied for this work item."
+                }),
+                &item.operation_inputs,
+                WORK_OPERATION_INPUTS_MAX_HEIGHT_PX,
+                theme,
+            ) {
+                review_box = review_box.child(op_inputs_card);
             }
 
             let id_confirm = item.id.clone();

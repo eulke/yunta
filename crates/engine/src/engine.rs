@@ -613,15 +613,16 @@ pub fn load_effective_config_with_machine_path(
 
 /// Pre-resolved ingestion routing decision passed from a dispatcher into
 /// [`Engine::ingest_work_item_with_resolved_route`] so routing rules evaluate once on the
-/// originating engine and target engines never re-route or drop `input_map`.
+/// originating engine and target engines never re-route or drop resolved input bindings.
 #[derive(Debug, Clone)]
 pub struct ResolvedIngestionRoute {
     /// Resolved target project identifier recorded in `RunCreated.spend_project`.
     pub project_id: String,
     /// Resolved workflow name to validate and execute.
     pub workflow: String,
-    /// Resolved rule `input_map` applied to workflow inputs.
-    pub input_map: BTreeMap<String, String>,
+    /// Resolved workflow input bindings, kept distinct between routing-rule expressions
+    /// and already-rendered literal values.
+    pub inputs: yunta_domain::ingestion::IngestionInputBindings,
 }
 
 /// Resolved per-stage input maps produced when an initiative stage unlocks downstream stages.
@@ -657,6 +658,17 @@ impl StageCompletion {
     }
 }
 
+/// Static published-operation contract definition validated against an owner workflow
+/// without requiring caller-supplied invocation values.
+#[derive(Debug, Clone, Copy)]
+pub struct OperationContractDefinition<'a> {
+    pub operation_name: &'a str,
+    pub workflow: &'a str,
+    pub allowed_inputs: &'a [String],
+    pub declared_outputs: &'a [String],
+    pub allow_person: bool,
+}
+
 /// Declared published-operation contract and supplied inputs validated against an owner workflow.
 #[derive(Debug, Clone, Copy)]
 pub struct OperationContractCheck<'a> {
@@ -665,8 +677,13 @@ pub struct OperationContractCheck<'a> {
     pub allowed_inputs: &'a [String],
     pub declared_outputs: &'a [String],
     pub supplied: &'a BTreeMap<String, String>,
-    pub check_literal_values: bool,
     pub allow_person: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OperationContractInputMode {
+    Concrete,
+    StaticPlan,
 }
 
 /// Maximum blob size accepted for engine-stored documents and notes (4 MiB).
@@ -4026,7 +4043,7 @@ impl Engine {
 
     /// Variant of [`Self::ingest_work_item_with_config_scoped`] accepting a pre-resolved
     /// [`ResolvedIngestionRoute`] so cross-project dispatches evaluate routing rules once on the
-    /// originating engine without dropping `input_map` or re-routing on the target engine.
+    /// originating engine without dropping resolved inputs or re-routing on the target engine.
     #[allow(clippy::too_many_arguments)]
     pub async fn ingest_work_item_with_resolved_route(
         self: &Arc<Self>,
@@ -4754,8 +4771,8 @@ impl Engine {
                 (report.effective, report.revision)
             }
         };
-        let (project_id, wf_name_resolved, input_map) = match resolved_route {
-            Some(r) => (r.project_id, r.workflow, r.input_map),
+        let (project_id, wf_name_resolved, input_bindings) = match resolved_route {
+            Some(r) => (r.project_id, r.workflow, r.inputs),
             None => {
                 let (pid, wf, _prio, imap) = Self::resolve_envelope_with_config(&raw_cfg_arc, env);
                 let norm = pid.trim();
@@ -4765,7 +4782,11 @@ impl Engine {
                 {
                     return Err(ProtocolError::not_found("project", norm));
                 }
-                (pid, wf, imap)
+                (
+                    pid,
+                    wf,
+                    yunta_domain::ingestion::IngestionInputBindings::Expressions(imap),
+                )
             }
         };
         let wf_name_raw = wf_name_resolved.trim();
@@ -4801,7 +4822,7 @@ impl Engine {
         let (src_view, mut wf, wf_path) =
             self.workflows
                 .get_with_path_scoped(wf_name_raw, None, allow_person)?;
-        let raw_inputs = env.to_workflow_inputs(&input_map);
+        let raw_inputs = env.to_workflow_inputs(&input_bindings);
         let req_text_in = raw_inputs.get("request").cloned();
         let inputs =
             validate_and_resolve_workflow_inputs(&wf, &raw_inputs, req_text_in.as_deref())?;
@@ -7302,7 +7323,7 @@ impl Engine {
     fn decision_admission(&self, state: &RunState, batch: &[(Actor, EventBody)]) -> Option<u32> {
         (state.status == RunStatus::Waiting && state.open_decisions.len() == 1 &&
         batch.iter().any(|(_,body)| matches!(body,EventBody::DecisionResolved{decision,..} if state.open_decisions.contains_key(decision)))
-        && !batch.iter().any(|(_,body)|matches!(body,EventBody::DecisionOpened{..})))
+        && !batch.iter().any(|(_,body)|matches!(body,EventBody::DecisionOpened{..} | EventBody::RunClosed)))
             .then(||self.load_config().limits.parallel_runs)
     }
 
@@ -9209,7 +9230,9 @@ impl Engine {
 
         let will_stop_run = matches!(open_dec.kind, DecisionKind::Failure | DecisionKind::Cap)
             && params.option.as_str() == "stop";
-        if !will_stop_run {
+        let will_close_untrusted_entry = params.option.as_str() == "close"
+            && Self::events_have_synthetic_untrusted_entry_decision(&events, &params.decision_id);
+        if !will_stop_run && !will_close_untrusted_entry {
             self.validate_run_continuation_policy(&params.run_id, &state)?;
         }
 
@@ -9225,41 +9248,45 @@ impl Engine {
         let mut batch = vec![(actor.clone(), resolved_body)];
         match open_dec.kind {
             DecisionKind::Gate => {
-                let chosen_opt = open_dec.menu.iter().find(|o| o.id == params.option);
-                let chosen_routes_back = chosen_opt.is_some_and(|o| o.to.is_some());
+                if will_close_untrusted_entry {
+                    batch.push((actor.clone(), EventBody::RunClosed));
+                } else {
+                    let chosen_opt = open_dec.menu.iter().find(|o| o.id == params.option);
+                    let chosen_routes_back = chosen_opt.is_some_and(|o| o.to.is_some());
 
-                // When a gate showing `findings` resolves to an option without `to`,
-                // settle every currently open finding cleanly in the event log.
-                if !chosen_routes_back && !state.open_findings.is_empty() {
-                    let shows_findings = self
-                        .workflow_for_node_path(&params.run_id, &events, &open_dec.node)
-                        .and_then(|wf| wf.nodes.get(&open_dec.node.leaf()).cloned())
-                        .is_some_and(|wf_node| match wf_node.kind {
-                            yunta_domain::workflow::NodeKind::Gate(g) => g
-                                .shows
-                                .iter()
-                                .any(|r| r.kind == yunta_domain::workflow::ReadKind::Findings),
-                            _ => false,
-                        });
-                    if shows_findings {
-                        for fid in state.open_findings.keys() {
-                            batch.push((
-                                actor.clone(),
-                                EventBody::FindingSettled {
-                                    id: fid.clone(),
-                                    how: format!("gate:{}:{}", open_dec.node, params.option),
-                                },
-                            ));
+                    // When a gate showing `findings` resolves to an option without `to`,
+                    // settle every currently open finding cleanly in the event log.
+                    if !chosen_routes_back && !state.open_findings.is_empty() {
+                        let shows_findings = self
+                            .workflow_for_node_path(&params.run_id, &events, &open_dec.node)
+                            .and_then(|wf| wf.nodes.get(&open_dec.node.leaf()).cloned())
+                            .is_some_and(|wf_node| match wf_node.kind {
+                                yunta_domain::workflow::NodeKind::Gate(g) => g
+                                    .shows
+                                    .iter()
+                                    .any(|r| r.kind == yunta_domain::workflow::ReadKind::Findings),
+                                _ => false,
+                            });
+                        if shows_findings {
+                            for fid in state.open_findings.keys() {
+                                batch.push((
+                                    actor.clone(),
+                                    EventBody::FindingSettled {
+                                        id: fid.clone(),
+                                        how: format!("gate:{}:{}", open_dec.node, params.option),
+                                    },
+                                ));
+                            }
                         }
                     }
-                }
 
-                batch.extend(Self::gate_completion(
-                    &state,
-                    &open_dec,
-                    &params.option,
-                    "gate",
-                ));
+                    batch.extend(Self::gate_completion(
+                        &state,
+                        &open_dec,
+                        &params.option,
+                        "gate",
+                    ));
+                }
             }
             DecisionKind::Scope => {
                 let sess = open_dec
@@ -9540,7 +9567,61 @@ impl Engine {
                 }
             }
         }
-        Ok(true)
+        Ok(!will_close_untrusted_entry)
+    }
+
+    /// Returns `true` only when `decision_id` is the synthetic pre-agent entry gate
+    /// opened directly after `RunCreated` at sequence 2 for an untrusted ingested work item.
+    pub fn is_synthetic_untrusted_entry_decision(
+        &self,
+        run_id: &RunId,
+        decision_id: &DecisionId,
+    ) -> Result<bool, ProtocolError> {
+        let events = self.events_for_run(run_id)?;
+        Ok(Self::events_have_synthetic_untrusted_entry_decision(
+            &events,
+            decision_id,
+        ))
+    }
+
+    fn events_have_synthetic_untrusted_entry_decision(
+        events: &[Event],
+        decision_id: &DecisionId,
+    ) -> bool {
+        let [first, second, ..] = events else {
+            return false;
+        };
+        let is_ingested_run = matches!(
+            &first.body,
+            EventBody::RunCreated {
+                work_item_fingerprint: Some(_),
+                ..
+            }
+        );
+        if !is_ingested_run || first.seq.get() != 1 || second.seq.get() != 2 {
+            return false;
+        }
+        let EventBody::DecisionOpened {
+            decision,
+            decision_kind: DecisionKind::Gate,
+            node,
+            menu,
+            commit: None,
+            ..
+        } = &second.body
+        else {
+            return false;
+        };
+        let [first_opt, second_opt] = menu.as_slice() else {
+            return false;
+        };
+        decision == decision_id
+            && second.actor == Actor::engine()
+            && node.as_str() == yunta_domain::ingestion::UNTRUSTED_ENTRY_NODE_PATH
+            && first_opt.id.as_str() == "approve-run"
+            && first_opt.to.is_none()
+            && second_opt.id.as_str() == "close"
+            && second_opt.to.is_none()
     }
 
     /// Queries the forge for the run's PR and resolves any matching open `external` gate.
@@ -16742,11 +16823,43 @@ impl Engine {
         Ok((view, rendered_inputs))
     }
 
-    /// Validates a published operation's input/output contract against the owner workflow without
-    /// leaking private workflow structure in returned messages.
+    /// Validates a published operation's static contract definition against the owner workflow
+    /// without requiring supplied invocation values. Intended for owner/admin boundaries
+    /// (`workspace.save` and owner-side rechecks); errors may name required workflow inputs.
+    pub fn validate_operation_contract_definition(
+        &self,
+        definition: OperationContractDefinition<'_>,
+    ) -> Result<(), String> {
+        self.check_operation_contract_definition(definition, true)
+            .map(|_| ())
+    }
+
+    /// Validates a concrete published-operation invocation against the owner workflow,
+    /// type-checking every supplied scalar value (including strings that resemble stage
+    /// placeholders) without leaking private workflow structure or undeclared input names.
+    /// Not for unrendered initiative plans; use [`Self::validate_operation_contract_plan`] there.
     pub fn validate_operation_contract(
         &self,
         check: OperationContractCheck<'_>,
+    ) -> Result<BTreeMap<String, String>, String> {
+        self.check_operation_contract(check, OperationContractInputMode::Concrete)
+    }
+
+    /// Validates a static initiative stage plan against a published operation contract,
+    /// deferring scalar type checks only for well-formed `${stages.<id>.<field>}` references
+    /// while still validating non-template literals and redacting private workflow details.
+    /// Not for concrete invocations or rendered handoffs; use [`Self::validate_operation_contract`] there.
+    pub fn validate_operation_contract_plan(
+        &self,
+        check: OperationContractCheck<'_>,
+    ) -> Result<BTreeMap<String, String>, String> {
+        self.check_operation_contract(check, OperationContractInputMode::StaticPlan)
+    }
+
+    fn check_operation_contract(
+        &self,
+        check: OperationContractCheck<'_>,
+        mode: OperationContractInputMode,
     ) -> Result<BTreeMap<String, String>, String> {
         let OperationContractCheck {
             operation_name,
@@ -16754,62 +16867,18 @@ impl Engine {
             allowed_inputs,
             declared_outputs,
             supplied,
-            check_literal_values,
             allow_person,
         } = check;
-        let (_, wf, wf_path) = self
-            .workflows
-            .get_with_path_scoped(workflow, None, allow_person)
-            .map_err(|_| {
-                format!("published operation `{operation_name}` is currently unavailable")
-            })?;
-        let cfg = self.load_config();
-        let check_ctx = self.workflows.build_check_context_for_workflow(
-            &wf,
-            Some(workflow),
-            Some(&wf_path),
-            CheckProfile::Standard,
-            allow_person,
-            cfg.limits.call_depth,
-        );
-        let checked = yunta_domain::check::check_workflow(wf, &cfg, &check_ctx).map_err(|_| {
-            format!("published operation `{operation_name}` is currently unavailable")
-        })?;
-        for out_key in declared_outputs {
-            let out_id = OutputName::parse(out_key).map_err(|_| {
-                format!(
-                    "published operation `{operation_name}` declares invalid output `{out_key}`"
-                )
-            })?;
-            let Some((_, target_ref)) = checked.workflow.outputs.get(&out_id) else {
-                return Err(format!(
-                    "published operation `{operation_name}` output `{out_key}` is unavailable"
-                ));
-            };
-            if !Self::workflow_output_is_safe_scalar(&checked, target_ref) {
-                return Err(format!(
-                    "published operation `{operation_name}` output `{out_key}` is not a safe scalar output"
-                ));
-            }
-        }
-        for in_key in allowed_inputs {
-            if in_key == "request" {
-                continue;
-            }
-            let in_id = yunta_domain::id::InputName::parse(in_key).map_err(|_| {
-                format!("published operation `{operation_name}` declares invalid input `{in_key}`")
-            })?;
-            let Some(decl) = checked.workflow.inputs.get(&in_id) else {
-                return Err(format!(
-                    "published operation `{operation_name}` input `{in_key}` is unavailable"
-                ));
-            };
-            if matches!(decl.kind, yunta_domain::workflow::InputType::Document(_)) {
-                return Err(format!(
-                    "published operation `{operation_name}` input `{in_key}` is not a scalar input"
-                ));
-            }
-        }
+        let checked = self.check_operation_contract_definition(
+            OperationContractDefinition {
+                operation_name,
+                workflow,
+                allowed_inputs,
+                declared_outputs,
+                allow_person,
+            },
+            false,
+        )?;
         for key in supplied.keys() {
             if key != "request" && !allowed_inputs.iter().any(|allowed| allowed == key) {
                 return Err(format!(
@@ -16819,22 +16888,28 @@ impl Engine {
         }
         let mut sanitized = BTreeMap::new();
         for in_key in allowed_inputs {
+            let decl = yunta_domain::id::InputName::parse(in_key)
+                .ok()
+                .and_then(|in_id| checked.workflow.inputs.get(&in_id));
+            let required = decl.is_some_and(|d| Self::workflow_input_requires_caller(in_key, d));
             let Some(raw) = supplied.get(in_key) else {
-                return Err(format!(
-                    "missing required input `{in_key}` for published operation `{operation_name}`"
-                ));
+                if required {
+                    return Err(format!(
+                        "missing required input `{in_key}` for published operation `{operation_name}`"
+                    ));
+                }
+                continue;
             };
-            if raw.trim().is_empty() {
+            if raw.trim().is_empty() && (required || in_key == "request") {
                 return Err(format!(
                     "input `{in_key}` for published operation `{operation_name}` must not be empty"
                 ));
             }
-            let is_template = raw.contains("${stages.");
-            if check_literal_values && !is_template && in_key != "request" {
-                if let Ok(in_id) = yunta_domain::id::InputName::parse(in_key) {
-                    if let Some(decl) = checked.workflow.inputs.get(&in_id) {
-                        Self::check_scalar_input_value(operation_name, in_key, decl, raw)?;
-                    }
+            let defer_type_check = matches!(mode, OperationContractInputMode::StaticPlan)
+                && yunta_domain::initiative::has_valid_stage_reference_template(raw);
+            if !defer_type_check {
+                if let Some(decl) = decl {
+                    Self::check_scalar_input_value(operation_name, in_key, decl, raw)?;
                 }
             }
             sanitized.insert(in_key.clone(), raw.clone());
@@ -16842,44 +16917,147 @@ impl Engine {
         Ok(sanitized)
     }
 
-    fn workflow_output_is_safe_scalar(
-        checked: &yunta_domain::check::CheckedWorkflow,
-        target_ref: &str,
-    ) -> bool {
-        let trimmed = target_ref.trim().trim_end_matches('?');
-        let is_plain_ref = trimmed
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
-        if is_plain_ref {
-            if let Some(rest) = trimmed.strip_prefix("nodes.") {
-                return rest.split_once('.').is_some_and(|(nid_s, out_s)| {
-                    NodeId::parse(nid_s)
-                        .ok()
-                        .zip(OutputName::parse(out_s).ok())
-                        .and_then(|(nid, on)| checked.declared_outputs_for(&nid).get(&on).copied())
-                        .is_some_and(|ty| {
-                            matches!(
-                                ty,
-                                yunta_domain::workflow::OutputType::Text
-                                    | yunta_domain::workflow::OutputType::Bool
-                                    | yunta_domain::workflow::OutputType::Int
-                            )
-                        })
-                });
+    fn check_operation_contract_definition(
+        &self,
+        definition: OperationContractDefinition<'_>,
+        include_private_details: bool,
+    ) -> Result<CheckedWorkflow, String> {
+        let OperationContractDefinition {
+            operation_name,
+            workflow,
+            allowed_inputs,
+            declared_outputs,
+            allow_person,
+        } = definition;
+        let (_, wf, wf_path) = self
+            .workflows
+            .get_with_path_scoped(workflow, None, allow_person)
+            .map_err(|_| {
+                format!("published operation `{operation_name}` is currently unavailable")
+            })?;
+        let cfg = self.load_config_scoped(allow_person);
+        let check_ctx = self.workflows.build_check_context_for_workflow(
+            &wf,
+            Some(workflow),
+            Some(&wf_path),
+            CheckProfile::Standard,
+            allow_person,
+            cfg.limits.call_depth,
+        );
+        let checked = yunta_domain::check::check_workflow(wf, &cfg, &check_ctx).map_err(|_| {
+            if include_private_details {
+                format!("published operation `{operation_name}` references an invalid workflow")
+            } else {
+                format!("published operation `{operation_name}` is currently unavailable")
             }
-            if let Some(in_s) = trimmed.strip_prefix("inputs.") {
-                return yunta_domain::id::InputName::parse(in_s)
-                    .ok()
-                    .and_then(|in_id| checked.workflow.inputs.get(&in_id))
-                    .is_some_and(|decl| {
-                        !matches!(decl.kind, yunta_domain::workflow::InputType::Document(_))
-                    });
+        })?;
+        for out_key in declared_outputs {
+            let out_id = OutputName::parse(out_key).map_err(|_| {
+                format!(
+                    "published operation `{operation_name}` declares invalid output `{out_key}`"
+                )
+            })?;
+            if !checked.workflow.outputs.contains_key(&out_id) {
+                return Err(format!(
+                    "published operation `{operation_name}` output `{out_key}` is unavailable"
+                ));
             }
-            if trimmed.starts_with("gates.") {
-                return true;
+            if !checked.is_scalar_output(&out_id) {
+                return Err(format!(
+                    "published operation `{operation_name}` output `{out_key}` is not a safe scalar output"
+                ));
             }
         }
-        true
+        for in_key in allowed_inputs {
+            let in_id = yunta_domain::id::InputName::parse(in_key).map_err(|_| {
+                format!("published operation `{operation_name}` declares invalid input `{in_key}`")
+            })?;
+            let Some(decl) = checked.workflow.inputs.get(&in_id) else {
+                if in_key == "request" {
+                    continue;
+                }
+                return Err(format!(
+                    "published operation `{operation_name}` input `{in_key}` is unavailable"
+                ));
+            };
+            if matches!(decl.kind, yunta_domain::workflow::InputType::Document(_)) {
+                return Err(format!(
+                    "published operation `{operation_name}` input `{in_key}` is not a scalar input"
+                ));
+            }
+            if matches!(decl.kind, yunta_domain::workflow::InputType::Enum)
+                && decl.values.is_empty()
+            {
+                return Err(format!(
+                    "published operation `{operation_name}` input `{in_key}` is unavailable"
+                ));
+            }
+        }
+        for (wf_in_id, decl) in &checked.workflow.inputs {
+            let wf_key = wf_in_id.as_str();
+            if decl.default.is_some() && !Self::workflow_input_default_is_valid(decl) {
+                return Err(if include_private_details {
+                    format!(
+                        "published operation `{operation_name}` workflow input `{wf_key}` has an invalid default value"
+                    )
+                } else {
+                    format!("published operation `{operation_name}` is currently unavailable")
+                });
+            }
+            let exposed = allowed_inputs.iter().any(|allowed| allowed == wf_key);
+            if Self::workflow_input_requires_caller(wf_key, decl) && !exposed {
+                return Err(if include_private_details {
+                    if matches!(decl.kind, yunta_domain::workflow::InputType::Document(_)) {
+                        format!(
+                            "published operation `{operation_name}` workflow requires non-scalar input `{wf_key}`"
+                        )
+                    } else {
+                        format!(
+                            "published operation `{operation_name}` must declare required workflow input `{wf_key}`"
+                        )
+                    }
+                } else {
+                    format!("published operation `{operation_name}` is currently unavailable")
+                });
+            }
+        }
+        Ok(checked)
+    }
+
+    fn workflow_input_auto_mapped_from_request(
+        key: &str,
+        decl: &yunta_domain::workflow::WorkflowInput,
+    ) -> bool {
+        matches!(decl.kind, yunta_domain::workflow::InputType::Text)
+            && (key == "request" || decl.request == Some(true))
+    }
+
+    fn workflow_input_default_is_valid(decl: &yunta_domain::workflow::WorkflowInput) -> bool {
+        let Some(def) = &decl.default else {
+            return false;
+        };
+        if decl.required
+            && def.trim().is_empty()
+            && matches!(decl.kind, yunta_domain::workflow::InputType::Text)
+        {
+            return false;
+        }
+        yunta_domain::scheduler::input_value(decl, def).is_ok()
+    }
+
+    fn workflow_input_requires_caller(
+        key: &str,
+        decl: &yunta_domain::workflow::WorkflowInput,
+    ) -> bool {
+        if Self::workflow_input_auto_mapped_from_request(key, decl) {
+            return false;
+        }
+        if (key == "request" || decl.request == Some(true))
+            && !matches!(decl.kind, yunta_domain::workflow::InputType::Text)
+        {
+            return true;
+        }
+        decl.required && !Self::workflow_input_default_is_valid(decl)
     }
 
     fn check_scalar_input_value(
@@ -16888,13 +17066,8 @@ impl Engine {
         decl: &yunta_domain::workflow::WorkflowInput,
         raw: &str,
     ) -> Result<(), String> {
-        let valid = match decl.kind {
-            yunta_domain::workflow::InputType::Text => true,
-            yunta_domain::workflow::InputType::Bool => matches!(raw, "true" | "false"),
-            yunta_domain::workflow::InputType::Int => raw.parse::<i64>().is_ok(),
-            yunta_domain::workflow::InputType::Enum => decl.values.iter().any(|v| v == raw),
-            yunta_domain::workflow::InputType::Document(_) => false,
-        };
+        let valid = !matches!(decl.kind, yunta_domain::workflow::InputType::Document(_))
+            && yunta_domain::scheduler::input_value(decl, raw).is_ok();
         if !valid {
             return Err(format!(
                 "input `{key}` does not satisfy published operation `{operation_name}` contract"
@@ -16960,7 +17133,7 @@ impl Engine {
             let (_, target_ref) = checked.workflow.outputs.get(&out_id).ok_or_else(|| {
                 ProtocolError::invalid("operation_outputs", "declared output missing from workflow")
             })?;
-            if !Self::workflow_output_is_safe_scalar(&checked, target_ref) {
+            if !checked.is_scalar_output(&out_id) {
                 return Err(ProtocolError::invalid(
                     "operation_outputs",
                     "declared output is not a safe scalar",

@@ -1016,6 +1016,7 @@ fn jira_truncation_closes_open_code_fence_so_adf_preserves_clickable_gatelink() 
         previous_round: None,
         resolved_option: None,
         resolved_text: None,
+        operation_inputs: BTreeMap::new(),
     };
     let gate_url = "https://yunta.example/runs/run-01/decisions/dec-01?t=secret123&place=overview";
     let md = format_jira_decision_markdown(&dec, Some(gate_url));

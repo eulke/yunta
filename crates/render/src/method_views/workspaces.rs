@@ -22,6 +22,7 @@ use crate::blocks::{
     cell_plain, cell_strong, cell_toned, col_left, col_right, headline_doc, kv, kv_block, kv_code,
     note, prose, section, subsection, table_block, titled_doc,
 };
+use crate::plan::{build_operation_inputs_block, format_operation_input_key};
 use crate::views::{
     run_delivery_conditions_label, run_outcome_label, run_protected_label, run_read_context_label,
     run_scope_label, run_status_label, run_status_tone,
@@ -809,6 +810,10 @@ fn work_item_body_blocks(item: &WorkItem) -> Vec<Block> {
     facts.push(kv("can respond", yes_no(item.can_respond)));
     blocks.push(kv_block(facts));
 
+    if !item.operation_inputs.is_empty() {
+        blocks.push(build_operation_inputs_block(&item.operation_inputs));
+    }
+
     if item.can_respond {
         let hint = match item.status {
             WorkStatus::NeedsSelection if !item.choices.is_empty() => Some(format!(
@@ -908,6 +913,18 @@ pub fn render_work_list(items: &[WorkItem]) -> Document {
                 _ => "respond",
             };
             rows.push(kv("action", action));
+        }
+        if !item.operation_inputs.is_empty() {
+            let keys = item
+                .operation_inputs
+                .keys()
+                .map(|k| format_operation_input_key(k))
+                .collect::<Vec<_>>()
+                .join(", ");
+            rows.push(kv(
+                "operation inputs",
+                format!("{keys} (inspect with `yunta work show {}`)", item.id),
+            ));
         }
         if !item.request.trim().is_empty() {
             rows.push(kv(
@@ -1320,6 +1337,7 @@ mod tests {
             status: WorkStatus::NeedsSelection,
             run_id: None,
             can_respond: true,
+            operation_inputs: BTreeMap::new(),
             outputs: BTreeMap::new(),
             history: vec![],
             runs: vec![],
@@ -1342,6 +1360,7 @@ mod tests {
             status: WorkStatus::Finished,
             run_id: None,
             can_respond: false,
+            operation_inputs: BTreeMap::new(),
             outputs: BTreeMap::from([("ledger-ref".into(), "LEDGER-42".into())]),
             history: vec![],
             runs: vec![],
@@ -1430,6 +1449,7 @@ mod tests {
             status: WorkStatus::Ready,
             run_id: None,
             can_respond: true,
+            operation_inputs: BTreeMap::new(),
             outputs: BTreeMap::new(),
             history: vec![],
             runs: vec![],
@@ -1475,6 +1495,7 @@ mod tests {
             status: WorkStatus::Finished,
             run_id: Some(run_id.clone()),
             can_respond: false,
+            operation_inputs: BTreeMap::new(),
             outputs: BTreeMap::from([("ledger-ref".into(), "LEDGER-99".into())]),
             explanation: Some(WorkExplanation {
                 audience: "requester".into(),
@@ -1690,5 +1711,133 @@ mod tests {
         // Must not fabricate private owner run/repo details on the consumer operation stage.
         assert!(!text.contains("pay run"), "{text}");
         assert!(narrow.contains("operation: reconcile"), "{narrow}");
+    }
+
+    #[test]
+    fn work_show_renders_unclipped_quoted_operation_inputs_and_list_avoids_clipping_values() {
+        let long_tail = "LONG_VALUE_TAIL_MARKER";
+        let long_val = format!("PREFIX_{}_{long_tail}", "z".repeat(160));
+        let owner_inputs = BTreeMap::from([
+            ("order-id".to_string(), "42".to_string()),
+            (
+                "customer-note".to_string(),
+                "refund\r\n\x1b]2;evil\x07\u{202e}now".to_string(),
+            ),
+            ("long-ref".to_string(), long_val.clone()),
+        ]);
+
+        let owner_detail = WorkItem {
+            id: "work-owner-9".into(),
+            suggested_project: None,
+            preview: None,
+            initiative_id: Some("rollout-pay".into()),
+            source: Some(WorkItemSource::Workspace),
+            workspace: "payments".into(),
+            request: "Reconcile order 42".into(),
+            workflow: "check-order".into(),
+            project: Some("ledger".into()),
+            operation: Some("reconcile".into()),
+            choices: vec![],
+            actor: "alice".into(),
+            status: WorkStatus::Requested,
+            run_id: None,
+            can_respond: true,
+            operation_inputs: owner_inputs.clone(),
+            outputs: BTreeMap::new(),
+            history: vec![],
+            runs: vec![],
+            explanation: Some(WorkExplanation {
+                audience: "owner".into(),
+                origin: "Submitted from workspace `checkout`.".into(),
+                decision: "Awaiting owner approval.".into(),
+                current_access: Some(Access::Approve),
+                catalog_revision: Some(3),
+                revision: Some(1),
+                granted_projects: vec!["ledger".into()],
+            }),
+        };
+
+        let show_page = Page {
+            items: vec![owner_detail.clone()],
+            next_cursor: None,
+        };
+        let show_doc =
+            render_method_typed(Method::WorkList, &serde_json::to_value(&show_page).unwrap())
+                .unwrap();
+        let show_term = render_plain(&show_doc, 80, GlyphSet::Ascii);
+        let show_md = surco_markdown::page(&show_doc);
+
+        let inputs_pos = show_term
+            .find("Operation inputs")
+            .expect("Operation inputs must render on work show");
+        let respond_pos = show_term
+            .find("Respond to handoff")
+            .expect("Respond to handoff hint must render");
+        assert!(
+            inputs_pos < respond_pos,
+            "Operation inputs must appear before accept/decline hint:\n{show_term}"
+        );
+        assert!(
+            !show_term.contains('\x1b')
+                && !show_term.contains('\x07')
+                && !show_term.contains('\u{202e}'),
+            "raw control/bidi bytes must never leak:\n{show_term}"
+        );
+
+        let joined_term: String = show_term.lines().map(str::trim).collect();
+        for needle in [
+            "order-id = \"42\"",
+            "customer-note = \"refund\\r\\n\\u{1b}]2;evil\\u{7}\\u{202e}now\"",
+            long_tail,
+            &format!("\"{long_val}\""),
+        ] {
+            assert!(
+                joined_term.contains(needle),
+                "missing `{needle}` in wrapped work show output:\n{show_term}"
+            );
+        }
+        for md_needle in [
+            "`order-id` = `\"42\"`",
+            "`customer-note` = `\"refund\\r\\n\\u{1b}]2;evil\\u{7}\\u{202e}now\"`",
+            &format!("`long-ref` = `\"{long_val}\"`"),
+        ] {
+            assert!(
+                show_md.contains(md_needle),
+                "missing `{md_needle}` in work show markdown:\n{show_md}"
+            );
+        }
+
+        let mut without_inputs = owner_detail.clone();
+        without_inputs.operation_inputs.clear();
+        let without_doc = super::render_work_item(&without_inputs);
+        let without_term = render_plain(&without_doc, 80, GlyphSet::Ascii);
+        assert!(
+            !without_term.contains("Operation inputs"),
+            "empty operation_inputs must not render section:\n{without_term}"
+        );
+
+        let mut summary_with_inputs = owner_detail;
+        summary_with_inputs.explanation = None;
+        let mut summary_without_inputs = without_inputs;
+        summary_without_inputs.id = "work-plain-2".into();
+        summary_without_inputs.explanation = None;
+        let list_page = Page {
+            items: vec![summary_with_inputs, summary_without_inputs],
+            next_cursor: None,
+        };
+        let list_doc =
+            render_method_typed(Method::WorkList, &serde_json::to_value(&list_page).unwrap())
+                .unwrap();
+        let list_term = render_plain(&list_doc, 100, GlyphSet::Ascii);
+        assert!(
+            list_term.contains("operation inputs")
+                && list_term.contains("customer-note, long-ref, order-id")
+                && list_term.contains("yunta work show work-owner-9"),
+            "work list summary should list keys and direct operator to work show:\n{list_term}"
+        );
+        assert!(
+            !list_term.contains("PREFIX_zzzz"),
+            "work list summary must not inline or clip raw operation input values:\n{list_term}"
+        );
     }
 }

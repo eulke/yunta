@@ -169,6 +169,12 @@ pub(super) struct Caller {
     pub(super) auth: AuthContext,
     pub(super) channel: Option<Channel>,
     pub(super) workspace: Option<String>,
+    pub(super) slack_user_id: Option<String>,
+    pub(super) slack_thread_ts: Option<String>,
+}
+
+fn normalized_thread_ts(thread_ts: Option<&str>) -> Option<&str> {
+    thread_ts.map(str::trim).filter(|s| !s.is_empty())
 }
 
 impl Caller {
@@ -192,6 +198,8 @@ impl Caller {
                 auth: auth.clone(),
                 channel: None,
                 workspace: workspace.map(str::to_owned),
+                slack_user_id: None,
+                slack_thread_ts: None,
             });
         }
         let s = slack.ok_or_else(denied)?;
@@ -228,6 +236,8 @@ impl Caller {
             auth: principal,
             channel: Some(c.clone()),
             workspace: Some(w.id.clone()),
+            slack_user_id: Some(s.user_id.clone()),
+            slack_thread_ts: normalized_thread_ts(s.thread_ts.as_deref()).map(str::to_owned),
         })
     }
 
@@ -511,12 +521,14 @@ impl Record {
     }
 
     pub(super) fn save(&mut self, d: &Dispatcher) -> Result<(), ProtocolError> {
+        self.item.operation_inputs.clear();
         self.revision += 1;
         d.append_record(&self.stream(), self.revision, self)
     }
 
     fn view(&self, d: &Dispatcher, catalog: &Catalog, caller: &Caller) -> Option<WorkItem> {
         let mut item = self.item.clone();
+        item.operation_inputs.clear();
         item.history.clear();
         item.runs.clear();
         item.explanation = None;
@@ -531,6 +543,7 @@ impl Record {
             item.initiative_id = None;
             item.choices.clear();
             item.run_id = h.run.clone();
+            item.operation_inputs = h.inputs.clone();
             item.outputs = h.outputs.clone();
             item.status = if let Some(id) = &h.run {
                 d.work_status(id)
@@ -547,11 +560,44 @@ impl Record {
         }
         if let Some(admission) = &self.initiative {
             let id = item.initiative_id.as_deref()?;
-            if caller.channel.is_some()
-                || caller.auth.actor_id != item.actor
+            if caller.auth.actor_id != item.actor
                 || !d.initiative_visible(catalog, &caller.auth, id, Access::Read)
             {
                 return None;
+            }
+            if let Some(c) = caller.channel.as_ref() {
+                let origin = self.submitted.slack.as_ref()?;
+                if self.item.source != Some(WorkItemSource::Slack)
+                    || origin.team_id != c.team_id
+                    || origin.channel_id != c.channel_id
+                    || caller.slack_user_id.as_deref() != Some(origin.user_id.as_str())
+                    || caller.workspace.as_deref() != Some(self.item.workspace.as_str())
+                {
+                    return None;
+                }
+                if let Some(req_thread) = caller.slack_thread_ts.as_deref() {
+                    if normalized_thread_ts(origin.thread_ts.as_deref()) != Some(req_thread) {
+                        return None;
+                    }
+                }
+                let w = catalog.get(&self.item.workspace).ok()?;
+                let origin_allowed = self.item.project.as_deref().map_or_else(
+                    || {
+                        w.projects
+                            .iter()
+                            .any(|p| permitted(w, &caller.auth, p, Access::Read))
+                    },
+                    |p| permitted(w, &caller.auth, p, Access::Read),
+                );
+                if !origin_allowed
+                    || !admission.workspaces.iter().all(|(proj, ws_id)| {
+                        catalog
+                            .get(ws_id)
+                            .is_ok_and(|ws| permitted(ws, &caller.auth, proj, Access::Read))
+                    })
+                {
+                    return None;
+                }
             }
             if let Some(w) = &caller.workspace {
                 if !admission.workspaces.values().any(|id| id == w) {
@@ -567,6 +613,13 @@ impl Record {
                 InitiativeState::Running => WorkStatus::Running,
                 InitiativeState::Defined => return None,
             };
+            item.can_respond = false;
+            if caller.channel.is_some() {
+                item.choices.clear();
+                item.suggested_project = None;
+                item.preview = None;
+                item.outputs.clear();
+            }
             return Some(item);
         }
         if !caller.is_requester(self) {
@@ -693,6 +746,7 @@ impl Dispatcher {
             run_id: Some(run_id.clone()),
             operation: None,
             can_respond: false,
+            operation_inputs: BTreeMap::new(),
             outputs: BTreeMap::new(),
             history: vec![],
             runs: vec![],
@@ -898,6 +952,7 @@ impl Dispatcher {
             run_id: None,
             operation: None,
             can_respond: false,
+            operation_inputs: BTreeMap::new(),
             outputs: BTreeMap::new(),
             history: vec![],
             runs: vec![],
@@ -1006,6 +1061,7 @@ impl Dispatcher {
             run_id: Some(run_id.clone()),
             operation: None,
             can_respond: false,
+            operation_inputs: BTreeMap::new(),
             suggested_project: None,
             preview: None,
             outputs: BTreeMap::new(),
@@ -1076,6 +1132,119 @@ impl Dispatcher {
             .transpose()
     }
 
+    fn handoff_entry_gate_access(
+        &self,
+        catalog: &Catalog,
+        auth: &AuthContext,
+        eng: &yunta_engine::engine::Engine,
+        run_id: &RunId,
+        decision: &yunta_protocol::views::DecisionView,
+    ) -> Result<HandoffEntryGateAccess, ProtocolError> {
+        if catalog.revision == 0
+            || decision.kind != yunta_domain::event::DecisionKind::Gate
+            || decision.node.as_str() != yunta_domain::ingestion::UNTRUSTED_ENTRY_NODE_PATH
+            || !decision
+                .menu
+                .iter()
+                .any(|entry| entry.option.as_str() == "approve-run")
+        {
+            return Ok(HandoffEntryGateAccess::NotApplicable);
+        }
+        if !eng.is_synthetic_untrusted_entry_decision(run_id, &decision.id)? {
+            return Ok(HandoffEntryGateAccess::NotApplicable);
+        }
+        let run = eng.get_run(run_id)?;
+        let Some(target) = run.target.as_ref() else {
+            return Ok(HandoffEntryGateAccess::NotApplicable);
+        };
+        let Some(work_item_id) = target.work_item.as_deref() else {
+            return Ok(HandoffEntryGateAccess::NotApplicable);
+        };
+        let Some(record) = self.record(work_item_id)? else {
+            return Ok(HandoffEntryGateAccess::NotApplicable);
+        };
+        let Some(h) = record.handoff.as_ref() else {
+            return Ok(HandoffEntryGateAccess::NotApplicable);
+        };
+        let matches_handoff_target = target.project_id == h.project
+            && target.workspace.as_deref() == Some(h.workspace.as_str())
+            && run.workflow == h.workflow;
+        if h.run.as_ref() != Some(&run.id) {
+            if h.run.is_none()
+                && record.item.run_id.as_ref() != Some(&run.id)
+                && matches_handoff_target
+            {
+                return Ok(HandoffEntryGateAccess::Denied {
+                    reason: HANDOFF_APPROVAL_UNAVAILABLE_REASON,
+                });
+            }
+            return Ok(HandoffEntryGateAccess::NotApplicable);
+        }
+        let authorized = matches_handoff_target
+            && Caller::resolve(catalog, auth, None, None)
+                .ok()
+                .is_some_and(|caller| caller.approves(catalog, &record));
+        if authorized {
+            Ok(HandoffEntryGateAccess::Authorized {
+                inputs: h.inputs.clone(),
+            })
+        } else {
+            Ok(HandoffEntryGateAccess::Denied {
+                reason: HANDOFF_APPROVAL_UNAVAILABLE_REASON,
+            })
+        }
+    }
+
+    pub(super) fn project_handoff_entry_gate_decision(
+        &self,
+        catalog: &Catalog,
+        auth: &AuthContext,
+        eng: &yunta_engine::engine::Engine,
+        run_id: &RunId,
+        decision: &mut yunta_protocol::views::DecisionView,
+    ) -> Result<(), ProtocolError> {
+        decision.operation_inputs.clear();
+        match self.handoff_entry_gate_access(catalog, auth, eng, run_id, decision)? {
+            HandoffEntryGateAccess::NotApplicable => {}
+            HandoffEntryGateAccess::Authorized { inputs } => {
+                decision.operation_inputs = inputs;
+            }
+            HandoffEntryGateAccess::Denied { reason } => {
+                for entry in &mut decision.menu {
+                    if entry.option.as_str() == "approve-run" {
+                        entry.offered = false;
+                        entry.recommended = false;
+                        entry.not_offered_reason = Some(reason.to_string());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn authorize_handoff_entry_gate_resolve(
+        &self,
+        catalog: &Catalog,
+        auth: &AuthContext,
+        eng: &yunta_engine::engine::Engine,
+        params: &yunta_protocol::methods::DecisionResolveParams,
+    ) -> Result<(), ProtocolError> {
+        if catalog.revision == 0 || params.option.as_str() != "approve-run" {
+            return Ok(());
+        }
+        let decision = eng.get_decision(&params.run_id, &params.decision_id)?;
+        match self.handoff_entry_gate_access(catalog, auth, eng, &params.run_id, &decision)? {
+            HandoffEntryGateAccess::NotApplicable | HandoffEntryGateAccess::Authorized { .. } => {
+                Ok(())
+            }
+            HandoffEntryGateAccess::Denied { reason } => Err(ProtocolError::new(
+                ErrorCode::Forbidden,
+                Some("operation_approval_forbidden"),
+                reason,
+            )),
+        }
+    }
+
     pub(super) fn work_list(
         &self,
         p: WorkListParams,
@@ -1098,56 +1267,69 @@ impl Dispatcher {
         {
             let record: Record = serde_json::from_str(&body).map_err(storage_error)?;
             if let Some(target) = &p.target {
-                let candidate = &record.item.id == target
-                    || record
-                        .item
-                        .run_id
-                        .as_ref()
-                        .is_some_and(|id| id.as_str() == target)
-                    || (record.initiative.is_some()
-                        && record.item.initiative_id.as_deref() == Some(target.as_str()))
-                    || record
-                        .handoff
-                        .as_ref()
-                        .and_then(|h| h.run.as_ref())
-                        .is_some_and(|id| id.as_str() == target)
-                    || record
-                        .related_runs
-                        .iter()
-                        .any(|r| r.run_id.as_str() == target)
-                    || (record.initiative.is_some()
-                        && record
+                let candidate = if caller.channel.is_some() && record.initiative.is_some() {
+                    &record.item.id == target
+                } else {
+                    &record.item.id == target
+                        || record
                             .item
-                            .initiative_id
-                            .as_deref()
-                            .and_then(|id| self.engine.initiative_get(id).ok())
-                            .is_some_and(|view| {
-                                view.stages
-                                    .iter()
-                                    .any(|s| s.run_id.as_deref() == Some(target.as_str()))
-                            }));
+                            .run_id
+                            .as_ref()
+                            .is_some_and(|id| id.as_str() == target)
+                        || (record.initiative.is_some()
+                            && record.item.initiative_id.as_deref() == Some(target.as_str()))
+                        || record
+                            .handoff
+                            .as_ref()
+                            .and_then(|h| h.run.as_ref())
+                            .is_some_and(|id| id.as_str() == target)
+                        || record
+                            .related_runs
+                            .iter()
+                            .any(|r| r.run_id.as_str() == target)
+                        || (record.initiative.is_some()
+                            && record
+                                .item
+                                .initiative_id
+                                .as_deref()
+                                .and_then(|id| self.engine.initiative_get(id).ok())
+                                .is_some_and(|view| {
+                                    view.stages
+                                        .iter()
+                                        .any(|s| s.run_id.as_deref() == Some(target.as_str()))
+                                }))
+                };
                 if !candidate {
                     continue;
                 }
-            } else if let Some(thread) = p.slack.as_ref().and_then(|s| s.thread_ts.as_ref()) {
-                if record
-                    .submitted
-                    .slack
-                    .as_ref()
-                    .and_then(|s| s.thread_ts.as_ref())
-                    != Some(thread)
+            } else if let Some(thread) = caller.slack_thread_ts.as_deref() {
+                if normalized_thread_ts(
+                    record
+                        .submitted
+                        .slack
+                        .as_ref()
+                        .and_then(|s| s.thread_ts.as_deref()),
+                ) != Some(thread)
                 {
                     continue;
                 }
+            } else if caller.channel.is_some() && record.initiative.is_some() {
+                continue;
             }
             if let Some(mut item) = record.view(self, &catalog, &caller) {
                 if let Some(target) = &p.target {
-                    self.enrich_work_detail(&record, &catalog, &caller, &mut item);
-                    let visible_match = item.id == *target
-                        || item.run_id.as_ref().is_some_and(|id| id.as_str() == target)
-                        || (record.initiative.is_some()
-                            && item.initiative_id.as_deref() == Some(target.as_str()))
-                        || item.runs.iter().any(|r| r.run_id.as_str() == target);
+                    if caller.channel.is_none() || record.initiative.is_none() {
+                        self.enrich_work_detail(&record, &catalog, &caller, &mut item);
+                    }
+                    let visible_match = if caller.channel.is_some() && record.initiative.is_some() {
+                        item.id == *target
+                    } else {
+                        item.id == *target
+                            || item.run_id.as_ref().is_some_and(|id| id.as_str() == target)
+                            || (record.initiative.is_some()
+                                && item.initiative_id.as_deref() == Some(target.as_str()))
+                            || item.runs.iter().any(|r| r.run_id.as_str() == target)
+                    };
                     if !visible_match {
                         continue;
                     }
@@ -1223,16 +1405,31 @@ impl Dispatcher {
             .operation
             .as_deref()
             .map(|name| {
+                if p.inputs.get("request").is_some_and(|req| req != &p.request) {
+                    return Err(ProtocolError::invalid(
+                        "operation_contract",
+                        "Structured `inputs.request` must match `request`.",
+                    ));
+                }
                 let (owner, op) = catalog.operation(&w.id, name)?;
                 let owner_engine = self.engine_for_project(&op.project)?;
+                let mut supplied_buf;
+                let supplied = if op.inputs.iter().any(|k| k == "request")
+                    && !p.inputs.contains_key("request")
+                {
+                    supplied_buf = p.inputs.clone();
+                    supplied_buf.insert("request".to_string(), p.request.clone());
+                    &supplied_buf
+                } else {
+                    &p.inputs
+                };
                 let validated_inputs = owner_engine
                     .validate_operation_contract(OperationContractCheck {
                         operation_name: name,
                         workflow: &op.workflow,
                         allowed_inputs: &op.inputs,
                         declared_outputs: &op.outputs,
-                        supplied: &p.inputs,
-                        check_literal_values: true,
+                        supplied,
                         allow_person: !auth.remote,
                     })
                     .map_err(|msg| ProtocolError::invalid("operation_contract", msg))?;
@@ -1282,6 +1479,7 @@ impl Dispatcher {
             status,
             run_id: None,
             can_respond: false,
+            operation_inputs: BTreeMap::new(),
             outputs: BTreeMap::new(),
             history: vec![],
             runs: vec![],
@@ -1370,6 +1568,9 @@ impl Dispatcher {
         let caller = Caller::resolve(&catalog, auth, p.slack.as_ref(), None)?;
         let mut r = self.record(&p.id)?.ok_or_else(denied)?;
         let view = r.view(self, &catalog, &caller).ok_or_else(denied)?;
+        if r.initiative.is_some() {
+            return Err(denied());
+        }
         let owner = caller.approves(&catalog, &r);
         if p.action != WorkAction::Select && p.project.is_some() {
             return Err(denied());
@@ -1456,16 +1657,60 @@ impl Dispatcher {
                 });
             }
             WorkAction::Accept if owner && view.can_respond => {
-                r.seed_legacy_initial_events();
+                let op_name = r.item.operation.as_deref().ok_or_else(denied)?;
+                let (owner_ws, live_op) = catalog.operation(&r.item.workspace, op_name)?;
                 let (handoff_inputs, attempt) = {
+                    let h = r.handoff.as_ref().ok_or_else(denied)?;
+                    if owner_ws.id != h.workspace
+                        || live_op.project != h.project
+                        || live_op.workflow != h.workflow
+                    {
+                        return Err(denied());
+                    }
+                    if !h
+                        .declared_outputs
+                        .iter()
+                        .all(|k| live_op.outputs.iter().any(|live| live == k))
+                    {
+                        return Err(ProtocolError::invalid(
+                            "operation_contract",
+                            format!(
+                                "published operation `{op_name}` output contract changed before acceptance"
+                            ),
+                        ));
+                    }
+                    if h.inputs
+                        .get("request")
+                        .is_some_and(|req| req != &r.item.request)
+                    {
+                        return Err(ProtocolError::invalid(
+                            "operation_contract",
+                            format!(
+                                "published operation `{op_name}` input `request` does not match request"
+                            ),
+                        ));
+                    }
+                    let owner_engine = self.engine_for_project(&h.project)?;
+                    let validated_inputs = owner_engine
+                        .validate_operation_contract(OperationContractCheck {
+                            operation_name: op_name,
+                            workflow: &live_op.workflow,
+                            allowed_inputs: &live_op.inputs,
+                            declared_outputs: &live_op.outputs,
+                            supplied: &h.inputs,
+                            allow_person: !auth.remote,
+                        })
+                        .map_err(|msg| ProtocolError::invalid("operation_contract", msg))?;
+                    (validated_inputs, h.attempt.max(INITIAL_STAGE_ATTEMPT))
+                };
+                r.seed_legacy_initial_events();
+                {
                     let h = r.handoff.as_mut().ok_or_else(denied)?;
                     if h.responder.is_none() {
                         h.responder = Some(caller.auth.actor_id.clone());
                         r.save(self)?;
                     }
-                    let h = r.handoff.as_ref().ok_or_else(denied)?;
-                    (h.inputs.clone(), h.attempt.max(INITIAL_STAGE_ATTEMPT))
-                };
+                }
                 let run = self
                     .launch_item(
                         &view,
@@ -1747,7 +1992,7 @@ impl Dispatcher {
         let route = yunta_engine::engine::ResolvedIngestionRoute {
             project_id: project.to_owned(),
             workflow: item.workflow.clone(),
-            input_map: input_map.clone(),
+            inputs: yunta_domain::ingestion::IngestionInputBindings::Literals(input_map.clone()),
         };
         let (result, _) = target
             .ingest_work_item_with_resolved_route(
@@ -1772,6 +2017,15 @@ impl Dispatcher {
         self.publish_run_change(&run);
         Ok(id)
     }
+}
+
+const HANDOFF_APPROVAL_UNAVAILABLE_REASON: &str =
+    "Only a distinct current owner approver for the live published operation can approve this run.";
+
+enum HandoffEntryGateAccess {
+    NotApplicable,
+    Authorized { inputs: BTreeMap<String, String> },
+    Denied { reason: &'static str },
 }
 
 fn initiative_key(id: &str) -> String {

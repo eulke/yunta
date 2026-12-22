@@ -2252,6 +2252,20 @@ impl DaemonConnection {
                             }
                         }
                         Ok(Err(err)) => {
+                            if matches!(
+                                err.code,
+                                ErrorCode::Forbidden
+                                    | ErrorCode::Unauthenticated
+                                    | ErrorCode::NotFound
+                            ) {
+                                s.loaded_decisions.remove(&dec_key);
+                                if s.armed_confirmation
+                                    .as_ref()
+                                    .is_some_and(|a| a.decision_id == dec_key)
+                                {
+                                    s.disarm_confirmation();
+                                }
+                            }
                             s.status_notice = Some(StatusNotice {
                                 message: err.to_string(),
                                 is_error: true,
@@ -2668,6 +2682,7 @@ impl DaemonConnection {
                 if let Some(dec) = s.loaded_decisions.get_mut(&decision_id) {
                     dec.open = false;
                     dec.resolved_option = Some(option.clone());
+                    dec.operation_inputs.clear();
                 }
                 if let Some(run) = s.runs.iter_mut().find(|r| r.id == run_id) {
                     run.status = yunta_domain::event::RunStatus::Running;
@@ -2731,6 +2746,7 @@ impl DaemonConnection {
                             if let Some(dec) = s.loaded_decisions.get_mut(&dec_id_clone) {
                                 dec.open = false;
                                 dec.resolved_option = Some(opt_clone);
+                                dec.operation_inputs.clear();
                             }
                             if let Ok(updated) = serde_json::from_value::<RunView>(val) {
                                 s.apply_existing_run_update(updated);

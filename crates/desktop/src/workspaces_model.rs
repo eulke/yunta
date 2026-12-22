@@ -1278,6 +1278,9 @@ impl WorkInboxState {
     }
 
     /// Updates or inserts a Work Item in both the summary list and active detail cache.
+    ///
+    /// Authoritative `operation_inputs` are always taken from the incoming snapshot and
+    /// never carried forward from an earlier cached item.
     pub fn upsert_item(&mut self, item: WorkItem) {
         let id = item.id.clone();
         if let Some(existing) = self.items.iter_mut().find(|entry| entry.id == id) {
@@ -1317,7 +1320,8 @@ impl WorkInboxState {
     }
 
     /// Applies an authoritative `work.list { target }` detail snapshot without carrying
-    /// forward stale or previously redacted `history`, `runs`, or `explanation` fields.
+    /// forward stale or previously redacted `operation_inputs`, `history`, `runs`, or
+    /// `explanation` fields.
     pub fn apply_detail(&mut self, detail: WorkItem) {
         let id = detail.id.clone();
         if let Some(existing) = self.items.iter_mut().find(|entry| entry.id == id) {
@@ -1376,6 +1380,20 @@ impl WorkInboxState {
                     });
             if !still_reviewable {
                 self.close_review();
+            }
+        }
+        if let Some(ref detail) = self.selected_detail {
+            let stale = self
+                .items
+                .iter()
+                .find(|i| i.id == detail.id)
+                .is_some_and(|summary| {
+                    summary.operation_inputs != detail.operation_inputs
+                        || summary.can_respond != detail.can_respond
+                        || summary.status != detail.status
+                });
+            if stale {
+                self.selected_detail = None;
             }
         }
     }
@@ -1578,6 +1596,81 @@ impl InitiativePanelState {
             self.starting_id = None;
         }
     }
+}
+
+/// One sanitized `(key, value)` row prepared for read-only display of authoritative
+/// server-derived `operation_inputs`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisplayOperationInput {
+    /// Control-character-safe input key label.
+    pub key: String,
+    /// Control-character-safe input value with printable characters (`=`, quotes, spaces)
+    /// preserved verbatim and control/directional characters visibly escaped.
+    pub value: String,
+    /// `true` when the raw key or value contained escaped control or directional characters.
+    pub had_control_chars: bool,
+}
+
+fn is_bidi_control(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// Escapes ASCII/Unicode control and bidirectional override characters so untrusted
+/// operation inputs render safely without spoofing or layout corruption while preserving
+/// printable characters (`=`, quotes, spaces) verbatim.
+#[must_use]
+pub fn sanitize_operation_input_text(raw: &str, allow_newlines: bool) -> (String, bool) {
+    let mut out = String::with_capacity(raw.len());
+    let mut escaped = false;
+    for ch in raw.chars() {
+        match ch {
+            '\n' if allow_newlines => out.push('\n'),
+            '\n' => {
+                out.push_str("\\n");
+                escaped = true;
+            }
+            '\r' => {
+                out.push_str("\\r");
+                escaped = true;
+            }
+            '\t' => {
+                out.push_str("\\t");
+                escaped = true;
+            }
+            c if c.is_control() || is_bidi_control(c) => {
+                out.push_str(&format!("\\u{{{:04x}}}", c as u32));
+                escaped = true;
+            }
+            c => out.push(c),
+        }
+    }
+    (out, escaped)
+}
+
+/// Formats authoritative `operation_inputs` in deterministic key order for read-only display.
+#[must_use]
+pub fn format_operation_inputs_for_display(
+    inputs: &BTreeMap<String, String>,
+) -> Vec<DisplayOperationInput> {
+    inputs
+        .iter()
+        .map(|(k, v)| {
+            let (key, key_escaped) = sanitize_operation_input_text(k, false);
+            let (value, val_escaped) = sanitize_operation_input_text(v, true);
+            DisplayOperationInput {
+                key,
+                value,
+                had_control_chars: key_escaped || val_escaped,
+            }
+        })
+        .collect()
 }
 
 /// Returns `true` when `item` can be continued into a `Defined` initiative via `initiative.start`.
@@ -1888,5 +1981,95 @@ mod tests {
             deploy.after.clear();
         }
         assert!(draft.build_checked_spec().is_err());
+    }
+
+    #[test]
+    fn operation_inputs_display_preserves_quotes_equals_long_values_and_escapes_controls() {
+        let long_val = "segment=".repeat(512);
+        let inputs = BTreeMap::from([
+            (
+                "a-clean".into(),
+                "service=\"payments\" env='prod' k=v=2".into(),
+            ),
+            ("b-long".into(), long_val.clone()),
+            (
+                "c-ctrl\nkey".into(),
+                "line1\nline2\r\t\x1b[31mRED\x1b[0m\0\u{202e}spoof".into(),
+            ),
+        ]);
+        let rows = format_operation_inputs_for_display(&inputs);
+        assert_eq!(rows.len(), 3);
+
+        assert_eq!(rows[0].key, "a-clean");
+        assert_eq!(rows[0].value, "service=\"payments\" env='prod' k=v=2");
+        assert!(!rows[0].had_control_chars);
+
+        assert_eq!(rows[1].key, "b-long");
+        assert_eq!(rows[1].value, long_val);
+        assert!(!rows[1].had_control_chars);
+
+        assert_eq!(rows[2].key, "c-ctrl\\nkey");
+        assert!(rows[2].had_control_chars);
+        assert!(rows[2].value.contains("line1\nline2"));
+        assert!(rows[2].value.contains("\\r"));
+        assert!(rows[2].value.contains("\\t"));
+        assert!(rows[2].value.contains("\\u{001b}[31mRED\\u{001b}[0m"));
+        assert!(rows[2].value.contains("\\u{0000}"));
+        assert!(rows[2].value.contains("\\u{202e}spoof"));
+        assert!(
+            rows[2].value.chars().all(|c| !c.is_control() || c == '\n'),
+            "only raw newlines may remain in sanitized multi-line values"
+        );
+        assert!(
+            rows[2].key.chars().all(|c| !c.is_control()),
+            "sanitized keys must contain no control characters at all"
+        );
+    }
+
+    #[test]
+    fn work_inbox_never_carries_forward_stale_operation_inputs() {
+        let mut inbox = WorkInboxState::default();
+        let owner_item = WorkItem {
+            id: "wi-op-1".into(),
+            suggested_project: None,
+            preview: None,
+            initiative_id: None,
+            source: None,
+            workspace: "security".into(),
+            request: "Rotate vault key".into(),
+            workflow: "vault-rotate".into(),
+            project: Some("vault".into()),
+            operation: Some("rotate-keys".into()),
+            choices: Vec::new(),
+            actor: "alice".into(),
+            status: WorkStatus::Requested,
+            run_id: None,
+            can_respond: true,
+            operation_inputs: BTreeMap::from([("service".into(), "payments".into())]),
+            outputs: BTreeMap::new(),
+            history: Vec::new(),
+            runs: Vec::new(),
+            explanation: None,
+        };
+        inbox.selected_id = Some("wi-op-1".into());
+        inbox.apply_detail(owner_item.clone());
+        assert_eq!(
+            inbox
+                .active_item()
+                .and_then(|i| i.operation_inputs.get("service"))
+                .map(String::as_str),
+            Some("payments")
+        );
+
+        let mut redacted = owner_item;
+        redacted.operation_inputs.clear();
+        redacted.can_respond = false;
+        inbox.upsert_item(redacted);
+        assert!(
+            inbox
+                .active_item()
+                .is_some_and(|i| i.operation_inputs.is_empty()),
+            "upsert_item must never preserve prior operation_inputs once redacted"
+        );
     }
 }
