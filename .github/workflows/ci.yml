@@ -220,7 +220,7 @@ jobs:
         build-warnings: ""
         rustflags: ""
         cache-save-if: ${{ github.ref == 'refs/heads/main' }}
-    - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+    - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
       with:
         node-version: "24"
     - name: test yunta-domain-wasm bindings
@@ -343,7 +343,7 @@ jobs:
         build-warnings: ""
         rustflags: ""
         cache-save-if: ${{ github.ref == 'refs/heads/main' }}
-    - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+    - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
       with:
         node-version: "24"
     - name: build embedded browser workspace bundle into target/web-dist
