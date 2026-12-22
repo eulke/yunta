@@ -1,17 +1,26 @@
-import { Link } from "@tanstack/react-router";
+import { Link, useSearch } from "@tanstack/react-router";
 import {
+  Activity,
   ArrowRight,
+  BookOpen,
+  Boxes,
+  ChevronRight,
   CircleAlert,
   CircleCheck,
   Clock,
   GitBranch,
-  Play,
+  GraduationCap,
+  Layers,
   SquarePause,
+  Workflow,
 } from "lucide-react";
 import { lazy, Suspense, useState } from "react";
 import { ErrorBanner, LoadingSkeleton, MaintenanceNotice } from "../../components/StateNotice";
+import { StudioMenu } from "../../components/StudioMenu";
 import { Button } from "../../components/ui";
-import { useDecisionDraft } from "../../lib/drafts";
+import { hasMinimumRole } from "../../protocol/client";
+import { destinationOf, ReviewLink, RunSummary } from "./RunSummary";
+import "./InboxPage.css";
 import { formatRelativeExpiry, formatStopReason, shortRunId } from "../../lib/format";
 import { useActiveProject } from "../../lib/project";
 import type { RunView, WorkItem } from "../../protocol/generated";
@@ -31,32 +40,6 @@ const CaseDialog = lazy(async () => ({ default: (await import("./CaseDialog")).C
 const actionClass =
   "inline-flex min-h-10 items-center gap-2 rounded-sm px-3 text-label font-medium text-tone-accent-fg hover:bg-ctrl-highlight focus-visible:outline-2";
 
-function ReviewLink({
-  actorId,
-  runId,
-  decisionId,
-  label,
-}: {
-  actorId: string | undefined;
-  runId: string;
-  decisionId: string;
-  label: string;
-}) {
-  const { state } = useDecisionDraft(actorId, runId, decisionId);
-  const anchor = state.anchor;
-  return (
-    <Link
-      className={actionClass}
-      to="/runs/$runId/decisions/$decisionId"
-      params={{ runId, decisionId }}
-      search={anchor ? { place: anchor.place, lines: anchor.lines } : {}}
-    >
-      {anchor ? "Resume private note" : label}
-      <ArrowRight className="size-4" />
-    </Link>
-  );
-}
-
 function CaseList({
   actorId,
   title,
@@ -71,25 +54,46 @@ function CaseList({
   readOnly?: boolean;
 }) {
   if (!items.length) return null;
+  const lead = readOnly
+    ? undefined
+    : items.find((item) => item.decision && item.decision.kind !== "failure");
   return (
-    <section className="mt-8" aria-label={title}>
-      <h2 className="text-title3 text-ink-primary">
-        {title} <span className="ml-1 text-ink-muted tabular-nums">{items.length}</span>
-      </h2>
+    <section aria-label={title} className="min-w-0 space-y-3">
+      <div className="flex items-center justify-between gap-2">
+        <h2 className="text-title3 text-ink-primary">{readOnly ? title : "Needs review"}</h2>
+        {!readOnly && (
+          <Link
+            to="/work"
+            search={{ tab: "runs", status: "all" }}
+            className="inline-flex items-center gap-1 py-1 text-caption text-tone-accent-fg hover:underline"
+          >
+            All runs <ChevronRight className="size-3.5" />
+          </Link>
+        )}
+      </div>
       {readOnly ? (
         <p className="text-label text-ink-muted">
           You can inspect these cases. A project operator needs to act.
         </p>
       ) : null}
-      <ul className="mt-3 divide-y divide-border-subtle border-y border-border-default">
+      <ul className="space-y-3">
         {items.map((item) => {
           const { run, decision } = item;
+          if (item === lead && decision)
+            return (
+              <li key={item.key}>
+                <RunSummary actorId={actorId} run={run} decision={decision} />
+              </li>
+            );
           const failed = !decision || decision.kind === "failure";
           const urgent = run.findings.filter(
             (f) => !f.settled && (f.severity === "major" || f.severity === "blocking"),
           ).length;
           return (
-            <li key={item.key} className="flex flex-wrap items-center gap-x-4 gap-y-1 py-4">
+            <li
+              key={item.key}
+              className="flex flex-wrap items-center gap-x-4 gap-y-1 rounded-lg border border-border-subtle bg-surface-base p-4"
+            >
               <div className="flex min-w-0 flex-1 basis-56 items-start gap-3">
                 {failed ? (
                   <CircleAlert className="mt-1 size-4 shrink-0 text-tone-danger-fg" />
@@ -98,11 +102,7 @@ function CaseList({
                 )}
                 <div className="min-w-0 space-y-1.5 [overflow-wrap:anywhere]">
                   <p className="flex flex-wrap gap-x-2 text-caption text-ink-muted">
-                    <span>
-                      {[run.target?.workspace, run.target?.project_id ?? run.project]
-                        .filter(Boolean)
-                        .join(" / ")}
-                    </span>
+                    <span>{destinationOf(run)}</span>
                     {run.target?.work_item ? <span>Work item {run.target.work_item}</span> : null}
                     <span>{run.workflow}</span>
                     <Link
@@ -184,18 +184,18 @@ function RunList({
 }) {
   if (!runs.length) return null;
   return (
-    <section aria-label={title} className="mt-8">
-      <h2 className="text-label font-medium text-ink-muted">
+    <section aria-label={title} className="min-w-0">
+      <h2 className="text-title3 text-ink-primary">
         {title} · {runs.length}
       </h2>
-      <ul className="mt-2 divide-y divide-border-subtle border-y border-border-subtle">
+      <ul className="mt-3 divide-y divide-border-subtle rounded-lg overflow-hidden border border-border-subtle">
         {runs.map((run) => (
           <li key={run.id}>
             <Link
               to="/runs/$runId"
               params={{ runId: run.id }}
               search={receipts ? { tab: "receipt" } : {}}
-              className="flex min-h-12 items-center gap-3 rounded-sm py-3 text-label hover:bg-ctrl-highlight"
+              className="flex min-h-16 items-center gap-3 px-4 py-3 text-label hover:bg-ctrl-highlight"
             >
               {receipts ? (
                 <CircleCheck className="size-4 shrink-0 text-tone-success-fg" />
@@ -205,19 +205,24 @@ function RunList({
                 <Clock className="size-4 shrink-0 text-ink-muted" />
               )}
               <div className="min-w-0 flex-1 [overflow-wrap:anywhere]">
-                <p className="text-ink-primary">{run.request?.trim() || run.workflow}</p>
+                <p className="text-ink-primary font-medium line-clamp-2">
+                  {run.request?.trim() || run.workflow}
+                </p>
                 <p className="text-caption text-ink-muted">
-                  {[run.target?.workspace, run.target?.project_id ?? run.project]
-                    .filter(Boolean)
-                    .join(" / ")}{" "}
-                  · {shortRunId(run.id)} ·{" "}
+                  {destinationOf(run)} · {shortRunId(run.id)} ·{" "}
                   {formatStopReason(run.stop_reason) ??
                     run.outcome?.replaceAll("_", " ") ??
                     run.status}
                 </p>
               </div>
-              <span className="text-tone-accent-fg">{receipts ? "View receipt" : "Open"}</span>
-              <ArrowRight className="size-4 shrink-0" />
+              {receipts ? (
+                <span className="sr-only">View receipt</span>
+              ) : run.status === "running" ? (
+                <span className="rounded-sm bg-tone-accent-bg px-2 py-1 text-caption font-medium text-tone-accent-fg">
+                  Running
+                </span>
+              ) : null}
+              <ChevronRight className="size-4 shrink-0" />
             </Link>
           </li>
         ))}
@@ -255,16 +260,33 @@ function ScopedInbox() {
   const [reviewing, setReviewing] = useState<InboxCase | null>(null);
   const [start, setStart] = useState(false);
   const [response, setResponse] = useState<WorkItem | null>(null);
-  const [guide, setGuide] = useState(false);
+  const guide = useSearch({ strict: false }).guide === "start";
   const ready = workspaceReady && !unavailable && !!runs.data;
   const hasWork = data.length > 0 || requests.length > 0;
+  const firstVisit =
+    ready &&
+    !hasWork &&
+    !requestQuery?.isLoading &&
+    !requestQuery?.isError &&
+    !runs.isError &&
+    !access.activeWorkspace;
+  const showGuide = firstVisit || guide;
+  const { activeWorkspace } = access;
+  const role =
+    access.canApproveActiveProject && hasMinimumRole(access.role, "approver")
+      ? "Approver"
+      : mayRun
+        ? "Runner"
+        : "Read only";
   return (
-    <main className="mx-auto w-full max-w-4xl px-4 py-6 md:px-9 md:py-9">
-      <div className="flex flex-wrap items-start justify-between gap-3">
+    <main className="mx-auto w-full max-w-[1082px] px-4 py-6 md:p-8">
+      <div className={showGuide ? "sr-only" : "mb-5 flex items-center justify-between gap-3"}>
         <div>
-          <h1 className="text-title1 text-ink-primary">Inbox</h1>
+          <h1 className="text-[1.625rem] sm:text-[2.125rem] text-ink-primary tracking-[-0.045em] leading-tight font-semibold">
+            Inbox
+          </h1>
           {ready && !runs.isError && !requestQuery?.isError && !requestQuery?.isLoading ? (
-            <p role="status" className="mt-1 text-body text-ink-muted">
+            <p role="status" className="mt-1 text-label text-ink-muted">
               {count
                 ? `${count} ${count === 1 ? "case needs" : "cases need"} your attention`
                 : "Nothing needs your action"}
@@ -272,19 +294,17 @@ function ScopedInbox() {
             </p>
           ) : null}
         </div>
-        <div className="flex flex-wrap items-center gap-2">
-          {hasWork ? (
-            <Button variant="ghost" onClick={() => setGuide(!guide)} aria-expanded={guide}>
-              Getting started
-            </Button>
-          ) : null}
-          {mayRun ? (
-            <Button onClick={() => setStart(true)}>
-              <Play className="size-4" />
-              Start run
-            </Button>
-          ) : null}
-        </div>
+        {ready && (
+          <span
+            title={initQuery.data?.actor_id}
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-sm border border-border-default px-3 py-2 text-caption font-semibold text-ink-primary"
+          >
+            <span
+              className={`size-1.5 rounded-full ${connection === "connected" ? "bg-tone-success-solid" : "bg-tone-warning-solid"}`}
+            />
+            {role}
+          </span>
+        )}
       </div>
       {maintenanceReason ? (
         <MaintenanceNotice reason={maintenanceReason} />
@@ -307,70 +327,165 @@ function ScopedInbox() {
               </Link>
             </p>
           ) : null}
-          {(!hasWork &&
-            !requestQuery?.isLoading &&
-            !requestQuery?.isError &&
-            !runs.isError &&
-            !access.activeWorkspace) ||
-          guide ? (
-            <GettingStarted canRun={mayRun} start={() => setStart(true)} />
-          ) : null}
-          <CaseList
-            actorId={initQuery.data?.actor_id}
-            title="Needs you"
-            items={actionable}
-            review={setReviewing}
-          />
-          {response ? (
-            <p role="status" className="mt-4 flex flex-wrap items-center gap-2 text-label">
-              {response.run_id ? (
-                <>
-                  Request started{" "}
-                  <Link
-                    to="/runs/$runId"
-                    params={{ runId: response.run_id }}
-                    className={actionClass}
-                  >
-                    Run {shortRunId(response.run_id)} →
-                  </Link>
-                </>
-              ) : response.status === "declined" ? (
-                "Request declined"
-              ) : (
-                `Project selected · ${response.project}`
-              )}
-              <Button variant="ghost" size="sm" onClick={() => setResponse(null)}>
-                Dismiss
-              </Button>
-            </p>
-          ) : null}
-          {requests.length ? (
-            <section className="mt-8 space-y-3" aria-label="Team requests">
-              <h2 className="text-title3 text-ink-primary">
-                Team requests <span className="text-ink-muted tabular-nums">{requests.length}</span>
-              </h2>
-              <Suspense fallback={<LoadingSkeleton rows={1} label="Loading requests" />}>
-                <WorkItemList
-                  onRespond={setResponse}
-                  items={requests}
-                  canSubmitWork={mayRun}
-                  activeWorkspace={access.activeWorkspace}
-                />
-              </Suspense>
-            </section>
-          ) : null}
-          <CaseList
-            actorId={initQuery.data?.actor_id}
-            title="Waiting for an operator"
-            items={observing}
-            readOnly
-          />
-          <RunList title="In progress" runs={running} />
-          <RunList title="Paused or stopped" runs={paused} />
-          <RunList title="Recent receipts" runs={receipts.slice(0, 5)} receipts />
-          <Link to="/work" className={`mt-5 ${actionClass}`}>
-            All runs <ArrowRight className="size-4" />
-          </Link>
+          {showGuide && (
+            <GettingStarted firstVisit={firstVisit} canRun={mayRun} start={() => setStart(true)} />
+          )}
+          {!showGuide && (
+            <div className="space-y-5">
+              <Link
+                to="/inbox"
+                search={{ guide: "start" }}
+                className="inline-flex items-center gap-2 text-caption text-tone-accent-fg hover:underline lg:hidden"
+              >
+                <GraduationCap className="size-4" />
+                New to Yunta? Try your first run
+                <ArrowRight className="size-3.5" />
+              </Link>
+              <div className="grid items-start gap-6 lg:grid-cols-[minmax(0,1.8fr)_minmax(0,1fr)]">
+                <div className="min-w-0 space-y-5">
+                  {!actionable.length &&
+                    !requests.length &&
+                    !observing.length &&
+                    !runs.isError &&
+                    !requestQuery?.isError &&
+                    !requestQuery?.isLoading && (
+                      <div className="flex items-start gap-3 rounded-lg border border-border-subtle p-5">
+                        <CircleCheck className="size-5 text-tone-success-fg" />
+                        <div>
+                          <h2 className="font-semibold text-ink-primary">You're caught up</h2>
+                          <p className="mt-1 text-label text-ink-muted">
+                            New requests and decisions for this project appear here.
+                          </p>
+                          <Link
+                            className="mt-3 inline-flex items-center gap-1 text-label text-tone-accent-fg hover:underline"
+                            to="/work"
+                            search={{ tab: "runs", status: "all" }}
+                          >
+                            All runs
+                            <ArrowRight className="size-4" />
+                          </Link>
+                        </div>
+                      </div>
+                    )}
+                  <CaseList
+                    actorId={initQuery.data?.actor_id}
+                    title="Needs you"
+                    items={actionable}
+                    review={setReviewing}
+                  />
+                  {response ? (
+                    <p role="status" className="mt-4 flex flex-wrap items-center gap-2 text-label">
+                      {response.run_id ? (
+                        <>
+                          Request started{" "}
+                          <Link
+                            to="/runs/$runId"
+                            params={{ runId: response.run_id }}
+                            className={actionClass}
+                          >
+                            Run {shortRunId(response.run_id)} →
+                          </Link>
+                        </>
+                      ) : response.status === "declined" ? (
+                        "Request declined"
+                      ) : (
+                        `Project selected · ${response.project}`
+                      )}
+                      <Button variant="ghost" size="sm" onClick={() => setResponse(null)}>
+                        Dismiss
+                      </Button>
+                    </p>
+                  ) : null}
+                  {requests.length ? (
+                    <section className="space-y-3" aria-label="Team requests">
+                      <h2 className="text-title3 text-ink-primary">
+                        Team requests{" "}
+                        <span className="text-ink-muted tabular-nums">{requests.length}</span>
+                      </h2>
+                      <Suspense fallback={<LoadingSkeleton rows={1} label="Loading requests" />}>
+                        <WorkItemList
+                          onRespond={setResponse}
+                          items={requests}
+                          canSubmitWork={mayRun}
+                          activeWorkspace={access.activeWorkspace}
+                        />
+                      </Suspense>
+                    </section>
+                  ) : null}
+                  <CaseList
+                    actorId={initQuery.data?.actor_id}
+                    title="Waiting for an operator"
+                    items={observing}
+                    readOnly
+                  />
+                  <RunList title="In progress" runs={running} />
+                  <RunList title="Paused or stopped" runs={paused} />
+                </div>
+                <aside className="min-w-0 space-y-5" aria-label="Workspace shortcuts">
+                  <section>
+                    <h2 className="text-title3 text-ink-primary">Workspace</h2>
+                    <div className="mt-3 divide-y divide-border-subtle overflow-hidden rounded-lg border border-border-subtle">
+                      <Link className="inbox-row" to="/health">
+                        <Activity />
+                        <span>
+                          <strong>Health</strong>
+                          <small>Delivery, rework, time and cost</small>
+                        </span>
+                        <ChevronRight />
+                      </Link>
+                      <Link className="inbox-row" to="/editor">
+                        <Workflow />
+                        <span>
+                          <strong>Workflows</strong>
+                          <small>Browse workflows and inspect YAML</small>
+                        </span>
+                        <ChevronRight />
+                      </Link>
+                      <StudioMenu shortcut />
+                      <Link className="inbox-row" to="/work" search={{ tab: "queue" }}>
+                        <Boxes />
+                        <span>
+                          <strong>Delivery</strong>
+                          <small>Merge queue and initiatives</small>
+                        </span>
+                        <ChevronRight />
+                      </Link>
+                      <Link className="inbox-row" to="/knowledge">
+                        <BookOpen />
+                        <span>
+                          <strong>Knowledge</strong>
+                          <small>Check available sources</small>
+                        </span>
+                        <ChevronRight />
+                      </Link>
+                      {activeWorkspace && (
+                        <Link className="inbox-row" to="/workspace">
+                          <Layers />
+                          <span>
+                            <strong>{access.workspace?.name ?? activeWorkspace}</strong>
+                            <small>Projects and access</small>
+                          </span>
+                          <ChevronRight />
+                        </Link>
+                      )}
+                    </div>
+                  </section>
+                  <RunList title="Recent history" runs={receipts.slice(0, 5)} receipts />
+                  <div className="space-y-1.5 text-label text-ink-muted">
+                    <h2 className="font-semibold text-ink-primary">New to Yunta?</h2>
+                    <p>Practice locally or connect a project.</p>
+                    <Link
+                      to="/inbox"
+                      search={{ guide: "start" }}
+                      className="inline-flex items-center gap-1 py-1 text-tone-accent-fg hover:underline"
+                    >
+                      Getting started <ChevronRight className="size-4" />
+                    </Link>
+                  </div>
+                </aside>
+              </div>
+            </div>
+          )}
         </>
       ) : null}
       {start ? (

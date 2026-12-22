@@ -1,6 +1,17 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
-import { AlertTriangle, Check, ChevronRight, Lock, Wrench } from "lucide-react";
+import {
+  AlertTriangle,
+  Bot,
+  Check,
+  ChevronRight,
+  Diamond,
+  Lock,
+  RefreshCw,
+  Terminal,
+  Workflow,
+  Wrench,
+} from "lucide-react";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { RunTarget } from "../../components/RunTarget";
 import { ErrorBanner, LoadingSkeleton } from "../../components/StateNotice";
@@ -25,6 +36,7 @@ import {
   useProjectInitPreview,
   useRunMutations,
   useRunPreflight,
+  useWorkflowGraph,
   useWorkflows,
   useWorkspaceAccess,
 } from "../../protocol/queries";
@@ -185,6 +197,7 @@ export function StartRunDialog({
   const run = requestFor(draft, workflow, activeProject, activeWorkspace);
   const starting = useStartInFlight(activeProject, activeWorkspace);
   const preflightQuery = useRunPreflight(run, dialogActive && workflow.length > 0, !starting);
+  const graph = useWorkflowGraph(workflow, null, dialogActive && !!workflow, activeProject);
   const [askAlways, setAskAlways] = useState(resume?.askAlways ?? false);
   const [initSuccessNotice, setInitSuccessNotice] = useState<string | null>(null);
   const [editing, setEditing] = useState<{
@@ -555,9 +568,9 @@ export function StartRunDialog({
       description={
         correction
           ? `Check ${correction.workflow} on the latest base in ${[activeWorkspace, activeProject].filter(Boolean).join(" / ") || "the default project"}. Commit the correction before starting. The original run stays stopped. Review the inputs for this new run.`
-          : "Launch a workflow on the current repository."
+          : "Choose a workflow and check the destination before starting."
       }
-      maxWidthClass="max-w-[38rem]"
+      maxWidthClass="max-w-[52rem]"
       footer={
         <>
           {/* A live region that stays mounted, so a reason that changes is announced. */}
@@ -629,14 +642,6 @@ export function StartRunDialog({
             target again.
           </p>
         ) : null}
-        {displayedTarget ? (
-          <RunTarget target={displayedTarget} />
-        ) : (
-          <p className="text-label text-ink-muted">
-            {activeWorkspace ? `${activeWorkspace} / ` : ""}Project {activeProject ?? "default"}
-          </p>
-        )}
-
         {initProjectMutation.isError ? <ErrorBanner error={initProjectMutation.error} /> : null}
 
         {dialogActive ? (
@@ -673,6 +678,73 @@ export function StartRunDialog({
               </select>
             </div>
 
+            {workflow && graph.isError && (
+              <p className="text-label text-ink-muted">
+                Step preview unavailable.{" "}
+                <button
+                  type="button"
+                  className="text-tone-accent-fg underline"
+                  onClick={() => void graph.refetch()}
+                  disabled={graph.isFetching}
+                >
+                  Try again
+                </button>
+              </p>
+            )}
+            {!graph.isError && graph.data?.workflow === workflow && graph.data.nodes.length > 0 && (
+              <section aria-label="Workflow steps">
+                <ol className="divide-y divide-border-subtle rounded-lg border border-border-subtle overflow-auto max-h-44">
+                  {graph.data.nodes.map((step) => {
+                    const Icon =
+                      step.kind === "gate"
+                        ? Diamond
+                        : step.kind === "command"
+                          ? Terminal
+                          : step.kind === "agent"
+                            ? Bot
+                            : Workflow;
+                    return (
+                      <li key={step.id} className="flex items-center gap-3 px-4 py-3 text-label">
+                        <Icon className="size-4 shrink-0 text-ink-muted" />
+                        <span className="font-medium text-ink-primary [overflow-wrap:anywhere]">
+                          {step.id}
+                        </span>
+                        <span className="ml-auto text-caption text-ink-muted">
+                          {step.kind}
+                          {step.standby ? " · Standby" : ""}
+                        </span>
+                      </li>
+                    );
+                  })}
+                </ol>
+              </section>
+            )}
+            <section
+              aria-label="Run destination"
+              className="rounded-lg border border-border-subtle bg-surface-canvas p-3.5 space-y-2"
+            >
+              <div className="flex flex-wrap gap-2 items-center justify-between">
+                <h3 className="text-label font-semibold text-ink-primary">Run destination</h3>
+                {workflow && (
+                  <Button
+                    size="sm"
+                    onClick={() => void preflightQuery.refetch()}
+                    disabled={mutationBusy || preflightQuery.isFetching}
+                  >
+                    <RefreshCw className="size-3.5" />
+                    Check readiness
+                  </Button>
+                )}
+              </div>
+              {displayedTarget ? (
+                <RunTarget target={displayedTarget} />
+              ) : (
+                <p className="text-label text-ink-muted">
+                  {activeWorkspace ? `${activeWorkspace} / ` : ""}Project{" "}
+                  {activeProject ?? "default"}
+                </p>
+              )}
+            </section>
             {workflowsQuery.isError ? (
               <ErrorBanner
                 error={workflowsQuery.error}

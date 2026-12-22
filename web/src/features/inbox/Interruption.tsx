@@ -74,7 +74,7 @@ export function Interruption({ cases, live }: { cases: InboxCase[]; live: boolea
           className="flex shrink-0 min-h-10 items-center gap-1 rounded-sm px-1.5 text-label font-medium text-tone-danger-fg hover:bg-ctrl-highlight"
         >
           <BellRing className="size-4" />
-          <span className="hidden lg:inline">Review failures</span>
+          <span className="hidden 2xl:inline">Review failures</span>
           {incidents.length || ""}
         </button>
       ) : null}

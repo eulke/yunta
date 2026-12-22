@@ -9,7 +9,13 @@ yunta open <run-id>
 
 ## Navigate the workspace
 
-Use the header to [create a workspace](workspace-and-knowledge.md), change its projects, or switch to another product. Choose **Workspace** in the navigation bar (or **Overview** inside the workspace picker) to open the workspace hub for the active product:
+The first visit to an empty local Inbox offers three starting points. **Try an example** previews the file check and shows the commands to run it in a terminal. **My repository** opens the workflow picker and checks setup. **Join a team** helps you check the connected identity and project. Reopen the guide with **Getting started**.
+
+**Inbox** puts the current review first. Its progress strip follows the workflow. Choose **What changed** to inspect the patch or select an open finding. In a narrow window, the shortcuts and recent receipts follow the work. The bottom bar switches between Inbox, Runs, Workflows, Health and More.
+
+Choose **Studio** in the header or **Workflow Studio** in Inbox to pick a personal or project workflow. **Workflows** lists installed packs and local definitions. In **More → Settings**, expand **Connection and access** to check the account or **Appearance & preferences** to change the theme. Configuration stays separate by scope. **Knowledge** shows sources in the selected project and highlights the most recent open learning draft for a listed source.
+
+Use the header to [create a workspace](workspace-and-knowledge.md), change its projects, or switch to another product. Choose **More → Workspace** (or **Overview** inside the workspace picker) to open the workspace hub for the active product:
 
 - **Overview & Projects:** Inspect the linked organization, delegated workspace administrators, team project ownership (for visibility only; effective access comes from workspace grants), your effective project access (`read`, `run`, or `approve`), and installed workflows per project with links to Workflow Studio.
 - **Knowledge & Members:** Review attached knowledge sources (with a link to **Knowledge** for search and learning proposals), delegated workspace administrators, and project grants for users, teams (`team:<id>`), and identity groups (`group:<name>`). Delegated workspace administrators update only members and Slack channels; they cannot elevate their own access, view or edit automations, or remove the workspace.
@@ -17,12 +23,16 @@ Use the header to [create a workspace](workspace-and-knowledge.md), change its p
 - **Organizations & Teams:** Open **Settings → Organization** (or **Organizations & teams** in the workspace picker) to manage [organizations and teams](organizations.md). Solo and local use does not require them. Unscoped server administrators create or remove organizations and assign registered projects. Saving the first organization or workspace activates workspace project grants server-wide while the server-wide signed policy stays in effect. Organization owners update their organization's name and owners and manage its teams and workspaces.
 - **Inbox** counts decisions, unexpected stops and team requests that need your action in the selected workspace and project. Choose **Review request** to inspect the exact inputs and destination before accepting. Use **History** to check an earlier answer. Cases that need someone else's approval stay under **Waiting for an operator**. Choose **Getting started** for [local practice](../tutorial.md#practice-in-a-new-folder), an existing repository or a team connection. **Start run** checks prerequisites and keeps input drafts separate for each actor, workspace, project and workflow.
 - **Project switcher:** On multi-repository daemons, use the header selector to scope runs, workflows, settings, packs, merge queue, knowledge, and Health metrics to one project.
-- **Work → Runs & Work items:** Inspect active and past runs, submit standalone or local-continuation requests (including declared operation inputs), open any work item's **History** drawer for revisions, linked runs, and delivery receipts, continue an existing request into a defined initiative, or run read-only **Diagnose request** before confirming any destination (diagnosis never starts a run automatically). Owning teams inspect requester-submitted operation inputs read-only in the **History** drawer and in the review dialog before choosing **Accept and run**.
-- **Work → Initiatives:** Define and validate multi-repository [initiatives](cluster-and-initiatives.md#published-operations-as-initiative-dag-stages) combining workflow and published operation stages, wire declared `${stages.<id>.outputs.<name>}` values into downstream inputs, start standalone or from an existing work item, and inspect stage deliveries and outputs.
+- **Runs → Work items** Inspect active and past runs, submit standalone or local-continuation requests (including declared operation inputs), open any work item's **History** drawer for revisions, linked runs, and delivery receipts, continue an existing request into a defined initiative, or run read-only **Diagnose request** before confirming any destination (diagnosis never starts a run automatically). Owning teams inspect requester-submitted operation inputs read-only in the **History** drawer and in the review dialog before choosing **Accept and run**.
+- **Runs → Initiatives** Define and validate multi-repository [initiatives](cluster-and-initiatives.md#published-operations-as-initiative-dag-stages) combining workflow and published operation stages, wire declared `${stages.<id>.outputs.<name>}` values into downstream inputs, start standalone or from an existing work item, and inspect stage deliveries and outputs.
 
 ## Start a run
 
-Choose **Start run** and pick a workflow. The form holds the request and a text for each input you set to something other than its default. Leaving a field trims its text, and a text left empty or equal to the default holds nothing: the field shows the default again and the workflow applies it. Leaving a field whose text changed, or picking a choice, runs the readiness check again with what the form holds; typing alone does not.
+Choose **New run** in the header or **Start run** in Runs. Pick a workflow and review its steps, the destination and the writable paths. **Check readiness** repeats the checks without starting a run.
+
+In **Runs**, choose **Running** for work in progress or **Finished** to find completed and closed runs. Filter by workflow, project or work item. Expand **Repository and permissions** to inspect the target.
+
+The form holds the request and a text for each input you set to something other than its default. Leaving a field trims its text, and a text left empty or equal to the default holds nothing: the field shows the default again and the workflow applies it. Leaving a field whose text changed, or picking a choice, runs the readiness check again with what the form holds; typing alone does not.
 
 - The status reads `Status: ready for inputs` when nothing blocks filling the form in, `Status: blocked` when something stops the run, and `Checking workflow readiness…` while the check runs. The readiness check leaves required inputs to the start: a required input left empty makes the daemon refuse the start, and the form names the field.
 - Inputs that need a value are marked required and come first; the rest stay grouped under **Workflow inputs**. A missing or invalid input shows under its field in the engine's words, such as ``input `count` expects an integer``. Other blockers show under **Resolve preflight blockers before starting this run** with their fix, and with an action where one helps, such as **Open Providers**, **Open Workflow Studio**, or **Initialize project config**.
@@ -34,11 +44,11 @@ Choose **Start run** and pick a workflow. The form holds the request and a text 
 
 ## Review changes in Decision Desk
 
-Decision Desk places changed files and proof artifacts under **Places** on the left, the selected diff in the center, and available workflow options pinned along the bottom bar.
+Decision Desk keeps the workflow stage above the review. Use the section buttons to switch between the plan, changed files, proof, findings, questions and notes as they become available. **Places** opens the full index. On wide screens the right panel keeps the question, open findings and consequences beside the evidence. In a narrow window the decision controls stay at the bottom.
 
 ![Decision Desk displays changed files, inline line-anchored review notes, and the pinned Approve and Adjust decision bar.](../assets/decision.png)
 
-1. Select a file under **Places** and tap a line number. To select a range, choose **Extend selection** and tap the other line. A keyboard also supports **Shift+click**.
+1. Open **Changes** or select a file under **Places** and tap a line number. To select a range, choose **Extend selection** and tap the other line. A keyboard also supports **Shift+click**.
 2. Write concrete revision feedback—for example, *“Cap backoff at 30 seconds and cover attempt 64 overflow.”*—and choose **Keep note**. Saving a note keeps the decision open.
 3. Inspect each option's destination before clicking (here, **Adjust** routes to `revise` while **Approve** continues to `ship`).
 4. Review the confirmation sheet and confirm. If another actor resolves or updates the decision while you read, reload to inspect the live revision.
@@ -51,21 +61,21 @@ Signing pauses if the browser loses its connection. After you reconnect, review 
 
 Inbox offers **Resume private note** when you leave a draft on a passage. It restores the passage and selection in the same tab. Signing sends your answers. Any unsent notes stay private under **Private notes** in the closed decision. You can copy the text or discard each note.
 
-If you leave the start dialog to fix a prerequisite, choose **Recheck and continue** to check the same inputs again. In **Work**, confirm the run and revision before you stop or resume it. If the connection drops, wait for the run list to refresh. If another client changes the run, close the dialog and review the new state before you try again. A budget grant increases the chosen limit. Resume a stopped run separately.
+If you leave the start dialog to fix a prerequisite, choose **Recheck and continue** to check the same inputs again. In **Runs**, confirm the run and revision before you stop or resume it. If the connection drops, wait for the run list to refresh. If another client changes the run, close the dialog and review the new state before you try again. A budget grant increases the chosen limit. Resume a stopped run separately.
 
 ## Handle a failure during a review
 
 1. Choose **Review failures** when a different run needs help. The alert leaves your current editor open.
 2. Check the project, workflow, step, attempts and exit code. If details are missing, refresh them before you confirm.
 3. **Retry step** uses the same base. **Stop run** ends this attempt. To check a new commit, stop the run, commit the fix and choose **Prepare correction**.
-4. Review the inputs and start the correction. The original workspace, project and workflow stay fixed even when you open the run from another project. A correction gets a new work item. If the repository or workspace changes, start a separate run. When the correction finishes, choose **Verify receipt**. **Work → Work items → History** links the correction to its source and shows delivery checks by commit.
+4. Review the inputs and start the correction. The original workspace, project and workflow stay fixed even when you open the run from another project. A correction gets a new work item. If the repository or workspace changes, start a separate run. When the correction finishes, choose **Verify receipt**. **Runs → Work items → History** links the correction to its source and shows delivery checks by commit.
 5. Choose **Back to my work** to return to the open review and its text selection.
 
 [Practice with a missing file](../tutorial.md#recover-from-a-failed-command)
 
 ## Compare periods in Health
 
-Select a project and a period. Project metrics cover all accessible workspaces. Opening a project in the selected workspace keeps **Work** filtered to that workspace. Health compares runs that start in adjacent periods of equal length. Each boundary belongs to the later period. Open **Inspect** to check the current runs. The delivery rate and median duration use finished runs. Cost per run includes all starts. A change in pricing basis, limited history or missing permissions can leave a comparison unavailable.
+Select a project and a period. Project metrics cover all accessible workspaces. Opening a project in the selected workspace keeps **Runs** filtered to that workspace. Health compares runs that start in adjacent periods of equal length. Each boundary belongs to the later period. Open **Inspect** to check the current runs. The delivery rate and median duration use finished runs. Cost per run includes all starts. A change in pricing basis, limited history or missing permissions can leave a comparison unavailable.
 
 ## Failure and cap decisions
 
@@ -85,7 +95,7 @@ Each option's button carries the engine's label, such as **apply the new runner 
 - When the engine refuses your answer, such as an amount it cannot read or a runner the organization forbids, its words show under the field, your text stays in the field and the decision stays open.
 - After `rebind`, the page says what the engine applied, which is what your configuration gave when you signed: `applied runners.builder  claude / opus -> codex / gpt-5.3-codex`. After `grant`, it says what the engine granted: `granted node sort 7m 30s more of wall time`.
 
-To raise a stopped run's cap without a decision, choose **Grant cap…** on its row under **Work → Runs**. Pick any cap, and for a cap a node holds pick a node of the run or leave **the whole run**; the token budget is the run's alone, so it asks for no node. Type the amount in the cap's notation, such as `10m` or `20,000`. The engine's refusal shows under the field, and after a grant the page shows the engine's answer beside the run's short id, such as `granted node sort 10m more of wall time`, until you open the dialog again or leave the page.
+To raise a stopped run's cap without a decision, choose **Grant cap…** on its row under **Runs**. Pick any cap, and for a cap a node holds pick a node of the run or leave **the whole run**; the token budget is the run's alone, so it asks for no node. Type the amount in the cap's notation, such as `10m` or `20,000`. The engine's refusal shows under the field, and after a grant the page shows the engine's answer beside the run's short id, such as `granted node sort 10m more of wall time`, until you open the dialog again or leave the page.
 
 ## Edit a workflow in Studio
 
@@ -112,7 +122,7 @@ Choose **Studio** and open a workflow. Gray edges represent `after` ordering; ro
 | Inspect sources or review learning proposals | [Knowledge](knowledge-sources.md) or [Learning](learning.md) |
 | Edit project settings or apply migrations | [Settings](configure.md) or [Daemon](recovery.md) |
 | Inspect providers, gateway status, or installed packs | Command palette (`Cmd+K` / `Ctrl+K`) → **Providers** (shows gateway origin, access class, and policy state; unreachable gateways link directly from readiness checks) |
-| Follow queued PRs or multi-repo rollouts | **Work → Merge Queue** or **Work → Initiatives** |
+| Follow queued PRs or multi-repo rollouts | **Runs → Merge Queue** or **Runs → Initiatives** |
 
 ## Local loopback access and troubleshooting
 

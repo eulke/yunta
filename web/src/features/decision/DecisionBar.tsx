@@ -265,7 +265,7 @@ export function DecisionBar({
     <div
       ref={containerRef}
       tabIndex={-1}
-      className={`shrink-0 border-t border-border-default shadow-md focus:outline-none ${
+      className={`min-h-0 overflow-y-auto border-t border-border-default focus:outline-none ${
         confirmOpen ? "bg-surface-raised" : "bg-surface-base px-4 py-3 md:px-6"
       }`}
     >
@@ -293,7 +293,7 @@ export function DecisionBar({
             </div>
           ) : null}
 
-          <div className="flex flex-col gap-2 lg:flex-row lg:items-center lg:justify-between">
+          <div className="flex flex-col gap-3">
             <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-caption text-ink-muted tabular-nums min-w-0">
               <span className="whitespace-nowrap">
                 {reviewablePlaces.length - unopenedPlaces.length}/{reviewablePlaces.length} places
@@ -355,7 +355,7 @@ export function DecisionBar({
                     variant={isPrimary ? "primary" : "secondary"}
                     disabled={!canPreview}
                     onClick={() => openConfirmFor(entry)}
-                    className="h-auto py-1.5"
+                    className="h-auto min-h-10 py-1.5 flex-1 flex-wrap whitespace-normal [overflow-wrap:anywhere]"
                   >
                     <span className="font-mono text-caption opacity-75">{idx + 1}</span>
                     <span>
@@ -413,7 +413,7 @@ export function DecisionBar({
               }
             }
           }}
-          className="max-h-[70dvh] overflow-y-auto space-y-3 px-4 py-4 md:px-6 focus:outline-none"
+          className="max-lg:max-h-[70dvh] overflow-y-auto space-y-3 px-4 py-4 md:px-6 focus:outline-none"
         >
           <div className="flex flex-wrap items-start justify-between gap-2">
             <div>

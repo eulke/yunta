@@ -90,7 +90,7 @@ test.describe("Guided Onboarding & Maintenance Migrations", () => {
       await page.reload();
       await expect(page.getByRole("button", { name: "Workspaces, active Shop" })).toBeVisible();
       await expect(project).toHaveValue("frontend");
-      await page.getByRole("link", { name: "Work", exact: true }).click();
+      await page.getByRole("link", { name: "Runs", exact: true }).click();
       await page.getByRole("tab", { name: "Work items" }).click();
       await page.getByRole("button", { name: "New work item" }).click();
       const request = page.getByRole("dialog", { name: "New work item" });
@@ -109,6 +109,11 @@ test.describe("Guided Onboarding & Maintenance Migrations", () => {
       const review = page.getByRole("dialog", { name: "Start a run" });
       await expect(review.getByText("frontend", { exact: true })).toBeVisible();
       await expect(review.getByText("shop", { exact: true })).toBeVisible();
+      await expect(review.getByText(/Writable paths/)).toBeVisible();
+      const preview = review.getByRole("region", { name: "Workflow steps" });
+      await expect(preview.getByText("review", { exact: true })).toBeVisible();
+      await expect(preview.getByText("gate", { exact: true })).toBeVisible();
+      await review.getByRole("button", { name: "Check readiness" }).click();
       await expect(review.getByText(/Writable paths/)).toBeVisible();
       await review.getByRole("button", { name: "Start run" }).click();
       await expect(page).toHaveURL(/\/runs\/[0-9A-Z]+/, { timeout: 15_000 });
@@ -199,7 +204,10 @@ test.describe("Guided Onboarding & Maintenance Migrations", () => {
       expect(new URL(page.url()).searchParams.has("t")).toBe(false);
 
       await expect(page.getByRole("heading", { level: 1 })).toBeVisible({ timeout: 10_000 });
-      await page.getByRole("button", { name: "Start run" }).first().click();
+      await page.getByRole("button", { name: "Run on my computer" }).click();
+      await expect(page.getByText("yunta practice --dry-run", { exact: true })).toBeVisible();
+      await page.getByRole("button", { name: /My repository/ }).click();
+      await page.getByRole("button", { name: "Choose a workflow" }).click();
 
       const dialog = page.getByRole("dialog", { name: "Start a run" });
       await expect(dialog).toBeVisible();

@@ -3,7 +3,11 @@ import {
   AlertTriangle,
   Archive,
   ArrowUpRight,
+  CircleCheck,
+  CircleDot,
+  Diamond,
   MoreHorizontal,
+  PauseCircle,
   Play,
   RefreshCw,
   Search,
@@ -61,7 +65,7 @@ const LazyStartRunDialog = lazy(async () => {
 });
 
 export type WorkTab = "runs" | "items" | "queue" | "initiatives";
-export type RunStatusFilter = "active" | "waiting" | "stopped" | "all";
+export type RunStatusFilter = "active" | "waiting" | "running" | "stopped" | "finished" | "all";
 
 export interface WorkSearchParams {
   tab?: WorkTab;
@@ -82,7 +86,12 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
   const { initQuery, maintenanceReason, workspaceReady } = useMaintenanceState();
   const policyQuery = usePolicyStatus(workspaceReady);
   const providersQuery = useProviders(workspaceReady);
-  const runsQuery = useRuns(statusFilter === "all", workspaceReady, activeProject, activeWorkspace);
+  const runsQuery = useRuns(
+    statusFilter === "all" || statusFilter === "finished",
+    workspaceReady,
+    activeProject,
+    activeWorkspace,
+  );
   const mutations = useRunMutations();
   const connected = useOptionalRealtimeConnectionState() === "connected";
 
@@ -129,6 +138,11 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
   const filteredRuns = useMemo(() => {
     const q = queryText.trim().toLowerCase();
     return rawRuns.filter((run) => {
+      if (statusFilter === "active" && (run.status === "closed" || run.status === "finished"))
+        return false;
+      if (statusFilter === "running" && run.status !== "running") return false;
+      if (statusFilter === "finished" && run.status !== "finished" && run.status !== "closed")
+        return false;
       if (statusFilter === "waiting" && run.status !== "waiting") return false;
       if (statusFilter === "stopped" && run.status !== "stopped") return false;
       if (workflowFilter && run.workflow !== workflowFilter) return false;
@@ -211,10 +225,18 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
     <main className="mx-auto w-full max-w-5xl px-4 py-7 md:px-9 md:py-9">
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
-          <p className="text-caption font-medium uppercase tracking-wider text-ink-muted">
-            {activeWorkspace ?? "Projects"}
+          <h1 className="text-[1.625rem] font-semibold tracking-tight text-ink-primary">
+            {tab === "runs" ? "All runs" : tab === "items" ? "Work items" : "Delivery"}
+          </h1>
+          <p className="mt-1 text-label text-ink-muted [overflow-wrap:anywhere]">
+            {activeWorkspace ? `${activeWorkspace} / ` : ""}
+            {activeProject ? `${activeProject} · ` : ""}
+            {tab === "runs"
+              ? "Find a run, review a decision or check a receipt."
+              : tab === "items"
+                ? "Track requests and review what another team submitted."
+                : "Merge queue and work across repositories."}
           </p>
-          <h1 className="mt-1 text-title1 text-ink-primary">Work</h1>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -290,15 +312,17 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
             {/* Filter bar synced to URL */}
             <div className="flex flex-wrap items-center justify-between gap-3">
               <fieldset
-                className="m-0 border-0 p-0 flex flex-wrap items-center gap-1.5"
+                className="m-0 border-0 p-1 flex min-w-0 flex-wrap items-center gap-0.5 bg-surface-subtle rounded-md"
                 aria-label="Status filter"
               >
                 {(
                   [
+                    ["all", "All"],
                     ["active", "Active"],
                     ["waiting", "Waiting"],
+                    ["running", "Running"],
                     ["stopped", "Stopped"],
-                    ["all", "All"],
+                    ["finished", "Finished"],
                   ] as const
                 ).map(([val, label]) => (
                   <button
@@ -306,10 +330,10 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
                     type="button"
                     aria-pressed={statusFilter === val}
                     onClick={() => updateSearch({ status: val })}
-                    className={`rounded-full border px-3 py-1 text-caption font-medium transition-colors cursor-pointer ${
+                    className={`rounded-sm px-2.5 py-1.5 text-caption font-medium transition-colors cursor-pointer ${
                       statusFilter === val
-                        ? "border-ctrl-selected-border bg-ctrl-selected text-ink-primary"
-                        : "border-border-subtle bg-surface-base text-ink-muted hover:bg-ctrl-highlight hover:text-ink-primary"
+                        ? "shadow-sm bg-surface-base text-ink-primary"
+                        : "text-ink-muted hover:bg-ctrl-highlight hover:text-ink-primary"
                     }`}
                   >
                     {label}
@@ -408,7 +432,7 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
                           {RUN_GROUP_LABELS[groupKey]} ({items.length})
                         </h2>
                       </div>
-                      <ul className="divide-y divide-border-subtle border-y border-border-subtle">
+                      <ul className="divide-y divide-border-subtle rounded-lg border border-border-subtle">
                         {items.map((run) => (
                           <RunListRow
                             key={run.id}
@@ -841,6 +865,19 @@ function RunListRow({
     : undefined;
   const openDecision = offered ?? run.decisions.find((d) => d.open);
   const stopReasonText = formatStopReason(run.stop_reason);
+  const Icon = openDecision
+    ? Diamond
+    : run.status === "stopped"
+      ? PauseCircle
+      : run.status === "running"
+        ? CircleDot
+        : CircleCheck;
+  const node =
+    openDecision?.node ?? run.route.nodes.find((step) => step.status === "running")?.path;
+  const workItem = run.target?.work_item;
+  const location = [run.target?.workspace, run.target?.project_id ?? run.project]
+    .filter(Boolean)
+    .join(" / ");
 
   const renderMenuItems = (ItemComp: typeof DropdownMenu.Item | typeof ContextMenu.Item) => (
     <>
@@ -944,44 +981,60 @@ function RunListRow({
   return (
     <ContextMenu.Root>
       <ContextMenu.Trigger asChild>
-        <li className="px-4 py-3 hover:bg-ctrl-highlight/40 transition-colors">
+        <li className="px-4 py-3.5 hover:bg-ctrl-highlight/40 transition-colors [overflow-wrap:anywhere]">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="min-w-0 flex-1 space-y-1">
-              <div className="flex flex-wrap items-center gap-2">
-                <TonePill tone={runStatusTone(run.status)}>
-                  {run.status === "waiting" ? (offered ? "Needs you" : "Waiting") : run.status}
-                </TonePill>
-                <Link
-                  to="/runs/$runId"
-                  params={{ runId: run.id }}
-                  className="font-mono text-code font-medium text-ink-primary hover:text-tone-accent-fg hover:underline"
-                >
-                  {shortRunId(run.id)}
-                </Link>
-                <span className="text-label text-ink-body">{run.workflow}</span>
-                {run.outcome ? <TonePill tone="success">{run.outcome}</TonePill> : null}
+            <Icon
+              aria-hidden="true"
+              className={`hidden sm:block size-4 shrink-0 ${openDecision ? "text-tone-warning-fg" : run.status === "running" ? "text-tone-accent-fg" : "text-ink-muted"}`}
+            />
+            <div className="min-w-0 flex-1 basis-56 space-y-1">
+              <Link
+                to="/runs/$runId"
+                params={{ runId: run.id }}
+                className="block text-label font-semibold text-ink-primary hover:text-tone-accent-fg hover:underline"
+              >
+                {workItem ? (
+                  <span className="inline-block max-w-44 truncate align-bottom" title={workItem}>
+                    {workItem}
+                  </span>
+                ) : (
+                  shortRunId(run.id)
+                )}
+                {" · "}
+                {run.request?.trim() || run.workflow}
+              </Link>
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-caption text-ink-muted">
+                {location && <span>{location} ·</span>}
+                <span>{run.workflow}</span>
+                {node && <span>· {node}</span>}
+                {workItem && <span>· {shortRunId(run.id)}</span>}
+                {run.tasks.length > 0 && (
+                  <span>
+                    · {run.tasks.length} {run.tasks.length === 1 ? "task" : "tasks"}
+                  </span>
+                )}
+                {run.usage.weighted_tokens > 0 && (
+                  <span>· {formatTokens(run.usage.weighted_tokens)} tokens</span>
+                )}
               </div>
-
-              <RunTarget target={run.target} branch={run.branch} project={run.project} compact />
-              {run.request ? (
-                <p className="truncate text-body text-ink-body">{run.request}</p>
-              ) : null}
-
-              {run.tasks.length > 0 || run.usage.weighted_tokens > 0 || stopReasonText ? (
-                <div className="flex flex-wrap items-center gap-3 text-caption text-ink-muted tabular-nums">
-                  {run.tasks.length > 0 ? (
-                    <span>
-                      {run.tasks.length} {run.tasks.length === 1 ? "task" : "tasks"}
-                    </span>
-                  ) : null}
-                  {run.usage.weighted_tokens > 0 ? (
-                    <span>{formatTokens(run.usage.weighted_tokens)} tokens</span>
-                  ) : null}
-                  {stopReasonText ? (
-                    <span className="text-tone-danger-fg">{stopReasonText}</span>
-                  ) : null}
-                </div>
-              ) : null}
+              {stopReasonText && (
+                <p className="text-caption text-tone-danger-fg">{stopReasonText}</p>
+              )}
+              {(run.target || run.branch) && (
+                <details>
+                  <summary className="cursor-pointer text-caption text-ink-muted hover:text-tone-accent-fg">
+                    Repository and permissions
+                  </summary>
+                  <div className="mt-2">
+                    <RunTarget
+                      target={run.target}
+                      branch={run.branch}
+                      project={run.project}
+                      compact
+                    />
+                  </div>
+                </details>
+              )}
 
               {run.worker_recovery ? (
                 <div className="mt-1.5 flex items-center gap-2 rounded-sm border border-tone-warning-border bg-tone-warning-bg px-2.5 py-1 text-caption text-tone-warning-fg">
@@ -998,7 +1051,11 @@ function RunListRow({
               ) : null}
             </div>
 
-            <div className="flex items-center gap-2 shrink-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <TonePill tone={runStatusTone(run.status)}>
+                {run.status === "waiting" ? (offered ? "Needs you" : "Waiting") : run.status}
+              </TonePill>
+              {run.outcome && <TonePill tone="neutral">{run.outcome}</TonePill>}
               {openDecision ? (
                 <Link
                   to="/runs/$runId/decisions/$decisionId"

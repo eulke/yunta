@@ -133,6 +133,8 @@ const legacyInboxRoute = createRoute({
 const inboxRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/inbox",
+  validateSearch: (search): { guide?: string } =>
+    search.guide === "start" ? { guide: "start" } : {},
   component: InboxPage,
 });
 
@@ -183,6 +185,8 @@ const workRoute = createRoute({
     if (
       search.status === "active" ||
       search.status === "waiting" ||
+      search.status === "running" ||
+      search.status === "finished" ||
       search.status === "stopped" ||
       search.status === "all"
     ) {

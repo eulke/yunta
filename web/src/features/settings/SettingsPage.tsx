@@ -6,6 +6,8 @@ import {
   Eye,
   GitBranch,
   Lock,
+  Monitor,
+  Palette,
   RefreshCw,
   Save,
   Shield,
@@ -1252,7 +1254,7 @@ export function SettingsPage({ scope }: { scope: SettingsScope }) {
     setNotificationsEnabled,
   } = useTheme();
 
-  const { activeProject } = useActiveProject();
+  const { activeProject, activeWorkspace } = useActiveProject();
   const { initQuery, maintenanceReason, workspaceReady } = useMaintenanceState();
   const effectiveConfigQuery = useConfig(undefined, workspaceReady, activeProject);
   const policyQuery = usePolicyStatus(workspaceReady);
@@ -1292,45 +1294,58 @@ export function SettingsPage({ scope }: { scope: SettingsScope }) {
   return (
     <main className="mx-auto w-full max-w-5xl px-4 py-7 md:px-9 md:py-9 space-y-6">
       <div>
-        <p className="text-caption font-medium uppercase tracking-wider text-ink-muted">
-          Configuration
+        <h1 className="text-[1.625rem] font-semibold tracking-tight text-ink-primary">Settings</h1>
+        <p className="mt-1 text-label text-ink-muted">
+          Check your access, change how Yunta looks or edit configuration.
         </p>
-        <h1 className="mt-1 text-title1 text-ink-primary">Settings</h1>
       </div>
-
-      <div
-        role="tablist"
-        aria-label="Settings scope"
-        className="flex items-center gap-1 border-b border-border-subtle"
-      >
-        {(
-          [
-            ["person", "Person"],
-            ["project", "Project"],
-            ["organization", "Organization"],
-          ] as const
-        ).map(([key, label]) => (
-          <button
-            key={key}
-            role="tab"
-            type="button"
-            aria-selected={scope === key}
-            onClick={() => requestScopeSwitch(key)}
-            className={`border-b-2 px-3.5 py-2 text-label font-medium cursor-pointer ${
-              scope === key
-                ? "border-tone-accent-solid text-ink-primary"
-                : "border-transparent text-ink-muted hover:text-ink-primary"
-            }`}
-          >
-            {label}
-          </button>
-        ))}
-      </div>
-
-      {scope === "person" ? (
-        <div className="space-y-6">
-          <section className="space-y-4">
-            <h2 className="text-title3 text-ink-primary">Appearance & preferences</h2>
+      <div className="rounded-lg border border-border-subtle divide-y divide-border-subtle">
+        <details className="group">
+          <summary className="flex items-center gap-3 px-4 py-3 cursor-pointer text-ink-muted hover:bg-ctrl-highlight">
+            <Monitor className="size-4 shrink-0" />
+            <span className="min-w-0">
+              <strong className="block text-label font-semibold text-ink-primary">
+                Connection and access
+              </strong>
+              <span className="block mt-1 text-caption [overflow-wrap:anywhere]">
+                {[activeWorkspace, activeProject ?? "Default project", initQuery.data?.role]
+                  .filter(Boolean)
+                  .join(" · ")}
+              </span>
+            </span>
+            <ChevronRight className="size-4 ml-auto group-open:rotate-90" />
+          </summary>
+          <div className="space-y-2 px-5 pb-4 text-label [overflow-wrap:anywhere]">
+            <p>
+              {initQuery.data?.actor_id ? `Signed in as ${initQuery.data.actor_id}. ` : ""}
+              {canEditConfig
+                ? "You can edit configuration."
+                : "Configuration is read only for your role."}
+            </p>
+            <div className="flex flex-wrap gap-4">
+              <Link to="/daemon" className="text-tone-accent-fg hover:underline">
+                Check daemon
+              </Link>
+              <Link to="/workspace" className="text-tone-accent-fg hover:underline">
+                Workspace permissions
+              </Link>
+            </div>
+          </div>
+        </details>
+        <details className="group">
+          <summary className="flex items-center gap-3 px-4 py-3 cursor-pointer text-ink-muted hover:bg-ctrl-highlight">
+            <Palette className="size-4 shrink-0" />
+            <span>
+              <strong className="block text-label font-semibold text-ink-primary">
+                Appearance &amp; preferences
+              </strong>
+              <span className="block mt-1 text-caption capitalize">
+                {theme} · {density}
+              </span>
+            </span>
+            <ChevronRight className="size-4 ml-auto group-open:rotate-90" />
+          </summary>
+          <div className="px-5 pb-4 space-y-4">
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div>
                 <label htmlFor="settings-theme" className="block text-label text-ink-primary">
@@ -1383,8 +1398,42 @@ export function SettingsPage({ scope }: { scope: SettingsScope }) {
                 onCheckedChange={setNotificationsEnabled}
               />
             </div>
-          </section>
+          </div>
+        </details>
+      </div>
 
+      <h2 className="text-title3 text-ink-primary">Configuration</h2>
+      <div
+        role="tablist"
+        aria-label="Settings scope"
+        className="flex items-center gap-1 border-b border-border-subtle"
+      >
+        {(
+          [
+            ["person", "Person"],
+            ["project", "Project"],
+            ["organization", "Organization"],
+          ] as const
+        ).map(([key, label]) => (
+          <button
+            key={key}
+            role="tab"
+            type="button"
+            aria-selected={scope === key}
+            onClick={() => requestScopeSwitch(key)}
+            className={`border-b-2 px-3.5 py-2 text-label font-medium cursor-pointer ${
+              scope === key
+                ? "border-tone-accent-solid text-ink-primary"
+                : "border-transparent text-ink-muted hover:text-ink-primary"
+            }`}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+
+      {scope === "person" ? (
+        <div className="space-y-6">
           {maintenanceReason ? (
             <MaintenanceNotice reason={maintenanceReason} />
           ) : (

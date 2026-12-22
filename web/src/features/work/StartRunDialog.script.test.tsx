@@ -16,7 +16,7 @@
 // - On a control that takes no input, as every field does while a start is in flight, a step does
 //   what a person can: it clicks the control and presses the keys, and asserts nothing about them.
 // - A report answers the newest `run.preflight`, a late report the one sent before it; a refusal
-//   and a started run answer the newest `run.start`. `workflow.list` and `workflow.get` are
+//   and a started run answer the newest `run.start`. `workflow.list`, `workflow.graph` and `workflow.get` are
 //   answered from the script as they are sent.
 // - The `*_sent` steps read what the daemon receives: the parameters of the call. A `run.start`
 //   asks for the answer as soon as the run exists.
@@ -262,6 +262,18 @@ class Driver {
               node_count: 1,
             })),
           });
+        case "workflow.graph": {
+          const workflow = SCRIPT.workflows.find((candidate) => candidate.name === given.workflow);
+          if (!workflow || given.run_id !== null) {
+            this.unexpected.push(method);
+            return Promise.reject(new Error("Unknown workflow preview"));
+          }
+          return Promise.resolve({
+            workflow: workflow.name,
+            nodes: [{ id: `check-${workflow.name}`, kind: "command", standby: false }],
+            edges: [],
+          });
+        }
         case "workflow.get": {
           const workflow = SCRIPT.workflows.find((candidate) => candidate.name === given.name);
           return workflow
@@ -469,6 +481,8 @@ class Driver {
         const list = within(this.dialog()).getByRole("combobox", { name: "Workflow" });
         if (this.takesInput(list)) {
           await this.user.selectOptions(list, step.workflow);
+          const preview = await screen.findByRole("region", { name: "Workflow steps" });
+          await within(preview).findByText(`check-${step.workflow}`);
         } else {
           await this.user.click(list);
         }

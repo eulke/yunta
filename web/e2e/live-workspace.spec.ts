@@ -166,6 +166,15 @@ test.describe("Live Yunta Web Workspace", () => {
         .first()
         .evaluate((el) => Number.parseFloat(getComputedStyle(el).lineHeight));
       expect(pillLineHeight).toBeGreaterThanOrEqual(12);
+      await expect(page.getByLabel("Review sections")).toBeVisible();
+      const actions = page.getByRole("complementary", { name: "Decision", exact: true });
+      await expect(actions).toBeInViewport();
+      if ((page.viewportSize()?.width ?? 0) >= 1024) {
+        const reading = await page.locator('[data-decision-reading="true"]').boundingBox();
+        const panel = await actions.boundingBox();
+        expect(panel?.x).toBeGreaterThanOrEqual((reading?.x ?? 0) + (reading?.width ?? 0) - 1);
+        expect(panel?.height).toBeGreaterThan(300);
+      }
       await maybeShot(page, testInfo.project.name, "decision-desk");
 
       // Reload preserves authorized ?place=&lines= cleanly!
@@ -213,10 +222,19 @@ test.describe("Live Yunta Web Workspace", () => {
       () => document.documentElement.scrollWidth - window.innerWidth,
     );
     expect(overflowInbox).toBeLessThanOrEqual(1);
+    if (SEEDED_RUN_ID && SEEDED_DECISION_ID) {
+      const editor = page.getByRole("button", { name: /Workflow Studio/ });
+      await editor.click();
+      const picker = page.getByRole("menu", { name: /Workflow Studio/ });
+      const entries = picker.getByRole("menuitem");
+      await expect(entries.first()).toHaveAttribute("href", /\/editor\/.+place=/);
+      await page.keyboard.press("Escape");
+      await expect(editor).toBeFocused();
+    }
 
     // Work
     await page.goto(`${BASE_URL}/work`, { waitUntil: "networkidle" });
-    await expect(page.getByRole("heading", { name: "Work" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "All runs" })).toBeVisible();
     await expect(page.getByRole("tab", { name: "Merge Queue" })).toBeVisible();
     await expect(page.getByRole("tab", { name: "Initiatives" })).toBeVisible();
     await maybeShot(page, testInfo.project.name, "work");
@@ -224,6 +242,12 @@ test.describe("Live Yunta Web Workspace", () => {
       () => document.documentElement.scrollWidth - window.innerWidth,
     );
     expect(overflowWork).toBeLessThanOrEqual(1);
+    const filters = page.getByRole("group", { name: "Status filter" });
+    for (const name of ["Running", "Finished"]) {
+      await filters.getByRole("button", { name }).click();
+      await expect(filters.getByRole("button", { name })).toHaveAttribute("aria-pressed", "true");
+      expect(new URL(page.url()).searchParams.get("status")).toBe(name.toLowerCase());
+    }
 
     // Health (lazy ECharts + accessible table toggle + range filter)
     await page.goto(`${BASE_URL}/health?range=30d`, { waitUntil: "networkidle" });
@@ -273,6 +297,9 @@ test.describe("Live Yunta Web Workspace", () => {
 
     // Settings (3 scopes: Person theme switch, Project CAS YAML diff preview, Organization ceilings)
     await page.goto(`${BASE_URL}/settings/person`, { waitUntil: "networkidle" });
+    await page.getByText("Connection and access", { exact: true }).click();
+    await expect(page.getByRole("link", { name: "Workspace permissions" })).toBeVisible();
+    await page.getByText("Appearance & preferences", { exact: true }).click();
     await page.getByLabel("Theme", { exact: true }).selectOption("dark");
     await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
     if (testInfo.project.name === "chromium-desktop") {

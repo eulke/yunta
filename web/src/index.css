@@ -42,14 +42,16 @@
 }
 
 @layer base {
-  html,
+  html {
+    font-size: 100%;
+  }
   body {
     margin: 0;
     padding: 0;
     font-family: var(--s-font-sans);
     font-size: var(--s-text-body);
     line-height: var(--s-leading-body);
-    background-color: var(--s-surface-canvas);
+    background-color: var(--s-surface-base);
     color: var(--s-ink-body);
     -webkit-font-smoothing: antialiased;
     text-rendering: optimizeLegibility;

@@ -131,6 +131,16 @@ function ProjectKnowledge({
   const sources = sourcesQuery.data?.sources ?? [];
   const proposals = proposalsQuery.data?.proposals ?? [];
   const clusters = signalsQuery.data?.clusters ?? [];
+  const pending =
+    !learningDisabled && proposalsQuery.isSuccess
+      ? proposals
+          .filter(
+            (p) =>
+              p.status === "draft_pr_open" &&
+              sources.some((src) => src.source_id === p.target_source_id),
+          )
+          .sort((a, b) => b.created_at_ms - a.created_at_ms)[0]
+      : undefined;
 
   const switchTab = (tab: KnowledgeTab) => {
     void navigate({
@@ -164,10 +174,12 @@ function ProjectKnowledge({
     <main className="mx-auto w-full max-w-5xl px-4 py-7 md:px-9 md:py-9 space-y-5">
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
-          <p className="text-caption font-medium uppercase tracking-wider text-ink-muted">
-            Reference library
+          <h1 className="text-[1.625rem] font-semibold tracking-tight text-ink-primary">
+            Knowledge
+          </h1>
+          <p className="mt-1 text-label text-ink-muted [overflow-wrap:anywhere]">
+            Sources available to workflows in {activeProject || "this project"}.
           </p>
-          <h1 className="mt-1 text-title1 text-ink-primary">Knowledge</h1>
         </div>
 
         {!maintenanceReason && activeTab === "sources" && isAdmin ? (
@@ -257,63 +269,98 @@ function ProjectKnowledge({
             description="Mount local directories, Git mirrors, or remote search endpoints in your project configuration."
           />
         ) : (
-          <ul className="divide-y divide-border-subtle border-b border-border-subtle">
-            {sources.map((src) => (
-              <li
-                key={src.source_id}
-                className="flex flex-wrap items-start justify-between gap-4 py-4"
-              >
-                <div className="min-w-0 space-y-1.5">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <BookOpen className="h-4 w-4 text-ink-muted shrink-0" />
-                    <span className="text-title3 text-ink-primary">{src.source_id}</span>
-                    <TonePill tone="info">{src.kind}</TonePill>
-                    {src.mode ? <TonePill tone="neutral">{src.mode}</TonePill> : null}
-                    {src.required ? <TonePill tone="warning">required</TonePill> : null}
-                  </div>
-                  <p className="font-mono text-caption text-ink-muted break-all">{src.location}</p>
-                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-caption text-ink-muted">
-                    {src.git_ref ? (
-                      <span>
-                        ref: <span className="font-mono text-ink-body">{src.git_ref}</span>
-                      </span>
-                    ) : null}
-                    {src.pinned_sha ? (
-                      <span>
-                        pinned:{" "}
-                        <span className="font-mono text-ink-body">
-                          {src.pinned_sha.slice(0, 12)}
+          <div className="space-y-6">
+            <ul className="divide-y divide-border-subtle rounded-lg border border-border-subtle px-4 [overflow-wrap:anywhere]">
+              {sources.map((src) => (
+                <li
+                  key={src.source_id}
+                  className="flex flex-wrap items-start justify-between gap-4 py-4"
+                >
+                  <div className="min-w-0 space-y-1.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <BookOpen className="h-4 w-4 text-ink-muted shrink-0" />
+                      <span className="text-title3 text-ink-primary">{src.source_id}</span>
+                      <TonePill tone="info">{src.kind}</TonePill>
+                      {src.mode ? <TonePill tone="neutral">{src.mode}</TonePill> : null}
+                      {src.required ? <TonePill tone="warning">required</TonePill> : null}
+                    </div>
+                    <p className="font-mono text-caption text-ink-muted break-all">
+                      {src.location}
+                    </p>
+                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-caption text-ink-muted">
+                      {src.git_ref ? (
+                        <span>
+                          ref: <span className="font-mono text-ink-body">{src.git_ref}</span>
                         </span>
-                      </span>
-                    ) : (
-                      <span>status: ready</span>
+                      ) : null}
+                      {src.pinned_sha ? (
+                        <span>
+                          pinned:{" "}
+                          <span className="font-mono text-ink-body">
+                            {src.pinned_sha.slice(0, 12)}
+                          </span>
+                        </span>
+                      ) : (
+                        <span>status: ready</span>
+                      )}
+                      {src.allowed_projects && src.allowed_projects.length > 0 ? (
+                        <span>projects: {src.allowed_projects.join(", ")}</span>
+                      ) : null}
+                      {src.allowed_groups && src.allowed_groups.length > 0 ? (
+                        <span>groups: {src.allowed_groups.join(", ")}</span>
+                      ) : null}
+                      {typeof src.precedence === "number" ? (
+                        <span>precedence: {src.precedence}</span>
+                      ) : null}
+                    </div>
+                  </div>
+
+                  {isAdmin ? (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      disabled={mutations.sync.isPending}
+                      onClick={() => handleSync(src.source_id)}
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" />
+                      <span>Sync now</span>
+                    </Button>
+                  ) : null}
+                </li>
+              ))}
+            </ul>
+            {pending && (
+              <section className="space-y-3" aria-label="Learning proposal">
+                <h2 className="text-title3 text-ink-primary">Learning proposal</h2>
+                <div className="border-l-2 border-tone-accent-solid bg-tone-accent-bg/60 p-4 space-y-2 text-label [overflow-wrap:anywhere]">
+                  <h3 className="font-semibold text-ink-primary">{pending.title}</h3>
+                  <p>{pending.summary}</p>
+                  <p className="text-caption text-ink-muted">
+                    Draft PR · {pending.target_source_id} / {pending.target_path}
+                  </p>
+                  <div className="flex flex-wrap gap-4">
+                    {isSafeHttpUrl(pending.pr_url) && (
+                      <a
+                        href={pending.pr_url}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1 text-tone-accent-fg hover:underline"
+                      >
+                        Inspect draft <ExternalLink className="size-3.5" />
+                      </a>
                     )}
-                    {src.allowed_projects && src.allowed_projects.length > 0 ? (
-                      <span>projects: {src.allowed_projects.join(", ")}</span>
-                    ) : null}
-                    {src.allowed_groups && src.allowed_groups.length > 0 ? (
-                      <span>groups: {src.allowed_groups.join(", ")}</span>
-                    ) : null}
-                    {typeof src.precedence === "number" ? (
-                      <span>precedence: {src.precedence}</span>
-                    ) : null}
+                    <button
+                      type="button"
+                      onClick={() => switchTab("proposals")}
+                      className="text-tone-accent-fg cursor-pointer hover:underline"
+                    >
+                      Review proposals →
+                    </button>
                   </div>
                 </div>
-
-                {isAdmin ? (
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    disabled={mutations.sync.isPending}
-                    onClick={() => handleSync(src.source_id)}
-                  >
-                    <RefreshCw className="h-3.5 w-3.5" />
-                    <span>Sync now</span>
-                  </Button>
-                ) : null}
-              </li>
-            ))}
-          </ul>
+              </section>
+            )}
+          </div>
         )
       ) : activeTab === "search" ? (
         <div className="space-y-4">

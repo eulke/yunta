@@ -337,7 +337,7 @@ describe("AppShell maintenance gating and auth retry", () => {
     }
   });
 
-  it("renders global project switcher, includes /knowledge in mobile nav, and treats worker/bridge_relay/deployer as read-only", async () => {
+  it("renders global project switcher, includes workflows in mobile nav, and treats worker/bridge_relay/deployer as read-only", async () => {
     window.localStorage.removeItem("yunta.web.activeProject");
     vi.spyOn(yuntaClient, "initialize").mockResolvedValue({
       ...ADMIN_INIT,
@@ -360,7 +360,7 @@ describe("AppShell maintenance gating and auth retry", () => {
     });
 
     const mobileNav = screen.getByRole("navigation", { name: "Mobile navigation" });
-    expect(mobileNav.querySelector('a[href="/knowledge"]')).toBeTruthy();
+    expect(mobileNav.querySelector('a[href="/editor"]')).toBeTruthy();
 
     const switcher = await screen.findByLabelText("Active project");
     fireEvent.change(switcher, { target: { value: "payments-api" } });
@@ -405,11 +405,30 @@ describe("AppShell maintenance gating and auth retry", () => {
             workflow: "ship",
             status: "waiting",
             request: `Review ${workspace}`,
+            route: {
+              nodes: [
+                { path: "build", status: "done", in_walk: true },
+                { path: "release", status: "waiting", in_walk: true },
+              ],
+            },
             decisions: [
               { id: "gate", open: true, node: "release", kind: "gate", can_resolve: true },
             ],
             findings: [],
           })),
+        } as never;
+      if (method === "decision.get")
+        return {
+          id: "gate",
+          run: "shop",
+          node: "release",
+          open: true,
+          kind: "gate",
+          question: "Ready to release?",
+          diff_files: { "src/api.ts": [[4, "line"]] },
+          findings: [
+            { id: "f1", severity: "major", summary: "Missing retry test", settled: false },
+          ],
         } as never;
       if (method === "work.list")
         return {
@@ -455,14 +474,30 @@ describe("AppShell maintenance gating and auth retry", () => {
     expect(screen.queryByText("Someone else's task")).toBeNull();
     expect(screen.queryByText("Unrelated request")).toBeNull();
     expect(screen.getByText("2 cases need your attention")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Start run" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "New run" })).toBeTruthy();
+    expect(await screen.findByText("Ready to release?")).toBeTruthy();
+    expect(
+      screen.getByRole("list", { name: "Workflow progress" }).querySelector('[aria-current="step"]')
+        ?.textContent,
+    ).toContain("release");
+    expect(screen.getByRole("link", { name: /What changed/ }).getAttribute("href")).toMatch(
+      /place=file(%3A|:)src(%2F|\/)api.ts/i,
+    );
+    expect(screen.getByRole("link", { name: /Missing retry test/ }).getAttribute("href")).toContain(
+      "place=findings",
+    );
+    expect(screen.getByRole("link", { name: /Review changes/ }).getAttribute("href")).toContain(
+      "/runs/shop/decisions/gate",
+    );
     readOnly = true;
     await act(async () => {
       await queryClient.invalidateQueries();
     });
     expect(await screen.findByText("Waiting for an operator", { exact: false })).toBeTruthy();
     expect(screen.queryByText("Ship this change")).toBeNull();
-    expect(screen.queryByRole("button", { name: "Start run" })).toBeNull();
+    expect(screen.queryByRole("link", { name: /Review changes/ })).toBeNull();
+    expect(screen.getByRole("link", { name: "Inspect" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "New run" })).toBeNull();
     expect(screen.queryByText("Review other")).toBeNull();
   });
 
