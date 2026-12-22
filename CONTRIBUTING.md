@@ -7,7 +7,7 @@ Thank you for contributing to Yunta. This guide covers the local development set
 - Rust toolchain pinned by [rust-toolchain.toml](rust-toolchain.toml) (installed automatically by `rustup`).
 - Recommended local accelerators:
   - [`sccache`](https://github.com/mozilla/sccache) with `RUSTC_WRAPPER=sccache` so external dependencies stay cached across branches and worktrees.
-  - [`cargo-nextest`](https://nexte.st/) for fast parallel test execution.
+  - [`cargo-nextest`](https://nexte.st/) for fast parallel test execution. `cargo xtask ci` needs it, because CI runs every test through it.
   - [`cargo-deny`](https://embarkstudios.github.io/cargo-deny/) for local license and dependency checks.
   - [`cargo-sweep`](https://github.com/holmgr/cargo-sweep) for selective disk cleanup (`cargo sweep --time 3`) instead of blanket `cargo clean`.
 
@@ -84,7 +84,7 @@ Use the Chromium desktop captures for `studio`, `health` and `knowledge` under `
 
 ## CI and releases
 
-- **Pull requests:** `.github/workflows/ci.yml` runs on every pull request and every push to `main`. Each test step runs every test binary to its end (`--no-fail-fast`), so one failing binary hides no other, and a unit test of the job table refuses a step that would stop at the first. A test that fails once fails the run and is never retried.
+- **Pull requests:** `.github/workflows/ci.yml` runs on every pull request and every push to `main`. Each test step runs under the `ci` profile of `.config/nextest.toml` (`cargo nextest run --profile ci`): every test runs to its end, so one failure hides no other, and a test that hangs is ended after five minutes and fails by name instead of holding its job to the job's limit. A unit test of the job table refuses a test run that goes around the profile, in this workflow and in every other one. A test that fails once fails the run and is never retried.
 - **A job with no runner:** A job GitHub gives no runner waits fifteen minutes in the queue and is cancelled with no step run, which is no result. `.github/workflows/retry.yml` runs the failed jobs of such a CI or Release run again, up to eight attempts. A job that ran and failed is never run again.
 - **Nightly:** `.github/workflows/nightly.yml` checks the security advisories, runs the replay corpus and the workspace's tests on Linux, runs the canary, and fails when the version `main` carries is not the latest published release, naming both versions and the fix: run the Release workflow.
 - **Canary:** `.github/workflows/canary.yml` installs the newest Claude Code and Codex from their authors' own installers on Linux and macOS and launches each through the built `yunta`, with one turn (`yunta provider probe <id> --turn`) and the key the repository secret `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` gives. A provider without its secret is skipped, and the summary says so. It is no pull-request check: a pull request from a fork has no secrets, and a provider outage must not block a merge. Start it by hand with `gh workflow run canary.yml`. On your own machine, `cargo xtask canary --provider <id>` drives a live multi-turn session against the installed CLI, and `--bench <N>` measures session startup.

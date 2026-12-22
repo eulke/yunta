@@ -4,6 +4,11 @@
 //! generated directly from that table, and a unit test asserts that the committed
 //! workflow matches the generated text byte for byte so local CI and GitHub Actions
 //! stay identical.
+//!
+//! A step that runs tests names `cargo nextest run --profile ci`, and a job with such a step
+//! installs nextest before its own steps. Doctests, which nextest does not run, stay on
+//! `cargo test --doc --no-fail-fast`. A unit test holds this for every workflow file and gives
+//! the reason.
 
 use std::path::Path;
 use std::process::Command;
@@ -83,6 +88,13 @@ pub(crate) struct Job {
     pub(crate) steps: &'static [Step],
 }
 
+/// The action that installs a tool's own prebuilt binary and checks it against the digest the
+/// action records for that release.
+const INSTALL_ACTION: &str = "taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83";
+
+/// The nextest release a job installs when one of its steps runs `cargo nextest`.
+const NEXTEST: &str = "nextest@0.9.152";
+
 /// Single source of truth for all CI jobs (excluding the synthetic `ok` gate).
 pub(crate) const JOBS: &[Job] = &[
     Job {
@@ -107,7 +119,7 @@ pub(crate) const JOBS: &[Job] = &[
             },
             Step::Shell {
                 name: "opt-in k8s feature clippy and cluster tests",
-                run: "cargo clippy -p yunta-engine --features k8s --all-targets --locked -- -D warnings && cargo test -p yunta-engine --features k8s --lib cluster --locked",
+                run: "cargo clippy -p yunta-engine --features k8s --all-targets --locked -- -D warnings && cargo nextest run --profile ci -p yunta-engine --features k8s --lib cluster --locked",
                 env: &[],
                 portable: true,
             },
@@ -208,7 +220,13 @@ pub(crate) const JOBS: &[Job] = &[
             },
             Step::Shell {
                 name: "workspace unit, integration, and property tests",
-                run: "cargo test --workspace --locked --no-fail-fast",
+                run: "cargo nextest run --profile ci --workspace --locked",
+                env: &[],
+                portable: false,
+            },
+            Step::Shell {
+                name: "workspace doctests",
+                run: "cargo test --workspace --doc --locked --no-fail-fast",
                 env: &[],
                 portable: false,
             },
@@ -220,7 +238,7 @@ pub(crate) const JOBS: &[Job] = &[
             },
             Step::Shell {
                 name: "Live POSIX PTY TUI verification gate (release)",
-                run: "cargo test --release --locked -p yunta --test tui_pty_gate",
+                run: "cargo nextest run --profile ci --release --locked -p yunta --test tui_pty_gate",
                 // Keep release optimization and panic=abort while skipping duplicate fat-LTO
                 // links across the CLI binary and test harness inside the CI test job.
                 env: &[
@@ -238,7 +256,7 @@ pub(crate) const JOBS: &[Job] = &[
         extra_targets: "",
         steps: &[Step::CiContainer {
             name: "run SandboxContract and DriverContract inside unprivileged Linux container with bubblewrap",
-            run: "docker run --rm --security-opt seccomp=unconfined --security-opt apparmor=unconfined -v \"$PWD:/repo:ro\" -e CARGO_TARGET_DIR=/tmp/yunta-target -w /repo rust:1.100 bash -euo pipefail -c 'apt-get update -qq && apt-get install -y -qq bubblewrap python3 >/dev/null && useradd -m tester && mkdir -p /tmp/yunta-target /home/tester/.cargo && chown -R tester:tester /tmp/yunta-target /home/tester && su -s /bin/bash tester -c \"export PATH=/usr/local/cargo/bin:\\$PATH CARGO_TARGET_DIR=/tmp/yunta-target; cargo build --bin yunta --locked && cargo test -p yunta-sandbox --test sandbox_contract --locked && cargo test -p yunta-testkit --test driver_contract --locked\"'",
+            run: "docker run --rm --security-opt seccomp=unconfined --security-opt apparmor=unconfined -v \"$PWD:/repo:ro\" -v \"$(command -v cargo-nextest):/usr/local/cargo/bin/cargo-nextest:ro\" -e CARGO_TARGET_DIR=/tmp/yunta-target -w /repo rust:1.100 bash -euo pipefail -c 'apt-get update -qq && apt-get install -y -qq bubblewrap python3 >/dev/null && useradd -m tester && mkdir -p /tmp/yunta-target /home/tester/.cargo && chown -R tester:tester /tmp/yunta-target /home/tester && su -s /bin/bash tester -c \"export PATH=/usr/local/cargo/bin:\\$PATH CARGO_TARGET_DIR=/tmp/yunta-target; cargo build --bin yunta --locked && cargo nextest run --profile ci -p yunta-sandbox --test sandbox_contract --locked && cargo nextest run --profile ci -p yunta-testkit --test driver_contract --locked\"'",
         }],
     },
     Job {
@@ -255,7 +273,7 @@ pub(crate) const JOBS: &[Job] = &[
             },
             Step::CiContainer {
                 name: "run real PostgreSQL 16 and S3 multi-pod failover, LISTEN/NOTIFY, pg_dump, and worker contract tests",
-                run: "bash -euo pipefail -c '\ncleanup() {\n  docker rm -f yunta-ci-pg yunta-ci-s3 >/dev/null 2>&1 || true\n}\ntrap cleanup EXIT\ncleanup\ndocker run -d --name yunta-ci-pg --tmpfs /var/lib/postgresql/data:rw,size=256m -e POSTGRES_USER=yunta -e POSTGRES_PASSWORD=yuntapass -e POSTGRES_DB=yunta -p 127.0.0.1:15432:5432 postgres:16-alpine >/dev/null\ndocker run -d --name yunta-ci-s3 -e RUSTFS_ACCESS_KEY=minioadmin -e RUSTFS_SECRET_KEY=minioadmin -e RUSTFS_ADDRESS=:9000 -p 127.0.0.1:19000:9000 rustfs/rustfs:latest /data >/dev/null\nfor i in $(seq 1 60); do\n  if docker exec yunta-ci-pg pg_isready -U yunta -d yunta >/dev/null 2>&1; then break; fi\n  sleep 0.5\ndone\nfor i in $(seq 1 60); do\n  if curl -s -o /dev/null -w \"%{http_code}\" http://127.0.0.1:19000/ | grep -qE \"^[2345]\"; then break; fi\n  sleep 0.5\ndone\nexport YUNTA_REQUIRE_FACTORY_SERVICES=1\nexport YUNTA_TEST_POSTGRES_URL=\"postgres://yunta:yuntapass@127.0.0.1:15432/yunta\"\nexport YUNTA_TEST_S3_ENDPOINT=\"http://127.0.0.1:19000\"\nexport YUNTA_TEST_S3_BUCKET=\"yunta-test-blobs\"\nexport YUNTA_TEST_S3_ACCESS_KEY=\"minioadmin\"\nexport YUNTA_TEST_S3_SECRET_KEY=\"minioadmin\"\ncargo test -p yunta-store --test postgres_s3_contract --locked\ncargo test -p yunta-server --test factory_services_contract --locked\ncargo test -p yunta-server --test factory_platform_contract postgres_event_append_p95_under_15ms --locked\n'",
+                run: "bash -euo pipefail -c '\ncleanup() {\n  docker rm -f yunta-ci-pg yunta-ci-s3 >/dev/null 2>&1 || true\n}\ntrap cleanup EXIT\ncleanup\ndocker run -d --name yunta-ci-pg --tmpfs /var/lib/postgresql/data:rw,size=256m -e POSTGRES_USER=yunta -e POSTGRES_PASSWORD=yuntapass -e POSTGRES_DB=yunta -p 127.0.0.1:15432:5432 postgres:16-alpine >/dev/null\ndocker run -d --name yunta-ci-s3 -e RUSTFS_ACCESS_KEY=minioadmin -e RUSTFS_SECRET_KEY=minioadmin -e RUSTFS_ADDRESS=:9000 -p 127.0.0.1:19000:9000 rustfs/rustfs:latest /data >/dev/null\nfor i in $(seq 1 60); do\n  if docker exec yunta-ci-pg pg_isready -U yunta -d yunta >/dev/null 2>&1; then break; fi\n  sleep 0.5\ndone\nfor i in $(seq 1 60); do\n  if curl -s -o /dev/null -w \"%{http_code}\" http://127.0.0.1:19000/ | grep -qE \"^[2345]\"; then break; fi\n  sleep 0.5\ndone\nexport YUNTA_REQUIRE_FACTORY_SERVICES=1\nexport YUNTA_TEST_POSTGRES_URL=\"postgres://yunta:yuntapass@127.0.0.1:15432/yunta\"\nexport YUNTA_TEST_S3_ENDPOINT=\"http://127.0.0.1:19000\"\nexport YUNTA_TEST_S3_BUCKET=\"yunta-test-blobs\"\nexport YUNTA_TEST_S3_ACCESS_KEY=\"minioadmin\"\nexport YUNTA_TEST_S3_SECRET_KEY=\"minioadmin\"\ncargo nextest run --profile ci -p yunta-store --test postgres_s3_contract --locked\ncargo nextest run --profile ci -p yunta-server --test factory_services_contract --locked\ncargo nextest run --profile ci -p yunta-server --test factory_platform_contract postgres_event_append_p95_under_15ms --locked\n'",
             },
         ],
     },
@@ -276,7 +294,13 @@ pub(crate) const JOBS: &[Job] = &[
             },
             Step::Shell {
                 name: "workspace unit, integration, and property tests",
-                run: "cargo test --workspace --locked --no-fail-fast",
+                run: "cargo nextest run --profile ci --workspace --locked",
+                env: &[],
+                portable: false,
+            },
+            Step::Shell {
+                name: "workspace doctests",
+                run: "cargo test --workspace --doc --locked --no-fail-fast",
                 env: &[],
                 portable: false,
             },
@@ -288,7 +312,7 @@ pub(crate) const JOBS: &[Job] = &[
             },
             Step::Shell {
                 name: "Live POSIX PTY TUI verification gate (release)",
-                run: "cargo test --release --locked -p yunta --test tui_pty_gate",
+                run: "cargo nextest run --profile ci --release --locked -p yunta --test tui_pty_gate",
                 // Keep release optimization and panic=abort while skipping duplicate fat-LTO
                 // links across the CLI binary and test harness inside the CI test job.
                 env: &[
@@ -312,7 +336,7 @@ pub(crate) const JOBS: &[Job] = &[
             },
             Step::Shell {
                 name: "test yunta-domain-wasm bindings",
-                run: "cargo test -p yunta-domain-wasm --locked --no-fail-fast",
+                run: "cargo nextest run --profile ci -p yunta-domain-wasm --locked",
                 env: &[],
                 portable: true,
             },
@@ -359,7 +383,7 @@ pub(crate) const JOBS: &[Job] = &[
             },
             Step::Shell {
                 name: "test Windows client crates and HTTP transport",
-                run: "cargo test -p yunta-client --features https --locked --no-fail-fast && cargo test -p yunta-tui --locked --no-fail-fast && cargo test -p yunta --lib --locked",
+                run: "cargo nextest run --profile ci -p yunta-client --features https --locked && cargo nextest run --profile ci -p yunta-tui --locked && cargo nextest run --profile ci -p yunta --lib --locked && cargo test --doc -p yunta-client --features https --locked --no-fail-fast && cargo test --doc -p yunta-tui --locked --no-fail-fast",
                 env: &[],
                 portable: false,
             },
@@ -379,7 +403,7 @@ pub(crate) const JOBS: &[Job] = &[
             },
             Step::Shell {
                 name: "test and build yunta-desktop on macOS",
-                run: "cargo test --manifest-path crates/desktop/Cargo.toml --locked --no-fail-fast && cargo build --manifest-path crates/desktop/Cargo.toml --bin yunta-desktop --locked",
+                run: "cargo nextest run --manifest-path crates/desktop/Cargo.toml --config-file .config/nextest.toml --profile ci --locked && cargo test --manifest-path crates/desktop/Cargo.toml --doc --locked --no-fail-fast && cargo build --manifest-path crates/desktop/Cargo.toml --bin yunta-desktop --locked",
                 env: &[],
                 portable: false,
             },
@@ -409,7 +433,7 @@ pub(crate) const JOBS: &[Job] = &[
             },
             Step::Shell {
                 name: "clippy, test, and smoke-run yunta-desktop on Linux (Xvfb)",
-                run: "cargo clippy --manifest-path crates/desktop/Cargo.toml --all-targets --locked -- -D warnings && cargo test --manifest-path crates/desktop/Cargo.toml --locked --no-fail-fast && cargo build --manifest-path crates/desktop/Cargo.toml --bin yunta-desktop --locked && LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s '-screen 0 1280x820x24' dbus-run-session -- env YUNTA_DESKTOP_QUIT_AFTER_MS=2000 timeout --kill-after=5s 30s ./crates/desktop/target/debug/yunta-desktop",
+                run: "cargo clippy --manifest-path crates/desktop/Cargo.toml --all-targets --locked -- -D warnings && cargo nextest run --manifest-path crates/desktop/Cargo.toml --config-file .config/nextest.toml --profile ci --locked && cargo test --manifest-path crates/desktop/Cargo.toml --doc --locked --no-fail-fast && cargo build --manifest-path crates/desktop/Cargo.toml --bin yunta-desktop --locked && LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s '-screen 0 1280x820x24' dbus-run-session -- env YUNTA_DESKTOP_QUIT_AFTER_MS=2000 timeout --kill-after=5s 30s ./crates/desktop/target/debug/yunta-desktop",
                 env: &[],
                 portable: false,
             },
@@ -423,7 +447,7 @@ pub(crate) const JOBS: &[Job] = &[
         steps: &[
             Step::Shell {
                 name: "clippy, test, and build yunta-desktop on Windows",
-                run: "cargo clippy --manifest-path crates/desktop/Cargo.toml --all-targets --locked -- -D warnings && cargo test --manifest-path crates/desktop/Cargo.toml --locked --no-fail-fast && cargo build --manifest-path crates/desktop/Cargo.toml --bin yunta-desktop --locked",
+                run: "cargo clippy --manifest-path crates/desktop/Cargo.toml --all-targets --locked -- -D warnings && cargo nextest run --manifest-path crates/desktop/Cargo.toml --config-file .config/nextest.toml --profile ci --locked && cargo test --manifest-path crates/desktop/Cargo.toml --doc --locked --no-fail-fast && cargo build --manifest-path crates/desktop/Cargo.toml --bin yunta-desktop --locked",
                 env: &[],
                 portable: false,
             },
@@ -454,7 +478,7 @@ pub(crate) const JOBS: &[Job] = &[
             },
             Step::Shell {
                 name: "verify bundled packs, CLI surface, and Replay compatibility corpus",
-                run: "cargo xtask packs && cargo test -p yunta-engine --test replay_corpus --locked && cargo test -p yunta --test help_contract --locked",
+                run: "cargo xtask packs && cargo nextest run --profile ci -p yunta-engine --test replay_corpus --locked && cargo nextest run --profile ci -p yunta --test help_contract --locked",
                 env: &[],
                 portable: true,
             },
@@ -724,6 +748,24 @@ pub(crate) fn render_workflow() -> String {
             run: None,
         });
 
+        let runs_nextest = job.steps.iter().any(|step| match step {
+            Step::Shell { run, .. } | Step::CiContainer { run, .. } => {
+                run.contains("cargo nextest")
+            }
+            Step::Action { .. } => false,
+        });
+        if runs_nextest {
+            let mut install_with = IndexMap::new();
+            install_with.insert("tool", WithVal::Str(NEXTEST));
+            steps.push(WorkflowStep {
+                name: None,
+                uses: Some(INSTALL_ACTION),
+                with: install_with,
+                env: IndexMap::new(),
+                run: None,
+            });
+        }
+
         for step in job.steps {
             match step {
                 Step::Shell { name, run, env, .. } => {
@@ -847,30 +889,71 @@ mod tests {
         );
     }
 
-    /// `cargo test` over several test binaries stops at the first one that fails, so the run
-    /// shows the failures of that binary and hides every one behind it, unless it runs with
-    /// `--no-fail-fast`. A run restricted to one target (`--test`, `--lib`, `--bin`, `--bench`,
-    /// `--doc`) has nothing behind it.
+    /// `cargo test` sets no limit on a test, so a test that hangs holds its job to the job's own
+    /// limit and hides every test binary behind it. nextest's `ci` profile ends a hung test and
+    /// runs every other test to its end, so each test run of each workflow goes through that
+    /// profile, on the nextest release the job table names, which the job installs first.
+    /// nextest does not run doctests: they stay on `cargo test --doc`, with `--no-fail-fast` so
+    /// the failing doctests of one crate hide no other crate's.
+    ///
+    /// Reached by: `.github/workflows/**`, `.config/nextest.toml`
     #[test]
-    fn every_test_run_over_several_binaries_reports_each_failing_binary() {
-        for job in JOBS {
-            for step in job.steps {
-                let (Step::Shell { run, .. } | Step::CiContainer { run, .. }) = step else {
-                    continue;
-                };
-                for command in run.split("&&").flat_map(|part| part.split('\n')) {
-                    let Some((_, rest)) = command.split_once("cargo test") else {
-                        continue;
-                    };
-                    let args: Vec<&str> = rest.split_whitespace().collect();
-                    let one_target = args.iter().any(|arg| {
-                        matches!(*arg, "--test" | "--lib" | "--bin" | "--bench" | "--doc")
-                    });
-                    assert!(
-                        one_target || args.contains(&"--no-fail-fast"),
-                        "job `{}` runs `cargo test{rest}` over several test binaries: add `--no-fail-fast` so the run reports every failing binary",
-                        job.id
-                    );
+    fn every_workflow_runs_its_tests_under_the_profile_that_ends_a_hung_test() {
+        let root = workspace_root().unwrap();
+
+        let profiles: toml::Value =
+            toml::from_str(&std::fs::read_to_string(root.join(".config/nextest.toml")).unwrap())
+                .unwrap();
+        let ci = &profiles["profile"]["ci"];
+        assert!(
+            ci["slow-timeout"]
+                .get("terminate-after")
+                .and_then(toml::Value::as_integer)
+                .is_some_and(|periods| periods > 0),
+            "`[profile.ci]` of `.config/nextest.toml` ends no test: give `slow-timeout` a `terminate-after`"
+        );
+        assert_eq!(
+            ci.get("fail-fast").and_then(toml::Value::as_bool),
+            Some(false),
+            "`[profile.ci]` of `.config/nextest.toml` stops at the first failing test: set `fail-fast = false` so one run reports every failure"
+        );
+
+        let mut workflows: Vec<_> = std::fs::read_dir(root.join(".github/workflows"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "yml"))
+            .collect();
+        workflows.sort();
+        for path in workflows {
+            let file = path.file_name().unwrap().to_string_lossy().into_owned();
+            let workflow: serde_json::Value =
+                serde_saphyr::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            for (job, body) in workflow["jobs"].as_object().unwrap() {
+                let mut installs_nextest = false;
+                for step in body["steps"].as_array().into_iter().flatten() {
+                    installs_nextest |= step["uses"].as_str() == Some(INSTALL_ACTION)
+                        && step["with"]["tool"].as_str() == Some(NEXTEST);
+                    let run = step["run"].as_str().unwrap_or_default();
+                    for command in run.split("&&").flat_map(|part| part.split('\n')) {
+                        if let Some((_, rest)) = command.split_once("cargo test") {
+                            let args: Vec<&str> = rest.split_whitespace().collect();
+                            assert!(
+                                args.contains(&"--doc") && args.contains(&"--no-fail-fast"),
+                                "`{file}` job `{job}` runs `cargo test{rest}`: run tests with `cargo nextest run --profile ci`, which ends a test that hangs, and doctests with `cargo test --doc --no-fail-fast`"
+                            );
+                        }
+                        if let Some((_, rest)) = command.split_once("cargo nextest run") {
+                            let args: Vec<&str> = rest.split_whitespace().collect();
+                            assert!(
+                                args.windows(2).any(|pair| pair == ["--profile", "ci"]),
+                                "`{file}` job `{job}` runs `cargo nextest run{rest}` outside the profile that ends a test that hangs: add `--profile ci`"
+                            );
+                            assert!(
+                                installs_nextest,
+                                "`{file}` job `{job}` runs `cargo nextest` and no earlier step installs it: add `uses: {INSTALL_ACTION}` with `tool: {NEXTEST}`"
+                            );
+                        }
+                    }
                 }
             }
         }

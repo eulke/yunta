@@ -1,10 +1,17 @@
-# How CI runs the suite: `cargo nextest run --profile ci`.
+# How CI runs every test: `cargo nextest run --profile ci`. The default
+# profile, for a person at a terminal, is nextest's own.
 
 [profile.ci]
+# Every test runs, so one run reports everything a change broke.
 fail-fast = false
+# A test that fails once fails the run: a flaky test is fixed, not retried
+# until it passes.
 retries = 0
+# A failure's output prints when it happens and again at the end of the
+# run, where a long log is read first.
 failure-output = "immediate-final"
+# A test is reported slow after each minute and ended after five, so a test
+# that hangs fails by name instead of holding its job to the job's limit.
+# The slowest test binary runs all its tests in 39 seconds on the macOS
+# runner and 18 on the Linux one; five minutes leaves room above both.
 slow-timeout = { period = "60s", terminate-after = 5 }
-
-[profile.ci.junit]
-path = "junit.xml"

@@ -30,6 +30,9 @@ jobs:
         build-warnings: ""
         rustflags: ""
         cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+    - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83
+      with:
+        tool: nextest@0.9.152
     - name: fmt
       run: cargo fmt --all -- --check
     - name: clippy
@@ -37,7 +40,8 @@ jobs:
     - name: opt-in k8s feature clippy and cluster tests
       run: >-
         cargo clippy -p yunta-engine --features k8s --all-targets --locked -- -D
-        warnings && cargo test -p yunta-engine --features k8s --lib cluster --locked
+        warnings && cargo nextest run --profile ci -p yunta-engine --features k8s --lib cluster
+        --locked
     - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa
       with:
         command: check bans licenses sources
@@ -94,6 +98,9 @@ jobs:
         build-warnings: ""
         rustflags: ""
         cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+    - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83
+      with:
+        tool: nextest@0.9.152
     - name: install bubblewrap for Linux confinement tests
       run: >-
         sudo apt-get update && sudo apt-get install -y bubblewrap && (sudo sysctl -w
@@ -101,14 +108,16 @@ jobs:
     - name: build yunta helper binary
       run: cargo build --bin yunta --locked
     - name: workspace unit, integration, and property tests
-      run: cargo test --workspace --locked --no-fail-fast
+      run: cargo nextest run --profile ci --workspace --locked
+    - name: workspace doctests
+      run: cargo test --workspace --doc --locked --no-fail-fast
     - name: TUI 200-row frame render latency budget
       run: cargo bench -p yunta-tui --bench render_frame --locked
     - name: Live POSIX PTY TUI verification gate (release)
       env:
         CARGO_PROFILE_RELEASE_LTO: "off"
         CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
-      run: cargo test --release --locked -p yunta --test tui_pty_gate
+      run: cargo nextest run --profile ci --release --locked -p yunta --test tui_pty_gate
   test-linux-container:
     runs-on: ubuntu-26.04
     timeout-minutes: 15
@@ -122,19 +131,23 @@ jobs:
         build-warnings: ""
         rustflags: ""
         cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+    - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83
+      with:
+        tool: nextest@0.9.152
     - name: >-
         run SandboxContract and DriverContract inside unprivileged Linux container with
         bubblewrap
       run: >-
         docker run --rm --security-opt seccomp=unconfined --security-opt
-        apparmor=unconfined -v "$PWD:/repo:ro" -e CARGO_TARGET_DIR=/tmp/yunta-target -w /repo
-        rust:1.100 bash -euo pipefail -c 'apt-get update -qq && apt-get install -y -qq bubblewrap
-        python3 >/dev/null && useradd -m tester && mkdir -p /tmp/yunta-target
-        /home/tester/.cargo && chown -R tester:tester /tmp/yunta-target /home/tester && su -s
-        /bin/bash tester -c "export PATH=/usr/local/cargo/bin:\$PATH
-        CARGO_TARGET_DIR=/tmp/yunta-target; cargo build --bin yunta --locked && cargo test -p yunta-sandbox --test
-        sandbox_contract --locked && cargo test -p yunta-testkit --test driver_contract
-        --locked"'
+        apparmor=unconfined -v "$PWD:/repo:ro" -v "$(command -v
+        cargo-nextest):/usr/local/cargo/bin/cargo-nextest:ro" -e CARGO_TARGET_DIR=/tmp/yunta-target -w /repo rust:1.100 bash
+        -euo pipefail -c 'apt-get update -qq && apt-get install -y -qq bubblewrap python3
+        >/dev/null && useradd -m tester && mkdir -p /tmp/yunta-target /home/tester/.cargo
+        && chown -R tester:tester /tmp/yunta-target /home/tester && su -s /bin/bash tester
+        -c "export PATH=/usr/local/cargo/bin:\$PATH CARGO_TARGET_DIR=/tmp/yunta-target;
+        cargo build --bin yunta --locked && cargo nextest run --profile ci -p
+        yunta-sandbox --test sandbox_contract --locked && cargo nextest run --profile ci -p
+        yunta-testkit --test driver_contract --locked"'
   test-factory-services:
     runs-on: ubuntu-26.04
     timeout-minutes: 20
@@ -148,6 +161,9 @@ jobs:
         build-warnings: ""
         rustflags: ""
         cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+    - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83
+      with:
+        tool: nextest@0.9.152
     - name: install PostgreSQL client tools for pg_dump verification
       run: >-
         sudo apt-get update && sudo apt-get install -y --no-install-recommends
@@ -178,9 +194,9 @@ jobs:
         export YUNTA_TEST_S3_BUCKET="yunta-test-blobs"
         export YUNTA_TEST_S3_ACCESS_KEY="minioadmin"
         export YUNTA_TEST_S3_SECRET_KEY="minioadmin"
-        cargo test -p yunta-store --test postgres_s3_contract --locked
-        cargo test -p yunta-server --test factory_services_contract --locked
-        cargo test -p yunta-server --test factory_platform_contract postgres_event_append_p95_under_15ms --locked
+        cargo nextest run --profile ci -p yunta-store --test postgres_s3_contract --locked
+        cargo nextest run --profile ci -p yunta-server --test factory_services_contract --locked
+        cargo nextest run --profile ci -p yunta-server --test factory_platform_contract postgres_event_append_p95_under_15ms --locked
         '
   test-macos:
     runs-on: macos-latest
@@ -195,17 +211,22 @@ jobs:
         build-warnings: ""
         rustflags: ""
         cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+    - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83
+      with:
+        tool: nextest@0.9.152
     - name: build yunta helper binary
       run: cargo build --bin yunta --locked
     - name: workspace unit, integration, and property tests
-      run: cargo test --workspace --locked --no-fail-fast
+      run: cargo nextest run --profile ci --workspace --locked
+    - name: workspace doctests
+      run: cargo test --workspace --doc --locked --no-fail-fast
     - name: TUI 200-row frame render latency budget
       run: cargo bench -p yunta-tui --bench render_frame --locked
     - name: Live POSIX PTY TUI verification gate (release)
       env:
         CARGO_PROFILE_RELEASE_LTO: "off"
         CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
-      run: cargo test --release --locked -p yunta --test tui_pty_gate
+      run: cargo nextest run --profile ci --release --locked -p yunta --test tui_pty_gate
   web:
     runs-on: ubuntu-26.04
     timeout-minutes: 20
@@ -220,11 +241,14 @@ jobs:
         build-warnings: ""
         rustflags: ""
         cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+    - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83
+      with:
+        tool: nextest@0.9.152
     - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
       with:
         node-version: "24"
     - name: test yunta-domain-wasm bindings
-      run: cargo test -p yunta-domain-wasm --locked --no-fail-fast
+      run: cargo nextest run --profile ci -p yunta-domain-wasm --locked
     - name: build domain-wasm and web SPA enforcing gzip budgets
       run: cargo xtask web
     - name: install Chromium and run live Playwright E2E against yunta daemon
@@ -251,12 +275,17 @@ jobs:
         build-warnings: ""
         rustflags: ""
         cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+    - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83
+      with:
+        tool: nextest@0.9.152
     - name: build Windows yunta client binary (CLI, MCP, TUI)
       run: cargo build --bin yunta --locked
     - name: test Windows client crates and HTTP transport
       run: >-
-        cargo test -p yunta-client --features https --locked --no-fail-fast && cargo
-        test -p yunta-tui --locked --no-fail-fast && cargo test -p yunta --lib --locked
+        cargo nextest run --profile ci -p yunta-client --features https --locked &&
+        cargo nextest run --profile ci -p yunta-tui --locked && cargo nextest run --profile
+        ci -p yunta --lib --locked && cargo test --doc -p yunta-client --features https
+        --locked --no-fail-fast && cargo test --doc -p yunta-tui --locked --no-fail-fast
   desktop-macos:
     runs-on: macos-latest
     timeout-minutes: 30
@@ -270,15 +299,19 @@ jobs:
         build-warnings: ""
         rustflags: ""
         cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+    - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83
+      with:
+        tool: nextest@0.9.152
     - name: clippy yunta-desktop on macOS
       run: >-
         cargo clippy --manifest-path crates/desktop/Cargo.toml --all-targets --locked
         -- -D warnings
     - name: test and build yunta-desktop on macOS
       run: >-
-        cargo test --manifest-path crates/desktop/Cargo.toml --locked --no-fail-fast &&
-        cargo build --manifest-path crates/desktop/Cargo.toml --bin yunta-desktop
-        --locked
+        cargo nextest run --manifest-path crates/desktop/Cargo.toml --config-file
+        .config/nextest.toml --profile ci --locked && cargo test --manifest-path
+        crates/desktop/Cargo.toml --doc --locked --no-fail-fast && cargo build --manifest-path
+        crates/desktop/Cargo.toml --bin yunta-desktop --locked
   desktop-linux:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -292,6 +325,9 @@ jobs:
         build-warnings: ""
         rustflags: ""
         cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+    - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83
+      with:
+        tool: nextest@0.9.152
     - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa
       with:
         manifest-path: crates/desktop/Cargo.toml
@@ -305,11 +341,13 @@ jobs:
     - name: clippy, test, and smoke-run yunta-desktop on Linux (Xvfb)
       run: >-
         cargo clippy --manifest-path crates/desktop/Cargo.toml --all-targets --locked
-        -- -D warnings && cargo test --manifest-path crates/desktop/Cargo.toml --locked
-        --no-fail-fast && cargo build --manifest-path crates/desktop/Cargo.toml --bin
-        yunta-desktop --locked && LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s '-screen 0
-        1280x820x24' dbus-run-session -- env YUNTA_DESKTOP_QUIT_AFTER_MS=2000 timeout
-        --kill-after=5s 30s ./crates/desktop/target/debug/yunta-desktop
+        -- -D warnings && cargo nextest run --manifest-path crates/desktop/Cargo.toml
+        --config-file .config/nextest.toml --profile ci --locked && cargo test
+        --manifest-path crates/desktop/Cargo.toml --doc --locked --no-fail-fast && cargo build
+        --manifest-path crates/desktop/Cargo.toml --bin yunta-desktop --locked &&
+        LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s '-screen 0 1280x820x24' dbus-run-session -- env
+        YUNTA_DESKTOP_QUIT_AFTER_MS=2000 timeout --kill-after=5s 30s
+        ./crates/desktop/target/debug/yunta-desktop
   desktop-windows:
     runs-on: windows-latest
     timeout-minutes: 30
@@ -323,12 +361,16 @@ jobs:
         build-warnings: ""
         rustflags: ""
         cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+    - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83
+      with:
+        tool: nextest@0.9.152
     - name: clippy, test, and build yunta-desktop on Windows
       run: >-
         cargo clippy --manifest-path crates/desktop/Cargo.toml --all-targets --locked
-        -- -D warnings && cargo test --manifest-path crates/desktop/Cargo.toml --locked
-        --no-fail-fast && cargo build --manifest-path crates/desktop/Cargo.toml --bin
-        yunta-desktop --locked
+        -- -D warnings && cargo nextest run --manifest-path crates/desktop/Cargo.toml
+        --config-file .config/nextest.toml --profile ci --locked && cargo test
+        --manifest-path crates/desktop/Cargo.toml --doc --locked --no-fail-fast && cargo build
+        --manifest-path crates/desktop/Cargo.toml --bin yunta-desktop --locked
   package:
     runs-on: ubuntu-26.04
     timeout-minutes: 25
@@ -343,6 +385,9 @@ jobs:
         build-warnings: ""
         rustflags: ""
         cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+    - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83
+      with:
+        tool: nextest@0.9.152
     - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
       with:
         node-version: "24"
@@ -358,8 +403,9 @@ jobs:
         ./target/release/yunta-worker --version
     - name: verify bundled packs, CLI surface, and Replay compatibility corpus
       run: >-
-        cargo xtask packs && cargo test -p yunta-engine --test replay_corpus --locked
-        && cargo test -p yunta --test help_contract --locked
+        cargo xtask packs && cargo nextest run --profile ci -p yunta-engine --test
+        replay_corpus --locked && cargo nextest run --profile ci -p yunta --test
+        help_contract --locked
   ok:
     if: always()
     needs:
