@@ -88,7 +88,7 @@ pub(crate) const JOBS: &[Job] = &[
     Job {
         id: "lint",
         os: Os::Linux,
-        timeout_minutes: 12,
+        timeout_minutes: 15,
         extra_targets: "wasm32-unknown-unknown",
         steps: &[
             Step::Shell {
