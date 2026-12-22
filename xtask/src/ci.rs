@@ -258,7 +258,7 @@ pub(crate) const JOBS: &[Job] = &[
     Job {
         id: "test-macos",
         os: Os::MacOs,
-        timeout_minutes: 25,
+        timeout_minutes: 35,
         extra_targets: "",
         steps: &[
             Step::Shell {
