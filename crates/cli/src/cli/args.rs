@@ -3,6 +3,7 @@
 use clap::ValueEnum;
 use clap_complete::Shell;
 use surco_cli::ColorWhen;
+use yunta_domain::event::CapKind;
 
 /// Color output preference for `--color`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
@@ -105,25 +106,41 @@ pub enum AskArg {
     Always,
 }
 
-/// Cap kind accepted by `yunta grant` and `yunta resume --grant`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
-pub enum CapArg {
-    #[default]
-    Tokens,
-    Visits,
-    #[value(name = "wall_time", alias = "wall-time")]
-    WallTime,
-}
+/// Reads `--cap` of `yunta grant` and `yunta resume --grant` through `CapKind`'s own reader, so
+/// every spelling it takes (`wall-time` for `wall_time`) holds here as on every other surface,
+/// while help and completions list the canonical names. Not clap's `PossibleValuesParser`: it
+/// refuses any spelling but the listed names.
+#[derive(Debug, Clone, Copy)]
+pub struct CapParser;
 
-impl CapArg {
-    /// Canonical wire cap name matching `RunGrantParams.cap`.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Tokens => "tokens",
-            Self::Visits => "visits",
-            Self::WallTime => "wall_time",
-        }
+impl clap::builder::TypedValueParser for CapParser {
+    type Value = CapKind;
+
+    fn parse_ref(
+        &self,
+        cmd: &clap::Command,
+        arg: Option<&clap::Arg>,
+        value: &std::ffi::OsStr,
+    ) -> Result<CapKind, clap::Error> {
+        let raw = value.to_string_lossy();
+        raw.parse::<CapKind>().map_err(|message| {
+            let arg = arg.map_or_else(|| "--cap".to_string(), ToString::to_string);
+            clap::Error::raw(
+                clap::error::ErrorKind::InvalidValue,
+                format!("invalid value '{raw}' for '{arg}': {message}\n"),
+            )
+            .with_cmd(cmd)
+        })
+    }
+
+    fn possible_values(
+        &self,
+    ) -> Option<Box<dyn Iterator<Item = clap::builder::PossibleValue> + '_>> {
+        Some(Box::new(
+            CapKind::ALL
+                .into_iter()
+                .map(|cap| clap::builder::PossibleValue::new(cap.as_str())),
+        ))
     }
 }
 

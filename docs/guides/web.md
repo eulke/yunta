@@ -9,9 +9,21 @@ yunta open <run-id>
 
 ## Navigate the workspace
 
-- **Today:** Lists every open decision waiting on a human. Choose **Start run** to check workflow readiness (config, providers, and defaults) and fill declared inputs—required inputs appear directly while optional inputs stay grouped under **Workflow inputs**, with drafts isolated per project and workflow.
+- **Today:** Lists every open decision waiting on a human. Choose **Start run** to [start a run](#start-a-run) from a form.
 - **Project switcher:** On multi-repository daemons, use the header selector to scope runs, workflows, settings, packs, merge queue, knowledge, and Health metrics to one project.
 - **Work → Runs:** Inspect active and past runs, follow live voice output, send steering messages, verify receipts, and read the event trail behind any decision.
+
+## Start a run
+
+Choose **Start run** and pick a workflow. The form holds the request and a text for each input you set to something other than its default. Leaving a field trims its text, and a text left empty or equal to the default holds nothing: the field shows the default again and the workflow applies it. Leaving a field whose text changed, or picking a choice, runs the readiness check again with what the form holds; typing alone does not.
+
+- The status reads `Status: ready for inputs` when nothing blocks filling the form in, `Status: blocked` when something stops the run, and `Checking workflow readiness…` while the check runs. The readiness check leaves required inputs to the start: a required input left empty makes the daemon refuse the start, and the form names the field.
+- Inputs that need a value are marked required and come first; the rest stay grouped under **Workflow inputs**. A missing or invalid input shows under its field in the engine's words, such as ``input `count` expects an integer``. Other blockers show under **Resolve preflight blockers before starting this run** with their fix, and with an action where one helps, such as **Open Providers**, **Open Workflow Studio**, or **Initialize project config**.
+- **Start run** is offered only when the last report found nothing to fix in what the form holds. Otherwise it stays in the Tab order, marked unavailable, and the line beside it says why; a screen reader announces that line each time it changes. When the daemon refuses a start, its report replaces the form's and focus moves to the first field it names, or stays on **Start run** when it names none.
+- While a start is in flight the form holds still until the daemon answers: its fields, choices, workflow and **Pause at every human gate** take nothing, it sends no check, and it stays open. A start form opened from another page meanwhile holds still the same way. The daemon answers once the run exists or the start is refused, not when the run ends: a started run opens its page while it runs, and the page follows it.
+- A `bool` input shows `true` and `false` side by side. With a default, that one starts chosen; with none, neither is, and one click answers either.
+- What you set stays while the app runs, apart for each project: closing the form, with **Escape** too, or switching workflow and back shows it again, a field you were still typing in included. The request is one text across workflows, and each workflow keeps its own inputs. A started run clears the request and the inputs of the workflow it started.
+- A launch the organization's policy refuses shows the policy's fix and offers no provider check.
 
 ## Review changes in Decision Desk
 
@@ -25,6 +37,26 @@ Decision Desk places changed files and proof artifacts under **Places** on the l
 4. Review the confirmation sheet and confirm. If another actor resolves or updates the decision while you read, reload to inspect the live revision.
 
 Use **Copy link** to share a deep link preserving `?place=` and `?lines=` (recipients still authenticate with their own permissions).
+
+## Failure and cap decisions
+
+A failure or cap decision reads in the engine's words, the same as `yunta decide <run-id>` prints them. **The change** shows the question and, when your configuration changed since the run started, what changed:
+
+```text
+builder failed: the provider account's quota is exhausted
+
+Your .yunta/config.yaml changed since this run started:
+  runners.builder  claude / opus -> codex / gpt-5.3-codex
+```
+
+Each option's button carries the engine's label, such as **apply the new runner from here…**, and the confirmation and its **Sign** button say the same words. Once the decision is resolved, the page names the option it recorded by the same label. An option the decision withholds shows why beside its label.
+
+- The page reads an open decision again when the browser window regains focus. Edit your configuration in another window, come back, and the change shows without a reload. Choosing an option the decision withholds, such as `rebind` before anything changed, reads the decision again; if the fresh decision offers it, the confirmation opens. If a fresh read shows a different configuration change, or changes the option you are confirming, the confirmation closes and you choose again from what the page now shows. A note you typed stays.
+- A cap decision's `grant` opens with the proposed amount in its field, such as `7m 30s` under **grant this node 7m 30s more**. Sign to grant it, or replace it with another amount in the same notation as `yunta grant` takes. An empty field grants the proposal. The amount belongs to the grant's confirmation: choose **Back** and open **Stop**, and its note field holds only what you wrote there.
+- When the engine refuses your answer, such as an amount it cannot read or a runner the organization forbids, its words show under the field, your text stays in the field and the decision stays open.
+- After `rebind`, the page says what the engine applied, which is what your configuration gave when you signed: `applied runners.builder  claude / opus -> codex / gpt-5.3-codex`. After `grant`, it says what the engine granted: `granted node sort 7m 30s more of wall time`.
+
+To raise a stopped run's cap without a decision, choose **Grant cap…** on its row under **Work → Runs**. Pick any cap, and for a cap a node holds pick a node of the run or leave **the whole run**; the token budget is the run's alone, so it asks for no node. Type the amount in the cap's notation, such as `10m` or `20,000`. The engine's refusal shows under the field, and after a grant the page shows the engine's answer beside the run's short id, such as `granted node sort 10m more of wall time`, until you open the dialog again or leave the page.
 
 ## Edit a workflow in Studio
 

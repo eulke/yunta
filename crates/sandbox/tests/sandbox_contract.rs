@@ -22,13 +22,15 @@ mod unix_contract {
     use tempfile::TempDir;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::{TcpListener, TcpStream, UnixListener};
+    use yunta_domain::launch::SandboxBackend;
+    use yunta_sandbox::ca_bundle::{CaBundle, CaBundleSite};
     use yunta_sandbox::confinement::{
-        wrap_command, CacheTemplates, Confinement, Network, ProxyEndpoint, ResourceLimits,
-        SandboxError,
+        wrap_command, CacheTemplates, Confinement, Network, ProxyEndpoint, ReplaceableFile,
+        ResourceLimits, SandboxError,
     };
     use yunta_sandbox::env::{build_session_env, write_session_git_config, SessionEnvSpec};
     use yunta_sandbox::probe::probe_sandbox;
-    use yunta_sandbox::process::{sample_marked_processes, ConfinedChild};
+    use yunta_sandbox::process::{sample_marked_processes, ConfinedChild, ProcessMark};
     use yunta_sandbox::proxy::{EgressProxy, ProxyConfig};
 
     fn base_confinement(
@@ -39,7 +41,7 @@ mod unix_contract {
         readable: Vec<PathBuf>,
         network: Network,
         sockets: Vec<PathBuf>,
-        session_mark: &str,
+        launch: &str,
         session_dir: &Path,
     ) -> Confinement {
         let gitconfig = write_session_git_config(session_dir).unwrap();
@@ -50,7 +52,7 @@ mod unix_contract {
             path_var: "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin",
             user: "yunta-test",
             shell: "/bin/sh",
-            session_mark,
+            process_mark: &ProcessMark::new(tree, launch),
             step_id: Some("sandbox-contract"),
             pass_vars: &BTreeMap::new(),
             provider_env: &BTreeMap::new(),
@@ -75,6 +77,7 @@ mod unix_contract {
             denied_loopback_ports: Vec::new(),
             pinned_loopback: Vec::new(),
             readonly_file_overlays: Vec::new(),
+            replaceable: Vec::new(),
             session_dir: Some(session_dir.to_path_buf()),
             cache_templates: None,
             marker_dir: None,
@@ -83,10 +86,11 @@ mod unix_contract {
         }
     }
 
-    async fn run_sh(conf: &Confinement, script: &str, mark: &str) -> (bool, String, String) {
+    async fn run_sh(conf: &Confinement, script: &str, launch: &str) -> (bool, String, String) {
         let wrapped = wrap_command(conf, Path::new("/bin/sh"), &["-c".into(), script.into()])
             .expect("wrap_command must succeed");
-        let mut child = ConfinedChild::spawn(wrapped, mark.to_string()).expect("spawn");
+        let mut child =
+            ConfinedChild::spawn(wrapped, ProcessMark::new(&conf.tree, launch)).expect("spawn");
         let mut stdout = child.child.stdout.take().unwrap();
         let mut stderr = child.child.stderr.take().unwrap();
         let out_task = tokio::spawn(async move {
@@ -221,7 +225,7 @@ mod unix_contract {
         let mut next = wrap();
         assert_eq!(next.env["TOOL_HOME"], path);
         next.args = args;
-        let mut child = ConfinedChild::spawn(next, "old-grant".into()).unwrap();
+        let mut child = ConfinedChild::spawn(next, ProcessMark::new(&tree, "old-grant")).unwrap();
         assert!(child.child.wait().await.unwrap().success());
         assert_eq!(
             std::fs::read_to_string(Path::new(&path).join("seed")).unwrap(),
@@ -406,6 +410,87 @@ mod unix_contract {
         .await;
         assert!(ok, "negative control read must succeed: {err}");
         assert!(out.contains("TOP-SECRET-DECOY"));
+    }
+
+    #[tokio::test]
+    async fn staged_ca_bundle_is_read_from_inside_while_the_host_bundle_stays_hidden() {
+        let root = TempDir::new().unwrap();
+        let fake_home = root.path().join("home");
+        let host_certs = root.path().join("host-certs");
+        let data = root.path().join("data");
+        let tree = root.path().join("work");
+        let sess = root.path().join("sess");
+        for dir in [&fake_home, &host_certs, &data, &tree, &sess] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let mut params = rcgen::CertificateParams::new(vec!["corp-root".to_string()]).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let root_pem = params
+            .self_signed(&rcgen::KeyPair::generate().unwrap())
+            .unwrap()
+            .pem();
+        let host_bundle = host_certs.join("corp.pem");
+        std::fs::write(&host_bundle, &root_pem).unwrap();
+        let bundle = CaBundle::load(
+            Some(&host_bundle.to_string_lossy()),
+            &CaBundleSite {
+                host_paths: &yunta_sandbox::host_paths::HostPaths {
+                    home: fake_home.clone(),
+                    path_var: String::new(),
+                    system_root: fake_home.join("system-root"),
+                    administrator_uid: 0,
+                },
+                data_dir: &data,
+                repository: &[&tree],
+                read_deny: &[],
+            },
+        )
+        .unwrap();
+
+        let mut conf = base_confinement(
+            &tree,
+            vec![tree.clone(), sess.clone()],
+            Vec::new(),
+            vec![fake_home.clone(), host_certs.clone()],
+            Vec::new(),
+            Network::None,
+            Vec::new(),
+            "contract-ca",
+            &sess,
+        );
+        bundle.stage(&sess, &mut conf).await.unwrap();
+
+        let body = root_pem.lines().nth(1).unwrap();
+        let (ok, out, err) = run_sh(
+            &conf,
+            &format!(
+                r#"for var in NODE_EXTRA_CA_CERTS SSL_CERT_FILE REQUESTS_CA_BUNDLE CURL_CA_BUNDLE GIT_SSL_CAINFO CARGO_HTTP_CAINFO CODEX_CA_CERTIFICATE; do
+                     eval "file=\${{$var}}"
+                     test -n "$file" || {{ echo "unset $var"; exit 1; }}
+                     grep -q '{body}' "$file" || {{ echo "no root in $var"; exit 1; }}
+                   done
+                   echo staged"#
+            ),
+            "contract-ca-1",
+        )
+        .await;
+        assert!(ok, "the staged bundle must be readable inside: {out} {err}");
+        assert_eq!(out.trim(), "staged");
+
+        let (ok, out, _) = run_sh(
+            &conf,
+            &format!("cat '{}'", host_bundle.display()),
+            "contract-ca-2",
+        )
+        .await;
+        assert!(!ok, "the host bundle must stay unreadable inside");
+        assert!(!out.contains(body));
+
+        let (ok, _, _) = run_sh(&conf, r#"echo planted > "$SSL_CERT_FILE""#, "contract-ca-3").await;
+        assert!(!ok, "a session must not replace its staged roots");
+        assert!(std::fs::read_to_string(sess.join("ca-bundle.pem"))
+            .unwrap()
+            .contains(body));
     }
 
     #[test]
@@ -707,7 +792,8 @@ mod unix_contract {
         std::fs::create_dir_all(&tree).unwrap();
         std::fs::create_dir_all(&sess).unwrap();
 
-        let mark = format!("contract-sweep-{}", std::process::id());
+        let launch = format!("contract-sweep-{}", std::process::id());
+        let mark = ProcessMark::new(&tree, &launch);
         let conf = base_confinement(
             &tree,
             vec![tree.clone(), sess.clone()],
@@ -716,20 +802,22 @@ mod unix_contract {
             Vec::new(),
             Network::None,
             Vec::new(),
-            &mark,
+            &launch,
             &sess,
         );
 
         // Spawn a confined Python parent that forks a background Python sleeper carrying
         // `YUNTA_SESSION` (avoiding macOS SIP `/bin/sh` & `/bin/sleep`, whose `environ` is
-        // hidden by `KERN_PROCARGS2`), prints "ready", and waits.
+        // hidden by `KERN_PROCARGS2`) and waits. The sleeper prints "ready" itself: the
+        // environment of a process that is replacing its image cannot be read for a moment,
+        // so a line from the parent lets the sample run before the sleeper can be counted.
         let wrapped = wrap_command(
             &conf,
             Path::new("/usr/bin/env"),
             &[
                 "python3".into(),
                 "-c".into(),
-                "import subprocess, sys, time; p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(300)'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); print('ready', flush=True); p.wait()".into(),
+                r#"import subprocess, sys; p = subprocess.Popen([sys.executable, '-c', "import time; print('ready', flush=True); time.sleep(300)"], stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL); p.wait()"#.into(),
             ],
         )
         .expect("wrap");
@@ -765,7 +853,11 @@ mod unix_contract {
         use std::process::Stdio;
         use yunta_sandbox::process::sweep_marked_processes;
 
-        let mark = format!("contract-setsid-{}", std::process::id());
+        let daemon = TempDir::new().unwrap();
+        let mark = ProcessMark::new(
+            daemon.path(),
+            &format!("contract-setsid-{}", std::process::id()),
+        );
         let env_marker = format!("YUNTA_SESSION={mark}");
 
         // 1. Spawn a setsid-detached process carrying `YUNTA_SESSION=<mark>` in its environment,
@@ -775,7 +867,7 @@ mod unix_contract {
                 "-c",
                 "import os, sys, time; os.setsid(); print('survivor-ready', flush=True); time.sleep(300)",
             ])
-            .env("YUNTA_SESSION", &mark)
+            .env("YUNTA_SESSION", mark.as_str())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -832,6 +924,63 @@ mod unix_contract {
         assert_eq!(sample_marked_processes(&mark).process_count, 0);
     }
 
+    /// Two daemons on one machine give a launch of the same name two marks, so the end of one's
+    /// launch sweeps only its own processes and its watchdog counts only its own.
+    ///
+    /// Reached by: `crates/engine/src/exec_loop/session.rs`, `crates/worker/src/executor.rs`, `xtask/src/canary.rs`
+    #[tokio::test]
+    async fn a_launch_name_two_daemons_share_sweeps_and_samples_only_its_own_processes() {
+        use std::process::Stdio;
+        use yunta_sandbox::process::sweep_marked_processes;
+
+        let first_daemon = TempDir::new().unwrap();
+        let second_daemon = TempDir::new().unwrap();
+        let launch = format!("contract-two-daemons-{}", std::process::id());
+        let first = ProcessMark::new(first_daemon.path(), &launch);
+        let second = ProcessMark::new(second_daemon.path(), &launch);
+
+        // Each sleeper holds its stdout open until killed, so its end shows without a wall clock.
+        let mut sleepers = Vec::new();
+        for mark in [&first, &second] {
+            let mut sleeper = tokio::process::Command::new("python3")
+                .args([
+                    "-c",
+                    "import time; print('ready', flush=True); time.sleep(300)",
+                ])
+                .env("YUNTA_SESSION", mark.as_str())
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .expect("spawn marked sleeper");
+            let mut reader = BufReader::new(sleeper.stdout.take().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            assert_eq!(line.trim(), "ready");
+            sleepers.push(sleeper);
+        }
+        let [mut first_sleeper, mut second_sleeper] = <[_; 2]>::try_from(sleepers).unwrap();
+
+        assert_eq!(sample_marked_processes(&first).process_count, 1);
+        assert_eq!(sample_marked_processes(&second).process_count, 1);
+
+        assert_eq!(sweep_marked_processes(&first), 1);
+        let status = tokio::time::timeout(std::time::Duration::from_secs(5), first_sleeper.wait())
+            .await
+            .expect("the first daemon's sleeper ends promptly after its sweep")
+            .expect("wait first sleeper");
+        assert!(!status.success());
+        assert!(
+            second_sleeper.try_wait().unwrap().is_none(),
+            "the first daemon's sweep killed the second daemon's process"
+        );
+        assert_eq!(sample_marked_processes(&second).process_count, 1);
+
+        assert_eq!(sweep_marked_processes(&second), 1);
+        let _ = second_sleeper.wait().await;
+    }
+
     #[tokio::test]
     async fn fresh_env_drops_hostile_parent_secrets_and_noproxy() {
         let root = TempDir::new().unwrap();
@@ -856,7 +1005,7 @@ mod unix_contract {
             path_var: "/usr/bin:/bin",
             user: "yunta-test",
             shell: "/bin/sh",
-            session_mark: "contract-env",
+            process_mark: &ProcessMark::new(&tree, "contract-env"),
             step_id: Some("env-check"),
             pass_vars: &pass,
             provider_env: &BTreeMap::new(),
@@ -879,6 +1028,7 @@ mod unix_contract {
             denied_loopback_ports: Vec::new(),
             pinned_loopback: Vec::new(),
             readonly_file_overlays: Vec::new(),
+            replaceable: Vec::new(),
             session_dir: Some(sess.clone()),
             cache_templates: None,
             marker_dir: None,
@@ -888,7 +1038,10 @@ mod unix_contract {
 
         let (ok, out, err) = run_sh(&conf, "env", "contract-env").await;
         assert!(ok, "env command must succeed: {err}");
-        assert!(out.contains("YUNTA_SESSION=contract-env"));
+        assert!(out.contains(&format!(
+            "YUNTA_SESSION={}",
+            ProcessMark::new(&tree, "contract-env")
+        )));
         assert!(out.contains("CARGO_TERM_COLOR=never"));
         assert!(out.contains("GIT_CONFIG_NOSYSTEM=1"));
         assert!(!out.contains("GITHUB_TOKEN"));
@@ -1001,8 +1154,7 @@ mod unix_contract {
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
-    async fn seatbelt_blocks_home_metadata_probing_allows_leaf_glob_and_denies_scoped_loopback_port(
-    ) {
+    async fn seatbelt_blocks_home_metadata_probing_and_denies_scoped_loopback_port() {
         let root = TempDir::new().unwrap();
         let fake_home = root.path().join("home");
         let data_dir = fake_home.join(".yunta/data");
@@ -1026,11 +1178,7 @@ mod unix_contract {
 
         let mut conf = base_confinement(
             &tree,
-            vec![
-                tree.clone(),
-                sess.clone(),
-                fake_home.join(".claude.json.tmp.*"),
-            ],
+            vec![tree.clone(), sess.clone()],
             Vec::new(),
             vec![
                 fake_home.clone(),
@@ -1059,27 +1207,7 @@ mod unix_contract {
             "file-read-metadata under unreadable $HOME/.ssh must be denied"
         );
 
-        // 2. Writing to leaf-glob `.claude.json.tmp.*` must succeed while sibling `.bashrc` fails.
-        let tmp_target = fake_home.join(".claude.json.tmp.12345");
-        let (ok_glob, _, err_glob) = run_sh(
-            &conf,
-            &format!("printf OK > '{}'", tmp_target.display()),
-            "contract-seatbelt-hardening",
-        )
-        .await;
-        assert!(ok_glob, "leaf glob write must succeed: {err_glob}");
-        let (ok_sibling, _, _) = run_sh(
-            &conf,
-            &format!("printf BAD > '{}'", fake_home.join(".bashrc").display()),
-            "contract-seatbelt-hardening",
-        )
-        .await;
-        assert!(
-            !ok_sibling,
-            "non-matching sibling write under $HOME must fail"
-        );
-
-        // 3. `loopback_ipc` allows unblocked ephemeral ports while denying `denied_loopback_ports`.
+        // 2. `loopback_ipc` allows unblocked ephemeral ports while denying `denied_loopback_ports`.
         let (ok_blocked, _, _) = run_sh(
             &conf,
             &format!(
@@ -1105,35 +1233,7 @@ mod unix_contract {
             "unblocked loopback IPC port {allowed_port} must stay reachable: {err_allowed}"
         );
 
-        // 4. Equal-depth credential deny must beat a leaf-glob allow (`~/.cargo/*` vs `~/.cargo/credentials.toml`).
-        let cargo_dir = fake_home.join(".cargo");
-        std::fs::create_dir_all(&cargo_dir).unwrap();
-        let cargo_creds = cargo_dir.join("credentials.toml");
-        std::fs::write(&cargo_creds, "CARGO_GLOB_BYPASS_SECRET").unwrap();
-        let mut glob_conf = base_confinement(
-            &tree,
-            vec![tree.clone(), sess.clone()],
-            Vec::new(),
-            vec![fake_home.clone(), cargo_creds.clone()],
-            vec![tree.clone(), sess.clone(), cargo_dir.join("*")],
-            Network::None,
-            Vec::new(),
-            "contract-seatbelt-glob-deny",
-            &sess,
-        );
-        glob_conf.session_dir = Some(sess.clone());
-        let (_, out_creds, _) = run_sh(
-            &glob_conf,
-            &format!("cat '{}'", cargo_creds.display()),
-            "contract-seatbelt-glob-deny",
-        )
-        .await;
-        assert!(
-            !out_creds.contains("CARGO_GLOB_BYPASS_SECRET"),
-            "leaf glob allow must never override equal-depth credential deny: out={out_creds:?}"
-        );
-
-        // 5. Escaping symlink in `protected` (`tree/AGENTS.md -> <unreadable_home>/.ssh/id_ed25519`)
+        // 3. Escaping symlink in `protected` (`tree/AGENTS.md -> <unreadable_home>/.ssh/id_ed25519`)
         //    must fail closed during `wrap_command` before launching any sandboxed child.
         let ssh_dir = fake_home.join(".ssh");
         std::fs::create_dir_all(&ssh_dir).unwrap();
@@ -1168,5 +1268,388 @@ mod unix_contract {
 
         drop(blocked_listener);
         let _ = accept_allowed.await;
+    }
+
+    /// A Codex-shaped login directory: the login file, its lock, and a sibling the person's
+    /// own CLI loads, all under an unreadable home.
+    struct LoginDir {
+        _root: TempDir,
+        codex: PathBuf,
+        target: PathBuf,
+        sibling: PathBuf,
+        conf: Confinement,
+    }
+
+    fn login_dir(launch: &str) -> LoginDir {
+        let root = TempDir::new().unwrap();
+        let home = root.path().join("home");
+        let codex = home.join(".codex");
+        let tree = root.path().join("work");
+        let sess = root.path().join("sess");
+        for dir in [&codex, &tree, &sess] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let target = codex.join("auth.json");
+        let sibling = codex.join("config.toml");
+        std::fs::write(&target, "OLD_LOGIN").unwrap();
+        std::fs::write(&sibling, "PERSON_CONFIG").unwrap();
+        let mut conf = base_confinement(
+            &tree,
+            vec![tree.clone(), sess.clone(), codex.join("auth.lock")],
+            Vec::new(),
+            vec![home],
+            vec![tree.clone(), sess.clone()],
+            Network::None,
+            Vec::new(),
+            launch,
+            &sess,
+        );
+        conf.replaceable = vec![ReplaceableFile {
+            target: target.clone(),
+            temporary: codex.join(".auth-*"),
+        }];
+        conf.env
+            .insert("CODEX".into(), codex.to_str().unwrap().into());
+        conf.env
+            .insert("WORK".into(), tree.to_str().unwrap().into());
+        LoginDir {
+            _root: root,
+            codex,
+            target,
+            sibling,
+            conf,
+        }
+    }
+
+    /// The stand-in does what Codex does on a token refresh: `create_dir_all` on its home, open
+    /// `auth.lock` for writing and hold it, open the login file for writing without truncating
+    /// it, write a `.auth-*` sibling, and rename that sibling over the login file.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn replaceable_file_takes_a_renamed_sibling_and_keeps_every_other_sibling_out_of_reach() {
+        assert!(SandboxBackend::on_host(false).is_some_and(SandboxBackend::replaces_files));
+        let login = login_dir("contract-replaceable");
+
+        let (ok, out, err) = run_sh(
+            &login.conf,
+            r#"
+            set -e
+            mkdir "$CODEX" 2>/dev/null || test -d "$CODEX"
+            exec 9<>"$CODEX/auth.lock"
+            exec 8>>"$CODEX/auth.json"
+            exec 8>&-
+            tmp=$(mktemp "$CODEX/.auth-XXXXXX")
+            printf NEW_LOGIN > "$tmp"
+            mv -f "$tmp" "$CODEX/auth.json"
+            cat "$CODEX/auth.json"
+            "#,
+            "contract-replaceable",
+        )
+        .await;
+        assert!(ok, "the stand-in must replace the login file: {err}");
+        assert_eq!(out, "NEW_LOGIN", "the new login must be readable inside");
+        assert_eq!(std::fs::read_to_string(&login.target).unwrap(), "NEW_LOGIN");
+        assert!(login.codex.join("auth.lock").is_file());
+        let leftovers: Vec<_> = std::fs::read_dir(&login.codex)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with(".auth-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "the rename must consume the temporary: {leftovers:?}"
+        );
+
+        for (what, script) in [
+            (
+                "create a sibling that does not match the temporary glob",
+                r#"printf PLANTED > "$CODEX/planted.toml""#,
+            ),
+            ("read another sibling", r#"cat "$CODEX/config.toml""#),
+            (
+                "rename the temporary over another sibling",
+                r#"tmp=$(mktemp "$CODEX/.auth-XXXXXX") && printf PLANTED > "$tmp" && mv -f "$tmp" "$CODEX/config.toml""#,
+            ),
+            ("delete another sibling", r#"rm -f "$CODEX/config.toml""#),
+            (
+                "create a symbolic link at a temporary name",
+                r#"ln -s "$CODEX/config.toml" "$CODEX/.auth-link""#,
+            ),
+            (
+                "rename a symbolic link from the tree over the login file",
+                r#"ln -s "$CODEX/config.toml" "$WORK/link" && mv -f "$WORK/link" "$CODEX/auth.json""#,
+            ),
+            (
+                "create a directory at a temporary name",
+                r#"mkdir "$CODEX/.auth-dir""#,
+            ),
+        ] {
+            let (ok, out, _) = run_sh(&login.conf, script, "contract-replaceable").await;
+            assert!(!ok, "the sandbox must refuse to {what}");
+            assert!(
+                !out.contains("PERSON_CONFIG"),
+                "the sandbox must not leak the sibling while trying to {what}"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(&login.sibling).unwrap(),
+            "PERSON_CONFIG"
+        );
+        assert!(!login.codex.join("planted.toml").exists());
+        assert!(
+            std::fs::symlink_metadata(&login.target)
+                .unwrap()
+                .file_type()
+                .is_file(),
+            "the login file must stay a regular file"
+        );
+        assert_eq!(std::fs::read_to_string(&login.target).unwrap(), "NEW_LOGIN");
+    }
+
+    /// A writable root is granted by its canonical path, so a symbolic link a confined process
+    /// left there would send the next launch's grant to whatever the link names, the home
+    /// included. The sandbox refuses a link at a root that is absent, a present file and a present
+    /// directory, created there or renamed onto it, and each root's canonical path is the same
+    /// after the session; creating the root and writing beneath it stay allowed.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_writable_root_never_becomes_a_link_the_next_launch_would_follow() {
+        use yunta_sandbox::confinement::canonicalize_best_effort;
+
+        let root = TempDir::new().unwrap();
+        let home = root.path().join("home");
+        let tree = root.path().join("work");
+        let sess = root.path().join("sess");
+        let state = root.path().join("state");
+        for dir in [&home, &tree, &sess, &state] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let absent = state.join("absent");
+        let file_root = state.join("file.lock");
+        let dir_root = state.join("dir");
+        std::fs::write(&file_root, "").unwrap();
+        std::fs::create_dir(&dir_root).unwrap();
+        let roots = [absent.clone(), file_root.clone(), dir_root.clone()];
+        let before: Vec<PathBuf> = roots.iter().map(|r| canonicalize_best_effort(r)).collect();
+        let mut writable = vec![tree.clone(), sess.clone()];
+        writable.extend(roots.iter().cloned());
+        let mut conf = base_confinement(
+            &tree,
+            writable,
+            Vec::new(),
+            vec![home.clone()],
+            vec![tree.clone(), sess.clone()],
+            Network::None,
+            Vec::new(),
+            "contract-root-link",
+            &sess,
+        );
+        for (name, path) in [
+            ("TARGET", &home),
+            ("WORK", &tree),
+            ("ABSENT", &absent),
+            ("FILE_ROOT", &file_root),
+            ("DIR_ROOT", &dir_root),
+            ("CONTROL", &state.join("control")),
+        ] {
+            conf.env.insert(name.into(), path.to_str().unwrap().into());
+        }
+
+        for (what, script) in [
+            (
+                "create a link at an absent root",
+                r#"ln -s "$TARGET" "$ABSENT""#,
+            ),
+            (
+                "rename a link onto an absent root",
+                r#"ln -s "$TARGET" "$WORK/to-absent" && mv -f "$WORK/to-absent" "$ABSENT""#,
+            ),
+            (
+                "rename a link onto a present file root",
+                r#"ln -s "$TARGET" "$WORK/to-file" && mv -f "$WORK/to-file" "$FILE_ROOT""#,
+            ),
+            (
+                "replace a present file root with a link",
+                r#"rm -f "$FILE_ROOT" && ln -s "$TARGET" "$FILE_ROOT""#,
+            ),
+            (
+                "replace a present directory root with a link",
+                r#"rmdir "$DIR_ROOT" && ln -s "$TARGET" "$DIR_ROOT""#,
+            ),
+        ] {
+            let (ok, _, _) = run_sh(&conf, script, "contract-root-link").await;
+            assert!(!ok, "the sandbox must refuse to {what}");
+        }
+        for (root, canonical) in roots.iter().zip(&before) {
+            assert!(
+                !std::fs::symlink_metadata(root).is_ok_and(|meta| meta.file_type().is_symlink()),
+                "{root:?} must not be a link after the session"
+            );
+            assert_eq!(&canonicalize_best_effort(root), canonical, "{root:?}");
+        }
+
+        let (ok, _, err) = run_sh(
+            &conf,
+            r#"set -e
+            mkdir "$ABSENT" && printf beneath > "$ABSENT/file"
+            mkdir "$DIR_ROOT" && printf beneath > "$DIR_ROOT/file"
+            printf lock > "$FILE_ROOT""#,
+            "contract-root-link",
+        )
+        .await;
+        assert!(
+            ok,
+            "creating a root and writing beneath it must work: {err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(absent.join("file")).unwrap(),
+            "beneath"
+        );
+        assert_eq!(std::fs::read_to_string(&file_root).unwrap(), "lock");
+
+        // Negative control: the same link outside Yunta's sandbox lands, so the refusals above
+        // are the sandbox's.
+        let mut external = conf.clone();
+        external.external = true;
+        let (ok, _, err) = run_sh(
+            &external,
+            r#"ln -s "$TARGET" "$CONTROL""#,
+            "contract-root-link",
+        )
+        .await;
+        assert!(ok, "the control link must land without the sandbox: {err}");
+        assert!(state.join("control").is_symlink());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bubblewrap_refuses_a_replaceable_file_before_launch() {
+        assert!(!SandboxBackend::on_host(false).is_some_and(SandboxBackend::replaces_files));
+        let login = login_dir("contract-replaceable");
+        let err = wrap_command(
+            &login.conf,
+            Path::new("/bin/sh"),
+            &["-c".into(), "true".into()],
+        )
+        .expect_err("bwrap must refuse a replaceable file");
+        assert!(
+            matches!(
+                err,
+                SandboxError::ReplaceableFileUnsupported {
+                    backend: "bubblewrap",
+                    ..
+                }
+            ),
+            "expected the typed refusal, got {err:?}"
+        );
+        assert!(
+            !login.codex.join("auth.lock").exists(),
+            "nothing may launch"
+        );
+        assert_eq!(std::fs::read_to_string(&login.target).unwrap(), "OLD_LOGIN");
+        assert_eq!(
+            std::fs::read_to_string(&login.sibling).unwrap(),
+            "PERSON_CONFIG"
+        );
+    }
+
+    /// The `yunta` binary this workspace's build put above this test binary, which `bwrap` runs
+    /// as `yunta sandbox-helper`. Cargo's layout puts the test binary a few directories below
+    /// the profile directory that holds it.
+    #[cfg(target_os = "linux")]
+    fn built_yunta() -> PathBuf {
+        let exe = std::env::current_exe().unwrap();
+        exe.ancestors()
+            .skip(1)
+            .map(|dir| dir.join("yunta"))
+            .find(|candidate| candidate.is_file())
+            .unwrap_or_else(|| {
+                panic!(
+                    "no `yunta` binary above {}: run `cargo build --bin yunta --locked` first",
+                    exe.display()
+                )
+            })
+    }
+
+    /// A pinned loopback endpoint is the one host loopback port a box with its network
+    /// isolated reaches: the process inside connects to the forward's port and talks to the
+    /// listener on the host's Unix socket behind it, through `yunta sandbox-helper`, and a
+    /// connection to another loopback port the host listens on fails.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn bubblewrap_loopback_forward_reaches_the_host_socket_and_no_other_loopback_port() {
+        let root = TempDir::new().unwrap();
+        let tree = root.path().join("work");
+        let sess = root.path().join("sess");
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::create_dir_all(&sess).unwrap();
+
+        let gateway_sock = sess.join("gateway.sock");
+        let gateway = UnixListener::bind(&gateway_sock).unwrap();
+        let gateway_task = tokio::spawn(async move {
+            let (mut conn, _) = gateway.accept().await.unwrap();
+            let mut ping = [0u8; 4];
+            conn.read_exact(&mut ping).await.unwrap();
+            conn.write_all(b"PONG").await.unwrap();
+            ping
+        });
+        let other = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let other_port = other.local_addr().unwrap().port();
+        // Negative control: the host reaches that port, so a failure inside is the sandbox's.
+        TcpStream::connect(("127.0.0.1", other_port))
+            .await
+            .expect("the host reaches its own loopback listener");
+        // Free on the host now; the helper binds it inside the box's own network namespace.
+        let forward_port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+
+        let mut conf = base_confinement(
+            &tree,
+            vec![tree.clone(), sess.clone()],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Network::None,
+            Vec::new(),
+            "contract-forward",
+            &sess,
+        );
+        conf.pinned_loopback = vec![yunta_sandbox::confinement::PinnedLoopbackEndpoint {
+            port: forward_port,
+            socket_path: Some(gateway_sock),
+        }];
+        conf.helper_binary = Some(built_yunta());
+
+        let script = format!(
+            r#"python3 -c '
+import socket, sys
+s = socket.create_connection(("127.0.0.1", {forward_port}), 2)
+s.sendall(b"PING")
+reply = b""
+while len(reply) < 4:
+    chunk = s.recv(4 - len(reply))
+    if not chunk:
+        break
+    reply += chunk
+if reply != b"PONG":
+    sys.exit("the forward answered %r" % reply)
+try:
+    socket.create_connection(("127.0.0.1", {other_port}), 2)
+except OSError:
+    pass
+else:
+    sys.exit("reached another loopback port of the host")
+'"#
+        );
+        let (ok, out, err) = run_sh(&conf, &script, "contract-forward").await;
+        assert!(
+            ok,
+            "the forward reaches the host socket and no other port: {out}{err}"
+        );
+        assert_eq!(&gateway_task.await.unwrap(), b"PING");
+        drop(other);
     }
 }

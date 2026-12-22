@@ -24,7 +24,7 @@ use tokio::sync::broadcast;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::Method;
 use yunta_protocol::rpc::RpcNotification;
-use yunta_protocol::views::{PreflightIssueKind, PreflightReport, WorkflowGraphView};
+use yunta_protocol::views::{PreflightReport, WorkflowGraphView};
 
 pub use self::runs::open_in_system_browser;
 pub use crate::cli::{completions_script, GlobalFlags};
@@ -39,13 +39,39 @@ pub const YUNTA_ENV_NAMES: EnvNames = EnvNames::new(
     "YUNTA_MOTION",
 );
 
-/// Measured TTY status and terminal column width for stdout and stderr.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+fn read_process_env(key: &str) -> Option<String> {
+    std::env::var(key).ok()
+}
+
+/// Measured TTY status, terminal column width, and optional shell environment lookup.
+#[derive(Clone, Copy)]
 pub struct StreamContext {
     pub stdout_tty: bool,
     pub stderr_tty: bool,
     pub measured_columns: Option<usize>,
+    pub(crate) env_lookup: Option<fn(&str) -> Option<String>>,
 }
+
+impl std::fmt::Debug for StreamContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamContext")
+            .field("stdout_tty", &self.stdout_tty)
+            .field("stderr_tty", &self.stderr_tty)
+            .field("measured_columns", &self.measured_columns)
+            .field("has_env_lookup", &self.env_lookup.is_some())
+            .finish()
+    }
+}
+
+impl PartialEq for StreamContext {
+    fn eq(&self, other: &Self) -> bool {
+        self.stdout_tty == other.stdout_tty
+            && self.stderr_tty == other.stderr_tty
+            && self.measured_columns == other.measured_columns
+    }
+}
+
+impl Eq for StreamContext {}
 
 impl StreamContext {
     /// Probes real process stdout/stderr TTY state and terminal column width.
@@ -65,17 +91,32 @@ impl StreamContext {
             stdout_tty,
             stderr_tty,
             measured_columns,
+            env_lookup: Some(read_process_env),
         }
     }
 
-    /// Non-interactive stream context for deterministic unit tests.
+    /// Non-interactive stream context for deterministic unit tests (does not read ambient shell env).
     #[must_use]
     pub const fn non_tty() -> Self {
         Self {
             stdout_tty: false,
             stderr_tty: false,
             measured_columns: None,
+            env_lookup: None,
         }
+    }
+
+    /// Overrides the shell environment lookup (used by deterministic tests for proxy advisories).
+    #[must_use]
+    pub const fn with_env_lookup(mut self, lookup: fn(&str) -> Option<String>) -> Self {
+        self.env_lookup = Some(lookup);
+        self
+    }
+
+    /// Reads an ambient shell environment variable through the configured lookup, if any.
+    #[must_use]
+    pub(crate) fn env_var(self, key: &str) -> Option<String> {
+        self.env_lookup.and_then(|lookup| lookup(key))
     }
 
     /// Computes `(stdout_style, stderr_style)` honoring `color` and environment variables.
@@ -388,6 +429,7 @@ pub const fn cli_command_for_method(method: Method) -> Option<&'static str> {
         Method::ProviderList => Some("provider list"),
         Method::ProviderModels => Some("provider models"),
         Method::ProviderStatus => Some("provider status"),
+        Method::ProviderProbe => Some("provider probe"),
         Method::ConfigGet => Some("config show"),
         Method::ConfigCheck => Some("check --config"),
         Method::ConfigSave => Some("config save"),
@@ -665,12 +707,20 @@ pub async fn execute_parsed(
             cap,
             runner,
         } => runs::handle_resume(&ctx, run, grant, cap, runner).await,
-        Command::Grant { run, amount, cap } => {
-            ctx.exec(
-                Method::RunGrant,
-                json!({ "run_id": run, "cap": cap.as_str(), "amount": amount }),
-            )
-            .await
+        Command::Grant {
+            run,
+            amount,
+            cap,
+            node,
+        } => {
+            let mut params = serde_json::Map::new();
+            params.insert("run_id".into(), json!(run));
+            params.insert("cap".into(), json!(cap));
+            params.insert("amount".into(), json!(amount));
+            if let Some(node) = node {
+                params.insert("node".into(), json!(node));
+            }
+            ctx.exec(Method::RunGrant, Value::Object(params)).await
         }
         Command::Close { run } => ctx.exec(Method::RunClose, json!({ "run_id": run })).await,
         Command::Delete { run, force } => {
@@ -722,14 +772,22 @@ pub async fn execute_parsed(
         Command::Events(args) => runs::handle_events(&ctx, args).await,
         Command::Open { run } => runs::handle_open(&ctx, run.as_deref()).await,
         Command::Pack { action } => ops::handle_pack(&ctx, action).await,
-        Command::Provider { action } => {
-            let method = match action {
-                ProviderAction::List => Method::ProviderList,
-                ProviderAction::Models => Method::ProviderModels,
-                ProviderAction::Status => Method::ProviderStatus,
-            };
-            ctx.exec(method, json!({})).await
-        }
+        Command::Provider { action } => match action {
+            ProviderAction::List => ctx.exec(Method::ProviderList, json!({})).await,
+            ProviderAction::Models => ctx.exec(Method::ProviderModels, json!({})).await,
+            ProviderAction::Status => ctx.exec(Method::ProviderStatus, json!({})).await,
+            ProviderAction::Probe {
+                provider,
+                loads,
+                turn,
+            } => {
+                ctx.exec(
+                    Method::ProviderProbe,
+                    json!({ "provider": provider, "loads": loads, "turn": turn }),
+                )
+                .await
+            }
+        },
         Command::Config { action } => ops::handle_config(&ctx, action).await,
         Command::Schedule { action } => ops::handle_schedule(&ctx, action).await,
         Command::Webhook { action } => ops::handle_webhook(&ctx, action).await,
@@ -847,44 +905,13 @@ pub async fn execute_parsed(
     }
 }
 
-/// Maps a `run.preflight` report to the CLI process exit code (`0` ready, `2` caller argument
-/// or input error, `1` environment, configuration, policy, or workflow definition blocker).
+/// The CLI process exit code of a preflight report: `0` when it is ok, `2` when the caller fixes
+/// an issue by changing the request, `1` when only the machine, the configuration, the policy or
+/// the workflow's own definition can.
 pub(crate) fn preflight_exit_code(report: &PreflightReport) -> u8 {
-    if report.ok {
-        return 0;
-    }
-    if !report.issues.is_empty() {
-        let is_caller_usage = report.issues.iter().any(|issue| match &issue.kind {
-            PreflightIssueKind::InputInvalid { .. }
-            | PreflightIssueKind::WorkflowNotFound { .. } => true,
-            PreflightIssueKind::WorkflowInvalid { rule } => matches!(
-                rule.as_str(),
-                "unknown_gate"
-                    | "unknown_gate_option"
-                    | "unknown_node"
-                    | "unknown_runner"
-                    | "invalid_runner_override"
-                    | "invalid_override"
-                    | "review_roles_required"
-                    | "call_depth_exceeded"
-            ),
-            PreflightIssueKind::ProjectNotInitialized
-            | PreflightIssueKind::ConfigInvalid { .. }
-            | PreflightIssueKind::MissingRunners { .. }
-            | PreflightIssueKind::MissingCommands { .. }
-            | PreflightIssueKind::NoProvidersAvailable
-            | PreflightIssueKind::PolicyDenied { .. }
-            | PreflightIssueKind::ParallelRunsCap { .. }
-            | PreflightIssueKind::BaseRefInvalid
-            | PreflightIssueKind::MaintenanceRequired
-            | PreflightIssueKind::GatewayUnavailable { .. } => false,
-        });
-        return if is_caller_usage { 2 } else { 1 };
-    }
-    if report.errors.iter().any(|e| {
-        let lower = e.to_ascii_lowercase();
-        lower.contains("not found") || lower.contains("unknown ") || lower.contains("invalid ")
-    }) {
+    if report.ok() {
+        0
+    } else if report.issues.iter().any(|issue| issue.kind.caller_error()) {
         2
     } else {
         1
@@ -911,10 +938,13 @@ pub fn format_method_output(
     } else {
         None
     };
-    let check_failed = matches!(
+    let check_failed = (matches!(
         method,
         Method::RunVerify | Method::MergeQueueVerify | Method::InitiativeCheck | Method::PackAudit
-    ) && val.get("ok").and_then(Value::as_bool) == Some(false);
+    ) && val.get("ok").and_then(Value::as_bool) == Some(false))
+        || (method == Method::ProviderProbe
+            && serde_json::from_value::<yunta_protocol::methods::ProviderProbeResult>(val.clone())
+                .map_or(true, |probe| !probe.ready()));
     let box_exit_code = if method == Method::BoxRun {
         match val.get("exit_code").and_then(Value::as_i64) {
             Some(0) => None,
@@ -1055,7 +1085,21 @@ fn format_tsv_output(method: Method, val: &Value) -> Option<String> {
         | Method::RunClose
         | Method::RunSync
         | Method::DecisionResolve => {
-            let run = serde_json::from_value::<yunta_protocol::views::RunView>(val.clone()).ok()?;
+            let run = match method {
+                Method::RunGrant => {
+                    serde_json::from_value::<yunta_protocol::methods::RunGrantResult>(val.clone())
+                        .ok()?
+                        .run
+                }
+                Method::DecisionResolve => {
+                    serde_json::from_value::<yunta_protocol::methods::DecisionResolveResult>(
+                        val.clone(),
+                    )
+                    .ok()?
+                    .run
+                }
+                _ => serde_json::from_value::<yunta_protocol::views::RunView>(val.clone()).ok()?,
+            };
             let status = yunta_render::views::run_status_label(run.status).to_string();
             let req = run.request.as_deref().unwrap_or("");
             Some(tsv_line(&[
@@ -1263,6 +1307,36 @@ fn format_tsv_output(method: Method, val: &Value) -> Option<String> {
             }
             Some(out)
         }
+        Method::ProviderProbe => {
+            let probe =
+                serde_json::from_value::<yunta_protocol::methods::ProviderProbeResult>(val.clone())
+                    .ok()?;
+            let mut out = String::new();
+            for line in probe.plan.lines {
+                let (state, last) = match line.problem {
+                    Some(problem) => ("problem", problem.fix),
+                    None => ("ok", line.detail.unwrap_or_default()),
+                };
+                out.push_str(&tsv_line(&[
+                    "plan".to_string(),
+                    line.part.as_str().to_string(),
+                    state.to_string(),
+                    line.text,
+                    last,
+                ]));
+            }
+            for step in probe.proof {
+                out.push_str(&tsv_line(&[
+                    "proof".to_string(),
+                    step.step.as_str().to_string(),
+                    step.state.as_str().to_string(),
+                    step.text,
+                    step.fix.unwrap_or_default(),
+                ]));
+            }
+            out.push_str(&tsv_line(&["verdict".to_string(), probe.verdict]));
+            Some(out)
+        }
         Method::DaemonStatus => {
             let status =
                 serde_json::from_value::<yunta_protocol::views::DaemonStatusView>(val.clone())
@@ -1351,9 +1425,10 @@ pub fn render_error_output(
     flags: &GlobalFlags,
     stream: StreamContext,
 ) -> CliOutput {
-    let code = match err.code {
-        ErrorCode::Invalid | ErrorCode::Conflict => 2,
-        _ => 1,
+    let code = match (PreflightReport::of_refusal(err), err.code) {
+        (Some(report), _) => preflight_exit_code(&report),
+        (None, ErrorCode::Invalid | ErrorCode::Conflict) => 2,
+        (None, _) => 1,
     };
     if flags.json {
         let pretty = serde_json::to_string_pretty(err).unwrap_or_else(|_| err.to_string());
@@ -1772,6 +1847,7 @@ mod box_run_exit_tests {
             stdout_tty: false,
             stderr_tty: false,
             measured_columns: Some(80),
+            env_lookup: None,
         };
         let signaled = format_method_output(
             Method::BoxRun,

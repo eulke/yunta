@@ -22,7 +22,7 @@ use yunta_protocol::rpc::{parse_frame, RpcFrame, RpcId, RpcNotification, RpcRequ
 use yunta_protocol::views::{RunViewSurface, SubscriptionEvent};
 
 use crate::core::ClientCore;
-use crate::http::{load_env_pem, normalize_base_url, surface_wire_name};
+use crate::http::{load_env_pem, normalize_base_url, surface_wire_name, ClientCaBundle};
 
 /// Broadcast channel buffer capacity for incoming remote server push notifications.
 const NOTIFICATION_BUFFER_CAP: usize = 256;
@@ -81,12 +81,12 @@ impl WssClient {
         client_version: &str,
         surface: RunViewSurface,
     ) -> Result<Self, ProtocolError> {
-        let ca_pem = load_env_pem("YUNTA_CA_CERT").await?;
+        let ca_bundle = ClientCaBundle::from_env().await?;
         let client_identity_pem = load_env_pem("YUNTA_CLIENT_IDENTITY_PEM").await?;
-        Self::connect_with_tls_pem(
+        Self::connect_with_trust(
             endpoint,
             bearer_token,
-            ca_pem.as_deref(),
+            &ca_bundle,
             client_identity_pem.as_deref(),
             client_name,
             client_version,
@@ -126,10 +126,35 @@ impl WssClient {
         client_version: &str,
         surface: RunViewSurface,
     ) -> Result<Self, ProtocolError> {
+        let ca_bundle = match ca_pem {
+            Some(pem) => ClientCaBundle::from_pem(pem)?,
+            None => ClientCaBundle::default(),
+        };
+        Self::connect_with_trust(
+            endpoint,
+            bearer_token,
+            &ca_bundle,
+            client_identity_pem,
+            client_name,
+            client_version,
+            surface,
+        )
+        .await
+    }
+
+    async fn connect_with_trust(
+        endpoint: &str,
+        bearer_token: &str,
+        ca_bundle: &ClientCaBundle,
+        client_identity_pem: Option<&[u8]>,
+        client_name: &str,
+        client_version: &str,
+        surface: RunViewSurface,
+    ) -> Result<Self, ProtocolError> {
         let base_url = normalize_base_url(endpoint)?;
         let ws_url = build_ws_url(&base_url)?;
         let tls_connector = if ws_url.starts_with("wss://") {
-            let cfg = build_rustls_client_config(ca_pem, client_identity_pem)?;
+            let cfg = build_rustls_client_config(ca_bundle, client_identity_pem)?;
             Some(Connector::Rustls(cfg))
         } else {
             None
@@ -867,32 +892,24 @@ pub(crate) fn build_ws_url(base_url: &str) -> Result<String, ProtocolError> {
     Ok(parsed.to_string())
 }
 
+/// TLS 1.3 for the websocket, verified by the platform like every HTTP client of the process:
+/// the system's roots plus `ca_bundle`.
 pub(crate) fn build_rustls_client_config(
-    ca_pem: Option<&[u8]>,
+    ca_bundle: &ClientCaBundle,
     client_identity_pem: Option<&[u8]>,
 ) -> Result<Arc<rustls::ClientConfig>, ProtocolError> {
-    let mut roots = rustls::RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    if let Some(pem) = ca_pem {
-        let mut added = 0usize;
-        for cert in CertificateDer::pem_slice_iter(pem) {
-            let der = cert.map_err(|e| {
-                ProtocolError::invalid("invalid_ca_cert", format!("invalid root CA PEM: {e}"))
-            })?;
-            roots.add(der).map_err(|e| {
-                ProtocolError::invalid("invalid_ca_cert", format!("failed to add root CA: {e}"))
-            })?;
-            added += 1;
-        }
-        if added == 0 {
-            return Err(ProtocolError::invalid(
-                "invalid_ca_cert",
-                "root CA PEM bundle contains zero certificates",
-            ));
-        }
-    }
-
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let verifier = rustls_platform_verifier::Verifier::new_with_extra_roots(
+        ca_bundle.extra_roots().iter().cloned(),
+        Arc::clone(&provider),
+    )
+    .map_err(|e| {
+        ProtocolError::new(
+            ErrorCode::Internal,
+            Some("tls_init"),
+            format!("failed to load the platform's TLS roots: {e}"),
+        )
+    })?;
     let builder = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| {
@@ -902,7 +919,8 @@ pub(crate) fn build_rustls_client_config(
                 format!("failed to configure TLS 1.3: {e}"),
             )
         })?
-        .with_root_certificates(roots);
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(verifier));
 
     let cfg = if let Some(id_pem) = client_identity_pem {
         let mut certs = Vec::new();
@@ -986,9 +1004,13 @@ mod tests {
 
     #[test]
     fn build_rustls_client_config_constructs_tls13_with_explicit_aws_lc_provider() {
-        let cfg = build_rustls_client_config(None, None).expect("default webpki roots TLS 1.3");
+        let cfg = build_rustls_client_config(&ClientCaBundle::default(), None)
+            .expect("platform roots TLS 1.3");
         assert!(Arc::strong_count(&cfg) == 1);
-        assert!(build_rustls_client_config(Some(b"not-a-cert"), None).is_err());
-        assert!(build_rustls_client_config(None, Some(b"not-an-identity")).is_err());
+        assert!(ClientCaBundle::from_pem(b"not-a-cert").is_err());
+        assert!(
+            build_rustls_client_config(&ClientCaBundle::default(), Some(b"not-an-identity"))
+                .is_err()
+        );
     }
 }

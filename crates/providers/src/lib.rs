@@ -4,19 +4,27 @@
 //!
 //! - `declaration`: Declarative [`declaration::ProviderDeclaration`] profiles bound to the built-in CLI registry.
 //! - `discovery`: Confined Codex model catalog discovery, passive ACP/Claude model caches, and provider binary canonicalization.
+//! - `launch`: [`launch::resolve_provider`] and [`launch::derive_launch`], the one way a provider CLI's launch is decided and derived.
+//! - `machine`: [`machine::read_machine_settings`], what this machine's managed settings impose on a CLI, and the issue an undeclared base URL among them raises.
 //! - `port`: [`port::ProviderRuntime`], [`port::Session`], [`port::SessionEvent`], [`port::PolicyBroker`], and error classification.
 //! - `skills`: Session-scoped skill materialization (`loads: run`) and symlink-safe write-target checks.
 //! - `claude`: Persistent Claude Code `stream-json` control protocol driver.
 //! - `codex`: Persistent Codex `app-server --stdio` JSON-RPC driver.
+//! - `codex_config`: Pure Codex `config.toml` allowlist projection and the login store a person's config names.
 //! - `acp`: Persistent ACP JSON-RPC 2.0 driver (Antigravity and compatible agents) with zero `fs`/`terminal` client capabilities.
+//! - `probe`: The commands `provider.probe` runs: the CLI started inside the sandbox, its handshake, its offline login status, and a managed credential helper whose output is never kept.
 //! - `transport`: Shared bounded stdio NDJSON transport, typed JSON-RPC 2.0 client, stderr tail capture, and watchdog wiring.
 
 pub mod acp;
 pub mod claude;
 pub mod codex;
+pub mod codex_config;
 pub mod declaration;
 pub mod discovery;
+pub mod launch;
+pub mod machine;
 pub mod port;
+pub mod probe;
 pub mod skills;
 mod transport;
 
@@ -25,6 +33,16 @@ use crate::claude::ClaudeControlDriver;
 use crate::codex::CodexAppServerDriver;
 use crate::declaration::ProviderKind;
 use crate::port::ProviderRuntime;
+
+/// The whole of `file` when it holds at most `max` bytes, or `None` when it holds more: a file
+/// read outside the sandbox is read no further than one byte past its bound.
+pub(crate) fn read_at_most(file: std::fs::File, max: u64) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read as _;
+
+    let mut bytes = Vec::new();
+    file.take(max.saturating_add(1)).read_to_end(&mut bytes)?;
+    Ok((u64::try_from(bytes.len()).unwrap_or(u64::MAX) <= max).then_some(bytes))
+}
 
 /// Constructs the built-in [`ProviderRuntime`] driver for `kind`.
 pub fn driver_for_kind(kind: ProviderKind) -> Box<dyn ProviderRuntime> {

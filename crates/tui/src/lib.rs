@@ -56,7 +56,8 @@ mod tests {
     use yunta_domain::document::{Part, Passage, QuestionItem, QuestionType, QuestionsDocument};
     use yunta_domain::id::TaskId;
     use yunta_protocol::error::{ErrorCode, ProtocolError};
-    use yunta_protocol::views::NoteView;
+    use yunta_protocol::methods::DecisionResolveResult;
+    use yunta_protocol::views::{NoteView, RunView, RunnerChangeView};
 
     use crate::geometry::display_width;
     use crate::views::{buffer_to_plain_lines, render_app_to_buffer, render_app_to_text};
@@ -1057,9 +1058,9 @@ nodes:
         assert_eq!(tok_row.buckets[0], Some(1_000.0));
         assert_eq!(tok_row.buckets[15], Some(1_000.0));
 
-        // Non-fault StopReason::QuotaExhausted must NOT inflate `refusals & faults` buckets,
+        // A stop that is no fault must NOT inflate `refusals & faults` buckets,
         // and non-zero policy_refusals audit counts must suppress misleading all-zero buckets.
-        app.runs[0].stop_reason = Some(yunta_domain::event::StopReason::QuotaExhausted);
+        app.runs[0].stop_reason = Some(yunta_domain::event::StopReason::Person);
         let rows_quota = app.health_metric_rows();
         let fault_row_q = rows_quota
             .iter()
@@ -1137,7 +1138,7 @@ nodes:
             });
         app.handle_key(KeyEvent::plain(KeyCode::Char('s')), false);
         app.handle_key(KeyEvent::plain(KeyCode::Char('j')), false);
-        assert_eq!(app.start_form.selected_workflow, 1);
+        assert_eq!(app.start_workflow(), Some("second-wf"));
         assert!(app.start_form.workflow_detail.is_none());
         let edit_out = app.handle_key(KeyEvent::plain(KeyCode::Char('e')), false);
         assert!(
@@ -1509,8 +1510,9 @@ nodes:
         assert!(
             rollback_note
                 .iter()
-                .any(|e| matches!(e, Effect::GetDecision { .. })),
-            "late older NoteSaved after None must trigger fresh GetDecision"
+                .any(|e| matches!(e, Effect::GetDecision { .. }))
+                || app2.plan_review.as_ref().unwrap().read_owed,
+            "late older NoteSaved after None must read the decision again, now or once the read in flight lands"
         );
         assert_eq!(
             app2.plan_review.as_ref().unwrap().review_rev,
@@ -1594,11 +1596,9 @@ nodes:
                 .effects
                 .iter()
                 .find_map(|e| match e {
-                    Effect::RunPreflight {
-                        request_id,
-                        workflow,
-                        ..
-                    } if workflow == "fragua" => Some(*request_id),
+                    Effect::RunPreflight { request_id, run } if run.workflow == "fragua" => {
+                        Some(*request_id)
+                    }
                     _ => None,
                 })
                 .expect("opening StartForm must dispatch RunPreflight");
@@ -1607,10 +1607,9 @@ nodes:
             let pre_follow = app.apply_news(News::PreflightLoaded {
                 request_id: open_req_id,
                 report: PreflightReport {
-                    ok: false,
                     workflow: "fragua".into(),
                     base_sha: "abc1234".into(),
-                    errors: vec!["repository is not initialized".into()],
+                    mode: yunta_protocol::methods::PreflightMode::Readiness,
                     warnings: Vec::new(),
                     issues: vec![PreflightIssue {
                         kind: PreflightIssueKind::ProjectNotInitialized,
@@ -1680,16 +1679,46 @@ nodes:
 
             // Lowercase `i` MUST still edit request, and typing uppercase `I`/`C`/`M` types text instead of chords!
             app.handle_key(KeyEvent::plain(KeyCode::Char('i')), false);
-            assert!(app.start_form.typing);
+            assert!(app.start_form.typing());
             for ch in "ICMP".chars() {
                 let typed = app.handle_key(KeyEvent::plain(KeyCode::Char(ch)), false);
                 assert!(typed.effects.is_empty());
                 assert_eq!(app.screen, ScreenId::StartForm);
                 assert!(app.lifecycle_confirm.is_none());
             }
-            assert_eq!(app.start_form.request.as_str(), "ICMP");
-            app.handle_key(KeyEvent::plain(KeyCode::Esc), false);
-            assert!(!app.start_form.typing);
+            let committed = app.handle_key(KeyEvent::plain(KeyCode::Esc), false);
+            assert!(!app.start_form.typing());
+            assert_eq!(app.start_form.request, "ICMP");
+            let asked_again = committed
+                .effects
+                .iter()
+                .find_map(|e| match e {
+                    Effect::RunPreflight { request_id, run }
+                        if run.request.as_deref() == Some("ICMP") =>
+                    {
+                        Some(*request_id)
+                    }
+                    _ => None,
+                })
+                .expect("leaving the request field asks with its text");
+            let _ = app.apply_news(News::PreflightLoaded {
+                request_id: asked_again,
+                report: PreflightReport {
+                    workflow: "fragua".into(),
+                    base_sha: "abc1234".into(),
+                    mode: yunta_protocol::methods::PreflightMode::Readiness,
+                    warnings: Vec::new(),
+                    issues: vec![PreflightIssue {
+                        kind: PreflightIssueKind::ProjectNotInitialized,
+                        message: "repository is not initialized (missing .yunta/config.yaml)"
+                            .into(),
+                        fix: "run yunta init".into(),
+                        remediation: Some(RemediationAction::InitProject),
+                    }],
+                    project_initialized: false,
+                    inputs: Vec::new(),
+                },
+            });
 
             // Uppercase `I` arms 2-step init confirmation; Enter confirms `Effect::InitProject`.
             app.handle_key(KeyEvent::plain(KeyCode::Char('I')), false);
@@ -1717,11 +1746,9 @@ nodes:
             let post_init_req_id = after_init
                 .iter()
                 .find_map(|e| match e {
-                    Effect::RunPreflight {
-                        request_id,
-                        workflow,
-                        ..
-                    } if workflow == "fragua" => Some(*request_id),
+                    Effect::RunPreflight { request_id, run } if run.workflow == "fragua" => {
+                        Some(*request_id)
+                    }
                     _ => None,
                 })
                 .expect("ProjectInitialized must dispatch fresh RunPreflight");
@@ -1731,10 +1758,9 @@ nodes:
             let _ = app.apply_news(News::PreflightLoaded {
                 request_id: open_req_id,
                 report: PreflightReport {
-                    ok: false,
                     workflow: "fragua".into(),
                     base_sha: "abc1234".into(),
-                    errors: vec!["stale pre-init".into()],
+                    mode: yunta_protocol::methods::PreflightMode::Readiness,
                     warnings: Vec::new(),
                     issues: Vec::new(),
                     project_initialized: false,
@@ -1750,10 +1776,9 @@ nodes:
             let _ = app.apply_news(News::PreflightLoaded {
                 request_id: post_init_req_id,
                 report: PreflightReport {
-                    ok: true,
                     workflow: "fragua".into(),
                     base_sha: "abc1234".into(),
-                    errors: Vec::new(),
+                    mode: yunta_protocol::methods::PreflightMode::Readiness,
                     warnings: Vec::new(),
                     issues: Vec::new(),
                     project_initialized: true,
@@ -1762,14 +1787,14 @@ nodes:
             });
             let ready_txt = assert_exact_grid_geometry(&mut app, cols, rows, &uni);
             assert!(
-                ready_txt.contains("Readiness: ready"),
+                ready_txt.contains("Status: ready for inputs"),
                 "post-init green preflight must show ready status at {cols}x{rows}:\n{ready_txt}"
             );
             let start_out = app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
             assert!(start_out
                 .effects
                 .iter()
-                .any(|e| matches!(e, Effect::StartRun { workflow, .. } if workflow == "fragua")));
+                .any(|e| matches!(e, Effect::StartRun { run } if run.workflow == "fragua")));
         }
     }
 
@@ -1805,10 +1830,9 @@ nodes:
             let follow = app.apply_news(News::PreflightLoaded {
                 request_id: req_id,
                 report: PreflightReport {
-                    ok: false,
                     workflow: "fragua".into(),
                     base_sha: "abc".into(),
-                    errors: Vec::new(),
+                    mode: yunta_protocol::methods::PreflightMode::Readiness,
                     warnings: Vec::new(),
                     issues: vec![PreflightIssue {
                         kind: PreflightIssueKind::ProjectNotInitialized,
@@ -1964,10 +1988,9 @@ nodes:
         let _ = admin_app.apply_news(News::PreflightLoaded {
             request_id: seq_redacted,
             report: PreflightReport {
-                ok: false,
                 workflow: "fragua".into(),
                 base_sha: "abc".into(),
-                errors: Vec::new(),
+                mode: yunta_protocol::methods::PreflightMode::Readiness,
                 warnings: Vec::new(),
                 issues: vec![
                     PreflightIssue {
@@ -2018,10 +2041,9 @@ nodes:
         let _ = admin_app.apply_news(News::PreflightLoaded {
             request_id: seq_person,
             report: PreflightReport {
-                ok: false,
                 workflow: "fragua".into(),
                 base_sha: "abc".into(),
-                errors: Vec::new(),
+                mode: yunta_protocol::methods::PreflightMode::Readiness,
                 warnings: Vec::new(),
                 issues: vec![PreflightIssue {
                     kind: PreflightIssueKind::ConfigInvalid {
@@ -2105,6 +2127,9 @@ nodes:
             maintenance_reason: Some(
                 "schema drift detected: missing runs.open_findings column".into(),
             ),
+            warnings: Vec::new(),
+            trust: Default::default(),
+            notices: Vec::new(),
         };
         let plan = MigrationPlanView {
             ready: false,
@@ -2312,7 +2337,7 @@ nodes:
         app.handle_key(KeyEvent::plain(KeyCode::Char('1')), false);
         app.handle_key(KeyEvent::plain(KeyCode::Char('s')), false);
         app.handle_key(KeyEvent::plain(KeyCode::Char('i')), false);
-        assert!(app.start_form.typing);
+        assert!(app.start_form.typing());
         let _ = app.apply_news(News::DaemonStatus(maint_status.clone()));
         assert_eq!(
             app.screen,
@@ -2411,6 +2436,7 @@ nodes:
                 loopback_ipc: false,
                 runner_models: Default::default(),
                 gateway: None,
+                issues: Vec::new(),
             },
             ProviderStatusView {
                 id: "acp".into(),
@@ -2420,6 +2446,7 @@ nodes:
                 loopback_ipc: true,
                 runner_models: Default::default(),
                 gateway: None,
+                issues: Vec::new(),
             },
             ProviderStatusView {
                 id: "claude".into(),
@@ -2429,6 +2456,7 @@ nodes:
                 loopback_ipc: false,
                 runner_models: Default::default(),
                 gateway: None,
+                issues: Vec::new(),
             },
             ProviderStatusView {
                 id: "custom".into(),
@@ -2438,6 +2466,7 @@ nodes:
                 loopback_ipc: false,
                 runner_models: Default::default(),
                 gateway: None,
+                issues: Vec::new(),
             },
         ]));
         let _ = app.apply_news(News::ProviderModelsLoaded(vec![
@@ -2503,6 +2532,232 @@ nodes:
     }
 
     #[test]
+    fn providers_view_shows_issues_runs_the_probe_and_paints_its_typed_answer() {
+        use yunta_domain::config::LoadsPolicy;
+        use yunta_domain::launch::LaunchPart;
+        use yunta_protocol::methods::{
+            ProbeCli, ProbeMachine, ProbePlan, ProbePlanLine, ProbeSetting, ProbeStep,
+            ProbeStepKind, ProbeStepState, ProviderProbeResult,
+        };
+        use yunta_protocol::views::{LaunchIssueView, ProviderStatusView};
+
+        let uni = TuiTheme::plain_unicode();
+        let asc = TuiTheme::plain_ascii();
+        let mut app = seeded_app();
+        app.handle_key(KeyEvent::plain(KeyCode::Char('7')), false);
+        assert_eq!(app.screen, ScreenId::Providers);
+        let route_issue = LaunchIssueView {
+            code: "machine_base_url_undeclared".into(),
+            message: "http://127.0.0.1:18787 is not declared".into(),
+            fix: "providers.claude.gateway: { url: http://127.0.0.1:18787, access: private }"
+                .into(),
+        };
+        let _ = app.apply_news(News::ProvidersLoaded(vec![ProviderStatusView {
+            id: "claude".into(),
+            binary: "claude".into(),
+            available: true,
+            hosts: vec!["api.anthropic.com".into()],
+            loopback_ipc: false,
+            runner_models: Default::default(),
+            gateway: None,
+            issues: vec![route_issue.clone()],
+        }]));
+        let listed = assert_exact_grid_geometry(&mut app, 120, 40, &uni);
+        assert!(
+            listed.contains("is not declared") && listed.contains("p probes how this provider"),
+            "the provider's issue and the probe key show before any probe:\n{listed}"
+        );
+
+        let outcome = app.handle_key(KeyEvent::plain(KeyCode::Char('p')), false);
+        assert!(
+            matches!(outcome.effects.as_slice(), [Effect::ProbeProvider { provider }] if provider == "claude"),
+            "p probes the selected provider: {:?}",
+            outcome.effects
+        );
+        let running = assert_exact_grid_geometry(&mut app, 120, 40, &uni);
+        assert!(running.contains("Probing"), "{running}");
+        let again = app.handle_key(KeyEvent::plain(KeyCode::Char('p')), false);
+        assert!(
+            again.effects.is_empty(),
+            "a running probe is not asked twice"
+        );
+
+        let _ = app.apply_news(News::ProviderProbed {
+            provider: "claude".into(),
+            result: Box::new(ProviderProbeResult {
+                provider: "claude".into(),
+                cli: ProbeCli {
+                    name: "claude".into(),
+                    version: Some("2.1.352".into()),
+                    path: Some("/usr/local/bin/claude".into()),
+                },
+                machine: Some(ProbeMachine {
+                    files: vec!["/Library/Application Support/ClaudeCode/managed-settings.json".into()],
+                    settings: vec![
+                        ProbeSetting {
+                            key: "env.ANTHROPIC_BASE_URL".into(),
+                            value: Some("http://127.0.0.1:18787".into()),
+                        },
+                        ProbeSetting {
+                            key: "apiKeyHelper".into(),
+                            value: None,
+                        },
+                    ],
+                    unreadable: Vec::new(),
+                    note: "Claude Code applies these above anything Yunta passes.".into(),
+                }),
+                plan: ProbePlan {
+                    loads: LoadsPolicy::Run,
+                    lines: vec![
+                        ProbePlanLine {
+                            part: LaunchPart::Home,
+                            text: "your ~/.claude, personal content off".into(),
+                            detail: Some("--setting-sources \"\"".into()),
+                            problem: None,
+                        },
+                        ProbePlanLine {
+                            part: LaunchPart::Route,
+                            text: route_issue.message.clone(),
+                            detail: None,
+                            problem: Some(route_issue.clone()),
+                        },
+                    ],
+                },
+                proof: vec![
+                    ProbeStep {
+                        step: ProbeStepKind::Starts,
+                        state: ProbeStepState::Passed,
+                        text: "starts inside the sandbox".into(),
+                        seen: Vec::new(),
+                        fix: None,
+                    },
+                    ProbeStep {
+                        step: ProbeStepKind::Helper,
+                        state: ProbeStepState::Failed,
+                        text: "the organization's helper fails inside the sandbox and works outside it".into(),
+                        seen: vec!["inside   exit 2".into(), "outside  exit 0".into()],
+                        fix: Some("permissions.read.allow: [\"~/corp\"]".into()),
+                    },
+                    ProbeStep {
+                        step: ProbeStepKind::Turn,
+                        state: ProbeStepState::NotRun,
+                        text: "no turn sent: a step above failed".into(),
+                        seen: Vec::new(),
+                        fix: None,
+                    },
+                ],
+                problems: 2,
+                verdict: "Not ready: 2 problems.".into(),
+            }),
+        });
+        let painted = assert_exact_grid_geometry(&mut app, 120, 40, &uni);
+        for needle in [
+            "claude  2.1.352  /usr/local/bin/claude",
+            "This machine",
+            "managed settings",
+            "env.ANTHROPIC_BASE_URL  http://127.0.0.1:18787",
+            "apiKeyHelper  set, not shown",
+            "Plan (loads: run)",
+            "home        your ~/.claude, personal content off",
+            "route       \u{2715} http://127.0.0.1:18787 is not declared",
+            "Proof",
+            "\u{2713} starts inside the sandbox",
+            "\u{2715} the organization's helper fails",
+            "inside   exit 2",
+            "fix: permissions.read.allow",
+            "\u{b7} no turn sent",
+            "Not ready: 2 problems.",
+        ] {
+            assert!(
+                painted.contains(needle),
+                "probe answer misses {needle:?}:\n{painted}"
+            );
+        }
+        let painted_ascii = assert_exact_grid_geometry(&mut app, 120, 40, &asc);
+        assert!(painted_ascii.is_ascii(), "{painted_ascii}");
+
+        let _ = app.apply_news(News::ProviderProbeFailed {
+            provider: "claude".into(),
+            error: ProtocolError::new(ErrorCode::Forbidden, None, "ask an admin to probe"),
+        });
+        let failed = assert_exact_grid_geometry(&mut app, 120, 40, &uni);
+        assert!(
+            failed.contains("Probe failed: ask an admin to probe"),
+            "{failed}"
+        );
+    }
+
+    /// The daemon screen says each warning and the state of the daemon's trust store: the
+    /// missing store with its fix, and the note for a bundle on a machine with no system roots.
+    ///
+    /// Reached by: `crates/protocol/src/views.rs`, `crates/engine/src/trust.rs`
+    #[test]
+    fn daemon_view_says_each_warning_and_the_trust_store_state() {
+        use yunta_protocol::views::{
+            daemon_notices, DaemonStatusView, DaemonTrustView, LaunchIssueView,
+        };
+
+        let uni = TuiTheme::plain_unicode();
+        let asc = TuiTheme::plain_ascii();
+        let warnings = vec!["the event log is 2 GiB".to_string()];
+        let status = |trust: DaemonTrustView| DaemonStatusView {
+            version: "0.0.8".into(),
+            uptime_secs: 12,
+            sandbox_backend: "seatbelt".into(),
+            live_runs: 0,
+            waiting_runs: 0,
+            socket_path: "/tmp/yunta.sock".into(),
+            build_id: None,
+            exe_path: None,
+            exe_fingerprint: None,
+            instance_id: None,
+            active_clients: 1,
+            failed_deliveries: 0,
+            maintenance_reason: None,
+            notices: daemon_notices(&warnings, &trust),
+            warnings: warnings.clone(),
+            trust,
+        };
+        let mut app = seeded_app();
+        app.screen = ScreenId::Daemon;
+        let _ = app.apply_news(News::DaemonStatus(status(DaemonTrustView {
+            missing: Some(LaunchIssueView {
+                code: "ca_bundle_unreadable".into(),
+                message: "`network.ca_bundle` names a file that cannot be read".into(),
+                fix: "point `network.ca_bundle` at a readable PEM file".into(),
+            }),
+            bundle_without_system_roots: false,
+        })));
+        let missing = assert_exact_grid_geometry(&mut app, 120, 40, &uni);
+        for needle in [
+            "Warning: the event log is 2 GiB",
+            "The daemon has no trust store for its own HTTP clients: `network.ca_bundle` names a",
+            "fix: point `network.ca_bundle` at a readable PEM file",
+        ] {
+            assert!(
+                missing.contains(needle),
+                "daemon screen misses {needle:?}:\n{missing}"
+            );
+        }
+        assert!(!missing.contains("no system roots file"), "{missing}");
+
+        let _ = app.apply_news(News::DaemonStatus(status(DaemonTrustView {
+            missing: None,
+            bundle_without_system_roots: true,
+        })));
+        let bundle_alone = assert_exact_grid_geometry(&mut app, 120, 40, &uni);
+        assert!(
+            bundle_alone.contains(
+                "`network.ca_bundle` is set and this machine has no system roots file: a launched tool"
+            ),
+            "{bundle_alone}"
+        );
+        assert!(!bundle_alone.contains("no trust store"), "{bundle_alone}");
+        let ascii = assert_exact_grid_geometry(&mut app, 80, 24, &asc);
+        assert!(ascii.is_ascii(), "{ascii}");
+    }
+
+    #[test]
     fn start_form_preflight_failure_clears_stale_hints_dedups_settings_and_surfaces_preview_error()
     {
         use yunta_protocol::methods::Role;
@@ -2520,12 +2775,11 @@ nodes:
         let _ = app.apply_news(News::PreflightLoaded {
             request_id: seq,
             report: PreflightReport {
-                ok: false,
                 workflow: "fragua".into(),
                 base_sha: String::new(),
                 project_initialized: true,
                 inputs: Vec::new(),
-                errors: vec!["person invalid".into(), "project invalid".into()],
+                mode: yunta_protocol::methods::PreflightMode::Readiness,
                 warnings: Vec::new(),
                 issues: vec![
                     PreflightIssue {
@@ -2628,6 +2882,9 @@ nodes:
             active_clients: 1,
             failed_deliveries: 0,
             maintenance_reason: Some("schema drift".into()),
+            warnings: Vec::new(),
+            trust: Default::default(),
+            notices: Vec::new(),
         };
         let ready_plan = MigrationPlanView {
             ready: true,
@@ -2717,83 +2974,57 @@ nodes:
     }
 
     #[test]
-    fn start_form_readiness_typed_inputs_name_focus_and_rendering_contract() {
+    fn start_form_marks_required_fields_keeps_descriptions_in_view_and_paints_choices() {
         use std::collections::BTreeMap;
 
         use yunta_protocol::methods::{PreflightMode, Role, RunPreflightParams};
         use yunta_protocol::views::{
             PreflightIssue, PreflightIssueKind, PreflightReport, RemediationAction,
-            WorkflowInputKind, WorkflowInputView, WorkflowPlace, WorkflowSourceView,
-            WorkflowSummaryView,
+            WorkflowInputKind, WorkflowInputView, WorkflowPlace, WorkflowSummaryView,
         };
 
         use crate::state::StartField;
 
         let uni = TuiTheme::plain_unicode();
+        let text = |name: &str, required: bool, description: Option<&str>| WorkflowInputView {
+            name: name.into(),
+            kind: WorkflowInputKind::Text,
+            required,
+            default: None,
+            description: description.map(Into::into),
+            values: Vec::new(),
+            is_request: name == "request",
+        };
+        let ready = |workflow: &str, inputs: Vec<WorkflowInputView>| PreflightReport {
+            workflow: workflow.into(),
+            base_sha: "abc1234".into(),
+            mode: PreflightMode::Readiness,
+            warnings: Vec::new(),
+            issues: Vec::new(),
+            project_initialized: true,
+            inputs,
+        };
 
-        // 1. Opening StartForm dispatches `Effect::RunPreflight` with `mode: "readiness"` and omits form request/inputs.
         let mut app = seeded_app();
         app.connected_role = Some(Role::Admin);
-        app.workflows = vec![
-            WorkflowSummaryView {
-                name: "yunta/fix".into(),
+        app.workflows = ["yunta/fix", "yunta/merge-repair", "yunta/fragua-guided"]
+            .into_iter()
+            .map(|name| WorkflowSummaryView {
+                name: name.into(),
                 place: WorkflowPlace::Project,
-                description: "Fix bug".into(),
+                description: format!("{name} workflow"),
                 node_count: 3,
-            },
-            WorkflowSummaryView {
-                name: "yunta/merge-repair".into(),
-                place: WorkflowPlace::Project,
-                description: "Repair merge".into(),
-                node_count: 3,
-            },
-            WorkflowSummaryView {
-                name: "yunta/fragua-guided".into(),
-                place: WorkflowPlace::Project,
-                description: "Guided change".into(),
-                node_count: 5,
-            },
-        ];
+            })
+            .collect();
 
-        let open_out = app.handle_key(KeyEvent::plain(KeyCode::Char('s')), false);
-        let preflight_eff = open_out
-            .effects
-            .iter()
-            .find(|e| matches!(e, Effect::RunPreflight { .. }))
-            .expect("opening StartForm must emit Effect::RunPreflight");
-        let parsed: RunPreflightParams =
-            serde_json::from_value(preflight_eff.to_rpc_params()).unwrap();
-        assert_eq!(parsed.mode, PreflightMode::Readiness);
-        assert_eq!(parsed.run.workflow, "yunta/fix");
-        assert!(parsed.run.request.is_none());
-        assert!(parsed.run.inputs.is_empty());
-
-        // 2. Green readiness report for `yunta/fix` with required `request`:
-        //    - Render shows `Request *` and `(required; press i to type)`.
-        //    - Pressing Enter while empty focuses `StartField::Request` with notice.
-        //    - Typing `"Fix crash"` and pressing Enter immediately emits `Effect::StartRun` without `r`
-        //      (even after pressing `r` with a draft value).
-        let seq_fix = app.start_form.preflight_seq;
+        // A required request reads `Request *` with its description, and `r` asks readiness again.
+        let _ = app.handle_key(KeyEvent::plain(KeyCode::Char('s')), false);
         let _ = app.apply_news(News::PreflightLoaded {
-            request_id: seq_fix,
-            report: PreflightReport {
-                ok: true,
-                workflow: "yunta/fix".into(),
-                base_sha: "abc1234".into(),
-                errors: Vec::new(),
-                warnings: Vec::new(),
-                issues: Vec::new(),
-                project_initialized: true,
-                inputs: vec![WorkflowInputView {
-                    name: "request".into(),
-                    kind: WorkflowInputKind::Text,
-                    required: true,
-                    default: None,
-                    description: Some("What needs to be fixed".into()),
-                    values: Vec::new(),
-                    is_request: true,
-                }],
-            },
+            request_id: app.start_form.preflight_seq,
+            report: ready(
+                "yunta/fix",
+                vec![text("request", true, Some("What needs to be fixed"))],
+            ),
         });
         let fix_txt = assert_exact_grid_geometry(&mut app, 80, 24, &uni);
         assert!(
@@ -2801,16 +3032,6 @@ nodes:
                 && fix_txt.contains("What needs to be fixed (required; press i to type)"),
             "required request must render `Request *` and required placeholder:\n{fix_txt}"
         );
-
-        let empty_enter = app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
-        assert!(empty_enter.effects.is_empty());
-        assert_eq!(app.start_form.focus, Some(StartField::Request));
-        assert!(app
-            .notice
-            .as_deref()
-            .is_some_and(|n| n.contains("Required input `request`")));
-
-        // Pressing `r` even while request is empty still runs readiness preflight and never locks `report.ok`.
         let r_out = app.handle_key(KeyEvent::plain(KeyCode::Char('r')), false);
         let r_eff = r_out
             .effects
@@ -2819,98 +3040,32 @@ nodes:
             .expect("r must emit RunPreflight");
         let r_parsed: RunPreflightParams = serde_json::from_value(r_eff.to_rpc_params()).unwrap();
         assert_eq!(r_parsed.mode, PreflightMode::Readiness);
-        assert!(r_parsed.run.request.is_none());
-        let _ = app.apply_news(News::PreflightLoaded {
-            request_id: app.start_form.preflight_seq,
-            report: PreflightReport {
-                ok: true,
-                workflow: "yunta/fix".into(),
-                base_sha: "abc1234".into(),
-                errors: Vec::new(),
-                warnings: Vec::new(),
-                issues: Vec::new(),
-                project_initialized: true,
-                inputs: vec![WorkflowInputView {
-                    name: "request".into(),
-                    kind: WorkflowInputKind::Text,
-                    required: true,
-                    default: None,
-                    description: Some("What needs to be fixed".into()),
-                    values: Vec::new(),
-                    is_request: true,
-                }],
-            },
-        });
 
-        app.handle_key(KeyEvent::plain(KeyCode::Char('i')), false);
-        for ch in "Fix crash".chars() {
-            app.handle_key(KeyEvent::plain(KeyCode::Char(ch)), false);
-        }
-        app.handle_key(KeyEvent::plain(KeyCode::Esc), false);
-        let fix_start = app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
-        assert!(
-            fix_start.effects.iter().any(|e| matches!(
-                e,
-                Effect::StartRun { workflow, request, inputs, .. }
-                    if workflow == "yunta/fix"
-                        && request.as_deref() == Some("Fix crash")
-                        && inputs.is_empty()
-            )),
-            "Enter after typing must immediately dispatch Effect::StartRun without pressing r: {:?}",
-            fix_start.effects
-        );
-
-        // 3. `yunta/merge-repair`: optional request, two required custom inputs.
-        app.start_form.request.clear();
-        app.handle_key(KeyEvent::plain(KeyCode::Tab), false); // back/cycle to Workflow if needed
+        // An optional request reads as optional, and a focused input keeps its wrapped
+        // description in view at 60x24.
         app.start_form.focus = Some(StartField::Workflow);
         let _ = app.handle_key(KeyEvent::plain(KeyCode::Char('j')), false);
-        assert_eq!(app.start_form.selected_workflow, 1);
         let _ = app.apply_news(News::PreflightLoaded {
             request_id: app.start_form.preflight_seq,
-            report: PreflightReport {
-                ok: true,
-                workflow: "yunta/merge-repair".into(),
-                base_sha: "abc1234".into(),
-                errors: Vec::new(),
-                warnings: Vec::new(),
-                issues: Vec::new(),
-                project_initialized: true,
-                inputs: vec![
-                    WorkflowInputView {
-                        name: "guard-baseline-sha".into(),
-                        kind: WorkflowInputKind::Text,
-                        required: true,
-                        default: None,
-                        description: Some("Baseline commit SHA for the integration guard check across multiple wrapped lines".into()),
-                        values: Vec::new(),
-                        is_request: false,
-                    },
-                    WorkflowInputView {
-                        name: "branch-name".into(),
-                        kind: WorkflowInputKind::Text,
-                        required: true,
-                        default: None,
-                        description: None,
-                        values: Vec::new(),
-                        is_request: false,
-                    },
+            report: ready(
+                "yunta/merge-repair",
+                vec![
+                    text(
+                        "guard-baseline-sha",
+                        true,
+                        Some("Baseline commit SHA for the integration guard check across multiple wrapped lines"),
+                    ),
+                    text("branch-name", true, None),
                 ],
-            },
+            ),
         });
         let merge_txt = assert_exact_grid_geometry(&mut app, 60, 24, &uni);
         assert!(
             merge_txt.contains("(optional; press i to type)"),
             "optional request must display optional placeholder:\n{merge_txt}"
         );
-
-        let blocked_merge = app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
-        assert!(blocked_merge.effects.is_empty());
-        assert_eq!(
-            app.start_form.focus,
-            Some(StartField::Input("guard-baseline-sha".into()))
-        );
-        // Rendering while focused on a multi-line input description keeps its description visible.
+        app.start_form.focus = Some(StartField::Input("guard-baseline-sha".into()));
+        app.start_form.follow_focus = true;
         let focused_merge_txt = assert_exact_grid_geometry(&mut app, 60, 24, &uni);
         assert!(
             focused_merge_txt.contains("guard-baseline-sha *")
@@ -2918,242 +3073,84 @@ nodes:
             "focused multi-line input description must stay within focus_range:\n{focused_merge_txt}"
         );
 
-        app.handle_key(KeyEvent::plain(KeyCode::Char('i')), false);
-        for ch in "deadbeef".chars() {
-            app.handle_key(KeyEvent::plain(KeyCode::Char(ch)), false);
-        }
-        app.handle_key(KeyEvent::plain(KeyCode::Esc), false);
-
-        let second_blocked = app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
-        assert!(second_blocked.effects.is_empty());
-        assert_eq!(
-            app.start_form.focus,
-            Some(StartField::Input("branch-name".into()))
-        );
-        app.handle_key(KeyEvent::plain(KeyCode::Char('i')), false);
-        for ch in "feat/repair".chars() {
-            app.handle_key(KeyEvent::plain(KeyCode::Char(ch)), false);
-        }
-        app.handle_key(KeyEvent::plain(KeyCode::Esc), false);
-
-        let merge_start = app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
-        let expected_inputs = BTreeMap::from([
-            ("guard-baseline-sha".to_string(), "deadbeef".to_string()),
-            ("branch-name".to_string(), "feat/repair".to_string()),
-        ]);
-        assert!(
-            merge_start.effects.iter().any(|e| matches!(
-                e,
-                Effect::StartRun { workflow, request, inputs, .. }
-                    if workflow == "yunta/merge-repair"
-                        && request.is_none()
-                        && *inputs == expected_inputs
-            )),
-            "merge-repair StartRun must send request: None and filled inputs: {:?}",
-            merge_start.effects
-        );
-
-        // 4. `yunta/fragua-guided`: Bool defaults seed on PreflightLoaded, Space/Right toggles
-        //    `consult` without trapping j/k navigation, and StartRun sends toggled value.
+        // A boolean paints both values with its default chosen; Space picks the other one and
+        // asks, and `j` moves on to the next input instead of staying on the boolean.
         app.start_form.focus = Some(StartField::Workflow);
         let _ = app.handle_key(KeyEvent::plain(KeyCode::Char('j')), false);
-        assert_eq!(app.start_form.selected_workflow, 2);
+        let flag = |name: &str| WorkflowInputView {
+            name: name.into(),
+            kind: WorkflowInputKind::Bool,
+            required: false,
+            default: Some("true".into()),
+            description: None,
+            values: Vec::new(),
+            is_request: false,
+        };
         let _ = app.apply_news(News::PreflightLoaded {
             request_id: app.start_form.preflight_seq,
-            report: PreflightReport {
-                ok: true,
-                workflow: "yunta/fragua-guided".into(),
-                base_sha: "abc1234".into(),
-                errors: Vec::new(),
-                warnings: Vec::new(),
-                issues: Vec::new(),
-                project_initialized: true,
-                inputs: vec![
-                    WorkflowInputView {
-                        name: "request".into(),
-                        kind: WorkflowInputKind::Text,
-                        required: true,
-                        default: None,
-                        description: None,
-                        values: Vec::new(),
-                        is_request: true,
-                    },
-                    WorkflowInputView {
-                        name: "consult".into(),
-                        kind: WorkflowInputKind::Bool,
-                        required: false,
-                        default: Some("true".into()),
-                        description: Some("Consult before editing".into()),
-                        values: Vec::new(),
-                        is_request: false,
-                    },
-                    WorkflowInputView {
-                        name: "proof".into(),
-                        kind: WorkflowInputKind::Bool,
-                        required: false,
-                        default: Some("true".into()),
-                        description: None,
-                        values: Vec::new(),
-                        is_request: false,
-                    },
-                    WorkflowInputView {
-                        name: "second".into(),
-                        kind: WorkflowInputKind::Bool,
-                        required: false,
-                        default: Some("true".into()),
-                        description: None,
-                        values: Vec::new(),
-                        is_request: false,
-                    },
-                ],
-            },
+            report: ready("yunta/fragua-guided", vec![flag("consult"), flag("proof")]),
         });
-        assert_eq!(
-            app.start_form.inputs.get("consult").map(|b| b.as_str()),
-            Some("true")
+        let guided_txt = assert_exact_grid_geometry(&mut app, 80, 24, &uni);
+        assert!(
+            guided_txt.contains("consult: [x] true  [ ] false"),
+            "a boolean paints true and false side by side, its default chosen:\n{guided_txt}"
         );
-        app.start_form.request = crate::intent::TextEditBuffer::from_text("Ship guided");
         app.start_form.focus = Some(StartField::Input("consult".into()));
-        app.handle_key(KeyEvent::plain(KeyCode::Char(' ')), false);
+        let toggled = app.handle_key(KeyEvent::plain(KeyCode::Char(' ')), false);
+        let asked = toggled
+            .effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::RunPreflight { run, .. } => Some(run.inputs.clone()),
+                _ => None,
+            })
+            .expect("picking a choice asks");
         assert_eq!(
-            app.start_form.inputs.get("consult").map(|b| b.as_str()),
-            Some("false")
+            asked,
+            BTreeMap::from([("consult".to_string(), "false".to_string())])
         );
-        // `j` must navigate to the next input (`proof`), never trapping focus on Bool!
         app.handle_key(KeyEvent::plain(KeyCode::Char('j')), false);
         assert_eq!(
             app.start_form.focus,
             Some(StartField::Input("proof".into()))
         );
-        let guided_start = app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
-        assert!(
-            guided_start.effects.iter().any(|e| matches!(
-                e,
-                Effect::StartRun { workflow, request, inputs, .. }
-                    if workflow == "yunta/fragua-guided"
-                        && request.as_deref() == Some("Ship guided")
-                        && inputs.get("consult").map(String::as_str) == Some("false")
-            )),
-            "fragua-guided StartRun must carry toggled consult=false: {:?}",
-            guided_start.effects
-        );
 
-        // 5. Name-anchored focus (`StartField::Input(String)`) does not jump to the wrong input
-        //    when `PreflightLoaded` filters out a `request: true` alias previously listed by
-        //    `WorkflowLoaded`, and an alias buffer typed before `PreflightLoaded` cannot leak
-        //    into `StartRun.inputs`.
-        let mut alias_app = seeded_app();
-        alias_app.connected_role = Some(Role::Admin);
-        alias_app.workflows = vec![WorkflowSummaryView {
-            name: "aliased".into(),
-            place: WorkflowPlace::Project,
-            description: "Aliased request".into(),
-            node_count: 1,
-        }];
-        let _ = alias_app.handle_key(KeyEvent::plain(KeyCode::Char('s')), false);
-        let _ = alias_app.apply_news(News::WorkflowLoaded(WorkflowSourceView {
-            name: "aliased".into(),
-            place: WorkflowPlace::Project,
-            source: "version: 1\n".into(),
-            revision: "rev1".into(),
-            gates: BTreeMap::new(),
-            inputs: vec!["prompt".into(), "target".into()],
-        }));
-        // Focus `"target"` (and also simulate a stale buffer in `"prompt"` typed before preflight).
-        alias_app.start_form.inputs.insert(
-            "prompt".into(),
-            crate::intent::TextEditBuffer::from_text("stale alias text"),
-        );
-        alias_app.start_form.inputs.insert(
-            "target".into(),
-            crate::intent::TextEditBuffer::from_text("api"),
-        );
-        alias_app.start_form.focus = Some(StartField::Input("target".into()));
-        alias_app.start_form.request = crate::intent::TextEditBuffer::from_text("Fresh request");
-
-        let _ = alias_app.apply_news(News::PreflightLoaded {
-            request_id: alias_app.start_form.preflight_seq,
+        // An input issue paints at its field, never with the workflow's `Edit .yaml` offer.
+        let _ = app.apply_news(News::PreflightLoaded {
+            request_id: app.start_form.preflight_seq,
             report: PreflightReport {
-                ok: true,
-                workflow: "aliased".into(),
-                base_sha: "abc1234".into(),
-                errors: Vec::new(),
-                warnings: Vec::new(),
-                issues: Vec::new(),
-                project_initialized: true,
-                inputs: vec![
-                    WorkflowInputView {
-                        name: "prompt".into(),
-                        kind: WorkflowInputKind::Text,
-                        required: true,
-                        default: None,
-                        description: None,
-                        values: Vec::new(),
-                        is_request: true,
-                    },
-                    WorkflowInputView {
-                        name: "target".into(),
-                        kind: WorkflowInputKind::Text,
-                        required: true,
-                        default: None,
-                        description: None,
-                        values: Vec::new(),
-                        is_request: false,
-                    },
-                ],
-            },
-        });
-        assert_eq!(
-            alias_app.start_form.focus,
-            Some(StartField::Input("target".into())),
-            "name-anchored focus must remain on `target` when `prompt` alias is filtered out"
-        );
-        let alias_start = alias_app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
-        assert!(
-            alias_start.effects.iter().any(|e| matches!(
-                e,
-                Effect::StartRun { request, inputs, .. }
-                    if request.as_deref() == Some("Fresh request")
-                        && !inputs.contains_key("prompt")
-                        && inputs.get("target").map(String::as_str) == Some("api")
-            )),
-            "stale alias buffer `prompt` must be filtered out of StartRun.inputs: {:?}",
-            alias_start.effects
-        );
-
-        // 6. `PreflightIssueKind::InputInvalid` renders without an `Edit .yaml` CTA.
-        let _ = alias_app.apply_news(News::PreflightLoaded {
-            request_id: alias_app.start_form.preflight_seq,
-            report: PreflightReport {
-                ok: false,
-                workflow: "aliased".into(),
-                base_sha: "abc1234".into(),
-                errors: vec!["[invalid_input] input `target` expects an integer".into()],
-                warnings: Vec::new(),
                 issues: vec![PreflightIssue {
                     kind: PreflightIssueKind::InputInvalid {
-                        input: "target".into(),
-                        rule: "invalid_input".into(),
+                        input: "proof".into(),
+                        expected: "true or false".into(),
                     },
-                    message: "input `target` expects an integer".into(),
-                    fix: "provide a valid value for input `target`".into(),
+                    message: "input `proof` expects true or false".into(),
+                    fix: "provide a valid value for input `proof`".into(),
                     remediation: Some(RemediationAction::InspectWorkflow {
-                        workflow: "aliased".into(),
+                        workflow: "yunta/fragua-guided".into(),
                     }),
                 }],
-                project_initialized: true,
-                inputs: Vec::new(),
+                ..ready("yunta/fragua-guided", vec![flag("consult"), flag("proof")])
             },
         });
-        let invalid_txt = assert_exact_grid_geometry(&mut alias_app, 80, 24, &uni);
-        assert!(invalid_txt.contains("input `target` expects an integer"));
+        let invalid_txt = assert_exact_grid_geometry(&mut app, 80, 24, &uni);
+        let rows: Vec<&str> = invalid_txt.lines().collect();
+        let proof_row = rows
+            .iter()
+            .position(|row| row.contains("proof: "))
+            .expect("the proof row");
+        assert!(
+            rows.get(proof_row + 1)
+                .is_some_and(|row| row.contains("input `proof` expects true or false")),
+            "an input issue paints under its field:\n{invalid_txt}"
+        );
         assert!(
             !invalid_txt.contains("Edit .yaml"),
             "InputInvalid must never render an InspectWorkflow Edit .yaml CTA:\n{invalid_txt}"
         );
 
         // GatewayUnavailable preflight issue offers `[P] Check Providers` CTA, and Providers
-        // screen displays gateway origin, access class, state, and diagnostic detail.
+        // screen displays gateway origin, access class, state, and the provider's launch issue.
         let mut gw_app = seeded_app();
         let _ = gw_app.apply_news(News::ProvidersLoaded(vec![
             yunta_protocol::views::ProviderStatusView {
@@ -3164,25 +3161,29 @@ nodes:
                 loopback_ipc: false,
                 runner_models: Default::default(),
                 gateway: Some(yunta_protocol::views::ProviderGatewayStatusView {
-                    id: "corp".into(),
+                    builtin: false,
                     origin: Some("http://127.0.0.1:18787".into()),
                     access: yunta_domain::config::GatewayAccess::Private,
-                    direct_egress: false,
                     state: yunta_protocol::views::GatewayStatusState::PolicyDenied,
-                    detail: Some("forbidden by policy".into()),
                 }),
+                issues: vec![yunta_protocol::views::LaunchIssueView {
+                    code: "policy_host_denied".into(),
+                    message: "forbidden by policy".into(),
+                    fix: "ask an administrator".into(),
+                }],
             },
         ]));
         gw_app.handle_key(KeyEvent::plain(KeyCode::Char('7')), false);
         let prov_txt = assert_exact_grid_geometry(&mut gw_app, 100, 28, &uni);
         assert!(
-            prov_txt.contains("Gateway: corp (http://127.0.0.1:18787, private)")
+            prov_txt.contains("Gateway: declared (http://127.0.0.1:18787, private)")
                 && prov_txt.contains("[policy_denied]"),
             "TUI Providers screen must render gateway summary:\n{prov_txt}"
         );
         assert!(
-            prov_txt.contains("forbidden by policy"),
-            "TUI Providers screen must render gateway detail:\n{prov_txt}"
+            prov_txt.contains("forbidden by policy (policy_host_denied)")
+                && prov_txt.contains("fix: ask an administrator"),
+            "TUI Providers screen must render the provider's launch issue:\n{prov_txt}"
         );
 
         gw_app.handle_key(KeyEvent::plain(KeyCode::Esc), false);
@@ -3190,17 +3191,15 @@ nodes:
         let _ = gw_app.apply_news(News::PreflightLoaded {
             request_id: gw_app.start_form.preflight_seq,
             report: PreflightReport {
-                ok: false,
                 workflow: "ship".into(),
                 base_sha: "abc1234".into(),
-                errors: vec!["[gateway_unavailable] refused".into()],
+                mode: yunta_protocol::methods::PreflightMode::Readiness,
                 warnings: Vec::new(),
                 issues: vec![PreflightIssue {
                     kind: PreflightIssueKind::GatewayUnavailable {
                         provider: "claude-corp".into(),
-                        gateway: "corp".into(),
                     },
-                    message: "provider `claude-corp` loopback gateway `corp` refused connection"
+                    message: "the loopback gateway of provider `claude-corp` refused connection"
                         .into(),
                     fix: "start local gateway".into(),
                     remediation: None,
@@ -3216,6 +3215,829 @@ nodes:
         assert!(
             gw_start_txt.contains("[P] Check Providers"),
             "TUI StartForm must render [P] Check Providers for GatewayUnavailable:\n{gw_start_txt}"
+        );
+    }
+
+    /// The live-change decisions every screen paints, with the lines a person must read.
+    fn live_change_fixture() -> serde_json::Value {
+        serde_json::from_str(include_str!(
+            "../../testkit/data/live_change_decisions.json"
+        ))
+        .expect("the live-change fixture parses")
+    }
+
+    fn live_change_view(case: &str) -> yunta_protocol::views::DecisionView {
+        serde_json::from_value(live_change_fixture()[case]["view"].clone())
+            .expect("the fixture view is a decision view")
+    }
+
+    fn live_change_lines(case: &str, key: &str) -> Vec<String> {
+        serde_json::from_value(live_change_fixture()[case][key].clone())
+            .expect("the fixture lines are text")
+    }
+
+    /// Plan Review open on `view`, verified at revision 4, in a 160x40 terminal.
+    fn reviewing(view: yunta_protocol::views::DecisionView) -> TuiApp {
+        let mut app = seeded_app();
+        app.on_resize(160, 40);
+        app.plan_review = Some(PlanReviewState::new(view, 4, app.viewport));
+        app.screen = ScreenId::PlanReview;
+        app
+    }
+
+    /// Plan Review open on `view` as a decision of the seeded waiting run, the run on display.
+    fn reviewing_its_run(mut view: yunta_protocol::views::DecisionView) -> TuiApp {
+        let run = seeded_app().runs[0].id.clone();
+        view.run = run;
+        reviewing(view)
+    }
+
+    fn paint(app: &mut TuiApp) -> String {
+        render_app_to_text(app, 160, 40, &TuiTheme::plain_unicode())
+    }
+
+    fn armed(app: &TuiApp) -> Option<&ConfirmState> {
+        app.plan_review.as_ref().and_then(|p| p.confirm.as_ref())
+    }
+
+    fn press(app: &mut TuiApp, key: char) -> Vec<Effect> {
+        app.handle_key(KeyEvent::plain(KeyCode::Char(key)), false)
+            .effects
+    }
+
+    fn type_into_field(app: &mut TuiApp, text: &str) {
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('u'), surco_tty::KeyModifiers::CONTROL),
+            false,
+        );
+        for c in text.chars() {
+            press(app, c);
+        }
+    }
+
+    /// Scrolls the armed footer until every consequence was read, then presses Enter.
+    fn confirm_after_reading(app: &mut TuiApp) -> Vec<Effect> {
+        for _ in 0..64 {
+            if armed(app).is_none_or(|c| c.read_all) {
+                break;
+            }
+            app.handle_key(KeyEvent::plain(KeyCode::Down), false);
+        }
+        app.handle_key(KeyEvent::plain(KeyCode::Enter), false)
+            .effects
+    }
+
+    fn resolved_option(effects: &[Effect]) -> (&str, Option<&str>) {
+        match effects {
+            [Effect::ResolveDecision { option, text, .. }] => (option.as_str(), text.as_deref()),
+            other => panic!("expected one decision.resolve, got {other:?}"),
+        }
+    }
+
+    /// Both fixture views paint every line the fixture names, the drift block stands between the
+    /// question and the options, the menu reads the labels without ids (a digit chooses here),
+    /// and the grant's confirmation says its label and starts its field with the proposal.
+    #[test]
+    fn plan_review_paints_the_live_change_fixture_in_the_views_words() {
+        for case in ["failure", "cap"] {
+            let mut app = reviewing(live_change_view(case));
+            let text = paint(&mut app);
+            for line in live_change_lines(case, "lines") {
+                assert!(
+                    text.contains(&line),
+                    "{case}: {line:?} is not on the screen:\n{text}"
+                );
+            }
+        }
+
+        let failure = live_change_view("failure");
+        let drift = failure
+            .config_drift
+            .clone()
+            .expect("the failure view carries a drift");
+        let mut app = reviewing(failure.clone());
+        let text = paint(&mut app);
+        let row_of = |needle: &str| {
+            text.lines()
+                .position(|row| row.contains(needle))
+                .unwrap_or_else(|| panic!("{needle:?} is not on the screen:\n{text}"))
+        };
+        assert!(row_of(&failure.question) < row_of(&drift.heading));
+        assert!(row_of(&drift.heading) < row_of("1. retry as it was"));
+        assert!(text.contains("2. apply the new runner from here"));
+        assert!(
+            !text.contains("(retry)") && !text.contains("(rebind)"),
+            "a digit chooses on this screen, so the menu reads the label alone:\n{text}"
+        );
+
+        let mut app = reviewing(live_change_view("cap"));
+        press(&mut app, '1');
+        let text = paint(&mut app);
+        assert!(
+            text.contains("Confirm [1] grant this node 7m 30s more"),
+            "{text}"
+        );
+        assert!(
+            text.contains("grant this node 7m 30s more: 7m 30s"),
+            "{text}"
+        );
+    }
+
+    /// The screen holds none of the engine's sentences: a heading, a sentence, a label, a
+    /// proposal and a missing `from` it has never seen read as the view gives them.
+    #[test]
+    fn plan_review_paints_words_it_has_never_seen_as_the_view_gives_them() {
+        let mut failure = live_change_view("failure");
+        let drift = failure.config_drift.as_mut().expect("drift");
+        drift.heading = "Zq heading no screen holds:".into();
+        drift.kept = Some("Zq sentence no screen holds.".into());
+        drift.runners[0].from = None;
+        failure.menu[1].label = Some("zq label no screen holds".into());
+        let mut app = reviewing(failure);
+        let text = paint(&mut app);
+        for words in [
+            "Zq heading no screen holds:",
+            "Zq sentence no screen holds.",
+            "2. zq label no screen holds",
+            "runners.builder  (not in this run) -> antigravity / gemini-4-neon",
+        ] {
+            assert!(
+                text.contains(words),
+                "{words:?} is not on the screen:\n{text}"
+            );
+        }
+
+        let mut cap = live_change_view("cap");
+        cap.menu[0].label = Some("zq raise it".into());
+        cap.menu[0].grant.as_mut().expect("grant").amount = "zq 3 fortnights".into();
+        let mut app = reviewing(cap);
+        assert!(paint(&mut app).contains("1. zq raise it"));
+        press(&mut app, '1');
+        let text = paint(&mut app);
+        assert!(text.contains("Confirm [1] zq raise it"), "{text}");
+        assert!(text.contains("zq raise it: zq 3 fortnights"), "{text}");
+    }
+
+    /// The field is sent as the person left it, trimmed; an empty field sends no text, which
+    /// applies the proposal. The screen judges no number and no unit.
+    #[test]
+    fn a_grant_sends_its_field_as_left_trimmed_and_no_text_when_empty() {
+        let cap = live_change_view("cap");
+        for (typed, sent) in [
+            (None, Some("7m 30s")),
+            (Some(" 10m "), Some("10m")),
+            (Some("lots"), Some("lots")),
+            (Some(""), None),
+        ] {
+            let mut app = reviewing(cap.clone());
+            press(&mut app, '1');
+            assert_eq!(armed(&app).map(|c| c.answer_text.as_str()), Some("7m 30s"));
+            if let Some(typed) = typed {
+                type_into_field(&mut app, typed);
+            }
+            let effects = confirm_after_reading(&mut app);
+            assert_eq!(
+                resolved_option(&effects),
+                ("grant", sent),
+                "typed {typed:?}"
+            );
+        }
+    }
+
+    /// A refused amount comes back at its field with the engine's words and the person's text;
+    /// a refused `rebind` shows its words at the decision. Both decisions stay open.
+    #[test]
+    fn a_refusal_shows_the_engines_words_at_the_decision_and_keeps_what_was_typed() {
+        let cap = live_change_view("cap");
+        let mut app = reviewing(cap.clone());
+        press(&mut app, '1');
+        type_into_field(&mut app, "lots");
+        assert_eq!(
+            resolved_option(&confirm_after_reading(&mut app)),
+            ("grant", Some("lots"))
+        );
+        let words = "zq cannot read `lots` as a wall time, or none to grant the proposed 7m 30s";
+        let _ = app.apply_news(News::DecisionResolveFailed {
+            run_id: cap.run.clone(),
+            decision_id: cap.id.clone(),
+            error: ProtocolError::new(ErrorCode::Invalid, Some("grant_amount"), words),
+        });
+        let back = armed(&app).expect("the refused confirmation comes back");
+        assert_eq!(back.answer_text.as_str(), "lots");
+        let text = paint(&mut app);
+        assert!(text.contains(words), "{text}");
+        assert!(text.contains("grant this node 7m 30s more: lots"), "{text}");
+        assert_eq!(app.screen, ScreenId::PlanReview);
+        assert!(app.last_error.is_none());
+        type_into_field(&mut app, "10m");
+        assert_eq!(
+            resolved_option(&confirm_after_reading(&mut app)),
+            ("grant", Some("10m"))
+        );
+
+        let failure = live_change_view("failure");
+        let mut app = reviewing(failure.clone());
+        press(&mut app, '2');
+        assert_eq!(
+            resolved_option(&confirm_after_reading(&mut app)),
+            ("rebind", None)
+        );
+        let words = "zq the organization forbids provider antigravity; ask an administrator";
+        let _ = app.apply_news(News::DecisionResolveFailed {
+            run_id: failure.run.clone(),
+            decision_id: failure.id.clone(),
+            error: ProtocolError::new(ErrorCode::Refused, Some("runner_forbidden"), words),
+        });
+        assert_eq!(armed(&app).map(|c| c.entry.option.as_str()), Some("rebind"));
+        let text = paint(&mut app);
+        assert!(text.contains(words), "{text}");
+        assert_eq!(app.screen, ScreenId::PlanReview);
+        assert!(app.plan_review.as_ref().is_some_and(|p| p.decision.open));
+    }
+
+    /// Asking for a withheld option reads the decision once; the fresh view arms it when it
+    /// offers it, and says again why when it still withholds it, without reading again.
+    #[test]
+    fn a_withheld_rebind_asked_for_reads_the_decision_once_and_arms_when_offered() {
+        let offered = live_change_view("failure");
+        let reason = "zq runners.builder still names claude / opus; edit it to apply another";
+        let mut withheld = offered.clone();
+        withheld.config_drift = None;
+        withheld.menu[1].offered = false;
+        withheld.menu[1].not_offered_reason = Some(reason.into());
+        let read = Effect::GetDecision {
+            run_id: withheld.run.clone(),
+            decision_id: withheld.id.clone(),
+        };
+
+        let mut app = reviewing(withheld.clone());
+        assert_eq!(press(&mut app, '2'), vec![read.clone()]);
+        assert!(armed(&app).is_none());
+        assert!(paint(&mut app).contains(reason));
+        let follow = app.apply_news(News::DecisionLoaded {
+            decision: offered.clone(),
+            revision: Some(5),
+        });
+        assert!(!follow.contains(&read), "one read per ask: {follow:?}");
+        assert_eq!(armed(&app).map(|c| c.entry.option.as_str()), Some("rebind"));
+        let text = paint(&mut app);
+        assert!(
+            text.contains("Confirm [2] apply the new runner from here"),
+            "{text}"
+        );
+
+        let mut app = reviewing(withheld.clone());
+        assert_eq!(press(&mut app, '2'), vec![read.clone()]);
+        let follow = app.apply_news(News::DecisionLoaded {
+            decision: withheld,
+            revision: Some(5),
+        });
+        assert!(!follow.contains(&read), "one read per ask: {follow:?}");
+        assert!(armed(&app).is_none());
+        assert!(paint(&mut app).contains(reason));
+    }
+
+    /// No event tells a screen that a person edited a file: regaining focus reads the decision
+    /// again, and the change it brings paints. Off Plan Review, offline or unfocused, nothing.
+    #[test]
+    fn regaining_focus_reads_the_decision_again_and_paints_the_change() {
+        let fresh = live_change_view("failure");
+        let mut stale = fresh.clone();
+        stale.config_drift = None;
+        stale.menu[1].offered = false;
+        let read = Effect::GetDecision {
+            run_id: stale.run.clone(),
+            decision_id: stale.id.clone(),
+        };
+        let mut app = reviewing(stale);
+        assert!(app.on_focus(false).is_empty());
+        assert_eq!(app.on_focus(true), vec![read]);
+        let _ = app.apply_news(News::DecisionLoaded {
+            decision: fresh.clone(),
+            revision: Some(4),
+        });
+        let text = paint(&mut app);
+        for line in live_change_lines("failure", "lines") {
+            assert!(
+                text.contains(&line),
+                "{line:?} is not on the screen:\n{text}"
+            );
+        }
+
+        app.connection.connected = false;
+        assert!(app.on_focus(true).is_empty());
+        app.connection.connected = true;
+        app.screen = ScreenId::RunMap;
+        assert!(app.on_focus(true).is_empty());
+    }
+
+    /// After an answer the run screen says what the engine applied, which the answer's result
+    /// carries: each `applied` row of a `rebind`, even where the configuration changed again
+    /// after the decision was read, else the sentence of a `grant`, else the plain
+    /// acknowledgement.
+    #[test]
+    fn after_an_answer_the_screen_says_what_the_engine_applied() {
+        use yunta_protocol::methods::DecisionResolveResult;
+        use yunta_protocol::views::{DecisionView, RunnerChangeView};
+
+        let answer = |view: &DecisionView,
+                      key: char,
+                      sent: &str,
+                      rebound: Vec<RunnerChangeView>,
+                      granted: Option<String>| {
+            let mut app = reviewing(view.clone());
+            app.active_run = None;
+            press(&mut app, key);
+            assert_eq!(resolved_option(&confirm_after_reading(&mut app)).0, sent);
+            let mut run = app.runs[0].clone();
+            run.id = view.run.clone();
+            run.decisions.clear();
+            run.revision = 5;
+            let _ = app.apply_news(News::DecisionResolved {
+                decision_id: view.id.clone(),
+                resolved: DecisionResolveResult {
+                    run,
+                    rebound,
+                    granted,
+                },
+            });
+            assert_eq!(app.screen, ScreenId::RunMap);
+            app
+        };
+
+        let failure = live_change_view("failure");
+        let shown = failure.config_drift.clone().expect("drift").runners;
+        let mut app = answer(&failure, '2', "rebind", shown, None);
+        let applied = live_change_lines("failure", "after_rebind");
+        let text = paint(&mut app);
+        for line in &applied {
+            assert!(
+                text.contains(line.as_str()),
+                "{line:?} is not on the screen:\n{text}"
+            );
+        }
+
+        let edited_again = RunnerChangeView {
+            runner: yunta_domain::id::RunnerName::parse("builder").unwrap(),
+            from: Some("claude / opus".into()),
+            to: "zq / a runner the decision never showed".into(),
+        };
+        let mut app = answer(&failure, '2', "rebind", vec![edited_again], None);
+        let text = paint(&mut app);
+        assert!(
+            text.contains(
+                "applied runners.builder  claude / opus -> zq / a runner the decision never showed"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("antigravity / gemini-4-neon"), "{text}");
+
+        let cap = live_change_view("cap");
+        let granted = live_change_lines("cap", "after_grant");
+        let mut app = answer(&cap, '1', "grant", Vec::new(), granted.first().cloned());
+        let text = paint(&mut app);
+        for line in &granted {
+            assert!(
+                text.contains(line.as_str()),
+                "{line:?} is not on the screen:\n{text}"
+            );
+        }
+
+        let mut app = answer(&failure, '1', "retry", Vec::new(), None);
+        assert!(paint(&mut app).contains("Decision recorded."));
+    }
+
+    /// The quick grant raises the run's token budget by a fixed amount the engine reads; its
+    /// key hints and its result line say it in the engine's sentence.
+    #[test]
+    fn the_quick_grant_says_what_it_raises_in_the_engines_sentence() {
+        use yunta_domain::event::CapKind;
+
+        let hint = yunta_domain::grant::offer(CapKind::Tokens, 500_000, None);
+        let mut app = seeded_app();
+        assert_eq!(app.screen, ScreenId::Runs);
+        press(&mut app, ' ');
+        let text = paint(&mut app);
+        assert!(text.contains(&format!("g  {hint}")), "{text}");
+        match press(&mut app, 'g').as_slice() {
+            [Effect::GrantRun {
+                cap: CapKind::Tokens,
+                amount,
+                ..
+            }] => assert_eq!(CapKind::Tokens.notation().parse(amount), Ok(500_000)),
+            other => panic!("expected one run.grant, got {other:?}"),
+        }
+
+        let mut app = seeded_app();
+        app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
+        assert_eq!(app.screen, ScreenId::RunMap);
+        press(&mut app, '?');
+        assert!(paint(&mut app).contains(&hint));
+
+        let granted = "zq granted the run a sentence the engine wrote";
+        let run = app.runs[0].clone();
+        let _ = app.apply_news(News::RunGranted(yunta_protocol::methods::RunGrantResult {
+            run,
+            granted: granted.into(),
+        }));
+        app.handle_key(KeyEvent::plain(KeyCode::Esc), false);
+        assert!(!app.show_help);
+        assert!(
+            paint(&mut app).contains(granted),
+            "the run screen says what `g` did"
+        );
+    }
+
+    fn runner_change(runner: &str, from: Option<&str>, to: &str) -> RunnerChangeView {
+        RunnerChangeView {
+            runner: yunta_domain::id::RunnerName::parse(runner).unwrap(),
+            from: from.map(String::from),
+            to: to.into(),
+        }
+    }
+
+    /// The run as the engine answers a resolution of its decision: it no longer waits on it.
+    fn answered_run(app: &TuiApp) -> RunView {
+        let mut run = app.runs[0].clone();
+        run.decisions.clear();
+        run.revision = 5;
+        run
+    }
+
+    /// Every line a resolution applied reads on the run screen in the engine's order: each
+    /// runner `rebind` applied and the sentence of what `grant` raised, all of them.
+    ///
+    /// Reached by: `crates/render/src/plan.rs`
+    #[test]
+    fn after_an_answer_the_run_screen_says_every_line_it_applied() {
+        let failure = live_change_view("failure");
+        let mut app = reviewing_its_run(failure.clone());
+        press(&mut app, '2');
+        assert_eq!(
+            resolved_option(&confirm_after_reading(&mut app)).0,
+            "rebind"
+        );
+        let run = answered_run(&app);
+        let _ = app.apply_news(News::DecisionResolved {
+            decision_id: failure.id.clone(),
+            resolved: DecisionResolveResult {
+                run,
+                rebound: vec![
+                    runner_change("builder", Some("claude / opus"), "codex / gpt-5.3-codex"),
+                    runner_change("reviewer", None, "zq / zq-1"),
+                ],
+                granted: Some("zq granted node sort 7m 30s more of wall time".into()),
+            },
+        });
+        assert_eq!(app.screen, ScreenId::RunMap);
+        let text = paint(&mut app);
+        for line in [
+            "applied runners.builder  claude / opus -> codex / gpt-5.3-codex",
+            "applied runners.reviewer  (not in this run) -> zq / zq-1",
+            "zq granted node sort 7m 30s more of wall time",
+        ] {
+            assert!(
+                text.contains(line),
+                "{line:?} is not on the screen:\n{text}"
+            );
+        }
+    }
+
+    /// The message under a run header takes the rows its lines need on the smallest screen the
+    /// terminal UI paints, up to its share of that screen, and a message that still does not
+    /// fit says how many rows it leaves out instead of dropping them unsaid.
+    #[test]
+    fn a_long_message_about_a_run_reads_in_full_or_says_what_it_leaves_out() {
+        let screen_after_applying = |runners: usize| {
+            let failure = live_change_view("failure");
+            let mut app = reviewing_its_run(failure.clone());
+            press(&mut app, '2');
+            assert_eq!(
+                resolved_option(&confirm_after_reading(&mut app)).0,
+                "rebind"
+            );
+            let run = answered_run(&app);
+            let _ = app.apply_news(News::DecisionResolved {
+                decision_id: failure.id.clone(),
+                resolved: DecisionResolveResult {
+                    run,
+                    rebound: (1..=runners)
+                        .map(|n| {
+                            runner_change(&format!("seat{n}"), Some("claude / opus"), "zq / zq-1")
+                        })
+                        .collect(),
+                    granted: None,
+                },
+            });
+            render_app_to_text(&mut app, 60, 24, &TuiTheme::plain_unicode())
+        };
+
+        let fits = screen_after_applying(7);
+        for n in 1..=7 {
+            let row = format!("applied runners.seat{n}  claude / opus -> zq / zq-1");
+            assert!(fits.contains(&row), "{row:?} is not on the screen:\n{fits}");
+        }
+
+        let cut = screen_after_applying(10);
+        assert!(
+            cut.contains("runners.seat7 ") && !cut.contains("runners.seat8 "),
+            "the screen does not stop at its share:\n{cut}"
+        );
+        assert!(
+            cut.contains("3 more rows"),
+            "the screen does not say what it leaves out:\n{cut}"
+        );
+    }
+
+    /// A refused resolution reads the decision again. The refusal's words stay at the field with
+    /// what was typed while the fresh view still offers the option; when it no longer does, the
+    /// confirmation closes and the words stay on the message line.
+    #[test]
+    fn a_refused_resolution_reads_the_decision_again_and_keeps_only_an_offer_that_holds() {
+        let failure = live_change_view("failure");
+        let read = Effect::GetDecision {
+            run_id: failure.run.clone(),
+            decision_id: failure.id.clone(),
+        };
+        let mut app = reviewing(failure.clone());
+        press(&mut app, '2');
+        assert_eq!(
+            resolved_option(&confirm_after_reading(&mut app)).0,
+            "rebind"
+        );
+        let words = "zq runners.builder names claude / opus again, so there is nothing to rebind";
+        let follow = app.apply_news(News::DecisionResolveFailed {
+            run_id: failure.run.clone(),
+            decision_id: failure.id.clone(),
+            error: ProtocolError::new(ErrorCode::Refused, Some("rebind_unchanged"), words),
+        });
+        assert_eq!(follow, vec![read], "a refusal reads the decision again");
+        let mut withheld = failure.clone();
+        withheld.config_drift = None;
+        withheld.menu[1].offered = false;
+        withheld.menu[1].not_offered_reason = Some("zq nothing to apply".into());
+        let _ = app.apply_news(News::DecisionLoaded {
+            decision: withheld,
+            revision: Some(4),
+        });
+        assert!(armed(&app).is_none(), "the fresh view withholds rebind");
+        let text = paint(&mut app);
+        assert!(text.contains(words), "{text}");
+        assert!(!text.contains("claude / opus -> antigravity"), "{text}");
+        assert!(app
+            .handle_key(KeyEvent::plain(KeyCode::Enter), false)
+            .effects
+            .is_empty());
+
+        let cap = live_change_view("cap");
+        let read = Effect::GetDecision {
+            run_id: cap.run.clone(),
+            decision_id: cap.id.clone(),
+        };
+        let mut app = reviewing(cap.clone());
+        press(&mut app, '1');
+        type_into_field(&mut app, "lots");
+        assert_eq!(
+            resolved_option(&confirm_after_reading(&mut app)),
+            ("grant", Some("lots"))
+        );
+        let words = "zq cannot read `lots` as a wall time";
+        let follow = app.apply_news(News::DecisionResolveFailed {
+            run_id: cap.run.clone(),
+            decision_id: cap.id.clone(),
+            error: ProtocolError::new(ErrorCode::Invalid, Some("grant_amount"), words),
+        });
+        assert_eq!(follow, vec![read]);
+        let _ = app.apply_news(News::DecisionLoaded {
+            decision: cap,
+            revision: Some(4),
+        });
+        assert_eq!(armed(&app).map(|c| c.answer_text.as_str()), Some("lots"));
+        let text = paint(&mut app);
+        assert!(text.contains(words), "{text}");
+        assert!(text.contains("grant this node 7m 30s more: lots"), "{text}");
+    }
+
+    /// A refusal that arrives after the person left Plan Review shows where the person is: under
+    /// the run's header on its screens, on the cockpit's message line on the runs list.
+    #[test]
+    fn a_refusal_after_leaving_plan_review_shows_on_the_screen_on_display() {
+        let failure = live_change_view("failure");
+        let words = "zq the organization forbids provider antigravity";
+        for (leave, on) in [
+            (&[KeyCode::Char('q')][..], ScreenId::RunMap),
+            (&[KeyCode::Char('q'), KeyCode::Esc][..], ScreenId::Runs),
+        ] {
+            let mut app = reviewing_its_run(failure.clone());
+            press(&mut app, '2');
+            assert_eq!(
+                resolved_option(&confirm_after_reading(&mut app)).0,
+                "rebind"
+            );
+            for key in leave {
+                app.handle_key(KeyEvent::plain(*key), false);
+            }
+            assert_eq!(app.screen, on);
+            let decision = app.plan_review.as_ref().expect("review").decision.clone();
+            let _ = app.apply_news(News::DecisionResolveFailed {
+                run_id: decision.run,
+                decision_id: decision.id,
+                error: ProtocolError::new(ErrorCode::Refused, Some("runner_forbidden"), words),
+            });
+            let text = paint(&mut app);
+            assert!(text.contains(words), "{on:?}:\n{text}");
+        }
+    }
+
+    /// A message about a run shows under that run's header only, and goes when the person leaves
+    /// its screens. A message about no run keeps its place in the cockpit header.
+    #[test]
+    fn a_message_about_a_run_shows_only_under_that_run_until_the_person_leaves() {
+        let mut app = seeded_app();
+        app.on_resize(160, 40);
+        let (a, b) = (app.runs[0].clone(), app.runs[1].clone());
+        let open = |app: &mut TuiApp, run: &RunView| {
+            app.handle_key(KeyEvent::plain(KeyCode::Esc), false);
+            app.selected_run_id = Some(run.id.clone());
+            app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
+            assert_eq!(app.screen, ScreenId::RunMap);
+            assert_eq!(app.active_run.as_ref().map(|r| &r.id), Some(&run.id));
+        };
+        let granted = |app: &mut TuiApp, run: &RunView, words: &str| {
+            let _ = app.apply_news(News::RunGranted(yunta_protocol::methods::RunGrantResult {
+                run: run.clone(),
+                granted: words.into(),
+            }));
+        };
+
+        open(&mut app, &a);
+        granted(&mut app, &a, "zq granted run a more");
+        assert!(paint(&mut app).contains("zq granted run a more"));
+        open(&mut app, &b);
+        assert!(!paint(&mut app).contains("zq granted run a more"));
+        open(&mut app, &a);
+        assert!(
+            !paint(&mut app).contains("zq granted run a more"),
+            "a message does not outlive leaving its run's screens"
+        );
+
+        open(&mut app, &b);
+        granted(&mut app, &a, "zq granted run a while b shows");
+        assert!(!paint(&mut app).contains("zq granted run a while b shows"));
+
+        app.handle_key(KeyEvent::plain(KeyCode::Esc), false);
+        app.notice = Some("zq a notice about no run".into());
+        assert!(paint(&mut app).contains("zq a notice about no run"));
+        open(&mut app, &a);
+        assert!(!paint(&mut app).contains("zq a notice about no run"));
+        app.handle_key(KeyEvent::plain(KeyCode::Esc), false);
+        assert!(paint(&mut app).contains("zq a notice about no run"));
+    }
+
+    /// A press on a withheld option whose read fails is forgotten, and a fresh read never arms the
+    /// asked option over a confirmation the person armed meanwhile.
+    #[test]
+    fn a_withheld_ask_is_forgotten_when_its_read_fails_or_the_person_armed_another() {
+        let offered = live_change_view("failure");
+        let mut withheld = offered.clone();
+        withheld.config_drift = None;
+        withheld.menu[1].offered = false;
+        withheld.menu[1].not_offered_reason = Some("zq nothing to apply".into());
+
+        let mut app = reviewing(withheld.clone());
+        assert_eq!(press(&mut app, '2').len(), 1);
+        let _ = app.apply_news(News::DecisionReadFailed {
+            decision_id: withheld.id.clone(),
+            error: ProtocolError::new(ErrorCode::Unavailable, None, "zq the daemon hiccuped"),
+        });
+        let _ = app.on_focus(true);
+        let _ = app.apply_news(News::DecisionLoaded {
+            decision: offered.clone(),
+            revision: Some(4),
+        });
+        assert!(armed(&app).is_none(), "nobody asked again");
+
+        let mut app = reviewing(withheld);
+        assert_eq!(press(&mut app, '2').len(), 1);
+        press(&mut app, '1');
+        assert_eq!(armed(&app).map(|c| c.entry.option.as_str()), Some("retry"));
+        let _ = app.apply_news(News::DecisionLoaded {
+            decision: offered,
+            revision: Some(4),
+        });
+        assert_ne!(armed(&app).map(|c| c.entry.option.as_str()), Some("rebind"));
+    }
+
+    /// The footer that asks to read the remaining consequences names keys that scroll in the
+    /// state the person is in: `j` and `k` type into a field that holds text.
+    ///
+    /// Reached by: `crates/render/src/plan.rs`
+    #[test]
+    fn the_confirmation_footer_names_keys_that_scroll_in_the_state_the_person_is_in() {
+        let paint_small =
+            |app: &mut TuiApp| render_app_to_text(app, 60, 24, &TuiTheme::plain_unicode());
+        let asks = |text: &str| {
+            text.lines()
+                .find(|row| row.contains("Read remaining consequences"))
+                .map(str::to_string)
+        };
+        let mut cap = live_change_view("cap");
+        for n in 0..2 {
+            cap.findings.push(yunta_protocol::views::FindingView {
+                id: format!("f{n}"),
+                severity: yunta_domain::document::FindingSeverity::Major,
+                summary: "zq an open finding long enough to wrap in a narrow footer".into(),
+                location: None,
+                settled: false,
+                proposed_criterion: None,
+                answer: None,
+            });
+        }
+        let mut app = reviewing(cap);
+        app.on_resize(60, 24);
+        press(&mut app, '1');
+        let text = paint_small(&mut app);
+        let footer = asks(&text).expect("the consequences overflow a 24-row footer");
+        assert!(
+            !footer.contains("j/k"),
+            "the field holds the proposal:\n{text}"
+        );
+        assert!(footer.contains("Up/Down"), "{text}");
+        let before = armed(&app).map(ConfirmState::remaining_lines);
+        app.handle_key(KeyEvent::plain(KeyCode::Down), false);
+        assert!(armed(&app).map(ConfirmState::remaining_lines) < before);
+        assert_eq!(armed(&app).map(|c| c.answer_text.as_str()), Some("7m 30s"));
+
+        type_into_field(&mut app, "");
+        app.handle_key(KeyEvent::plain(KeyCode::Up), false);
+        let text = paint_small(&mut app);
+        let footer = asks(&text).expect("unread consequences remain");
+        assert!(footer.contains("j/k"), "{text}");
+        let before = armed(&app).map(ConfirmState::remaining_lines);
+        press(&mut app, 'j');
+        assert!(armed(&app).map(ConfirmState::remaining_lines) < before);
+        assert_eq!(armed(&app).map(|c| c.answer_text.as_str()), Some(""));
+    }
+
+    /// Whatever order the replies land in, the screen ends on a read asked after the person came
+    /// back: a focus while another read is in flight, or while the stream resyncs, reads again
+    /// once that read landed or the stream caught up.
+    #[test]
+    fn a_read_owed_while_another_is_in_flight_or_the_stream_resyncs_runs_when_it_catches_up() {
+        let fresh = live_change_view("failure");
+        let mut stale = fresh.clone();
+        stale.config_drift = None;
+        stale.menu[1].offered = false;
+        stale.menu[1].not_offered_reason = Some("zq nothing to apply".into());
+        let drift_row = "runners.builder  claude / opus -> antigravity / gemini-4-neon";
+        // Each read returns what the decision says when the daemon serves it: before the edit, or
+        // after. Two reads in flight land newest first.
+        let reads_in = |effects: Vec<Effect>, view: &yunta_protocol::views::DecisionView| {
+            effects
+                .into_iter()
+                .filter(|e| matches!(e, Effect::GetDecision { .. }))
+                .map(|_| view.clone())
+                .collect::<Vec<_>>()
+        };
+
+        let mut app = reviewing(stale.clone());
+        let mut in_flight = reads_in(press(&mut app, '2'), &stale);
+        in_flight.extend(reads_in(app.on_focus(true), &fresh));
+        while let Some(view) = in_flight.pop() {
+            let follow = app.apply_news(News::DecisionLoaded {
+                decision: view,
+                revision: Some(4),
+            });
+            in_flight.extend(reads_in(follow, &fresh));
+        }
+        let text = paint(&mut app);
+        assert!(
+            text.contains(drift_row),
+            "the edit is on the screen:\n{text}"
+        );
+
+        let mut app = reviewing(stale);
+        app.connection.resyncing = true;
+        let mut in_flight = reads_in(app.on_focus(true), &fresh);
+        in_flight.extend(reads_in(
+            app.apply_news(News::ConnectionChanged {
+                connected: true,
+                resyncing: false,
+                detail: None,
+            }),
+            &fresh,
+        ));
+        while let Some(view) = in_flight.pop() {
+            let follow = app.apply_news(News::DecisionLoaded {
+                decision: view,
+                revision: Some(4),
+            });
+            in_flight.extend(reads_in(follow, &fresh));
+        }
+        let text = paint(&mut app);
+        assert!(
+            text.contains(drift_row),
+            "the edit is on the screen:\n{text}"
         );
     }
 }

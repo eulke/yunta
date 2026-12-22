@@ -1,0 +1,68 @@
+name: Canary
+
+# Launches the newest Claude Code and Codex through the built `yunta`, the way a run launches
+# them: confined, with the key a repository secret gives, and one turn each
+# (`yunta provider probe <id> --turn`, run by `scripts/canary-probe.sh`). Each job installs the
+# CLIs' latest releases from their authors' own installers, because the canary exists to find out
+# that the newest CLI still launches. A provider whose secret the repository lacks is skipped,
+# and the step summary says so.
+#
+# The nightly and every release call it, and a person starts it from Actions. It is no
+# pull-request check: a pull request from a fork has no secrets, and a provider outage must not
+# block a merge.
+on:
+  workflow_call:
+    secrets:
+      ANTHROPIC_API_KEY:
+        required: false
+      OPENAI_API_KEY:
+        required: false
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  probe:
+    # One job per system, each launching both providers in turn, so a caller adds one macOS job.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-26.04, macos-latest]
+    runs-on: ${{ matrix.os }}
+    # The limit stops a hung job: it builds `yunta` with no saved cache, and the probe bounds each
+    # turn to two minutes itself.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          build-warnings: ""
+          rustflags: ""
+          cache-save-if: "false"
+      - name: install bubblewrap for Linux confinement
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y bubblewrap && (sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true)
+      - id: build
+        name: build yunta
+        run: cargo build --bin yunta --locked
+      - name: Claude Code launches and answers a turn
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: ./scripts/canary-probe.sh claude
+      # Codex runs even when Claude Code failed, so one red provider hides nothing of the other.
+      - name: Codex launches and answers a turn
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: ./scripts/canary-probe.sh codex

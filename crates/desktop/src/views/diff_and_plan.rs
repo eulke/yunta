@@ -5,6 +5,18 @@
 //! All syntax spans map 1:1 to `surco_tokens::SyntaxPalette` via [`crate::syntax`].
 //! Decision foot actions strictly arm the Layer 2 [`ConfirmationSheet`] and never
 //! approve in a single click.
+//!
+//! Words come from the view: an option's button reads the engine's label when the view gives
+//! one, and the summary paints the drift a failure carries as the engine words it. A withheld
+//! option's button reads the decision again when pressed, because what withholds it (the
+//! configuration `rebind` applies) can change while the decision waits and no event says so.
+//!
+//! The text a decision's place says about the decision (question, drift, its message, buttons)
+//! comes from one list, [`decision_place_lines`], and the paint draws that list with no second
+//! source of text: GPUI's test context reads an element's bounds but not its text, so a test of
+//! the list is how a test reads what the window says. The message (a withheld option's reason,
+//! what an answer applied, a refusal) shows on the place, so it shows in the window that holds
+//! the decision, the main one or a torn-off one, one row per line.
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::BTreeMap;
@@ -21,7 +33,8 @@ use yunta_domain::document::{
 };
 use yunta_domain::id::{DecisionId, OptionId, RunId};
 use yunta_protocol::methods::DecisionNoteParams;
-use yunta_protocol::views::{DecisionView, FindingView};
+use yunta_protocol::views::{DecisionMenuEntry, DecisionView, FindingView};
+use yunta_render::plan::{option_label, runner_change_line};
 
 use crate::actions::PRIMARY_MOD_LABEL;
 use crate::connection::DaemonConnection;
@@ -33,7 +46,8 @@ use crate::theme::{mono_font_family, DesktopTheme};
 use crate::views::confirmation::ConfirmationSheet;
 use crate::views::text_input::{TextInput, TextInputEvent};
 use crate::workspace::{
-    short_decision_id, DesktopStore, DiffViewMode, OperationalState, PlanPlace, WindowOrigin,
+    short_decision_id, DecisionWords, DesktopStore, DiffViewMode, OperationalState, PlanPlace,
+    WindowOrigin,
 };
 
 /// Width in logical pixels of the left 7-place navigation rail inside Plan Review (`168px`).
@@ -184,6 +198,7 @@ impl PlanReviewView {
             TextInputEvent::Submitted(_) => {
                 this.submit_inline_note(cx);
             }
+            TextInputEvent::Left(_) => {}
             TextInputEvent::Cancelled => {
                 this.note_composer_open = false;
                 cx.notify();
@@ -574,6 +589,38 @@ impl PlanReviewView {
         }
     }
 
+    /// What a press on an option's button does. An offered option opens its confirmation. A
+    /// withheld one says why and reads the decision again once; the fresh decision opens the
+    /// confirmation when it offers the option.
+    pub fn press_option(&mut self, option: OptionId, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(run_id), Some(decision_id)) = (self.run_id.clone(), self.decision_id.clone())
+        else {
+            return;
+        };
+        let withheld = self
+            .store
+            .read(cx)
+            .loaded_decisions
+            .get(&decision_id)
+            .and_then(|dec| dec.menu.iter().find(|entry| entry.option == option))
+            .is_some_and(|entry| !entry.offered);
+        if !withheld {
+            self.arm_option(option, window, cx);
+            return;
+        }
+        let origin = self.origin;
+        let read_again = self.store.update(cx, |s, cx| {
+            let read_again =
+                s.ask_withheld_option(run_id.clone(), decision_id.clone(), option, origin);
+            cx.notify();
+            read_again
+        });
+        if read_again {
+            self.connection
+                .update(cx, |conn, cx| conn.load_decision(run_id, decision_id, cx));
+        }
+    }
+
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -634,6 +681,7 @@ impl Render for PlanReviewView {
             worktree,
             opened_places,
             unanswered,
+            words,
         ) = {
             let s = self.store.read(cx);
             let dec = s.loaded_decisions.get(&decision_id).cloned();
@@ -651,6 +699,7 @@ impl Render for PlanReviewView {
                 s.local_worktree_for_run(&run_id),
                 opened,
                 unanswered,
+                s.decision_words(&decision_id).cloned(),
             )
         };
 
@@ -677,6 +726,7 @@ impl Render for PlanReviewView {
         };
 
         self.ensure_question_inputs(&dec, cx);
+        let lines = decision_place_lines(&dec, words.as_ref());
 
         let mut diff_file_names: Vec<String> = dec.diff_files.keys().cloned().collect();
         if diff_file_names.is_empty() {
@@ -923,7 +973,7 @@ impl Render for PlanReviewView {
         }
 
         let place_body: gpui::AnyElement = match self.active_place {
-            PlanPlace::Summary => render_summary_place(&dec, &theme, &op_state),
+            PlanPlace::Summary => render_summary_place(&dec, &lines, &theme, &op_state),
             PlanPlace::Design => render_design_place(&dec, &theme),
             PlanPlace::Tasks => {
                 self.render_tasks_place(&dec, &theme, show_proof, is_remote, worktree.as_ref(), cx)
@@ -951,54 +1001,44 @@ impl Render for PlanReviewView {
             .flex_row()
             .items_center()
             .gap(theme.space(surco_tokens::Space::Sm));
-        if !dec.open {
-            let resolved_text = dec
-                .resolved_option
-                .as_ref()
-                .map(|o| format!("✓ Resolved: {o}"))
-                .unwrap_or_else(|| "✓ Resolved".to_string());
-            menu_buttons = menu_buttons.child(
-                div()
-                    .px(theme.space(surco_tokens::Space::Md))
-                    .py(theme.space(surco_tokens::Space::Xs))
-                    .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
-                    .bg(theme.surface_base())
-                    .text_size(theme.scaled(12.0))
-                    .text_color(theme.tone_success_fg())
-                    .child(SharedString::from(resolved_text)),
-            );
-        } else {
-            let store_ref = self.store.read(cx);
-            for (idx, entry) in dec.menu.iter().enumerate() {
+        let store_ref = self.store.read(cx);
+        for (idx, line) in lines.iter().enumerate() {
+            if line.kind == PlaceLineKind::Resolved {
+                menu_buttons = menu_buttons.child(
+                    div()
+                        .px(theme.space(surco_tokens::Space::Md))
+                        .py(theme.space(surco_tokens::Space::Xs))
+                        .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
+                        .bg(theme.surface_base())
+                        .text_size(theme.scaled(12.0))
+                        .text_color(theme.tone_success_fg())
+                        .child(SharedString::from(line.text.clone())),
+                );
+            }
+            if let PlaceLineKind::Option(option) = &line.kind {
+                let Some(entry) = dec.menu.iter().find(|entry| &entry.option == option) else {
+                    continue;
+                };
                 let req_blocked = store_ref.option_requires_questions(&dec.id, &entry.option)
                     && !unanswered.is_empty();
                 let enabled = entry.offered && !is_readonly && !req_blocked;
+                // A withheld option stays pressable: the press reads the decision again.
+                let pressable = !is_readonly && !req_blocked;
                 let is_primary = entry.recommended
                     || matches!(
                         entry.option.as_str(),
                         "approve" | "answer" | "ship" | "proceed"
                     );
                 let opt_id = entry.option.clone();
-                let label = if !entry.offered {
-                    match entry.not_offered_reason.as_deref() {
-                        Some(reason) => format!("{} ({reason})", entry.option),
-                        None => format!("{} (unavailable)", entry.option),
-                    }
-                } else {
-                    match entry.option.as_str() {
-                        "approve" => "Approve & Proceed...".to_string(),
-                        "adjust" => "Request Adjustment...".to_string(),
-                        "answer" => "Submit Answers...".to_string(),
-                        other => format!("{other}..."),
-                    }
-                };
+                let label = line.text.clone();
                 menu_buttons = menu_buttons.child(
                     div()
                         .id(SharedString::from(format!(
                             "review-strip-opt-{idx}-{}",
                             entry.option
                         )))
-                        .when(enabled, |el| el.cursor_pointer())
+                        .debug_selector(|| format!("decision-option-{opt_id}"))
+                        .when(pressable, |el| el.cursor_pointer())
                         .px(theme.space(surco_tokens::Space::Md))
                         .py(theme.space(surco_tokens::Space::Xs))
                         .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
@@ -1010,9 +1050,9 @@ impl Render for PlanReviewView {
                         } else {
                             theme.surface_base()
                         })
-                        .when(enabled, |el| {
+                        .when(pressable, |el| {
                             el.hover(move |s| {
-                                if is_primary {
+                                if is_primary && enabled {
                                     s.bg(theme.control_primary_highlight())
                                 } else {
                                     s.bg(theme.control_highlight())
@@ -1030,8 +1070,8 @@ impl Render for PlanReviewView {
                         })
                         .child(SharedString::from(label))
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            if enabled {
-                                this.arm_option(opt_id.clone(), window, cx);
+                            if pressable {
+                                this.press_option(opt_id.clone(), window, cx);
                             }
                         })),
                 );
@@ -1119,6 +1159,7 @@ impl Render for PlanReviewView {
                             .child(place_body),
                     ),
             )
+            .children(render_decision_message(&lines, &theme))
             .child(foot_strip)
             .into_any_element()
     }
@@ -2005,8 +2046,166 @@ fn empty_diff_notice(theme: &DesktopTheme) -> gpui::AnyElement {
         .into_any_element()
 }
 
+/// What one line on a decision's place is, which says where the paint draws it and in which
+/// tone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlaceLineKind {
+    /// The question the decision asks, at the top of the summary.
+    Question,
+    /// The heading over the configuration a person changed since the run started.
+    DriftHeading,
+    /// One runner `rebind` would apply.
+    DriftRunner,
+    /// What a live run keeps whatever the answer.
+    DriftKept,
+    /// A line of what the engine did with an answer.
+    Said,
+    /// Why what the person asked for did not happen.
+    Refused,
+    /// The button of one option, in the menu's order.
+    Option(OptionId),
+    /// The option a closed decision recorded, where its buttons stood.
+    Resolved,
+}
+
+/// One line of text on a decision's place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaceLine {
+    pub kind: PlaceLineKind,
+    pub text: String,
+}
+
+impl PlaceLine {
+    fn new(kind: PlaceLineKind, text: impl Into<String>) -> Self {
+        Self {
+            kind,
+            text: text.into(),
+        }
+    }
+}
+
+/// Every line a decision's place says about the decision, in the order a person reads them:
+/// the question; the configuration change a failure carries (its heading, one row per runner
+/// `rebind` would apply, what a live run keeps); what the place says about the decision; then
+/// one button per option, or the option a closed decision recorded. The paint draws these lines
+/// and no other text of theirs, so a test of this list reads what the window says. The question
+/// and the change show on the summary place; the place's words and the buttons show on every
+/// place.
+#[must_use]
+pub fn decision_place_lines(dec: &DecisionView, words: Option<&DecisionWords>) -> Vec<PlaceLine> {
+    let mut lines = vec![PlaceLine::new(
+        PlaceLineKind::Question,
+        dec.question.clone(),
+    )];
+    if let Some(drift) = &dec.config_drift {
+        lines.push(PlaceLine::new(
+            PlaceLineKind::DriftHeading,
+            drift.heading.clone(),
+        ));
+        lines.extend(drift.runners.iter().map(|change| {
+            PlaceLine::new(
+                PlaceLineKind::DriftRunner,
+                format!("  {}", runner_change_line(change)),
+            )
+        }));
+        lines.extend(
+            drift
+                .kept
+                .iter()
+                .map(|kept| PlaceLine::new(PlaceLineKind::DriftKept, kept.clone())),
+        );
+    }
+    match words {
+        Some(DecisionWords::Said(said)) => lines.extend(
+            said.iter()
+                .map(|line| PlaceLine::new(PlaceLineKind::Said, line.clone())),
+        ),
+        Some(DecisionWords::Refused(why)) => {
+            lines.push(PlaceLine::new(PlaceLineKind::Refused, why.clone()));
+        }
+        None => {}
+    }
+    if dec.open {
+        lines.extend(dec.menu.iter().map(|entry| {
+            PlaceLine::new(
+                PlaceLineKind::Option(entry.option.clone()),
+                option_button_label(entry),
+            )
+        }));
+    } else {
+        let resolved = dec.resolved_option.as_ref().map_or_else(
+            || "✓ Resolved".to_string(),
+            |option| {
+                let words = dec
+                    .menu
+                    .iter()
+                    .find(|entry| &entry.option == option)
+                    .map_or(option.as_str(), option_label);
+                format!("✓ Resolved: {words}")
+            },
+        );
+        lines.push(PlaceLine::new(PlaceLineKind::Resolved, resolved));
+    }
+    lines
+}
+
+/// The words on an option's button. An option the engine labels reads as its label; one it
+/// names by id reads as this screen names it. A withheld option says why beside its words.
+fn option_button_label(entry: &DecisionMenuEntry) -> String {
+    if !entry.offered {
+        let reason = entry.not_offered_reason.as_deref().unwrap_or("unavailable");
+        return format!("{} ({reason})", option_label(entry));
+    }
+    if let Some(label) = &entry.label {
+        return format!("{label}...");
+    }
+    match entry.option.as_str() {
+        "approve" => "Approve & Proceed...".to_string(),
+        "adjust" => "Request Adjustment...".to_string(),
+        "answer" => "Submit Answers...".to_string(),
+        other => format!("{other}..."),
+    }
+}
+
+/// What the place says about the decision, one row per line so a chain of runners reads whole,
+/// in the danger tone when it says why something did not happen. `None` when it says nothing.
+fn render_decision_message(lines: &[PlaceLine], theme: &DesktopTheme) -> Option<gpui::AnyElement> {
+    let rows: Vec<&PlaceLine> = lines
+        .iter()
+        .filter(|line| matches!(line.kind, PlaceLineKind::Said | PlaceLineKind::Refused))
+        .collect();
+    if rows.is_empty() {
+        return None;
+    }
+    Some(
+        div()
+            .id("decision-message")
+            .debug_selector(|| "decision-message".to_string())
+            .flex()
+            .flex_col()
+            .gap(theme.space(surco_tokens::Space::Xxs))
+            .px(theme.space(surco_tokens::Space::Md))
+            .py(theme.space(surco_tokens::Space::Xs))
+            .bg(theme.surface_subtle())
+            .border_t_1()
+            .border_color(theme.border_subtle())
+            .text_size(theme.scaled(12.0))
+            .children(rows.into_iter().map(|line| {
+                div()
+                    .text_color(if line.kind == PlaceLineKind::Refused {
+                        theme.tone_danger_fg()
+                    } else {
+                        theme.ink_body()
+                    })
+                    .child(SharedString::from(line.text.clone()))
+            }))
+            .into_any_element(),
+    )
+}
+
 fn render_summary_place(
     dec: &DecisionView,
+    lines: &[PlaceLine],
     theme: &DesktopTheme,
     op_state: &OperationalState,
 ) -> gpui::AnyElement {
@@ -2018,13 +2217,84 @@ fn render_summary_place(
         .overflow_y_scroll()
         .p(theme.space(surco_tokens::Space::Lg))
         .gap(theme.space(surco_tokens::Space::Md))
-        .child(
-            div()
-                .text_size(theme.scaled(15.0))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(theme.ink_primary())
-                .child(SharedString::from(dec.question.clone())),
+        .children(
+            lines
+                .iter()
+                .filter(|line| line.kind == PlaceLineKind::Question)
+                .map(|line| {
+                    div()
+                        .debug_selector(|| "decision-question".to_string())
+                        .text_size(theme.scaled(15.0))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme.ink_primary())
+                        .child(SharedString::from(line.text.clone()))
+                }),
         );
+
+    for issue in &dec.launch_issues {
+        col = col.child(
+            div()
+                .p(theme.space(surco_tokens::Space::Md))
+                .rounded(theme.radius(surco_tokens::RadiusStep::Sm))
+                .bg(theme.tone_warning_bg())
+                .flex()
+                .flex_col()
+                .gap(theme.space(surco_tokens::Space::Xs))
+                .child(
+                    div()
+                        .text_size(theme.scaled(12.5))
+                        .text_color(theme.tone_warning_fg())
+                        .child(SharedString::from(format!(
+                            "{} ({})",
+                            issue.message, issue.code
+                        ))),
+                )
+                .child(
+                    div()
+                        .text_size(theme.scaled(12.0))
+                        .text_color(theme.ink_body())
+                        .child(SharedString::from(format!("fix: {}", issue.fix))),
+                ),
+        );
+    }
+
+    let drift_rows: Vec<&PlaceLine> = lines
+        .iter()
+        .filter(|line| {
+            matches!(
+                line.kind,
+                PlaceLineKind::DriftHeading | PlaceLineKind::DriftRunner | PlaceLineKind::DriftKept
+            )
+        })
+        .collect();
+    if !drift_rows.is_empty() {
+        col = col.child(
+            div()
+                .id("decision-config-drift")
+                .debug_selector(|| "decision-config-drift".to_string())
+                .p(theme.space(surco_tokens::Space::Md))
+                .rounded(theme.radius(surco_tokens::RadiusStep::Sm))
+                .border_1()
+                .border_color(theme.border_subtle())
+                .bg(theme.surface_subtle())
+                .flex()
+                .flex_col()
+                .gap(theme.space(surco_tokens::Space::Xs))
+                .children(drift_rows.into_iter().map(|line| {
+                    div()
+                        .when(line.kind == PlaceLineKind::DriftRunner, |row| {
+                            row.font_family(mono_font_family())
+                        })
+                        .text_size(theme.scaled(12.5))
+                        .text_color(match line.kind {
+                            PlaceLineKind::DriftHeading => theme.tone_warning_fg(),
+                            PlaceLineKind::DriftKept => theme.ink_muted(),
+                            _ => theme.ink_body(),
+                        })
+                        .child(SharedString::from(line.text.clone()))
+                })),
+        );
+    }
 
     if let OperationalState::Round3(msg) = op_state {
         col = col.child(

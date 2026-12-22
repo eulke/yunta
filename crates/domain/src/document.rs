@@ -1025,10 +1025,10 @@ pub struct AcceptedDeviation {
 pub struct ReceiptSession {
     pub provider: ProviderId,
     pub model: String,
+    /// The box the session ran in: the sandbox backend, and the read mode it launched with.
     pub sandbox: String,
-    /// Active provider gateway label (`"<id> (<origin>, <access>)"`) when routed through a gateway.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub gateway: Option<String>,
+    /// How the session's CLI was launched, as its `session_opened` recorded it.
+    pub launch: crate::launch::SessionLaunch,
 }
 
 /// Exposure unresolved when a receipt is issued. A missing observation is unknown.

@@ -13,11 +13,13 @@ use subtle::ConstantTimeEq;
 use tokio::sync::{broadcast, Notify};
 use url::{Host, Url};
 use yunta_domain::id::RunId;
-use yunta_domain::rag::{is_cloud_metadata_ip, is_non_global_ip};
+use yunta_domain::network_address::{is_cloud_metadata_ip, is_non_global_ip};
+use yunta_engine::trust::{http_client_builder, DaemonCaBundle};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
     EventsSincePage, EventsSinceParams, PublicEventRecord, WebhookEntry, WebhookSetParams,
 };
+use yunta_sandbox::ca_bundle::CaBundle;
 use yunta_sandbox::env::SecretRedactor;
 use yunta_store::backend::ControlStore;
 use yunta_store::server_state::{mirror_decision_id_field, PersistedOutboxDelivery};
@@ -67,8 +69,6 @@ pub struct WebhookWorkerConfig {
     pub request_timeout: Duration,
     /// Maximum attempts before marking an outbox row `dead_letter`.
     pub max_attempts: u32,
-    /// Optional PEM root CA bundle trusted for HTTPS webhook endpoints (e.g., `YUNTA_WEBHOOK_CA_CERT`).
-    pub ca_pem: Option<Vec<u8>>,
     /// Permits outbound webhook delivery to loopback or private RFC 1918/ULA networks.
     /// Cloud metadata addresses (`169.254.169.254`, `fd00:ec2::254`, etc.) remain blocked unconditionally.
     pub allow_private_ips: bool,
@@ -81,7 +81,6 @@ impl Default for WebhookWorkerConfig {
             poll_interval: Duration::from_millis(DEFAULT_WEBHOOK_POLL_INTERVAL_MS),
             request_timeout: Duration::from_secs(DEFAULT_WEBHOOK_REQUEST_TIMEOUT_SECS),
             max_attempts: MAX_WEBHOOK_ATTEMPTS_U32,
-            ca_pem: None,
             allow_private_ips: false,
         }
     }
@@ -510,24 +509,60 @@ impl OutboxHub {
         Ok(processed)
     }
 
-    /// Spawns the background HTTP webhook delivery worker tied to `shutdown_rx`.
+    /// Records one failed attempt, with `reason`, on every due pending outbox row: what the
+    /// delivery worker does while the daemon has no trust store to build its client from, so a
+    /// delivery shows why it did not leave instead of waiting without a cause.
+    pub fn refuse_due_once(
+        &self,
+        cfg: &WebhookWorkerConfig,
+        now_ms: i64,
+        reason: &str,
+    ) -> Result<usize, ProtocolError> {
+        let db = &self.store;
+        let due = db
+            .due_webhook_deliveries(now_ms, WEBHOOK_BATCH_LIMIT)
+            .map_err(store_err)?;
+        for row in &due {
+            if db
+                .get_webhook(&row.webhook_name)
+                .map_err(store_err)?
+                .is_some()
+            {
+                record_failed_attempt(db, row, cfg, now_ms, reason)?;
+            } else {
+                // The webhook was removed after this event was queued: drop the stale row.
+                db.complete_outbox(row.id).map_err(store_err)?;
+            }
+        }
+        Ok(due.len())
+    }
+
+    /// Spawns the background HTTP webhook delivery worker tied to `shutdown_rx`, trusting the
+    /// roots of `ca_bundle` for HTTPS endpoints.
     pub fn spawn_delivery_worker(
         self: &Arc<Self>,
         cfg: WebhookWorkerConfig,
+        ca_bundle: &DaemonCaBundle,
         shutdown_rx: broadcast::Receiver<()>,
     ) -> Result<tokio::task::JoinHandle<()>, ProtocolError> {
-        self.spawn_delivery_worker_with_gate(cfg, shutdown_rx, Arc::new(|| true))
+        self.spawn_delivery_worker_with_gate(cfg, ca_bundle, shutdown_rx, Arc::new(|| true))
     }
 
     /// Spawns the background HTTP webhook delivery worker gated by `is_active` so only
     /// the Active Control Plane leader dispatches outbound deliveries in multi-pod clusters.
+    /// A daemon whose `ca_bundle` holds a refusal still runs the worker: each due delivery
+    /// fails with that refusal.
     pub fn spawn_delivery_worker_with_gate(
         self: &Arc<Self>,
         cfg: WebhookWorkerConfig,
+        ca_bundle: &DaemonCaBundle,
         mut shutdown_rx: broadcast::Receiver<()>,
         is_active: Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> Result<tokio::task::JoinHandle<()>, ProtocolError> {
-        let client = build_webhook_http_client(&cfg)?;
+        let client = match ca_bundle.bundle() {
+            Ok(bundle) => Ok(build_webhook_http_client(&cfg, bundle)?),
+            Err(refusal) => Err(refusal.fix),
+        };
         let hub = Arc::clone(self);
         let notify = Arc::clone(&self.notify);
         let handle = tokio::spawn(async move {
@@ -540,10 +575,14 @@ impl OutboxHub {
                         if !is_active() {
                             break;
                         }
-                        match hub
-                            .deliver_due_once_with_clock(&client, &cfg, current_epoch_ms)
-                            .await
-                        {
+                        let processed = match &client {
+                            Ok(client) => {
+                                hub.deliver_due_once_with_clock(client, &cfg, current_epoch_ms)
+                                    .await
+                            }
+                            Err(reason) => hub.refuse_due_once(&cfg, current_epoch_ms(), reason),
+                        };
+                        match processed {
                             Ok(n) if n >= WEBHOOK_BATCH_LIMIT => continue,
                             _ => break,
                         }
@@ -640,49 +679,30 @@ impl reqwest::dns::Resolve for SsrfGuardedDnsResolver {
 }
 
 /// Builds a pooled HTTP/HTTPS `reqwest::Client` configured for outbound webhook delivery
-/// with SSRF DNS/IP filtering and disabled redirects.
+/// with SSRF DNS/IP filtering and disabled redirects, trusting the roots of `ca_bundle`.
 pub fn build_webhook_http_client(
     cfg: &WebhookWorkerConfig,
+    ca_bundle: &CaBundle,
 ) -> Result<reqwest::Client, ProtocolError> {
-    let mut builder = reqwest::Client::builder()
-        .connect_timeout(cfg.request_timeout)
-        .timeout(cfg.request_timeout)
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .dns_resolver(Arc::new(SsrfGuardedDnsResolver {
-            allow_private_ips: cfg.allow_private_ips,
-        }));
-    if let Some(ref pem) = cfg.ca_pem {
-        let certs = reqwest::Certificate::from_pem_bundle(pem).map_err(|err| {
-            ProtocolError::invalid(
-                "invalid_webhook_ca_cert",
-                format!("invalid webhook CA PEM bundle: {err}"),
+    http_client_builder(ca_bundle)
+        .and_then(|builder| {
+            builder
+                .connect_timeout(cfg.request_timeout)
+                .timeout(cfg.request_timeout)
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .dns_resolver(Arc::new(SsrfGuardedDnsResolver {
+                    allow_private_ips: cfg.allow_private_ips,
+                }))
+                .build()
+        })
+        .map_err(|err| {
+            ProtocolError::new(
+                ErrorCode::Internal,
+                Some("webhook_http_init"),
+                format!("failed to initialize webhook HTTP client: {err}"),
             )
-        })?;
-        if certs.is_empty() {
-            return Err(ProtocolError::invalid(
-                "invalid_webhook_ca_cert",
-                "webhook CA PEM bundle contains no valid certificates",
-            ));
-        }
-        for cert in certs {
-            builder = builder.add_root_certificate(cert);
-        }
-    }
-    builder.build().map_err(|err| {
-        ProtocolError::new(
-            ErrorCode::Internal,
-            Some("webhook_http_init"),
-            format!("failed to initialize webhook HTTP client: {err}"),
-        )
-    })
-}
-
-/// Validates webhook worker settings (including any custom CA PEM bundle) synchronously
-/// before starting the daemon so invalid PEM configuration fails fast at boot.
-pub fn validate_webhook_worker_config(cfg: &WebhookWorkerConfig) -> Result<(), ProtocolError> {
-    let _client = build_webhook_http_client(cfg)?;
-    Ok(())
+        })
 }
 
 fn cursor_stream_for_project(project_scope: Option<&str>) -> std::borrow::Cow<'static, str> {
@@ -777,7 +797,7 @@ mod tests {
             allow_private_ips: false,
             ..WebhookWorkerConfig::default()
         };
-        let client = build_webhook_http_client(&cfg).expect("client");
+        let client = build_webhook_http_client(&cfg, &CaBundle::default()).expect("client");
         let t0 = jiff::Timestamp::now().as_millisecond() + 1_000;
         assert_eq!(
             hub.deliver_due_once(&client, &cfg, t0)
@@ -800,6 +820,78 @@ mod tests {
             1
         );
         assert_eq!(hub.total_failed_deliveries(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_worker_without_a_trust_store_fails_each_due_delivery_with_the_refusal() {
+        let td = tempfile::tempdir().expect("tempdir");
+        let data = td.path().join("data");
+        std::fs::create_dir_all(&data).expect("data dir");
+        // An organization layer that does not parse: the daemon cannot know its roots.
+        std::fs::write(data.join("org-config.yaml"), "version: 1\nnetwork: [\n").expect("layer");
+        let no_trust_store = DaemonCaBundle::load(
+            &yunta_testkit::host::host_paths(td.path().join("home")),
+            &data,
+            None,
+            td.path(),
+            false,
+        )
+        .await;
+        let refusal = no_trust_store.bundle().expect_err("no trust store").fix;
+
+        let hub_with_delivery = |db: &str| {
+            let store = Arc::new(ControlStore::open_sqlite(td.path().join(db)).expect("sqlite"));
+            let hub = Arc::new(OutboxHub::with_store(Arc::clone(&store)));
+            hub.set_webhook(&WebhookSetParams {
+                name: "audit".into(),
+                url: "http://127.0.0.1:1/hook".into(),
+                secret: "sec".into(),
+            })
+            .expect("register");
+            hub.record("run_started", RunId::example(), serde_json::json!({}));
+            (store, hub)
+        };
+
+        // The batch a worker runs: a failed attempt that carries the refusal and keeps the
+        // delivery's remaining retries.
+        let (store, hub) = hub_with_delivery("wh-retry.db");
+        let cfg = WebhookWorkerConfig {
+            base_backoff: Duration::from_millis(500),
+            max_attempts: 2,
+            ..WebhookWorkerConfig::default()
+        };
+        let t0 = jiff::Timestamp::now().as_millisecond() + 1_000;
+        assert_eq!(hub.refuse_due_once(&cfg, t0, &refusal).expect("refuse"), 1);
+        let retried = store.due_webhook_deliveries(t0 + 600, 10).expect("due");
+        assert_eq!(retried.len(), 1);
+        assert_eq!(retried[0].attempts, 1);
+        assert_eq!(retried[0].last_error.as_deref(), Some(refusal.as_str()));
+
+        // The worker itself starts without a trust store and spends the delivery's only attempt.
+        let (_store, hub) = hub_with_delivery("wh-worker.db");
+        let (shutdown, _) = broadcast::channel(1);
+        let worker = hub
+            .spawn_delivery_worker(
+                WebhookWorkerConfig {
+                    max_attempts: 1,
+                    ..WebhookWorkerConfig::default()
+                },
+                &no_trust_store,
+                shutdown.subscribe(),
+            )
+            .expect("a worker starts without a trust store");
+        for _ in 0..1_000 {
+            if hub.total_failed_deliveries() == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            hub.total_failed_deliveries(),
+            1,
+            "the worker must dead-letter the delivery it cannot send"
+        );
+        worker.abort();
     }
 
     #[test]

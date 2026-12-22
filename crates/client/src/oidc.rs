@@ -22,7 +22,7 @@ use url::Url;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use zeroize::Zeroizing;
 
-use crate::http::{build_http_client, load_env_pem, normalize_base_url};
+use crate::http::{build_http_client, normalize_base_url, ClientCaBundle};
 
 /// Random byte length for the PKCE `code_verifier` (256 bits -> 43 base64url chars).
 const PKCE_VERIFIER_BYTES: usize = 32;
@@ -55,8 +55,6 @@ pub struct OidcLoginOptions {
     pub scope: Option<String>,
     /// Use RFC 8628 Device Authorization Grant instead of loopback PKCE redirect.
     pub device_flow: bool,
-    /// Optional PEM root CA bundle trusted for the Yunta server and OIDC provider.
-    pub ca_pem: Option<Vec<u8>>,
     /// Maximum wait time for the user to finish interactive authorization.
     pub callback_timeout: Duration,
 }
@@ -71,7 +69,6 @@ impl OidcLoginOptions {
             client_id: None,
             scope: None,
             device_flow: false,
-            ca_pem: None,
             callback_timeout: Duration::from_secs(DEFAULT_PKCE_CALLBACK_TIMEOUT_SECS),
         }
     }
@@ -173,16 +170,7 @@ where
     FDev: FnOnce(&DeviceAuthPrompt),
 {
     let server_base = normalize_base_url(&opts.server)?;
-    let env_ca = if opts.ca_pem.is_some() {
-        None
-    } else {
-        match load_env_pem("YUNTA_OIDC_CA_CERT").await? {
-            Some(pem) => Some(pem),
-            None => load_env_pem("YUNTA_CA_CERT").await?,
-        }
-    };
-    let ca_ref = opts.ca_pem.as_deref().or(env_ca.as_deref());
-    let http = build_http_client(ca_ref, None)?;
+    let http = build_http_client(&ClientCaBundle::from_env().await?, None)?;
 
     let (raw_issuer, client_id) = resolve_issuer_and_client(
         &http,

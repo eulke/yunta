@@ -99,7 +99,16 @@ fn setup_fixture() -> (TempDir, Arc<Dispatcher>) {
 
     let forge = Arc::new(InMemoryForge::new());
     let engine = Arc::new(
-        Engine::open(project, person, data.clone(), forge, fixed_clock(), false).expect("engine"),
+        Engine::open(
+            project,
+            person,
+            data.clone(),
+            forge,
+            fixed_clock(),
+            false,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
+        )
+        .expect("engine"),
     );
     engine.set_provider_factory(
         yunta_testkit::agent_double::ProtocolTestProvider::auto_fulfill_factory(),
@@ -512,6 +521,8 @@ async fn workspace_preview_custom_branch_and_manual_rename_rebind_replay_cleanly
                 merge_repair_item_id: None,
                 workflow_pack: None,
                 workflow_pack_digest: None,
+                project_config_blob: None,
+                remote_caller: false,
             },
         })
         .unwrap();

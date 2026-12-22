@@ -10,11 +10,14 @@ use ratatui::Frame;
 use surco_tokens::Tone;
 use yunta_domain::knowledge::KnowledgeSourceKind;
 use yunta_domain::learning::LearningProposalStatus;
-use yunta_protocol::views::{ModelDiscoverySource, ProviderModelCatalogView, ProviderStatusView};
+use yunta_protocol::methods::{ProbeRowTone, ProbeStepState, ProviderProbeResult};
+use yunta_protocol::views::{
+    DaemonNoticeTone, ModelDiscoverySource, ProviderModelCatalogView, ProviderStatusView,
+};
 
 use crate::editor::format_diagnostic_snippet;
 use crate::geometry::{hard_wrap_tokens, pad_to_width, truncate_to_width};
-use crate::state::{HealthMetricRow, KnowledgeTab, TuiApp};
+use crate::state::{HealthMetricRow, KnowledgeTab, ProviderProbe, TuiApp};
 use crate::theme::TuiTheme;
 use crate::views::runs::compute_cursor_span;
 use crate::views::{render_cockpit_header, render_status_bar};
@@ -1014,7 +1017,7 @@ pub(crate) fn render_providers(
         status_area,
         "NORMAL",
         "Providers",
-        "j/k provider | J/K scroll models | r refresh | 1-8/M views | : palette | ? keys",
+        "j/k provider | J/K scroll | p probe | r refresh | 1-8/M views | : palette | ? keys",
         theme,
     );
 }
@@ -1091,6 +1094,69 @@ fn render_providers_list(
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
+/// Paints the provider's last probe as the daemon answered it: the CLI, what the machine imposes,
+/// the plan part by part, the proof step by step and the verdict.
+fn provider_probe_lines(
+    probe: Option<&ProviderProbe>,
+    inner_w: usize,
+    theme: &TuiTheme,
+) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    let mut push = |text: &str, style| {
+        for chunk in hard_wrap_tokens(text, inner_w) {
+            lines.push(Line::from(Span::styled(chunk, style)));
+        }
+    };
+    match probe {
+        None => push(
+            "p probes how this provider would launch on the daemon's machine; no turn is sent.",
+            theme.muted(),
+        ),
+        Some(ProviderProbe::Running) => push(
+            "Probing: the CLI starts inside the sandbox; no turn is sent.",
+            theme.muted(),
+        ),
+        Some(ProviderProbe::Failed(fix)) => {
+            push(&format!("Probe failed: {fix}"), theme.tone(Tone::Danger))
+        }
+        Some(ProviderProbe::Answered(result)) => {
+            for (text, style) in probe_result_rows(result, theme) {
+                push(&text, style);
+            }
+        }
+    }
+    lines
+}
+
+/// The rows of one probe result, each with the style it is painted in.
+fn probe_result_rows(
+    result: &ProviderProbeResult,
+    theme: &TuiTheme,
+) -> Vec<(String, ratatui::style::Style)> {
+    result
+        .rows()
+        .into_iter()
+        .map(|row| {
+            let style = match row.tone {
+                ProbeRowTone::Heading => theme.primary(),
+                ProbeRowTone::Body => theme.body(),
+                ProbeRowTone::Warning => theme.tone(Tone::Warning),
+                ProbeRowTone::Problem => theme.tone(Tone::Danger),
+                ProbeRowTone::Muted => theme.muted(),
+                ProbeRowTone::Ready => theme.tone(Tone::Success),
+            };
+            let text = row.text(|state| {
+                theme.node_glyph(match state {
+                    ProbeStepState::Passed => "done",
+                    ProbeStepState::Failed => "failed",
+                    ProbeStepState::NotRun => "not_run",
+                })
+            });
+            (text, style)
+        })
+        .collect()
+}
+
 fn render_provider_catalog_detail(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -1109,7 +1175,7 @@ fn render_provider_catalog_detail(
     let mut lines: Vec<Line<'static>> = Vec::new();
     let Some(id) = selected_id else {
         let block = Block::default()
-            .title(" Model Catalog ")
+            .title(" Provider ")
             .borders(Borders::ALL)
             .border_set(theme.border_set())
             .border_style(theme.border(false))
@@ -1167,15 +1233,26 @@ fn render_provider_catalog_detail(
                 GatewayStatusState::PolicyDenied => ("policy_denied", Tone::Danger),
             };
             for chunk in hard_wrap_tokens(
-                &format!("Gateway: {} ({origin}, {access}) [{state_label}]", gw.id),
+                &format!(
+                    "Gateway: {} ({origin}, {access}) [{state_label}]",
+                    if gw.builtin {
+                        "yunta-server"
+                    } else {
+                        "declared"
+                    }
+                ),
                 inner_w,
             ) {
                 lines.push(Line::from(Span::styled(chunk, theme.tone(state_tone))));
             }
-            if let Some(ref detail) = gw.detail {
-                for chunk in hard_wrap_tokens(&format!("Gateway detail: {detail}"), inner_w) {
-                    lines.push(Line::from(Span::styled(chunk, theme.tone(Tone::Danger))));
-                }
+        }
+        // What stops a session of the provider, in the launch value's own words.
+        for issue in &p.issues {
+            for chunk in hard_wrap_tokens(&format!("{} ({})", issue.message, issue.code), inner_w) {
+                lines.push(Line::from(Span::styled(chunk, theme.tone(Tone::Danger))));
+            }
+            for chunk in hard_wrap_tokens(&format!("fix: {}", issue.fix), inner_w) {
+                lines.push(Line::from(Span::styled(chunk, theme.muted())));
             }
         }
     } else {
@@ -1185,6 +1262,12 @@ fn render_provider_catalog_detail(
         )));
     }
 
+    lines.push(Line::default());
+    lines.extend(provider_probe_lines(
+        app.provider_probes.get(id),
+        inner_w,
+        theme,
+    ));
     lines.push(Line::default());
 
     if let Some(cat) = catalog {
@@ -1277,9 +1360,9 @@ fn render_provider_catalog_detail(
     let title = if total > inner_h {
         let first_row = app.providers_detail_scroll + 1;
         let last_row = (app.providers_detail_scroll + inner_h).min(total);
-        format!(" Model Catalog ({first_row}-{last_row}/{total}) ")
+        format!(" Provider ({first_row}-{last_row}/{total}) ")
     } else {
-        " Model Catalog ".to_string()
+        " Provider ".to_string()
     };
     let block = Block::default()
         .title(truncate_to_width(
@@ -1398,6 +1481,22 @@ pub(crate) fn render_daemon(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, the
                 truncate_to_width(&format!("{k:<18} {v}"), w, theme.ellipsis()),
                 theme.body(),
             )));
+        }
+        // Each warning and the trust store's state, in the words every daemon screen uses.
+        for notice in &d.notices {
+            let tone = match notice.tone {
+                DaemonNoticeTone::Problem => Tone::Danger,
+                DaemonNoticeTone::Warning => Tone::Warning,
+                DaemonNoticeTone::Note => Tone::Info,
+            };
+            for chunk in hard_wrap_tokens(&notice.text, w) {
+                lines.push(Line::from(Span::styled(chunk, theme.tone(tone))));
+            }
+            if let Some(fix) = &notice.fix {
+                for chunk in hard_wrap_tokens(&format!("fix: {fix}"), w) {
+                    lines.push(Line::from(Span::styled(chunk, theme.muted())));
+                }
+            }
         }
     } else {
         lines.push(Line::from(Span::styled(

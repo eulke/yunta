@@ -90,86 +90,62 @@
       "type": "object"
     },
     "CapKind": {
-      "description": "Resource cap discriminant.",
+      "description": "A limit that stops a node when the node reaches it. Each variant's amount, in a failure and\nin a grant, is in the unit named here; a person writes and reads it in the cap's\n`grant::Notation` instead.",
       "oneOf": [
         {
-          "enum": [
-            "tokens",
-            "wall_time",
-            "visits",
-            "depth",
-            "memory",
-            "processes",
-            "disk"
-          ],
+          "const": "tokens",
+          "description": "The run's weighted token budget.",
           "type": "string"
         },
         {
           "const": "session_tokens",
-          "description": "A per-session allowance, including a tighter ceiling supplied by the node.",
+          "description": "A per-session allowance of weighted tokens, including a tighter ceiling supplied by the\nnode.",
+          "type": "string"
+        },
+        {
+          "const": "wall_time",
+          "description": "Milliseconds a node's turns or its session's process may run.",
+          "type": "string"
+        },
+        {
+          "const": "visits",
+          "description": "Node visits the run makes.",
+          "type": "string"
+        },
+        {
+          "const": "memory",
+          "description": "Bytes of memory a session's process may hold.",
+          "type": "string"
+        },
+        {
+          "const": "processes",
+          "description": "Processes a session's process tree may hold.",
+          "type": "string"
+        },
+        {
+          "const": "disk",
+          "description": "Bytes the working tree may hold when a session closes.",
           "type": "string"
         }
       ]
     },
-    "CliGatewayResolution": {
-      "description": "Resolved highest-rank trusted gateway binding for a built-in [`KnownCli`].",
+    "CliHome": {
+      "description": "Where the CLI finds its configuration, and how the person's own content stays out.",
       "oneOf": [
         {
-          "description": "Exactly one gateway-bound profile governs bare references and lower-rank aliases for this CLI.",
-          "properties": {
-            "kind": {
-              "const": "unique",
-              "type": "string"
-            },
-            "provider": {
-              "$ref": "#/$defs/ProviderId"
-            },
-            "source_scope": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/ConfigScope"
-                },
-                {
-                  "type": "null"
-                }
-              ]
-            }
-          },
-          "required": [
-            "kind",
-            "provider"
-          ],
-          "type": "object"
+          "const": "person",
+          "description": "`loads: person`: the CLI's own home with everything the person configured.",
+          "type": "string"
         },
         {
-          "description": "Multiple non-equivalent gateway-bound profiles share this CLI at the highest trusted tier;\nrunners must select an explicit profile id.",
-          "properties": {
-            "kind": {
-              "const": "ambiguous",
-              "type": "string"
-            },
-            "profiles": {
-              "items": {
-                "$ref": "#/$defs/ProviderId"
-              },
-              "type": "array"
-            },
-            "source_scope": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/ConfigScope"
-                },
-                {
-                  "type": "null"
-                }
-              ]
-            }
-          },
-          "required": [
-            "kind",
-            "profiles"
-          ],
-          "type": "object"
+          "const": "in_place",
+          "description": "The CLI's own home, its personal content switched off by the CLI's own flags. A custom\nagent the catalog does not know has no such flags and runs in its home as it is.",
+          "type": "string"
+        },
+        {
+          "const": "built",
+          "description": "A home built for one conversation; the CLI is pointed at it through an environment variable.",
+          "type": "string"
         }
       ]
     },
@@ -234,252 +210,30 @@
       ],
       "type": "object"
     },
-    "Config": {
-      "description": "Resolved frozen configuration attached to a run in `run_created`.",
-      "properties": {
-        "adoption_level": {
-          "default": null,
-          "format": "uint8",
-          "maximum": 255,
-          "minimum": 0,
-          "type": [
-            "integer",
-            "null"
-          ]
-        },
-        "available_skills": {
-          "default": [],
-          "items": {
-            "$ref": "#/$defs/SkillName"
-          },
-          "type": "array",
-          "uniqueItems": true
-        },
-        "cli_gateway_bindings": {
-          "additionalProperties": false,
-          "properties": {
-            "antigravity": {
-              "$ref": "#/$defs/CliGatewayResolution"
-            },
-            "claude": {
-              "$ref": "#/$defs/CliGatewayResolution"
-            },
-            "codex": {
-              "$ref": "#/$defs/CliGatewayResolution"
-            }
-          },
-          "type": "object"
-        },
-        "commands": {
-          "additionalProperties": {
-            "$ref": "#/$defs/CommandSpec"
-          },
-          "default": {},
-          "type": "object"
-        },
-        "default_ask": {
-          "$ref": "#/$defs/AskPolicy"
-        },
-        "default_loads": {
-          "$ref": "#/$defs/LoadsPolicy"
-        },
-        "env_pass": {
-          "default": [],
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "forge": {
-          "$ref": "#/$defs/ForgeConfig"
-        },
-        "gateway_violations": {
-          "items": {
-            "$ref": "#/$defs/ConfigGatewayViolation"
-          },
-          "type": "array"
-        },
-        "gateways": {
-          "additionalProperties": {
-            "$ref": "#/$defs/GatewayConfig"
-          },
-          "type": "object"
-        },
-        "guards": {
-          "default": [],
-          "items": {
-            "$ref": "#/$defs/CommandName"
-          },
-          "type": "array"
-        },
-        "hooks": {
-          "$ref": "#/$defs/HooksConfig"
-        },
-        "ingestion_routes": {
-          "default": [],
-          "items": {
-            "$ref": "#/$defs/IngestionRouteRule"
-          },
-          "type": "array"
-        },
-        "judges": {
-          "default": [],
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "knowledge_rag_sources": {
-          "default": [],
-          "items": {
-            "$ref": "#/$defs/SourceId"
-          },
-          "type": "array",
-          "uniqueItems": true
-        },
-        "knowledge_sources": {
-          "default": [],
-          "items": {
-            "$ref": "#/$defs/SourceId"
-          },
-          "type": "array",
-          "uniqueItems": true
-        },
-        "limits": {
-          "$ref": "#/$defs/LimitsConfig"
-        },
-        "mcp": {
-          "additionalProperties": {
-            "$ref": "#/$defs/McpServerConfig"
-          },
-          "default": {},
-          "type": "object"
-        },
-        "merge_queue": {
-          "$ref": "#/$defs/MergeQueueConfig",
-          "default": {
-            "max_repairs": 2,
-            "mode": "pr_api_strict",
-            "on_stale_approval": "sync_before_approval"
-          }
-        },
-        "metrics_enabled": {
-          "default": true,
-          "type": "boolean"
-        },
-        "network_hosts": {
-          "default": [],
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "permissions": {
-          "$ref": "#/$defs/PermissionsConfig"
-        },
-        "pricing": {
-          "$ref": "#/$defs/PricingConfig"
-        },
-        "project_base": {
+    "CredentialSource": {
+      "description": "Who holds the credential a session authenticates with.",
+      "oneOf": [
+        {
+          "const": "cli_login",
+          "description": "The CLI's own login, used where it already is.",
           "type": "string"
         },
-        "providers": {
-          "additionalProperties": {
-            "$ref": "#/$defs/ProviderConfig"
-          },
-          "default": {},
-          "type": "object"
-        },
-        "runners": {
-          "additionalProperties": {
-            "$ref": "#/$defs/RunnerConfig"
-          },
-          "default": {},
-          "type": "object"
-        },
-        "sandbox_external": {
-          "default": false,
-          "type": "boolean"
-        },
-        "secrets": {
-          "additionalProperties": {
-            "$ref": "#/$defs/SecretSource"
-          },
-          "default": {},
-          "type": "object"
-        },
-        "silencers": {
-          "default": [],
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "skills_paths": {
-          "default": [],
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "upstream_proxy": {
-          "default": null,
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "workspace": {
-          "$ref": "#/$defs/WorkspaceConfig"
-        }
-      },
-      "required": [
-        "project_base",
-        "default_ask",
-        "default_loads",
-        "limits",
-        "permissions",
-        "workspace",
-        "hooks",
-        "forge"
-      ],
-      "type": "object"
-    },
-    "ConfigGatewayViolation": {
-      "description": "Layer-merge gateway trust violation recorded by [`resolve_layers`].",
-      "properties": {
-        "message": {
+        {
+          "const": "login_file",
+          "description": "The CLI's own login file, linked into the built home, never copied.",
           "type": "string"
         },
-        "project_scoped": {
-          "default": false,
-          "description": "`true` for untrusted `project` bypass attempts (always fails); `false` for lower trusted\nalias drops under an `Ambiguous` binding (fails only when referenced or in `config.check`).",
-          "type": "boolean"
+        {
+          "const": "secrets",
+          "description": "Secrets a trusted layer declares for this provider, resolved outside the sandbox.",
+          "type": "string"
         },
-        "provider": {
-          "$ref": "#/$defs/ProviderId"
-        },
-        "rule": {
+        {
+          "const": "run_token",
+          "description": "A run token for Yunta's built-in gateway: the provider key never enters the sandbox.",
           "type": "string"
         }
-      },
-      "required": [
-        "rule",
-        "provider",
-        "message"
-      ],
-      "type": "object"
-    },
-    "ConfigScope": {
-      "description": "Configuration layer precedence from most general to nearest.",
-      "enum": [
-        "machine",
-        "organization",
-        "person",
-        "project",
-        "run_flags"
-      ],
-      "type": "string"
+      ]
     },
     "CriterionJudgment": {
       "description": "Per-criterion judgment entry recorded in `criteria_judged` and `delivery_judged`.",
@@ -847,7 +601,7 @@
               "type": "string"
             },
             "config": {
-              "$ref": "#/$defs/Config"
+              "$ref": "#/$defs/RunConfig"
             },
             "effective_level": {
               "default": null,
@@ -886,6 +640,21 @@
             },
             "project": {
               "$ref": "#/$defs/ProjectId"
+            },
+            "project_config_blob": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Digest"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Content digest of the project `.yunta/config.yaml` bytes the run started with (empty\nwhen absent or skipped on an unsafe implicit root). Each launch resolves its host\nconfig from this file and the live trusted layers, never from the live project file."
+            },
+            "remote_caller": {
+              "description": "Whether a remote caller started the run. Such a run never reads the person\nconfiguration layer, neither at start nor at any later launch.",
+              "type": "boolean"
             },
             "runner_overrides": {
               "additionalProperties": {
@@ -1027,12 +796,44 @@
             "kind": {
               "const": "grant_recorded",
               "type": "string"
+            },
+            "node": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/NodePath"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The node whose cap rises. Absent for a grant to the whole run."
             }
           },
           "required": [
             "kind",
             "cap",
             "amount"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A person applied, from a failure decision, the definition their configuration now gives\na runner. Later sessions of that runner launch with `config`. Not a refresh of the run's\nconfiguration: nothing else of the run changes.",
+          "properties": {
+            "config": {
+              "$ref": "#/$defs/RunnerConfig"
+            },
+            "kind": {
+              "const": "runner_rebound",
+              "type": "string"
+            },
+            "runner": {
+              "$ref": "#/$defs/RunnerName"
+            }
+          },
+          "required": [
+            "kind",
+            "runner",
+            "config"
           ],
           "type": "object"
         },
@@ -1270,16 +1071,13 @@
         },
         {
           "properties": {
-            "gateway": {
-              "description": "Active provider gateway label (`\"<id> (<origin>, <access>)\"`) when routed through a gateway.",
-              "type": [
-                "string",
-                "null"
-              ]
-            },
             "kind": {
               "const": "session_opened",
               "type": "string"
+            },
+            "launch": {
+              "$ref": "#/$defs/SessionLaunch",
+              "description": "How the CLI was launched: the host config in force, which a run never freezes."
             },
             "model": {
               "type": "string"
@@ -1352,7 +1150,8 @@
             "node",
             "visit",
             "provider",
-            "model"
+            "model",
+            "launch"
           ],
           "type": "object"
         },
@@ -3259,12 +3058,6 @@
                   "type": "null"
                 }
               ]
-            },
-            "rule": {
-              "type": [
-                "string",
-                "null"
-              ]
             }
           },
           "required": [
@@ -3457,6 +3250,26 @@
             "retries"
           ],
           "type": "object"
+        },
+        {
+          "description": "A launch of the step was refused before any process started: a configuration layer,\nthe trust store, a secret or the provider stopped it. The same for every launch kind (a\nsession, a command, a check, a proof, an environment seed), and not something the step\ndid, so a route for `session` or `command` never takes it. A person repairs each issue\nand retries; the fallback runners are not tried, because the cause is this machine's.",
+          "properties": {
+            "issues": {
+              "items": {
+                "$ref": "#/$defs/LaunchIssue"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "const": "launch_refused",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "issues"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -3606,151 +3419,86 @@
         }
       ]
     },
-    "GatewayAuthConfig": {
-      "description": "Optional host-resolved authentication token injected for a provider gateway.",
-      "properties": {
-        "env": {
-          "description": "Target environment variable receiving the secret inside the provider process.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "secret": {
-          "$ref": "#/$defs/SecretName",
-          "description": "Secret name declared in `secrets:` (resolved strictly on the host outside the sandbox)."
-        },
-        "strip_keychain": {
-          "default": true,
-          "description": "When `true` (default), strips host Keychain and CLI credential files (`.claude/.credentials.json`,\n`.claude.json`, `.claude/backups`, `.codex/auth.json`) so personal logins cannot leak.",
-          "type": "boolean"
-        }
-      },
-      "required": [
-        "secret"
-      ],
-      "type": "object"
-    },
-    "GatewayConfig": {
-      "description": "Top-level entry in `gateways:` routing provider sessions through an enterprise or local gateway.",
-      "properties": {
-        "access": {
-          "$ref": "#/$defs/GatewayAccess",
-          "default": "public",
-          "description": "Network reach class (`public` default, or `private` for RFC1918 / loopback gateways)."
-        },
-        "auth": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/GatewayAuthConfig"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Optional host-resolved gateway authentication token configuration."
-        },
-        "base_url_env": {
-          "description": "Optional environment variable name receiving the resolved gateway base URL.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "ca_bundle": {
-          "description": "Optional host PEM root CA bundle copied into the session directory and exposed via TLS env vars.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "direct_egress": {
-          "default": false,
-          "description": "When `false` (default), suppresses built-in vendor API hosts not explicitly listed on the provider.",
-          "type": "boolean"
-        },
-        "source_scope": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/ConfigScope"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Internal provenance recorded by `parse_config` / `resolve_layers` (rejected in YAML)."
-        },
-        "url": {
-          "$ref": "#/$defs/GatewayUrl",
-          "description": "Gateway endpoint URL (literal string or host-resolved `{ env | file | exec }` source)."
-        }
-      },
-      "required": [
-        "url"
-      ],
-      "type": "object"
-    },
-    "GatewayId": {
-      "description": "Identifier of a configured provider gateway.",
-      "type": "string"
-    },
-    "GatewayUrl": {
-      "description": "Endpoint URL source for a configured provider gateway (literal or host-resolved).",
+    "GatewayDenial": {
+      "description": "Which organization policy rule forbids a gateway.",
       "oneOf": [
         {
-          "additionalProperties": false,
-          "description": "Static `http://` or `https://` endpoint URL.",
+          "description": "`access: private` declared by a layer below the organization and the machine, while the\npolicy does not allow personal private gateways.",
           "properties": {
-            "literal": {
+            "rule": {
+              "const": "personal_private_gateway",
               "type": "string"
             }
           },
           "required": [
-            "literal"
+            "rule"
           ],
           "type": "object"
         },
         {
-          "additionalProperties": false,
-          "description": "Host environment variable holding the endpoint URL.",
+          "description": "`network.ceiling: none` and the provider is declared below the organization and the machine.",
           "properties": {
-            "env": {
+            "rule": {
+              "const": "ceiling_none",
               "type": "string"
             }
           },
           "required": [
-            "env"
+            "rule"
           ],
           "type": "object"
         },
         {
-          "additionalProperties": false,
-          "description": "Host file path whose contents hold the endpoint URL.",
+          "description": "The gateway's host matches `network.hosts_deny`.",
           "properties": {
-            "file": {
+            "host": {
+              "type": "string"
+            },
+            "rule": {
+              "const": "host_denied",
               "type": "string"
             }
           },
           "required": [
-            "file"
+            "rule",
+            "host"
           ],
           "type": "object"
+        }
+      ]
+    },
+    "GatewayPortDenial": {
+      "description": "Why a launch may not reach a loopback gateway's port.",
+      "oneOf": [
+        {
+          "const": "reserved",
+          "description": "The daemon or another run's environment listens there.",
+          "type": "string"
         },
         {
-          "additionalProperties": false,
-          "description": "Host command argv whose stdout prints the endpoint URL.",
-          "properties": {
-            "exec": {
-              "items": {
-                "type": "string"
-              },
-              "type": "array"
-            }
-          },
-          "required": [
-            "exec"
-          ],
-          "type": "object"
+          "const": "privileged",
+          "description": "Below 1024, which a Linux confined launch cannot bind its bridge to.",
+          "type": "string"
+        }
+      ]
+    },
+    "GatewaySource": {
+      "description": "How a launch's gateway URL was obtained, which decides what a remote caller may see of it.",
+      "oneOf": [
+        {
+          "const": "literal",
+          "description": "`providers.<id>.gateway.url` written as a URL.",
+          "type": "string"
+        },
+        {
+          "const": "dynamic",
+          "description": "Read from a host variable, file or command at launch.",
+          "type": "string"
+        },
+        {
+          "const": "builtin",
+          "description": "Yunta's built-in gateway.",
+          "type": "string"
         }
       ]
     },
@@ -3892,6 +3640,67 @@
       },
       "type": "object"
     },
+    "ImposedUrlDefect": {
+      "description": "Why a base URL the machine's managed settings impose cannot be a gateway URL. Found on the\nvalue as the file writes it, before Yunta keeps only its scheme, host, port and path, so none\nof the variants holds a user name, a password or a query.",
+      "oneOf": [
+        {
+          "description": "It does not parse as a URL with a host.",
+          "properties": {
+            "kind": {
+              "const": "unparsable",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "It carries a user name or a password.",
+          "properties": {
+            "kind": {
+              "const": "credentials",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "It carries a query string or a fragment.",
+          "properties": {
+            "kind": {
+              "const": "query",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Another rule of a gateway URL refuses it, in the parser's words about the URL Yunta kept.",
+          "properties": {
+            "detail": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "refused",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "detail"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "IngestionRouteMatch": {
       "description": "Match predicate inside `server.ingestion.routing`.",
       "properties": {
@@ -3961,6 +3770,24 @@
       ],
       "type": "object"
     },
+    "InvalidConfigLayer": {
+      "description": "A configuration layer a launch reads that does not parse, as each reader may see it. The\nengine sanitizes both sides when the layer fails, so a reader renders it without reading the\nlayers again.",
+      "properties": {
+        "local": {
+          "$ref": "#/$defs/SanitizedConfigLayerError",
+          "description": "What this machine's own readers see: the layer's path and the parser's words."
+        },
+        "remote": {
+          "$ref": "#/$defs/SanitizedConfigLayerError",
+          "description": "What a remote reader sees: no path or content of the server's layers."
+        }
+      },
+      "required": [
+        "local",
+        "remote"
+      ],
+      "type": "object"
+    },
     "KnowledgeOp": {
       "description": "Kind of federated knowledge consultation.",
       "enum": [
@@ -3979,14 +3806,141 @@
       ],
       "type": "string"
     },
-    "KnownCli": {
-      "description": "Known built-in provider CLI identifier.",
-      "enum": [
-        "claude",
-        "codex",
-        "antigravity"
+    "LaunchGateway": {
+      "description": "Where a launch's model traffic went instead of the CLI's public hosts. Carries what a reader\nneeds to redact it for a remote caller without a config lookup.",
+      "properties": {
+        "access": {
+          "$ref": "#/$defs/GatewayAccess"
+        },
+        "origin": {
+          "description": "`<scheme>://<host>:<port>` of the gateway.",
+          "type": "string"
+        },
+        "source": {
+          "$ref": "#/$defs/GatewaySource"
+        }
+      },
+      "required": [
+        "origin",
+        "source",
+        "access"
       ],
-      "type": "string"
+      "type": "object"
+    },
+    "LaunchIssue": {
+      "description": "What stops a launch before any process starts. Each variant names its data in a field of its\nown and renders its code, message and fix for its reader, so the variant's `source` tag and\nthe data's `kind` tag never share one object.\nNot a provider's refusal: nothing ran, so nothing a provider said is part of it.",
+      "oneOf": [
+        {
+          "description": "A configuration layer the launch reads does not parse. Boxed: both readers' copies of the\ndiagnostic outweigh every other issue.",
+          "properties": {
+            "layer": {
+              "$ref": "#/$defs/InvalidConfigLayer"
+            },
+            "source": {
+              "const": "config_layer",
+              "type": "string"
+            }
+          },
+          "required": [
+            "source",
+            "layer"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "`network.ca_bundle` gives no roots the launch can trust.",
+          "properties": {
+            "issue": {
+              "$ref": "#/$defs/TrustStoreIssue"
+            },
+            "source": {
+              "const": "trust_store",
+              "type": "string"
+            }
+          },
+          "required": [
+            "source",
+            "issue"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A secret the launch declares gives no value.",
+          "properties": {
+            "issue": {
+              "$ref": "#/$defs/SecretIssue"
+            },
+            "source": {
+              "const": "secret",
+              "type": "string"
+            }
+          },
+          "required": [
+            "source",
+            "issue"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The provider cannot launch on this machine.",
+          "properties": {
+            "issue": {
+              "$ref": "#/$defs/ProviderIssue"
+            },
+            "source": {
+              "const": "provider",
+              "type": "string"
+            }
+          },
+          "required": [
+            "source",
+            "issue"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The organization's `network.ceiling` forbids what the launch would reach.",
+          "properties": {
+            "issue": {
+              "$ref": "#/$defs/NetworkCeilingIssue"
+            },
+            "source": {
+              "const": "network_ceiling",
+              "type": "string"
+            }
+          },
+          "required": [
+            "source",
+            "issue"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "An issue with what only the daemon's machine may see taken out: its code and what its\nmessage and fix say to a remote reader. The daemon never records one; a remote reader of\nthe log gets one in place of each issue.",
+          "properties": {
+            "code": {
+              "type": "string"
+            },
+            "fix": {
+              "type": "string"
+            },
+            "message": {
+              "type": "string"
+            },
+            "source": {
+              "const": "redacted",
+              "type": "string"
+            }
+          },
+          "required": [
+            "source",
+            "code",
+            "message",
+            "fix"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "LeaseEpoch": {
       "description": "Strictly monotonic worker fencing epoch.",
@@ -4228,6 +4182,67 @@
           "const": "manual_pr_merge",
           "description": "Keep PR synced and verified with `yunta/verified`, leaving final Merge click to a human.",
           "type": "string"
+        }
+      ]
+    },
+    "NetworkCeilingIssue": {
+      "description": "What an organization's `network.ceiling` forbids a launch to reach. The policy is read at every\nlaunch, so a run that started under a wider ceiling meets a narrower one at its next launch,\nand the person repairs the step or the policy and retries.",
+      "oneOf": [
+        {
+          "description": "The session's MCP servers reach network hosts.",
+          "properties": {
+            "kind": {
+              "const": "mcp_hosts",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The provider declares a host its CLI does not name.",
+          "properties": {
+            "host": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "provider_host",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "host"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The step or command asks for `network: open` under a ceiling below `open`.",
+          "properties": {
+            "kind": {
+              "const": "open_network",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The step or command names network hosts of its own under `network.ceiling: none`.",
+          "properties": {
+            "kind": {
+              "const": "extra_hosts",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -4537,7 +4552,7 @@
       "type": "object"
     },
     "PermissionsConfig": {
-      "description": "Permissions and read-mode policy.",
+      "description": "Edit, command and scope-request policy of the work.",
       "properties": {
         "commands_allow": {
           "default": [],
@@ -4567,23 +4582,6 @@
           },
           "type": "array"
         },
-        "read_allow": {
-          "default": [],
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "read_deny": {
-          "default": [],
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "read_mode": {
-          "$ref": "#/$defs/ReadMode"
-        },
         "scope_requests_allow": {
           "default": [],
           "items": {
@@ -4601,7 +4599,6 @@
         }
       },
       "required": [
-        "read_mode",
         "scope_requests_mode",
         "scope_requests_max_files"
       ],
@@ -4635,102 +4632,650 @@
       "description": "Stable project identifier derived by hashing the git remote URL (or canonical local path).",
       "type": "string"
     },
-    "ProviderConfig": {
-      "description": "Provider entry in `providers:` (either a known CLI or an arbitrary ACP agent command).",
-      "properties": {
-        "acp": {
-          "default": [],
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "cli": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/KnownCli"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null
-        },
-        "command": {
-          "default": [],
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "env": {
-          "additionalProperties": {
-            "type": "string"
-          },
-          "default": {},
-          "type": "object"
-        },
-        "gateway": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/ProviderGatewayRef"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "hosts": {
-          "default": [],
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "secrets": {
-          "default": [],
-          "items": {
-            "$ref": "#/$defs/SecretName"
-          },
-          "type": "array"
-        },
-        "source_scope": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/ConfigScope"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Internal provenance recorded by `parse_config` / `resolve_layers` (rejected in YAML)."
-        }
-      },
-      "type": "object"
-    },
-    "ProviderGatewayRef": {
-      "description": "Reference binding a configured provider to a named gateway in `gateways:`.",
-      "properties": {
-        "id": {
-          "$ref": "#/$defs/GatewayId",
-          "description": "Gateway identifier defined in top-level `gateways:`."
-        },
-        "path": {
-          "description": "Optional leading-`/` URL path prefix joined onto the gateway URL.",
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "id"
-      ],
-      "type": "object"
-    },
     "ProviderId": {
       "description": "Identifier of a configured provider.",
       "type": "string"
+    },
+    "ProviderIssue": {
+      "description": "Why a provider cannot launch on this machine. Each variant carries its data and renders its\nmessage and its fix for its reader. Paths are written as the person would (`~/...`), never as\nthe machine resolves them.\nNot a configuration diagnostic: the layers parse, and this machine still cannot launch.",
+      "oneOf": [
+        {
+          "description": "No `providers:` entry names the id and it is not a built-in CLI.",
+          "properties": {
+            "kind": {
+              "const": "unknown_provider",
+              "type": "string"
+            },
+            "provider": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "provider"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A bare built-in CLI name matches several gateway-bound profiles at the highest trusted layer.",
+          "properties": {
+            "kind": {
+              "const": "ambiguous_cli_gateway",
+              "type": "string"
+            },
+            "profiles": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "provider": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "provider",
+            "profiles"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The project layer redefines a provider a trusted layer binds to a gateway.",
+          "properties": {
+            "kind": {
+              "const": "project_bypasses_gateway",
+              "type": "string"
+            },
+            "provider": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "provider"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The organization policy's `providers.allow` leaves the provider out.",
+          "properties": {
+            "allowed": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "const": "provider_not_allowed",
+              "type": "string"
+            },
+            "provider": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "provider",
+            "allowed"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The provider's binary is not on this machine's `PATH`.",
+          "properties": {
+            "binary": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "binary_not_found",
+              "type": "string"
+            },
+            "provider": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "provider",
+            "binary"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A secret the provider fills a variable from is not declared under `secrets:`.",
+          "properties": {
+            "kind": {
+              "const": "secret_undeclared",
+              "type": "string"
+            },
+            "provider": {
+              "type": "string"
+            },
+            "secret": {
+              "type": "string"
+            },
+            "variable": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "provider",
+            "variable",
+            "secret"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Codex keeps its login in the operating system's keyring, which no confined session\nreaches, even when a stale login file exists.",
+          "properties": {
+            "kind": {
+              "const": "codex_login_in_keyring",
+              "type": "string"
+            },
+            "provider": {
+              "type": "string"
+            },
+            "store": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "provider",
+            "store"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The sandbox cannot let the CLI replace its login file by renaming over it, which a token\nrefresh needs.",
+          "properties": {
+            "backend": {
+              "$ref": "#/$defs/SandboxBackend"
+            },
+            "kind": {
+              "const": "login_file_not_shareable",
+              "type": "string"
+            },
+            "provider": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "provider",
+            "backend"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The CLI's login file does not exist and no secret carries a credential.",
+          "properties": {
+            "kind": {
+              "const": "no_login",
+              "type": "string"
+            },
+            "login_file": {
+              "type": "string"
+            },
+            "provider": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "provider",
+            "login_file"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The CLI's login file is a link to a file outside the CLI's own home, so a session that\nrefreshes the login would be let to replace that file wherever it is.",
+          "properties": {
+            "cli_home": {
+              "description": "The CLI's home as the person writes it (`~/.codex`).",
+              "type": "string"
+            },
+            "kind": {
+              "const": "login_file_outside_cli_home",
+              "type": "string"
+            },
+            "login_file": {
+              "type": "string"
+            },
+            "provider": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "provider",
+            "login_file",
+            "cli_home"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The CLI's login file has more than one hard link: Codex refuses to replace it, and a\nsession that wrote it in place would write its other names.",
+          "properties": {
+            "kind": {
+              "const": "login_file_hard_linked",
+              "type": "string"
+            },
+            "links": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "login_file": {
+              "type": "string"
+            },
+            "provider": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "provider",
+            "login_file",
+            "links"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The account Yunta runs as cannot write the CLI's login file, which Codex refuses to\nreplace on a token refresh.",
+          "properties": {
+            "kind": {
+              "const": "login_file_not_writable",
+              "type": "string"
+            },
+            "login_file": {
+              "type": "string"
+            },
+            "provider": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "provider",
+            "login_file"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The person's Codex `config.toml` exists and cannot be read, so where Codex keeps the\nlogin a session would link is unknown. Only an absent file means Codex's default store.",
+          "properties": {
+            "config_file": {
+              "type": "string"
+            },
+            "detail": {
+              "description": "Why, in words that name no machine path.",
+              "type": "string"
+            },
+            "kind": {
+              "const": "codex_config_unreadable",
+              "type": "string"
+            },
+            "provider": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "provider",
+            "config_file",
+            "detail"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A lock file the CLI takes while it writes its login is neither absent nor a regular file.\nThe sandbox grants a lock by the path it resolves to, so a link there would hand a session\nwhatever the link names.",
+          "properties": {
+            "kind": {
+              "const": "login_lock_not_regular",
+              "type": "string"
+            },
+            "lock": {
+              "type": "string"
+            },
+            "provider": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "provider",
+            "lock"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The declared gateway fails a check of its configuration; the rule, message and fix are the\nconfiguration validator's.",
+          "properties": {
+            "fix": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "gateway_invalid",
+              "type": "string"
+            },
+            "message": {
+              "type": "string"
+            },
+            "provider": {
+              "type": "string"
+            },
+            "rule": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "provider",
+            "rule",
+            "message",
+            "fix"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The gateway URL read from its host source cannot be a gateway URL.",
+          "properties": {
+            "detail": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "gateway_url_invalid",
+              "type": "string"
+            },
+            "provider": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "provider",
+            "detail"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The gateway URL's host source could not be read.",
+          "properties": {
+            "detail": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "gateway_url_unavailable",
+              "type": "string"
+            },
+            "provider": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "provider",
+            "detail"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The organization policy forbids the gateway.",
+          "properties": {
+            "denial": {
+              "$ref": "#/$defs/GatewayDenial"
+            },
+            "kind": {
+              "const": "gateway_denied",
+              "type": "string"
+            },
+            "provider": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "provider",
+            "denial"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The gateway names a loopback port a launch may not reach.",
+          "properties": {
+            "denial": {
+              "$ref": "#/$defs/GatewayPortDenial"
+            },
+            "kind": {
+              "const": "gateway_port_denied",
+              "type": "string"
+            },
+            "port": {
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "provider": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "provider",
+            "port",
+            "denial"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A remote caller asked for `loads: person`, which would hand it the person's own CLI\nconfiguration.",
+          "properties": {
+            "kind": {
+              "const": "person_loads_from_remote",
+              "type": "string"
+            },
+            "provider": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "provider"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The machine layer runs launches without a sandbox, which the organization policy forbids.",
+          "properties": {
+            "kind": {
+              "const": "external_sandbox_forbidden",
+              "type": "string"
+            },
+            "provider": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "provider"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "`permissions.read.deny` hides a path the CLI needs.",
+          "properties": {
+            "entry": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "read_deny_hides",
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            },
+            "provider": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "provider",
+            "path",
+            "entry"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A `permissions.read.allow` entry would open the home, the data directory or one of their\nancestors on this machine.",
+          "properties": {
+            "entry": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "read_allow_unsafe",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "entry"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "An entry the CLI must not change is a symbolic link inside a directory the launch lets\nthe CLI write, which the sandbox cannot keep read-only: it leads out of that directory,\nor the sandbox makes a path read-only by mounting over it, which follows the link.",
+          "properties": {
+            "entry": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "protected_symlink_escape",
+              "type": "string"
+            },
+            "provider": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "provider",
+            "entry"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The credential the launch carries resolved to nothing.",
+          "properties": {
+            "kind": {
+              "const": "credential_unavailable",
+              "type": "string"
+            },
+            "provider": {
+              "type": "string"
+            },
+            "variable": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "provider",
+            "variable"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "`network.upstream_proxy` is not an `http://` URL with a host, so the launch's public\ntraffic could leave through no proxy at all. Its value is never named: it may hold the\nproxy's credential.",
+          "properties": {
+            "kind": {
+              "const": "upstream_proxy_invalid",
+              "type": "string"
+            },
+            "provider": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "provider"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The machine's managed settings send the CLI's model traffic to a base URL the\nconfiguration does not open, which the CLI applies above the launch's own.",
+          "properties": {
+            "access": {
+              "$ref": "#/$defs/GatewayAccess",
+              "description": "The `access:` a gateway declaring it needs: private for loopback or a private\nnetwork."
+            },
+            "builtin_gateway": {
+              "description": "Whether Yunta's built-in gateway serves the launch. It takes the place of a gateway\nthe provider declares, so declaring one opens nothing while it serves the CLI.",
+              "type": "boolean"
+            },
+            "kind": {
+              "const": "machine_base_url_undeclared",
+              "type": "string"
+            },
+            "openable_host": {
+              "description": "The URL's host when naming it under the provider's `hosts` opens the URL: a public\nURL on the port the egress proxy lets its scheme reach a named host on. `None` when\nonly a gateway at its origin opens it.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "provider": {
+              "type": "string"
+            },
+            "setting": {
+              "description": "The managed key that names it, as the CLI spells it (`env.ANTHROPIC_BASE_URL`).",
+              "type": "string"
+            },
+            "url": {
+              "description": "The URL's scheme, host, port and path, which the local fix needs on replay; a remote\nreader's copy holds none of it.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "provider",
+            "setting",
+            "url",
+            "access"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The machine's managed settings send the CLI's model traffic to a base URL Yunta cannot\nopen as a gateway URL. The CLI applies it whatever the launch passes, so the launch is\nrefused rather than run on a route Yunta never checked.",
+          "properties": {
+            "defect": {
+              "$ref": "#/$defs/ImposedUrlDefect"
+            },
+            "kind": {
+              "const": "machine_base_url_unusable",
+              "type": "string"
+            },
+            "provider": {
+              "type": "string"
+            },
+            "setting": {
+              "description": "The managed key that names it, as the CLI spells it.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "provider",
+            "setting",
+            "defect"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "ReadBinding": {
       "description": "Read binding recorded when a node visit starts (`visit_number`, `digest`).",
@@ -4762,6 +5307,173 @@
         "allowlist"
       ],
       "type": "string"
+    },
+    "ReadStep": {
+      "description": "The step of reading a CA bundle's file that failed.",
+      "oneOf": [
+        {
+          "const": "resolve",
+          "description": "The path does not resolve to a file.",
+          "type": "string"
+        },
+        {
+          "const": "read",
+          "description": "The resolved file cannot be read as a regular file.",
+          "type": "string"
+        }
+      ]
+    },
+    "RunConfig": {
+      "description": "What the work is. Frozen in `run_created`: replay and judgment depend on it.",
+      "properties": {
+        "adoption_level": {
+          "default": null,
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "available_skills": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/SkillName"
+          },
+          "type": "array",
+          "uniqueItems": true
+        },
+        "commands": {
+          "additionalProperties": {
+            "$ref": "#/$defs/CommandSpec"
+          },
+          "default": {},
+          "type": "object"
+        },
+        "default_ask": {
+          "$ref": "#/$defs/AskPolicy"
+        },
+        "default_loads": {
+          "$ref": "#/$defs/LoadsPolicy"
+        },
+        "forge": {
+          "$ref": "#/$defs/ForgeConfig"
+        },
+        "guards": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/CommandName"
+          },
+          "type": "array"
+        },
+        "hooks": {
+          "$ref": "#/$defs/HooksConfig"
+        },
+        "ingestion_routes": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/IngestionRouteRule"
+          },
+          "type": "array"
+        },
+        "judges": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "knowledge_rag_sources": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/SourceId"
+          },
+          "type": "array",
+          "uniqueItems": true
+        },
+        "knowledge_sources": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/SourceId"
+          },
+          "type": "array",
+          "uniqueItems": true
+        },
+        "limits": {
+          "$ref": "#/$defs/LimitsConfig"
+        },
+        "mcp": {
+          "additionalProperties": {
+            "$ref": "#/$defs/McpServerConfig"
+          },
+          "default": {},
+          "type": "object"
+        },
+        "merge_queue": {
+          "$ref": "#/$defs/MergeQueueConfig",
+          "default": {
+            "max_repairs": 2,
+            "mode": "pr_api_strict",
+            "on_stale_approval": "sync_before_approval"
+          }
+        },
+        "metrics_enabled": {
+          "default": true,
+          "type": "boolean"
+        },
+        "network_hosts": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "permissions": {
+          "$ref": "#/$defs/PermissionsConfig"
+        },
+        "pricing": {
+          "$ref": "#/$defs/PricingConfig"
+        },
+        "project_base": {
+          "type": "string"
+        },
+        "runners": {
+          "additionalProperties": {
+            "$ref": "#/$defs/RunnerConfig"
+          },
+          "default": {},
+          "type": "object"
+        },
+        "silencers": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "skills_paths": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "workspace": {
+          "$ref": "#/$defs/WorkspaceConfig"
+        }
+      },
+      "required": [
+        "project_base",
+        "default_ask",
+        "default_loads",
+        "limits",
+        "permissions",
+        "workspace",
+        "hooks",
+        "forge"
+      ],
+      "type": "object"
     },
     "RunId": {
       "description": "Unique ULID identifier of a workflow run.",
@@ -4811,6 +5523,80 @@
       "description": "Identifier of a configured runner.",
       "type": "string"
     },
+    "SandboxBackend": {
+      "description": "The sandbox that confines a launched process.",
+      "oneOf": [
+        {
+          "const": "seatbelt",
+          "description": "macOS Seatbelt.",
+          "type": "string"
+        },
+        {
+          "const": "bubblewrap",
+          "description": "Linux `bwrap`.",
+          "type": "string"
+        },
+        {
+          "const": "external",
+          "description": "An outer VM or container the machine layer declares (`sandbox.external`); Yunta runs the\nprocess unwrapped.",
+          "type": "string"
+        }
+      ]
+    },
+    "SanitizedConfigLayerError": {
+      "description": "A configuration layer's parse error as one reader may see it.",
+      "properties": {
+        "column": {
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "fix": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "length": {
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "line": {
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "message": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "rule": {
+          "type": "string"
+        },
+        "scope": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "scope",
+        "path",
+        "rule",
+        "message"
+      ],
+      "type": "object"
+    },
     "ScopeRequestMode": {
       "description": "Scope request handling mode ordered from loosest (`Rules`) to strictest (`Deny`).",
       "enum": [
@@ -4819,6 +5605,50 @@
         "deny"
       ],
       "type": "string"
+    },
+    "SecretIssue": {
+      "description": "A secret a launch declares that the live host config gives no value for.",
+      "oneOf": [
+        {
+          "description": "No trusted layer declares the name under `secrets:`.",
+          "properties": {
+            "kind": {
+              "const": "undeclared",
+              "type": "string"
+            },
+            "name": {
+              "$ref": "#/$defs/SecretName"
+            }
+          },
+          "required": [
+            "kind",
+            "name"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The declared source gives no value.",
+          "properties": {
+            "detail": {
+              "description": "How the source failed, which can name a path or a helper on this machine; never what a\nhelper printed, which a helper can fill with a credential.",
+              "type": "string"
+            },
+            "kind": {
+              "const": "unresolved",
+              "type": "string"
+            },
+            "name": {
+              "$ref": "#/$defs/SecretName"
+            }
+          },
+          "required": [
+            "kind",
+            "name",
+            "detail"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "SecretName": {
       "description": "Environment-variable secret name (`[A-Z][A-Z0-9_]*`).",
@@ -4875,7 +5705,7 @@
       "type": "integer"
     },
     "SessionFailureCause": {
-      "description": "Specific cause of a `session` failure.",
+      "description": "Specific cause of a `session` failure, from the source that knows it: the CLI's protocol, the\negress proxy, a TLS handshake the daemon makes itself, or the login file. Each cause renders\nits message and fix once; the step's failure decision shows them.",
       "oneOf": [
         {
           "properties": {
@@ -4926,6 +5756,7 @@
           "type": "object"
         },
         {
+          "description": "The CLI's own words for why it stopped, as it said them, followed by what the egress\nproxy recorded for the provider's hosts. Nothing in the words decides a cause.",
           "properties": {
             "cause": {
               "const": "refused_final",
@@ -4992,12 +5823,112 @@
             "come_back_at"
           ],
           "type": "object"
+        },
+        {
+          "description": "After the session failed with no cause from the proxy or the CLI's protocol, a TLS\nhandshake the daemon made to `host` through the session's exit, with the roots the session\nwas given, found its certificate's issuer unknown. `gateway` says how the host was named:\nabsent for one of the CLI's public hosts.",
+          "properties": {
+            "cause": {
+              "const": "untrusted_certificate",
+              "type": "string"
+            },
+            "gateway": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/GatewaySource"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "host": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "cause",
+            "host"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The account the person's login file names changed while the session ran: the session\nmay replace the file on a token refresh, and a refresh keeps the account. Holds no\naccount.",
+          "properties": {
+            "cause": {
+              "const": "login_account_changed",
+              "type": "string"
+            },
+            "provider": {
+              "$ref": "#/$defs/ProviderId"
+            }
+          },
+          "required": [
+            "cause",
+            "provider"
+          ],
+          "type": "object"
         }
       ]
     },
     "SessionId": {
       "description": "Unique ULID identifier of an agent session.",
       "type": "string"
+    },
+    "SessionLaunch": {
+      "description": "What `session_opened` records of how the CLI was launched: the host config in force, which a\nrun never freezes. Holds no secret and no machine path.",
+      "properties": {
+        "ca_bundle": {
+          "type": "boolean"
+        },
+        "cli_home": {
+          "$ref": "#/$defs/CliHome"
+        },
+        "credential": {
+          "$ref": "#/$defs/CredentialSource"
+        },
+        "gateway": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LaunchGateway"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Absent: the CLI's public hosts."
+        },
+        "loads": {
+          "$ref": "#/$defs/LoadsPolicy"
+        },
+        "managed_keys": {
+          "description": "The keys this machine's managed settings set that change the launch, as the CLI spells\nthem (`env.ANTHROPIC_BASE_URL`, `apiKeyHelper`): keys only, never a value. The CLI applies\nthem above what Yunta passes, and Yunta does not decide the CLI's precedence, so a reader\nis told which keys are set and nothing more. Empty on a machine with none.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "read_mode": {
+          "$ref": "#/$defs/ReadMode",
+          "description": "`permissions.read.mode` the session launched with; a receipt labels its box from this."
+        },
+        "sandbox": {
+          "$ref": "#/$defs/SandboxBackend",
+          "description": "The sandbox that confined the session. A receipt labels its box from this, and the\n`runs.confined` projection counts a run confined while no session ran `external`."
+        },
+        "upstream_proxy": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "loads",
+        "cli_home",
+        "credential",
+        "read_mode",
+        "upstream_proxy",
+        "ca_bundle",
+        "sandbox"
+      ],
+      "type": "object"
     },
     "SkillName": {
       "description": "Bare project skill name or pack-qualified `publisher/skill` name.",
@@ -5063,30 +5994,6 @@
           "required": [
             "kind",
             "come_back_at"
-          ],
-          "type": "object"
-        },
-        {
-          "properties": {
-            "kind": {
-              "const": "quota_exhausted",
-              "type": "string"
-            }
-          },
-          "required": [
-            "kind"
-          ],
-          "type": "object"
-        },
-        {
-          "properties": {
-            "kind": {
-              "const": "authentication",
-              "type": "string"
-            }
-          },
-          "required": [
-            "kind"
           ],
           "type": "object"
         },
@@ -5183,6 +6090,89 @@
         "weighted_tokens"
       ],
       "type": "object"
+    },
+    "TrustStoreIssue": {
+      "description": "Why `network.ca_bundle` cannot be loaded or staged for a launch.",
+      "oneOf": [
+        {
+          "description": "The path or the content cannot be a CA bundle. The text names nothing of the host.",
+          "properties": {
+            "detail": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "invalid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "detail"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The path names a place a launched process must not be handed roots from.",
+          "properties": {
+            "detail": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "forbidden",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "detail"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The file the path names cannot be reached on this machine.",
+          "properties": {
+            "error": {
+              "description": "What the operating system answered.",
+              "type": "string"
+            },
+            "kind": {
+              "const": "unreadable",
+              "type": "string"
+            },
+            "path": {
+              "description": "The path as `network.ca_bundle` writes it.",
+              "type": "string"
+            },
+            "step": {
+              "$ref": "#/$defs/ReadStep"
+            }
+          },
+          "required": [
+            "kind",
+            "path",
+            "step",
+            "error"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The session directory refused the staged files.",
+          "properties": {
+            "error": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "staging",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "error"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "TurnAllocation": {
       "description": "Ownership and remaining exposure of a paid turn. The log sequence identifies\none attempt even if a new session derives the same workflow step.",

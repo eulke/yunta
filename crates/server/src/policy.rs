@@ -805,10 +805,12 @@ impl PolicyManager {
         }
         for req_guard in &policy.guards_required {
             let in_guards = config
+                .run
                 .guards
                 .iter()
                 .any(|g| g.as_str() == req_guard.as_str());
             let in_cmds = config
+                .run
                 .commands
                 .keys()
                 .any(|k| k.as_str() == req_guard.as_str());
@@ -821,6 +823,44 @@ impl PolicyManager {
                     ),
                 ));
             }
+        }
+        Ok(())
+    }
+
+    /// Evaluates active organization policy before executing `provider.probe`, enforcing
+    /// policy expiration, `execution: remote_only`, and `sandbox_external_forbid` without
+    /// requiring project workflow guards (`guards_required`).
+    pub fn check_provider_probe_allowed(
+        &self,
+        external_sandbox: bool,
+        is_remote: bool,
+        now_ms: i64,
+    ) -> Result<(), ProtocolError> {
+        let guard = self.inner.lock().map_err(|_| lock_err())?;
+        let Some(bundle) = &guard.bundle else {
+            return Ok(());
+        };
+        if now_ms >= bundle.expires_at_ms {
+            return Err(ProtocolError::new(
+                ErrorCode::Refused,
+                Some("policy_expired"),
+                "signed organization policy bundle expired; refresh policy before running provider probes",
+            ));
+        }
+        let policy = &bundle.policy;
+        if policy.execution == ExecutionMode::RemoteOnly && !is_remote {
+            return Err(ProtocolError::new(
+                ErrorCode::Refused,
+                Some("policy_remote_only"),
+                "project requires `execution: remote_only`; re-run with `--server <host:port>`",
+            ));
+        }
+        if policy.sandbox_external_forbid && external_sandbox {
+            return Err(ProtocolError::new(
+                ErrorCode::Refused,
+                Some("policy_sandbox_external"),
+                "organization policy forbids running on a machine declaring `sandbox: external`",
+            ));
         }
         Ok(())
     }
@@ -883,12 +923,13 @@ impl PolicyManager {
                         continue;
                     }
                     if let Some((_, runner)) =
-                        config.runners.iter().find(|(k, _)| k.as_str() == name)
+                        config.run.runners.iter().find(|(k, _)| k.as_str() == name)
                     {
                         for fb in &runner.fallback {
                             queue.push_back(fb.as_str().to_string());
                         }
                         let effective_provider = config
+                            .host
                             .resolve_provider_config(&runner.provider)
                             .ok()
                             .flatten()
@@ -905,7 +946,9 @@ impl PolicyManager {
                         // or unknown runner names instead of silently skipping policy checks.
                         let effective_provider = yunta_domain::id::ProviderId::parse(&name)
                             .ok()
-                            .and_then(|pid| config.resolve_provider_config(&pid).ok().flatten())
+                            .and_then(|pid| {
+                                config.host.resolve_provider_config(&pid).ok().flatten()
+                            })
                             .map(|(cid, _)| cid.as_str())
                             .unwrap_or(name.as_str());
                         if let Err((rule, msg)) =
@@ -917,8 +960,9 @@ impl PolicyManager {
                 }
             }
             None => {
-                for runner in config.runners.values() {
+                for runner in config.run.runners.values() {
                     let effective_provider = config
+                        .host
                         .resolve_provider_config(&runner.provider)
                         .ok()
                         .flatten()

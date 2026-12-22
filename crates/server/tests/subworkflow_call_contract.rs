@@ -22,12 +22,25 @@ use yunta_domain::policy::OrgPolicy;
 use yunta_engine::engine::{Clock, Engine};
 use yunta_forge::port::InMemoryForge;
 use yunta_protocol::error::ErrorCode;
-use yunta_protocol::methods::{DecisionResolveParams, RunRequest};
+use yunta_protocol::methods::{DecisionResolveParams, DecisionResolveResult, RunRequest};
 use yunta_protocol::rpc::{RpcId, RpcRequest};
-use yunta_protocol::views::{DecisionView, Page, PreflightReport, RunView, WorkflowCheckView};
+use yunta_protocol::views::{
+    DecisionView, Page, PreflightIssueKind, PreflightReport, RunView, WorkflowCheckView,
+};
 use yunta_server::auth::AuthContext;
 use yunta_server::dispatch::Dispatcher;
 use yunta_workspace::git::HermeticGit;
+
+/// Whether a refused `run.start` carries a launch report that finds its workflow broken, in
+/// words that name `what`.
+fn refused_for_workflow(err: &yunta_protocol::error::ProtocolError, what: &str) -> bool {
+    PreflightReport::of_refusal(err).is_some_and(|report| {
+        report.issues.iter().any(|issue| {
+            matches!(issue.kind, PreflightIssueKind::WorkflowInvalid { .. })
+                && issue.message.contains(what)
+        })
+    })
+}
 
 /// Fixed epoch timestamp in milliseconds for deterministic test clocks.
 const FIXED_NOW_MS: i64 = 1_765_000_000_000;
@@ -51,7 +64,11 @@ fn init_git_repo(dir: &Path, config_yaml: &str, workflows: &[(&str, &str)]) {
         .unwrap();
     }
     let scratch = TempDir::new().unwrap();
-    let git = HermeticGit::new(scratch.path().to_path_buf()).unwrap();
+    let git = HermeticGit::new(
+        scratch.path().to_path_buf(),
+        &yunta_testkit::host::path_var(),
+    )
+    .unwrap();
     git.run(dir, &["init", "-b", "main"]).unwrap();
     git.commit_all(dir, "init").unwrap();
 }
@@ -103,6 +120,7 @@ fn build_dispatcher(repo: &Path, data: &Path, person: &Path) -> Arc<Dispatcher> 
             Arc::new(InMemoryForge::new()),
             fixed_clock_at(FIXED_NOW_MS),
             true,
+            yunta_testkit::host::host_paths(data.with_file_name("home")),
         )
         .unwrap(),
     );
@@ -396,7 +414,7 @@ nodes:
     std::fs::remove_file(repo.join(".yunta/workflows/child.yaml")).unwrap();
     let disp2 = build_dispatcher(&repo, &data, &person);
 
-    let finished: RunView = rpc_ok(
+    let finished: RunView = rpc_ok::<DecisionResolveResult>(
         &disp2,
         &alice,
         "decision.resolve",
@@ -410,7 +428,8 @@ nodes:
             expected_revision: None,
         }),
     )
-    .await;
+    .await
+    .run;
     assert_eq!(finished.status, RunStatus::Finished);
 
     let receipt_val: Value = rpc_ok(
@@ -521,7 +540,12 @@ nodes:
         )
         .await
         .expect_err("cyclic workflow must fail run.start");
-        assert_eq!(start_err.code, ErrorCode::Invalid);
+        // A broken workflow is not the caller's to fix by changing the request.
+        assert_eq!(start_err.code, ErrorCode::Refused);
+        assert!(
+            refused_for_workflow(&start_err, "cycle"),
+            "{name}: {start_err:?}"
+        );
     }
 
     // 2. Dynamic cycle introduced on disk while paused before the `call` node is refused at runtime.
@@ -694,7 +718,11 @@ nodes:
     )
     .await
     .expect_err("depth 2 must fail run.start");
-    assert_eq!(bad_start.code, ErrorCode::Invalid);
+    assert_eq!(bad_start.code, ErrorCode::Refused);
+    assert!(
+        refused_for_workflow(&bad_start, "call_depth"),
+        "{bad_start:?}"
+    );
 
     // Dynamic depth overflow introduced on disk while paused before entering `mutable-mid`.
     let paused: RunView = rpc_ok(
@@ -853,7 +881,7 @@ nodes:
         }),
     )
     .await;
-    assert!(!preflight.ok, "preflight must reject denied child runner");
+    assert!(!preflight.ok(), "preflight must reject denied child runner");
 
     let start_err = rpc_call(
         &disp,
@@ -979,7 +1007,7 @@ nodes:
 
     // First choose `revise` (loop-back `to: draft` inside `sub`), which must route
     // `sub/review -> sub/draft`, re-run `sub/draft` visit 2, and re-open `sub/review`.
-    let r2: RunView = rpc_ok(
+    let r2: RunView = rpc_ok::<DecisionResolveResult>(
         &disp,
         &admin,
         "decision.resolve",
@@ -993,7 +1021,8 @@ nodes:
             expected_revision: None,
         }),
     )
-    .await;
+    .await
+    .run;
     assert_eq!(r2.status, RunStatus::Waiting);
     let open_r2 = r2
         .decisions
@@ -1004,7 +1033,7 @@ nodes:
     assert_ne!(open_r2.id, r1.decisions[0].id);
 
     // Now approve; parent must finish with mapped child output.
-    let r3: RunView = rpc_ok(
+    let r3: RunView = rpc_ok::<DecisionResolveResult>(
         &disp,
         &admin,
         "decision.resolve",
@@ -1018,7 +1047,8 @@ nodes:
             expected_revision: None,
         }),
     )
-    .await;
+    .await
+    .run;
     assert_eq!(r3.status, RunStatus::Finished);
 
     let events_page: Page<Event> =
@@ -1175,6 +1205,7 @@ nodes:
             Arc::new(InMemoryForge::new()),
             fixed_clock_at(FIXED_NOW_MS),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap(),
     );
@@ -1195,7 +1226,7 @@ nodes:
     .await;
     assert_eq!(r1.decisions[0].node.as_str(), "confirm");
 
-    let r2: RunView = rpc_ok(
+    let r2: RunView = rpc_ok::<DecisionResolveResult>(
         &disp,
         &admin,
         "decision.resolve",
@@ -1209,7 +1240,8 @@ nodes:
             expected_revision: None,
         }),
     )
-    .await;
+    .await
+    .run;
     assert_eq!(r2.status, RunStatus::Waiting);
     let child_dec = r2.decisions.iter().find(|d| d.open).unwrap();
     assert_eq!(child_dec.node.as_str(), "sub/confirm");
@@ -1326,7 +1358,7 @@ nodes:
     )
     .await;
 
-    let finished: RunView = rpc_ok(
+    let finished: RunView = rpc_ok::<DecisionResolveResult>(
         &disp2,
         &admin,
         "decision.resolve",
@@ -1340,7 +1372,8 @@ nodes:
             expected_revision: None,
         }),
     )
-    .await;
+    .await
+    .run;
     assert_eq!(finished.status, RunStatus::Finished);
     let receipt_val: Value = rpc_ok(
         &disp2,
@@ -1453,7 +1486,7 @@ nodes:
     assert_eq!(paused.status, RunStatus::Waiting);
     assert_eq!(paused.decisions[0].node.as_str(), "mode");
 
-    let done: RunView = rpc_ok(
+    let done: RunView = rpc_ok::<DecisionResolveResult>(
         &disp,
         &admin,
         "decision.resolve",
@@ -1467,7 +1500,8 @@ nodes:
             expected_revision: None,
         }),
     )
-    .await;
+    .await
+    .run;
     assert_eq!(done.status, RunStatus::Finished);
     let receipt_val: Value =
         rpc_ok(&disp, &admin, "run.receipt", json!({ "run_id": paused.id })).await;
@@ -1523,7 +1557,7 @@ nodes:
     let fail_dec = paused.decisions.iter().find(|d| d.open).unwrap();
     assert_eq!(fail_dec.node.as_str(), "sub/flaky");
 
-    let done: RunView = rpc_ok(
+    let done: RunView = rpc_ok::<DecisionResolveResult>(
         &disp,
         &admin,
         "decision.resolve",
@@ -1537,7 +1571,8 @@ nodes:
             expected_revision: None,
         }),
     )
-    .await;
+    .await
+    .run;
     assert_eq!(done.status, RunStatus::Finished);
 }
 
@@ -1611,7 +1646,7 @@ nodes:
 
     // Approving `sub/review` advances to `sub/pr`, which MUST re-run delivery judgment with
     // enclosing invariants (`invariant:verify` alongside `invariant:sub/verify`) and block PR.
-    let r2: RunView = rpc_ok(
+    let r2: RunView = rpc_ok::<DecisionResolveResult>(
         &disp,
         &admin,
         "decision.resolve",
@@ -1625,7 +1660,8 @@ nodes:
             expected_revision: None,
         }),
     )
-    .await;
+    .await
+    .run;
     assert_eq!(r2.status, RunStatus::Waiting);
     let pr_fail_dec = r2.decisions.iter().find(|d| d.open).unwrap();
     assert_eq!(pr_fail_dec.node.as_str(), "sub/pr");
@@ -1723,7 +1759,7 @@ nodes:
         }),
     )
     .await;
-    assert!(!raw_pre.ok);
+    assert!(!raw_pre.ok());
 
     // Overriding both call paths to `allowed-claude` resolves the undeclared runner at preflight.
     let mut good_runners = BTreeMap::new();
@@ -1748,11 +1784,11 @@ nodes:
     .await;
     assert!(
         !good_pre
-            .errors
+            .issues
             .iter()
-            .any(|e| e.contains("missing-runner") || e.contains("missing_runners")),
+            .any(|issue| matches!(issue.kind, PreflightIssueKind::MissingRunners { .. })),
         "per-call-path runner overrides should replace undeclared child runner, got: {:?}",
-        good_pre.errors
+        good_pre.issues
     );
 
     // Start a run with `--runner sub-a/build=denied-codex --runner sub-b/build=allowed-claude`
@@ -1800,7 +1836,7 @@ nodes:
         }),
     )
     .await;
-    assert!(!denied_pre.ok);
+    assert!(!denied_pre.ok());
     let start_err = rpc_err(
         &disp,
         &admin,
@@ -2498,7 +2534,7 @@ nodes:
         .id
         .clone();
 
-    let after: RunView = rpc_ok(
+    let after: RunView = rpc_ok::<DecisionResolveResult>(
         &disp,
         &admin,
         "decision.resolve",
@@ -2512,7 +2548,8 @@ nodes:
             expected_revision: None,
         }),
     )
-    .await;
+    .await
+    .run;
     assert_eq!(
         after.status,
         RunStatus::Waiting,
@@ -2881,7 +2918,7 @@ nodes:
     std::fs::remove_file(repo.join(".yunta/workflows/mid-wf.yaml")).expect("delete mid-wf");
     let restarted = build_dispatcher(&repo, &data, &person);
 
-    let finished: RunView = rpc_ok(
+    let finished: RunView = rpc_ok::<DecisionResolveResult>(
         &restarted,
         &admin,
         "decision.resolve",
@@ -2895,7 +2932,8 @@ nodes:
             expected_revision: None,
         }),
     )
-    .await;
+    .await
+    .run;
     assert_eq!(
         finished.status,
         RunStatus::Finished,
@@ -3012,7 +3050,7 @@ nodes:
     )
     .await;
 
-    let finished: RunView = rpc_ok(
+    let finished: RunView = rpc_ok::<DecisionResolveResult>(
         &disp,
         &admin,
         "decision.resolve",
@@ -3026,7 +3064,8 @@ nodes:
             expected_revision: None,
         }),
     )
-    .await;
+    .await
+    .run;
     assert_eq!(finished.status, RunStatus::Finished);
 
     // Prompts 0 & 1 are the two planner calls; prompt 2 is `exec-a` (call-a), prompt 3 is `exec-b` (call-b).
@@ -3265,7 +3304,7 @@ nodes:
             .expect("open done gate")
             .id
             .clone();
-        finished = rpc_ok(
+        finished = rpc_ok::<DecisionResolveResult>(
             &disp,
             &admin,
             "decision.resolve",
@@ -3279,7 +3318,8 @@ nodes:
                 expected_revision: None,
             }),
         )
-        .await;
+        .await
+        .run;
     }
     assert_eq!(finished.status, RunStatus::Finished);
 
@@ -3467,7 +3507,7 @@ nodes:
     )
     .await;
 
-    let finished: RunView = rpc_ok(
+    let finished: RunView = rpc_ok::<DecisionResolveResult>(
         &disp,
         &admin,
         "decision.resolve",
@@ -3481,7 +3521,8 @@ nodes:
             expected_revision: None,
         }),
     )
-    .await;
+    .await
+    .run;
     assert_eq!(finished.status, RunStatus::Finished);
 
     // Prompts 0 & 1 are the two planners; prompt 2 is `exec-a` (slot 1), prompt 3 is `exec-b` (slot 2).
@@ -3834,7 +3875,7 @@ nodes:
         .id
         .clone();
 
-    let finished: RunView = rpc_ok(
+    let finished: RunView = rpc_ok::<DecisionResolveResult>(
         &disp,
         &admin,
         "decision.resolve",
@@ -3848,7 +3889,8 @@ nodes:
             expected_revision: None,
         }),
     )
-    .await;
+    .await
+    .run;
     assert_eq!(
         finished.status,
         RunStatus::Finished,
@@ -3864,12 +3906,12 @@ mod scripted_note_provider {
     use serde_json::{json, Value};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::sync::mpsc;
+    use yunta_domain::launch::SandboxBackend;
     use yunta_providers::declaration::{CapabilitySet, ProviderKind};
     use yunta_providers::port::{
         BoxFuture, ProviderError, ProviderRuntime, Session, SessionControl, SessionEnd,
         SessionEvent, SessionSpec, StopReason, Turn, Usage,
     };
-    use yunta_sandbox::confinement::SandboxBackend;
 
     pub type TurnSubmitFn = Arc<dyn Fn(&Path, &str) -> Vec<(String, Value)> + Send + Sync>;
 
@@ -4282,7 +4324,7 @@ nodes:
         approve_entry.note_routing
     );
 
-    let finished: RunView = rpc_ok(
+    let finished: RunView = rpc_ok::<DecisionResolveResult>(
         &disp,
         &admin,
         "decision.resolve",
@@ -4296,7 +4338,8 @@ nodes:
             expected_revision: None,
         }),
     )
-    .await;
+    .await
+    .run;
     assert_eq!(finished.status, RunStatus::Finished);
 
     let recorded = prompts.lock().unwrap();
@@ -4503,7 +4546,7 @@ nodes:
         )
         .await;
 
-        let finished: RunView = rpc_ok(
+        let finished: RunView = rpc_ok::<DecisionResolveResult>(
             &disp,
             &admin,
             "decision.resolve",
@@ -4517,7 +4560,8 @@ nodes:
                 expected_revision: None,
             }),
         )
-        .await;
+        .await
+        .run;
         assert_eq!(
             finished.status,
             RunStatus::Finished,
@@ -4719,7 +4763,7 @@ nodes:
     )
     .await;
 
-    let paused_round_2: RunView = rpc_ok(
+    let paused_round_2: RunView = rpc_ok::<DecisionResolveResult>(
         &disp,
         &admin,
         "decision.resolve",
@@ -4733,7 +4777,8 @@ nodes:
             expected_revision: None,
         }),
     )
-    .await;
+    .await
+    .run;
     assert_eq!(paused_round_2.status, RunStatus::Waiting);
 
     // Prompts: 0=plan, 1=spec-a(visit 1), 2=spec-b(visit 1), 3=spec-a(visit 2), 4=spec-b(visit 2).
@@ -4984,7 +5029,7 @@ nodes:
     )
     .await;
 
-    let finished: RunView = rpc_ok(
+    let finished: RunView = rpc_ok::<DecisionResolveResult>(
         &disp,
         &admin,
         "decision.resolve",
@@ -4998,7 +5043,8 @@ nodes:
             expected_revision: None,
         }),
     )
-    .await;
+    .await
+    .run;
     assert_eq!(finished.status, RunStatus::Finished);
 
     // Prompts: 0=plan-a, 1=spec-a, 2=plan-b, 3=spec-b, 4=exec-a(alpha), 5=exec-b/work(beta).
@@ -5145,7 +5191,7 @@ nodes:
     std::fs::write(repo.join(".yunta/workflows/worker-wf.yaml"), worker_denied)
         .expect("update worker-wf on disk");
 
-    let paused_2: RunView = rpc_ok(
+    let paused_2: RunView = rpc_ok::<DecisionResolveResult>(
         &disp,
         &admin,
         "decision.resolve",
@@ -5159,7 +5205,8 @@ nodes:
             expected_revision: None,
         }),
     )
-    .await;
+    .await
+    .run;
     assert_eq!(paused_2.status, RunStatus::Waiting);
     let dec_final = paused_2
         .decisions
@@ -5178,7 +5225,7 @@ nodes:
     );
     restarted.engine().set_active_policy(Some(pol));
 
-    let finished: RunView = rpc_ok(
+    let finished: RunView = rpc_ok::<DecisionResolveResult>(
         &restarted,
         &admin,
         "decision.resolve",
@@ -5192,7 +5239,8 @@ nodes:
             expected_revision: None,
         }),
     )
-    .await;
+    .await
+    .run;
     assert_eq!(
         finished.status,
         RunStatus::Finished,
@@ -5439,7 +5487,7 @@ nodes:
     )
     .await;
 
-    let paused_dual_2: RunView = rpc_ok(
+    let paused_dual_2: RunView = rpc_ok::<DecisionResolveResult>(
         &disp,
         &admin,
         "decision.resolve",
@@ -5453,7 +5501,8 @@ nodes:
             expected_revision: None,
         }),
     )
-    .await;
+    .await
+    .run;
     assert_eq!(paused_dual_2.status, RunStatus::Waiting);
 
     {
@@ -5490,7 +5539,7 @@ nodes:
         .expect("open review-dual round 2")
         .id
         .clone();
-    let paused_solo: RunView = rpc_ok(
+    let paused_solo: RunView = rpc_ok::<DecisionResolveResult>(
         &disp,
         &admin,
         "decision.resolve",
@@ -5504,7 +5553,8 @@ nodes:
             expected_revision: None,
         }),
     )
-    .await;
+    .await
+    .run;
     assert_eq!(paused_solo.status, RunStatus::Waiting);
     let dec_solo = paused_solo
         .decisions
@@ -5527,7 +5577,7 @@ nodes:
         }),
     )
     .await;
-    let paused_solo_2: RunView = rpc_ok(
+    let paused_solo_2: RunView = rpc_ok::<DecisionResolveResult>(
         &disp,
         &admin,
         "decision.resolve",
@@ -5541,7 +5591,8 @@ nodes:
             expected_revision: None,
         }),
     )
-    .await;
+    .await
+    .run;
     assert_eq!(paused_solo_2.status, RunStatus::Waiting);
 
     let recorded = prompts.lock().unwrap();
@@ -5858,7 +5909,7 @@ nodes:
     )
     .expect("mutate outer-wf on disk before revision");
 
-    let paused_round_2: RunView = rpc_ok(
+    let paused_round_2: RunView = rpc_ok::<DecisionResolveResult>(
         &disp,
         &admin,
         "decision.resolve",
@@ -5872,7 +5923,8 @@ nodes:
             expected_revision: None,
         }),
     )
-    .await;
+    .await
+    .run;
     assert_eq!(paused_round_2.status, RunStatus::Waiting);
 
     // After resolving `revise` while the run is still open, `decision.get` on the resolved gate
@@ -6256,8 +6308,15 @@ nodes:
         }),
     )
     .await;
-    assert_eq!(err.code, yunta_protocol::error::ErrorCode::Invalid);
-    assert_eq!(err.rule.as_deref(), Some("call_depth_exceeded"));
+    assert_eq!(err.code, ErrorCode::Refused);
+    let refused = PreflightReport::of_refusal(&err).expect("run.start is refused by its report");
+    assert!(
+        refused
+            .issues
+            .iter()
+            .any(|issue| issue.kind.rule() == "call_depth_exceeded"),
+        "{refused:?}"
+    );
 
     // Part 3: Preflight (including `build_check_context_for_workflow` discovery and `check_workflow`)
     // must bound discovery at `limits.call_depth: 5` and never load depth-6 `d-leaf`.
@@ -6273,7 +6332,7 @@ nodes:
     )
     .await;
     assert!(
-        !preflight.ok,
+        !preflight.ok(),
         "6-level diamond preflight must fail depth check"
     );
     assert!(
@@ -6311,8 +6370,7 @@ nodes:
         }),
     )
     .await;
-    assert_eq!(override_err.code, yunta_protocol::error::ErrorCode::Invalid);
-    assert_eq!(override_err.rule.as_deref(), Some("call_depth_exceeded"));
+    assert_eq!(override_err.code, ErrorCode::Invalid);
 
     let override_pf: yunta_protocol::views::PreflightReport = rpc_ok(
         &disp,
@@ -6325,17 +6383,21 @@ nodes:
         }),
     )
     .await;
-    assert!(!override_pf.ok);
+    assert!(!override_pf.ok());
     assert!(
         override_pf.issues.iter().any(|i| {
             matches!(
                 &i.kind,
-                yunta_protocol::views::PreflightIssueKind::WorkflowInvalid { rule }
-                    if rule == "call_depth_exceeded"
+                PreflightIssueKind::OverrideInvalid { rule } if rule == "call_depth_exceeded"
             )
         }),
         "preflight must report call_depth_exceeded for deep runner override, got: {:?}",
         override_pf.issues
+    );
+    assert_eq!(
+        PreflightReport::of_refusal(&override_err),
+        Some(override_pf),
+        "run.start is refused by the launch report run.preflight gives"
     );
 }
 
@@ -6467,7 +6529,7 @@ nodes:
 
     // Revise `sub` on disk to call `leaf`, then continue into `second` (depth 1 -> leaf depth 2).
     std::fs::write(repo.join(".yunta/workflows/sub.yaml"), sub_revised).unwrap();
-    let paused_leaf: RunView = rpc_ok(
+    let paused_leaf: RunView = rpc_ok::<DecisionResolveResult>(
         &disp,
         &admin,
         "decision.resolve",
@@ -6481,7 +6543,8 @@ nodes:
             expected_revision: None,
         }),
     )
-    .await;
+    .await
+    .run;
     assert_eq!(paused_leaf.status, RunStatus::Waiting);
     let leaf_dec = paused_leaf
         .decisions
@@ -6491,7 +6554,7 @@ nodes:
 
     // Resolving `second/child/final-gate` triggers continuation policy validation with BOTH
     // `outer/inner` (depth-2 leaf) and `second` (depth-1 caller of `leaf`) in history.
-    let finished: RunView = rpc_ok(
+    let finished: RunView = rpc_ok::<DecisionResolveResult>(
         &disp,
         &admin,
         "decision.resolve",
@@ -6505,7 +6568,8 @@ nodes:
             expected_revision: None,
         }),
     )
-    .await;
+    .await
+    .run;
     assert_eq!(
         finished.status,
         RunStatus::Finished,

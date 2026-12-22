@@ -7002,6 +7002,7 @@ dependencies = [
  "yunta-forge",
  "yunta-mcp",
  "yunta-protocol",
+ "yunta-providers",
  "yunta-render",
  "yunta-sandbox",
  "yunta-server",
@@ -7109,6 +7110,7 @@ dependencies = [
  "reqwest",
  "rustls",
  "rustls-pki-types",
+ "rustls-platform-verifier",
  "serde",
  "serde_json",
  "sha2",
@@ -7119,7 +7121,6 @@ dependencies = [
  "tokio-tungstenite",
  "tokio-util",
  "url",
- "webpki-roots 1.0.12",
  "yunta-domain",
  "yunta-protocol",
  "zeroize",
@@ -7183,8 +7184,8 @@ dependencies = [
 name = "yunta-engine"
 version = "0.1.1"
 dependencies = [
+ "base64 0.23.1",
  "const-hex",
- "directories",
  "flate2",
  "futures-util",
  "getrandom 0.4.4",
@@ -7196,6 +7197,7 @@ dependencies = [
  "kube",
  "nix 0.32.0",
  "prometheus-client",
+ "rcgen",
  "reflink-copy",
  "regex",
  "reqwest",
@@ -7206,11 +7208,11 @@ dependencies = [
  "serde-saphyr 3.0.0",
  "serde_json",
  "sha2",
- "shellexpand",
  "tar",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "tracing",
  "url",
  "walkdir",
@@ -7236,7 +7238,6 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
- "yunta-contract",
  "yunta-domain",
  "yunta-providers",
  "yunta-sandbox",
@@ -7306,7 +7307,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
- "shellexpand",
+ "sha2",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -7354,16 +7355,19 @@ dependencies = [
  "nix 0.32.0",
  "path-clean",
  "proptest",
+ "rcgen",
  "regex",
  "rustix 1.1.6",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
- "shellexpand",
  "subtle",
  "sysinfo",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "url",
  "walkdir",
  "which 8.0.7",
@@ -7448,6 +7452,8 @@ dependencies = [
  "rusqlite",
  "rusqlite_migration",
  "rustls",
+ "rustls-pki-types",
+ "rustls-platform-verifier",
  "serde",
  "serde_json",
  "sha2",
@@ -7459,7 +7465,6 @@ dependencies = [
  "tokio-util",
  "tracing",
  "url",
- "webpki-roots 1.0.12",
  "yunta-domain",
 ]
 
@@ -7472,8 +7477,12 @@ dependencies = [
  "tempfile",
  "tokio",
  "yunta-domain",
+ "yunta-engine",
+ "yunta-forge",
+ "yunta-protocol",
  "yunta-providers",
  "yunta-sandbox",
+ "yunta-workspace",
 ]
 
 [[package]]
@@ -7500,6 +7509,7 @@ dependencies = [
  "yunta-domain",
  "yunta-protocol",
  "yunta-render",
+ "yunta-testkit",
 ]
 
 [[package]]
@@ -7522,6 +7532,7 @@ dependencies = [
  "yunta-exec",
  "yunta-protocol",
  "yunta-sandbox",
+ "yunta-testkit",
  "yunta-workspace",
 ]
 
@@ -7543,6 +7554,7 @@ dependencies = [
  "walkdir",
  "yunta-domain",
  "yunta-sandbox",
+ "yunta-testkit",
 ]
 
 [[package]]

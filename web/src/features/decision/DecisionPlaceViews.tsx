@@ -4,8 +4,15 @@ import { CodeDiffViewer } from "../../components/CodeDiffViewer";
 import { EmptyState } from "../../components/StateNotice";
 import { Button, TonePill } from "../../components/ui";
 import { splitNumberedLines } from "../../lib/diff";
-import { formatPartLabel, formatPassage, partKey } from "../../lib/format";
-import type { DecisionView, NoteView, Part, Passage, TaskItem } from "../../protocol/generated";
+import { formatPartLabel, formatPassage, formatRunnerChange, partKey } from "../../lib/format";
+import type {
+  ConfigDriftView,
+  DecisionView,
+  NoteView,
+  Part,
+  Passage,
+  TaskItem,
+} from "../../protocol/generated";
 import { findingRelatesToTask, notesForPart } from "./DecisionPlaces";
 
 export type SubmitNoteFn = (
@@ -54,6 +61,29 @@ function InlineAttachedNotes({
   );
 }
 
+/** What changed in the person's configuration since the run started, in the engine's words. */
+function ConfigDriftBlock({ drift }: { drift: ConfigDriftView }) {
+  const runners = drift.runners ?? [];
+  return (
+    <div className="rounded-md border border-tone-warning-border bg-tone-warning-bg/50 p-4 space-y-1.5">
+      <p className="text-label font-medium text-tone-warning-fg">{drift.heading}</p>
+      {runners.length > 0 ? (
+        <ul className="space-y-0.5">
+          {runners.map((change) => (
+            <li
+              key={change.runner}
+              className="whitespace-pre-wrap break-words font-mono text-code text-ink-primary"
+            >
+              {formatRunnerChange(change)}
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      {drift.kept ? <p className="text-caption text-ink-body">{drift.kept}</p> : null}
+    </div>
+  );
+}
+
 export function OverviewPlace({
   decision,
   onJumpPlace,
@@ -85,6 +115,23 @@ export function OverviewPlace({
           </p>
         </section>
       )}
+      {(decision.launch_issues ?? []).length > 0 ? (
+        <section className="rounded-md border border-tone-warning-border bg-tone-warning-bg/50 p-4 space-y-3">
+          <h2 className="text-label font-medium text-tone-warning-fg">Launch refused</h2>
+          <ul className="space-y-2">
+            {(decision.launch_issues ?? []).map((issue) => (
+              <li key={`${issue.code}:${issue.message}`} className="space-y-1">
+                <p className="whitespace-pre-wrap break-words text-body text-ink-primary">
+                  {issue.message} <span className="font-mono text-ink-muted">({issue.code})</span>
+                </p>
+                <p className="whitespace-pre-wrap break-words text-caption text-ink-body">
+                  fix: {issue.fix}
+                </p>
+              </li>
+            ))}
+          </ul>
+        </section>
+      ) : null}
       {decision.previous_round ? (
         <section className="rounded-md border border-tone-info-border bg-tone-info-bg/50 p-4 space-y-2">
           <h2 className="text-label font-medium text-tone-info-fg">
@@ -139,6 +186,7 @@ export function OverviewPlace({
         <p className="text-body text-ink-body whitespace-pre-wrap">
           {plan?.description || plan?.summary || decision.question}
         </p>
+        {decision.config_drift ? <ConfigDriftBlock drift={decision.config_drift} /> : null}
         {plan?.design ? (
           <div className="rounded-md border border-border-subtle bg-surface-base p-4">
             <h3 className="text-label font-medium text-ink-muted">How it works</h3>

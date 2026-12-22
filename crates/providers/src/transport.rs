@@ -16,8 +16,8 @@ use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
 use tokio_util::codec::{FramedRead, LinesCodec};
 use yunta_sandbox::confinement::ResourceLimits;
 use yunta_sandbox::process::{
-    spawn_watchdog, ActivityTracker, ConfinedChild, ProcessGroupKiller, WatchdogHandle,
-    WATCHDOG_SAMPLE_INTERVAL_MS,
+    spawn_watchdog, ActivityTracker, ConfinedChild, ProcessGroupKiller, ProcessMark,
+    WatchdogHandle, WATCHDOG_SAMPLE_INTERVAL_MS,
 };
 
 use crate::port::{watchdog_violation_to_cause, ProviderError, SessionEnd, SessionEvent};
@@ -452,7 +452,7 @@ pub(crate) async fn finalize_session_process(
 /// via [`ProcessGroupKiller`], and emit a single terminal failure event.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_session_watchdog(
-    session_id: String,
+    process_mark: ProcessMark,
     limits: ResourceLimits,
     activity: ActivityTracker,
     writer: StdioWriter,
@@ -462,7 +462,7 @@ pub(crate) fn spawn_session_watchdog(
     events_tx: mpsc::Sender<SessionEvent>,
 ) -> WatchdogHandle {
     let (wd_handle, wd_rx) = spawn_watchdog(
-        session_id,
+        process_mark,
         limits,
         activity,
         Duration::from_millis(WATCHDOG_SAMPLE_INTERVAL_MS),

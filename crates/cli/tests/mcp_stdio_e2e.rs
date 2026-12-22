@@ -108,6 +108,7 @@ nodes:
                 forge,
                 fixed_clock(),
                 true,
+                yunta_testkit::host::host_paths(base.join("home")),
             )
             .unwrap(),
         );

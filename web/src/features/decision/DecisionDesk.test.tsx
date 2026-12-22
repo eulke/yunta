@@ -18,6 +18,7 @@ import type {
   InitializeResult,
   TaskItem,
 } from "../../protocol/generated";
+import { PROTOCOL_VERSION } from "../../protocol/generated";
 import { RealtimeProvider } from "../../protocol/queries";
 import { DecisionBar } from "./DecisionBar";
 import { DecisionDeskPage } from "./DecisionDeskPage";
@@ -63,6 +64,32 @@ it("shows the exact request even when a plan is attached", () => {
   expect(screen.getByText(/Allow cli-reference/).textContent).toBe(question);
 });
 
+it("paints each issue that stopped a launch with the fix the server wrote", () => {
+  render(
+    <OverviewPlace
+      decision={{
+        ...SAMPLE_DECISION,
+        kind: "failure",
+        plan: undefined,
+        question: "work could not launch",
+        launch_issues: [
+          {
+            code: "secret_unavailable",
+            message: "secret `APP_TOKEN` is not declared on the server",
+            fix: "contact a server administrator to declare `secrets.APP_TOKEN`",
+          },
+        ],
+      }}
+      onJumpPlace={() => {}}
+    />,
+  );
+  expect(screen.getByText("Launch refused")).toBeTruthy();
+  expect(screen.getByText(/secret `APP_TOKEN` is not declared on the server/)).toBeTruthy();
+  expect(
+    screen.getByText("fix: contact a server administrator to declare `secrets.APP_TOKEN`"),
+  ).toBeTruthy();
+});
+
 it("estimates unstarted work using only task sessions on the same node", () => {
   const bodies = [
     { kind: "task_started", node: "implement", task: "manual", attempt: 1, base_commit: "base" },
@@ -74,6 +101,15 @@ it("estimates unstarted work using only task sessions on the same node", () => {
       visit: 1,
       model: "auto",
       provider: "claude",
+      launch: {
+        loads: "run",
+        cli_home: "built",
+        credential: "login_file",
+        read_mode: "private-home",
+        upstream_proxy: false,
+        ca_bundle: false,
+        sandbox: "seatbelt",
+      },
     },
     ...["a", "other"].map((session) => ({
       kind: "turn_finished" as const,
@@ -376,7 +412,7 @@ describe("TaskPlace deep link line activation", () => {
 });
 
 describe("DecisionBar 2-step confirmation", () => {
-  it("requires an explicit positive amount before signing a cap grant", () => {
+  it("forwards the amount a person typed for a cap grant, and none for the proposal", () => {
     vi.useFakeTimers();
     const onResolve = vi.fn();
     const decision: DecisionView = {
@@ -393,7 +429,7 @@ describe("DecisionBar 2-step confirmation", () => {
         },
       ],
     };
-    const bar = (text: string) => (
+    render(
       <DecisionBar
         decision={decision}
         otherDecisions={0}
@@ -402,7 +438,7 @@ describe("DecisionBar 2-step confirmation", () => {
         places={[]}
         openedPlaces={[]}
         missingQuestions={[]}
-        answerText={text}
+        answerText=""
         canResolve
         resolving={false}
         resolveError={null}
@@ -410,23 +446,74 @@ describe("DecisionBar 2-step confirmation", () => {
         onJumpToQuestions={() => {}}
         onJumpToPlace={() => {}}
         onResolve={onResolve}
+        onReadAgain={async () => undefined}
+        containerRef={createRef<HTMLDivElement>()}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /grant/i }));
+    act(() => {
+      vi.advanceTimersByTime(500);
+    });
+    const sign = () => screen.getByRole("button", { name: /sign grant/i }) as HTMLButtonElement;
+    for (const input of ["", " 10m ", "512MiB"]) {
+      fireEvent.change(screen.getByLabelText("Grant"), { target: { value: input } });
+      expect(sign().disabled).toBe(false);
+      fireEvent.click(sign());
+    }
+    expect(onResolve.mock.calls).toEqual([
+      ["grant", null],
+      ["grant", "10m"],
+      ["grant", "512MiB"],
+    ]);
+  });
+  it("opens a withheld option asked for again when the fresh view reaches the bar after the read answers", async () => {
+    vi.useFakeTimers();
+    const rebind = {
+      option: "rebind",
+      offered: false,
+      not_offered_reason: "zq nothing changed",
+      recommended: false,
+      next_nodes: [],
+      note_routing: [],
+      settles_findings: {},
+    };
+    const withheld: DecisionView = { ...SAMPLE_DECISION, kind: "failure", menu: [rebind] };
+    const fresh: DecisionView = {
+      ...withheld,
+      menu: [{ ...rebind, offered: true, not_offered_reason: null }],
+      config_drift: { heading: "zq changed:", runners: [{ runner: "builder", to: "zq / zq-1" }] },
+    };
+    const bar = (decision: DecisionView) => (
+      <DecisionBar
+        decision={decision}
+        otherDecisions={0}
+        runRevision={7}
+        noteCount={0}
+        places={[]}
+        openedPlaces={[]}
+        missingQuestions={[]}
+        answerText=""
+        canResolve
+        resolving={false}
+        resolveError={null}
+        onAnswerTextChange={() => {}}
+        onJumpToQuestions={() => {}}
+        onJumpToPlace={() => {}}
+        onResolve={() => {}}
+        onReadAgain={async () => fresh}
         containerRef={createRef<HTMLDivElement>()}
       />
     );
-    const { rerender } = render(bar(""));
-    fireEvent.click(screen.getByRole("button", { name: /grant/i }));
-    vi.advanceTimersByTime(500);
-    const sign = () => screen.getByRole("button", { name: /sign grant/i }) as HTMLButtonElement;
-    for (const input of ["", "0", "-1", "1.5"]) {
-      rerender(bar(input));
-      expect(sign().disabled).toBe(true);
-      fireEvent.click(sign());
-    }
-    expect(onResolve).not.toHaveBeenCalled();
-    rerender(bar("55222"));
-    expect(sign().disabled).toBe(false);
-    fireEvent.click(sign());
-    expect(onResolve).toHaveBeenCalledTimes(1);
+    const { rerender } = render(bar(withheld));
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Rebind" }));
+    });
+    rerender(bar(fresh));
+    act(() => {
+      vi.advanceTimersByTime(500);
+    });
+    const sign = screen.getByRole("button", { name: "Sign Rebind" }) as HTMLButtonElement;
+    expect(sign.disabled).toBe(false);
   });
   it("enforces >= 400 ms arm lock, unopened ack, revision invalidation, no_session routing warning, and decision-switch reset", () => {
     vi.useFakeTimers();
@@ -469,6 +556,7 @@ describe("DecisionBar 2-step confirmation", () => {
         onJumpToQuestions={() => {}}
         onJumpToPlace={() => {}}
         onResolve={onResolve}
+        onReadAgain={async () => undefined}
         containerRef={barRef}
       />,
     );
@@ -511,6 +599,7 @@ describe("DecisionBar 2-step confirmation", () => {
         onJumpToQuestions={() => {}}
         onJumpToPlace={() => {}}
         onResolve={onResolve}
+        onReadAgain={async () => undefined}
         containerRef={barRef}
       />,
     );
@@ -535,6 +624,7 @@ describe("DecisionBar 2-step confirmation", () => {
         onJumpToQuestions={() => {}}
         onJumpToPlace={() => {}}
         onResolve={onResolve}
+        onReadAgain={async () => undefined}
         containerRef={barRef}
       />,
     );
@@ -560,6 +650,7 @@ describe("DecisionBar 2-step confirmation", () => {
         onJumpToQuestions={() => {}}
         onJumpToPlace={() => {}}
         onResolve={onResolve}
+        onReadAgain={async () => undefined}
         containerRef={barRef}
       />,
     );
@@ -582,6 +673,7 @@ describe("DecisionBar 2-step confirmation", () => {
         onJumpToQuestions={() => {}}
         onJumpToPlace={() => {}}
         onResolve={onResolve}
+        onReadAgain={async () => undefined}
         containerRef={barRef}
       />,
     );
@@ -622,7 +714,7 @@ describe("DecisionBar 2-step confirmation", () => {
     vi.useFakeTimers();
     try {
       const initOk: InitializeResult = {
-        protocol_version: 1,
+        protocol_version: PROTOCOL_VERSION,
         server_version: "0.1.0",
         capabilities: ["web"],
         role: "approver",

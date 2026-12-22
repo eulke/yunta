@@ -117,6 +117,7 @@ fn setup_repo() -> (TempDir, Arc<InMemoryForge>, Arc<Dispatcher>) {
             forge.clone(),
             fixed_clock(),
             true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
         )
         .unwrap(),
     );
@@ -649,6 +650,7 @@ async fn github_bridge_http_server_verifies_hmac_relays_delegated_commands_and_p
         GitHubForge::new(
             GitHubForgeConfig::new("acme", "app", "ghs_wire_token")
                 .with_api_base_url(format!("http://{gh_addr}")),
+            reqwest::Client::builder(),
         )
         .unwrap(),
     );
@@ -1260,7 +1262,7 @@ async fn github_bridge_http_server_verifies_hmac_relays_delegated_commands_and_p
 
 #[tokio::test]
 async fn github_bridge_full_lifecycle_matches_cli_canonical_event_log_byte_for_byte() {
-    use yunta_protocol::methods::{DecisionResolveParams, RunActionParams};
+    use yunta_protocol::methods::{DecisionResolveParams, DecisionResolveResult, RunActionParams};
     use yunta_testkit::parity::{assert_canonical_event_logs_match, CanonicalizeOptions};
 
     let (_tmp_a, forge_a, disp_a) = setup_repo();
@@ -1334,7 +1336,7 @@ async fn github_bridge_full_lifecycle_matches_cli_canonical_event_log_byte_for_b
         )
         .await
         .unwrap();
-    let _: RunView = cli_a
+    let _: DecisionResolveResult = cli_a
         .call(
             "decision.resolve",
             &DecisionResolveParams {

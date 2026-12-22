@@ -7,13 +7,13 @@ export type ButtonSize = "sm" | "md";
 
 const BUTTON_VARIANTS: Record<ButtonVariant, string> = {
   primary:
-    "bg-ctrl-primary-bg text-ctrl-primary-ink border border-transparent hover:bg-ctrl-primary-highlight active:bg-ctrl-primary-active disabled:bg-ctrl-disabled-bg disabled:text-ink-disabled",
+    "bg-ctrl-primary-bg text-ctrl-primary-ink border border-transparent hover:bg-ctrl-primary-highlight active:bg-ctrl-primary-active disabled:bg-ctrl-disabled-bg disabled:text-ink-disabled aria-disabled:bg-ctrl-disabled-bg aria-disabled:text-ink-disabled",
   secondary:
-    "bg-surface-base text-ink-primary border border-border-default hover:bg-ctrl-highlight active:bg-ctrl-active disabled:bg-ctrl-disabled-bg disabled:text-ink-disabled",
+    "bg-surface-base text-ink-primary border border-border-default hover:bg-ctrl-highlight active:bg-ctrl-active disabled:bg-ctrl-disabled-bg disabled:text-ink-disabled aria-disabled:bg-ctrl-disabled-bg aria-disabled:text-ink-disabled",
   ghost:
-    "bg-transparent text-ink-body border border-transparent hover:bg-ctrl-highlight hover:text-ink-primary active:bg-ctrl-active disabled:text-ink-disabled",
+    "bg-transparent text-ink-body border border-transparent hover:bg-ctrl-highlight hover:text-ink-primary active:bg-ctrl-active disabled:text-ink-disabled aria-disabled:text-ink-disabled",
   danger:
-    "bg-tone-danger-solid text-ink-inverse border border-transparent hover:opacity-95 active:opacity-90 disabled:bg-ctrl-disabled-bg disabled:text-ink-disabled",
+    "bg-tone-danger-solid text-ink-inverse border border-transparent hover:opacity-95 active:opacity-90 disabled:bg-ctrl-disabled-bg disabled:text-ink-disabled aria-disabled:bg-ctrl-disabled-bg aria-disabled:text-ink-disabled",
 };
 
 const BUTTON_SIZES: Record<ButtonSize, string> = {
@@ -26,17 +26,26 @@ export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   size?: ButtonSize;
 }
 
+/**
+ * A button. With `aria-disabled` it looks and acts as a `disabled` one, a click does nothing, but
+ * it stays in the Tab order: a keyboard or screen-reader user still lands on it and hears the
+ * description that says why it is withheld. Not `disabled`, which drops the button and its
+ * description out of reach.
+ */
 export function Button({
   variant = "secondary",
   size = "md",
   className = "",
   type = "button",
+  onClick,
   ...rest
 }: ButtonProps) {
+  const withheld = rest["aria-disabled"] === true || rest["aria-disabled"] === "true";
   return (
     <button
       type={type}
-      className={`inline-flex items-center justify-center font-medium transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-border-focus disabled:cursor-not-allowed cursor-pointer select-none ${BUTTON_VARIANTS[variant]} ${BUTTON_SIZES[size]} ${className}`}
+      className={`inline-flex items-center justify-center font-medium transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-border-focus disabled:cursor-not-allowed aria-disabled:cursor-not-allowed cursor-pointer select-none ${BUTTON_VARIANTS[variant]} ${BUTTON_SIZES[size]} ${className}`}
+      onClick={withheld ? (event) => event.preventDefault() : onClick}
       {...rest}
     />
   );

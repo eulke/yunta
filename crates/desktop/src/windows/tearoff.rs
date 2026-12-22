@@ -121,6 +121,15 @@ impl TearOffWindow {
 
         cx.observe(&store, |_, _, cx| cx.notify()).detach();
 
+        cx.observe_window_activation(window, move |this, window, cx| {
+            if window.is_window_active() {
+                this.connection.update(cx, |conn, cx| {
+                    conn.read_shown_decisions_again(origin, cx);
+                });
+            }
+        })
+        .detach();
+
         // Ensure OS window close button executes the exact same canonical close + disarm path.
         let store_for_close = store.clone();
         window.on_window_should_close(cx, move |_window, cx| {

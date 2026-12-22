@@ -112,7 +112,7 @@ fn version_one_bundled_pack_workflows_remain_valid() {
     let mut checked = 0usize;
 
     let mut config = Config::default();
-    config.workspace.test_paths.push("tests/**".to_string());
+    config.run.workspace.test_paths.push("tests/**".to_string());
     for runner in [
         "builder",
         "triage",
@@ -123,7 +123,7 @@ fn version_one_bundled_pack_workflows_remain_valid() {
         "worker",
         "default",
     ] {
-        config.runners.insert(
+        config.run.runners.insert(
             yunta_domain::id::RunnerName::parse(runner).unwrap(),
             yunta_domain::config::RunnerConfig {
                 provider: yunta_domain::id::ProviderId::parse("codex").unwrap(),
@@ -134,7 +134,7 @@ fn version_one_bundled_pack_workflows_remain_valid() {
         );
     }
     for cmd in ["test", "lint", "build", "check"] {
-        config.commands.insert(
+        config.run.commands.insert(
             yunta_domain::id::CommandName::parse(cmd).unwrap(),
             yunta_domain::config::CommandSpec {
                 cmd: "true".to_string(),
@@ -384,7 +384,7 @@ nodes:
                 runner_name: Some(role.clone()),
                 provider: ProviderId::example(),
                 resume_handle: None,
-                gateway: None,
+                launch: yunta_domain::launch::SessionLaunch::example(),
             },
         );
         push(&mut events, charge(session.clone(), amount));

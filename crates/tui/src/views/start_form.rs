@@ -8,7 +8,7 @@ use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 use surco_tokens::Tone;
 use yunta_protocol::views::{
-    PreflightIssueKind, RemediationAction, WorkflowInputKind, WorkflowPlace,
+    PreflightIssueKind, RemediationAction, WorkflowInputKind, WorkflowInputView, WorkflowPlace,
 };
 
 use crate::geometry::{hard_wrap_tokens, pad_to_width, truncate_to_width};
@@ -96,7 +96,7 @@ pub(crate) fn render_start_form(
         render_form_fields(frame, body_area, app, theme);
     }
 
-    let mode = if app.start_form.typing {
+    let mode = if app.start_form.typing() {
         "INSERT"
     } else {
         "START"
@@ -106,13 +106,20 @@ pub(crate) fn render_start_form(
 }
 
 fn build_start_hints(app: &TuiApp) -> String {
-    if app.start_form.typing {
+    if app.start_form.typing() {
         return "Type text | Enter/Esc finish field".to_string();
+    }
+    if app.start_form.starting.is_some() {
+        return "Held until the run exists or the daemon refuses it | Esc back".to_string();
     }
     let rems = app.start_form_remediations();
     if rems.is_empty() {
-        return "Tab field | j/k cycle | i request | g gate | e $EDITOR | Enter start | Esc back"
-            .to_string();
+        let keys = "Tab field | j/k cycle | i edit | g gate | e $EDITOR | r recheck | Esc back";
+        return if app.start_offered() {
+            format!("Enter start | {keys}")
+        } else {
+            keys.to_string()
+        };
     }
     let mut parts: Vec<&'static str> = Vec::new();
     let mut push_part = |part: &'static str| {
@@ -141,7 +148,7 @@ fn build_start_hints(app: &TuiApp) -> String {
             RemediationAction::InspectWorkflow { .. } => {}
         }
     }
-    push_part("i request");
+    push_part("i edit");
     push_part("J/K scroll");
     push_part("r recheck");
     push_part("Esc back");
@@ -178,7 +185,7 @@ fn render_form_fields(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, theme
     } else {
         let mut printed_project = false;
         let mut printed_pack = false;
-        for (idx, wf) in app.workflows.iter().enumerate() {
+        for wf in &app.workflows {
             let is_pack = wf.name.contains('/') || !matches!(wf.place, WorkflowPlace::Project);
             if !is_pack && !printed_project {
                 printed_project = true;
@@ -190,7 +197,7 @@ fn render_form_fields(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, theme
                     theme.muted(),
                 )));
             }
-            let is_sel = idx == app.start_form.selected_workflow;
+            let is_sel = Some(wf.name.as_str()) == app.start_workflow();
             if is_sel && wf_focused {
                 focus_range = (lines.len(), lines.len());
             }
@@ -215,11 +222,7 @@ fn render_form_fields(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, theme
         }
     }
 
-    let active_wf_name = app
-        .workflows
-        .get(app.start_form.selected_workflow)
-        .map(|wf| wf.name.as_str())
-        .unwrap_or("");
+    let active_wf_name = app.start_workflow().unwrap_or_default();
     let req_required = app.start_form.is_request_required(active_wf_name);
     let req_desc = app.start_form.request_description(active_wf_name);
     lines.push(Line::default());
@@ -233,20 +236,22 @@ fn render_form_fields(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, theme
             theme.primary()
         },
     )));
-    let req_display = if req_focused && app.start_form.typing {
-        let (before, after) = app.start_form.request.split_at_cursor();
-        format!("> {before}|{after}")
-    } else if app.start_form.request.is_empty() {
-        if req_required {
-            match req_desc {
-                Some(desc) => format!("{desc} (required; press i to type)"),
-                None => "(required; press i to type)".to_string(),
-            }
-        } else {
-            "(optional; press i to type)".to_string()
+    let req_display = match app.start_form.editing.as_ref().filter(|_| req_focused) {
+        Some(edit) => {
+            let (before, after) = edit.split_at_cursor();
+            format!("> {before}|{after}")
         }
-    } else {
-        app.start_form.request.as_str().to_string()
+        None if app.start_form.request.is_empty() => {
+            if req_required {
+                match req_desc {
+                    Some(desc) => format!("{desc} (required; press i to type)"),
+                    None => "(required; press i to type)".to_string(),
+                }
+            } else {
+                "(optional; press i to type)".to_string()
+            }
+        }
+        None => app.start_form.request.clone(),
     };
     for chunk in hard_wrap_tokens(&req_display, inner_w) {
         lines.push(Line::from(Span::styled(
@@ -257,6 +262,12 @@ fn render_form_fields(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, theme
                 theme.body()
             },
         )));
+    }
+    if let Some(issue) = app
+        .start_form
+        .field_issue(active_wf_name, &StartField::Request)
+    {
+        append_field_issue_lines(&mut lines, &issue.message, inner_w, theme);
     }
     if req_focused {
         focus_range = (req_start, lines.len().saturating_sub(1));
@@ -290,55 +301,40 @@ fn render_form_fields(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, theme
         }
     }
 
-    let input_names = app.start_form.custom_input_names();
-    if !input_names.is_empty() {
+    let inputs = app.start_form.custom_inputs(active_wf_name);
+    if !inputs.is_empty() {
         lines.push(Line::default());
         lines.push(Line::from(Span::styled("Inputs", theme.primary())));
-        let declared = app.start_form.declared_inputs(active_wf_name);
-        for name in &input_names {
+        for decl in inputs {
+            let name = &decl.name;
             let input_start = lines.len();
             let focused = active == StartField::Input(name.clone());
-            let decl = declared.iter().find(|i| !i.is_request && i.name == *name);
-            let is_req = decl.is_some_and(|d| d.required && d.default.is_none());
-            let req_mark = if is_req { " *" } else { "" };
-            let val = app
-                .start_form
-                .inputs
-                .get(name)
-                .map(|b| b.as_str())
-                .filter(|v| !v.is_empty())
-                .or_else(|| decl.and_then(|d| d.default.as_deref()))
-                .unwrap_or("");
+            let req_mark = if decl.needs_value() { " *" } else { "" };
+            let shown = app.start_form.shown(active_wf_name, decl).unwrap_or("");
             let cursor = if focused { theme.cursor_glyph() } else { " " };
-            let shown = if focused && app.start_form.typing {
-                if let Some(buf) = app.start_form.inputs.get(name) {
-                    let (b, a) = buf.split_at_cursor();
-                    format!("{b}|{a}")
-                } else {
-                    "|".to_string()
+            let choices = choice_row(decl, shown);
+            let value = match app.start_form.editing.as_ref().filter(|_| focused) {
+                Some(edit) => {
+                    let (before, after) = edit.split_at_cursor();
+                    format!("{before}|{after}")
                 }
-            } else if val.is_empty() {
-                if is_req {
-                    "(required)".to_string()
-                } else {
-                    "(empty)".to_string()
-                }
-            } else {
-                val.to_string()
-            };
-            let hint = match decl.map(|d| d.kind) {
-                Some(WorkflowInputKind::Bool) => " [Space/Left/Right: true|false]".to_string(),
-                Some(WorkflowInputKind::Enum) => {
-                    let vals = decl.map(|d| d.values.join("|")).unwrap_or_default();
-                    if vals.is_empty() {
-                        String::new()
+                None if !choices.is_empty() => {
+                    if focused {
+                        format!("{choices}  Left/Right choose")
                     } else {
-                        format!(" [Space/Left/Right: {vals}]")
+                        choices
                     }
                 }
-                _ => String::new(),
+                None if shown.is_empty() => {
+                    if decl.needs_value() {
+                        "(required)".to_string()
+                    } else {
+                        "(empty)".to_string()
+                    }
+                }
+                None => shown.to_string(),
             };
-            let row = format!("{cursor} {name}{req_mark}: {shown}{hint}");
+            let row = format!("{cursor} {name}{req_mark}: {value}");
             lines.push(Line::from(Span::styled(
                 pad_to_width(&row, inner_w, theme.ellipsis()),
                 if focused {
@@ -347,8 +343,15 @@ fn render_form_fields(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, theme
                     theme.body()
                 },
             )));
+            if let Some(issue) = app
+                .start_form
+                .field_issue(active_wf_name, &StartField::Input(name.clone()))
+            {
+                append_field_issue_lines(&mut lines, &issue.message, inner_w, theme);
+            }
             if let Some(desc) = decl
-                .and_then(|d| d.description.as_deref())
+                .description
+                .as_deref()
                 .map(str::trim)
                 .filter(|d| !d.is_empty())
             {
@@ -400,6 +403,38 @@ fn render_form_fields(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, theme
     frame.render_widget(Paragraph::new(visible).block(block), area);
 }
 
+/// The values of a choice input side by side, the chosen one marked: `[x] true  [ ] false`.
+/// Empty for an input that takes text.
+fn choice_row(input: &WorkflowInputView, chosen: &str) -> String {
+    let values: Vec<&str> = match input.kind {
+        WorkflowInputKind::Bool => vec!["true", "false"],
+        WorkflowInputKind::Enum => input.values.iter().map(String::as_str).collect(),
+        WorkflowInputKind::Text | WorkflowInputKind::Int | WorkflowInputKind::Document { .. } => {
+            Vec::new()
+        }
+    };
+    values
+        .into_iter()
+        .map(|value| {
+            let mark = if value == chosen { "x" } else { " " };
+            format!("[{mark}] {value}")
+        })
+        .collect::<Vec<_>>()
+        .join("  ")
+}
+
+/// The words of the issue a field names, under the field.
+fn append_field_issue_lines(
+    lines: &mut Vec<Line<'static>>,
+    message: &str,
+    inner_w: usize,
+    theme: &TuiTheme,
+) {
+    for chunk in hard_wrap_tokens(&format!("    {message}"), inner_w) {
+        lines.push(Line::from(Span::styled(chunk, theme.tone(Tone::Danger))));
+    }
+}
+
 fn append_preflight_lines(
     lines: &mut Vec<Line<'static>>,
     app: &TuiApp,
@@ -424,7 +459,7 @@ fn append_preflight_lines(
 
     if app.start_form.preflight_loading {
         lines.push(Line::from(Span::styled(
-            truncate_to_width("Readiness: checking workflow...", inner_w, theme.ellipsis()),
+            truncate_to_width("Status: checking", inner_w, theme.ellipsis()),
             theme.muted(),
         )));
         lines.push(Line::default());
@@ -449,11 +484,20 @@ fn append_preflight_lines(
     }
 
     if let Some(report) = &app.start_form.preflight {
-        if report.ok {
-            lines.push(Line::from(Span::styled(
-                truncate_to_width("Readiness: ready", inner_w, theme.ellipsis()),
-                theme.tone(Tone::Success),
-            )));
+        let tone = if report.ok() {
+            Tone::Success
+        } else {
+            Tone::Danger
+        };
+        lines.push(Line::from(Span::styled(
+            truncate_to_width(
+                &format!("Status: {}", report.status()),
+                inner_w,
+                theme.ellipsis(),
+            ),
+            theme.tone(tone),
+        )));
+        if report.ok() {
             for warn in &report.warnings {
                 for chunk in hard_wrap_tokens(&format!("Warning: {warn}"), inner_w) {
                     lines.push(Line::from(Span::styled(chunk, theme.tone(Tone::Warning))));
@@ -461,132 +505,84 @@ fn append_preflight_lines(
             }
             lines.push(Line::default());
         } else {
-            lines.push(Line::from(Span::styled(
-                truncate_to_width(
-                    "Readiness blocked: resolve issues before starting",
-                    inner_w,
-                    theme.ellipsis(),
-                ),
-                theme.tone(Tone::Danger),
-            )));
-            if report.issues.is_empty() {
-                for err in &report.errors {
-                    for chunk in hard_wrap_tokens(err, inner_w) {
-                        lines.push(Line::from(Span::styled(chunk, theme.tone(Tone::Warning))));
-                    }
-                }
-            } else {
-                for issue in &report.issues {
-                    match &issue.kind {
-                        PreflightIssueKind::ProjectNotInitialized => {
-                            for chunk in hard_wrap_tokens(&issue.message, inner_w) {
-                                lines.push(Line::from(Span::styled(
-                                    chunk,
-                                    theme.tone(Tone::Warning),
-                                )));
-                            }
-                            append_init_callout_lines(lines, app, inner_w, theme);
+            let workflow = app.start_workflow().unwrap_or_default();
+            let blockers = report
+                .issues
+                .iter()
+                .filter(|issue| app.start_form.issue_field(workflow, issue).is_none());
+            for issue in blockers {
+                match &issue.kind {
+                    PreflightIssueKind::ProjectNotInitialized => {
+                        for chunk in hard_wrap_tokens(&issue.message, inner_w) {
+                            lines.push(Line::from(Span::styled(chunk, theme.tone(Tone::Warning))));
                         }
-                        PreflightIssueKind::ConfigInvalid {
-                            scope,
-                            path,
-                            line,
-                            column,
-                        } => {
-                            let loc = match (line, column) {
-                                (Some(l), Some(c)) => format!(":{l}:{c}"),
-                                (Some(l), None) => format!(":{l}"),
-                                _ => String::new(),
-                            };
-                            for chunk in hard_wrap_tokens(
-                                &format!("Invalid {scope} config ({path}{loc}): {}", issue.message),
-                                inner_w,
-                            ) {
+                        append_init_callout_lines(lines, app, inner_w, theme);
+                    }
+                    PreflightIssueKind::ConfigInvalid {
+                        scope,
+                        path,
+                        line,
+                        column,
+                    } => {
+                        let loc = match (line, column) {
+                            (Some(l), Some(c)) => format!(":{l}:{c}"),
+                            (Some(l), None) => format!(":{l}"),
+                            _ => String::new(),
+                        };
+                        for chunk in hard_wrap_tokens(
+                            &format!("Invalid {scope} config ({path}{loc}): {}", issue.message),
+                            inner_w,
+                        ) {
+                            lines.push(Line::from(Span::styled(chunk, theme.tone(Tone::Danger))));
+                        }
+                        for chunk in hard_wrap_tokens(&issue.fix, inner_w) {
+                            lines.push(Line::from(Span::styled(chunk, theme.muted())));
+                        }
+                        if let Some(RemediationAction::EditConfig { scope: target }) =
+                            &issue.remediation
+                        {
+                            if TuiApp::editable_settings_scope(target).is_some() {
                                 lines.push(Line::from(Span::styled(
-                                    chunk,
-                                    theme.tone(Tone::Danger),
+                                    truncate_to_width(
+                                        &format!("[C] Open {target} Settings"),
+                                        inner_w,
+                                        theme.ellipsis(),
+                                    ),
+                                    theme.tone(Tone::Accent),
                                 )));
                             }
+                        }
+                    }
+                    PreflightIssueKind::Provider { .. }
+                    | PreflightIssueKind::GatewayUnavailable { .. } => {
+                        for chunk in hard_wrap_tokens(&issue.message, inner_w) {
+                            lines.push(Line::from(Span::styled(chunk, theme.tone(Tone::Warning))));
+                        }
+                        if !issue.fix.is_empty() {
                             for chunk in hard_wrap_tokens(&issue.fix, inner_w) {
                                 lines.push(Line::from(Span::styled(chunk, theme.muted())));
                             }
-                            if let Some(RemediationAction::EditConfig { scope: target }) =
-                                &issue.remediation
-                            {
-                                if TuiApp::editable_settings_scope(target).is_some() {
-                                    lines.push(Line::from(Span::styled(
-                                        truncate_to_width(
-                                            &format!("[C] Open {target} Settings"),
-                                            inner_w,
-                                            theme.ellipsis(),
-                                        ),
-                                        theme.tone(Tone::Accent),
-                                    )));
-                                }
+                        }
+                        lines.push(Line::from(Span::styled(
+                            truncate_to_width("[P] Check Providers", inner_w, theme.ellipsis()),
+                            theme.tone(Tone::Accent),
+                        )));
+                    }
+                    _ => {
+                        for chunk in hard_wrap_tokens(&issue.message, inner_w) {
+                            lines.push(Line::from(Span::styled(chunk, theme.tone(Tone::Warning))));
+                        }
+                        if !issue.fix.is_empty() {
+                            for chunk in hard_wrap_tokens(&issue.fix, inner_w) {
+                                lines.push(Line::from(Span::styled(chunk, theme.muted())));
                             }
                         }
-                        PreflightIssueKind::MaintenanceRequired => {
-                            for chunk in hard_wrap_tokens(&issue.message, inner_w) {
+                        if let Some(rem) = &issue.remediation {
+                            if let Some(label) = remediation_cta_label(rem, app.is_admin()) {
                                 lines.push(Line::from(Span::styled(
-                                    chunk,
-                                    theme.tone(Tone::Warning),
+                                    truncate_to_width(&label, inner_w, theme.ellipsis()),
+                                    theme.tone(Tone::Accent),
                                 )));
-                            }
-                            lines.push(Line::from(Span::styled(
-                                truncate_to_width("[M] Open Migrations", inner_w, theme.ellipsis()),
-                                theme.tone(Tone::Accent),
-                            )));
-                        }
-                        PreflightIssueKind::NoProvidersAvailable
-                        | PreflightIssueKind::GatewayUnavailable { .. } => {
-                            for chunk in hard_wrap_tokens(&issue.message, inner_w) {
-                                lines.push(Line::from(Span::styled(
-                                    chunk,
-                                    theme.tone(Tone::Warning),
-                                )));
-                            }
-                            if !issue.fix.is_empty() {
-                                for chunk in hard_wrap_tokens(&issue.fix, inner_w) {
-                                    lines.push(Line::from(Span::styled(chunk, theme.muted())));
-                                }
-                            }
-                            lines.push(Line::from(Span::styled(
-                                truncate_to_width("[P] Check Providers", inner_w, theme.ellipsis()),
-                                theme.tone(Tone::Accent),
-                            )));
-                        }
-                        PreflightIssueKind::InputInvalid { .. } => {
-                            for chunk in hard_wrap_tokens(&issue.message, inner_w) {
-                                lines.push(Line::from(Span::styled(
-                                    chunk,
-                                    theme.tone(Tone::Warning),
-                                )));
-                            }
-                            if !issue.fix.is_empty() {
-                                for chunk in hard_wrap_tokens(&issue.fix, inner_w) {
-                                    lines.push(Line::from(Span::styled(chunk, theme.muted())));
-                                }
-                            }
-                        }
-                        _ => {
-                            for chunk in hard_wrap_tokens(&issue.message, inner_w) {
-                                lines.push(Line::from(Span::styled(
-                                    chunk,
-                                    theme.tone(Tone::Warning),
-                                )));
-                            }
-                            if !issue.fix.is_empty() {
-                                for chunk in hard_wrap_tokens(&issue.fix, inner_w) {
-                                    lines.push(Line::from(Span::styled(chunk, theme.muted())));
-                                }
-                            }
-                            if let Some(rem) = &issue.remediation {
-                                if let Some(label) = remediation_cta_label(rem, app.is_admin()) {
-                                    lines.push(Line::from(Span::styled(
-                                        truncate_to_width(&label, inner_w, theme.ellipsis()),
-                                        theme.tone(Tone::Accent),
-                                    )));
-                                }
                             }
                         }
                     }
@@ -725,10 +721,7 @@ fn remediation_cta_label(rem: &RemediationAction, is_admin: bool) -> Option<Stri
 }
 
 fn render_workflow_preview(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme: &TuiTheme) {
-    let wf_name = app
-        .workflows
-        .get(app.start_form.selected_workflow)
-        .map_or("Workflow", |w| w.name.as_str());
+    let wf_name = app.start_workflow().unwrap_or("Workflow");
     let block = Block::default()
         .title(format!(" Topology: {wf_name} "))
         .borders(Borders::ALL)
@@ -739,7 +732,11 @@ fn render_workflow_preview(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, them
     let inner_w = usize::from(inner.width).max(1);
 
     let mut lines: Vec<Line<'static>> = Vec::new();
-    if let Some(summary) = app.workflows.get(app.start_form.selected_workflow) {
+    if let Some(summary) = app
+        .workflows
+        .iter()
+        .find(|wf| Some(wf.name.as_str()) == app.start_workflow())
+    {
         if !summary.description.is_empty() {
             for chunk in hard_wrap_tokens(&summary.description, inner_w) {
                 lines.push(Line::from(Span::styled(chunk, theme.muted())));
@@ -761,3 +758,8 @@ fn render_workflow_preview(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, them
 
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
+
+// The script's kit, `yunta-testkit`, pulls in the sandbox, which the Windows client never builds.
+#[cfg(unix)]
+#[cfg(test)]
+mod tests;

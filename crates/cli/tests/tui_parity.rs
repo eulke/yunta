@@ -22,7 +22,7 @@ mod unix_tui_parity {
     use yunta_domain::id::Timestamp;
     use yunta_engine::engine::{Clock, Engine};
     use yunta_forge::port::{InMemoryForge, PullRequestState};
-    use yunta_protocol::views::{ExpectedRevision, WorkflowPlace};
+    use yunta_protocol::views::{ExpectedRevision, RunView, WorkflowPlace};
     use yunta_server::dispatch::Dispatcher;
     use yunta_server::socket::LocalDaemon;
     use yunta_tui::views::render_app_to_text;
@@ -105,8 +105,18 @@ nodes:
         }
 
         let forge = Arc::new(InMemoryForge::new());
-        let engine =
-            Arc::new(Engine::open(proj, person, data, forge.clone(), fixed_clock(), true).unwrap());
+        let engine = Arc::new(
+            Engine::open(
+                proj,
+                person,
+                data,
+                forge.clone(),
+                fixed_clock(),
+                true,
+                yunta_testkit::host::host_paths(root.join("home")),
+            )
+            .unwrap(),
+        );
         engine.set_provider_factory(
             yunta_testkit::agent_double::ProtocolTestProvider::auto_fulfill_factory(),
         );
@@ -150,6 +160,31 @@ nodes:
         render_app_to_text(app, 120, 35, &TuiTheme::plain_unicode())
     }
 
+    /// Reads the TUI's open run again, as a live TUI does on each push, until `settled` holds of
+    /// it. The TUI's start, like a decision's answer, answers before the daemon drives the run on.
+    async fn refresh_run_until(
+        app: &mut TuiApp,
+        tx: &SocketRpcTransport,
+        what: &str,
+        settled: impl Fn(&RunView) -> bool,
+    ) {
+        let run_id = app.active_run.as_ref().expect("an open run").id.clone();
+        let refreshed = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while app.active_run.as_ref().is_none_or(|run| !settled(run)) {
+                pump_effects(
+                    app,
+                    tx,
+                    vec![Effect::GetRun {
+                        run_id: run_id.clone(),
+                    }],
+                )
+                .await;
+            }
+        })
+        .await;
+        assert!(refreshed.is_ok(), "timed out waiting for {what}");
+    }
+
     #[tokio::test]
     async fn cli_and_tui_produce_identical_event_logs_except_actor_via() {
         let tmp = TempDir::new().unwrap();
@@ -191,7 +226,9 @@ nodes:
             cli_decide.stderr
         );
         let cli_after_go: Value = serde_json::from_str(&cli_decide.stdout).unwrap();
-        let cli_pr_num = cli_after_go["pull_request"]["number"].as_u64().unwrap();
+        let cli_pr_num = cli_after_go["run"]["pull_request"]["number"]
+            .as_u64()
+            .unwrap();
         cli_forge
             .set_state(cli_pr_num, PullRequestState::Approved)
             .unwrap();
@@ -220,6 +257,10 @@ nodes:
         // Moment 1: open decision on RunMap matches `yunta status --json`!
         assert_eq!(app.screen, ScreenId::RunMap);
         let tui_run_id = app.active_run.as_ref().unwrap().id.clone();
+        refresh_run_until(&mut app, &tui_tx, "the plan gate to open", |run| {
+            run.decisions.iter().any(|decision| decision.open)
+        })
+        .await;
         let map_mid = render_screen_text(&mut app);
         assert!(map_mid.contains("approve"));
         assert!(map_mid.contains("waiting"));
@@ -259,24 +300,13 @@ nodes:
         send_key(&mut app, &tui_tx, KeyCode::Enter).await;
 
         // The reply acknowledges the decision before the driver opens a PR.
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            while app
-                .active_run
-                .as_ref()
-                .is_none_or(|run| run.pull_request.is_none())
-            {
-                pump_effects(
-                    &mut app,
-                    &tui_tx,
-                    vec![Effect::GetRun {
-                        run_id: tui_run_id.clone(),
-                    }],
-                )
-                .await;
-            }
-        })
-        .await
-        .expect("delivery after decision acknowledgement");
+        refresh_run_until(
+            &mut app,
+            &tui_tx,
+            "delivery after decision acknowledgement",
+            |run| run.pull_request.is_some(),
+        )
+        .await;
         // Approve PR on forge and sync via TUI effect.
         let tui_pr_num = app
             .active_run

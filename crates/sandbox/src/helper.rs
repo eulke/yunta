@@ -427,14 +427,22 @@ assert s.recv(2) == b"OK"
             let _ = term_tx.send(()).await;
         });
 
+        // The child blocks SIGTERM before it reports ready and takes it with `sigwait`, so the
+        // signal stays pending whenever it arrives. The default disposition is set first because
+        // macOS discards an ignored signal even while it is blocked. A handler followed by
+        // `signal.pause()` loses a signal that lands after the interpreter's last signal check
+        // and before the system call: the handler's flag is set, nothing wakes `pause`, and the
+        // child waits forever.
         let py_code = format!(
             "import signal, socket, sys\n\
-             def on_term(_sig, _frame):\n    open({marker:?}, \"w\").write(\"TERM\")\n    sys.exit(42)\n\
-             signal.signal(signal.SIGTERM, on_term)\n\
+             signal.signal(signal.SIGTERM, signal.SIG_DFL)\n\
+             signal.pthread_sigmask(signal.SIG_BLOCK, {{signal.SIGTERM}})\n\
              s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n\
              s.connect({sock:?})\n\
              s.close()\n\
-             signal.pause()",
+             signal.sigwait({{signal.SIGTERM}})\n\
+             open({marker:?}, \"w\").write(\"TERM\")\n\
+             sys.exit(42)",
             marker = term_marker.to_string_lossy(),
             sock = ready_sock.to_string_lossy(),
         );

@@ -27,7 +27,8 @@ use crate::theme::TuiTheme;
 
 pub(crate) use palette::keymap_max_scroll;
 
-/// Maximum width of the floating `Space` which-key overlay box.
+/// Narrowest width of the floating `Space` which-key overlay box, so short menus keep one
+/// steady shape; the box widens to its longest entry.
 const WHICH_KEY_WIDTH: u16 = 34;
 
 /// Renders the entire active screen, overlays, and pinned status chrome into `frame`.
@@ -140,6 +141,11 @@ pub(crate) fn render_canonical_dag_lines(
         .collect()
 }
 
+/// How the message line says a refused request: the engine's fix, which carries its words.
+pub(crate) fn error_line(err: &yunta_protocol::error::ProtocolError) -> String {
+    format!("error: {}", err.fix)
+}
+
 /// Renders the shared 2-row top cockpit header (`[1] Runs [2] Queue [3] Packs [4] Health [5] Knowledge [6] Initiatives [7] Providers [8] Daemon [t] Today [S] Settings`
 /// plus connection / revision / stale-notice line).
 pub(crate) fn render_cockpit_header(
@@ -219,7 +225,7 @@ pub(crate) fn render_cockpit_header(
         )
     };
     let left_info = if let Some(err) = &app.last_error {
-        format!("error: {}", err.fix)
+        error_line(err)
     } else if let Some(reason) = app.maintenance_reason() {
         format!("MAINTENANCE: {reason} (M migrations)")
     } else if let Some(stale) = &app.connection.stale_notice {
@@ -331,11 +337,15 @@ fn render_space_which_key(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme
         entries.push("p  Review waiting plan".to_string());
     }
     if grantable {
-        entries.push("g  Grant tokens".to_string());
+        entries.push(format!("g  {}", crate::state::quick_grant_hint()));
     }
     entries.push("P  Preview prune".to_string());
 
-    let popup_w = WHICH_KEY_WIDTH.min(area.width.saturating_sub(2));
+    let widest = entries.iter().map(|e| display_width(e)).max().unwrap_or(0);
+    let popup_w = u16::try_from(widest + 2)
+        .unwrap_or(u16::MAX)
+        .max(WHICH_KEY_WIDTH)
+        .min(area.width.saturating_sub(2));
     let popup_h = u16::try_from(entries.len() + 2)
         .unwrap_or(7)
         .min(area.height.saturating_sub(3));

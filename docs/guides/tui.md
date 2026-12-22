@@ -1,6 +1,6 @@
 # Work from the terminal
 
-Run `yunta tui` in your repository. Press `s` to start, choose a workflow and read the readiness check. When the run needs a decision, press `d` to open it. Use the review screen to leave a note, read the route attached to an option and confirm your answer.
+Run `yunta tui` in your repository. Press `s` to start, choose a workflow and fill in what it asks for. When the run needs a decision, press `d` to open it. Use the review screen to leave a note, read the route attached to an option and confirm your answer.
 
 To jump to a known run, use `yunta status <run-id>` for the map or `yunta decide <run-id>` for review. Use `--json` to inspect the same run in a script.
 
@@ -11,7 +11,7 @@ When stdout or stdin is redirected, `--json`, `--tsv`, or `--no-tui` is supplied
 | Where you are | What to do |
 | --- | --- |
 | Today | Press `s` to start or `d` to review a waiting decision. |
-| Start | Choose a workflow with `j` and `k`, move between fields with `Tab` (or `j`/`k` on inputs), edit text with `i`, and cycle `bool` or `enum` inputs with `Space`, `Left`, or `Right`. Readiness preflight validates environment and workflow defaults without blocking on unsupplied form fields; press `r` to recheck readiness and `Enter` to validate form inputs and start. |
+| Start | Choose a workflow with `j` and `k`, then move between fields with `Tab` (or `j`/`k`). Press `i` to edit a text field and `Enter` or `Esc` to leave it. On a `bool` or `enum` input, `Left` and `Right` pick a choice and `Space` moves to the next one. Press `Enter` to start once the hints offer `Enter start`. |
 | Work | Press `1` for runs, `2` for the queue or `6` for initiatives. Use `/` to filter runs and `Enter` to inspect one. |
 | Run detail | Press `1` for the map, `2` for live output, `3` for the receipt or `4` for events. Press `d` to decide. |
 | Live session | Use `m` to send a message, `!` to interrupt, `G` to follow the tail and `Esc` to return. |
@@ -19,7 +19,20 @@ When stdout or stdin is redirected, `--json`, `--tsv`, or `--no-tui` is supplied
 
 From Today, use `3` for packs, `4` for Health and `5` for Knowledge. In Knowledge, switch tabs with `Tab`. Use `/` to search. Check the selected item carefully before using `s` to sync a source or `x` to dismiss a proposal.
 
-For a blocked start (including an unreachable provider gateway, which offers `[P] Check Providers`), check providers with `7` (showing each profile's gateway origin, access class, and static state), the daemon with `8`, migrations with `M` or settings with `S`. The same key can do different things on another screen. Press `?` for the active shortcuts.
+The same key can do different things on another screen. Press `?` for the active shortcuts.
+
+## Start a run
+
+The start form holds the request and one text for each input you set to something other than its default. When you leave a field or pick a choice, its text is trimmed. A text that is then empty, or equal to the input's default, holds nothing: the field shows the default again and no request carries it, so the workflow applies its default as written. Leaving a field whose text changed, or picking a choice, runs the readiness check again with what the form holds; typing alone does not.
+
+- The status line reads `ready for inputs` when nothing blocks filling the form in, `blocked` when something stops the run, and `checking` while the check runs. The readiness check does not look at required inputs left empty: those are checked when the run starts, where the daemon refuses the start and the form names the field.
+- A missing or invalid input shows under its field in the engine's words, such as ``input `count` expects an integer``. Other blockers show above the form with their fix. A readiness check leaves the cursor where you are.
+- `Enter start` shows in the hints only when the last check found nothing to fix in what the form holds. While a check is in flight, `Enter` starts nothing and the message line says why.
+- While a start is in flight the form holds still: it takes no text, no choice and no workflow switch, and runs no check. A key pressed then says so on the message line, except `Esc` or `q`, which leaves the form. Pressing `s` brings back the same form, still held, until the daemon answers. The daemon answers once the run exists or the start is refused, not when the run ends: a started run opens its map while it runs, and the map follows it. When the daemon refuses the start, its blockers become the form's and the cursor moves to the first field they name. Any other failure shows its words and frees the form.
+- A `bool` input shows `true` and `false` side by side. With a default, that one starts chosen; with none, neither is, and one key answers either.
+- What you set stays while the TUI runs: closing the form or switching workflow and back shows it again. The request is one text across workflows, and each workflow keeps its own inputs. A started run clears the request and the inputs of the workflow it started. When the daemon lists the workflows again, the form stays on its workflow; if that workflow is gone, the form moves to the first one and checks again.
+
+For a blocked start (including an unreachable provider gateway, which offers `[P] Check Providers`), check providers with `7` (showing each profile's gateway origin, access class, and static state), the daemon with `8`, migrations with `M` or settings with `S`. A launch the organization's policy refuses shows the policy's fix and offers no provider check.
 
 ## Command palette, keymap overlay, and external editor
 
@@ -38,7 +51,27 @@ Press `n` on any place in Plan Review to open the single-line note editor:
 
 Answer any required questions. For a yes or no, press `y` or `n`. Use the number keys for choices and `a` to edit free text. A default assumption can satisfy a question. If an answer is missing, Yunta moves the cursor to that question.
 
-Choose an option with `1` through `9`. Read the confirmation footer, including note routing, proof changes and any unresolved findings. Scroll with `j` and `k` if necessary. Press `Enter` to confirm or `Esc` to cancel. A stale review or a lost connection requires another look before you can confirm.
+Choose an option with `1` through `9`. Read the confirmation footer, including note routing, proof changes and any unresolved findings. Scroll with `j` and `k` if necessary, or with `Up` and `Down` while the confirmation's field holds text; the footer names the keys that scroll. Press `Enter` to confirm or `Esc` to cancel. A stale review or a lost connection requires another look before you can confirm.
+
+## Failure and cap decisions
+
+A failure or cap decision reads in the engine's words, the same as `yunta decide <run-id>` prints them. The options show their labels alone, because a number key chooses here:
+
+```text
+builder failed: the provider account's quota is exhausted
+
+Your .yunta/config.yaml changed since this run started:
+  runners.builder  claude / opus -> codex / gpt-5.3-codex
+
+1. retry as it was | 2. apply the new runner from here | 3. stop
+```
+
+- The review reads the decision again when the terminal window regains focus. Edit your configuration in another window, come back, and the change shows without a restart. Pressing an option the decision withholds, such as `rebind` before anything changed, says why and reads the decision again; if the fresh decision offers it and you have not opened another confirmation meanwhile, the confirmation opens. If that read fails, the press is forgotten.
+- After `rebind`, the run screen says what the engine applied, which is what your configuration gave when you answered, one line per runner: `applied runners.builder  claude / opus -> codex / gpt-5.3-codex`. After `grant`, it says what the engine granted: `granted node sort 7m 30s more of wall time`. These lines show under that run's header alone, and go when you leave the run's screens.
+- A cap decision's `grant` opens with the proposed amount in its field, such as `grant this node 7m 30s more: 7m 30s`. Press `Enter` to grant it, or press `Ctrl+U`, type another amount in the same notation as `yunta grant` takes, and press `Enter`. An empty field grants the proposal.
+- When the engine refuses your answer, such as an amount it cannot read or a runner the organization forbids, its words show in the confirmation, your text stays in the field and the decision stays open. The review reads the decision again: if the decision changed, such as the option no longer being on offer, the confirmation closes and the engine's words stay on the review's message line. A refusal that arrives after you left the review shows on the screen you are on.
+
+On the runs list (`Space g`) and the run detail (`g`), Yunta raises the run's token budget without a decision. The keymap names the amount (`grant the run 500,000 more weighted tokens`), and the screen shows the engine's answer, such as `granted the run 500,000 more weighted tokens`.
 
 ## Environment variables
 

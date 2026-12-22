@@ -10,13 +10,13 @@ use surco_cli::{LiveRegion, TerminalEnv};
 use surco_core::{Block, Document, RichText};
 use surco_tokens::Tone;
 use yunta_domain::document::{split_lines, Part, Passage, QuestionType};
-use yunta_domain::event::RunStatus;
+use yunta_domain::event::{RunStatus, StopReason};
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::Method;
 use yunta_protocol::views::{DecisionSummaryView, DecisionView, Page, PreflightReport, RunView};
 
 use super::{parse_note_address, preflight_exit_code, CliOutput, CommandCtx};
-use crate::cli::{AskArg, CapArg, DecideArgs, EventsAction, EventsArgs, RunArgs};
+use crate::cli::{AskArg, DecideArgs, EventsAction, EventsArgs, RunArgs};
 
 /// Fallback polling cadence when the active transport does not support push subscriptions.
 const FOLLOW_POLL_INTERVAL_MS: u64 = 150;
@@ -26,6 +26,11 @@ const FOLLOW_PUSH_RESYNC_MS: u64 = 2_000;
 
 /// Exit code returned when an attached `run` or `status --follow` settles on an open waiting gate.
 const EXIT_WAITING_GATE: u8 = 3;
+
+/// Exit code returned when the run an attached `run` or `status --follow` followed stopped because
+/// the engine failed to drive it: the code of any error the command meets, so a script that
+/// checks the code sees the failure. The run's view, printed as any settled run's, names the stop.
+const EXIT_ENGINE_FAULT: u8 = 1;
 
 /// Exit code returned when `SIGINT` interrupts a live CLI observation.
 const EXIT_SIGINT: u8 = 130;
@@ -82,23 +87,15 @@ pub(super) async fn handle_run(ctx: &CommandCtx<'_>, args: RunArgs) -> CliOutput
         "idempotency_key": args.idempotency_key,
     });
 
-    match ctx.invoke(Method::RunPreflight, req.clone()).await {
-        Ok(val) => {
-            if let Ok(preflight) = serde_json::from_value::<PreflightReport>(val) {
-                if !preflight.ok {
-                    let rendered = if ctx.flags.json {
-                        format!(
-                            "{}\n",
-                            serde_json::to_string_pretty(&preflight).unwrap_or_default()
-                        )
-                    } else {
-                        ctx.draw(&yunta_render::views::render_preflight(&preflight), true)
-                    };
-                    let code = preflight_exit_code(&preflight);
-                    return CliOutput::err(rendered, code);
-                }
-                if !preflight.warnings.is_empty() && !ctx.flags.json && !ctx.flags.tsv {
-                    // RunStart can block on execution, so show advisories before invoking it.
+    if !ctx.flags.json && !ctx.flags.tsv {
+        match ctx.invoke(Method::RunPreflight, req.clone()).await {
+            Err(err) if yunta_client::reached_no_daemon(&err) => return ctx.render_error(&err),
+            Err(_) => {}
+            Ok(val) => {
+                if let Some(preflight) = serde_json::from_value::<PreflightReport>(val)
+                    .ok()
+                    .filter(|preflight| preflight.ok() && !preflight.warnings.is_empty())
+                {
                     let report = ctx.draw(
                         &yunta_render::views::render_preflight_warnings(&preflight),
                         true,
@@ -108,24 +105,18 @@ pub(super) async fn handle_run(ctx: &CommandCtx<'_>, args: RunArgs) -> CliOutput
                 }
             }
         }
-        Err(err) => {
-            let mut out = ctx.render_error(&err);
-            if err.code == yunta_protocol::error::ErrorCode::NotFound {
-                out.exit_code = 2;
-            }
-            return out;
-        }
     }
 
-    let start_val = match ctx.invoke(Method::RunStart, req).await {
+    // The start answers as soon as the run exists, so the command follows the run while its
+    // nodes run: a start held for the whole first leg shows nothing until then, and over HTTP
+    // outlives the client's request timeout.
+    let mut start = req;
+    if let Some(params) = start.as_object_mut() {
+        params.insert("return_after_commit".into(), Value::Bool(true));
+    }
+    let start_val = match ctx.invoke(Method::RunStart, start).await {
         Ok(v) => v,
-        Err(err) => {
-            let mut out = ctx.render_error(&err);
-            if err.code == yunta_protocol::error::ErrorCode::NotFound {
-                out.exit_code = 2;
-            }
-            return out;
-        }
+        Err(err) => return start_refused(ctx, &err),
     };
 
     if args.detach {
@@ -137,9 +128,30 @@ pub(super) async fn handle_run(ctx: &CommandCtx<'_>, args: RunArgs) -> CliOutput
         Ok(FollowResult::Interrupted) => return CliOutput::err(String::new(), EXIT_SIGINT),
         Err(err) => return ctx.render_error(&err),
     };
-    let mut out = ctx.format_output(Method::RunStart, &settled, None);
-    if out.exit_code == 0 && settled_is_waiting(&settled) {
-        out.exit_code = EXIT_WAITING_GATE;
+    settled_exit(
+        ctx.format_output(Method::RunStart, &settled, None),
+        &settled,
+    )
+}
+
+/// What `yunta run` prints when `run.start` fails: a refusal that carries its launch report
+/// prints that report, as JSON with `--json`, and exits with the report's code; any other error
+/// prints as an error, an unknown name as a usage error.
+fn start_refused(ctx: &CommandCtx<'_>, err: &ProtocolError) -> CliOutput {
+    if let Some(report) = PreflightReport::of_refusal(err) {
+        let rendered = if ctx.flags.json {
+            format!(
+                "{}\n",
+                serde_json::to_string_pretty(&report).unwrap_or_default()
+            )
+        } else {
+            ctx.draw(&yunta_render::views::render_preflight(&report), true)
+        };
+        return CliOutput::err(rendered, preflight_exit_code(&report));
+    }
+    let mut out = ctx.render_error(err);
+    if err.code == yunta_protocol::error::ErrorCode::NotFound {
+        out.exit_code = 2;
     }
     out
 }
@@ -166,11 +178,12 @@ pub(super) async fn handle_status(
     };
 
     let Some(node_filter) = node else {
-        let mut out = ctx.format_output(Method::RunGet, &current, None);
-        if follow && out.exit_code == 0 && settled_is_waiting(&current) {
-            out.exit_code = EXIT_WAITING_GATE;
-        }
-        return out;
+        let out = ctx.format_output(Method::RunGet, &current, None);
+        return if follow {
+            settled_exit(out, &current)
+        } else {
+            out
+        };
     };
 
     let Ok(mut view) = serde_json::from_value::<RunView>(current.clone()) else {
@@ -192,15 +205,16 @@ pub(super) async fn handle_status(
         view.sessions.retain(|s| s.node == matched.path);
         view.decisions.retain(|d| d.node == matched.path);
         let pretty = serde_json::to_string_pretty(&view).unwrap_or_default();
-        let mut out = CliOutput::ok(format!("{pretty}\n"));
-        if follow && settled_is_waiting(&current) {
-            out.exit_code = EXIT_WAITING_GATE;
-        }
-        return out;
+        let out = CliOutput::ok(format!("{pretty}\n"));
+        return if follow {
+            settled_exit(out, &current)
+        } else {
+            out
+        };
     }
 
     if ctx.flags.tsv {
-        let mut out = CliOutput::ok(super::tsv_line(&[
+        let out = CliOutput::ok(super::tsv_line(&[
             view.id.as_str().to_string(),
             matched.path.as_str().to_string(),
             matched.kind.clone(),
@@ -208,23 +222,40 @@ pub(super) async fn handle_status(
             matched.visits.to_string(),
             view.revision.to_string(),
         ]));
-        if follow && settled_is_waiting(&current) {
-            out.exit_code = EXIT_WAITING_GATE;
-        }
-        return out;
+        return if follow {
+            settled_exit(out, &current)
+        } else {
+            out
+        };
     }
 
     let doc = yunta_render::views::render_run_node_status(&view, &matched);
-    let mut out = CliOutput::ok(ctx.draw(&doc, false));
-    if follow && settled_is_waiting(&current) {
-        out.exit_code = EXIT_WAITING_GATE;
+    let out = CliOutput::ok(ctx.draw(&doc, false));
+    if follow {
+        settled_exit(out, &current)
+    } else {
+        out
     }
-    out
 }
 
-fn settled_is_waiting(val: &Value) -> bool {
-    serde_json::from_value::<RunView>(val.clone())
-        .is_ok_and(|view| view.status == RunStatus::Waiting)
+/// Gives `out` the exit code of the followed run that settled as `settled`: [`EXIT_WAITING_GATE`]
+/// when it waits on a decision, [`EXIT_ENGINE_FAULT`] when the engine failed to drive it and
+/// stopped it, and `out`'s own for any other settled run. An output that already failed keeps
+/// its code.
+fn settled_exit(mut out: CliOutput, settled: &Value) -> CliOutput {
+    if out.exit_code != 0 {
+        return out;
+    }
+    match serde_json::from_value::<RunView>(settled.clone()) {
+        Ok(view) if view.status == RunStatus::Waiting => out.exit_code = EXIT_WAITING_GATE,
+        Ok(RunView {
+            status: RunStatus::Stopped,
+            stop_reason: Some(StopReason::EngineFault { .. }),
+            ..
+        }) => out.exit_code = EXIT_ENGINE_FAULT,
+        _ => {}
+    }
+    out
 }
 
 fn live_progress_doc(view: &RunView) -> Document {
@@ -474,8 +505,8 @@ pub(super) async fn handle_say(
 pub(super) async fn handle_resume(
     ctx: &CommandCtx<'_>,
     run: String,
-    grant: Option<u64>,
-    cap: CapArg,
+    grant: Option<String>,
+    cap: yunta_domain::event::CapKind,
     runner: Option<String>,
 ) -> CliOutput {
     // Validate `--runner` up front so an invalid runner name never commits a
@@ -493,7 +524,7 @@ pub(super) async fn handle_resume(
         if let Err(err) = ctx
             .invoke(
                 Method::RunGrant,
-                json!({ "run_id": run, "cap": cap.as_str(), "amount": amount }),
+                json!({ "run_id": run, "cap": cap, "amount": amount }),
             )
             .await
         {
@@ -1287,6 +1318,8 @@ mod tests {
             previous_round: None,
             resolved_option: None,
             resolved_text: None,
+            launch_issues: Vec::new(),
+            config_drift: None,
         }
     }
 

@@ -8,7 +8,7 @@ use thiserror::Error;
 use tokio::io::AsyncReadExt;
 use yunta_sandbox::confinement::{wrap_command, Confinement, SandboxError};
 use yunta_sandbox::env::SecretRedactor;
-use yunta_sandbox::process::ConfinedChild;
+use yunta_sandbox::process::{ConfinedChild, ProcessMark};
 
 use crate::distill::{distill_output, DEFAULT_TOOL_OUTPUT_INLINE_BYTES};
 
@@ -47,7 +47,7 @@ pub struct CommandOutcome {
 pub async fn run_confined_command(
     confinement: &Confinement,
     shell_cmd: &str,
-    session_mark: &str,
+    process_mark: &ProcessMark,
     timeout: Duration,
     inline_limit: usize,
     redactor: &SecretRedactor,
@@ -58,7 +58,7 @@ pub async fn run_confined_command(
         &["-c".to_string(), shell_cmd.to_string()],
     )?;
     let t0 = Instant::now();
-    let mut child = ConfinedChild::spawn(wrapped, session_mark.to_string())?;
+    let mut child = ConfinedChild::spawn(wrapped, process_mark.clone())?;
 
     let stdout_pipe = child.child.stdout.take();
     let stderr_pipe = child.child.stderr.take();
@@ -99,7 +99,7 @@ pub async fn run_confined_command(
     let distilled = distill_output(&combined, cap);
     let duration_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
 
-    let exit_code = if child.backend == yunta_sandbox::confinement::SandboxBackend::Bubblewrap {
+    let exit_code = if child.backend == yunta_domain::launch::SandboxBackend::Bubblewrap {
         yunta_sandbox::bwrap::command_exit_code(confinement, status.code())
     } else {
         status.code()

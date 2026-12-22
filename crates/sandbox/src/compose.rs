@@ -60,15 +60,17 @@ const ENV_SOCKET_MODE: u32 = 0o600;
 pub enum ComposeBackend {
     /// Deterministic in-memory double for offline unit/contract tests without a container daemon.
     InMemory,
-    /// Real Docker or Podman Engine API via `bollard` (`None` auto-detects local daemon socket).
-    Bollard { endpoint: Option<String> },
+    /// Real Docker or Podman Engine API via `bollard` at `endpoint`: a `unix://`, `http://` or
+    /// `tcp://` URI, or a socket path, such as [`ComposeBackend::detect_bollard_endpoint`] finds.
+    Bollard { endpoint: String },
 }
 
 impl ComposeBackend {
-    /// Probes standard Docker and rootless Podman daemon endpoints and returns a live endpoint URI
-    /// when a reachable container daemon is found.
+    /// Probes `DOCKER_HOST` and the standard Docker and rootless Podman daemon sockets, those
+    /// under `home` included, and returns a live endpoint URI when a reachable container daemon
+    /// is found.
     #[must_use]
-    pub fn detect_bollard_endpoint() -> Option<String> {
+    pub fn detect_bollard_endpoint(home: &Path) -> Option<String> {
         if let Ok(raw) = std::env::var("DOCKER_HOST") {
             let trimmed = raw.trim();
             if !trimmed.is_empty() {
@@ -94,12 +96,10 @@ impl ComposeBackend {
                 candidates
                     .push(PathBuf::from(tmpdir).join("podman/podman-machine-default-api.sock"));
             }
-            if let Some(home) = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf()) {
-                candidates.push(home.join(".local/share/containers/podman/machine/podman.sock"));
-                candidates.push(home.join(".orbstack/run/docker.sock"));
-                candidates.push(home.join(".colima/default/docker.sock"));
-                candidates.push(home.join(".docker/run/docker.sock"));
-            }
+            candidates.push(home.join(".local/share/containers/podman/machine/podman.sock"));
+            candidates.push(home.join(".orbstack/run/docker.sock"));
+            candidates.push(home.join(".colima/default/docker.sock"));
+            candidates.push(home.join(".docker/run/docker.sock"));
             candidates.push(PathBuf::from("/var/run/docker.sock"));
             for path in candidates {
                 if is_live_unix_socket(&path) {
@@ -431,7 +431,7 @@ impl ComposeEnvManager {
             ComposeBackend::Bollard { ref endpoint } => {
                 let bind_host_tcp = self.bind_host_tcp.load(std::sync::atomic::Ordering::SeqCst);
                 match provision_bollard_stack(
-                    endpoint.as_deref(),
+                    endpoint,
                     stack_id,
                     run_id,
                     spec,
@@ -516,7 +516,7 @@ impl ComposeEnvManager {
         removed.abort_background_tasks();
 
         if let ComposeBackend::Bollard { ref endpoint } = self.backend() {
-            if let Ok(docker) = connect_bollard(endpoint.as_deref()) {
+            if let Ok(docker) = connect_bollard(endpoint) {
                 cleanup_bollard_resources(
                     &docker,
                     removed.container_ids.values().map(String::as_str),
@@ -604,7 +604,7 @@ impl ComposeEnvManager {
         let ComposeBackend::Bollard { ref endpoint } = self.backend() else {
             return 0;
         };
-        let Ok(docker) = connect_bollard(endpoint.as_deref()) else {
+        let Ok(docker) = connect_bollard(endpoint) else {
             return 0;
         };
         let my_root = canonical_state_root_label(&self.state_root);
@@ -751,7 +751,7 @@ impl ComposeEnvManager {
                 "exec_in_service requires Bollard backend".to_string(),
             ));
         };
-        let docker = connect_bollard(endpoint.as_deref())?;
+        let docker = connect_bollard(endpoint)?;
         let exec = docker
             .create_exec(
                 &container_id,
@@ -845,42 +845,27 @@ fn allocate_in_memory_endpoints(
     Ok((endpoints, sandbox_endpoints))
 }
 
-fn connect_bollard(endpoint: Option<&str>) -> Result<Docker, ComposeError> {
-    if let Some(ep) = endpoint {
-        if let Some(unix_path) = ep.strip_prefix("unix://") {
-            return Docker::connect_with_unix(
-                unix_path,
-                ENGINE_API_TIMEOUT_SECS,
-                API_DEFAULT_VERSION,
-            )
+fn connect_bollard(endpoint: &str) -> Result<Docker, ComposeError> {
+    if let Some(unix_path) = endpoint.strip_prefix("unix://") {
+        return Docker::connect_with_unix(unix_path, ENGINE_API_TIMEOUT_SECS, API_DEFAULT_VERSION)
             .map_err(|e| {
                 ComposeError::Runtime(format!("cannot connect to unix `{unix_path}`: {e}"))
             });
-        }
-        if ep.starts_with("https://") {
-            return Err(ComposeError::Runtime(format!(
-                "TLS container engine endpoint `{ep}` requires a Unix socket or local HTTP bridge"
-            )));
-        }
-        if ep.starts_with("http://") || ep.starts_with("tcp://") {
-            let http_addr = ep
-                .strip_prefix("tcp://")
-                .map_or_else(|| ep.to_string(), |rest| format!("http://{rest}"));
-            return Docker::connect_with_http(
-                &http_addr,
-                ENGINE_API_TIMEOUT_SECS,
-                API_DEFAULT_VERSION,
-            )
+    }
+    if endpoint.starts_with("https://") {
+        return Err(ComposeError::Runtime(format!(
+            "TLS container engine endpoint `{endpoint}` requires a Unix socket or local HTTP bridge"
+        )));
+    }
+    if endpoint.starts_with("http://") || endpoint.starts_with("tcp://") {
+        let http_addr = endpoint
+            .strip_prefix("tcp://")
+            .map_or_else(|| endpoint.to_string(), |rest| format!("http://{rest}"));
+        return Docker::connect_with_http(&http_addr, ENGINE_API_TIMEOUT_SECS, API_DEFAULT_VERSION)
             .map_err(|e| ComposeError::Runtime(format!("cannot connect to `{http_addr}`: {e}")));
-        }
-        return Docker::connect_with_unix(ep, ENGINE_API_TIMEOUT_SECS, API_DEFAULT_VERSION)
-            .map_err(|e| ComposeError::Runtime(format!("cannot connect to `{ep}`: {e}")));
     }
-    if let Some(detected) = ComposeBackend::detect_bollard_endpoint() {
-        return connect_bollard(Some(&detected));
-    }
-    Docker::connect_with_local_defaults()
-        .map_err(|e| ComposeError::Runtime(format!("cannot connect to container daemon: {e}")))
+    Docker::connect_with_unix(endpoint, ENGINE_API_TIMEOUT_SECS, API_DEFAULT_VERSION)
+        .map_err(|e| ComposeError::Runtime(format!("cannot connect to `{endpoint}`: {e}")))
 }
 
 struct BollardProvisioned {
@@ -942,7 +927,7 @@ fn canonicalize_existing_ancestor(path: &Path) -> PathBuf {
 }
 
 async fn provision_bollard_stack(
-    endpoint: Option<&str>,
+    endpoint: &str,
     stack_id: &str,
     run_id: &str,
     spec: &EnvironmentSpec,
@@ -1577,14 +1562,14 @@ mod tests {
     async fn bollard_live_internal_network_blocks_egress_forwards_service_and_tears_down_cleanly() {
         let image = std::env::var("YUNTA_LIVE_POSTGRES_IMAGE")
             .expect("set YUNTA_LIVE_POSTGRES_IMAGE to a digest-pinned local postgres image");
-        let endpoint = ComposeBackend::detect_bollard_endpoint()
-            .expect("live Docker or Podman socket must be reachable");
+        let endpoint = ComposeBackend::detect_bollard_endpoint(
+            &crate::host_paths::HostPaths::from_process().home,
+        )
+        .expect("live Docker or Podman socket must be reachable");
 
         let tmp = TempDir::new().unwrap();
         let mgr = ComposeEnvManager::new(
-            ComposeBackend::Bollard {
-                endpoint: Some(endpoint),
-            },
+            ComposeBackend::Bollard { endpoint },
             tmp.path().to_path_buf(),
             2,
         );
@@ -1892,7 +1877,7 @@ mod tests {
 
         let mgr = ComposeEnvManager::new(
             ComposeBackend::Bollard {
-                endpoint: Some(format!("http://{addr}")),
+                endpoint: format!("http://{addr}"),
             },
             state_root.clone(),
             2,

@@ -53,9 +53,23 @@ pub fn retry_delay_ms(attempt: u32) -> u64 {
     2u64.saturating_pow(attempt).min(30) * 1000
 }
 EOF
+# Three node visits a run: the review workflow makes one, and a person who retries the cap
+# workflow's failing node three times reaches the cap.
 cat > "$REPO_DIR/.yunta/config.yaml" <<'EOF'
 project:
   base: main
+limits:
+  visits: 3
+EOF
+cat > "$REPO_DIR/.yunta/workflows/e2e-cap.yaml" <<'EOF'
+version: 1
+description: Live E2E cap decision workflow
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  sort:
+    kind: command
+    script: "false"
 EOF
 cat > "$REPO_DIR/.yunta/workflows/e2e-flow.yaml" <<'EOF'
 # e2e-preserve-comment
@@ -187,6 +201,7 @@ export YUNTA_E2E_PLACE="$SEEDED_PLACE"
 export YUNTA_E2E_LINES="$SEEDED_LINES"
 export YUNTA_E2E_WORKFLOW="e2e-flow"
 export YUNTA_E2E_STUDIO_WORKFLOW="e2e-studio"
+export YUNTA_E2E_CAP_WORKFLOW="e2e-cap"
 export YUNTA_E2E_BIN="$YUNTA_BIN"
 export YUNTA_E2E_SOCK="$SOCK_PATH"
 export YUNTA_E2E_HOME="$HOME_DIR"

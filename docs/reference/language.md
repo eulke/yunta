@@ -102,11 +102,12 @@ Set `limits.judgment_timeout` (default `10m`, e.g. `90s` or `15m`) to bound any 
 - **Interruptions and refusals:** An interrupted turn without a reliable total holds its unused reservation until a matching receipt arrives. Auth, quota, or rate-limit refusals with zero spend release the reservation immediately.
 - **Strict ceilings (`limits.strict_token_budget: true`):** Requires a provider that can enforce a hard ceiling; providers that only report or interrupt fail preflight cleanly. Standard finite budgets sum active turns and request interruption when crossed.
 - **Downstream reserve (`limits.downstream_tokens`):** Holds back tokens for post-task steps such as reviewers (for example, a `500000` run budget with `100000` reserved caps task workers at `400000` including planning).
-- **Grants and parallel batches:** A `grant` raises only the run-level budget (leaving session, node, and org ceilings intact). Parallel batches verify enough room for full reservations before starting; an independent reviewer requires room for its entire configured session allowance.
+- **Session limits and grants:** A session that reaches its own token limit stops its node with a decision that proposes a grant to that node (`session_tokens`); the retry runs under the raised limit, and Yunta checks the remaining run balance before opening another session. A `grant` names what it raises: the run budget (`tokens`) belongs to the run, and every other cap is raised for one node or, without a node, for every node.
+- **Grants and parallel batches:** Parallel batches verify enough room for full reservations before starting; an independent reviewer requires room for its entire configured session allowance. When a limit blocks work, grant the proposed amount or enter another whole number of weighted tokens; a grant of another cap takes the notation the configuration takes for that limit, such as `10m` of wall time or `512MiB` of memory. The organization ceiling still applies.
 
 ### Multi-role reviews and task recovery
 
-- **Independent review roles (`runners`):** Each read-only reviewer role tracks its own report against the reviewed commit and compiled context snapshot. Changing skills or compiled project knowledge invalidates cached reports. Use `independence: session` (default), `independence: provider` (distinct providers), or `independence: model` (distinct confirmed models).
+- **Independent review roles (`runners`):** Each read-only reviewer role tracks its own report against the reviewed commit and compiled context snapshot. When a quota failure stops the review, matching reports survive a restart. Changing skills or compiled project knowledge invalidates cached reports. Use `independence: session` (default), `independence: provider` (distinct providers), or `independence: model` (distinct confirmed models).
 - **Interrupted work:** Tasks with a saved edit on the same base can finish through normal checks before spending another model turn unless an open question, reviewer note, or queued steering message remains. Shell exit codes `126` and `127` produce inconclusive results and skip remaining commands in that phase until the binary is restored.
 - **Integration repairs:** Reuse the original session allowance; exceeding it follows `on_failure.cap` rather than authorizing an unbounded session.
 
@@ -122,33 +123,46 @@ Each entry under `runners:` declares a `provider` and optional `model`, `effort`
 
 Run `yunta provider status`, `yunta provider models`, and `yunta check --config` to verify effective runner settings, or `yunta migrate --apply --id config.project.auto_models` to upgrade starter model pins cleanly.
 
-### Provider gateways (`gateways:` and `providers.<id>.gateway`)
+### Provider gateways and secrets (`providers.<id>.gateway`, `providers.<id>.secrets`)
 
-Trusted configuration layers (`machine`, `organization`, and `person`) can declare named entries under `gateways:` and bind providers with `providers.<id>.gateway` (a gateway id string or `{ id, path }`):
+A gateway is a property of the provider whose model traffic it carries. Trusted configuration layers (`machine`, `organization`, and `person`) set it on the provider, and the provider's `secrets` carry its credential:
 
 ```yaml
-gateways:
-  corp:
-    url: "http://127.0.0.1:18787"
-    access: private          # public (default) | private
-    ca_bundle: "/etc/ssl/certs/corp-ca.pem"
-    direct_egress: false     # default: false
-    base_url_env: "ANTHROPIC_BASE_URL"
-    auth:
-      secret: CORP_GATEWAY_TOKEN
-      env: "ANTHROPIC_AUTH_TOKEN"
-      strip_keychain: true   # default: true when auth is set
+network:
+  ca_bundle: "/etc/ssl/certs/corp-ca.pem"   # one trust store for launches and the daemon's clients; a bundle holds many roots
 
 providers:
   claude:
     cli: claude
-    gateway: corp
+    gateway:
+      url: "http://127.0.0.1:18787/anthropic"
+      access: private          # public (default) | private
+    secrets:
+      - ANTHROPIC_AUTH_TOKEN: CORP_GATEWAY_TOKEN
+  codex-corp:
+    cli: codex
+    gateway: "https://gw.corp.example"   # a bare URL is the same as `{ url: ... }`
+    secrets:
+      - OPENAI_API_KEY
+  my-agent:
+    acp: [my-agent, --acp]
+    gateway:
+      env: MY_AGENT_GATEWAY_URL
+      base_url_env: MY_AGENT_BASE_URL
 ```
 
-- `url` accepts a literal `http://` or `https://` string or a host-resolved `{ env }`, `{ file }`, or `{ exec }` source; userinfo, query strings, and fragments are rejected.
-- `access: public` forbids RFC1918, loopback, link-local, `.local`, and cloud metadata endpoints; `access: private` permits RFC1918, internal DNS, and canonical loopback (`localhost`, `127.0.0.1`, `[::1]`) while keeping cloud metadata and unspecified addresses unconditionally blocked.
-- Strict four-tier precedence (`machine > organization > person > project`) locks gateway definitions, referenced upper-layer secrets, gateway-bound provider profiles, and built-in CLI bindings—project `.yunta/config.yaml` cannot define `gateways:`, bind `providers.<id>.gateway`, or override trusted gateway-bound profiles.
-- When multiple non-equivalent gateway profiles for one built-in CLI exist at the highest trusted tier, runners must name an explicit profile id. `OrgPolicy.allow_personal_private_gateways` (default `true`) lets organizations disallow `person`-scoped `access: private` gateways.
+- `gateway` is a URL string, or a mapping with exactly one of `url`, `env`, `file`, or `exec`, plus optional `access` and `base_url_env`. A literal URL is `http://` or `https://` without userinfo, query string, or fragment; a host-resolved `env`, `file`, or `exec` source is read when a session launches and checked the same way. The URL's path is the base path the agent calls; Codex keeps its default API path when the URL has none.
+- `access: public` forbids RFC1918, loopback, link-local, `.local`, and cloud metadata endpoints; `access: private` permits RFC1918, internal DNS, and canonical loopback (`localhost`, `127.0.0.1`, `[::1]`) while keeping cloud metadata, unspecified, multicast, and broadcast addresses unconditionally blocked.
+- Yunta tells each CLI its base URL the way the CLI reads it: Claude Code through `ANTHROPIC_BASE_URL`, Codex through its model-provider override. `base_url_env` names the variable for an agent Yunta knows no setting for (a custom `acp:` agent or Antigravity); it is refused on Claude Code and Codex, and a gateway on an agent with neither is refused with the fix.
+- With a gateway, the CLI's public hosts open only when the provider's `hosts:` lists them.
+- Each `secrets` entry is a secret name, passed in the variable named like it, or `VARIABLE: SECRET` when the names differ. A secret that lands in one of the CLI's credential variables (Claude Code: `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`; Codex: `OPENAI_API_KEY`) makes the provider's secrets its credential, and the session is never offered the person's own login. A secret in any other variable is only passed, and the CLI's own login stays the credential. A gateway-bound provider may name only declared secrets.
+- Every secret a provider names must resolve when a session launches: one that is undeclared or gives no value fails the launch with `secret_unavailable`, and an empty credential variable with `provider_credential_unavailable`.
+- Before a run, the preflight reads each secret a launch of the workflow may resolve (a node's, its MCP servers', its providers', and those of each command its launches run: a command node's, an agent node's `run` criteria, the seed command of a node's environment, and the guards when a node may write the tree), and `yunta provider status` a provider's: a name no trusted layer declares or an `env` or `file` source that gives no value is reported with the issue the launch would fail with, and blocks the start. Each value read is dropped. An `exec` source runs only at a launch, and so does the read of a `file` source that is a named pipe or a device: a check reads only a regular file and never waits for a pipe's writer. A command that only a task's criterion names is not known before the run, and the judgment of a delivery to a target branch reads that branch's configuration, so both resolve their secrets when they launch.
+- The preflight asks nothing of the machine for a node the request's inputs rule out for the whole run: a node whose `when:` reads only `inputs` and is false, or one that requires such a node's output, is left out of the launch report with its provider, its secrets, the read and dial of its gateway, and the workflows only it calls. A node whose `when:` waits on a gate, an output, the changed paths, or the open findings stays in the report, because the run may still launch it. What the configuration declares is checked for every node, as a start checks it: a runner or a command a node names, and the gateway its runner's provider is bound to, so a binding the configuration gets wrong blocks the start whatever the inputs.
+- `loads: run | person` on a provider fixes what every session of that provider loads, in place of the step's `loads:`. Only a trusted layer sets it; the project layer is refused with `config_project_provider_loads`. A provider fixed to `person` cannot launch for a remote caller (`person_loads_from_remote`).
+- Strict four-tier precedence (`machine > organization > person > project`) locks gateway-bound provider profiles, the secrets they name, and built-in CLI bindings—project `.yunta/config.yaml` cannot set `providers.<id>.gateway`, override a trusted gateway-bound profile, alias or shadow a gateway-bound built-in CLI, or re-point a secret a higher layer's gateway-bound provider names.
+- When multiple non-equivalent gateway profiles for one built-in CLI exist at the highest trusted tier, runners must name an explicit profile id. `OrgPolicy.allow_personal_private_gateways` (default `true`) lets organizations disallow `access: private` gateways on providers a `person` layer declares. The policy's network ceiling and denied hosts also apply to every gateway.
+- A loopback gateway's exact port is the only loopback port the sandbox opens (forwarded on Linux); a gateway on the daemon's own ports, or on a privileged port under Linux confinement, is refused.
 
 ## Fail-closed configuration keys
 
@@ -170,6 +184,20 @@ cargo run -p yunta-domain --example walk -- packs/fragua/workflows/fragua-guided
 ## Event log, fold, and SQLite store
 
 - Every transition appends to `events` ordered strictly by `(run_id, seq)` alongside outward `public_events`.
+- `RunCreated.config` freezes what the work is (commands, guards, judges, runners, limits, network hosts, write and scope permissions, workspace) and nothing about how this machine reaches a provider, so replay never depends on a host value. The event also pins the exact raw `.yunta/config.yaml` bytes as an immutable `project_config_blob` and records whether a remote caller started the run (`remote_caller`).
+- Every launch of a run (agent and task sessions, command nodes, judges, proofs, environment seeds) resolves its host configuration (gateways, provider profiles, secret sources, CA bundles, the upstream proxy, `env.pass`, and read permissions) from the live trusted layers (`machine`, `organization`, and `person` unless a remote caller started the run) over that `project_config_blob`, clamped by the active organization policy. A trusted-layer change reaches the next launch without any event. Live edits to `.yunta/config.yaml` reach a running run only when a person applies a runner's new definition from a failure decision (`rebind`), which records it as `runner_rebound`.
+- When any launch of a step cannot start, the step fails before anything runs with `launch_refused` and every issue that stopped it:
+  - a layer no longer parses (`config_invalid`);
+  - a secret it declares is not declared or gives no value (`secret_unavailable`);
+  - `network.ca_bundle` cannot be read or staged (`network_ca_bundle_*`);
+  - the organization's `network_ceiling` forbids what it would reach (`policy_network_ceiling`: `network: open` under a ceiling below `open`, or extra hosts, MCP hosts, or a provider host the CLI does not name under `none`);
+  - a session's provider cannot run on this machine (a missing binary, no login, and the other provider issues).
+- A run's start refuses what the active ceiling forbids anywhere in the workflow. Once the run has started, the ceiling is read at each launch, so a policy lowered while the run lives fails the launches it forbids instead of stopping the run.
+- The rule is the same for every launch. An agent or task session, a command node, a check or guard of a closing or integration judgment, a proof, and the seed of an environment a node needs fail that node. The delivery judgment, its proofs, and its environment seeds belong to no node: they fail on the delivery point, where a red delivery is reported (`delivery` for the judgment at the end of the run).
+- A refused launch is not something the session or the command did, so a route for `session` or `command` never takes it. A workflow routes it under `on_failure.launch_refused` (or `"*"`) like any other failure; with no route, the step's failure decision asks `<node> could not launch` and shows each issue's message and fix. Retry launches again once the cause is repaired. A `retry` route runs the node's whole visit again, so a `"*"` retry of a closing check that could not launch runs the node's session again, up to the route's count. Yunta does not check the names under `on_failure`: a misspelled kind routes nothing. The runners after the one that could not launch are not tried, because the cause is this machine's, and the next visit's prompt does not present the refusal as feedback on earlier work. A base comparison of a red delivery guard that cannot launch leaves the guard red and says why in its output.
+- A session that fails records its cause in `node_failed`, and the step's failure decision asks `<node> failed: <what happened>`, followed by the fix when the source of the cause knows one. For a node that runs a session, the decision offers `rebind` beside `retry`: it applies the runner definition the configuration gives now, as [Change a live run](../guides/recovery.md#change-a-live-run) describes. The cause comes from the egress proxy (a host that was not allowed, a private address, an upstream proxy that failed, named with its fix), from two facts Yunta reads itself, or from the end of the CLI's process. A quota, a refused credential, and a rate limit are read from the words of the CLI's error. No other fragment of that text decides a cause, and none names a certificate or a sandbox denial; text nobody explains is shown as the CLI wrote it.
+  - `untrusted_certificate`: after a session fails with no cause from the CLI or the proxy, Yunta makes a TLS handshake to each model host the session reached (the gateway's when it is `https`, the CLI's public hosts otherwise; a loopback gateway always) through the session's exit (`network.upstream_proxy` for a public host when set) and checks the certificate against the session's roots, the system's roots file plus `network.ca_bundle`. An issuer those roots lack fails the session with the host and the fix: point `network.ca_bundle` at a PEM file holding that issuer. The handshake never gates a launch and is bounded to 10 seconds. A remote reader sees no host a host command printed.
+  - `login_account_changed`: a Codex session under a built home can replace the person's login file. Yunta reads the account the file names before the session, after each turn of a task session kept open for integration repair, and again after its process ends. When the account changed, or the file is gone or names no account, the session fails with the fix (log the CLI in as the account the run should use, or keep the session off the login with `providers.<id>.secrets`), whatever else the session did.
 - `fold(RunState, &Event) -> RunState` handles every event variant exhaustively without wildcards; `next(&RunState, &CheckedWorkflow) -> Vec<Step>` derives deterministic next steps and stable step IDs.
 - WAL-mode SQLite updates `runs`, `decisions`, and `object_refs` atomically in the same transaction as event appends, stores blobs content-addressed under `objects/<aa>/<sha256>`, refuses newer schema versions fail-closed, and rebuilds projections cleanly from events.
 - Public [JSON Schemas](../../schemas) (including [event.schema.json](../../schemas/event.schema.json) and [receipt.schema.json](../../schemas/receipt.schema.json)) stay synchronized via `cargo xtask schema --check`.

@@ -12,6 +12,7 @@ import {
   YuntaWebClient,
 } from "./client";
 import type { SubscriptionEvent } from "./generated";
+import { PROTOCOL_VERSION } from "./generated";
 import { buildWsUrl, YuntaWsStream } from "./ws";
 
 describe("YuntaWebClient", () => {
@@ -277,7 +278,11 @@ describe("YuntaWsStream", () => {
     expect(initFrame.method).toBe("initialize");
 
     // Acknowledge initialize -> should send subscribe for both active topics.
-    first?.receive({ jsonrpc: "2.0", id: initFrame.id, result: { protocol_version: 1 } });
+    first?.receive({
+      jsonrpc: "2.0",
+      id: initFrame.id,
+      result: { protocol_version: PROTOCOL_VERSION },
+    });
     expect(first?.sent.length).toBe(3);
 
     // Emit rev 1 then rev 3 (gap!).
@@ -309,7 +314,11 @@ describe("YuntaWsStream", () => {
     expect(second).toBeDefined();
     second?.open();
     const init2 = JSON.parse(second?.sent[0] ?? "{}") as { id: number };
-    second?.receive({ jsonrpc: "2.0", id: init2.id, result: { protocol_version: 1 } });
+    second?.receive({
+      jsonrpc: "2.0",
+      id: init2.id,
+      result: { protocol_version: PROTOCOL_VERSION },
+    });
     expect(reconnected).toHaveBeenCalledTimes(1);
 
     const subFrames = second?.sent

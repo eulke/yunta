@@ -6,13 +6,15 @@
 //! secrets. The launcher binds operator cache directories at process creation.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use regex::{Regex, RegexSet};
 use yunta_domain::config::SecretSource;
 
 use crate::confinement::ProxyEndpoint;
+use crate::host_paths::HostPaths;
+use crate::process::ProcessMark;
 
 /// Fixed safe base environment variables copied or synthesized for every session.
 const BASE_VARS: &[&str] = &["HOME", "USER", "LOGNAME", "SHELL", "LANG", "TERM"];
@@ -75,12 +77,25 @@ fn git_config_control(name: &str) -> bool {
         || upper == "GIT_CONFIG_PARAMETERS"
 }
 
+/// Returns `true` for confinement-owned variables (isolated provider homes, temporary dirs,
+/// and the TLS trust variables a staged [`crate::ca_bundle::CaBundle`] sets) that must not be
+/// injected via `env.pass`, provider env, declared secrets, or cache bindings.
+#[must_use]
+pub fn is_confinement_owned_env_var(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CODEX_HOME" | "CLAUDE_CODE_TMPDIR" | "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST"
+    ) || crate::ca_bundle::is_tls_trust_variable(name)
+}
+
 /// A cache binding contains only a generated path. Unlike env.pass, it never
 /// copies a host value, including for tools whose variable prefix also covers credentials.
 #[cfg(unix)]
 pub(crate) fn allows_cache_binding(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
     !is_loader_injection_var(name)
+        && !is_confinement_owned_env_var(name)
         && !proxy_control(name)
         && !git_config_control(name)
         && !upper.starts_with("YUNTA_")
@@ -89,7 +104,7 @@ pub(crate) fn allows_cache_binding(name: &str) -> bool {
 }
 
 /// Inputs used to construct a clean from-scratch session environment.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SessionEnvSpec<'a> {
     pub home: &'a Path,
     pub tmpdir: &'a Path,
@@ -97,7 +112,7 @@ pub struct SessionEnvSpec<'a> {
     pub path_var: &'a str,
     pub user: &'a str,
     pub shell: &'a str,
-    pub session_mark: &'a str,
+    pub process_mark: &'a ProcessMark,
     pub step_id: Option<&'a str>,
     pub pass_vars: &'a BTreeMap<String, String>,
     pub provider_env: &'a BTreeMap<String, String>,
@@ -130,26 +145,27 @@ fn is_loader_injection_var(key: &str) -> bool {
 pub fn build_session_env(spec: &SessionEnvSpec<'_>) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
 
-    // 1. Explicit `env.pass` entries (filtering out any secret-shaped or loader-injection names).
+    // 1. Explicit `env.pass` entries (filtering out secret-shaped, loader, and confinement-owned names).
     for (k, v) in spec.pass_vars {
         if !is_secret_shaped_var(k)
             && !is_loader_injection_var(k)
+            && !is_confinement_owned_env_var(k)
             && !BASE_VARS.contains(&k.as_str())
         {
             env.insert(k.clone(), v.clone());
         }
     }
 
-    // 2. Provider non-secret literal variables (never allowing dynamic linker injection).
+    // 2. Provider non-secret literal variables (never allowing linker injection or confinement hijacks).
     for (k, v) in spec.provider_env {
-        if !is_loader_injection_var(k) {
+        if !is_loader_injection_var(k) && !is_confinement_owned_env_var(k) {
             env.insert(k.clone(), v.clone());
         }
     }
 
-    // 3. Declared secrets for this node/provider/MCP server only (never linker injection).
+    // 3. Declared secrets for this node/provider/MCP server only (never linker or confinement hijacks).
     for (k, v) in spec.secrets {
-        if !is_loader_injection_var(k) {
+        if !is_loader_injection_var(k) && !is_confinement_owned_env_var(k) {
             env.insert(k.clone(), v.clone());
         }
     }
@@ -209,7 +225,7 @@ pub fn build_session_env(spec: &SessionEnvSpec<'_>) -> BTreeMap<String, String> 
     }
 
     // Process-group sweep marks and step identity.
-    env.insert("YUNTA_SESSION".to_string(), spec.session_mark.to_string());
+    env.insert("YUNTA_SESSION".to_string(), spec.process_mark.to_string());
     if let Some(step) = spec.step_id {
         env.insert("YUNTA_STEP".to_string(), step.to_string());
     } else {
@@ -541,10 +557,19 @@ fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
     idx
 }
 
-/// Resolves a declared [`SecretSource`] (`env`, `file`, or `exec`) outside the box.
+/// Resolves a declared [`SecretSource`] (`env`, `file`, or `exec`) outside the box; a `file`
+/// path's leading `~` is the home of `host_paths`. The error says the source and how it failed:
+/// the variable, the file and its I/O error, or the helper program and its exit status.
+///
+/// What an `exec` helper prints on its error stream is discarded unread. A helper can print a
+/// credential when it fails, and whatever held the text (a launch issue, an event, the daemon's
+/// log, a diagnostic archive) would keep it.
 ///
 /// Trims trailing newlines from file and command outputs so tokens carry no accidental line breaks.
-pub fn resolve_secret_source(source: &SecretSource) -> Result<String, String> {
+pub fn resolve_secret_source(
+    source: &SecretSource,
+    host_paths: &HostPaths,
+) -> Result<String, String> {
     match source {
         SecretSource::Env(var) => std::env::var(var)
             .ok()
@@ -552,14 +577,8 @@ pub fn resolve_secret_source(source: &SecretSource) -> Result<String, String> {
             .filter(|v| !v.is_empty())
             .ok_or_else(|| format!("environment variable `{var}` is unset or empty")),
         SecretSource::File(raw_path) => {
-            let expanded = expand_tilde(raw_path);
-            let content = std::fs::read_to_string(&expanded)
-                .map_err(|e| format!("cannot read secret file `{}`: {e}", expanded.display()))?;
-            let val = content.trim().to_string();
-            if val.is_empty() {
-                return Err(format!("secret file `{}` is empty", expanded.display()));
-            }
-            Ok(val)
+            let expanded = host_paths.expand_tilde(raw_path);
+            secret_file_value(&expanded, std::fs::read_to_string(&expanded))
         }
         SecretSource::Exec(argv) => {
             let Some((prog, args)) = argv.split_first() else {
@@ -567,16 +586,13 @@ pub fn resolve_secret_source(source: &SecretSource) -> Result<String, String> {
             };
             let output = std::process::Command::new(prog)
                 .args(args)
+                .stderr(std::process::Stdio::null())
                 .output()
                 .map_err(|e| format!("cannot execute secret helper `{prog}`: {e}"))?;
             if !output.status.success() {
-                let status_label = output
-                    .status
-                    .code()
-                    .map_or_else(|| "signal".to_string(), |c| c.to_string());
                 return Err(format!(
-                    "secret helper `{prog}` exited with status {status_label}: {}",
-                    String::from_utf8_lossy(&output.stderr).trim()
+                    "secret helper `{prog}` exited with status {}",
+                    status_label(output.status)
                 ));
             }
             let val = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -588,23 +604,91 @@ pub fn resolve_secret_source(source: &SecretSource) -> Result<String, String> {
     }
 }
 
-/// Maximum stderr bytes retained from a failing `exec` host source helper (`4 KiB`).
-const MAX_EXEC_SOURCE_STDERR_BYTES: usize = 4 * 1024;
+/// `status`'s exit code, or `signal` for a helper a signal ended.
+fn status_label(status: std::process::ExitStatus) -> String {
+    status
+        .code()
+        .map_or_else(|| "signal".to_string(), |code| code.to_string())
+}
 
-/// Chunk size for draining child `stderr` to EOF without deadlocking on full pipes (`1 KiB`).
-const EXEC_SOURCE_STDERR_CHUNK_BYTES: usize = 1024;
+/// The value of the secret file `path` from what reading it gave, trimmed, or why it gives none.
+fn secret_file_value(path: &Path, content: std::io::Result<String>) -> Result<String, String> {
+    let content =
+        content.map_err(|e| format!("cannot read secret file `{}`: {e}", path.display()))?;
+    let val = content.trim().to_string();
+    if val.is_empty() {
+        return Err(format!("secret file `{}` is empty", path.display()));
+    }
+    Ok(val)
+}
+
+/// Why a launch that resolves `source` now gets no value, in the words of
+/// [`resolve_secret_source`], as far as a check may find out: `None` when the source gives a
+/// value, and when only a launch reads it. A check runs no program and reads nothing whose read
+/// waits for a writer or takes the value the next reader was meant to get, so an `exec` helper,
+/// and a `file` that is a named pipe, a device or a socket, are left to the launch. The value
+/// read is dropped.
+///
+/// A `file` is looked at before it is opened, because opening a named pipe releases the writer
+/// that waits for the launch's read. It is judged again on the opened handle, because the path
+/// can name another file by then, and that open does not wait for a pipe's writer. A pipe put at
+/// the path between the look and the open is closed unread, so the writer that open released
+/// loses its value. Not a bound on the file system: a regular file on a mount that stops
+/// answering holds the check as it holds the launch.
+#[must_use]
+pub fn secret_source_failure(source: &SecretSource, host_paths: &HostPaths) -> Option<String> {
+    match source {
+        SecretSource::Env(_) => resolve_secret_source(source, host_paths).err(),
+        SecretSource::Exec(_) => None,
+        SecretSource::File(raw_path) => {
+            use std::io::Read as _;
+
+            let expanded = host_paths.expand_tilde(raw_path);
+            let left_to_the_launch =
+                std::fs::metadata(&expanded).is_ok_and(|file| !(file.is_file() || file.is_dir()));
+            if left_to_the_launch {
+                return None;
+            }
+            let content = match open_without_waiting(&expanded) {
+                Ok(Some(mut file)) => {
+                    let mut content = String::new();
+                    file.read_to_string(&mut content).map(|_| content)
+                }
+                Ok(None) => return None,
+                Err(e) => Err(e),
+            };
+            secret_file_value(&expanded, content).err()
+        }
+    }
+}
+
+/// Opens `path` to read it, without waiting for a writer when it is a named pipe: the handle of
+/// a regular file or a directory, and `None` for anything else, which is closed unread.
+fn open_without_waiting(path: &Path) -> std::io::Result<Option<std::fs::File>> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(nix::fcntl::OFlag::O_NONBLOCK.bits());
+    }
+    let file = options.open(path)?;
+    let opened = file.metadata()?;
+    Ok((opened.is_file() || opened.is_dir()).then_some(file))
+}
 
 /// Resolves a host-side [`SecretSource`] (`env`, `file`, or `exec`) asynchronously with strict
 /// timeout and byte limits, without leaking `stdout` in error messages.
 ///
-/// - `File` expands `~/` via `expand_tilde`, opens with `O_NONBLOCK` on Unix (following
+/// - `File` expands `~/` against the home of `host_paths`, opens with `O_NONBLOCK` on Unix (following
 ///   Kubernetes Secret and dotfile symlinks while rejecting FIFOs without blocking), verifies
 ///   a regular file, and enforces `max_bytes`.
-/// - `Exec` spawns `tokio::process::Command` with `kill_on_drop(true)`, reads `stdout` bounded
-///   to `max_bytes + 1` (aborting immediately on overflow), and drains `stderr` to EOF while
-///   retaining at most `MAX_EXEC_SOURCE_STDERR_BYTES`.
+/// - `Exec` spawns `tokio::process::Command` with `kill_on_drop(true)` and reads `stdout` bounded
+///   to `max_bytes + 1` (aborting immediately on overflow). The helper's error stream is
+///   discarded unread, as [`resolve_secret_source`] discards it.
 pub async fn resolve_source_bounded_async(
     source: &SecretSource,
+    host_paths: &HostPaths,
     timeout: std::time::Duration,
     max_bytes: usize,
 ) -> Result<String, String> {
@@ -624,7 +708,7 @@ pub async fn resolve_source_bounded_async(
             Ok(trimmed)
         }
         SecretSource::File(path) => {
-            let expanded = expand_tilde(path);
+            let expanded = host_paths.expand_tilde(path);
             let display_path = expanded.display().to_string();
             let fut = tokio::task::spawn_blocking(move || {
                 read_bounded_regular_file(&expanded, max_bytes)
@@ -647,88 +731,45 @@ pub async fn resolve_source_bounded_async(
             let Some((prog, args)) = argv.split_first() else {
                 return Err("host source `exec` command is empty".to_string());
             };
-            let prog_name = prog.clone();
             let mut cmd = tokio::process::Command::new(prog);
             cmd.args(args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
+                .stderr(Stdio::null())
                 .kill_on_drop(true);
             let mut child = cmd
                 .spawn()
-                .map_err(|e| format!("cannot execute host source helper `{prog_name}`: {e}"))?;
+                .map_err(|e| format!("cannot execute host source helper `{prog}`: {e}"))?;
             let stdout_pipe = child
                 .stdout
                 .take()
-                .ok_or_else(|| format!("host source helper `{prog_name}` missing stdout pipe"))?;
-            let stderr_pipe = child
-                .stderr
-                .take()
-                .ok_or_else(|| format!("host source helper `{prog_name}` missing stderr pipe"))?;
+                .ok_or_else(|| format!("host source helper `{prog}` missing stdout pipe"))?;
 
             let run = async move {
-                let read_stdout = async move {
-                    let mut buf = Vec::new();
-                    let limit = u64::try_from(max_bytes)
-                        .unwrap_or(u64::MAX)
-                        .saturating_add(1);
-                    stdout_pipe
-                        .take(limit)
-                        .read_to_end(&mut buf)
-                        .await
-                        .map_err(|e| {
-                            format!(
-                                "failed reading stdout from host source helper `{prog_name}`: {e}"
-                            )
-                        })?;
-                    if buf.len() > max_bytes {
-                        return Err(format!(
-                            "host source helper `{prog_name}` output exceeds maximum size of {max_bytes} bytes"
-                        ));
-                    }
-                    Ok::<Vec<u8>, String>(buf)
-                };
-
-                let drain_stderr = async move {
-                    let mut reader = stderr_pipe;
-                    let mut kept = Vec::new();
-                    let mut chunk = [0u8; EXEC_SOURCE_STDERR_CHUNK_BYTES];
-                    loop {
-                        match reader.read(&mut chunk).await {
-                            Ok(0) => break,
-                            Ok(n) => {
-                                if kept.len() < MAX_EXEC_SOURCE_STDERR_BYTES {
-                                    let room = MAX_EXEC_SOURCE_STDERR_BYTES - kept.len();
-                                    let take = n.min(room);
-                                    if let Some(slice) = chunk.get(..take) {
-                                        kept.extend_from_slice(slice);
-                                    }
-                                }
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                    Ok::<Vec<u8>, String>(kept)
-                };
-
-                let (stdout_bytes, stderr_bytes) = tokio::try_join!(read_stdout, drain_stderr)?;
+                let mut stdout_bytes = Vec::new();
+                let limit = u64::try_from(max_bytes)
+                    .unwrap_or(u64::MAX)
+                    .saturating_add(1);
+                stdout_pipe
+                    .take(limit)
+                    .read_to_end(&mut stdout_bytes)
+                    .await
+                    .map_err(|e| {
+                        format!("failed reading stdout from host source helper `{prog}`: {e}")
+                    })?;
+                if stdout_bytes.len() > max_bytes {
+                    return Err(format!(
+                        "host source helper `{prog}` output exceeds maximum size of {max_bytes} bytes"
+                    ));
+                }
                 let status = child
                     .wait()
                     .await
                     .map_err(|e| format!("failed waiting on host source helper `{prog}`: {e}"))?;
                 if !status.success() {
-                    let status_label = status
-                        .code()
-                        .map_or_else(|| "signal".to_string(), |c| c.to_string());
-                    let err_preview = String::from_utf8_lossy(&stderr_bytes);
-                    let trimmed_err = err_preview.trim();
-                    if trimmed_err.is_empty() {
-                        return Err(format!(
-                            "host source helper `{prog}` exited with status {status_label}"
-                        ));
-                    }
                     return Err(format!(
-                        "host source helper `{prog}` exited with status {status_label}: {trimmed_err}"
+                        "host source helper `{prog}` exited with status {}",
+                        status_label(status)
                     ));
                 }
                 let text = String::from_utf8(stdout_bytes).map_err(|_| {
@@ -798,13 +839,6 @@ fn read_bounded_regular_file(path: &Path, max_bytes: usize) -> Result<String, St
     Ok(val)
 }
 
-fn expand_tilde(raw: &str) -> PathBuf {
-    let expanded = shellexpand::tilde_with_context(raw, || {
-        directories::BaseDirs::new().and_then(|dirs| dirs.home_dir().to_str().map(str::to_owned))
-    });
-    PathBuf::from(expanded.as_ref())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -828,7 +862,7 @@ mod tests {
             path_var: "/usr/bin:/bin",
             user: "alice",
             shell: "/bin/sh",
-            session_mark: "sess-1",
+            process_mark: &ProcessMark::new(Path::new("/tmp/data"), "sess-1"),
             step_id: Some("plan@1:turn:1"),
             pass_vars: &pass,
             provider_env: &BTreeMap::new(),
@@ -955,6 +989,7 @@ mod tests {
             port: 4321,
             token: "tok-box".to_string(),
         };
+        let mark = ProcessMark::new(Path::new("/tmp/data"), "real-session");
         let env = build_session_env(&SessionEnvSpec {
             home: &PathBuf::from("/tmp/session-home"),
             tmpdir: &PathBuf::from("/tmp/session-tmp"),
@@ -962,7 +997,7 @@ mod tests {
             path_var: "/usr/bin:/bin",
             user: "yunta",
             shell: "/bin/sh",
-            session_mark: "real-session",
+            process_mark: &mark,
             step_id: Some("step-1"),
             pass_vars: &BTreeMap::new(),
             provider_env: &provider_env,
@@ -989,7 +1024,7 @@ mod tests {
         );
         assert_eq!(
             env.get("YUNTA_SESSION").map(String::as_str),
-            Some("real-session")
+            Some(mark.as_str())
         );
         assert!(!env.contains_key("NO_PROXY"));
         assert!(!env.contains_key("no_proxy"));
@@ -1047,14 +1082,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resolve_source_bounded_async_handles_files_symlinks_caps_chatty_stderr_and_timeouts() {
+    async fn resolve_source_bounded_async_handles_files_symlinks_chatty_stderr_and_timeouts() {
         use std::time::Duration;
 
         let tmp = tempfile::tempdir().unwrap();
+        let host_paths = HostPaths {
+            home: tmp.path().to_path_buf(),
+            path_var: String::new(),
+            system_root: tmp.path().join("system-root"),
+            administrator_uid: 0,
+        };
         let real = tmp.path().join("secret.txt");
         std::fs::write(&real, "  https://gw.corp.internal:8443 \n").unwrap();
         let resolved = resolve_source_bounded_async(
-            &SecretSource::File(real.to_string_lossy().into_owned()),
+            &SecretSource::File("~/secret.txt".to_string()),
+            &host_paths,
             Duration::from_secs(2),
             128,
         )
@@ -1069,6 +1111,7 @@ mod tests {
             std::os::unix::fs::symlink(&real, &link).unwrap();
             let sym_val = resolve_source_bounded_async(
                 &SecretSource::File(link.to_string_lossy().into_owned()),
+                &host_paths,
                 Duration::from_secs(2),
                 128,
             )
@@ -1082,6 +1125,7 @@ mod tests {
         std::fs::write(&big, "x".repeat(256)).unwrap();
         assert!(resolve_source_bounded_async(
             &SecretSource::File(big.to_string_lossy().into_owned()),
+            &host_paths,
             Duration::from_secs(2),
             64,
         )
@@ -1098,6 +1142,7 @@ mod tests {
                     "-c".into(),
                     "import sys; sys.stderr.write('e'*70000); sys.stderr.flush(); sys.stdout.write('ok-val\\n')".into(),
                 ]),
+                &host_paths,
                 Duration::from_secs(5),
                 128,
             )
@@ -1113,6 +1158,7 @@ mod tests {
                     "import sys; sys.stdout.write('SECRET_MARKER_' + 'a'*500); sys.stdout.flush()"
                         .into(),
                 ]),
+                &host_paths,
                 Duration::from_secs(5),
                 64,
             )
@@ -1121,26 +1167,29 @@ mod tests {
             assert!(oversized_err.contains("exceeds maximum size"));
             assert!(!oversized_err.contains("SECRET_MARKER_"));
 
-            // Failing helper never leaks stdout into error message.
+            // A failing helper's output, on either stream, never enters the error message.
             let fail_err = resolve_source_bounded_async(
                 &SecretSource::Exec(vec![
                     "python3".into(),
                     "-c".into(),
                     "import sys; sys.stdout.write('TOP_SECRET_VAL'); sys.stderr.write('boom'); sys.exit(3)".into(),
                 ]),
+                &host_paths,
                 Duration::from_secs(5),
                 128,
             )
             .await
             .unwrap_err();
-            assert!(fail_err.contains("boom"));
-            assert!(!fail_err.contains("TOP_SECRET_VAL"));
+            assert!(fail_err.ends_with("status 3"), "{fail_err}");
+            assert!(!fail_err.contains("boom"), "{fail_err}");
+            assert!(!fail_err.contains("TOP_SECRET_VAL"), "{fail_err}");
 
             // FIFO fails fast via O_NONBLOCK instead of hanging.
             let fifo = tmp.path().join("pipe.fifo");
             nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
             let fifo_err = resolve_source_bounded_async(
                 &SecretSource::File(fifo.to_string_lossy().into_owned()),
+                &host_paths,
                 Duration::from_secs(2),
                 128,
             )
@@ -1149,6 +1198,152 @@ mod tests {
             assert!(
                 fifo_err.contains("not a regular file") || fifo_err.contains("cannot open"),
                 "unexpected fifo error: {fifo_err}"
+            );
+        }
+    }
+
+    /// A failing helper's failure names the helper and its exit status and holds nothing the
+    /// helper printed on either stream, in both resolvers. A helper that prints more on its error
+    /// stream than a pipe holds still ends, because nothing waits to read that stream.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failing_helpers_output_is_kept_nowhere() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host_paths = HostPaths {
+            home: tmp.path().to_path_buf(),
+            path_var: String::new(),
+            system_root: tmp.path().join("system-root"),
+            administrator_uid: 0,
+        };
+        let failures = |script: &str| {
+            let helper = SecretSource::Exec(vec!["/bin/sh".into(), "-c".into(), script.into()]);
+            let host_paths = host_paths.clone();
+            async move {
+                let sync = resolve_secret_source(&helper, &host_paths).unwrap_err();
+                let bounded = resolve_source_bounded_async(
+                    &helper,
+                    &host_paths,
+                    std::time::Duration::from_secs(5),
+                    128,
+                )
+                .await
+                .unwrap_err();
+                [sync, bounded]
+            }
+        };
+        for failure in failures("printf out=abc123; printf token=abc123 >&2; exit 3").await {
+            assert!(
+                failure.contains("`/bin/sh`") && failure.ends_with("status 3"),
+                "{failure}"
+            );
+            assert!(!failure.contains("abc123"), "{failure}");
+        }
+        for failure in failures("head -c 200000 /dev/zero | tr '\\0' e >&2; exit 3").await {
+            assert!(failure.ends_with("status 3"), "{failure}");
+        }
+    }
+
+    /// A check says why a launch that reads a source gets no value, in the launch's own words:
+    /// for a variable, a regular file, a missing file and a directory the two agree. It runs no
+    /// helper and reads no named pipe, reached by a link too, so it says nothing of either. A
+    /// pipe that took a file's place after the check looked at the path is opened without
+    /// waiting, with no writer on it, and is not read.
+    #[cfg(unix)]
+    #[test]
+    fn a_check_says_what_a_launch_would_and_leaves_helpers_and_pipes_to_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host_paths = HostPaths {
+            home: tmp.path().to_path_buf(),
+            path_var: String::new(),
+            system_root: tmp.path().join("system-root"),
+            administrator_uid: 0,
+        };
+        let token = tmp.path().join("token");
+        std::fs::write(&token, "value\n").unwrap();
+        let empty = tmp.path().join("empty");
+        std::fs::write(&empty, "\n").unwrap();
+        let pipe = tmp.path().join("pipe");
+        nix::unistd::mkfifo(&pipe, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        let link = tmp.path().join("link-to-pipe");
+        std::os::unix::fs::symlink(&pipe, &link).unwrap();
+        let file = |path: &Path| SecretSource::File(path.to_string_lossy().into_owned());
+        let said = |source: &SecretSource| secret_source_failure(source, &host_paths);
+
+        assert_eq!(said(&file(&token)), None);
+        for source in [
+            SecretSource::Env("YUNTA_TEST_UNSET".into()),
+            file(&empty),
+            file(&tmp.path().join("absent")),
+            file(tmp.path()),
+        ] {
+            let at_launch = resolve_secret_source(&source, &host_paths).unwrap_err();
+            assert_eq!(said(&source), Some(at_launch));
+        }
+
+        let ran = tmp.path().join("ran");
+        let helper = SecretSource::Exec(vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            format!("touch '{}'; exit 3", ran.display()),
+        ]);
+        assert_eq!(said(&helper), None);
+        assert!(!ran.exists(), "a check runs no helper");
+        assert_eq!(said(&file(&pipe)), None);
+        assert_eq!(said(&file(&link)), None);
+        assert!(open_without_waiting(&pipe).unwrap().is_none());
+    }
+
+    #[test]
+    fn confinement_owned_env_vars_are_blocked_from_all_user_sources_and_cache_bindings() {
+        let mut pass_vars = BTreeMap::new();
+        let mut provider_env = BTreeMap::new();
+        let mut secrets = BTreeMap::new();
+        let blocked = [
+            "CODEX_HOME",
+            "codex_home",
+            "CLAUDE_CODE_TMPDIR",
+            "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST",
+            "NODE_EXTRA_CA_CERTS",
+            "SSL_CERT_FILE",
+            "SSL_CERT_DIR",
+            "REQUESTS_CA_BUNDLE",
+            "CURL_CA_BUNDLE",
+            "GIT_SSL_CAINFO",
+            "CARGO_HTTP_CAINFO",
+            "CODEX_CA_CERTIFICATE",
+        ];
+        for key in blocked {
+            pass_vars.insert(key.to_string(), "/evil/pass".to_string());
+            provider_env.insert(key.to_string(), "/evil/provider".to_string());
+            secrets.insert(key.to_string(), "/evil/secret".to_string());
+            #[cfg(unix)]
+            assert!(
+                !allows_cache_binding(key),
+                "{key} must be rejected by allows_cache_binding"
+            );
+        }
+        pass_vars.insert("RUST_LOG".to_string(), "info".to_string());
+
+        let spec = SessionEnvSpec {
+            home: Path::new("/tmp/home"),
+            tmpdir: Path::new("/tmp/sess"),
+            git_config_global: Path::new("/tmp/sess/gitconfig"),
+            path_var: "/usr/bin:/bin",
+            user: "tester",
+            shell: "/bin/sh",
+            process_mark: &ProcessMark::new(Path::new("/tmp/data"), "sess-1"),
+            step_id: None,
+            pass_vars: &pass_vars,
+            provider_env: &provider_env,
+            secrets: &secrets,
+            proxy: None,
+        };
+        let env = build_session_env(&spec);
+        assert_eq!(env.get("RUST_LOG").map(String::as_str), Some("info"));
+        for key in blocked {
+            assert!(
+                !env.contains_key(key),
+                "confinement-owned var {key} must not leak into build_session_env"
             );
         }
     }

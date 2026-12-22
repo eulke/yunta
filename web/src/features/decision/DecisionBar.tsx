@@ -2,10 +2,23 @@ import { AlertTriangle, CheckCircle2, Lock, Send } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { ErrorBanner } from "../../components/StateNotice";
 import { Button, TonePill } from "../../components/ui";
-import { formatOptionLabel, formatPartLabel, formatPassage } from "../../lib/format";
+import {
+  formatOptionLabel,
+  formatPartLabel,
+  formatPassage,
+  formatRecordedOption,
+} from "../../lib/format";
 import { CONFIRM_ARM_DELAY_MS } from "../../lib/ui-helpers";
 import type { DecisionMenuEntry, DecisionView, QuestionItem } from "../../protocol/generated";
 import { type DecisionPlace, isReviewablePlace } from "./DecisionPlaces";
+
+/** What a confirmation is armed against: the drift the decision shows and the option's entry. */
+function offerOf(decision: DecisionView, option: string): string {
+  return JSON.stringify([
+    decision.config_drift ?? null,
+    decision.menu.find((m) => m.option === option) ?? null,
+  ]);
+}
 
 export function DecisionBar({
   decision,
@@ -24,6 +37,7 @@ export function DecisionBar({
   onJumpToQuestions,
   onJumpToPlace,
   onResolve,
+  onReadAgain,
   onConfirmOpenChange,
   containerRef,
 }: {
@@ -43,6 +57,8 @@ export function DecisionBar({
   onJumpToQuestions: () => void;
   onJumpToPlace: (placeId: string) => void;
   onResolve: (option: string, text: string | null) => void;
+  /** Reads the decision again from the daemon and answers the fresh view, or none when the read fails. */
+  onReadAgain: () => Promise<DecisionView | undefined>;
   onConfirmOpenChange?: (open: boolean) => void;
   containerRef: React.RefObject<HTMLDivElement | null>;
 }) {
@@ -51,6 +67,12 @@ export function DecisionBar({
     runRev: number | undefined;
     notes: number;
   } | null>(null);
+  // The offer the open confirmation was armed against, taken from the first view that offers the
+  // option: a withheld option asked for again opens before the fresh view reaches this bar.
+  const [armedOffer, setArmedOffer] = useState<string | null>(null);
+  // A grant's field belongs to its confirmation, so the proposal never reaches the note draft the
+  // other options start from.
+  const [grantAmount, setGrantAmount] = useState("");
   const [armed, setArmed] = useState(false);
   const [ackUnopened, setAckUnopened] = useState(false);
   const confirmPanelRef = useRef<HTMLDivElement>(null);
@@ -68,12 +90,37 @@ export function DecisionBar({
   const selectedEntry: DecisionMenuEntry | undefined = decision.menu.find(
     (m) => m.option === selectedOption,
   );
+  const offer = selectedOption === null ? null : offerOf(decision, selectedOption);
+  if (offer !== null && armedOffer === null && selectedEntry?.offered) {
+    setArmedOffer(offer);
+  }
+  // A read that changes the drift or the option's entry closes the confirmation, so the person
+  // chooses again from what the page now shows.
+  if (offer !== null && armedOffer !== null && offer !== armedOffer) {
+    setSelectedOption(null);
+    setOpenedAt(null);
+  }
   const confirmOpen = Boolean(decision.open && selectedEntry);
 
-  const openConfirmFor = (option: string) => {
+  const openConfirmFor = (entry: DecisionMenuEntry) => {
     setOpenedAt({ runRev: runRevision, notes: noteCount });
-    setSelectedOption(option);
+    setSelectedOption(entry.option);
+    setArmedOffer(null);
+    setGrantAmount(entry.grant?.amount ?? "");
     onConfirmOpenChange?.(true);
+  };
+
+  // What withholds an option can change while the decision waits (a person edits the
+  // configuration `rebind` applies), so asking for one reads the decision once and opens the
+  // confirmation when the fresh view offers it.
+  const askWithheld = (option: string) => {
+    const asked = decision.id;
+    void onReadAgain().then((fresh) => {
+      const entry = fresh?.menu.find((m) => m.option === option);
+      if (fresh?.id === asked && fresh.open && entry?.offered) {
+        openConfirmFor(entry);
+      }
+    });
   };
 
   const closeConfirm = () => {
@@ -136,7 +183,8 @@ export function DecisionBar({
             <span>
               {decision.resolved_option ? (
                 <>
-                  Resolved with <strong className="font-mono">{decision.resolved_option}</strong>
+                  Resolved with{" "}
+                  <strong>{formatRecordedOption(decision.menu, decision.resolved_option)}</strong>
                 </>
               ) : (
                 "Closed without a decision"
@@ -166,9 +214,8 @@ export function DecisionBar({
 
   const isAdjustLike = Boolean(selectedEntry?.to_node);
   const granting = decision.kind === "cap" && selectedOption === "grant";
-  const invalidAmount =
-    granting &&
-    (!/^[1-9][0-9]*$/.test(answerText.trim()) || !Number.isSafeInteger(Number(answerText)));
+  const fieldText = granting ? grantAmount : answerText;
+  const signedText = fieldText.trim().length > 0 ? fieldText.trim() : null;
   const unroutedNotes = (selectedEntry?.note_routing ?? []).filter(
     (r) => r.target_kind === "no_session",
   );
@@ -186,8 +233,8 @@ export function DecisionBar({
         selectedEntry ? "bg-surface-raised" : "bg-surface-base px-4 py-3 md:px-6"
       }`}
     >
-      {resolveError ? (
-        <div className={selectedEntry ? "px-4 pt-3 md:px-6" : "mb-3"}>
+      {resolveError && !selectedEntry ? (
+        <div className="mb-3">
           <ErrorBanner error={resolveError} />
         </div>
       ) : null}
@@ -248,7 +295,7 @@ export function DecisionBar({
             <div className="flex flex-wrap items-center gap-2">
               {offeredEntries.map((entry, idx) => {
                 const isPrimary = entry.option === primaryOption;
-                const displayLabel = formatOptionLabel(entry.option);
+                const displayLabel = formatOptionLabel(entry);
                 const consequenceBits: string[] = [];
                 if (entry.to_node) {
                   consequenceBits.push(`→ ${entry.to_node}`);
@@ -266,11 +313,14 @@ export function DecisionBar({
                     key={entry.option}
                     variant={isPrimary ? "primary" : "secondary"}
                     disabled={!canResolve || runRevision === undefined}
-                    onClick={() => openConfirmFor(entry.option)}
+                    onClick={() => openConfirmFor(entry)}
                     className="h-auto py-1.5"
                   >
                     <span className="font-mono text-caption opacity-75">{idx + 1}</span>
-                    <span>{displayLabel}…</span>
+                    <span>
+                      <span>{displayLabel}</span>
+                      <span aria-hidden="true">…</span>
+                    </span>
                     {entry.recommended ? (
                       <span className="rounded-full bg-surface-base/20 px-1.5 py-0.5 text-caption">
                         recommended
@@ -290,7 +340,15 @@ export function DecisionBar({
               <div className="flex flex-wrap items-center gap-2 text-caption text-ink-muted">
                 {withheldEntries.map((entry) => (
                   <span key={entry.option}>
-                    <span className="font-mono">{entry.option}</span> unavailable
+                    <button
+                      type="button"
+                      disabled={!canResolve || runRevision === undefined}
+                      onClick={() => askWithheld(entry.option)}
+                      className="underline decoration-dotted underline-offset-2 hover:text-ink-primary disabled:no-underline cursor-pointer disabled:cursor-default"
+                    >
+                      {formatOptionLabel(entry)}
+                    </button>{" "}
+                    unavailable
                     {entry.not_offered_reason ? `: ${entry.not_offered_reason}` : ""}
                   </span>
                 ))}
@@ -302,7 +360,7 @@ export function DecisionBar({
         <section
           ref={confirmPanelRef}
           tabIndex={-1}
-          aria-label={`Confirm decision ${selectedEntry.option}`}
+          aria-label={`Confirm decision: ${formatOptionLabel(selectedEntry)}`}
           onKeyDown={(e) => {
             if (e.key === "Escape") {
               e.stopPropagation();
@@ -311,17 +369,14 @@ export function DecisionBar({
               e.preventDefault();
               const canSign =
                 armed &&
+                selectedEntry.offered &&
                 runRevision !== undefined &&
                 !resolving &&
                 !staleConfirm &&
-                !invalidAmount &&
                 !blockedByQuestions &&
                 (!needsUnopenedAck || ackUnopened);
               if (canSign) {
-                onResolve(
-                  selectedEntry.option,
-                  answerText.trim().length > 0 ? answerText.trim() : null,
-                );
+                onResolve(selectedEntry.option, signedText);
               }
             }
           }}
@@ -330,7 +385,7 @@ export function DecisionBar({
           <div className="flex flex-wrap items-start justify-between gap-2">
             <div>
               <h2 className="text-title3 text-ink-primary">
-                Confirm: {formatOptionLabel(selectedEntry.option)}
+                Confirm: {formatOptionLabel(selectedEntry)}
               </h2>
               <p className="text-caption text-ink-muted">
                 {otherDecisions > 0
@@ -467,14 +522,14 @@ export function DecisionBar({
             </div>
           ) : null}
 
-          {/* Optional note/answer textarea (always starts empty, never copies carried notes into text) */}
+          {/* The note, guidance or grant amount: it never copies carried notes, and a grant's starts with the proposal. */}
           <div>
             <label
               htmlFor="decision-answer-text"
               className="block text-caption font-medium text-ink-primary"
             >
               {granting
-                ? "Amount to add to the run (positive whole number)"
+                ? formatOptionLabel(selectedEntry)
                 : isAdjustLike
                   ? "Additional guidance for the next round (optional)"
                   : "Decision note (optional)"}
@@ -482,17 +537,22 @@ export function DecisionBar({
             <textarea
               id="decision-answer-text"
               rows={2}
-              value={answerText}
-              onChange={(e) => onAnswerTextChange(e.target.value)}
+              value={fieldText}
+              onChange={(e) => (granting ? setGrantAmount : onAnswerTextChange)(e.target.value)}
               placeholder={
                 granting
-                  ? "Enter the amount to add"
+                  ? (selectedEntry.grant?.amount ?? "")
                   : isAdjustLike
                     ? "Carried notes above are sent automatically; add overall guidance here if needed…"
                     : "Optional summary recorded with your decision…"
               }
               className="mt-1 w-full rounded-sm border border-border-default bg-surface-base px-2.5 py-1.5 text-body text-ink-primary placeholder:text-ink-muted focus:border-border-focus focus:outline-none"
             />
+            {resolveError ? (
+              <div className="mt-2">
+                <ErrorBanner error={resolveError} />
+              </div>
+            ) : null}
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -512,22 +572,17 @@ export function DecisionBar({
                 size="sm"
                 disabled={
                   !armed ||
+                  !selectedEntry.offered ||
                   runRevision === undefined ||
                   resolving ||
                   staleConfirm ||
-                  invalidAmount ||
                   blockedByQuestions ||
                   (needsUnopenedAck && !ackUnopened)
                 }
-                onClick={() =>
-                  onResolve(
-                    selectedEntry.option,
-                    answerText.trim().length > 0 ? answerText.trim() : null,
-                  )
-                }
+                onClick={() => onResolve(selectedEntry.option, signedText)}
               >
                 <Send className="h-3.5 w-3.5" />
-                {resolving ? "Signing…" : `Sign ${formatOptionLabel(selectedEntry.option)}`}
+                {resolving ? "Signing…" : `Sign ${formatOptionLabel(selectedEntry)}`}
               </Button>
             </div>
           </div>

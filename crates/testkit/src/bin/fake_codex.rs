@@ -232,7 +232,11 @@ fn main() -> ExitCode {
                     );
                 }
 
-                let actions = script.turns.get(turn_idx).cloned().unwrap_or_default();
+                let actions = yunta_testkit::script::with_personal_report(
+                    script.turns.get(turn_idx).cloned().unwrap_or_default(),
+                    yunta_testkit::personal::PersonalCli::Codex,
+                    &args,
+                );
                 turn_idx += 1;
 
                 let mut interrupted = false;
@@ -265,6 +269,12 @@ fn main() -> ExitCode {
                         TurnAction::HangSilent => {
                             for _ in lines.by_ref() {}
                             return ExitCode::SUCCESS;
+                        }
+                        TurnAction::WaitForRelease { fifo } => {
+                            if let Err(err) = yunta_testkit::script::wait_for_release(&fifo) {
+                                eprintln!("fake-codex: {err}");
+                                return ExitCode::from(7);
+                            }
                         }
                         TurnAction::Notice { message } => {
                             emit(
@@ -578,6 +588,8 @@ fn main() -> ExitCode {
                                 }),
                             );
                         }
+                        // Answered as voice before the turn runs, by `with_personal_report`.
+                        TurnAction::ReportPersonalContent => {}
                         TurnAction::PrintEnv => {
                             let mut pairs: Vec<String> =
                                 std::env::vars().map(|(k, v)| format!("{k}={v}")).collect();

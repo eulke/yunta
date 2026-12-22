@@ -8,7 +8,7 @@ use globset::GlobBuilder;
 use regex::Regex;
 use serde_json::Value;
 use yunta_contract::rules::{refusal, RuleId, ToolRefusal};
-use yunta_domain::config::Config;
+use yunta_domain::config::{Config, RunConfig};
 use yunta_domain::document::{RecommendationDocument, SpecDocument, TaskCriterion, TasksDocument};
 use yunta_domain::id::{GateId, OptionId, TaskId};
 
@@ -206,7 +206,7 @@ pub(crate) fn validate_tasks_static(
                 ));
             }
             if is_hard_protected_path(norm)
-                || path_matches_pattern_list(norm, &config.permissions.org_paths_deny)
+                || path_matches_pattern_list(norm, &config.run.permissions.org_paths_deny)
             {
                 return Err(refusal(
                     RuleId::ScopeAllowed,
@@ -216,7 +216,7 @@ pub(crate) fn validate_tasks_static(
                     )),
                 ));
             }
-            if path_matches_pattern_list(norm, &config.permissions.paths_deny) {
+            if path_matches_pattern_list(norm, &config.run.permissions.paths_deny) {
                 if !allows_protected_proposal.is_empty()
                     && path_matches_pattern_list(norm, allows_protected_proposal)
                 {
@@ -230,7 +230,7 @@ pub(crate) fn validate_tasks_static(
                         )),
                     ));
                 }
-            } else if path_matches_pattern_list(norm, &config.judges) {
+            } else if path_matches_pattern_list(norm, &config.run.judges) {
                 touched_judges.push(norm.to_string());
             }
         }
@@ -275,7 +275,7 @@ pub(crate) fn validate_tasks_static(
 pub(crate) fn validate_adoption_level_0_tasks(
     adoption_level: yunta_domain::ingestion::AdoptionLevel,
     doc: &TasksDocument,
-    config: &Config,
+    config: &RunConfig,
 ) -> Result<(), ToolRefusal> {
     if adoption_level != yunta_domain::ingestion::AdoptionLevel::ReproOnly {
         return Ok(());
@@ -382,7 +382,7 @@ impl ProofFiles {
 pub(crate) fn validate_adoption_level_0_spec(
     adoption_level: yunta_domain::ingestion::AdoptionLevel,
     spec: &SpecDocument,
-    config: &Config,
+    config: &RunConfig,
 ) -> Result<(), ToolRefusal> {
     if adoption_level != yunta_domain::ingestion::AdoptionLevel::ReproOnly {
         return Ok(());
@@ -543,7 +543,7 @@ pub fn validate_spec_against_plan(
 pub(crate) fn validate_spec_for_run(
     mut spec: SpecDocument,
     plan: &TasksDocument,
-    config: &Config,
+    config: &RunConfig,
     approved: &BTreeSet<String>,
 ) -> Result<SpecDocument, ToolRefusal> {
     validate_spec_against_plan(&spec, plan)?;
@@ -973,10 +973,10 @@ mod tests {
         spec.tasks.values_mut().next().unwrap().files[0].path = "./tests//./parse.rs".into();
         let mut cfg = Config::default();
         let file = "tests/parse.rs".to_string();
-        cfg.judges.push(file.clone());
+        cfg.run.judges.push(file.clone());
         let approved = BTreeSet::from([file.clone()]);
         let validate = |plan: &TasksDocument, cfg: &Config, grants: &BTreeSet<String>| {
-            validate_spec_for_run(spec.clone(), plan, cfg, grants)
+            validate_spec_for_run(spec.clone(), plan, &cfg.run, grants)
                 .map(|_| ())
                 .map_err(|e| e.rule)
         };
@@ -990,15 +990,15 @@ mod tests {
             validate(&plan, &cfg, &approved),
             Err(RuleId::ProtectedPaths)
         );
-        cfg.judges.clear();
-        cfg.permissions.paths_deny.push("tests/*.rs".into());
+        cfg.run.judges.clear();
+        cfg.run.permissions.paths_deny.push("tests/*.rs".into());
         assert_eq!(
             validate(&plan, &cfg, &approved),
             Err(RuleId::ProtectedPaths)
         );
         plan.tasks[0].scope = vec![file];
         assert_eq!(validate(&plan, &cfg, &approved), Ok(()));
-        cfg.permissions.org_paths_deny.push("tests/**".into());
+        cfg.run.permissions.org_paths_deny.push("tests/**".into());
         assert_eq!(
             validate(&plan, &cfg, &approved),
             Err(RuleId::ProtectedPaths)
@@ -1131,13 +1131,13 @@ mod tests {
         ));
 
         let mut cfg = Config::default();
-        cfg.workspace.test_paths = allowed;
+        cfg.run.workspace.test_paths = allowed;
         let mut bad_plan = TasksDocument::example();
         bad_plan.tasks[0].scope = vec!["src/**".to_string()];
         let err = validate_adoption_level_0_tasks(
             yunta_domain::ingestion::AdoptionLevel::ReproOnly,
             &bad_plan,
-            &cfg,
+            &cfg.run,
         )
         .unwrap_err();
         assert_eq!(err.rule, RuleId::ScopeAllowed);
@@ -1161,7 +1161,7 @@ mod tests {
         let spec_err = validate_adoption_level_0_spec(
             yunta_domain::ingestion::AdoptionLevel::ReproOnly,
             &bad_spec,
-            &cfg,
+            &cfg.run,
         )
         .unwrap_err();
         assert_eq!(spec_err.rule, RuleId::ScopeAllowed);

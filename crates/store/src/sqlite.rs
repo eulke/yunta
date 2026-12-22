@@ -4494,17 +4494,14 @@ fn apply_event_to_projections(tx: &Connection, event: &Event) -> Result<(), Stor
         EventBody::RunCreated {
             project,
             workflow,
-            workflow_digest,
-            config,
             spend_project,
             ..
         } => {
-            let confined = i64::from(u8::from(!config.sandbox_external));
             tx.prepare_cached(
-                "INSERT INTO runs (run_id, project_id, workflow, status, outcome, last_seq, created_at_ms, updated_at_ms, confined)
-                 VALUES (?1, ?2, ?3, 'running', NULL, ?4, ?5, ?5, ?6)",
+                "INSERT INTO runs (run_id, project_id, workflow, status, outcome, last_seq, created_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, ?3, 'running', NULL, ?4, ?5, ?5)",
             )?
-            .execute(params![run_id, project.as_str(), workflow.as_str(), seq, at_ms, confined])?;
+            .execute(params![run_id, project.as_str(), workflow.as_str(), seq, at_ms])?;
             let starter_project = spend_project
                 .as_deref()
                 .map(str::trim)
@@ -4517,7 +4514,9 @@ fn apply_event_to_projections(tx: &Connection, event: &Event) -> Result<(), Stor
                 starter_project,
                 at_ms,
             )?;
-            insert_run_object_ref(tx, run_id, workflow_digest)?;
+            for digest in event_digests(&event.body) {
+                insert_run_object_ref(tx, run_id, digest)?;
+            }
         }
         EventBody::RunStopped { .. } => {
             tx.prepare_cached(
@@ -4753,6 +4752,15 @@ fn apply_event_to_projections(tx: &Connection, event: &Event) -> Result<(), Stor
             )?
             .execute(params![run_id, wt, cr, seq, at_ms])?;
         }
+        // A run is confined while every session it opens runs in the OS sandbox.
+        EventBody::SessionOpened { launch, .. }
+            if launch.sandbox == yunta_domain::launch::SandboxBackend::External =>
+        {
+            tx.prepare_cached(
+                "UPDATE runs SET confined = 0, last_seq = ?2, updated_at_ms = ?3 WHERE run_id = ?1",
+            )?
+            .execute(params![run_id, seq, at_ms])?;
+        }
         other => {
             tx.prepare_cached(
                 "UPDATE runs SET last_seq = ?2, updated_at_ms = ?3 WHERE run_id = ?1",
@@ -4779,8 +4787,15 @@ pub(crate) fn event_digests(body: &EventBody) -> Vec<&Digest> {
     let mut out = Vec::new();
     match body {
         EventBody::RunCreated {
-            workflow_digest, ..
-        } => out.push(workflow_digest),
+            workflow_digest,
+            project_config_blob,
+            ..
+        } => {
+            out.push(workflow_digest);
+            if let Some(d) = project_config_blob {
+                out.push(d);
+            }
+        }
         EventBody::CallEntered {
             workflow_digest,
             input_documents,
@@ -4878,6 +4893,7 @@ pub(crate) fn event_digests(body: &EventBody) -> Vec<&Digest> {
         | EventBody::RunResumed { .. }
         | EventBody::RunClosed
         | EventBody::GrantRecorded { .. }
+        | EventBody::RunnerRebound { .. }
         | EventBody::NodeFinished { .. }
         | EventBody::NodeRouted { .. }
         | EventBody::SessionOpened { .. }
@@ -4959,7 +4975,6 @@ fn claim_relay_key(tx: &Connection, key: Option<&str>, at: Timestamp) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use yunta_domain::config::Config;
     use yunta_domain::document::DocumentKind;
     use yunta_domain::event::{DecisionOption, DecisionResolutionHow};
     use yunta_domain::id::{OptionId, OutputName};
@@ -4992,7 +5007,7 @@ mod tests {
                     project: ProjectId::example(),
                     workflow: WorkflowName::example(),
                     workflow_digest: wf_digest.clone(),
-                    config: Box::new(Config::default()),
+                    config: Box::default(),
                     base_sha: "abc".to_string(),
                     inputs: BTreeMap::new(),
                     given_gates: BTreeMap::new(),
@@ -5004,6 +5019,8 @@ mod tests {
                     merge_repair_item_id: None,
                     workflow_pack: None,
                     workflow_pack_digest: None,
+                    project_config_blob: None,
+                    remote_caller: false,
                 },
             },
             Event {
@@ -5164,7 +5181,7 @@ mod tests {
                 project: ProjectId::example(),
                 workflow: WorkflowName::example(),
                 workflow_digest: Digest::of_bytes(b"wf"),
-                config: Box::new(Config::default()),
+                config: Box::default(),
                 base_sha: "abc123".to_string(),
                 inputs: BTreeMap::new(),
                 given_gates: BTreeMap::new(),
@@ -5176,6 +5193,8 @@ mod tests {
                 merge_repair_item_id: None,
                 workflow_pack: None,
                 workflow_pack_digest: None,
+                project_config_blob: None,
+                remote_caller: false,
             },
         };
 
@@ -5292,7 +5311,7 @@ mod tests {
                     project: ProjectId::example(),
                     workflow: WorkflowName::example(),
                     workflow_digest: Digest::of_bytes(b"wf"),
-                    config: Box::new(Config::default()),
+                    config: Box::default(),
                     base_sha: "abc".to_string(),
                     inputs: BTreeMap::new(),
                     given_gates: BTreeMap::new(),
@@ -5304,6 +5323,8 @@ mod tests {
                     merge_repair_item_id: None,
                     workflow_pack: None,
                     workflow_pack_digest: None,
+                    project_config_blob: None,
+                    remote_caller: false,
                 },
             })
             .unwrap();
@@ -5359,7 +5380,7 @@ mod tests {
                     project: ProjectId::example(),
                     workflow: WorkflowName::parse("fragua").unwrap(),
                     workflow_digest: Digest::of_bytes(b"wf"),
-                    config: Box::new(Config::default()),
+                    config: Box::default(),
                     base_sha: "abc".to_string(),
                     inputs: BTreeMap::new(),
                     given_gates: BTreeMap::new(),
@@ -5371,6 +5392,8 @@ mod tests {
                     merge_repair_item_id: None,
                     workflow_pack: None,
                     workflow_pack_digest: None,
+                    project_config_blob: None,
+                    remote_caller: false,
                 },
             })
             .unwrap();
@@ -5469,7 +5492,7 @@ mod tests {
                     project: ProjectId::example(),
                     workflow: WorkflowName::parse("fragua").unwrap(),
                     workflow_digest: Digest::of_bytes(b"wf"),
-                    config: Box::new(Config::default()),
+                    config: Box::default(),
                     base_sha: "abc".to_string(),
                     inputs: BTreeMap::new(),
                     given_gates: BTreeMap::new(),
@@ -5481,6 +5504,8 @@ mod tests {
                     merge_repair_item_id: None,
                     workflow_pack: None,
                     workflow_pack_digest: None,
+                    project_config_blob: None,
+                    remote_caller: false,
                 },
             })
             .unwrap();
@@ -5498,7 +5523,7 @@ mod tests {
                     project: ProjectId::example(),
                     workflow: WorkflowName::parse("fragua").unwrap(),
                     workflow_digest: Digest::of_bytes(b"wf"),
-                    config: Box::new(Config::default()),
+                    config: Box::default(),
                     base_sha: "def".to_string(),
                     inputs: BTreeMap::new(),
                     given_gates: BTreeMap::new(),
@@ -5510,6 +5535,8 @@ mod tests {
                     merge_repair_item_id: None,
                     workflow_pack: None,
                     workflow_pack_digest: None,
+                    project_config_blob: None,
+                    remote_caller: false,
                 },
             })
             .unwrap();
@@ -5610,5 +5637,132 @@ mod tests {
                 & 0o777;
             assert_eq!(mode, 0o600, "SqliteStore::backup must enforce mode 0600");
         }
+    }
+
+    /// A store written when a run's snapshot keyed grants by cap name (projection version 1)
+    /// rebuilds its snapshots when it opens, so a run loads from its snapshot again instead of
+    /// replaying its whole log on every read.
+    #[test]
+    fn a_store_whose_snapshots_keyed_grants_by_cap_rebuilds_them_when_it_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("grants.db");
+        let run = RunId::from_parts(1_760_000_000_001, 9);
+        {
+            let store = SqliteStore::open(&db_path).unwrap();
+            let at = Timestamp::from_millis(1_760_000_000_000);
+            for (seq, body) in [
+                EventBody::RunCreated {
+                    project: ProjectId::example(),
+                    workflow: WorkflowName::parse("fragua").unwrap(),
+                    workflow_digest: Digest::of_bytes(b"wf"),
+                    config: Box::default(),
+                    base_sha: "abc".to_string(),
+                    inputs: BTreeMap::new(),
+                    given_gates: BTreeMap::new(),
+                    work_item_fingerprint: None,
+                    effective_level: None,
+                    spend_project: None,
+                    ask_always: false,
+                    runner_overrides: BTreeMap::new(),
+                    merge_repair_item_id: None,
+                    workflow_pack: None,
+                    workflow_pack_digest: None,
+                    project_config_blob: None,
+                    remote_caller: false,
+                },
+                EventBody::GrantRecorded {
+                    cap: yunta_domain::event::CapKind::SessionTokens,
+                    amount: 5,
+                    node: None,
+                },
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                store
+                    .append(&Event {
+                        run: run.clone(),
+                        seq: Seq::new(u64::try_from(seq).unwrap() + 1).unwrap(),
+                        at,
+                        actor: Actor::engine(),
+                        body,
+                    })
+                    .unwrap();
+            }
+            let state = store
+                .events_for_run(&run)
+                .unwrap()
+                .iter()
+                .fold(RunState::default(), fold);
+            let mut old = serde_json::to_value(&state).unwrap();
+            old["grants"] = serde_json::json!({ "session_tokens": 5 });
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute(
+                "INSERT INTO run_snapshots (run_id, seq, state_json, snapshot_version)
+                 VALUES (?1, 2, ?2, 1)
+                 ON CONFLICT(run_id) DO UPDATE SET
+                   seq = excluded.seq,
+                   state_json = excluded.state_json,
+                   snapshot_version = excluded.snapshot_version",
+                params![run.as_str(), old.to_string()],
+            )
+            .unwrap();
+            write_projection_version(&conn, 1).unwrap();
+        }
+
+        let reopened = SqliteStore::open(&db_path).unwrap();
+        let loaded = reopened
+            .load_run_snapshot(&run)
+            .unwrap()
+            .expect("the snapshot is rebuilt when the store opens");
+        assert_eq!(
+            loaded.granted(yunta_domain::event::CapKind::SessionTokens, None),
+            5
+        );
+    }
+
+    #[test]
+    fn project_config_blob_stays_referenced_so_launches_can_read_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("cfg-events.db");
+        let store = SqliteStore::open(&db_path).unwrap();
+        let at = Timestamp::from_millis(1_760_000_000_000);
+        let run = RunId::from_parts(1_760_000_000_001, 7);
+        let wf_digest = Digest::of_bytes(b"wf-body");
+        let proj_digest = Digest::of_bytes(b"version: 1\n");
+
+        store
+            .append(&Event {
+                run: run.clone(),
+                seq: Seq::FIRST,
+                at,
+                actor: Actor::person("alice", yunta_domain::event::Surface::Cli),
+                body: EventBody::RunCreated {
+                    project: ProjectId::example(),
+                    workflow: WorkflowName::parse("demo").unwrap(),
+                    workflow_digest: wf_digest.clone(),
+                    config: Box::default(),
+                    base_sha: "abc".to_string(),
+                    inputs: BTreeMap::new(),
+                    given_gates: BTreeMap::new(),
+                    work_item_fingerprint: None,
+                    effective_level: None,
+                    spend_project: None,
+                    ask_always: false,
+                    runner_overrides: BTreeMap::new(),
+                    merge_repair_item_id: None,
+                    workflow_pack: None,
+                    workflow_pack_digest: None,
+                    project_config_blob: Some(proj_digest.clone()),
+                    remote_caller: false,
+                },
+            })
+            .unwrap();
+        let refs = store.referenced_objects().unwrap();
+        assert!(refs.contains(&wf_digest));
+        assert!(
+            refs.contains(&proj_digest),
+            "project_config_blob must be tracked in object_refs: every launch of the run resolves its host config from it"
+        );
     }
 }

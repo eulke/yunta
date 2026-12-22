@@ -1,4 +1,10 @@
 //! `RunDetail` (`DAG`, `Voice`, `Receipt`, `Events`) and fullscreen `LiveSession` views.
+//!
+//! Both screens carry the run's message line under the run header when there is something to
+//! say about that run: a decision resolved from Plan Review lands here, and so do `g`, `u`, the
+//! lifecycle keys and a refusal that arrives after the person left Plan Review, so what they did
+//! (or the engine's refusal) reads where the person is. The line paints only a message about the
+//! run on display; a notice about no run keeps its place in the cockpit header.
 
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::text::{Line, Span};
@@ -9,9 +15,51 @@ use yunta_protocol::views::RunView;
 use yunta_render::views::{node_status_tone, run_status_label, run_status_tone};
 
 use crate::geometry::{hard_wrap_tokens, pad_to_width, truncate_to_width};
-use crate::state::{RunDetailTab, TuiApp};
+use crate::state::{RunDetailTab, RunWords, TuiApp};
 use crate::theme::TuiTheme;
-use crate::views::{render_canonical_dag_lines, render_status_bar};
+use crate::views::{error_line, render_canonical_dag_lines, render_status_bar};
+
+/// The fewest rows the message under a run header may take, whatever the screen's height: a
+/// refusal's fix at 60 columns.
+const MIN_MESSAGE_ROWS: usize = 3;
+
+/// The share of the screen's rows the message under a run header may take, so the body keeps
+/// most of them: one row in three.
+const MESSAGE_SHARE_OF_SCREEN: u16 = 3;
+
+/// The message about the run on display, each line wrapped to the width of `area`. A message
+/// longer than its share of the screen ends with a row that says how many rows it leaves out.
+fn message_rows(app: &TuiApp, area: Rect) -> (Vec<String>, Tone) {
+    let on_display = app.run_message.as_ref().filter(|message| {
+        app.active_run
+            .as_ref()
+            .is_some_and(|run| run.id == message.run)
+    });
+    let (lines, tone) = match on_display.map(|message| &message.words) {
+        Some(RunWords::Said(lines)) => (lines.clone(), Tone::Muted),
+        Some(RunWords::Refused(err)) => (vec![error_line(err)], Tone::Danger),
+        None => return (Vec::new(), Tone::Muted),
+    };
+    let mut rows: Vec<String> = lines
+        .iter()
+        .flat_map(|line| hard_wrap_tokens(line, usize::from(area.width)))
+        .collect();
+    let room = usize::from(area.height / MESSAGE_SHARE_OF_SCREEN).max(MIN_MESSAGE_ROWS);
+    if rows.len() > room {
+        let shown = room - 1;
+        let left_out = rows.len() - shown;
+        rows.truncate(shown);
+        rows.push(format!(
+            "… {left_out} more rows (enlarge the terminal to read them)"
+        ));
+    }
+    (rows, tone)
+}
+
+/// The run header's height: title and tabs, then the message rows.
+fn header_height(message: &[String]) -> u16 {
+    2 + u16::try_from(message.len()).unwrap_or(0)
+}
 
 /// Renders the `RunDetail` / `RunMap` screen with DAG, Voice, Receipt, and Events tabs.
 pub(crate) fn render_run_map(
@@ -20,10 +68,11 @@ pub(crate) fn render_run_map(
     app: &mut TuiApp,
     theme: &TuiTheme,
 ) {
+    let message = message_rows(app, area);
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(2),
+            Constraint::Length(header_height(&message.0)),
             Constraint::Min(5),
             Constraint::Length(1),
         ])
@@ -49,7 +98,7 @@ pub(crate) fn render_run_map(
         return;
     };
 
-    render_run_header(frame, header_area, &run, app, theme);
+    render_run_header(frame, header_area, &run, &message, app, theme);
 
     match app.run_detail_tab {
         RunDetailTab::Dag => render_dag_tab(frame, body_area, &run, app, theme),
@@ -74,10 +123,11 @@ pub(crate) fn render_live_session(
     app: &mut TuiApp,
     theme: &TuiTheme,
 ) {
+    let message = message_rows(app, area);
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(2),
+            Constraint::Length(header_height(&message.0)),
             Constraint::Min(5),
             Constraint::Length(1),
         ])
@@ -93,7 +143,7 @@ pub(crate) fn render_live_session(
     };
 
     if let Some(run) = app.active_run.clone() {
-        render_run_header(frame, header_area, &run, app, theme);
+        render_run_header(frame, header_area, &run, &message, app, theme);
     }
     render_voice_pane(frame, body_area, app, theme);
 
@@ -110,13 +160,18 @@ fn render_run_header(
     frame: &mut Frame<'_>,
     area: Rect,
     run: &RunView,
+    message: &(Vec<String>, Tone),
     app: &TuiApp,
     theme: &TuiTheme,
 ) {
     let w = usize::from(area.width);
     let rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Length(1)])
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(0),
+        ])
         .split(area);
 
     let title_str = format!(
@@ -163,6 +218,14 @@ fn render_run_header(
     }
     if let Some(&r1) = rows.get(1) {
         frame.render_widget(Paragraph::new(tab_line).style(theme.canvas()), r1);
+    }
+    let (words, tone) = message;
+    if let Some(&r2) = rows.get(2) {
+        let lines: Vec<Line<'_>> = words
+            .iter()
+            .map(|row| Line::from(Span::styled(row.clone(), theme.tone(*tone))))
+            .collect();
+        frame.render_widget(Paragraph::new(lines).style(theme.canvas()), r2);
     }
 }
 
@@ -477,6 +540,14 @@ fn render_receipt_tab(
                     lines.push(Line::from(Span::styled(
                         truncate_to_width(&row, inner_w, theme.ellipsis()),
                         theme.body(),
+                    )));
+                    lines.push(Line::from(Span::styled(
+                        truncate_to_width(
+                            &format!("    launch: {}", s.launch.summary()),
+                            inner_w,
+                            theme.ellipsis(),
+                        ),
+                        theme.muted(),
                     )));
                 }
             }

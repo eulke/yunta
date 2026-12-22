@@ -1,0 +1,93 @@
+//! The machine a test hands the daemon: a temporary home and the test process's own `PATH`.
+//!
+//! A test builds its [`HostPaths`] here instead of with [`HostPaths::from_process`], which
+//! reads the real home of the account running the tests. [`path_var`] is the one place a test
+//! reads `PATH`; a test that must find its own fake binaries puts their directory in front of the
+//! `path_var` [`host_paths`] returns. A test that replaces `path_var` instead keeps only the CLIs
+//! its directory holds, and a session for any other one fails its visit as not installed.
+//!
+//! A session resolves its provider's executable on the account's `PATH` and its login before it
+//! opens, even when the test runs an in-process provider, so [`host_paths`] plants a stub for
+//! every catalog CLI in the home's `.local/bin`, puts that directory first, and leaves a Codex
+//! login file holding no token where the person's would be. The stubs exit at once: a test that
+//! must reach a real CLI or a protocol double names it with `providers.<id>.command`, and a test
+//! of a missing login removes the file.
+
+use std::path::{Path, PathBuf};
+
+use yunta_domain::config::KnownCli;
+use yunta_sandbox::host_paths::HostPaths;
+
+/// The account a test runs the daemon as: `home` (created if absent) and the test process's
+/// `PATH` behind the home's stub directory.
+///
+/// # Panics
+///
+/// When `home`, a stub or the login file cannot be created.
+#[must_use]
+pub fn host_paths(home: impl Into<PathBuf>) -> HostPaths {
+    let home = home.into();
+    let bin = home.join(".local/bin");
+    let created = std::fs::create_dir_all(&bin);
+    assert!(
+        created.is_ok(),
+        "cannot create test home `{}`: {created:?}",
+        home.display()
+    );
+    for cli in KnownCli::ALL {
+        plant_stub(&bin.join(cli.profile().binary));
+    }
+    if let Some(login) = KnownCli::Codex.profile().login_file {
+        plant_login(&home.join(login.target));
+    }
+    let process_path = path_var();
+    let path_var = if process_path.is_empty() {
+        bin.to_string_lossy().into_owned()
+    } else {
+        format!("{}:{process_path}", bin.display())
+    };
+    HostPaths {
+        system_root: home.join("system-root"),
+        home,
+        path_var,
+        administrator_uid: 0,
+    }
+}
+
+/// The test process's `PATH`, empty when unset.
+#[must_use]
+pub fn path_var() -> String {
+    std::env::var("PATH").unwrap_or_default()
+}
+
+/// A login file with no token, standing in for the person's: kept when the test wrote its own.
+fn plant_login(path: &Path) {
+    if path.exists() {
+        return;
+    }
+    let written = path
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| std::fs::write(path, r#"{"auth_mode":"chatgpt"}"#));
+    assert!(
+        written.is_ok(),
+        "cannot plant `{}`: {written:?}",
+        path.display()
+    );
+}
+
+/// An executable that exits at once, standing in for a CLI the test never launches.
+fn plant_stub(path: &Path) {
+    let written = std::fs::write(path, "#!/bin/sh\nexit 0\n");
+    assert!(
+        written.is_ok(),
+        "cannot plant `{}`: {written:?}",
+        path.display()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let made = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755));
+        assert!(made.is_ok(), "cannot mark `{}`: {made:?}", path.display());
+    }
+}

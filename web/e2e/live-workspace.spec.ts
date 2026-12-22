@@ -11,6 +11,7 @@ const SEEDED_PLACE = process.env.YUNTA_E2E_PLACE ?? "";
 const SEEDED_LINES = process.env.YUNTA_E2E_LINES ?? "";
 const STUDIO_WORKFLOW = process.env.YUNTA_E2E_STUDIO_WORKFLOW ?? "";
 const SEEDED_WORKFLOW = process.env.YUNTA_E2E_WORKFLOW ?? "";
+const CAP_WORKFLOW = process.env.YUNTA_E2E_CAP_WORKFLOW ?? "";
 const YUNTA_E2E_BIN = process.env.YUNTA_E2E_BIN ?? "";
 const YUNTA_E2E_SOCK = process.env.YUNTA_E2E_SOCK ?? "";
 const YUNTA_E2E_HOME = process.env.YUNTA_E2E_HOME ?? "";
@@ -814,6 +815,97 @@ test.describe("Live Yunta Web Workspace", () => {
     expect(webResolved?.actor.id).toBe(cliResolved?.actor.id);
     expect(webResolved?.actor.relayed_by ?? null).toBeNull();
     expect(cliResolved?.actor.relayed_by ?? null).toBeNull();
+
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+  });
+
+  test("signs a cap decision's grant in the engine's words and says what the engine granted", async ({
+    page,
+  }, testInfo) => {
+    test.skip(
+      !BEARER_TOKEN || !CAP_WORKFLOW || testInfo.project.name !== "chromium-desktop",
+      "Desktop cap decision against the live daemon",
+    );
+
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error") consoleErrors.push(msg.text());
+    });
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+
+    type Summary = { id: string; kind: string; open: boolean };
+    const nextOpen = async (runId: string, answered: string[]): Promise<Summary> => {
+      let found: Summary | undefined;
+      await expect
+        .poll(
+          async () => {
+            const run = await rpcCall<{ decisions: Summary[] }>("run.get", { run_id: runId });
+            found = run.decisions.find((d) => d.open && !answered.includes(d.id));
+            return found?.kind ?? "";
+          },
+          { timeout: 20_000 },
+        )
+        .not.toBe("");
+      return found as Summary;
+    };
+
+    // The workflow's one node always fails. Each retry a person signs is a node visit, and the
+    // retry after the run's last visit stops at the visits cap.
+    const started = await rpcCall<{ id: string }>("run.start", {
+      workflow: CAP_WORKFLOW,
+      request: "E2E cap decision",
+    });
+    const answered: string[] = [];
+    let open = await nextOpen(started.id, answered);
+    while (open.kind === "failure") {
+      expect(answered.length).toBeLessThan(3);
+      await rpcCall("decision.resolve", {
+        run_id: started.id,
+        decision_id: open.id,
+        option: "retry",
+      });
+      answered.push(open.id);
+      open = await nextOpen(started.id, answered);
+    }
+    expect(open.kind).toBe("cap");
+    const decisionId = open.id;
+
+    const view = await rpcCall<{
+      question: string;
+      menu: Array<{ option: string; label?: string | null; grant?: { amount: string } | null }>;
+    }>("decision.get", { run_id: started.id, decision_id: decisionId });
+    const grant = view.menu.find((entry) => entry.option === "grant");
+    const label = grant?.label ?? "";
+    const amount = grant?.grant?.amount ?? "";
+    expect(label).not.toBe("");
+    expect(amount).not.toBe("");
+
+    const tok = await mintFreshWebToken();
+    await page.goto(
+      `${BASE_URL}/runs/${started.id}/decisions/${decisionId}?t=${encodeURIComponent(tok)}`,
+      { waitUntil: "networkidle" },
+    );
+    await expect(page.getByText(view.question, { exact: true }).first()).toBeVisible();
+
+    await page.getByRole("button", { name: label }).click();
+    await expect(page.getByLabel(label, { exact: true })).toHaveValue(amount);
+    const sign = page.getByRole("button", { name: `Sign ${label}` });
+    await expect(sign).toBeEnabled({ timeout: 3_000 });
+    await sign.click();
+
+    await expect(page.getByText(/^granted node sort /).first()).toBeVisible({ timeout: 10_000 });
+
+    // The granted visit runs the node again, which fails again: the run then stops.
+    answered.push(decisionId);
+    const after = await nextOpen(started.id, answered);
+    expect(after.kind).toBe("failure");
+    await rpcCall("decision.resolve", {
+      run_id: started.id,
+      decision_id: after.id,
+      option: "stop",
+    });
 
     expect(consoleErrors).toEqual([]);
     expect(pageErrors).toEqual([]);

@@ -3,11 +3,18 @@
 //!
 //! Works identically on macOS, Linux, and Windows over TCP/TLS without platform-specific
 //! socket dependencies.
+//!
+//! It also owns the trust store of every client-side process (CLI and SDK calls to a server,
+//! bridges, the worker, `yunta login`): [`ClientCaBundle`] reads the roots [`CA_CERT_ENV`] names
+//! and [`http_client_builder`] starts every HTTP client those processes build, so each trusts the
+//! system's roots plus that one file. The websocket client takes the same roots.
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
+use rustls_pki_types::pem::PemObject;
+use rustls_pki_types::CertificateDer;
 use serde::{de::DeserializeOwned, Serialize};
 use yunta_domain::id::DecisionId;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
@@ -26,6 +33,69 @@ const DEFAULT_HTTP_REQUEST_TIMEOUT_SECS: u64 = 60;
 /// First request ID assigned after `initialize` (which uses ID `1`).
 const FIRST_POST_INIT_RPC_ID: i64 = 2;
 
+/// The environment variable naming the PEM file of extra roots every client-side process trusts.
+pub const CA_CERT_ENV: &str = "YUNTA_CA_CERT";
+
+/// The roots a client-side process trusts: the system's plus the PEM file [`CA_CERT_ENV`] names.
+/// Not `yunta_sandbox::ca_bundle::CaBundle`: that one is the daemon's, read from
+/// `network.ca_bundle`, while a client-side process may run where no host config exists.
+#[derive(Debug, Clone, Default)]
+pub struct ClientCaBundle {
+    extra_roots: Vec<CertificateDer<'static>>,
+}
+
+impl ClientCaBundle {
+    /// Reads the roots [`CA_CERT_ENV`] names; only the system's when it is unset or blank.
+    pub async fn from_env() -> Result<Self, ProtocolError> {
+        match load_env_pem(CA_CERT_ENV).await? {
+            Some(pem) => Self::from_pem(&pem),
+            None => Ok(Self::default()),
+        }
+    }
+
+    /// Parses a PEM bundle of root certificates, refusing one with no certificate or with a
+    /// certificate a TLS client cannot trust as a root.
+    pub fn from_pem(pem: &[u8]) -> Result<Self, ProtocolError> {
+        let mut store = rustls::RootCertStore::empty();
+        let mut extra_roots = Vec::new();
+        for cert in CertificateDer::pem_slice_iter(pem) {
+            let der = cert.map_err(|err| {
+                ProtocolError::invalid("invalid_ca_cert", format!("invalid root CA PEM: {err}"))
+            })?;
+            store.add(der.clone()).map_err(|err| {
+                ProtocolError::invalid("invalid_ca_cert", format!("cannot trust root CA: {err}"))
+            })?;
+            extra_roots.push(der);
+        }
+        if extra_roots.is_empty() {
+            return Err(ProtocolError::invalid(
+                "invalid_ca_cert",
+                "root CA PEM bundle contains no certificates",
+            ));
+        }
+        Ok(Self { extra_roots })
+    }
+
+    /// The roots trusted on top of the system's, in file order.
+    #[must_use]
+    pub fn extra_roots(&self) -> &[CertificateDer<'static>] {
+        &self.extra_roots
+    }
+}
+
+/// Starts an HTTP client of a client-side process: it trusts the system's roots plus `ca_bundle`.
+/// Not `yunta_engine::trust::http_client_builder`: that one starts the daemon's clients.
+/// Fails when the client library refuses one of the bundle's roots, so no client trusts fewer
+/// roots than the bundle names.
+pub fn http_client_builder(ca_bundle: &ClientCaBundle) -> reqwest::Result<reqwest::ClientBuilder> {
+    let roots = ca_bundle
+        .extra_roots
+        .iter()
+        .map(|der| reqwest::Certificate::from_der(der))
+        .collect::<reqwest::Result<Vec<_>>>()?;
+    Ok(reqwest::Client::builder().tls_certs_merge(roots))
+}
+
 /// Cross-platform HTTP/HTTPS JSON-RPC 2.0 client talking to a remote Yunta server.
 pub struct HttpClient {
     next_id: AtomicI64,
@@ -40,9 +110,8 @@ impl HttpClient {
     /// Connects to `endpoint` (`https://host:port`, `http://host:port`, or bare `host:port`),
     /// authenticates with `bearer_token`, and completes the `initialize` handshake.
     ///
-    /// Preserves `https://` strictly without ever downgrading to cleartext. When
-    /// `YUNTA_CA_CERT` points to a PEM certificate bundle, it is trusted as an
-    /// additional root CA for enterprise or self-signed deployments.
+    /// Preserves `https://` strictly without ever downgrading to cleartext. Trusts the roots of
+    /// [`ClientCaBundle::from_env`] for enterprise or self-signed deployments.
     pub async fn connect(
         endpoint: &str,
         bearer_token: &str,
@@ -50,12 +119,12 @@ impl HttpClient {
         client_version: &str,
         surface: RunViewSurface,
     ) -> Result<Self, ProtocolError> {
-        let ca_pem = load_env_pem("YUNTA_CA_CERT").await?;
+        let ca_bundle = ClientCaBundle::from_env().await?;
         let client_identity_pem = load_env_pem("YUNTA_CLIENT_IDENTITY_PEM").await?;
-        Self::connect_with_tls_pem(
+        Self::connect_with_trust(
             endpoint,
             bearer_token,
-            ca_pem.as_deref(),
+            &ca_bundle,
             client_identity_pem.as_deref(),
             client_name,
             client_version,
@@ -95,8 +164,33 @@ impl HttpClient {
         client_version: &str,
         surface: RunViewSurface,
     ) -> Result<Self, ProtocolError> {
+        let ca_bundle = match ca_pem {
+            Some(pem) => ClientCaBundle::from_pem(pem)?,
+            None => ClientCaBundle::default(),
+        };
+        Self::connect_with_trust(
+            endpoint,
+            bearer_token,
+            &ca_bundle,
+            client_identity_pem,
+            client_name,
+            client_version,
+            surface,
+        )
+        .await
+    }
+
+    async fn connect_with_trust(
+        endpoint: &str,
+        bearer_token: &str,
+        ca_bundle: &ClientCaBundle,
+        client_identity_pem: Option<&[u8]>,
+        client_name: &str,
+        client_version: &str,
+        surface: RunViewSurface,
+    ) -> Result<Self, ProtocolError> {
         let base_url = normalize_base_url(endpoint)?;
-        let http = build_http_client(ca_pem, client_identity_pem)?;
+        let http = build_http_client(ca_bundle, client_identity_pem)?;
         let surface_header = surface_wire_name(surface);
         let placeholder_info = InitializeResult {
             supports_criterion_scopes: false,
@@ -404,33 +498,24 @@ pub(crate) async fn load_env_pem(var_name: &str) -> Result<Option<Vec<u8>>, Prot
 }
 
 pub(crate) fn build_http_client(
-    ca_pem: Option<&[u8]>,
+    ca_bundle: &ClientCaBundle,
     client_identity_pem: Option<&[u8]>,
 ) -> Result<reqwest::Client, ProtocolError> {
-    let mut builder = reqwest::Client::builder()
+    let init_failed = |err: reqwest::Error| {
+        ProtocolError::new(
+            ErrorCode::Internal,
+            Some("http_client_init"),
+            format!("failed to initialize HTTP/TLS client: {err}"),
+        )
+    };
+    let mut builder = http_client_builder(ca_bundle)
+        .map_err(init_failed)?
         .connect_timeout(Duration::from_secs(DEFAULT_HTTP_CONNECT_TIMEOUT_SECS))
         .timeout(Duration::from_secs(DEFAULT_HTTP_REQUEST_TIMEOUT_SECS))
         .tcp_nodelay(true)
         .min_tls_version(reqwest::tls::Version::TLS_1_3)
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy();
-    if let Some(pem) = ca_pem {
-        let certs = reqwest::Certificate::from_pem_bundle(pem).map_err(|err| {
-            ProtocolError::invalid(
-                "invalid_ca_cert",
-                format!("invalid root CA PEM bundle: {err}"),
-            )
-        })?;
-        if certs.is_empty() {
-            return Err(ProtocolError::invalid(
-                "invalid_ca_cert",
-                "root CA PEM bundle contains no valid certificates",
-            ));
-        }
-        for cert in certs {
-            builder = builder.add_root_certificate(cert);
-        }
-    }
     if let Some(id_pem) = client_identity_pem {
         let identity = reqwest::Identity::from_pem(id_pem).map_err(|err| {
             ProtocolError::invalid(
@@ -440,13 +525,7 @@ pub(crate) fn build_http_client(
         })?;
         builder = builder.identity(identity);
     }
-    builder.build().map_err(|err| {
-        ProtocolError::new(
-            ErrorCode::Internal,
-            Some("http_client_init"),
-            format!("failed to initialize HTTP/TLS client: {err}"),
-        )
-    })
+    builder.build().map_err(init_failed)
 }
 
 fn map_http_status_error(status: u16, body: &[u8]) -> ProtocolError {
@@ -537,9 +616,33 @@ mod tests {
         assert!(normalize_base_url("   ").is_err());
     }
 
+    /// A server address nothing listens at is a daemon no call reached.
+    #[tokio::test]
+    async fn an_address_nothing_listens_at_is_a_daemon_no_call_reached() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let err = HttpClient::connect_with_tls_pem(
+            &format!("http://127.0.0.1:{port}"),
+            "",
+            None,
+            None,
+            "yunta",
+            "test",
+            RunViewSurface::Cli,
+        )
+        .await
+        .err()
+        .expect("nothing listens at the address");
+        assert_eq!(err.rule.as_deref(), Some("server_unreachable"), "{err:?}");
+        assert!(crate::reached_no_daemon(&err));
+    }
+
     #[test]
-    fn build_http_client_rejects_empty_or_comment_only_ca_pem_bundle() {
-        let err = build_http_client(Some(b"# comment only, no PEM blocks\n"), None).unwrap_err();
+    fn client_ca_bundle_rejects_empty_or_comment_only_ca_pem_bundle() {
+        let err = ClientCaBundle::from_pem(b"# comment only, no PEM blocks\n").unwrap_err();
         assert_eq!(err.code, ErrorCode::Invalid);
         assert_eq!(err.rule.as_deref(), Some("invalid_ca_cert"));
     }

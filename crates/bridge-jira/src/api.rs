@@ -7,6 +7,7 @@ use reqwest::{Client, StatusCode};
 use serde_json::{json, Value};
 use url::Url;
 use yunta_client::bridge::parse_retry_after_header;
+use yunta_client::http::{http_client_builder, ClientCaBundle};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 
 /// Timeout for each Jira REST API HTTP request (`30` seconds).
@@ -68,8 +69,9 @@ pub struct JiraApiClient {
 }
 
 impl JiraApiClient {
-    /// Builds a validated [`JiraApiClient`] enforcing `http://` or `https://` base URL.
-    pub fn new(config: JiraApiConfig) -> Result<Self, ProtocolError> {
+    /// Builds a validated [`JiraApiClient`] enforcing `http://` or `https://` base URL, trusting
+    /// the system's roots plus `ca_bundle`.
+    pub fn new(config: JiraApiConfig, ca_bundle: &ClientCaBundle) -> Result<Self, ProtocolError> {
         let base_url = Url::parse(config.base_url.trim()).map_err(|e| {
             ProtocolError::invalid(
                 "invalid_jira_url",
@@ -82,10 +84,13 @@ impl JiraApiClient {
                 "Jira base URL must use http:// or https://",
             ));
         }
-        let http = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(JIRA_API_TIMEOUT_SECS))
-            .build()
+        let http = http_client_builder(ca_bundle)
+            .and_then(|builder| {
+                builder
+                    .redirect(reqwest::redirect::Policy::none())
+                    .timeout(Duration::from_secs(JIRA_API_TIMEOUT_SECS))
+                    .build()
+            })
             .map_err(|e| {
                 ProtocolError::internal(format!("failed to build Jira HTTP client: {e}"))
             })?;
@@ -413,11 +418,14 @@ mod tests {
                 "expected invalid issue key `{bad}` to be rejected"
             );
         }
-        let client = JiraApiClient::new(JiraApiConfig {
-            base_url: "https://jira.acme.test/ctx/".into(),
-            email: None,
-            api_token: "tok".into(),
-        })
+        let client = JiraApiClient::new(
+            JiraApiConfig {
+                base_url: "https://jira.acme.test/ctx/".into(),
+                email: None,
+                api_token: "tok".into(),
+            },
+            &ClientCaBundle::default(),
+        )
         .unwrap();
         assert_eq!(
             client.issue_endpoint("PAY-42", "comment").unwrap().as_str(),
@@ -472,11 +480,14 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        let client = JiraApiClient::new(JiraApiConfig {
-            base_url: format!("http://{addr}"),
-            email: Some("bot@acme.test".into()),
-            api_token: "tok".into(),
-        })
+        let client = JiraApiClient::new(
+            JiraApiConfig {
+                base_url: format!("http://{addr}"),
+                email: Some("bot@acme.test".into()),
+                api_token: "tok".into(),
+            },
+            &ClientCaBundle::default(),
+        )
         .unwrap();
         client
             .post_comment("PAY-42", &json!({ "type": "doc" }), "run-123", Some(7))
@@ -518,11 +529,14 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        let client = JiraApiClient::new(JiraApiConfig {
-            base_url: format!("http://{addr}"),
-            email: Some("bot@acme.test".into()),
-            api_token: "tok".into(),
-        })
+        let client = JiraApiClient::new(
+            JiraApiConfig {
+                base_url: format!("http://{addr}"),
+                email: Some("bot@acme.test".into()),
+                api_token: "tok".into(),
+            },
+            &ClientCaBundle::default(),
+        )
         .unwrap();
         let err = client
             .post_comment("PAY-42", &json!({ "type": "doc" }), "run-123", Some(9))
@@ -603,11 +617,14 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        let client = JiraApiClient::new(JiraApiConfig {
-            base_url: format!("http://{addr}"),
-            email: Some("bot@acme.test".into()),
-            api_token: "tok".into(),
-        })
+        let client = JiraApiClient::new(
+            JiraApiConfig {
+                base_url: format!("http://{addr}"),
+                email: Some("bot@acme.test".into()),
+                api_token: "tok".into(),
+            },
+            &ClientCaBundle::default(),
+        )
         .unwrap();
         client
             .post_comment("PAY-550", &json!({ "type": "doc" }), "run-550", Some(42))

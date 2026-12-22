@@ -40,7 +40,7 @@ use yunta_client::bridge::{
     build_decision_link, compute_hmac_sha256_hex, execute_bridge_command, http_status_for_error,
     parse_bridge_command, parse_bridge_command_args_with_run, primary_decision_anchor,
     resolve_open_decision, run_event_poller, verify_prefixed_hmac_sha256, BridgeCommand,
-    MAX_BRIDGE_WEBHOOK_BODY_BYTES,
+    BridgeCommandOutcome, MAX_BRIDGE_WEBHOOK_BODY_BYTES,
 };
 use yunta_client::http::HttpClient;
 use yunta_domain::document::Receipt;
@@ -52,8 +52,8 @@ use yunta_domain::ingestion::{
 };
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
-    DecisionGetParams, DecisionResolveParams, DelegatedActor, IngestionSubmitParams,
-    IngestionSubmitResult, PublicEventRecord, RunIdParams,
+    DecisionGetParams, DecisionResolveParams, DecisionResolveResult, DelegatedActor,
+    IngestionSubmitParams, IngestionSubmitResult, PublicEventRecord, RunIdParams,
 };
 use yunta_protocol::views::{DecisionView, Page, RunView};
 
@@ -2613,17 +2613,32 @@ async fn handle_slack_commands(
             match execute_bridge_command(&state.client, &run_id, live_cmd, Some(delegated), None)
                 .await
             {
-                Ok(_) => (
+                Ok(outcome) => (
                     StatusCode::OK,
                     Json(json!({
                         "response_type": "ephemeral",
-                        "text": format!("Relayed command for run `{}`.", run_id.as_str())
+                        "text": relayed_command_reply(&run_id, &outcome)
                     })),
                 )
                     .into_response(),
                 Err(err) => map_err_response(err),
             }
         }
+    }
+}
+
+/// What the slash command answers the person once the engine ran a live command: that the
+/// bridge relayed it, then what a grant raised in the engine's words, on its own line.
+fn relayed_command_reply(run_id: &RunId, outcome: &BridgeCommandOutcome) -> String {
+    let relayed = format!("Relayed command for run `{}`.", run_id.as_str());
+    match outcome {
+        BridgeCommandOutcome::CapGranted { granted } => format!("{relayed}\n{granted}"),
+        BridgeCommandOutcome::DecisionResolved
+        | BridgeCommandOutcome::NoteAdded
+        | BridgeCommandOutcome::SessionSteered
+        | BridgeCommandOutcome::RunStopped
+        | BridgeCommandOutcome::RunResumed
+        | BridgeCommandOutcome::RunClosed => relayed,
     }
 }
 
@@ -3252,7 +3267,7 @@ async fn handle_slack_view_submission(
         delegated_actor: Some(delegated),
         expected_revision: Some(pending.review_rev),
     };
-    let res: Result<RunView, ProtocolError> = state
+    let res: Result<DecisionResolveResult, ProtocolError> = state
         .client
         .call(
             "decision.resolve",
@@ -3352,7 +3367,7 @@ mod tests {
                             "jsonrpc": "2.0",
                             "id": id,
                             "result": {
-                                "protocol_version": 1,
+                                "protocol_version": yunta_protocol::methods::PROTOCOL_VERSION,
                                 "server_version": "0.1.0",
                                 "capabilities": [],
                                 "actor_id": "test",
@@ -3460,7 +3475,7 @@ mod tests {
                                 "jsonrpc": "2.0",
                                 "id": id,
                                 "result": {
-                                    "protocol_version": 1,
+                                    "protocol_version": yunta_protocol::methods::PROTOCOL_VERSION,
                                     "server_version": "0.1.0",
                                     "capabilities": [],
                                     "actor_id": "slack-test",
@@ -3648,7 +3663,7 @@ mod tests {
                                 "jsonrpc": "2.0",
                                 "id": id,
                                 "result": {
-                                    "protocol_version": 1,
+                                    "protocol_version": yunta_protocol::methods::PROTOCOL_VERSION,
                                     "server_version": "0.1.0",
                                     "capabilities": [],
                                     "actor_id": "slack-test",
@@ -4343,7 +4358,7 @@ mod tests {
                                     "jsonrpc": "2.0",
                                     "id": id,
                                     "result": {
-                                        "protocol_version": 1,
+                                        "protocol_version": yunta_protocol::methods::PROTOCOL_VERSION,
                                         "server_version": "0.1.0",
                                         "capabilities": [],
                                         "actor_id": "slack-test",
@@ -4658,7 +4673,7 @@ mod tests {
                                     "jsonrpc": "2.0",
                                     "id": id,
                                     "result": {
-                                        "protocol_version": 1,
+                                        "protocol_version": yunta_protocol::methods::PROTOCOL_VERSION,
                                         "server_version": "0.1.0",
                                         "capabilities": [],
                                         "actor_id": "slack-test",
@@ -4943,7 +4958,7 @@ mod tests {
                                     "jsonrpc": "2.0",
                                     "id": id,
                                     "result": {
-                                        "protocol_version": 1,
+                                        "protocol_version": yunta_protocol::methods::PROTOCOL_VERSION,
                                         "server_version": "0.1.0",
                                         "capabilities": [],
                                         "actor_id": "slack-test",
@@ -5112,7 +5127,7 @@ mod tests {
                                     "jsonrpc": "2.0",
                                     "id": id,
                                     "result": {
-                                        "protocol_version": 1,
+                                        "protocol_version": yunta_protocol::methods::PROTOCOL_VERSION,
                                         "server_version": "0.1.0",
                                         "capabilities": [],
                                         "actor_id": "slack-test",
@@ -5284,7 +5299,7 @@ mod tests {
                                     "jsonrpc": "2.0",
                                     "id": id,
                                     "result": {
-                                        "protocol_version": 1,
+                                        "protocol_version": yunta_protocol::methods::PROTOCOL_VERSION,
                                         "server_version": "0.1.0",
                                         "capabilities": [],
                                         "actor_id": "slack-test",
@@ -5474,7 +5489,7 @@ mod tests {
                                     "jsonrpc": "2.0",
                                     "id": id,
                                     "result": {
-                                        "protocol_version": 1,
+                                        "protocol_version": yunta_protocol::methods::PROTOCOL_VERSION,
                                         "server_version": "0.1.0",
                                         "capabilities": [],
                                         "actor_id": "slack-test",
@@ -5670,7 +5685,7 @@ mod tests {
                                     "jsonrpc": "2.0",
                                     "id": id,
                                     "result": {
-                                        "protocol_version": 1,
+                                        "protocol_version": yunta_protocol::methods::PROTOCOL_VERSION,
                                         "server_version": "0.1.0",
                                         "capabilities": [],
                                         "actor_id": "slack-test",
@@ -5890,7 +5905,7 @@ mod tests {
                                 "jsonrpc": "2.0",
                                 "id": id,
                                 "result": {
-                                    "protocol_version": 1,
+                                    "protocol_version": yunta_protocol::methods::PROTOCOL_VERSION,
                                     "server_version": "0.1.0",
                                     "capabilities": [],
                                     "actor_id": "slack-test",
@@ -6152,7 +6167,7 @@ mod tests {
                                 "jsonrpc": "2.0",
                                 "id": id,
                                 "result": {
-                                    "protocol_version": 1,
+                                    "protocol_version": yunta_protocol::methods::PROTOCOL_VERSION,
                                     "server_version": "0.1.0",
                                     "capabilities": [],
                                     "actor_id": "slack-test",

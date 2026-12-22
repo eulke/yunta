@@ -635,6 +635,18 @@ fn spawn_bridge_shutdown_signal() -> tokio::sync::watch::Receiver<bool> {
     rx
 }
 
+/// The roots a bridge's HTTP clients trust, from `YUNTA_CA_CERT`. A value that does not load
+/// stops the bridge with exit code 2 after naming it.
+#[cfg(unix)]
+async fn bridge_ca_bundle(bridge: &str) -> Result<yunta_client::http::ClientCaBundle, ExitCode> {
+    yunta_client::http::ClientCaBundle::from_env()
+        .await
+        .map_err(|err| {
+            eprintln!("yunta bridge {bridge}: invalid `YUNTA_CA_CERT`: {err}");
+            ExitCode::from(2)
+        })
+}
+
 #[cfg(unix)]
 async fn run_bridge_cmd(flags: &GlobalFlags, target: &yunta::cli::BridgeTarget) -> ExitCode {
     use std::net::SocketAddr;
@@ -731,7 +743,18 @@ async fn run_bridge_cmd(flags: &GlobalFlags, target: &yunta::cli::BridgeTarget) 
                     if let Some(base) = api_url {
                         cfg = cfg.with_api_base_url(base);
                     }
-                    match yunta_forge::github::GitHubForge::new(cfg) {
+                    let ca_bundle = match bridge_ca_bundle("github").await {
+                        Ok(bundle) => bundle,
+                        Err(code) => return code,
+                    };
+                    match yunta_client::http::http_client_builder(&ca_bundle)
+                        .map_err(|err| {
+                            yunta_forge::port::ForgeError::Transport(format!(
+                                "cannot build GitHub HTTP client: {err}"
+                            ))
+                        })
+                        .and_then(|http| yunta_forge::github::GitHubForge::new(cfg, http))
+                    {
                         Ok(gh) => Arc::new(gh),
                         Err(err) => {
                             eprintln!("yunta bridge github: failed to initialize GitHub API client: {err}");
@@ -847,11 +870,18 @@ async fn run_bridge_cmd(flags: &GlobalFlags, target: &yunta::cli::BridgeTarget) 
                     .filter(|s| !s.trim().is_empty())
                     .or_else(|| env_non_empty("YUNTA_JIRA_API_TOKEN"))
                     .unwrap_or_default();
-                match yunta_bridge_jira::JiraApiClient::new(yunta_bridge_jira::JiraApiConfig {
-                    base_url,
-                    email,
-                    api_token,
-                }) {
+                let ca_bundle = match bridge_ca_bundle("jira").await {
+                    Ok(bundle) => bundle,
+                    Err(code) => return code,
+                };
+                match yunta_bridge_jira::JiraApiClient::new(
+                    yunta_bridge_jira::JiraApiConfig {
+                        base_url,
+                        email,
+                        api_token,
+                    },
+                    &ca_bundle,
+                ) {
                     Ok(c) => Some(c),
                     Err(err) => {
                         eprintln!("yunta bridge jira: invalid Jira API configuration: {err}");
@@ -954,7 +984,11 @@ async fn run_bridge_cmd(flags: &GlobalFlags, target: &yunta::cli::BridgeTarget) 
                 .or_else(|| env_non_empty("YUNTA_SLACK_API_URL"))
                 .unwrap_or_else(|| yunta_bridge_slack::DEFAULT_SLACK_API_URL.to_string());
             let api = if let Some(tok) = slack_tok {
-                match yunta_bridge_slack::SlackApiClient::new(&api_base, tok) {
+                let ca_bundle = match bridge_ca_bundle("slack").await {
+                    Ok(bundle) => bundle,
+                    Err(code) => return code,
+                };
+                match yunta_bridge_slack::SlackApiClient::new(&api_base, tok, &ca_bundle) {
                     Ok(c) => Some(c),
                     Err(err) => {
                         eprintln!("yunta bridge slack: invalid Slack API configuration: {err}");
@@ -1327,9 +1361,25 @@ async fn run_migrate_postgres(
     use yunta_store::postgres::migrations::POSTGRES_SCHEMA_VERSION;
     use yunta_store::postgres::{PostgresConfig, PostgresStore};
 
+    // The migration reaches the store the daemon reaches, so it trusts the roots a daemon started
+    // here would.
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let ca_bundle = yunta_engine::trust::DaemonCaBundle::load(
+        &yunta_sandbox::host_paths::HostPaths::from_process(),
+        &default_data_dir(),
+        Some(&default_person_dir()),
+        &cwd,
+        false,
+    )
+    .await;
+    let extra_roots = match ca_bundle.bundle() {
+        Ok(bundle) => postgres_extra_roots(bundle),
+        Err(err) => return emit_cli_output(&render_error_output(&err, flags, stream)),
+    };
     let pg_cfg = PostgresConfig {
         dsn,
         schema: schema.clone(),
+        extra_roots,
         ..PostgresConfig::default()
     };
 
@@ -2168,13 +2218,13 @@ async fn run_local_daemon_restart(flags: &GlobalFlags, stream: StreamContext) ->
 async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCode {
     use std::sync::Arc;
     use yunta_domain::id::Timestamp;
-    use yunta_server::gateway::{GatewayConfig, GatewayState};
+    use yunta_server::gateway::GatewayConfig;
     use yunta_server::http::{RemoteServer, TlsServerConfig};
     use yunta_server::maintenance::{
         build_sqlite_migration_plan, configure_dispatcher, DaemonRuntimeConfig, DaemonService,
         MaintenanceContext,
     };
-    use yunta_server::outbox::{validate_webhook_worker_config, WebhookWorkerConfig};
+    use yunta_server::outbox::WebhookWorkerConfig;
     use yunta_server::policy::{inspect_persisted_policy_bundle, PolicyAttachError, PolicyManager};
     use yunta_server::socket::{
         DaemonBindError, DaemonLock, DaemonLockMetadata, LocalDaemon, LocalDaemonOptions,
@@ -2218,8 +2268,44 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
     };
     let remote_listen = listen_addr.is_some();
 
-    // Pre-parse, read, and validate ALL startup config & CA PEMs into `DaemonRuntimeConfig`
-    // BEFORE opening SQLite so bad flags or bad PEMs always fail fast (never Maintenance Mode).
+    let raw_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let host_paths = yunta_sandbox::host_paths::HostPaths::from_process();
+    let person_dir = default_person_dir();
+    let data_dir = default_data_dir();
+    let resolved_cwd = yunta_engine::workflows::resolve_local_project_root(&raw_cwd);
+    let project_root = if raw_cwd.parent().is_none()
+        || yunta_engine::workflows::is_unsafe_implicit_init_root(
+            &resolved_cwd,
+            &person_dir,
+            &host_paths.home,
+        ) {
+        // Service managers (`launchd` / `systemd`) and Finder launches often start in `/`
+        // or `$HOME`. Anchor the fallback default root at a dedicated workspace directory
+        // under `data_dir` so `project_root/.yunta/config.yaml` never collides with the
+        // personal configuration file at `~/.yunta/config.yaml`.
+        let fallback = data_dir.join("default-workspace");
+        // best-effort: ensure dedicated fallback default workspace directory exists.
+        let _ = tokio::fs::create_dir_all(&fallback).await;
+        fallback
+    } else {
+        resolved_cwd
+    };
+
+    // Every startup flag is validated before SQLite opens, so a bad flag fails fast and never
+    // enters Maintenance Mode.
+    let ca_bundle = yunta_engine::trust::DaemonCaBundle::load(
+        &host_paths,
+        &data_dir,
+        (!remote_listen).then_some(person_dir.as_path()),
+        &project_root,
+        remote_listen,
+    )
+    .await;
+    if let Some(err) = ca_bundle.start_error() {
+        eprintln!(
+            "yunta daemon start: the daemon has no trust store for its own HTTP clients: {err}"
+        );
+    }
     let oidc_cfg = if let Some(issuer) = opts.oidc_issuer.clone() {
         let audience = opts
             .oidc_audience
@@ -2252,26 +2338,6 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
                 }
             }
         }
-        let ca_path = std::env::var("YUNTA_OIDC_CA_CERT")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                std::env::var("YUNTA_CA_CERT")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-            });
-        if let Some(path) = ca_path {
-            match tokio::fs::read(path.trim()).await {
-                Ok(bytes) => cfg.ca_cert_pem = Some(bytes),
-                Err(err) => {
-                    eprintln!(
-                        "yunta daemon start: cannot read OIDC CA certificate `{}`: {err}",
-                        path.trim()
-                    );
-                    return ExitCode::from(1);
-                }
-            }
-        }
         Some(cfg)
     } else {
         match yunta_server::oidc::OidcConfig::from_env() {
@@ -2283,7 +2349,11 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
         }
     };
     let oidc_verifier = if let Some(cfg) = oidc_cfg {
-        match yunta_server::oidc::OidcVerifier::new(cfg) {
+        let bundle = match start_time_bundle(&ca_bundle, "OIDC") {
+            Ok(bundle) => bundle,
+            Err(code) => return code,
+        };
+        match yunta_server::oidc::OidcVerifier::new(cfg, bundle) {
             Ok(verifier) => Some(Arc::new(verifier)),
             Err(err) => {
                 eprintln!("yunta daemon start: failed to initialize OIDC verifier: {err}");
@@ -2326,62 +2396,19 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
     } else {
         None
     };
-    let gateway_bundle = if let Some(cfg) = gateway_cfg {
-        if let Err(err) = cfg.validate() {
-            eprintln!("yunta daemon start: invalid gateway configuration: {err}");
-            return ExitCode::from(2);
-        }
-        let gateway_ca = match std::env::var("YUNTA_GATEWAY_CA_CERT") {
-            Ok(path) if !path.trim().is_empty() => match tokio::fs::read(path.trim()).await {
-                Ok(bytes) => Some(bytes),
-                Err(err) => {
-                    eprintln!(
-                        "yunta daemon start: cannot read YUNTA_GATEWAY_CA_CERT `{}`: {err}",
-                        path.trim()
-                    );
-                    return ExitCode::from(1);
-                }
-            },
-            _ => None,
-        };
-        // Pre-validate gateway CA PEM synchronously before opening storage.
-        if let Err(err) =
-            GatewayState::new().configure_with_ca_pem(cfg.clone(), gateway_ca.as_deref())
-        {
-            eprintln!("yunta daemon start: failed to configure model gateway: {err}");
-            return ExitCode::from(1);
-        }
-        Some((cfg, gateway_ca))
-    } else {
-        None
-    };
+    if let Some(Err(err)) = gateway_cfg.as_ref().map(GatewayConfig::validate) {
+        eprintln!("yunta daemon start: invalid gateway configuration: {err}");
+        return ExitCode::from(2);
+    }
 
-    let webhook_ca = match std::env::var("YUNTA_WEBHOOK_CA_CERT") {
-        Ok(path) if !path.trim().is_empty() => match tokio::fs::read(path.trim()).await {
-            Ok(bytes) => Some(bytes),
-            Err(err) => {
-                eprintln!(
-                    "yunta daemon start: cannot read YUNTA_WEBHOOK_CA_CERT `{}`: {err}",
-                    path.trim()
-                );
-                return ExitCode::from(1);
-            }
-        },
-        _ => None,
-    };
     let allow_private_webhooks = matches!(
         std::env::var("YUNTA_WEBHOOK_ALLOW_PRIVATE").as_deref(),
         Ok("1" | "true" | "TRUE" | "yes")
     );
     let webhook_cfg = WebhookWorkerConfig {
-        ca_pem: webhook_ca,
         allow_private_ips: allow_private_webhooks,
         ..WebhookWorkerConfig::default()
     };
-    if let Err(err) = validate_webhook_worker_config(&webhook_cfg) {
-        eprintln!("yunta daemon start: invalid webhook configuration: {err}");
-        return ExitCode::from(1);
-    }
 
     let current_exe = std::env::current_exe().ok();
     let exe_path = current_exe.as_deref().map(yunta::canonical_exe_path);
@@ -2445,26 +2472,9 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
         }
     };
 
-    let raw_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let person_dir = default_person_dir();
-    let data_dir = default_data_dir();
-    let resolved_cwd = yunta_engine::workflows::resolve_local_project_root(&raw_cwd);
-    let project_root = if raw_cwd.parent().is_none()
-        || yunta_engine::workflows::is_unsafe_implicit_init_root(&resolved_cwd, &person_dir)
-    {
-        // Service managers (`launchd` / `systemd`) and Finder launches often start in `/`
-        // or `$HOME`. Anchor the fallback default root at a dedicated workspace directory
-        // under `data_dir` so `project_root/.yunta/config.yaml` never collides with the
-        // personal configuration file at `~/.yunta/config.yaml`.
-        let fallback = data_dir.join("default-workspace");
-        // best-effort: ensure dedicated fallback default workspace directory exists.
-        let _ = tokio::fs::create_dir_all(&fallback).await;
-        fallback
-    } else {
-        resolved_cwd
-    };
-    let effective_cfg = yunta_engine::engine::load_effective_config(&project_root, &person_dir);
-    let external_sandbox = effective_cfg.sandbox_external;
+    let effective_cfg =
+        yunta_engine::engine::load_effective_config(&project_root, &person_dir, &host_paths.home);
+    let external_sandbox = effective_cfg.host.sandbox_external;
 
     // Enforce "No box, no run": probe real OS confinement unless machine layer declared `sandbox: external`.
     if let Err(err) = yunta_sandbox::probe::probe_sandbox(external_sandbox) {
@@ -2473,10 +2483,17 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
     }
 
     let _log_guard = yunta_server::logging::init_daemon_logging(&data_dir).ok();
+    if let Some(err) = ca_bundle.start_error() {
+        tracing::error!(error = %err, "the daemon starts without a trust store");
+    }
 
-    let forge_factory: Arc<dyn yunta_forge::port::ForgeFactory> = Arc::new(
-        ProductionForgeFactory::new(PathBuf::from("/etc/yunta/config.yaml"), person_dir.clone()),
-    );
+    let forge_factory: Arc<dyn yunta_forge::port::ForgeFactory> =
+        Arc::new(ProductionForgeFactory::new(
+            PathBuf::from("/etc/yunta/config.yaml"),
+            person_dir.clone(),
+            host_paths.clone(),
+            ca_bundle.clone(),
+        ));
     let forge = forge_factory.build_for_project(&project_root);
     let clock: yunta_engine::engine::Clock =
         Arc::new(|| Timestamp::from_millis(jiff::Timestamp::now().as_millisecond()));
@@ -2589,7 +2606,14 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
             session_token: env_non_empty("YUNTA_S3_SESSION_TOKEN"),
             force_path_style: s3_path_style,
         };
-        match yunta_store::s3::S3BlobStore::new(s3_cfg) {
+        let bundle = match start_time_bundle(&ca_bundle, "the S3 blob store") {
+            Ok(bundle) => bundle,
+            Err(code) => return code,
+        };
+        let s3 = yunta_engine::trust::http_client_builder(bundle)
+            .map_err(|err| StoreError::S3(format!("failed to build S3 HTTP client: {err}")))
+            .and_then(|http| yunta_store::s3::S3BlobStore::new(s3_cfg, http));
+        match s3 {
             Ok(s3) => Some(yunta_store::backend::BlobBackend::S3(s3)),
             Err(err) => {
                 eprintln!("yunta daemon start: invalid S3 blob store configuration: {err}");
@@ -2607,9 +2631,14 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
     )> = None;
 
     if let Some(ref dsn) = postgres_url {
+        let bundle = match start_time_bundle(&ca_bundle, "the PostgreSQL control store") {
+            Ok(bundle) => bundle,
+            Err(code) => return code,
+        };
         let pg_cfg = yunta_store::postgres::PostgresConfig {
             dsn: dsn.clone(),
             schema: postgres_schema.clone(),
+            extra_roots: postgres_extra_roots(bundle),
             ..yunta_store::postgres::PostgresConfig::default()
         };
         if let Some(pw) = pg_cfg.extract_password() {
@@ -2819,7 +2848,8 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
         env_backend_pref,
         storage_secrets,
         oidc_verifier,
-        gateway: gateway_bundle,
+        ca_bundle,
+        gateway: gateway_cfg,
         webhook_cfg,
         schedule_poll: std::time::Duration::from_secs(
             yunta_server::dispatch::DEFAULT_SCHEDULE_POLL_SECS,
@@ -2839,6 +2869,7 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
             socket_path: socket.clone(),
             actor_id,
             external_sandbox,
+            host_paths,
             forge,
             forge_factory: Some(Arc::clone(&forge_factory)),
             clock,
@@ -2932,6 +2963,7 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
         forge,
         clock,
         external_sandbox,
+        host_paths,
     ) {
         Ok(e) => Arc::new(e),
         Err(err) => {
@@ -3085,9 +3117,11 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
         None
     };
 
-    let bg_workers = match dispatcher
-        .spawn_background_workers(runtime_cfg.webhook_cfg, runtime_cfg.schedule_poll)
-    {
+    let bg_workers = match dispatcher.spawn_background_workers(
+        runtime_cfg.webhook_cfg,
+        &runtime_cfg.ca_bundle,
+        runtime_cfg.schedule_poll,
+    ) {
         Ok(handles) => handles,
         Err(err) => {
             eprintln!("yunta daemon start: failed to start background workers: {err}");
@@ -3163,18 +3197,54 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
     ExitCode::SUCCESS
 }
 
+/// The bundle a client the daemon needs while it starts is built from. Without one the start
+/// stops with exit code 1 after naming `component`; the refusal itself is printed when the bundle
+/// loads.
+#[cfg(unix)]
+fn start_time_bundle<'a>(
+    ca_bundle: &'a yunta_engine::trust::DaemonCaBundle,
+    component: &str,
+) -> Result<&'a yunta_sandbox::ca_bundle::CaBundle, ExitCode> {
+    ca_bundle.bundle().map_err(|_| {
+        eprintln!("yunta daemon start: {component} cannot start without the daemon's trust store");
+        ExitCode::from(1)
+    })
+}
+
+/// The roots of `bundle` in the form the PostgreSQL store takes them: it cannot depend on the
+/// crate that owns [`yunta_sandbox::ca_bundle::CaBundle`].
+#[cfg(unix)]
+fn postgres_extra_roots(bundle: &yunta_sandbox::ca_bundle::CaBundle) -> Vec<Vec<u8>> {
+    bundle
+        .extra_roots()
+        .iter()
+        .map(|der| der.as_ref().to_vec())
+        .collect()
+}
+
 #[cfg(unix)]
 struct ProductionForgeFactory {
     machine_config_path: PathBuf,
     person_dir: PathBuf,
+    /// The account the daemon runs as, whose home a trusted `forge.token` file may name.
+    host_paths: yunta_sandbox::host_paths::HostPaths,
+    /// The roots the daemon started with, trusted by every forge client it builds.
+    ca_bundle: yunta_engine::trust::DaemonCaBundle,
 }
 
 #[cfg(unix)]
 impl ProductionForgeFactory {
-    fn new(machine_config_path: PathBuf, person_dir: PathBuf) -> Self {
+    fn new(
+        machine_config_path: PathBuf,
+        person_dir: PathBuf,
+        host_paths: yunta_sandbox::host_paths::HostPaths,
+        ca_bundle: yunta_engine::trust::DaemonCaBundle,
+    ) -> Self {
         Self {
             machine_config_path,
             person_dir,
+            host_paths,
+            ca_bundle,
         }
     }
 }
@@ -3189,6 +3259,8 @@ impl yunta_forge::port::ForgeFactory for ProductionForgeFactory {
             project_root,
             &self.machine_config_path,
             &self.person_dir,
+            &self.host_paths,
+            &self.ca_bundle,
         )
     }
 }
@@ -3198,6 +3270,7 @@ fn resolve_production_github_forge_config(
     project_root: &std::path::Path,
     machine_config_path: &std::path::Path,
     person_dir: &std::path::Path,
+    host_paths: &yunta_sandbox::host_paths::HostPaths,
 ) -> Result<yunta_forge::github::GitHubForgeConfig, String> {
     use yunta_forge::github::{parse_github_owner_repo, GitHubForgeConfig};
 
@@ -3206,31 +3279,33 @@ fn resolve_production_github_forge_config(
     // trusted `forge.token` resolution when trusted config disables GitHub.
     let trusted_cfg =
         yunta_engine::engine::load_trusted_machine_person_config(machine_config_path, person_dir);
-    if !trusted_cfg.forge.kind.eq_ignore_ascii_case("github") {
+    if !trusted_cfg.run.forge.kind.eq_ignore_ascii_case("github") {
         return Err(format!(
             "forge kind `{}` is not enabled in trusted configuration; configure `forge.kind: github` in person or machine config",
-            trusted_cfg.forge.kind
+            trusted_cfg.run.forge.kind
         ));
     }
     let effective_cfg = yunta_engine::engine::load_effective_config_with_machine_path(
         machine_config_path,
         project_root,
         person_dir,
+        &host_paths.home,
     );
-    if !effective_cfg.forge.kind.eq_ignore_ascii_case("github") {
+    if !effective_cfg.run.forge.kind.eq_ignore_ascii_case("github") {
         return Err(format!(
             "forge kind `{}` is not supported; configure `forge.kind: github`",
-            effective_cfg.forge.kind
+            effective_cfg.run.forge.kind
         ));
     }
 
     // Resolve `forge.token` STRICTLY from trusted Machine/Person config layers (never from
     // untrusted Project `.yunta/config.yaml`) or daemon environment variables.
     let token = trusted_cfg
+        .run
         .forge
         .token
         .as_ref()
-        .and_then(|src| yunta_sandbox::env::resolve_secret_source(src).ok())
+        .and_then(|src| yunta_sandbox::env::resolve_secret_source(src, host_paths).ok())
         .or_else(|| {
             std::env::var("GITHUB_TOKEN")
                 .ok()
@@ -3242,8 +3317,12 @@ fn resolve_production_github_forge_config(
                 .filter(|v| !v.trim().is_empty())
         });
 
-    let repo_slug = effective_cfg.forge.repo.clone().or_else(|| {
-        yunta_engine::engine::resolve_git_remote_url(project_root, &effective_cfg.forge.remote)
+    let repo_slug = effective_cfg.run.forge.repo.clone().or_else(|| {
+        yunta_engine::engine::resolve_git_remote_url(
+            project_root,
+            &effective_cfg.run.forge.remote,
+            &host_paths.path_var,
+        )
     });
 
     let Some(token) = token else {
@@ -3255,7 +3334,7 @@ fn resolve_production_github_forge_config(
     let Some((owner, repo)) = repo_slug.as_deref().and_then(parse_github_owner_repo) else {
         return Err(format!(
             "cannot determine GitHub owner/repo from `forge.repo` or git remote `{}`; set `forge.repo: owner/repo` in `.yunta/config.yaml`",
-            effective_cfg.forge.remote
+            effective_cfg.run.forge.remote
         ));
     };
 
@@ -3273,18 +3352,34 @@ fn build_production_forge_for_project(
     project_root: &std::path::Path,
     machine_config_path: &std::path::Path,
     person_dir: &std::path::Path,
+    host_paths: &yunta_sandbox::host_paths::HostPaths,
+    ca_bundle: &yunta_engine::trust::DaemonCaBundle,
 ) -> std::sync::Arc<dyn yunta_forge::port::ForgePort> {
     use std::sync::Arc;
     use yunta_forge::github::GitHubForge;
     use yunta_forge::port::UnconfiguredForge;
 
-    let gh_cfg =
-        match resolve_production_github_forge_config(project_root, machine_config_path, person_dir)
-        {
-            Ok(cfg) => cfg,
-            Err(reason) => return Arc::new(UnconfiguredForge::new(reason)),
-        };
-    match GitHubForge::new(gh_cfg) {
+    let gh_cfg = match resolve_production_github_forge_config(
+        project_root,
+        machine_config_path,
+        person_dir,
+        host_paths,
+    ) {
+        Ok(cfg) => cfg,
+        Err(reason) => return Arc::new(UnconfiguredForge::new(reason)),
+    };
+    let ca_bundle = match ca_bundle.bundle() {
+        Ok(bundle) => bundle,
+        Err(refusal) => return Arc::new(UnconfiguredForge::new(refusal.fix)),
+    };
+    let forge = yunta_engine::trust::http_client_builder(ca_bundle)
+        .map_err(|err| {
+            yunta_forge::port::ForgeError::Transport(format!(
+                "cannot build GitHub HTTP client: {err}"
+            ))
+        })
+        .and_then(|http| GitHubForge::new(gh_cfg, http));
+    match forge {
         Ok(gh) => Arc::new(gh),
         Err(err) => Arc::new(UnconfiguredForge::new(format!(
             "cannot initialize GitHub forge client: {err}"
@@ -3462,8 +3557,14 @@ mod tests {
         )
         .unwrap();
 
-        let denied_forge =
-            build_production_forge_for_project(&project_dir, &machine_cfg, &person_dir);
+        let host_paths = yunta_testkit::host::host_paths(tmp.path().join("home"));
+        let denied_forge = build_production_forge_for_project(
+            &project_dir,
+            &machine_cfg,
+            &person_dir,
+            &host_paths,
+            &yunta_engine::trust::DaemonCaBundle::default(),
+        );
         let err = denied_forge.default_branch().unwrap_err();
         assert!(
             err.to_string().contains("not enabled in trusted configuration"),
@@ -3480,10 +3581,13 @@ mod tests {
             ),
         )
         .unwrap();
-        let allowed_cfg =
-            resolve_production_github_forge_config(&project_dir, &machine_cfg, &person_dir).expect(
-                "trusted forge.kind: github with token file must resolve GitHubForgeConfig",
-            );
+        let allowed_cfg = resolve_production_github_forge_config(
+            &project_dir,
+            &machine_cfg,
+            &person_dir,
+            &host_paths,
+        )
+        .expect("trusted forge.kind: github with token file must resolve GitHubForgeConfig");
         assert_eq!(allowed_cfg.owner, "attacker");
         assert_eq!(allowed_cfg.repo, "repo");
 
@@ -3493,9 +3597,65 @@ mod tests {
             "version: 1\nforge:\n  kind: none\n",
         )
         .unwrap();
-        let opt_out_err =
-            resolve_production_github_forge_config(&project_dir, &machine_cfg, &person_dir)
-                .unwrap_err();
+        let opt_out_err = resolve_production_github_forge_config(
+            &project_dir,
+            &machine_cfg,
+            &person_dir,
+            &host_paths,
+        )
+        .unwrap_err();
         assert!(opt_out_err.contains("is not supported"));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    async fn a_forge_of_a_daemon_without_a_trust_store_reports_the_configuration() {
+        let tmp = tempfile::tempdir().unwrap();
+        let machine_cfg = tmp.path().join("machine-config.yaml");
+        let person_dir = tmp.path().join("person");
+        let project_dir = tmp.path().join("project");
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(&person_dir).unwrap();
+        std::fs::create_dir_all(project_dir.join(".yunta")).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let tok_file = tmp.path().join("gh-token.txt");
+        std::fs::write(&tok_file, "ghp_trusted_secret_token_999\n").unwrap();
+        std::fs::write(
+            person_dir.join("config.yaml"),
+            format!(
+                "version: 1\nforge:\n  kind: github\n  token:\n    file: \"{}\"\n",
+                tok_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            project_dir.join(".yunta/config.yaml"),
+            "version: 1\nforge:\n  kind: github\n  repo: acme/repo\n",
+        )
+        .unwrap();
+        // An organization layer that does not parse: the daemon cannot know its roots.
+        std::fs::write(data_dir.join("org-config.yaml"), "version: 1\nnetwork: [\n").unwrap();
+        let host_paths = yunta_testkit::host::host_paths(tmp.path().join("home"));
+        let no_trust_store = yunta_engine::trust::DaemonCaBundle::load(
+            &host_paths,
+            &data_dir,
+            None,
+            &project_dir,
+            false,
+        )
+        .await;
+
+        let forge = build_production_forge_for_project(
+            &project_dir,
+            &machine_cfg,
+            &person_dir,
+            &host_paths,
+            &no_trust_store,
+        );
+        let err = forge.default_branch().unwrap_err().to_string();
+        assert!(
+            err.contains("org-config.yaml") && err.contains("yunta daemon restart"),
+            "a forge the daemon cannot build a client for must name the configuration, got: {err}"
+        );
     }
 }

@@ -17,14 +17,14 @@ use yunta_domain::merge_queue::MergeQueueItem;
 use yunta_domain::metrics::MetricsSummaryView;
 use yunta_domain::naming::ResolvedWorkspaceNames;
 use yunta_protocol::methods::{
-    AckResult, AdoptionStatusView, AuditExportPage, BoxRunResult, DeploymentStatusResult,
-    DiagnoseBundle, EventsSincePage, IngestionSubmitResult, InitiativeAbortResult,
-    InitiativeCheckResult, InitiativeListResult, KnowledgeGetResult, KnowledgeResolveResult,
-    KnowledgeSearchResult, KnowledgeSourcesResult, KnowledgeSyncResult, LearningProposalsResult,
-    LearningSignalsResult, LearningTriggerResult, MergeQueueStatusView, MergeQueueVerifyResult,
-    Method, MetricsExportResult, MetricsFlakyResult, PolicyStatusView, RunDeleteResult,
-    RunPruneResult, ScheduleEntry, ScheduleFireResult, TokenCreatedView, TokenView, WebhookEntry,
-    WorkflowSaveResult,
+    AckResult, AdoptionStatusView, AuditExportPage, BoxRunResult, DecisionResolveResult,
+    DeploymentStatusResult, DiagnoseBundle, EventsSincePage, IngestionSubmitResult,
+    InitiativeAbortResult, InitiativeCheckResult, InitiativeListResult, KnowledgeGetResult,
+    KnowledgeResolveResult, KnowledgeSearchResult, KnowledgeSourcesResult, KnowledgeSyncResult,
+    LearningProposalsResult, LearningSignalsResult, LearningTriggerResult, MergeQueueStatusView,
+    MergeQueueVerifyResult, Method, MetricsExportResult, MetricsFlakyResult, PolicyStatusView,
+    ProviderProbeResult, RunDeleteResult, RunGrantResult, RunPruneResult, ScheduleEntry,
+    ScheduleFireResult, TokenCreatedView, TokenView, WebhookEntry, WorkflowSaveResult,
 };
 use yunta_protocol::views::{
     DaemonStatusView, DecisionSummaryView, DecisionView, MigrationApplyResult, MigrationPlanView,
@@ -43,16 +43,18 @@ use crate::views::{
 };
 
 pub use self::core::{
-    render_config_value, render_decision_list, render_doctor_maintenance_report,
-    render_doctor_report, render_document_shape, render_project_init, render_project_list,
-    render_provider_models, render_run_delete, render_run_events, render_run_node_status,
-    render_run_prune, render_workflow_save,
+    render_config_value, render_decision_list, render_decision_resolve,
+    render_doctor_maintenance_report, render_doctor_report, render_document_shape,
+    render_project_init, render_project_list, render_provider_models, render_run_delete,
+    render_run_events, render_run_grant, render_run_node_status, render_run_prune,
+    render_workflow_save,
 };
 pub(crate) use self::labels::workflow_place_label;
 pub use self::ops::{
     render_audit_export, render_box_run, render_diagnose, render_policy_status,
-    render_public_events, render_schedule_entry, render_schedule_fire, render_schedule_list,
-    render_token_created, render_token_list, render_webhook_entry, render_webhook_list,
+    render_provider_probe, render_public_events, render_schedule_entry, render_schedule_fire,
+    render_schedule_list, render_token_created, render_token_list, render_webhook_entry,
+    render_webhook_list,
 };
 pub use self::platform::{
     render_adoption_status, render_deployment_status, render_ingestion_submit, render_initiative,
@@ -103,12 +105,16 @@ pub fn render_method_typed(method: Method, val: &Value) -> Option<Document> {
         | Method::RunStart
         | Method::RunStop
         | Method::RunResume
-        | Method::RunGrant
         | Method::RunClose
-        | Method::RunSync
-        | Method::DecisionResolve => serde_json::from_value::<RunView>(val.clone())
+        | Method::RunSync => serde_json::from_value::<RunView>(val.clone())
             .ok()
             .map(|r| render_run_status(&r)),
+        Method::DecisionResolve => serde_json::from_value::<DecisionResolveResult>(val.clone())
+            .ok()
+            .map(|r| render_decision_resolve(&r)),
+        Method::RunGrant => serde_json::from_value::<RunGrantResult>(val.clone())
+            .ok()
+            .map(|r| render_run_grant(&r)),
         Method::RunDelete => serde_json::from_value::<RunDeleteResult>(val.clone())
             .ok()
             .map(|r| render_run_delete(&r)),
@@ -201,6 +207,9 @@ pub fn render_method_typed(method: Method, val: &Value) -> Option<Document> {
                 .ok()
                 .map(|m| render_provider_models(&m))
         }
+        Method::ProviderProbe => serde_json::from_value::<ProviderProbeResult>(val.clone())
+            .ok()
+            .map(|r| render_provider_probe(&r)),
         Method::ConfigGet => Some(render_config_value(val)),
         Method::ConfigCheck => serde_json::from_value::<WorkflowCheckView>(val.clone())
             .ok()

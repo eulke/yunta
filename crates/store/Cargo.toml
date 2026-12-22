@@ -21,6 +21,8 @@ reqwest.workspace = true
 rusqlite = { workspace = true, features = ["bundled", "cache"] }
 rusqlite_migration.workspace = true
 rustls.workspace = true
+rustls-pki-types.workspace = true
+rustls-platform-verifier.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -32,7 +34,6 @@ tokio-postgres-rustls.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 url.workspace = true
-webpki-roots.workspace = true
 yunta-domain.workspace = true
 
 [dev-dependencies]

@@ -4,12 +4,14 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
 
 use tokio::sync::watch;
 use yunta_domain::event::{Actor, CapKind, Event, EventBody, Failure, RunStatus, TurnAllocation};
 use yunta_domain::fold::RunState;
-use yunta_domain::id::{Digest, RunId, SessionId, StepId};
+use yunta_domain::id::{Digest, DurationSpec, NodePath, RunId, SessionId, StepId};
 use yunta_protocol::error::ProtocolError;
+use yunta_sandbox::confinement::ResourceLimits;
 
 use crate::engine::Engine;
 
@@ -146,6 +148,7 @@ impl Budgets {
         engine: &Engine,
         run: &RunId,
         task: bool,
+        node: &NodePath,
         node_limit: Option<u64>,
         independent_review: bool,
     ) -> Result<Option<Failure>, ProtocolError> {
@@ -156,7 +159,7 @@ impl Budgets {
             .claim(
                 &state,
                 ceiling(engine, &state, task),
-                session_ceiling(&state, node_limit).unwrap_or_default(),
+                session_ceiling(&state, node, node_limit).unwrap_or_default(),
                 independent_review,
             )
             .err())
@@ -288,11 +291,82 @@ pub(crate) fn ceiling(engine: &Engine, state: &RunState, task: bool) -> Option<u
     })
 }
 
-pub(super) fn session_ceiling(state: &RunState, node: Option<u64>) -> Option<u64> {
-    node.into_iter()
+/// `node` as the state of the workflow that runs it names it, for the grant readers below: a
+/// called workflow's state names its nodes by their leaf, relative to the call, and a root
+/// node's path is its leaf. Not for the run's own state, which names every node by its full
+/// path.
+pub(super) fn frame_node(node: &NodePath) -> NodePath {
+    NodePath::from_node(&node.leaf())
+}
+
+/// How long a visit of `node` may run: the node's `timeout`, raised by what people granted of
+/// `wall_time` (milliseconds) to the run and to `node`. `None` when the node sets no timeout,
+/// which a grant does not change. `node` is named as `state` names it.
+pub(super) fn node_deadline(
+    state: &RunState,
+    node: &NodePath,
+    timeout: Option<DurationSpec>,
+) -> Option<Duration> {
+    timeout.map(|spec| {
+        Duration::from_secs(spec.0.max(1))
+            + Duration::from_millis(state.granted(CapKind::WallTime, Some(node)))
+    })
+}
+
+/// Milliseconds per second, to raise a whole-second wall limit by a grant in milliseconds.
+const MS_PER_SECOND: u64 = 1_000;
+
+/// Raises a session's watchdog `limits` at `node` by what people granted, to the run and to
+/// `node`, of `wall_time` (milliseconds, rounded up to whole seconds), `memory` (bytes) and
+/// `processes`. A limit the configuration leaves unset stays unset: there is nothing to raise.
+/// `node` is named as `state` names it.
+pub(super) fn raise_session_limits(limits: &mut ResourceLimits, state: &RunState, node: &NodePath) {
+    let granted = |cap| state.granted(cap, Some(node));
+    if let Some(wall) = limits.wall.as_mut() {
+        wall.0 = wall
+            .0
+            .saturating_add(granted(CapKind::WallTime).div_ceil(MS_PER_SECOND));
+    }
+    if let Some(memory) = limits.memory.as_mut() {
+        memory.0 = memory.0.saturating_add(granted(CapKind::Memory));
+    }
+    if let Some(processes) = limits.processes.as_mut() {
+        let extra = u32::try_from(granted(CapKind::Processes)).unwrap_or(u32::MAX);
+        *processes = processes.saturating_add(extra);
+    }
+}
+
+/// The weighted tokens one session at `node` may spend: the tighter of the node's own limit and
+/// the run's per-session limit, raised by what people granted of `session_tokens` to the run and
+/// to `node`. `None` when neither limit is set, which a grant does not change. `node` is named as
+/// `state` names it.
+pub(super) fn session_ceiling(
+    state: &RunState,
+    node: &NodePath,
+    node_limit: Option<u64>,
+) -> Option<u64> {
+    node_limit
+        .into_iter()
         .chain([state.config.limits.weighted_tokens_per_session])
         .filter(|n| *n > 0)
         .min()
+        .map(|limit| limit.saturating_add(state.granted(CapKind::SessionTokens, Some(node))))
+}
+
+/// The bytes the working tree may hold when `node` closes: the configured `limits.disk`, raised
+/// by what people granted of `disk` to the run and to `node`. `None` when no disk limit is set,
+/// which a grant does not change. `node` is named as `state` names it.
+pub(super) fn disk_ceiling(state: &RunState, node: &NodePath) -> Option<u64> {
+    state
+        .config
+        .limits
+        .disk
+        .filter(|limit| limit.0 > 0)
+        .map(|limit| {
+            limit
+                .0
+                .saturating_add(state.granted(CapKind::Disk, Some(node)))
+        })
 }
 
 /// Tasks may use a partial last slot when the run has no competing claims.
@@ -321,6 +395,114 @@ pub(super) fn review_width(room: Option<u64>, count: usize, per_role: Option<u64
 #[cfg(test)]
 mod tests {
     use super::*;
+    use yunta_domain::id::ByteSize;
+
+    fn sort() -> NodePath {
+        NodePath::parse("sort").unwrap()
+    }
+
+    fn other() -> NodePath {
+        NodePath::parse("other").unwrap()
+    }
+
+    /// `state` after people granted each of `grants`, `(cap, amount, node)`, in that order.
+    fn granted(mut state: RunState, grants: &[(CapKind, u64, Option<NodePath>)]) -> RunState {
+        for (seq, (cap, amount, node)) in (1..).zip(grants) {
+            let event = Event {
+                run: RunId::example(),
+                seq: yunta_domain::id::Seq::new(seq).unwrap(),
+                at: yunta_domain::id::Timestamp::example(),
+                actor: Actor::engine(),
+                body: EventBody::GrantRecorded {
+                    cap: *cap,
+                    amount: *amount,
+                    node: node.clone(),
+                },
+            };
+            state = yunta_domain::fold::fold(state, &event);
+        }
+        state
+    }
+
+    #[test]
+    fn a_session_token_grant_raises_the_session_ceiling_at_its_scope() {
+        let mut state = RunState::default();
+        state.config.limits.weighted_tokens_per_session = 80_000;
+        let state = granted(state, &[(CapKind::SessionTokens, 20_000, Some(sort()))]);
+        assert_eq!(session_ceiling(&state, &sort(), None), Some(100_000));
+        assert_eq!(session_ceiling(&state, &sort(), Some(50_000)), Some(70_000));
+        assert_eq!(session_ceiling(&state, &other(), None), Some(80_000));
+        let state = granted(state, &[(CapKind::SessionTokens, 1_000, None)]);
+        assert_eq!(session_ceiling(&state, &sort(), None), Some(101_000));
+        assert_eq!(session_ceiling(&state, &other(), None), Some(81_000));
+        let mut unlimited = state;
+        unlimited.config.limits.weighted_tokens_per_session = 0;
+        assert_eq!(session_ceiling(&unlimited, &sort(), None), None);
+    }
+
+    #[test]
+    fn a_wall_time_grant_moves_the_deadline_of_its_node() {
+        let state = granted(
+            RunState::default(),
+            &[(CapKind::WallTime, 1_500, Some(sort()))],
+        );
+        let timeout = Some(DurationSpec(60));
+        assert_eq!(
+            node_deadline(&state, &sort(), timeout),
+            Some(Duration::from_millis(61_500))
+        );
+        assert_eq!(
+            node_deadline(&state, &other(), timeout),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(node_deadline(&state, &sort(), None), None);
+    }
+
+    #[test]
+    fn a_grant_raises_the_session_box_limits_of_its_node() {
+        let state = granted(
+            RunState::default(),
+            &[
+                (CapKind::WallTime, 1_500, Some(sort())),
+                (CapKind::Memory, 4_096, Some(sort())),
+                (CapKind::Processes, 2, Some(sort())),
+            ],
+        );
+        let limits = ResourceLimits {
+            idle: None,
+            wall: Some(DurationSpec(60)),
+            memory: Some(ByteSize(1 << 20)),
+            processes: Some(8),
+        };
+        let mut raised = limits.clone();
+        raise_session_limits(&mut raised, &state, &sort());
+        assert_eq!(
+            raised,
+            ResourceLimits {
+                idle: None,
+                wall: Some(DurationSpec(62)),
+                memory: Some(ByteSize((1 << 20) + 4_096)),
+                processes: Some(10),
+            }
+        );
+        let mut untouched = limits.clone();
+        raise_session_limits(&mut untouched, &state, &other());
+        assert_eq!(untouched, limits);
+        let mut unset = ResourceLimits::default();
+        raise_session_limits(&mut unset, &state, &sort());
+        assert_eq!(unset, ResourceLimits::default());
+    }
+
+    #[test]
+    fn a_disk_grant_raises_the_tree_ceiling_of_its_node() {
+        let mut state = RunState::default();
+        state.config.limits.disk = Some(ByteSize(1_000));
+        let mut state = granted(state, &[(CapKind::Disk, 500, Some(sort()))]);
+        assert_eq!(disk_ceiling(&state, &sort()), Some(1_500));
+        assert_eq!(disk_ceiling(&state, &other()), Some(1_000));
+        state.config.limits.disk = None;
+        assert_eq!(disk_ceiling(&state, &sort()), None);
+    }
 
     #[test]
     fn review_shortfall_and_reported_excess_are_distinct() {

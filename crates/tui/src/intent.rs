@@ -15,7 +15,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use yunta_client::core::ClientCore;
 use yunta_domain::document::{Part, Passage, Receipt};
 use yunta_domain::event::Event;
-use yunta_domain::id::{DecisionId, GateId, OptionId, RunId};
+use yunta_domain::id::{DecisionId, OptionId, RunId};
 use yunta_domain::initiative::InitiativeView;
 use yunta_domain::knowledge::KnowledgeSourceSpec;
 use yunta_domain::learning::LearningProposal;
@@ -23,14 +23,15 @@ use yunta_domain::metrics::{FlakyTestRecord, MetricsSummaryView};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
     ConfigCheckParams, ConfigSaveParams, DecisionGetParams, DecisionMarkOpenedParams,
-    DecisionNoteParams, DecisionResolveParams, InitiativeIdParams, InitiativeListResult,
-    KnowledgeSearchHit, KnowledgeSearchParams, KnowledgeSearchResult, KnowledgeSourcesResult,
-    KnowledgeSyncParams, KnowledgeSyncResult, LearningDismissParams, LearningProposalsResult,
-    MergeQueueEvictParams, MergeQueueItemIdParams, MergeQueueStatusView, Method,
-    MetricsFlakyResult, PackParams, PolicyStatusView, PreflightMode, ProjectInitParams, Role,
-    RunDeleteParams, RunGrantParams, RunListParams, RunPreflightParams, RunPruneParams,
-    RunPruneResult, RunRequest, RunResumeParams, SessionMessageParams, WorkflowCheckParams,
-    WorkflowGetParams, WorkflowGraphParams, WorkflowSaveParams, WorkflowSaveResult,
+    DecisionNoteParams, DecisionResolveParams, DecisionResolveResult, InitiativeIdParams,
+    InitiativeListResult, KnowledgeSearchHit, KnowledgeSearchParams, KnowledgeSearchResult,
+    KnowledgeSourcesResult, KnowledgeSyncParams, KnowledgeSyncResult, LearningDismissParams,
+    LearningProposalsResult, MergeQueueEvictParams, MergeQueueItemIdParams, MergeQueueStatusView,
+    Method, MetricsFlakyResult, PackParams, PolicyStatusView, PreflightMode, ProjectInitParams,
+    ProviderProbeParams, ProviderProbeResult, Role, RunDeleteParams, RunGrantParams,
+    RunGrantResult, RunListParams, RunPreflightParams, RunPruneParams, RunPruneResult, RunRequest,
+    RunResumeParams, RunStartParams, SessionMessageParams, WorkflowCheckParams, WorkflowGetParams,
+    WorkflowGraphParams, WorkflowSaveParams, WorkflowSaveResult,
 };
 use yunta_protocol::rpc::RpcNotification;
 use yunta_protocol::views::{
@@ -116,10 +117,11 @@ pub enum Effect {
     GetRunEvents {
         run_id: RunId,
     },
+    /// Asks `run.preflight` in readiness mode with what the start form holds; `request_id`
+    /// tells its answer from the answer to an older ask.
     RunPreflight {
         request_id: u64,
-        workflow: String,
-        gates: BTreeMap<String, String>,
+        run: RunRequest,
     },
     PreviewProjectInit,
     InitProject {
@@ -132,11 +134,15 @@ pub enum Effect {
         expected_revisions: BTreeMap<String, String>,
     },
     GetProviderModels,
+    /// Proves how one provider would launch on the daemon's machine; no turn is sent.
+    ProbeProvider {
+        provider: String,
+    },
+    /// Starts a run with what the start form holds, the values its last `run.preflight` carried,
+    /// asking for the answer as soon as the run exists: the form holds still until it lands, and
+    /// the run then goes on live.
     StartRun {
-        workflow: String,
-        request: Option<String>,
-        gates: BTreeMap<String, String>,
-        inputs: BTreeMap<String, String>,
+        run: RunRequest,
     },
     StopRun {
         run_id: RunId,
@@ -147,8 +153,9 @@ pub enum Effect {
     },
     GrantRun {
         run_id: RunId,
-        cap: String,
-        amount: u64,
+        cap: yunta_domain::event::CapKind,
+        /// In the cap's notation, as a person writes it; the engine reads it.
+        amount: String,
     },
     CloseRun {
         run_id: RunId,
@@ -277,6 +284,7 @@ impl Effect {
             Self::LoadMigrationPlan => Method::MigrationPlan,
             Self::ApplyMigrations { .. } => Method::MigrationApply,
             Self::GetProviderModels => Method::ProviderModels,
+            Self::ProbeProvider { .. } => Method::ProviderProbe,
             Self::StartRun { .. } => Method::RunStart,
             Self::StopRun { .. } => Method::RunStop,
             Self::ResumeRun { .. } => Method::RunResume,
@@ -372,9 +380,10 @@ impl Effect {
                 message: None,
                 delegated_actor: None,
             }),
-            Self::RunPreflight {
-                workflow, gates, ..
-            } => to_run_preflight_json(workflow, gates),
+            Self::RunPreflight { run, .. } => to_json(RunPreflightParams {
+                run: run.clone(),
+                mode: PreflightMode::Readiness,
+            }),
             Self::PreviewProjectInit => to_json(ProjectInitParams {
                 force: false,
                 dry_run: true,
@@ -396,12 +405,16 @@ impl Effect {
                 expected_revisions: expected_revisions.clone(),
             }),
             Self::GetProviderModels => json!({}),
-            Self::StartRun {
-                workflow,
-                request,
-                gates,
-                inputs,
-            } => to_run_request_json(workflow, request, gates, inputs),
+            Self::ProbeProvider { provider } => to_json(ProviderProbeParams {
+                provider: provider.clone(),
+                project: None,
+                loads: None,
+                turn: false,
+            }),
+            Self::StartRun { run } => to_json(RunStartParams {
+                run: run.clone(),
+                return_after_commit: true,
+            }),
             Self::ResumeRun { run_id, runner } => to_json(RunResumeParams {
                 run_id: run_id.clone(),
                 grant_tokens: None,
@@ -416,8 +429,9 @@ impl Effect {
                 amount,
             } => to_json(RunGrantParams {
                 run_id: run_id.clone(),
-                cap: cap.clone(),
-                amount: *amount,
+                cap: *cap,
+                amount: amount.clone(),
+                node: None,
                 delegated_actor: None,
             }),
             Self::DeleteRun { run_id, force } => to_json(RunDeleteParams {
@@ -656,14 +670,29 @@ impl Effect {
                 News::ProviderModelsLoaded,
                 News::ProviderModelsFailed,
             ),
+            Self::ProbeProvider { provider } => {
+                let provider = provider.clone();
+                let failed = provider.clone();
+                decode_or_map::<ProviderProbeResult>(
+                    val,
+                    |result| News::ProviderProbed {
+                        provider,
+                        result: Box::new(result),
+                    },
+                    |error| News::ProviderProbeFailed {
+                        provider: failed,
+                        error,
+                    },
+                )
+            }
             Self::StartRun { .. } => {
                 decode_or_map::<RunView>(val, News::RunStarted, News::StartRunFailed)
             }
             Self::StopRun { .. }
             | Self::ResumeRun { .. }
-            | Self::GrantRun { .. }
             | Self::CloseRun { .. }
             | Self::SyncRun { .. } => decode_or_err::<RunView>(val, News::RunUpdated),
+            Self::GrantRun { .. } => decode_or_err::<RunGrantResult>(val, News::RunGranted),
             Self::DeleteRun { run_id, .. } => News::RunDeleted(run_id.clone()),
             Self::PruneRuns { .. } => decode_or_err::<RunPruneResult>(val, News::PruneCompleted),
             Self::GetDecision { .. } => {
@@ -682,13 +711,13 @@ impl Effect {
                 })
             }
             Self::ResolveDecision { decision_id, .. } => {
-                decode_or_err::<RunView>(val, |run| News::DecisionResolved {
+                decode_or_err::<DecisionResolveResult>(val, |resolved| News::DecisionResolved {
                     decision_id: decision_id.clone(),
-                    run,
+                    resolved,
                 })
             }
-            Self::SteerSession { .. } => News::SessionSteered,
-            Self::InterruptSession { .. } => News::SessionInterrupted,
+            Self::SteerSession { run_id, .. } => News::SessionSteered(run_id.clone()),
+            Self::InterruptSession { run_id } => News::SessionInterrupted(run_id.clone()),
             Self::GetDaemonStatus => decode_or_err::<DaemonStatusView>(val, News::DaemonStatus),
             Self::GetProviderStatus => {
                 decode_or_err::<Vec<ProviderStatusView>>(val, News::ProvidersLoaded)
@@ -843,40 +872,6 @@ fn to_json<T: serde::Serialize>(val: T) -> Value {
     serde_json::to_value(val).unwrap_or_else(|_| json!({}))
 }
 
-fn to_run_preflight_json(workflow: &str, gates: &BTreeMap<String, String>) -> Value {
-    let typed_gates = gates
-        .iter()
-        .filter_map(|(k, v)| Some((GateId::parse(k).ok()?, OptionId::parse(v).ok()?)))
-        .collect();
-    to_json(RunPreflightParams {
-        run: RunRequest {
-            workflow: workflow.to_string(),
-            gates: typed_gates,
-            ..RunRequest::default()
-        },
-        mode: PreflightMode::Readiness,
-    })
-}
-
-fn to_run_request_json(
-    workflow: &str,
-    request: &Option<String>,
-    gates: &BTreeMap<String, String>,
-    inputs: &BTreeMap<String, String>,
-) -> Value {
-    let typed_gates = gates
-        .iter()
-        .filter_map(|(k, v)| Some((GateId::parse(k).ok()?, OptionId::parse(v).ok()?)))
-        .collect();
-    to_json(RunRequest {
-        workflow: workflow.to_string(),
-        request: request.clone(),
-        inputs: inputs.clone(),
-        gates: typed_gates,
-        ..RunRequest::default()
-    })
-}
-
 fn decode_or_err<T: serde::de::DeserializeOwned>(
     val: Value,
     build: impl FnOnce(T) -> News,
@@ -923,6 +918,14 @@ pub enum News {
     MigrationFailed(ProtocolError),
     ProviderModelsLoaded(Vec<ProviderModelCatalogView>),
     ProviderModelsFailed(ProtocolError),
+    ProviderProbed {
+        provider: String,
+        result: Box<ProviderProbeResult>,
+    },
+    ProviderProbeFailed {
+        provider: String,
+        error: ProtocolError,
+    },
     RunsLoaded(Vec<RunView>),
     WorkflowsLoaded(Vec<WorkflowSummaryView>),
     WorkflowLoaded(WorkflowSourceView),
@@ -934,6 +937,8 @@ pub enum News {
     RunStarted(RunView),
     RunLoaded(RunView),
     RunUpdated(RunView),
+    /// A grant recorded, with the engine's sentence for what it raised.
+    RunGranted(RunGrantResult),
     RunDeleted(RunId),
     PruneCompleted(RunPruneResult),
     RunReceiptLoaded {
@@ -958,9 +963,21 @@ pub enum News {
         scope: Option<SettingsScope>,
         error: ProtocolError,
     },
+    /// The engine recorded the answer to `decision_id`: the run after it, and what it applied.
     DecisionResolved {
         decision_id: DecisionId,
-        run: RunView,
+        resolved: DecisionResolveResult,
+    },
+    /// The engine refused a resolution of `decision_id` of `run_id`; the decision stays open.
+    DecisionResolveFailed {
+        run_id: RunId,
+        decision_id: DecisionId,
+        error: ProtocolError,
+    },
+    /// A read of `decision_id` failed; what it was asked for is not answered.
+    DecisionReadFailed {
+        decision_id: DecisionId,
+        error: ProtocolError,
     },
     DecisionPlaceMarked,
     DecisionRequested {
@@ -969,8 +986,16 @@ pub enum News {
         decisions: Vec<DecisionSummaryView>,
     },
     VoiceReceived(VoiceMessage),
-    SessionSteered,
-    SessionInterrupted,
+    /// The live session of the run took the steering message.
+    SessionSteered(RunId),
+    /// The live session of the run took the interrupt.
+    SessionInterrupted(RunId),
+    /// The engine refused a command a person gave about the run (stop, resume, grant, close,
+    /// sync, delete, steer, interrupt).
+    RunRefused {
+        run_id: RunId,
+        error: ProtocolError,
+    },
     DaemonStatus(DaemonStatusView),
     ProvidersLoaded(Vec<ProviderStatusView>),
     MergeQueueLoaded(MergeQueueStatusView),
@@ -1272,6 +1297,7 @@ pub fn fuzzy_rank<T>(query: &str, items: &[T], text_of: impl Fn(&T) -> String) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use yunta_domain::id::GateId;
 
     #[test]
     fn grapheme_backspace_and_paste_sanitization_are_safe() {
@@ -1314,8 +1340,10 @@ mod tests {
             },
             Effect::RunPreflight {
                 request_id: 1,
-                workflow: "w".into(),
-                gates: BTreeMap::new(),
+                run: RunRequest {
+                    workflow: "w".into(),
+                    ..RunRequest::default()
+                },
             },
             Effect::PreviewProjectInit,
             Effect::InitProject { force: false },
@@ -1326,11 +1354,14 @@ mod tests {
                 expected_revisions: BTreeMap::new(),
             },
             Effect::GetProviderModels,
+            Effect::ProbeProvider {
+                provider: "codex".into(),
+            },
             Effect::StartRun {
-                workflow: "w".into(),
-                request: None,
-                gates: BTreeMap::new(),
-                inputs: BTreeMap::new(),
+                run: RunRequest {
+                    workflow: "w".into(),
+                    ..RunRequest::default()
+                },
             },
             Effect::StopRun {
                 run_id: run_id.clone(),
@@ -1341,8 +1372,8 @@ mod tests {
             },
             Effect::GrantRun {
                 run_id: run_id.clone(),
-                cap: "tokens".into(),
-                amount: 1000,
+                cap: yunta_domain::event::CapKind::Tokens,
+                amount: "1000".into(),
             },
             Effect::CloseRun {
                 run_id: run_id.clone(),
@@ -1457,28 +1488,33 @@ mod tests {
     }
 
     #[test]
-    fn run_preflight_serializes_as_typed_run_request_and_decode_errors_map_to_typed_failures() {
-        let mut gates = BTreeMap::new();
-        gates.insert("plan".to_string(), "approve".to_string());
+    fn run_preflight_and_run_start_carry_the_same_request_and_decode_errors_map_to_typed_failures()
+    {
+        let run = RunRequest {
+            workflow: "fragua".into(),
+            request: Some("Fix it".into()),
+            inputs: BTreeMap::from([("ticket".to_string(), "T-1".to_string())]),
+            gates: BTreeMap::from([(
+                GateId::parse("plan").expect("gate"),
+                OptionId::parse("approve").expect("option"),
+            )]),
+            ..RunRequest::default()
+        };
         let eff = Effect::RunPreflight {
             request_id: 7,
-            workflow: "fragua".into(),
-            gates,
+            run: run.clone(),
         };
-        let encoded = eff.to_rpc_params();
-        let parsed: RunPreflightParams = serde_json::from_value(encoded)
+        let parsed: RunPreflightParams = serde_json::from_value(eff.to_rpc_params())
             .expect("RunPreflight params must parse as RunPreflightParams");
         assert_eq!(parsed.mode, PreflightMode::Readiness);
-        assert_eq!(parsed.run.workflow, "fragua");
-        assert!(parsed.run.request.is_none());
-        assert!(parsed.run.inputs.is_empty());
-        assert_eq!(
-            parsed
-                .run
-                .gates
-                .get(&GateId::parse("plan").expect("gate"))
-                .map(OptionId::as_str),
-            Some("approve")
+        assert_eq!(parsed.run, run);
+        let started: RunStartParams =
+            serde_json::from_value(Effect::StartRun { run: run.clone() }.to_rpc_params())
+                .expect("StartRun params must parse as RunStartParams");
+        assert_eq!(started.run, run);
+        assert!(
+            started.return_after_commit,
+            "a start asks for the answer as soon as the run exists"
         );
 
         let bad_preflight = eff.decode_response(json!({ "unexpected": true }));

@@ -1,8 +1,8 @@
 //! Persistent Agent Client Protocol (ACP) driver over JSON-RPC 2.0 stdio,
 //! powered by the official `agent-client-protocol` Rust SDK.
 //!
-//! Speaks ACP for Antigravity (`agy acp --include-default-customizations=false
-//! --add-dir <skills_dir>`) and any other ACP-compatible coding CLI. Never
+//! Speaks ACP for Antigravity (`agy acp --add-dir <skills_dir>`, followed by the launch's own
+//! arguments) and any other ACP-compatible coding CLI. Never
 //! advertises ACP `fs` or `terminal` client capabilities so the confined agent
 //! cannot escape OS confinement through the daemon.
 
@@ -23,6 +23,7 @@ use yunta_sandbox::env::{SecretRedactor, StreamingRedactor};
 use yunta_sandbox::process::{ActivityTracker, ConfinedChild, ProcessGroupKiller};
 
 use crate::declaration::{CapabilitySet, DegradedCapability, ProviderKind};
+use crate::launch::{write_launch_files, PrivateFiles};
 use crate::port::{
     classify_exit_failure, classify_provider_error, BoxFuture, PermissionDecision, PolicyBroker,
     ProviderError, ProviderRuntime, Session, SessionControl, SessionEnd, SessionEvent,
@@ -84,6 +85,8 @@ struct AcpControl {
     activity: ActivityTracker,
     redactor: SecretRedactor,
     closed: Arc<Mutex<bool>>,
+    /// Removed when the session ends, with the control.
+    _private_files: PrivateFiles,
 }
 
 impl SessionControl for AcpControl {
@@ -322,28 +325,25 @@ fn acp_initialize_params() -> Value {
 async fn open_acp(spec: SessionSpec) -> Result<Session, ProviderError> {
     tokio::fs::create_dir_all(&spec.session_dir).await?;
 
-    let materialized = materialize_skills(&spec.session_dir, spec.provider.skills, &spec.skills)?;
+    let materialized = materialize_skills(
+        &spec.session_dir,
+        spec.provider.declaration.skills,
+        &spec.skills,
+    )?;
 
-    let mut args = spec.provider.default_args.clone();
-    if spec.provider.skills == crate::declaration::SkillDelivery::AcpAddDir {
-        if !spec.load_person_config {
-            args.push("--include-default-customizations=false".to_string());
-        }
+    let mut flags = Vec::new();
+    if spec.provider.declaration.skills == crate::declaration::SkillDelivery::AcpAddDir {
         if let Some(skills_root) = &materialized.root_dir {
-            args.push("--add-dir".to_string());
-            args.push(skills_root.to_string_lossy().into_owned());
+            flags.push("--add-dir".to_string());
+            flags.push(skills_root.to_string_lossy().into_owned());
         }
     }
-    args.extend(spec.extra_args.iter().cloned());
 
-    let program = crate::discovery::resolve_session_program(
-        spec.program_override.as_deref(),
-        &spec.provider.binary,
-        &spec.confinement,
-    );
-    let wrapped = wrap_command(&spec.confinement, &program, &args)?;
+    let args = spec.launch.args(flags);
+    let private_files = write_launch_files(&spec.launch.files).await?;
+    let wrapped = wrap_command(&spec.launch.confinement, &spec.launch.program, &args)?;
     let backend = wrapped.backend;
-    let mut confined = ConfinedChild::spawn(wrapped, spec.session_id.clone())?;
+    let mut confined = ConfinedChild::spawn(wrapped, spec.process_mark.clone())?;
 
     let stdin = confined
         .child
@@ -367,7 +367,7 @@ async fn open_acp(spec: SessionSpec) -> Result<Session, ProviderError> {
     let turn_text_arc = Arc::new(Mutex::new(String::new()));
     let voice_redactor_arc = Arc::new(Mutex::new(spec.redactor.streaming()));
     let prev_usage_arc = Arc::new(Mutex::new(AcpUsageState {
-        unknown_scope: spec.provider.builtin.is_none() || spec.resume_handle.is_some(),
+        unknown_scope: spec.provider.declaration.builtin.is_none() || spec.resume_handle.is_some(),
         ..Default::default()
     }));
     let pending_writes_arc: Arc<Mutex<HashMap<String, Vec<PathBuf>>>> =
@@ -783,8 +783,8 @@ async fn open_acp(spec: SessionSpec) -> Result<Session, ProviderError> {
     if let Ok(mut slot) = wd_slot.lock() {
         if let Some(entry) = slot.as_mut() {
             *entry = Some(spawn_session_watchdog(
-                spec.session_id.clone(),
-                spec.confinement.limits.clone(),
+                spec.process_mark.clone(),
+                spec.launch.confinement.limits.clone(),
                 activity.clone(),
                 writer.clone(),
                 Some(Arc::clone(&shutdown_tx_arc)),
@@ -821,6 +821,7 @@ async fn open_acp(spec: SessionSpec) -> Result<Session, ProviderError> {
         activity,
         redactor: spec.redactor.clone(),
         closed: closed_arc,
+        _private_files: private_files,
     });
 
     Ok(Session {

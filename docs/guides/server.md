@@ -75,7 +75,7 @@ Project-scoped tokens fail closed (`project_scope_denied`) outside their bound p
 
 ## Connect from remote hosts and Windows
 
-Pass `--server` and `--token` (or set `YUNTA_SERVER` and `YUNTA_TOKEN`). Set `YUNTA_CA_CERT` for a private enterprise CA and `YUNTA_CLIENT_IDENTITY_PEM` for mTLS:
+Pass `--server` and `--token` (or set `YUNTA_SERVER` and `YUNTA_TOKEN`). Set `YUNTA_CA_CERT` for a private enterprise CA, trusted on top of the system's roots by every client-side process (these commands, `yunta login`, `yunta worker`, and the bridges), and `YUNTA_CLIENT_IDENTITY_PEM` for mTLS:
 
 ```bash
 yunta --server https://yunta.internal:8443 --token "$YUNTA_TOKEN" list --runs
@@ -91,7 +91,7 @@ Remote servers do not maintain a personal workflow layer (`scope: "person"` fail
 
 - **Idempotent cron schedules:** `yunta schedule set <name> <workflow> <cron>` (and `.yunta/schedules.yaml`) evaluates five-field UTC cron expressions on the active leader, persists claimed `(name, fire_at_ms)` slots to avoid double-firing across restarts, and enforces `catchup` (`skip`, `once`) and `overlap` (`skip`, `queue`, `allow`).
 - **Signed webhooks and SSRF guards:** `yunta webhook set <name> <url> <secret>` atomically enqueues outward public events, redacts secrets while keeping JSON valid, signs requests with HMAC-SHA256 (`X-Yunta-Timestamp`, `X-Yunta-Signature`), blocks cloud-metadata and private/loopback IPs by default (override with `YUNTA_WEBHOOK_ALLOW_PRIVATE=1` on internal networks), retries with exponential backoff, and tracks exhausted deliveries in `/healthz`. OIDC fetches apply the same private-IP guard (`YUNTA_OIDC_ALLOW_PRIVATE=1`).
-- **Corporate outbound proxies:** Set `network.upstream_proxy` in `machine`, `organization`, or `person` layers (rejected in project YAML) to chain confined session traffic through an enterprise proxy while keeping private-IP and metadata SSRF guards active.
+- **Corporate outbound proxies:** Set `network.upstream_proxy` in `machine`, `organization`, or `person` layers (rejected in project YAML) to chain confined session traffic through an enterprise proxy while keeping private-IP and metadata SSRF guards active. Behind TLS inspection, `network.ca_bundle` in the `machine` or `organization` layer gives webhook delivery, OIDC discovery and JWKS, the model gateway's upstream, knowledge search, the GitHub forge, the S3 blob store, and the PostgreSQL control store the same roots as every launched session; the daemon reads it at start (see [Corporate TLS root CAs](configure.md#corporate-tls-root-cas-and-upstream-proxies)).
 - **Multi-repository local daemons:** A single local daemon serves multiple local repositories via the Unix-socket handshake, pins each repository under a stable project slug, binds its loopback web UI to a deterministic port in `49152..60000`, exits after `15m` idle when auto-started, and automatically hands off to a rebuilt binary when idle.
 - **Rolling logs and redacted diagnostics:** Daemon logs write JSON lines to `<data_dir>/logs/daemon.log*` (daily rotation, 7-day retention, filtered by `YUNTA_LOG`). Run `yunta diagnose [run-id] --output diagnose.tar.gz` to export a redacted diagnostic bundle.
 
