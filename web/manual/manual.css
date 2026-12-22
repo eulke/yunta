@@ -524,9 +524,116 @@ h1 {
   text-wrap: balance;
 }
 
+.home .layout {
+  display: block;
+  max-width: 800px;
+}
+.home .toc {
+  display: none;
+}
 .home h1 {
-  font-size: clamp(32px, 3.2vw, 44px);
-  max-width: 18em;
+  font-size: clamp(28px, 3vw, 36px);
+  letter-spacing: -0.045em;
+}
+.home h1 + p {
+  margin: 0.25em 0 1.4em;
+  color: var(--s-ink-muted);
+  font-size: 14px;
+}
+.home .search-box {
+  width: 100%;
+  margin-bottom: 20px;
+}
+.home #results {
+  width: 100%;
+  max-height: min(58vh, 440px);
+}
+.home .search-box input {
+  min-height: 38px;
+  background: var(--s-surface-base);
+}
+.practice {
+  display: inline-flex;
+  align-items: center;
+  margin-left: auto;
+  border-radius: var(--s-radius-sm);
+  background: var(--s-tone-accent-fg);
+  color: var(--s-surface-base);
+  padding: 6px 12px;
+  text-decoration: none;
+  font-size: 13px;
+  font-weight: 600;
+}
+.practice:hover {
+  color: var(--s-surface-base);
+  text-decoration: underline;
+}
+.task-list {
+  display: grid;
+  border: 1px solid var(--s-border-default);
+  border-radius: var(--s-radius-lg);
+  overflow: hidden;
+}
+.task-list a {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: center;
+  gap: 14px;
+  padding: 13px 16px;
+  font-size: 13px;
+  text-decoration: none;
+  color: var(--s-ink-muted);
+}
+.task-list a + a {
+  border-top: 1px solid var(--s-border-subtle);
+}
+.task-list strong {
+  display: block;
+  font-size: 14px;
+  font-weight: 600;
+}
+.task-list a::after {
+  content: "";
+  border: solid currentColor;
+  border-width: 1.5px 1.5px 0 0;
+  width: 6px;
+  height: 6px;
+  transform: rotate(45deg);
+  margin-right: 6px;
+}
+.task-list a:hover,
+.task-list a:focus-visible {
+  background: var(--s-ctrl-highlight);
+  text-decoration: none;
+  outline-offset: -3px;
+}
+.guide-jump {
+  display: inline-block;
+  margin: 1em 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+.home .guide-jump + h2 {
+  margin-top: 0.75em;
+  padding-top: 1em;
+}
+@media (min-width: 901px) {
+  .home #topics {
+    display: none;
+  }
+}
+@media (max-width: 410px) {
+  .home .bar {
+    padding-inline: 10px;
+    gap: 5px;
+  }
+  .home .practice {
+    padding-inline: 8px;
+    font-size: 12px;
+  }
+  .home .brand img {
+    width: 70px;
+  }
 }
 
 h2 {

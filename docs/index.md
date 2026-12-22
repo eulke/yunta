@@ -1,10 +1,19 @@
-# Agents write code. Yunta runs the workflow.
+# What do you want to do?
+
+Find a guide or try a working example.
+
+1. [Run without an AI model](tutorial.md#practice-in-a-new-folder) — Start with a file check and a decision.
+2. [Connect my project](guides/configure.md#initialize-the-project) — Prepare a Git repository and check prerequisites.
+3. [Review a change](guides/web.md#review-changes-in-decision-desk) — Read the patch and compare its proof before signing.
+4. [Handle an interruption](guides/web.md#handle-a-failure-during-a-review) — Resolve a failure and return to your draft.
+5. [Fix a missing receipt.txt](tutorial.md#recover-from-a-failed-command) — Recover from a failed file check.
+6. [Verify a receipt](tutorial.md#verify-the-receipt) — Check the recorded outcome against the event log.
+
+## Agents write code. Yunta runs the workflow.
 
 Yunta is a workflow engine for software teams working with coding agents. Keep steps, file scopes, checks, and human decision gates in Git. Give a model one confined job at a time—Yunta evaluates the tests and policies that decide what happens next.
 
 ![A workflow in Git runs a confined editing agent inside an OS sandbox scoped to src/**, runs invariant tests outside the agent, and opens human review only on passing checks.](assets/flow.svg)
-
-[Try a local check](tutorial.md#practice-in-a-new-folder) · [Recover from a failed command](tutorial.md#recover-from-a-failed-command) · [Verify a receipt](tutorial.md#verify-the-receipt)
 
 ## The mental model in four pieces
 

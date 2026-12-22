@@ -206,3 +206,20 @@ test("recovery search supports punctuation, keyboard dismissal and the current p
   await expect(page.locator("#pick-up-a-review")).toBeFocused();
   await expect(page.locator("#results")).toBeHidden();
 });
+
+test("home tasks take a reader directly to the matching instructions", async ({ page }) => {
+  await page.goto(home);
+  const actions = page.getByRole("navigation", { name: "Start here" }).getByRole("link");
+  const destinations = await actions.evaluateAll((links) =>
+    links.map((link) => (link as HTMLAnchorElement).href),
+  );
+  expect(destinations.length).toBeGreaterThan(4);
+  for (const [index, destination] of destinations.entries()) {
+    await actions.nth(index).press("Enter");
+    await expect(page).toHaveURL(destination);
+    await expect(page.locator(new URL(destination).hash)).toBeFocused();
+    await page.goBack();
+  }
+  await page.getByRole("link", { name: "Try an example" }).click();
+  await expect(page).toHaveURL(destinations[0]);
+});
