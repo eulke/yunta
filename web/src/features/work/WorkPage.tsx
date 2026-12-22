@@ -38,6 +38,7 @@ import { hasMinimumRole } from "../../protocol/client";
 import type { RunPruneResult, RunView } from "../../protocol/generated";
 import {
   useMaintenanceState,
+  useOptionalRealtimeConnectionState,
   usePolicyStatus,
   useProviders,
   useRunMutations,
@@ -74,6 +75,7 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
   const providersQuery = useProviders(workspaceReady);
   const runsQuery = useRuns(statusFilter === "all", workspaceReady, activeProject);
   const mutations = useRunMutations();
+  const connected = useOptionalRealtimeConnectionState() === "connected";
 
   const canRun = hasMinimumRole(initQuery.data?.role, "runner");
   const canApprove = hasMinimumRole(initQuery.data?.role, "approver");
@@ -157,13 +159,26 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
     parsedGrantAmount > 0 &&
     (grantCap !== "tokens" ||
       Number.isSafeInteger((grantTarget?.usage.cap ?? 0) + parsedGrantAmount));
-  const unchanged = (target: RunView | null) =>
-    !runsQuery.isError &&
-    !!target &&
-    rawRuns.some((item) => item.id === target.id && item.revision === target.revision);
+  const actionBlocker = (target: RunView | null) => {
+    if (!target) return undefined;
+    if (!connected || runsQuery.isPaused)
+      return "Reconnect to review the current run before confirming.";
+    if (runsQuery.isError) return "Could not check the run. Close this dialog and retry.";
+    if (!workspaceReady || runsQuery.isFetching) return "Checking the current run…";
+    if (!rawRuns.some((item) => item.id === target.id && item.revision === target.revision)) {
+      return "This run changed. Close and review it again.";
+    }
+    return undefined;
+  };
+  const stopOrResumeBlocker = actionBlocker(pendingAction?.run ?? null);
+  const closeBlocker = actionBlocker(closeTarget);
+  const deleteBlocker = actionBlocker(deleteTarget);
+  const grantBlocker = actionBlocker(grantTarget);
+  const runnerBlocker = actionBlocker(runnerTarget);
+  const runnerReady = canRun && !runnerBlocker && !!selectedRunner.trim();
   const grantUnit =
     grantCap === "tokens" ? "weighted tokens" : grantCap === "wall_time" ? "seconds" : "visits";
-  const grantReady = canApprove && unchanged(grantTarget) && grantAmountValid;
+  const grantReady = canApprove && !grantBlocker && grantAmountValid;
   const actionMutation = pendingAction?.action === "stop" ? mutations.stopRun : mutations.resumeRun;
 
   return (
@@ -313,8 +328,10 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
             {runsQuery.isError ? (
               <ErrorBanner error={runsQuery.error} onRetry={() => void runsQuery.refetch()} />
             ) : null}
-            {mutations.stopRun.isError ? <ErrorBanner error={mutations.stopRun.error} /> : null}
-            {!runnerTarget && mutations.resumeRun.isError ? (
+            {!pendingAction && mutations.stopRun.isError ? (
+              <ErrorBanner error={mutations.stopRun.error} />
+            ) : null}
+            {!pendingAction && !runnerTarget && mutations.resumeRun.isError ? (
               <ErrorBanner error={mutations.resumeRun.error} />
             ) : null}
             {mutations.syncRun.isError ? <ErrorBanner error={mutations.syncRun.error} /> : null}
@@ -417,12 +434,12 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
           confirmLabel={pendingAction.action === "stop" ? "Stop run" : "Resume run"}
           confirmTone={pendingAction.action === "stop" ? "danger" : "primary"}
           busy={actionMutation.isPending}
-          disabled={!canRun || !unchanged(pendingAction.run)}
+          disabled={!canRun || !!stopOrResumeBlocker}
           onOpenChange={(open) => {
             if (!open) setPendingAction(null);
           }}
           onConfirm={() => {
-            if (!canRun || !unchanged(pendingAction.run)) return;
+            if (!canRun || stopOrResumeBlocker) return;
             actionMutation.mutate(
               { run_id: pendingAction.run.id },
               { onSuccess: () => setPendingAction(null) },
@@ -431,11 +448,9 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
         >
           <p>
             {pendingAction.run.project} · {pendingAction.run.workflow} ·{" "}
-            {shortRunId(pendingAction.run.id)}
+            {shortRunId(pendingAction.run.id)} · Revision {pendingAction.run.revision}
           </p>
-          {!unchanged(pendingAction.run) ? (
-            <p role="alert">This run changed. Review its current state.</p>
-          ) : null}
+          {stopOrResumeBlocker ? <p role="status">{stopOrResumeBlocker}</p> : null}
           {actionMutation.isError ? <ErrorBanner error={actionMutation.error} /> : null}
         </ConfirmModal>
       ) : null}
@@ -453,18 +468,16 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
         confirmLabel="Close run"
         confirmTone="danger"
         busy={mutations.closeRun.isPending}
-        disabled={!canRun || !unchanged(closeTarget)}
-        {...(closeTarget
-          ? { revisionKey: rawRuns.find((item) => item.id === closeTarget.id)?.revision ?? -1 }
-          : {})}
+        disabled={!canRun || !!closeBlocker}
         onConfirm={() => {
-          if (!closeTarget) return;
+          if (!closeTarget || !canRun || closeBlocker) return;
           mutations.closeRun.mutate(
             { run_id: closeTarget.id },
             { onSuccess: () => setCloseTarget(null) },
           );
         }}
       >
+        {closeBlocker ? <p role="status">{closeBlocker}</p> : null}
         {mutations.closeRun.isError ? <ErrorBanner error={mutations.closeRun.error} /> : null}
         {closeTarget ? (
           <p className="font-mono text-code text-ink-muted">
@@ -488,18 +501,16 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
         }
         confirmTone="danger"
         busy={mutations.deleteRun.isPending}
-        disabled={!canAdmin || !unchanged(deleteTarget) || immutableRetention}
-        {...(deleteTarget
-          ? { revisionKey: rawRuns.find((item) => item.id === deleteTarget.id)?.revision ?? -1 }
-          : {})}
+        disabled={!canAdmin || !!deleteBlocker || immutableRetention}
         onConfirm={() => {
-          if (!deleteTarget) return;
+          if (!deleteTarget || !canAdmin || deleteBlocker || immutableRetention) return;
           mutations.deleteRun.mutate(
             { run_id: deleteTarget.id, force: deleteTarget.status === "stopped" },
             { onSuccess: () => setDeleteTarget(null) },
           );
         }}
       >
+        {deleteBlocker ? <p role="status">{deleteBlocker}</p> : null}
         {mutations.deleteRun.isError ? <ErrorBanner error={mutations.deleteRun.error} /> : null}
         {deleteTarget?.status === "stopped" ? (
           <div className="rounded-sm border border-tone-warning-border bg-tone-warning-bg px-3 py-2 text-label text-tone-warning-fg">
@@ -533,9 +544,9 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
             </Button>
             <Button
               variant="primary"
-              disabled={!runnerTarget || !selectedRunner.trim() || mutations.resumeRun.isPending}
+              disabled={!runnerTarget || !runnerReady || mutations.resumeRun.isPending}
               onClick={() => {
-                if (!runnerTarget) return;
+                if (!runnerTarget || !runnerReady) return;
                 mutations.resumeRun.mutate(
                   { run_id: runnerTarget.id, runner_override: selectedRunner.trim() },
                   { onSuccess: () => setRunnerTarget(null) },
@@ -548,6 +559,7 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
         }
       >
         <div className="space-y-3">
+          {runnerBlocker ? <p role="status">{runnerBlocker}</p> : null}
           {mutations.resumeRun.isError ? <ErrorBanner error={mutations.resumeRun.error} /> : null}
           <label className="block">
             <span className="text-label text-ink-primary">Runner / provider</span>
@@ -653,8 +665,8 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
               <p>
                 {grantTarget.project} · {grantTarget.workflow} · Revision {grantTarget.revision}
               </p>
-              {!unchanged(grantTarget) ? (
-                <p className="text-tone-warning-fg">This run changed. Close and review it again.</p>
+              {grantBlocker ? (
+                <p className="text-tone-warning-fg">{grantBlocker}</p>
               ) : !grantAmountValid ? (
                 <p>Enter a positive whole number within the supported range.</p>
               ) : grantCap === "tokens" && grantTarget.usage.cap > 0 ? (

@@ -30,7 +30,7 @@ Signing pauses if the browser loses its connection. After you reconnect, review 
 
 Inbox offers **Resume private note** when you leave a draft on a passage. It restores the passage and selection in the same tab. Signing sends your answers. Any unsent notes stay private under **Private notes** in the closed decision. You can copy the text or discard each note.
 
-If you leave the start dialog to fix a prerequisite, choose **Recheck and continue** to check the same inputs again. In **Work**, confirm the run and revision before you stop or resume it. A budget grant increases the chosen limit. Resume a stopped run separately.
+If you leave the start dialog to fix a prerequisite, choose **Recheck and continue** to check the same inputs again. In **Work**, confirm the run and revision before you stop or resume it. If the connection drops, wait for the run list to refresh. If another client changes the run, close the dialog and review the new state before you try again. A budget grant increases the chosen limit. Resume a stopped run separately.
 
 ## Handle a failure during a review
 

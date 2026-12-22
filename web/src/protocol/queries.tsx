@@ -625,6 +625,7 @@ export function useRuns(all = false, enabled = true, project?: string | null) {
   return useQuery({
     queryKey: queryKeys.runs(all, project),
     queryFn: () => yuntaClient.call("run.list", project ? { all, project } : { all }),
+    refetchOnReconnect: "always",
     enabled,
     staleTime: 10_000,
   });
