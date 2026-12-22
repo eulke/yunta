@@ -30,7 +30,7 @@ use yunta_domain::ingestion::{
     DEFAULT_INCIDENT_COOLDOWN_MS,
 };
 use yunta_domain::launch::{
-    InvalidConfigLayer, LaunchIssue, ProviderIssue, SanitizedConfigLayerError,
+    InvalidConfigLayer, LaunchIssue, ProviderIssue, SanitizedConfigLayerError, SecretIssue,
 };
 use yunta_domain::learning::{
     cluster_learning_signals, LearningProposal, LearningProposalStatus, LearningSignal,
@@ -6512,7 +6512,7 @@ impl Engine {
                         }),
                     });
                 }
-                let (_resolved_inputs, input_faults) =
+                let (resolved_inputs, input_faults) =
                     evaluate_workflow_inputs(&wf, &req.inputs, req.request.as_deref(), mode);
                 for fault in input_faults {
                     let key = fault.key;
@@ -6562,11 +6562,38 @@ impl Engine {
                     }
                 }
 
+                // The workflow as the start runs it, checked here once. Its plan says which
+                // nodes the request's inputs rule out for the whole run, and what refuses it is
+                // reported after the issues below.
+                let level = self.adoption_level_in_force(
+                    &req.workflow,
+                    project_key,
+                    &cfg,
+                    active_policy.as_ref(),
+                )?;
+                let as_started = self.workflow_as_started(
+                    wf.clone(),
+                    &mut preflight_gates,
+                    req,
+                    &wf_path,
+                    &cfg,
+                    active_policy.as_ref(),
+                    level,
+                    allow_person,
+                );
+                let ruled_out = as_started.as_ref().map_or_else(
+                    |_| BTreeSet::new(),
+                    |plan| yunta_domain::scheduler::nodes_inputs_rule_out(plan, &resolved_inputs),
+                );
+
                 // Walk root and all transitively called sub-workflows bounded by `limits.call_depth`,
                 // applying hierarchical runner overrides where present and deduplicating identical
                 // `(target, depth)` states when no path-specific override targets the subtree.
-                let mut reachable_wfs: Vec<Workflow> = Vec::new();
-                {
+                // The root is walked without the nodes `left_out` names, which call nothing.
+                let reachable = |left_out: &BTreeSet<NodeId>| -> Vec<Workflow> {
+                    let mut reachable_wfs: Vec<Workflow> = Vec::new();
+                    let mut root = wf.clone();
+                    root.nodes.retain(|id, _| !left_out.contains(id));
                     let has_path_override = |path: &NodePath| -> bool {
                         let prefix = format!("{}/", path.as_str());
                         req.runners.keys().any(|k| {
@@ -6577,7 +6604,7 @@ impl Engine {
                         })
                     };
                     let mut q: VecDeque<(Option<NodePath>, Workflow, Vec<String>, u32)> =
-                        VecDeque::from([(None, wf.clone(), vec![req.workflow.clone()], 0)]);
+                        VecDeque::from([(None, root, vec![req.workflow.clone()], 0)]);
                     let mut seen_states: BTreeSet<(Option<NodePath>, String, u32)> =
                         BTreeSet::from([(None, req.workflow.clone(), 0)]);
                     while let Some((cur_prefix, cur, stack, cur_depth)) = q.pop_front() {
@@ -6628,7 +6655,13 @@ impl Engine {
                         }
                         reachable_wfs.push(cur);
                     }
-                }
+                    reachable_wfs
+                };
+                let reachable_wfs = reachable(&BTreeSet::new());
+                // What the request can launch: a node its inputs rule out starts no session and
+                // no command, so the launch report asks nothing of this machine for it.
+                let launchable_wfs = (!ruled_out.is_empty()).then(|| reachable(&ruled_out));
+                let launchable_wfs = launchable_wfs.as_deref().unwrap_or(&reachable_wfs);
                 let workflow_uses_providers = reachable_wfs.iter().any(|w| {
                     w.nodes
                         .values()
@@ -6664,7 +6697,7 @@ impl Engine {
                 // What stops each session the run would start, from the launch value a session
                 // builds: the same issues a launch started anyway is refused with, the trust
                 // store's among them. `--runner` overrides are applied to the workflows already.
-                launches = crate::launch_check::workflow_launches(&reachable_wfs, &cfg);
+                launches = crate::launch_check::workflow_launches(launchable_wfs, &cfg);
                 let check = crate::launch_check::LaunchCheck::new(self, &cfg, is_remote);
                 for (provider, loads) in &launches {
                     for issue in check.issues(provider, *loads) {
@@ -6676,12 +6709,20 @@ impl Engine {
                     }
                 }
                 // A run that starts no session still runs commands whose network trusts the
-                // same CA bundle.
-                if let Some(issue) = check
-                    .trust_store_issue()
-                    .filter(|issue| !reported.contains(issue))
-                {
-                    issues.push(trust_store_preflight_issue(&issue, is_remote));
+                // same CA bundle, and each launch the workflows name resolves its secrets.
+                let host_key_issues =
+                    check
+                        .trust_store_issue()
+                        .into_iter()
+                        .chain(check.secret_issues(crate::launch_check::workflow_secrets(
+                            launchable_wfs,
+                            &cfg,
+                        )));
+                for issue in host_key_issues {
+                    if reported.contains(&issue) {
+                        continue;
+                    }
+                    issues.extend(host_key_preflight_issue(&issue, is_remote));
                     reported.push(issue);
                 }
                 if let Some(pol) = active_policy.as_ref() {
@@ -6851,27 +6892,56 @@ impl Engine {
                     });
                 }
                 // The start's gateway check, which a start makes once the request's overrides
-                // apply. Of what it refuses, the issues above say a provider a session starts,
-                // in the launch's own code, and a runner a node names that nothing declares; what
-                // is left is a runner the request overrides with that no session starts, as with
-                // `*` on a workflow whose nodes each name their runner.
-                if let Some(refusal) = overrides_apply.ok().and_then(|()| {
-                    validate_start_gateways(&wf, &cfg, &self.workflows, allow_person, &req.runners)
-                        .err()
-                }) {
-                    let said = issues.iter().any(|issue| match &issue.kind {
-                        PreflightIssueKind::Provider { provider, .. } => {
-                            same_provider(&cfg, provider, &refusal.provider)
+                // apply: of the runners the nodes name, then of those only the request's
+                // overrides name. Of what it refuses, the issues above say a provider a session
+                // may start, in the launch's own code, and a runner a node names that nothing
+                // declares. What is left is said here under the check's rule. A runner that only
+                // a node the inputs rule out names is the configuration's to fix. A runner the
+                // request overrides with that no node uses, as with `*` on a workflow whose nodes
+                // each name their runner, is the request's.
+                if overrides_apply.is_ok() {
+                    let (named_by_nodes, only_overridden_with) = start_gateway_runners(
+                        &wf,
+                        &cfg,
+                        &self.workflows,
+                        allow_person,
+                        &req.runners,
+                    );
+                    for (runners, the_requests) in
+                        [(&named_by_nodes, false), (&only_overridden_with, true)]
+                    {
+                        // The check refuses a project entry that rebinds a gateway whatever
+                        // the runners, so with none of its own the request answers for nothing.
+                        if the_requests && runners.is_empty() {
+                            continue;
                         }
-                        PreflightIssueKind::MissingRunners { runners } => {
-                            runners.contains(&refusal.provider)
+                        let Err(refusal) = yunta_domain::config::validate_effective_config_gateways(
+                            &cfg,
+                            Some(runners),
+                        ) else {
+                            continue;
+                        };
+                        let said = issues.iter().any(|issue| match &issue.kind {
+                            PreflightIssueKind::Provider { provider, .. } => {
+                                same_provider(&cfg, provider, &refusal.provider)
+                            }
+                            PreflightIssueKind::MissingRunners { runners } => {
+                                runners.contains(&refusal.provider)
+                            }
+                            _ => false,
+                        });
+                        if said {
+                            continue;
                         }
-                        _ => false,
-                    });
-                    if !said {
+                        let rule = refusal.rule.to_string();
                         issues.push(PreflightIssue {
-                            kind: PreflightIssueKind::OverrideInvalid {
-                                rule: refusal.rule.to_string(),
+                            kind: if the_requests {
+                                PreflightIssueKind::OverrideInvalid { rule }
+                            } else {
+                                PreflightIssueKind::Provider {
+                                    provider: refusal.provider,
+                                    issue: rule,
+                                }
                             },
                             message: refusal.message,
                             fix: refusal.fix,
@@ -6880,22 +6950,7 @@ impl Engine {
                     }
                 }
 
-                let level = self.adoption_level_in_force(
-                    &req.workflow,
-                    project_key,
-                    &cfg,
-                    active_policy.as_ref(),
-                )?;
-                match self.workflow_as_started(
-                    wf,
-                    &mut preflight_gates,
-                    req,
-                    &wf_path,
-                    &cfg,
-                    active_policy.as_ref(),
-                    level,
-                    allow_person,
-                ) {
+                match as_started {
                     Ok(_) => {}
                     Err(WorkflowRefusal::Adoption(refusal)) => {
                         issues.push(refusal.preflight_issue(&req.workflow));
@@ -6903,11 +6958,13 @@ impl Engine {
                     Err(WorkflowRefusal::Check(diags)) => {
                         for d in diags {
                             let rule = d.rule.as_str().to_string();
-                            // Avoid duplicating MissingRunners / MissingCommands issues already emitted
-                            // above while preserving cross-layer runner effort diagnostics.
+                            // Avoid duplicating MissingRunners / MissingCommands issues and the
+                            // launch's own words for a secret no trusted layer declares, all
+                            // emitted above, while preserving cross-layer runner effort diagnostics.
                             let already_classified = rule == "known-names"
                                 && (d.message.starts_with("unknown runner `")
                                     || d.message.starts_with("unknown command `")
+                                    || d.message.starts_with("unknown secret `")
                                     || d.message.contains("unknown runner `")
                                     || d.message.contains("unknown command `"));
                             if !already_classified {
@@ -9360,23 +9417,49 @@ impl Engine {
         };
         // `rebind` applies what the configuration says now, computed again here: the person may
         // have edited the file since the decision was shown.
-        let rebound = if open_dec.kind == DecisionKind::Failure
+        let rebound: Vec<EventBody> = if open_dec.kind == DecisionKind::Failure
             && params.option.as_str() == "rebind"
         {
             let drift = self.live_drift(&params.run_id, &state, &events, &open_dec.node, remote);
             if let Some(refusal) = drift.refusal {
                 return Err(refusal);
             }
-            drift.change
+            drift
+                .change
+                .into_iter()
+                .map(|(runner, config)| EventBody::RunnerRebound { runner, config })
+                .collect()
         } else {
-            BTreeMap::new()
+            Vec::new()
         };
 
         let interruption = state.worker_interruptions.get(&params.decision_id);
         let will_stop_run = matches!(open_dec.kind, DecisionKind::Failure | DecisionKind::Cap)
             && params.option.as_str() == "stop";
         if !will_stop_run {
-            self.validate_run_continuation_policy(&params.run_id, &state)?;
+            // An answer is checked against the run as that answer leaves it: the runners a
+            // `rebind` puts in place are the ones the run goes on with.
+            let rebound_state;
+            let answered = if rebound.is_empty() {
+                &state
+            } else {
+                let at = (self.clock)();
+                let after = events.last().map_or(Seq::FIRST, |last| last.seq.next());
+                rebound_state = rebound.iter().fold(state.clone(), |state, body| {
+                    fold(
+                        state,
+                        &Event {
+                            run: params.run_id.clone(),
+                            seq: after,
+                            at,
+                            actor: actor.clone(),
+                            body: body.clone(),
+                        },
+                    )
+                });
+                &rebound_state
+            };
+            self.validate_run_continuation_policy(&params.run_id, answered)?;
         }
 
         let resolved_body = EventBody::DecisionResolved {
@@ -9584,11 +9667,7 @@ impl Engine {
                 EventBody::GrantRecorded { cap, amount, node },
             ));
         }
-        batch.extend(
-            rebound.into_iter().map(|(runner, config)| {
-                (actor.clone(), EventBody::RunnerRebound { runner, config })
-            }),
-        );
+        batch.extend(rebound.into_iter().map(|body| (actor.clone(), body)));
         if open_dec.kind == DecisionKind::Failure
             || (open_dec.kind == DecisionKind::Reopen && params.option.as_str() != "keep")
         {
@@ -18484,15 +18563,16 @@ struct PreflightLaunches {
 }
 
 /// One issue of the launch value as the preflight reports it: the issue's code, message and fix
-/// for its reader, under the provider whose session it stops. An issue the organization's policy
-/// states is the policy's refusal under the issue's code: nothing on this machine fixes it.
+/// for its reader, under the provider whose session it stops. An issue of a trusted layer's key
+/// is that key's ([`host_key_preflight_issue`]). An issue the organization's policy states is the
+/// policy's refusal under the issue's code: nothing on this machine fixes it.
 fn launch_preflight_issue(
     provider: &yunta_domain::id::ProviderId,
     issue: &LaunchIssue,
     is_remote: bool,
 ) -> PreflightIssue {
-    if matches!(issue, LaunchIssue::TrustStore { .. }) {
-        return trust_store_preflight_issue(issue, is_remote);
+    if let Some(reported) = host_key_preflight_issue(issue, is_remote) {
+        return reported;
     }
     if issue.stated_by_policy() {
         return PreflightIssue {
@@ -18515,20 +18595,32 @@ fn launch_preflight_issue(
     }
 }
 
-/// The trust store's `issue` as the preflight reports it: the configuration key at fault, with
-/// the issue's own message and fix.
-fn trust_store_preflight_issue(issue: &LaunchIssue, is_remote: bool) -> PreflightIssue {
-    PreflightIssue {
+/// An `issue` of a key of the trusted layers that stops every launch reading it, the trust store's
+/// or a secret's, as the preflight reports it: the key at fault (`network.ca_bundle`,
+/// `secrets.<NAME>`) with the issue's own message and fix. `None` for an issue of one provider's
+/// launch.
+fn host_key_preflight_issue(issue: &LaunchIssue, is_remote: bool) -> Option<PreflightIssue> {
+    let path = match issue {
+        LaunchIssue::TrustStore { .. } => "network.ca_bundle".to_string(),
+        LaunchIssue::Secret {
+            issue: SecretIssue::Undeclared { name } | SecretIssue::Unresolved { name, .. },
+        } => format!("secrets.{name}"),
+        LaunchIssue::ConfigLayer { .. }
+        | LaunchIssue::Provider { .. }
+        | LaunchIssue::NetworkCeiling { .. }
+        | LaunchIssue::Redacted { .. } => return None,
+    };
+    Some(PreflightIssue {
         kind: PreflightIssueKind::ConfigInvalid {
             scope: if is_remote { "server" } else { "effective" }.to_string(),
-            path: "network.ca_bundle".to_string(),
+            path,
             line: None,
             column: None,
         },
         message: issue.message(is_remote),
         fix: issue.fix(is_remote),
         remediation: (!is_remote).then_some(RemediationAction::CheckProviders),
-    }
+    })
 }
 
 /// A declared loopback gateway nothing answers at, as the preflight's gateway step reports it.
@@ -19316,10 +19408,9 @@ fn validate_runner_override_gateways(
     Ok(())
 }
 
-/// The gateway check a start of `wf` under `cfg` makes: the gateways of the runners its
-/// sessions would start, in the workflows it reaches with `overrides` applied, and of every
-/// runner `overrides` names, whether a session uses it or not. The start is refused with its
-/// issue, and the launch preflight reports that issue.
+/// The gateway check a start of `wf` under `cfg` makes: the gateways of the runners
+/// [`start_gateway_runners`] gives, a node's and an override's alike. The start is refused with
+/// its issue, and the launch preflight reports that issue.
 fn validate_start_gateways(
     wf: &Workflow,
     cfg: &Config,
@@ -19327,11 +19418,31 @@ fn validate_start_gateways(
     allow_person: bool,
     overrides: &BTreeMap<String, RunnerName>,
 ) -> Result<(), yunta_domain::config::ConfigGatewayIssue> {
+    let (mut referenced, only_overridden_with) =
+        start_gateway_runners(wf, cfg, workflows, allow_person, overrides);
+    referenced.extend(only_overridden_with);
+    yunta_domain::config::validate_effective_config_gateways(cfg, Some(&referenced))
+}
+
+/// The runners whose gateways a start of `wf` checks, apart by who names them: those the nodes
+/// name in the workflows `wf` reaches with `overrides` applied, every node counted whatever the
+/// run's inputs, and those only `overrides` names, which no node uses.
+fn start_gateway_runners(
+    wf: &Workflow,
+    cfg: &Config,
+    workflows: &WorkflowStore,
+    allow_person: bool,
+    overrides: &BTreeMap<String, RunnerName>,
+) -> (BTreeSet<RunnerName>, BTreeSet<RunnerName>) {
     let reachable =
         collect_reachable_workflows_for_gateways(wf, cfg, workflows, allow_person, overrides);
-    let mut referenced = collect_referenced_runners_for_workflows(&reachable, cfg);
-    referenced.extend(overrides.values().cloned());
-    yunta_domain::config::validate_effective_config_gateways(cfg, Some(&referenced))
+    let named_by_nodes = collect_referenced_runners_for_workflows(&reachable, cfg);
+    let only_overridden_with = overrides
+        .values()
+        .filter(|runner| !named_by_nodes.contains(*runner))
+        .cloned()
+        .collect();
+    (named_by_nodes, only_overridden_with)
 }
 
 /// Whether the provider names `a` and `b` are one provider under `cfg`: equal, or a bare CLI

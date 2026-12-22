@@ -43,7 +43,7 @@ jobs:
           rustflags: ""
           cache-save-if: "false"
       - name: install bubblewrap for Linux confinement suites
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends bubblewrap
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends bubblewrap && (sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true)
       - name: run replay corpus, schema, pack, and workspace test suites
         run: |
           cargo build --bin yunta --bin yunta-worker --locked

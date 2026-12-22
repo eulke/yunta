@@ -725,6 +725,67 @@ fn a_managed_base_url_the_launch_does_not_open_refuses_it() {
     assert!(!format!("{:?}", resolved.session_launch(&declared.host)).contains("/opt/corp"));
 }
 
+/// A managed base URL at a host the launch opens counts as opened only on the port the egress
+/// proxy lets its scheme use: on another port the CLI's traffic would be refused inside the
+/// session, so the launch is refused first. A declared gateway at that exact origin opens it.
+#[test]
+fn a_managed_base_url_at_an_opened_host_is_opened_only_on_the_port_the_proxy_allows() {
+    let Some(files) = KnownCli::Claude
+        .profile()
+        .managed
+        .as_ref()
+        .and_then(|managed| managed.files_here())
+    else {
+        return;
+    };
+    let imposing = |url: &str| {
+        let machine = Machine::new();
+        let file = machine.host_paths.system_path(files.file);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(
+            &file,
+            format!(r#"{{"env":{{"ANTHROPIC_BASE_URL":"{url}"}}}}"#),
+        )
+        .unwrap();
+        machine
+    };
+    let claude = id("claude");
+    let bare = config(Vec::new());
+    let codes = |result: Result<Option<SecretSource>, Vec<ProviderIssue>>| {
+        result
+            .err()
+            .unwrap_or_default()
+            .iter()
+            .map(ProviderIssue::code)
+            .collect::<Vec<_>>()
+    };
+
+    let other_port = imposing("https://api.anthropic.com:8443");
+    assert_eq!(
+        codes(check_provider(&other_port.request(&bare, &claude))),
+        vec!["machine_base_url_undeclared"]
+    );
+    let default_port = imposing("https://api.anthropic.com");
+    assert_eq!(
+        codes(check_provider(&default_port.request(&bare, &claude))),
+        Vec::<&str>::new()
+    );
+
+    let corp = id("corp");
+    let at_origin = config(vec![(
+        "corp",
+        with_gateway(
+            provider(Some(KnownCli::Claude)),
+            literal("https://api.anthropic.com:8443"),
+            GatewayAccess::Public,
+        ),
+    )]);
+    assert_eq!(
+        codes(check_provider(&other_port.request(&at_origin, &corp))),
+        Vec::<&str>::new()
+    );
+}
+
 /// A managed base URL Yunta cannot open refuses the launch with an issue naming the key, in both
 /// `check_provider` and `resolve_provider`, and never falls through as no issue. A managed file
 /// that exists but cannot be read, or is larger than the bound, imposes nothing on a CLI the same

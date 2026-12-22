@@ -1235,7 +1235,7 @@ async fn handoff_handles_fingerprint_rebuild_pre_build_id_unlinked_exe_and_in_pr
                 let (result, should_exit) = match req.method.as_str() {
                     "initialize" => (
                         json!({
-                            "protocol_version": 1,
+                            "protocol_version": yunta_protocol::methods::PROTOCOL_VERSION,
                             "server_version": "0.1.0",
                             "capabilities": [],
                             "actor_id": "alice",

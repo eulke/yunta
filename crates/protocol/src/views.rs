@@ -1098,9 +1098,12 @@ pub enum PreflightIssueKind {
     MissingCommands {
         commands: Vec<String>,
     },
-    /// A provider a session of this run would start cannot launch on this machine: `issue` is
-    /// the launch issue's code, and the [`PreflightIssue`]'s message and fix are the issue's own.
-    /// Not a launch issue the organization's policy states, which is a `PolicyDenied`.
+    /// A provider a session of this run may start cannot launch on this machine: `issue` is the
+    /// launch issue's code, and the [`PreflightIssue`]'s message and fix are the issue's own.
+    /// Also a provider whose gateway the configuration gets wrong for a runner that only a node
+    /// the request's inputs rule out names: `issue` is then the rule the start's gateway check
+    /// refuses with. Not a launch issue the organization's policy states, which is a
+    /// `PolicyDenied`.
     Provider {
         provider: String,
         issue: String,
@@ -1127,9 +1130,9 @@ pub enum PreflightIssueKind {
         expected: String,
     },
     /// The request's own choices are wrong: a gate it answers, an option it picks, a runner it
-    /// overrides or one it overrides with whose provider's gateway a start refuses, or an input
-    /// or idempotency key the engine keeps for the runs it starts itself. `rule` is the rule the
-    /// request breaks.
+    /// overrides, a runner it overrides with that no node uses and whose provider's gateway a
+    /// start refuses, or an input or idempotency key the engine keeps for the runs it starts
+    /// itself. `rule` is the rule the request breaks.
     OverrideInvalid {
         rule: String,
     },

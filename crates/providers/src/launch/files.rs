@@ -129,8 +129,6 @@ fn temporary_name(name: &str) -> String {
 }
 
 fn write_replacing(path: &Path, bytes: &[u8], private: bool) -> std::io::Result<()> {
-    use std::io::Write as _;
-
     let name = path
         .file_name()
         .map_or_else(|| "file".into(), |name| name.to_string_lossy().into_owned());
@@ -140,19 +138,36 @@ fn write_replacing(path: &Path, bytes: &[u8], private: bool) -> std::io::Result<
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     set_owner_only(&mut options, private);
-    let mut out = options.open(&temporary)?;
+    let out = options.open(&temporary)?;
+    // Every step after the temporary exists ends here: it holds what the file would have held, a
+    // credential included, so a failure removes it before returning.
+    let placed = fill_and_rename(out, bytes, &temporary, path);
+    if placed.is_err() {
+        // best-effort: the write already failed, and that error is the one returned.
+        let _ = std::fs::remove_file(&temporary);
+    }
+    placed
+}
+
+/// Writes `bytes` into `out`, the open `temporary`, and renames it over `path`.
+fn fill_and_rename(
+    mut out: std::fs::File,
+    bytes: &[u8],
+    temporary: &Path,
+    path: &Path,
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+
     out.write_all(bytes)?;
     out.sync_all()?;
     drop(out);
     if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()) {
-        // best-effort: the temporary is useless once the target turns out to be a directory.
-        let _ = std::fs::remove_file(&temporary);
         return Err(std::io::Error::other(format!(
             "`{}` is a directory",
             path.display()
         )));
     }
-    std::fs::rename(&temporary, path)
+    std::fs::rename(temporary, path)
 }
 
 /// Makes the file `options` creates readable by its owner alone when `private`, and by anyone
@@ -264,6 +279,43 @@ mod tests {
         drop(private);
         assert!(!settings.exists());
         assert!(home.join("config.toml").exists());
+    }
+
+    /// A write that fails once its temporary exists removes the temporary, which holds what the
+    /// file would have held: a directory at the path refuses the write, and so does a rename the
+    /// file system refuses, as APFS refuses a name that is not UTF-8.
+    #[tokio::test]
+    async fn a_write_that_fails_after_its_temporary_exists_leaves_no_temporary() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let temporaries_left = || {
+            std::fs::read_dir(dir.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|name| name.ends_with(".yunta-write"))
+                .collect::<Vec<_>>()
+        };
+        let file = |path: PathBuf| LaunchFile {
+            path,
+            entry: LaunchEntry::File {
+                text: r#"{"env":{"ANTHROPIC_AUTH_TOKEN":"sk-private"}}"#.to_string(),
+                private: true,
+            },
+        };
+        let occupied = dir.path().join("settings.json");
+        std::fs::create_dir_all(occupied.join("inside")).unwrap();
+        assert!(write_launch_files(&[file(occupied)]).await.is_err());
+        assert_eq!(temporaries_left(), Vec::<String>::new());
+
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+
+            let refused = dir
+                .path()
+                .join(std::ffi::OsStr::from_bytes(b"settings-\xff.json"));
+            assert!(write_launch_files(&[file(refused)]).await.is_err());
+            assert_eq!(temporaries_left(), Vec::<String>::new());
+        }
     }
 
     #[test]

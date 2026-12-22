@@ -18,6 +18,7 @@ import { ActiveProjectProvider } from "../../lib/project";
 import { ThemeProvider } from "../../lib/theme";
 import { YuntaRpcError, yuntaClient } from "../../protocol/client";
 import type { Config, DaemonStatusView, InitializeResult } from "../../protocol/generated";
+import { PROTOCOL_VERSION } from "../../protocol/generated";
 import { type EditorSearchParams, WorkflowStudioPage } from "./WorkflowStudioPage";
 
 if (typeof globalThis.ResizeObserver === "undefined") {
@@ -47,7 +48,7 @@ afterEach(() => {
 });
 
 const ADMIN_INIT: InitializeResult = {
-  protocol_version: 1,
+  protocol_version: PROTOCOL_VERSION,
   server_version: "0.1.0",
   capabilities: ["web"],
   role: "admin",

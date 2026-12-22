@@ -752,7 +752,7 @@ async fn voice_isolation_resync_run_deleted_and_topics_contract() {
         "id": 1,
         "method": "initialize",
         "params": {
-            "protocol_version": 1,
+            "protocol_version": yunta_protocol::methods::PROTOCOL_VERSION,
             "client_name": "lag-probe",
             "client_version": "0.1.0",
             "surface": "cli",
@@ -1979,7 +1979,7 @@ async fn multi_repo_rpc_params_oidc_browser_login_and_rest_rate_limit_contract()
                 "id": 1,
                 "method": "initialize",
                 "params": {
-                    "protocol_version": 1,
+                    "protocol_version": yunta_protocol::methods::PROTOCOL_VERSION,
                     "client_name": "browser-test",
                     "client_version": "0.1.0",
                     "surface": "web"

@@ -418,7 +418,7 @@ impl PolicyBroker for DefaultPolicyBroker {
 /// A Codex CLI `-c model_provider=...` override: the table key, the base URL and the variable
 /// the credential travels in.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CodexGatewayOverride {
+pub(crate) struct CodexGatewayOverride {
     /// Deterministic TOML bare key (`yunta_gw_<12hex>` or `yunta_gw_builtin`).
     pub provider_key: String,
     pub base_url: String,

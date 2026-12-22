@@ -10,18 +10,23 @@
 //! that machine lacks is the preflight's and `provider.status`'s to say.
 //!
 //! A gateway URL that a host variable, file or command prints is read only by a launch and by
-//! the preflight's gateway step ([`LaunchCheck::unreachable_gateway`]), and only after every check
-//! of its launch passes; `config.check` and `provider.status` never run a host source.
+//! the preflight's gateway step ([`LaunchCheck::unreachable_gateway`]), only after every check
+//! of its launch passes, and then checked by every check a launch runs on it. A secret's variable
+//! or file is read by each check as a launch reads it, the value dropped, so a check says a
+//! secret that gives no value ([`LaunchCheck::secret_issues`]); a secret's command runs only at a
+//! launch. `config.check` and `provider.status` run no host command and read no gateway URL's
+//! source.
 
 use std::collections::BTreeSet;
 use std::collections::VecDeque;
 use std::time::Duration;
 
-use yunta_domain::config::{Config, KnownCli, LoadsPolicy, ProviderLookupError};
-use yunta_domain::id::{ProviderId, RunnerName};
+use yunta_domain::config::{Config, KnownCli, LoadsPolicy, ProviderLookupError, RunConfig};
+use yunta_domain::id::{CommandName, McpServerName, ProviderId, RunnerName, SecretName};
 use yunta_domain::launch::{LaunchIssue, ProviderIssue, SandboxBackend, TrustStoreIssue};
 use yunta_domain::policy::OrgPolicy;
-use yunta_domain::workflow::{NodeKind, Workflow};
+use yunta_domain::scheduler::node_required_environment;
+use yunta_domain::workflow::{NodeCriterion, NodeKind, Workflow};
 use yunta_providers::launch::{
     check_provider, check_provider_network, resolve_provider, resolve_provider_network,
     BuiltinGateway, CheckedNetwork, ProviderRequest, ResolvedNetwork, ResolvedProviderGateway,
@@ -30,6 +35,7 @@ use yunta_providers::launch::{
 use yunta_sandbox::ca_bundle::CaBundle;
 
 use crate::engine::Engine;
+use crate::exec_loop::confinement::secret_launch_issue;
 use crate::exec_loop::gateway::{read_gateway_source, PREFLIGHT_LOOPBACK_PROBE_TIMEOUT_MS};
 
 /// The launch value's view of one machine and one configuration, as a session of a new run
@@ -101,7 +107,9 @@ impl<'a> LaunchCheck<'a> {
 
     /// Every issue that stops a session launching `provider` under `loads`: the trust store's
     /// when the CA bundle does not load, then [`check_provider`]'s, then, when the gateway URL
-    /// needs no host source, the checks [`resolve_provider`] runs on the URL.
+    /// needs no host source, the checks [`resolve_provider`] runs on the URL, and once the
+    /// provider passes them, [`Self::secret_issues`] of the secrets it fills variables from, as a
+    /// launch resolves them only for a provider that resolves.
     #[must_use]
     pub fn issues(&self, provider: &ProviderId, loads: LoadsPolicy) -> Vec<LaunchIssue> {
         let Some(request) = self.request(provider, loads) else {
@@ -112,11 +120,36 @@ impl<'a> LaunchCheck<'a> {
             Ok(Some(_)) => Vec::new(),
             Ok(None) => resolve_provider(&request, None).err().unwrap_or_default(),
         };
+        let secret_issues = if provider_issues.is_empty() {
+            match self.config.host.resolve_provider_config(provider) {
+                Ok(Some((_, pcfg))) => self.secret_issues(pcfg.secrets.values()),
+                Ok(None) | Err(_) => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
         self.trust_store
             .iter()
             .cloned()
             .map(LaunchIssue::from)
             .chain(provider_issues.into_iter().map(LaunchIssue::from))
+            .chain(secret_issues)
+            .collect()
+    }
+
+    /// The issue each of `names` stops a launch with, each name once: no trusted layer declares
+    /// it, or its `env:` or `file:` source gives no value, read as a launch reads it and the value
+    /// dropped. An `exec:` source runs only at a launch, so it is not run here and gives no issue.
+    #[must_use]
+    pub fn secret_issues<'n>(
+        &self,
+        names: impl IntoIterator<Item = &'n SecretName>,
+    ) -> Vec<LaunchIssue> {
+        let unique: BTreeSet<&SecretName> = names.into_iter().collect();
+        unique
+            .into_iter()
+            .filter_map(|name| secret_launch_issue(self.config, self.engine.host_paths(), name))
+            .map(LaunchIssue::from)
             .collect()
     }
 
@@ -175,12 +208,12 @@ impl<'a> LaunchCheck<'a> {
     /// The origin of the declared loopback gateway a session of `provider` under `loads` would
     /// dial, when nothing answers there within `PREFLIGHT_LOOPBACK_PROBE_TIMEOUT_MS`. The host
     /// source that prints the gateway URL is read as a launch reads it, and only when every check
-    /// of the launch passes; a launch with issues is not dialed, since those issues are reported
-    /// already.
+    /// of the launch passes, then the URL goes through [`resolve_provider`] as a launch's does;
+    /// a launch with issues is not dialed, since those issues are reported already.
     ///
     /// # Errors
     ///
-    /// The issues the gateway URL read from its host source raises.
+    /// The issues [`resolve_provider`] raises on the gateway URL read from its host source.
     pub async fn unreachable_gateway(
         &self,
         provider: &ProviderId,
@@ -196,8 +229,9 @@ impl<'a> LaunchCheck<'a> {
             return Ok(None);
         };
         let gateway_url = read_gateway_source(source.as_ref(), request.host_paths).await;
-        let network = resolve_provider_network(&request, gateway_url)?;
-        let Some(gateway @ ResolvedProviderGateway::Declared { url, .. }) = &network.gateway else {
+        let resolved = resolve_provider(&request, gateway_url)?;
+        let Some(gateway @ ResolvedProviderGateway::Declared { url, .. }) = &resolved.gateway
+        else {
             return Ok(None);
         };
         let endpoint = gateway.endpoint();
@@ -215,18 +249,19 @@ impl<'a> LaunchCheck<'a> {
     }
 }
 
-/// The provider and `loads:` of every session the `reachable` workflows would start, each pair
+/// The provider and `loads:` of every session the `launchable` workflows may start, each pair
 /// once: each agent and tasks node's runners and their fallbacks, resolved to providers as a
 /// session resolves them, under the node's `loads:`, else its workflow's, else the run's default.
 /// A node's runner that is neither a configured runner nor a provider is left to the check that
-/// reports undeclared runners.
+/// reports undeclared runners. `launchable` holds the nodes a request can launch: the preflight
+/// leaves out those the request's inputs rule out for the whole run.
 #[must_use]
 pub fn workflow_launches(
-    reachable: &[Workflow],
+    launchable: &[Workflow],
     config: &Config,
 ) -> Vec<(ProviderId, LoadsPolicy)> {
     let mut out = Vec::new();
-    for workflow in reachable {
+    for workflow in launchable {
         for node in workflow.nodes.values() {
             let (runners, loads): (Vec<Option<&RunnerName>>, _) = match &node.kind {
                 NodeKind::Agent(agent) => {
@@ -259,6 +294,76 @@ pub fn workflow_launches(
         }
     }
     out
+}
+
+/// Every secret a launch that the `launchable` workflows and `config` name may resolve: what
+/// each agent, tasks and command node declares under `secrets:`, what the MCP servers an agent
+/// or tasks node names declare, and what each command such a launch runs declares, as the launch
+/// merges them. Those commands are a command node's, each `run:` criterion's of an agent node,
+/// the seed command's of the environment a node needs and, when a node may write the tree, every
+/// guard's: the guards run when such a node's session closes and when the run delivers changes,
+/// and whether a node that may write does is not known before the run. A command that only a
+/// document the run writes names (a task's criterion) is not known before the run either, and
+/// the judgment of a delivery to a target branch reads that branch's configuration, so the
+/// secrets of both are resolved only at their launch.
+#[must_use]
+pub fn workflow_secrets<'w>(launchable: &'w [Workflow], config: &'w Config) -> Vec<&'w SecretName> {
+    let declared = &config.run;
+    let mcp_secrets = |servers: &'w [McpServerName]| {
+        servers
+            .iter()
+            .filter_map(|server| declared.mcp.get(server))
+            .flat_map(|server| &server.secrets)
+    };
+    let mut out = Vec::new();
+    let mut writes_tree = false;
+    for node in launchable
+        .iter()
+        .flat_map(|workflow| workflow.nodes.values())
+    {
+        writes_tree |= node.writes_tree();
+        match &node.kind {
+            NodeKind::Agent(agent) => {
+                out.extend(agent.secrets.iter().chain(mcp_secrets(&agent.mcp)));
+                for criterion in &agent.criteria {
+                    if let NodeCriterion::Run { run, .. } = criterion {
+                        out.extend(command_secrets(declared, run));
+                    }
+                }
+            }
+            NodeKind::Tasks(tasks) => {
+                out.extend(tasks.secrets.iter().chain(mcp_secrets(&tasks.mcp)));
+            }
+            NodeKind::Command(command) => {
+                out.extend(&command.secrets);
+                if let Some((_, run)) = &command.run {
+                    out.extend(command_secrets(declared, run));
+                }
+            }
+            NodeKind::Call(_) | NodeKind::Gate(_) | NodeKind::PullRequest(_) => {}
+        }
+        let seed = node_required_environment(node, declared)
+            .and_then(|environment| declared.workspace.environments.get(&environment))
+            .and_then(|environment| environment.seed_command.as_deref())
+            .and_then(|seed| CommandName::parse(seed).ok());
+        if let Some(seed) = seed {
+            out.extend(command_secrets(declared, &seed));
+        }
+    }
+    if writes_tree {
+        for guard in &declared.guards {
+            out.extend(command_secrets(declared, guard));
+        }
+    }
+    out
+}
+
+/// The secrets the command `name` declares under `commands:`; none for a name it does not hold.
+fn command_secrets<'w>(declared: &'w RunConfig, name: &CommandName) -> &'w [SecretName] {
+    declared
+        .commands
+        .get(name)
+        .map_or(&[], |command| command.secrets.as_slice())
 }
 
 /// The providers a session of `runner` would try, in order: the runner's and its fallbacks',

@@ -16,6 +16,7 @@ import {
   CAP_KINDS,
   type DaemonStatusView,
   type InitializeResult,
+  PROTOCOL_VERSION,
   type RunGrantParams,
   type RunGrantResult,
   type RunView,
@@ -71,7 +72,7 @@ function renderWork(
   runs: RunView[] = [STOPPED_RUN],
 ) {
   const init: InitializeResult = {
-    protocol_version: 1,
+    protocol_version: PROTOCOL_VERSION,
     server_version: "0.1.0",
     capabilities: ["web"],
     role: "admin",

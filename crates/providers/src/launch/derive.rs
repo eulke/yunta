@@ -385,7 +385,7 @@ impl ResolvedProvider {
     /// so the provider a resumed thread reports can be checked against it. `None` for another
     /// CLI, and when Codex keeps its own provider and login.
     #[must_use]
-    pub fn codex_model_provider(&self) -> Option<CodexGatewayOverride> {
+    pub(crate) fn codex_model_provider(&self) -> Option<CodexGatewayOverride> {
         if self.declaration.kind != ProviderKind::Codex {
             return None;
         }

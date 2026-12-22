@@ -558,7 +558,12 @@ fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
 }
 
 /// Resolves a declared [`SecretSource`] (`env`, `file`, or `exec`) outside the box; a `file`
-/// path's leading `~` is the home of `host_paths`.
+/// path's leading `~` is the home of `host_paths`. The error says the source and how it failed:
+/// the variable, the file and its I/O error, or the helper program and its exit status.
+///
+/// What an `exec` helper prints on its error stream is discarded unread. A helper can print a
+/// credential when it fails, and whatever held the text (a launch issue, an event, the daemon's
+/// log, a diagnostic archive) would keep it.
 ///
 /// Trims trailing newlines from file and command outputs so tokens carry no accidental line breaks.
 pub fn resolve_secret_source(
@@ -573,13 +578,7 @@ pub fn resolve_secret_source(
             .ok_or_else(|| format!("environment variable `{var}` is unset or empty")),
         SecretSource::File(raw_path) => {
             let expanded = host_paths.expand_tilde(raw_path);
-            let content = std::fs::read_to_string(&expanded)
-                .map_err(|e| format!("cannot read secret file `{}`: {e}", expanded.display()))?;
-            let val = content.trim().to_string();
-            if val.is_empty() {
-                return Err(format!("secret file `{}` is empty", expanded.display()));
-            }
-            Ok(val)
+            secret_file_value(&expanded, std::fs::read_to_string(&expanded))
         }
         SecretSource::Exec(argv) => {
             let Some((prog, args)) = argv.split_first() else {
@@ -587,16 +586,13 @@ pub fn resolve_secret_source(
             };
             let output = std::process::Command::new(prog)
                 .args(args)
+                .stderr(std::process::Stdio::null())
                 .output()
                 .map_err(|e| format!("cannot execute secret helper `{prog}`: {e}"))?;
             if !output.status.success() {
-                let status_label = output
-                    .status
-                    .code()
-                    .map_or_else(|| "signal".to_string(), |c| c.to_string());
                 return Err(format!(
-                    "secret helper `{prog}` exited with status {status_label}: {}",
-                    String::from_utf8_lossy(&output.stderr).trim()
+                    "secret helper `{prog}` exited with status {}",
+                    status_label(output.status)
                 ));
             }
             let val = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -608,11 +604,76 @@ pub fn resolve_secret_source(
     }
 }
 
-/// Maximum stderr bytes retained from a failing `exec` host source helper (`4 KiB`).
-const MAX_EXEC_SOURCE_STDERR_BYTES: usize = 4 * 1024;
+/// `status`'s exit code, or `signal` for a helper a signal ended.
+fn status_label(status: std::process::ExitStatus) -> String {
+    status
+        .code()
+        .map_or_else(|| "signal".to_string(), |code| code.to_string())
+}
 
-/// Chunk size for draining child `stderr` to EOF without deadlocking on full pipes (`1 KiB`).
-const EXEC_SOURCE_STDERR_CHUNK_BYTES: usize = 1024;
+/// The value of the secret file `path` from what reading it gave, trimmed, or why it gives none.
+fn secret_file_value(path: &Path, content: std::io::Result<String>) -> Result<String, String> {
+    let content =
+        content.map_err(|e| format!("cannot read secret file `{}`: {e}", path.display()))?;
+    let val = content.trim().to_string();
+    if val.is_empty() {
+        return Err(format!("secret file `{}` is empty", path.display()));
+    }
+    Ok(val)
+}
+
+/// Why a launch that resolves `source` now gets no value, in the words of
+/// [`resolve_secret_source`], as far as a check may find out: `None` when the source gives a
+/// value, and when only a launch reads it. A check runs no program and reads nothing whose read
+/// waits for a writer or takes the value the next reader was meant to get, so an `exec` helper,
+/// and a `file` that is a named pipe, a device or a socket, are left to the launch. The value
+/// read is dropped.
+///
+/// A `file` is looked at before it is opened, because opening a named pipe releases the writer
+/// that waits for the launch's read. It is judged again on the opened handle, because the path
+/// can name another file by then, and that open never waits. A pipe put at the path between the
+/// look and the open is closed unread, so the writer that open released loses its value.
+#[must_use]
+pub fn secret_source_failure(source: &SecretSource, host_paths: &HostPaths) -> Option<String> {
+    match source {
+        SecretSource::Env(_) => resolve_secret_source(source, host_paths).err(),
+        SecretSource::Exec(_) => None,
+        SecretSource::File(raw_path) => {
+            use std::io::Read as _;
+
+            let expanded = host_paths.expand_tilde(raw_path);
+            let left_to_the_launch =
+                std::fs::metadata(&expanded).is_ok_and(|file| !(file.is_file() || file.is_dir()));
+            if left_to_the_launch {
+                return None;
+            }
+            let content = match open_without_waiting(&expanded) {
+                Ok(Some(mut file)) => {
+                    let mut content = String::new();
+                    file.read_to_string(&mut content).map(|_| content)
+                }
+                Ok(None) => return None,
+                Err(e) => Err(e),
+            };
+            secret_file_value(&expanded, content).err()
+        }
+    }
+}
+
+/// Opens `path` to read it, without waiting for a writer when it is a named pipe: the handle of
+/// a regular file or a directory, and `None` for anything else, which is closed unread.
+fn open_without_waiting(path: &Path) -> std::io::Result<Option<std::fs::File>> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(nix::fcntl::OFlag::O_NONBLOCK.bits());
+    }
+    let file = options.open(path)?;
+    let opened = file.metadata()?;
+    Ok((opened.is_file() || opened.is_dir()).then_some(file))
+}
 
 /// Resolves a host-side [`SecretSource`] (`env`, `file`, or `exec`) asynchronously with strict
 /// timeout and byte limits, without leaking `stdout` in error messages.
@@ -620,9 +681,9 @@ const EXEC_SOURCE_STDERR_CHUNK_BYTES: usize = 1024;
 /// - `File` expands `~/` against the home of `host_paths`, opens with `O_NONBLOCK` on Unix (following
 ///   Kubernetes Secret and dotfile symlinks while rejecting FIFOs without blocking), verifies
 ///   a regular file, and enforces `max_bytes`.
-/// - `Exec` spawns `tokio::process::Command` with `kill_on_drop(true)`, reads `stdout` bounded
-///   to `max_bytes + 1` (aborting immediately on overflow), and drains `stderr` to EOF while
-///   retaining at most `MAX_EXEC_SOURCE_STDERR_BYTES`.
+/// - `Exec` spawns `tokio::process::Command` with `kill_on_drop(true)` and reads `stdout` bounded
+///   to `max_bytes + 1` (aborting immediately on overflow). The helper's error stream is
+///   discarded unread, as [`resolve_secret_source`] discards it.
 pub async fn resolve_source_bounded_async(
     source: &SecretSource,
     host_paths: &HostPaths,
@@ -668,88 +729,45 @@ pub async fn resolve_source_bounded_async(
             let Some((prog, args)) = argv.split_first() else {
                 return Err("host source `exec` command is empty".to_string());
             };
-            let prog_name = prog.clone();
             let mut cmd = tokio::process::Command::new(prog);
             cmd.args(args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
+                .stderr(Stdio::null())
                 .kill_on_drop(true);
             let mut child = cmd
                 .spawn()
-                .map_err(|e| format!("cannot execute host source helper `{prog_name}`: {e}"))?;
+                .map_err(|e| format!("cannot execute host source helper `{prog}`: {e}"))?;
             let stdout_pipe = child
                 .stdout
                 .take()
-                .ok_or_else(|| format!("host source helper `{prog_name}` missing stdout pipe"))?;
-            let stderr_pipe = child
-                .stderr
-                .take()
-                .ok_or_else(|| format!("host source helper `{prog_name}` missing stderr pipe"))?;
+                .ok_or_else(|| format!("host source helper `{prog}` missing stdout pipe"))?;
 
             let run = async move {
-                let read_stdout = async move {
-                    let mut buf = Vec::new();
-                    let limit = u64::try_from(max_bytes)
-                        .unwrap_or(u64::MAX)
-                        .saturating_add(1);
-                    stdout_pipe
-                        .take(limit)
-                        .read_to_end(&mut buf)
-                        .await
-                        .map_err(|e| {
-                            format!(
-                                "failed reading stdout from host source helper `{prog_name}`: {e}"
-                            )
-                        })?;
-                    if buf.len() > max_bytes {
-                        return Err(format!(
-                            "host source helper `{prog_name}` output exceeds maximum size of {max_bytes} bytes"
-                        ));
-                    }
-                    Ok::<Vec<u8>, String>(buf)
-                };
-
-                let drain_stderr = async move {
-                    let mut reader = stderr_pipe;
-                    let mut kept = Vec::new();
-                    let mut chunk = [0u8; EXEC_SOURCE_STDERR_CHUNK_BYTES];
-                    loop {
-                        match reader.read(&mut chunk).await {
-                            Ok(0) => break,
-                            Ok(n) => {
-                                if kept.len() < MAX_EXEC_SOURCE_STDERR_BYTES {
-                                    let room = MAX_EXEC_SOURCE_STDERR_BYTES - kept.len();
-                                    let take = n.min(room);
-                                    if let Some(slice) = chunk.get(..take) {
-                                        kept.extend_from_slice(slice);
-                                    }
-                                }
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                    Ok::<Vec<u8>, String>(kept)
-                };
-
-                let (stdout_bytes, stderr_bytes) = tokio::try_join!(read_stdout, drain_stderr)?;
+                let mut stdout_bytes = Vec::new();
+                let limit = u64::try_from(max_bytes)
+                    .unwrap_or(u64::MAX)
+                    .saturating_add(1);
+                stdout_pipe
+                    .take(limit)
+                    .read_to_end(&mut stdout_bytes)
+                    .await
+                    .map_err(|e| {
+                        format!("failed reading stdout from host source helper `{prog}`: {e}")
+                    })?;
+                if stdout_bytes.len() > max_bytes {
+                    return Err(format!(
+                        "host source helper `{prog}` output exceeds maximum size of {max_bytes} bytes"
+                    ));
+                }
                 let status = child
                     .wait()
                     .await
                     .map_err(|e| format!("failed waiting on host source helper `{prog}`: {e}"))?;
                 if !status.success() {
-                    let status_label = status
-                        .code()
-                        .map_or_else(|| "signal".to_string(), |c| c.to_string());
-                    let err_preview = String::from_utf8_lossy(&stderr_bytes);
-                    let trimmed_err = err_preview.trim();
-                    if trimmed_err.is_empty() {
-                        return Err(format!(
-                            "host source helper `{prog}` exited with status {status_label}"
-                        ));
-                    }
                     return Err(format!(
-                        "host source helper `{prog}` exited with status {status_label}: {trimmed_err}"
+                        "host source helper `{prog}` exited with status {}",
+                        status_label(status)
                     ));
                 }
                 let text = String::from_utf8(stdout_bytes).map_err(|_| {
@@ -1062,7 +1080,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resolve_source_bounded_async_handles_files_symlinks_caps_chatty_stderr_and_timeouts() {
+    async fn resolve_source_bounded_async_handles_files_symlinks_chatty_stderr_and_timeouts() {
         use std::time::Duration;
 
         let tmp = tempfile::tempdir().unwrap();
@@ -1147,7 +1165,7 @@ mod tests {
             assert!(oversized_err.contains("exceeds maximum size"));
             assert!(!oversized_err.contains("SECRET_MARKER_"));
 
-            // Failing helper never leaks stdout into error message.
+            // A failing helper's output, on either stream, never enters the error message.
             let fail_err = resolve_source_bounded_async(
                 &SecretSource::Exec(vec![
                     "python3".into(),
@@ -1160,8 +1178,9 @@ mod tests {
             )
             .await
             .unwrap_err();
-            assert!(fail_err.contains("boom"));
-            assert!(!fail_err.contains("TOP_SECRET_VAL"));
+            assert!(fail_err.ends_with("status 3"), "{fail_err}");
+            assert!(!fail_err.contains("boom"), "{fail_err}");
+            assert!(!fail_err.contains("TOP_SECRET_VAL"), "{fail_err}");
 
             // FIFO fails fast via O_NONBLOCK instead of hanging.
             let fifo = tmp.path().join("pipe.fifo");
@@ -1179,6 +1198,97 @@ mod tests {
                 "unexpected fifo error: {fifo_err}"
             );
         }
+    }
+
+    /// A failing helper's failure names the helper and its exit status and holds nothing the
+    /// helper printed on either stream, in both resolvers. A helper that prints more on its error
+    /// stream than a pipe holds still ends, because nothing waits to read that stream.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failing_helpers_output_is_kept_nowhere() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host_paths = HostPaths {
+            home: tmp.path().to_path_buf(),
+            path_var: String::new(),
+            system_root: tmp.path().join("system-root"),
+            administrator_uid: 0,
+        };
+        let failures = |script: &str| {
+            let helper = SecretSource::Exec(vec!["/bin/sh".into(), "-c".into(), script.into()]);
+            let host_paths = host_paths.clone();
+            async move {
+                let sync = resolve_secret_source(&helper, &host_paths).unwrap_err();
+                let bounded = resolve_source_bounded_async(
+                    &helper,
+                    &host_paths,
+                    std::time::Duration::from_secs(5),
+                    128,
+                )
+                .await
+                .unwrap_err();
+                [sync, bounded]
+            }
+        };
+        for failure in failures("printf out=abc123; printf token=abc123 >&2; exit 3").await {
+            assert!(
+                failure.contains("`/bin/sh`") && failure.ends_with("status 3"),
+                "{failure}"
+            );
+            assert!(!failure.contains("abc123"), "{failure}");
+        }
+        for failure in failures("head -c 200000 /dev/zero | tr '\\0' e >&2; exit 3").await {
+            assert!(failure.ends_with("status 3"), "{failure}");
+        }
+    }
+
+    /// A check says why a launch that reads a source gets no value, in the launch's own words:
+    /// for a variable, a regular file, a missing file and a directory the two agree. It runs no
+    /// helper and reads no named pipe, reached by a link too, so it says nothing of either. A
+    /// pipe that took a file's place after the check looked at the path is opened without
+    /// waiting, with no writer on it, and is not read.
+    #[cfg(unix)]
+    #[test]
+    fn a_check_says_what_a_launch_would_and_leaves_helpers_and_pipes_to_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host_paths = HostPaths {
+            home: tmp.path().to_path_buf(),
+            path_var: String::new(),
+            system_root: tmp.path().join("system-root"),
+            administrator_uid: 0,
+        };
+        let token = tmp.path().join("token");
+        std::fs::write(&token, "value\n").unwrap();
+        let empty = tmp.path().join("empty");
+        std::fs::write(&empty, "\n").unwrap();
+        let pipe = tmp.path().join("pipe");
+        nix::unistd::mkfifo(&pipe, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        let link = tmp.path().join("link-to-pipe");
+        std::os::unix::fs::symlink(&pipe, &link).unwrap();
+        let file = |path: &Path| SecretSource::File(path.to_string_lossy().into_owned());
+        let said = |source: &SecretSource| secret_source_failure(source, &host_paths);
+
+        assert_eq!(said(&file(&token)), None);
+        for source in [
+            SecretSource::Env("YUNTA_TEST_UNSET".into()),
+            file(&empty),
+            file(&tmp.path().join("absent")),
+            file(tmp.path()),
+        ] {
+            let at_launch = resolve_secret_source(&source, &host_paths).unwrap_err();
+            assert_eq!(said(&source), Some(at_launch));
+        }
+
+        let ran = tmp.path().join("ran");
+        let helper = SecretSource::Exec(vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            format!("touch '{}'; exit 3", ran.display()),
+        ]);
+        assert_eq!(said(&helper), None);
+        assert!(!ran.exists(), "a check runs no helper");
+        assert_eq!(said(&file(&pipe)), None);
+        assert_eq!(said(&file(&link)), None);
+        assert!(open_without_waiting(&pipe).unwrap().is_none());
     }
 
     #[test]

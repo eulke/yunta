@@ -2184,12 +2184,16 @@ async fn a_secret_the_host_config_stops_giving_fails_the_command_into_its_failur
         Undeclared,
         /// The trusted layer points the name at a source that gives no value.
         NoValue,
+        /// The trusted layer points the name at a helper that fails after printing a credential
+        /// on its error stream.
+        HelperFails,
     }
 
     // `outer` reaches the command through a call, so the secret belongs to an active call frame.
     for (workflow, loss) in [
         ("demo", Loss::Undeclared),
         ("demo", Loss::NoValue),
+        ("demo", Loss::HelperFails),
         ("outer", Loss::Undeclared),
     ] {
         let fx = HostConfigRepo::new(r#"test "$APP_TOKEN" = original"#);
@@ -2217,6 +2221,11 @@ async fn a_secret_the_host_config_stops_giving_fails_the_command_into_its_failur
                 ),
                 "gives no value",
             ),
+            Loss::HelperFails => (
+                "version: 1\nsecrets:\n  APP_TOKEN:\n    exec: [/bin/sh, -c, \"printf token=abc123 >&2; exit 3\"]\n"
+                    .to_string(),
+                "exited with status 3",
+            ),
         };
         fx.org_layer(&lost_yaml);
         pass_gate(&engine, &run.id)
@@ -2232,6 +2241,11 @@ async fn a_secret_the_host_config_stops_giving_fails_the_command_into_its_failur
         assert!(
             issues[0].fix.contains("secrets.APP_TOKEN"),
             "{workflow} {loss:?}: {issues:#?}"
+        );
+        let events = format!("{:?}", engine.events_for_run(&run.id).unwrap());
+        assert!(
+            !format!("{issues:?}").contains("abc123") && !events.contains("abc123"),
+            "what a helper printed is in the run's record: {issues:#?}"
         );
 
         fx.org_layer(&org_yaml);
@@ -3057,6 +3071,60 @@ async fn a_refused_launch_fails_its_step_and_retries(
 
     fx.org_layer(&fx.sound_org_layer());
     retry(engine, &run.id, decision).await
+}
+
+/// A `file:` secret that is a named pipe is read only by a launch. The preflight never opens it:
+/// it neither waits for a writer nor takes the value the launch was meant to read, and it
+/// reports nothing for it.
+///
+/// Reached by: `crates/engine/src/exec_loop/confinement.rs`, `crates/engine/src/launch_check.rs`, `crates/sandbox/src/env.rs`
+#[cfg(unix)]
+#[tokio::test]
+async fn the_preflight_never_opens_a_secret_file_that_is_a_named_pipe() {
+    use std::io::Write as _;
+
+    let fx = JudgedRepo::new(
+        CHECK_COMMAND,
+        "",
+        "version: 1\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  step:\n    kind: command\n    run: check\n",
+    );
+    let pipe = fx.td.path().join("token-pipe");
+    nix::unistd::mkfifo(&pipe, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    fx.org_layer(&format!(
+        "version: 1\nsecrets:\n  APP_TOKEN: {{ file: \"{}\" }}\n",
+        pipe.display()
+    ));
+    // The writer's open returns once a reader opens the pipe, and it says so before it writes.
+    let (opened, was_opened) = std::sync::mpsc::channel();
+    let writer = std::thread::spawn({
+        let pipe = pipe.clone();
+        move || {
+            let mut end = std::fs::OpenOptions::new().write(true).open(pipe).unwrap();
+            opened.send(()).unwrap();
+            end.write_all(b"original").unwrap();
+        }
+    });
+
+    let engine = fx.engine(yunta_testkit::agent_double::ProtocolTestMode::AutoFulfill);
+    let request = RunRequest {
+        workflow: "judged".into(),
+        ..Default::default()
+    };
+    let report = engine
+        .preflight_for_caller_with_mode(&request, PreflightMode::Launch, true, false)
+        .unwrap();
+    assert!(
+        was_opened.try_recv().is_err(),
+        "the preflight opened the pipe: {report:#?}"
+    );
+    assert!(report.ok(), "{report:#?}");
+
+    assert_eq!(
+        std::fs::read_to_string(&pipe).unwrap(),
+        "original",
+        "the value is still the launch's to read"
+    );
+    writer.join().unwrap();
 }
 
 /// Reached by: `crates/engine/src/exec_loop/closing.rs`, `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/exec_loop/confinement.rs`

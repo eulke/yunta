@@ -234,7 +234,7 @@ async fn loopback_web_enforces_host_origin_csp_cookie_and_single_use_tokens() {
         "id": 10,
         "method": "initialize",
         "params": {
-            "protocol_version": 1,
+            "protocol_version": yunta_protocol::methods::PROTOCOL_VERSION,
             "client_name": "yunta-web",
             "client_version": "0.1.0",
             "surface": "web"
@@ -1050,7 +1050,7 @@ async fn websocket_connection_tracks_single_active_client_and_releases_on_close(
         "id": 1,
         "method": "initialize",
         "params": {
-            "protocol_version": 1,
+            "protocol_version": yunta_protocol::methods::PROTOCOL_VERSION,
             "client_name": "yunta-web",
             "client_version": "0.1.0",
             "surface": "web"

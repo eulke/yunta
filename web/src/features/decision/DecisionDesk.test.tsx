@@ -18,6 +18,7 @@ import type {
   InitializeResult,
   TaskItem,
 } from "../../protocol/generated";
+import { PROTOCOL_VERSION } from "../../protocol/generated";
 import { RealtimeProvider } from "../../protocol/queries";
 import { DecisionBar } from "./DecisionBar";
 import { DecisionDeskPage } from "./DecisionDeskPage";
@@ -713,7 +714,7 @@ describe("DecisionBar 2-step confirmation", () => {
     vi.useFakeTimers();
     try {
       const initOk: InitializeResult = {
-        protocol_version: 1,
+        protocol_version: PROTOCOL_VERSION,
         server_version: "0.1.0",
         capabilities: ["web"],
         role: "approver",

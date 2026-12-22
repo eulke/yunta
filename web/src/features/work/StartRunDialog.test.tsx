@@ -17,6 +17,7 @@ import {
   type DaemonStatusView,
   type InitializeResult,
   PREFLIGHT_REFUSAL_RULE,
+  PROTOCOL_VERSION,
   type PreflightIssue,
   type PreflightReport,
   type ProjectInitView,
@@ -134,7 +135,7 @@ const GREEN_PREFLIGHT: PreflightReport = {
 };
 
 const ADMIN_INIT: InitializeResult = {
-  protocol_version: 1,
+  protocol_version: PROTOCOL_VERSION,
   server_version: "0.1.0",
   capabilities: ["web"],
   role: "admin",
@@ -197,7 +198,7 @@ describe("StartRunDialog", () => {
   it("guides Admin through inline project.init preview, unlocks preflight, and starts the run", async () => {
     let initialized = false;
     const adminInit: InitializeResult = {
-      protocol_version: 1,
+      protocol_version: PROTOCOL_VERSION,
       server_version: "0.1.0",
       capabilities: ["web"],
       role: "admin",
@@ -259,7 +260,7 @@ describe("StartRunDialog", () => {
 
   it("shows read-only Admin guidance without calling project.init for non-Admin Runner sessions", async () => {
     const runnerInit: InitializeResult = {
-      protocol_version: 1,
+      protocol_version: PROTOCOL_VERSION,
       server_version: "0.1.0",
       capabilities: ["web"],
       role: "runner",
@@ -288,7 +289,7 @@ describe("StartRunDialog", () => {
 
   it("renders a config_invalid location and the action of a start refused under its own rule", async () => {
     const adminInit: InitializeResult = {
-      protocol_version: 1,
+      protocol_version: PROTOCOL_VERSION,
       server_version: "0.1.0",
       capabilities: ["web"],
       role: "admin",
@@ -357,7 +358,7 @@ describe("StartRunDialog", () => {
   it("offers inline project initialization when a fresh repository has zero workflows and absent project config", async () => {
     let initialized = false;
     const adminInit: InitializeResult = {
-      protocol_version: 1,
+      protocol_version: PROTOCOL_VERSION,
       server_version: "0.1.0",
       capabilities: ["web"],
       role: "admin",
@@ -409,7 +410,7 @@ describe("StartRunDialog", () => {
 
   it("renders projectConfigQuery.error in an ErrorBanner when zero workflows exist", async () => {
     const adminInit: InitializeResult = {
-      protocol_version: 1,
+      protocol_version: PROTOCOL_VERSION,
       server_version: "0.1.0",
       capabilities: ["web"],
       role: "admin",
@@ -671,7 +672,7 @@ describe("StartRunDialog", () => {
 
   it("renders gateway_unavailable preflight blocker with Open Providers action", async () => {
     const adminInit: InitializeResult = {
-      protocol_version: 1,
+      protocol_version: PROTOCOL_VERSION,
       server_version: "0.1.0",
       capabilities: ["web"],
       role: "admin",

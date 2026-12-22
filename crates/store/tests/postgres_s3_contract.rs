@@ -94,6 +94,102 @@ fn commit_event(run: &RunId, seq: u64, sha: &str) -> Event {
     }
 }
 
+/// A stored event whose body this binary does not decode is read as written and keeps its run
+/// from being driven: `events_for_run` gives its kind and its whole payload under
+/// `EventBody::Unknown`, the events before and after it read as they were written, the fold
+/// keeps what they say and marks the run, and the scheduler gives no step for the marked run. A
+/// `session_opened` that names no `launch`, as an earlier release wrote it, is such an event.
+///
+/// Reached by: `crates/domain/src/event.rs`, `crates/domain/src/fold.rs`, `crates/domain/src/scheduler.rs`
+#[test]
+fn a_stored_event_this_binary_does_not_decode_is_kept_as_written_and_never_driven() {
+    use yunta_domain::check::{check_workflow, CheckContext};
+    use yunta_domain::config::Config;
+    use yunta_domain::fold::{fold, RunState};
+    use yunta_domain::scheduler::next;
+    use yunta_domain::workflow::parse_workflow;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("yunta.db");
+    let run = RunId::example();
+    let created = run_created_event(&run);
+    let earlier_session_opened = serde_json::json!({
+        "kind": "session_opened",
+        "session": "01J00000000000000000000011",
+        "node": "fix",
+        "visit": 1,
+        "provider": "claude",
+        "model": "claude-sonnet-4-6",
+        "resume_handle": null
+    });
+    let committed = commit_event(&run, 3, "def5678");
+    SqliteStore::open(&db_path)
+        .unwrap()
+        .append(&created)
+        .unwrap();
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        for (seq, kind, body) in [
+            (2i64, "session_opened", earlier_session_opened.to_string()),
+            (
+                3i64,
+                committed.body.kind_name(),
+                serde_json::to_string(&committed.body).unwrap(),
+            ),
+        ] {
+            conn.execute(
+                "INSERT INTO events (run_id, seq, at_ms, kind, actor_json, body_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                rusqlite::params![
+                    run.as_str(),
+                    seq,
+                    committed.at.as_millis(),
+                    kind,
+                    serde_json::to_string(&committed.actor).unwrap(),
+                    body,
+                ],
+            )
+            .unwrap();
+        }
+    }
+
+    let events = SqliteStore::open(&db_path)
+        .unwrap()
+        .events_for_run(&run)
+        .unwrap();
+    assert_eq!(events.len(), 3, "{events:#?}");
+    assert_eq!(events[0], created);
+    assert_eq!(
+        events[1].body,
+        EventBody::Unknown {
+            original_kind: "session_opened".to_string(),
+            payload: earlier_session_opened,
+        }
+    );
+    assert_eq!(events[2], committed);
+
+    let workflow = parse_workflow(
+        "version: 1\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  step:\n    kind: command\n    script: \"true\"\n",
+    )
+    .unwrap();
+    let plan = check_workflow(workflow, &Config::default(), &CheckContext::default()).unwrap();
+    let ready = fold(RunState::default(), &events[0]);
+    assert!(!ready.has_unknown_event);
+    assert!(
+        !next(&ready, &plan).is_empty(),
+        "the run is driven before it holds the event"
+    );
+    let marked = events[1..].iter().fold(ready.clone(), fold);
+    assert!(marked.has_unknown_event);
+    assert_eq!(marked.workflow, ready.workflow);
+    assert_eq!(marked.status, ready.status);
+    assert_eq!(marked.head_commit, "def5678");
+    assert!(
+        next(&marked, &plan).is_empty(),
+        "a run that holds the event is never driven"
+    );
+}
+
 #[test]
 fn sqlite_rusqlite_migration_upgrades_schema_4_with_backup_and_verifies_checksums() {
     let tmp = tempfile::tempdir().unwrap();

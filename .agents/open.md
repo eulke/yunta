@@ -10,6 +10,11 @@ Paths: `crates/engine/src/engine.rs`, `crates/server/src/dispatch.rs`
 
 A schedule (`start_scheduled_run_with_reserved_id`), a merge-queue repair and an initiative stage reach `start_run_internal`, which builds no launch report, so a provider that cannot launch fails the first step instead of refusing the start, and a base that does not resolve starts at a zero commit. An ingested work item builds none either, though it refuses a base that does not resolve. They take the report a person's start takes once one start path serves all of them.
 
+### A start reads its files again after its launch report passes
+Paths: `crates/engine/src/engine.rs`, `crates/server/src/dispatch.rs`
+
+`run.start` builds the launch report and `admit_run` then loads the configuration and the workflow again, so a file edited between the two is judged by the start's own checks alone: a fault only the launch check sees fails its node with `launch_refused` when it launches, instead of refusing the start. One read decides a start once the report and the admission take the same loaded configuration and workflow.
+
 ### A retried start key lives only in memory
 Paths: `crates/engine/src/engine.rs`
 

@@ -40,8 +40,7 @@ pub(crate) async fn read_gateway_source(
             Duration::from_secs(GATEWAY_SOURCE_TIMEOUT_SECS),
             GATEWAY_SOURCE_MAX_BYTES,
         )
-        .await
-        .map_err(|err| err.to_string()),
+        .await,
     )
 }
 

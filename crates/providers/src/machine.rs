@@ -26,6 +26,7 @@ use yunta_domain::config::{parse_and_validate_gateway_url, GatewayAccess, KnownC
 use yunta_domain::launch::{ImposedUrlDefect, ProviderIssue};
 use yunta_provider_catalog::{ManagedFormat, ManagedKey};
 use yunta_sandbox::host_paths::HostPaths;
+use yunta_sandbox::proxy::validate_port_policy;
 
 /// 256 KiB bounds one managed settings file: a policy is a few kilobytes, a runaway file is not
 /// read.
@@ -201,7 +202,9 @@ pub fn read_machine_settings(cli: KnownCli, host_paths: &HostPaths) -> Option<Ma
 /// launch passes and the sandbox refuses what the configuration does not declare. A URL that
 /// cannot be a gateway URL refuses the launch with its defect, because no declaration could
 /// open it. `None` when the launch's gateway (`gateway_origin`) is at that origin, or a public
-/// URL's host is among the `hosts` the launch opens by name.
+/// URL's host is among the `hosts` the launch opens by name and its port is the one the egress
+/// proxy lets that scheme reach a named host on; on another port the proxy refuses the CLI's
+/// traffic inside the session, so the URL counts as one nothing opens.
 pub(crate) fn machine_route_issue(
     provider: &str,
     machine: &MachineSettings,
@@ -233,6 +236,7 @@ pub(crate) fn machine_route_issue(
     };
     let at_gateway = gateway_origin == Some(parsed.origin.as_str());
     let opened_host = access == GatewayAccess::Public
+        && validate_port_policy(parsed.scheme == "https", parsed.port, false)
         && hosts.iter().any(|host| {
             host.trim()
                 .trim_end_matches('.')
@@ -283,7 +287,10 @@ fn read_document(path: &Path, format: ManagedFormat) -> Result<Value, String> {
     }
 }
 
-/// The key as the CLI spells it and the string the document holds there.
+/// The key as a reader of the settings writes it and the string the document holds there. A
+/// selected entry's key names its selector in place of the entry
+/// (`model_providers.<model_provider>.base_url`): the entry's name is a value the file chose, and
+/// a key is recorded with the session and shown to a remote reader.
 fn lookup(document: &Value, key: &ManagedKey) -> Option<(String, String)> {
     match key {
         ManagedKey::Path(path) => string_at(document, path).map(|v| ((*path).to_string(), v)),
@@ -295,7 +302,8 @@ fn lookup(document: &Value, key: &ManagedKey) -> Option<(String, String)> {
             let selected = string_at(document, selector)?;
             let value = document.get(table)?.get(&selected)?.get(field)?.as_str()?;
             let value = value.trim();
-            (!value.is_empty()).then(|| (format!("{table}.{selected}.{field}"), value.to_string()))
+            (!value.is_empty())
+                .then(|| (format!("{table}.<{selector}>.{field}"), value.to_string()))
         }
     }
 }
@@ -395,7 +403,9 @@ mod tests {
         );
     }
 
-    /// Codex's base URL is the selected provider's `base_url`, else `openai_base_url`.
+    /// Codex's base URL is the selected provider's `base_url`, else `openai_base_url`. Its key
+    /// names the selector in place of the entry: the entry's name is a value the file chose, and
+    /// a key is recorded and shown to a remote reader.
     #[test]
     fn codex_takes_the_selected_providers_base_url() {
         let tmp = tempfile::tempdir().unwrap();
@@ -416,7 +426,7 @@ mod tests {
         assert_eq!(
             machine.base_url,
             Some(ImposedBaseUrl {
-                key: "model_providers.corp.base_url".to_string(),
+                key: "model_providers.<model_provider>.base_url".to_string(),
                 url: Some("https://llm.corp.example/openai".to_string()),
                 defect: None,
             })

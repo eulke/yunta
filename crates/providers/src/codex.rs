@@ -214,7 +214,10 @@ pub fn deterministic_codex_gateway_key(provider_id: &str) -> String {
 
 /// Appends TOML-escaped Codex `-c` flags configuring a dedicated `model_provider` gateway table
 /// after any caller `extra_args`.
-pub fn append_codex_gateway_args(args: &mut Vec<String>, gw: &crate::port::CodexGatewayOverride) {
+pub(crate) fn append_codex_gateway_args(
+    args: &mut Vec<String>,
+    gw: &crate::port::CodexGatewayOverride,
+) {
     let key = &gw.provider_key;
     let pairs: Vec<(String, toml::Value)> = {
         let mut out = vec![

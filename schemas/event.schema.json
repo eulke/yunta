@@ -5619,7 +5619,7 @@
           "description": "The declared source gives no value.",
           "properties": {
             "detail": {
-              "description": "The source's own error, which can name a path or a helper on this machine.",
+              "description": "How the source failed, which can name a path or a helper on this machine; never what a\nhelper printed, which a helper can fill with a credential.",
               "type": "string"
             },
             "kind": {

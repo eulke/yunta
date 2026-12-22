@@ -933,6 +933,85 @@ async fn run_detach_returns_immediately_while_non_detach_follows_until_settled()
     assert_eq!(follow_calls[2].0, Method::RunGet);
 }
 
+/// A followed run that settles stopped by an engine fault fails `yunta run` and
+/// `yunta status --follow` alike: each prints the run as any settled run prints and exits `1` in
+/// every output mode, with nothing on the error stream, so `--json` keeps that stream for a
+/// refusal's JSON. The text view and `--json` name the stop; `--tsv` has no column for it. A run
+/// a person stopped exits `0`, and so does a status that follows nothing.
+///
+/// Reached by: `crates/cli/src/commands/runs.rs`
+#[tokio::test]
+async fn a_followed_run_the_engine_failed_to_drive_exits_1() {
+    use yunta_domain::event::StopReason;
+
+    let preflight = json!({ "mode": "launch", "ok": true, "workflow": "yunta/fix", "base_sha": "abc123", "warnings": [], "issues": [] });
+    let running = serde_json::to_value(sample_run_view(RunStatus::Running)).unwrap();
+    let stopped = |reason: StopReason| {
+        let mut view = sample_run_view(RunStatus::Stopped);
+        view.stop_reason = Some(reason);
+        view
+    };
+    let faulted = stopped(StopReason::EngineFault {
+        fault_id: "store_unavailable".into(),
+    });
+    let by_person = stopped(StopReason::Person);
+    for mode in [None, Some("--json"), Some("--tsv")] {
+        let follow = |settled: &RunView| {
+            let mut responses = Vec::new();
+            if mode.is_none() {
+                responses.push(Ok(preflight.clone()));
+            }
+            responses.push(Ok(running.clone()));
+            responses.push(Ok(serde_json::to_value(settled).unwrap()));
+            RecordingTransport::with_responses(responses)
+        };
+        let args: Vec<&str> = mode.into_iter().chain(["run", "yunta/fix"]).collect();
+
+        let person =
+            run_cli_with_context(&argv(&args), &follow(&by_person), StreamContext::non_tty()).await;
+        assert_eq!(person.exit_code, 0, "{mode:?}: {}", person.stderr);
+        assert!(person.stderr.is_empty(), "{mode:?}: {}", person.stderr);
+
+        let fault =
+            run_cli_with_context(&argv(&args), &follow(&faulted), StreamContext::non_tty()).await;
+        assert_eq!(fault.exit_code, 1, "{mode:?}: {}", fault.stderr);
+        assert!(fault.stderr.is_empty(), "{mode:?}: {}", fault.stderr);
+        match mode {
+            Some("--json") => {
+                let printed: RunView = serde_json::from_str(&fault.stdout).unwrap();
+                assert_eq!(printed, faulted);
+            }
+            Some(_) => assert!(!fault.stdout.is_empty(), "{mode:?}: the run prints"),
+            None => assert!(
+                fault.stdout.contains("engine fault"),
+                "{mode:?}: {}",
+                fault.stdout
+            ),
+        }
+
+        let id = RunId::example();
+        for (follow, settled, exit) in [
+            (true, &faulted, 1),
+            (true, &by_person, 0),
+            (false, &faulted, 0),
+        ] {
+            let args: Vec<&str> = mode
+                .into_iter()
+                .chain(["status", id.as_str()])
+                .chain(follow.then_some("--follow"))
+                .collect();
+            let shown =
+                RecordingTransport::with_responses(vec![
+                    Ok(serde_json::to_value(settled).unwrap()),
+                ]);
+            let status = run_cli_with_context(&argv(&args), &shown, StreamContext::non_tty()).await;
+            assert_eq!(status.exit_code, exit, "{args:?}: {}", status.stderr);
+            assert!(status.stderr.is_empty(), "{args:?}: {}", status.stderr);
+            assert!(!status.stdout.is_empty(), "{args:?}: the run prints");
+        }
+    }
+}
+
 /// `yunta run` asks the preflight only where its warnings print, so `--json` asks none. A
 /// preflight that reaches no daemon ends the command with its one error, and the start does not
 /// wait for that daemon again; an error a daemon answered with leaves the verdict to

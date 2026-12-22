@@ -8,6 +8,7 @@ import type {
   InitializeResult,
   MigrationPlanView,
 } from "../../protocol/generated";
+import { PROTOCOL_VERSION } from "../../protocol/generated";
 import { DaemonPage } from "./DaemonPage";
 
 afterEach(() => {
@@ -68,7 +69,7 @@ describe("DaemonPage migrations", () => {
   it("renders blocking migrations, shows backup_path in 2-step confirmation, and applies with expected_revisions", async () => {
     let cleared = false;
     const adminInit: InitializeResult = {
-      protocol_version: 1,
+      protocol_version: PROTOCOL_VERSION,
       server_version: "0.1.0",
       capabilities: ["web"],
       role: "admin",
@@ -144,7 +145,7 @@ describe("DaemonPage migrations", () => {
 
   it("shows read-only status and exact CLI command for non-Admin sessions", async () => {
     const runnerInit: InitializeResult = {
-      protocol_version: 1,
+      protocol_version: PROTOCOL_VERSION,
       server_version: "0.1.0",
       capabilities: ["web"],
       role: "runner",
@@ -175,7 +176,7 @@ describe("DaemonPage migrations", () => {
 
   it("shows --include-advisory CLI hint for non-Admin when only advisory migrations remain", async () => {
     const runnerInit: InitializeResult = {
-      protocol_version: 1,
+      protocol_version: PROTOCOL_VERSION,
       server_version: "0.1.0",
       capabilities: ["web"],
       role: "runner",
@@ -246,7 +247,7 @@ describe("DaemonPage migrations", () => {
       ],
     };
     const adminInit: InitializeResult = {
-      protocol_version: 1,
+      protocol_version: PROTOCOL_VERSION,
       server_version: "0.1.0",
       capabilities: ["web"],
       role: "admin",

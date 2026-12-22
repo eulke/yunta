@@ -34,8 +34,12 @@ use crate::views::{
     SUBSCRIPTION_EVENT_METHOD,
 };
 
-/// Current wire protocol version negotiated during `initialize`.
-pub const PROTOCOL_VERSION: u32 = 1;
+/// Current wire protocol version negotiated during `initialize`. It is `2` because a version `1`
+/// client writes `run.grant` amounts as numbers and reads `run.grant`, `decision.resolve`,
+/// `provider.status` and preflight reports in shapes this protocol does not have; a breaking
+/// wire change increments it, so such a client fails at `initialize`, not on the first call it
+/// cannot decode.
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Closed set of daemon capabilities advertised during `initialize`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]

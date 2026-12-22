@@ -28,6 +28,7 @@ import type {
   InitializeResult,
   RunView,
 } from "../../protocol/generated";
+import { PROTOCOL_VERSION } from "../../protocol/generated";
 import { RealtimeProvider, watchWindowFocus } from "../../protocol/queries";
 import { DecisionDeskPage } from "./DecisionDeskPage";
 
@@ -90,7 +91,7 @@ function renderDesk(daemon: Daemon) {
   const first = daemon.reads[0];
   if (!first) throw new Error("a daemon double reads at least one decision");
   const init: InitializeResult = {
-    protocol_version: 1,
+    protocol_version: PROTOCOL_VERSION,
     server_version: "0.1.0",
     capabilities: ["web"],
     role: "approver",

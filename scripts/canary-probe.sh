@@ -20,24 +20,28 @@ if [[ "${GITHUB_ACTIONS:-}" != true ]]; then
   echo "$0 installs $provider into \$HOME, so it runs only on a CI runner; on your machine run cargo xtask canary --provider $provider" >&2
   exit 2
 fi
+
+# From here the key is a shell variable no child inherits. Only the probe's environment holds it:
+# every other process this script starts, the download, the installer and the daemon's stop among
+# them, runs without it.
+key="${!secret:-}"
+unset "$secret"
 cd "$(dirname "$0")/.."
 yunta="$PWD/target/debug/yunta"
-
-if [[ -z "${!secret:-}" ]]; then
+if [[ -z "$key" ]]; then
   echo "skipped $provider: the repository has no $secret secret" | tee -a "$GITHUB_STEP_SUMMARY"
   exit 0
 fi
 
 # Each CLI comes from its author's own installer at its latest release: the canary exists to
-# learn that the newest CLI still launches. The installer runs without the key, which only the
-# probe needs.
+# learn that the newest CLI still launches.
 case "$provider" in
-  claude) curl -fsSL https://claude.ai/install.sh | env -u "$secret" bash ;;
-  codex) curl -fsSL https://chatgpt.com/codex/install.sh | env -u "$secret" CODEX_NON_INTERACTIVE=1 sh ;;
+  claude) curl -fsSL https://claude.ai/install.sh | bash ;;
+  codex) curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=1 sh ;;
 esac
 export PATH="$HOME/.local/bin:$PATH"
 
-# A Yunta home per provider: the daemon the probe starts inherits this step's environment, which
+# A Yunta home per provider: the daemon the probe starts inherits the probe's environment, which
 # holds this provider's key alone, and the next provider's probe starts a daemon of its own.
 export YUNTA_HOME="$HOME/.yunta-$provider"
 mkdir -p "$YUNTA_HOME"
@@ -55,7 +59,7 @@ EOF
 
 cd "$RUNNER_TEMP"
 status=0
-output="$("$yunta" provider probe "$provider" --turn 2>&1)" || status=$?
+output="$(export "$secret=$key"; "$yunta" provider probe "$provider" --turn 2>&1)" || status=$?
 "$yunta" daemon stop > /dev/null 2>&1 || true
 printf '%s\n' "$output"
 {

@@ -13,6 +13,7 @@ import { ActiveProjectProvider } from "../../lib/project";
 import { ThemeProvider } from "../../lib/theme";
 import { YuntaRpcError, yuntaClient } from "../../protocol/client";
 import type { DaemonStatusView, InitializeResult } from "../../protocol/generated";
+import { PROTOCOL_VERSION } from "../../protocol/generated";
 import { HealthPage } from "./HealthPage";
 
 vi.mock("./EChartsBox", () => ({
@@ -25,7 +26,7 @@ afterEach(() => {
 });
 
 const INIT_OK: InitializeResult = {
-  protocol_version: 1,
+  protocol_version: PROTOCOL_VERSION,
   server_version: "0.1.0",
   capabilities: ["web"],
   role: "admin",

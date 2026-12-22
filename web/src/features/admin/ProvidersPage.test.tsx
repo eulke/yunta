@@ -10,6 +10,7 @@ import type {
   ProviderProbeResult,
   ProviderStatusView,
 } from "../../protocol/generated";
+import { PROTOCOL_VERSION } from "../../protocol/generated";
 import { ProvidersPage } from "./ProvidersPage";
 
 afterEach(() => {
@@ -18,7 +19,7 @@ afterEach(() => {
 });
 
 const INIT_OK: InitializeResult = {
-  protocol_version: 1,
+  protocol_version: PROTOCOL_VERSION,
   server_version: "0.1.0",
   capabilities: ["web"],
   role: "viewer",

@@ -46,6 +46,7 @@ import {
   type DaemonStatusView,
   type InitializeResult,
   PREFLIGHT_REFUSAL_RULE,
+  PROTOCOL_VERSION,
   type PreflightIssue,
   type PreflightIssueKind,
   type PreflightMode,
@@ -116,7 +117,7 @@ const CALLER_ERRORS: ReadonlySet<PreflightIssueKind["code"]> = new Set([
 ]);
 
 const ADMIN: InitializeResult = {
-  protocol_version: 1,
+  protocol_version: PROTOCOL_VERSION,
   server_version: "0.1.0",
   capabilities: ["web"],
   role: "admin",

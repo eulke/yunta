@@ -7,7 +7,10 @@
 //!
 //! - A launched process: [`CaBundle::stage`] writes the bundle alone and the system's roots plus
 //!   the bundle as two read-only files in its session directory, protects them, and points the
-//!   process's TLS variables at them. The host path never enters the confinement.
+//!   process's TLS variables at them. The host path never enters the confinement, and neither does
+//!   the file's text: the bundle is staged as its certificates alone, written again from the
+//!   parsed ones, because the file may also hold a private key or notes, and every process of
+//!   every session reads the staged files.
 //! - An HTTP client the daemon builds: [`CaBundle::extra_roots`] hands the bundle's certificates to
 //!   the client builder, whose platform verifier supplies the system's roots.
 //! - A handshake the daemon makes to judge an endpoint as a session would: [`CaBundle::root_store`]
@@ -102,10 +105,10 @@ pub struct CaBundle {
     extra: Option<Arc<ExtraRoots>>,
 }
 
-/// The certificates of a bundle, as read and as parsed.
+/// The certificates of a bundle, as parsed and as staged.
 #[derive(Debug)]
 struct ExtraRoots {
-    /// The bundle's bytes ending in a newline: what a launched process reads.
+    /// Each certificate of `certs` as one PEM block: what a launched process reads.
     pem: Vec<u8>,
     /// Each certificate of `pem`: what an HTTP client adds to its verifier.
     certs: Vec<CertificateDer<'static>>,
@@ -187,7 +190,10 @@ impl CaBundle {
         })
     }
 
-    /// A bundle of the certificates in `pem`, on a machine with no system roots file.
+    /// A bundle of the certificates in `pem`, on a machine with no system roots file. It keeps
+    /// the certificates and nothing else of `pem`: staging writes each one again as a PEM block,
+    /// so a block of another kind, such as a private key, and any text between blocks never reach
+    /// a launched process.
     ///
     /// Refuses content larger than `MAX_CA_BUNDLE_BYTES`, with no certificate, or with one a TLS
     /// client would not accept as a root.
@@ -219,10 +225,7 @@ impl CaBundle {
                 }
             })?;
         }
-        let mut pem = pem.to_vec();
-        if !pem.ends_with(b"\n") {
-            pem.push(b'\n');
-        }
+        let pem = certs.iter().flat_map(certificate_pem).collect();
         Ok(Self {
             system_roots: None,
             extra: Some(Arc::new(ExtraRoots { pem, certs })),
@@ -315,6 +318,24 @@ impl CaBundle {
     }
 }
 
+/// Base64 characters on each line of a PEM block, as RFC 7468 writes them.
+const PEM_LINE_CHARS: usize = 64;
+
+/// `cert` as one PEM `CERTIFICATE` block: standard base64 in lines of `PEM_LINE_CHARS`, each
+/// ending in `\n`.
+fn certificate_pem(cert: &CertificateDer<'_>) -> Vec<u8> {
+    use base64::Engine as _;
+
+    let body = base64::engine::general_purpose::STANDARD.encode(cert.as_ref());
+    let mut pem = b"-----BEGIN CERTIFICATE-----\n".to_vec();
+    for line in body.as_bytes().chunks(PEM_LINE_CHARS) {
+        pem.extend_from_slice(line);
+        pem.push(b'\n');
+    }
+    pem.extend_from_slice(b"-----END CERTIFICATE-----\n");
+    pem
+}
+
 fn read_bounded_regular_file(path: &Path) -> std::io::Result<Vec<u8>> {
     use std::io::Read as _;
 
@@ -376,6 +397,13 @@ mod tests {
 
     use super::*;
     use crate::confinement::{Network, ResourceLimits};
+
+    /// The certificates a staged file holds, in order.
+    fn certificates_in(file: &Path) -> Vec<CertificateDer<'static>> {
+        CertificateDer::pem_slice_iter(&std::fs::read(file).unwrap())
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
 
     fn root_pem(name: &str) -> String {
         let mut params = rcgen::CertificateParams::new(vec![name.to_string()]).unwrap();
@@ -549,14 +577,15 @@ mod tests {
 
         let bundle_file = session.join(BUNDLE_FILE);
         let system_and_bundle_file = session.join(SYSTEM_AND_BUNDLE_FILE);
-        let staged = std::fs::read(&bundle_file).unwrap();
         assert_eq!(
-            CertificateDer::pem_slice_iter(&staged).count(),
-            2,
+            certificates_in(&bundle_file),
+            bundle.extra_roots(),
             "the staged bundle holds both roots"
         );
-        let combined = std::fs::read_to_string(&system_and_bundle_file).unwrap();
-        assert!(combined.ends_with(&std::fs::read_to_string(&net_ca).unwrap()));
+        assert_eq!(
+            certificates_in(&system_and_bundle_file),
+            bundle.extra_roots()
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
@@ -616,8 +645,8 @@ mod tests {
         let alone = m.tree.join("alone");
         bare.stage(&alone, &mut confinement(&m.tree)).await.unwrap();
         assert_eq!(
-            std::fs::read_to_string(alone.join(SYSTEM_AND_BUNDLE_FILE)).unwrap(),
-            bundle_pem
+            certificates_in(&alone.join(SYSTEM_AND_BUNDLE_FILE)),
+            bare.extra_roots()
         );
 
         let system_pem = root_pem("system-root");
@@ -633,8 +662,54 @@ mod tests {
             .unwrap();
         let combined = std::fs::read_to_string(session.join(SYSTEM_AND_BUNDLE_FILE)).unwrap();
         assert!(combined.starts_with(&system_pem), "{combined}");
-        assert!(combined.ends_with(&bundle_pem), "{combined}");
+        assert_eq!(
+            certificates_in(&session.join(SYSTEM_AND_BUNDLE_FILE)).last(),
+            with_system.extra_roots().last()
+        );
         assert_eq!(with_system.root_store().len(), 2);
+    }
+
+    /// What is staged is the bundle's certificates, in order, each one `CERTIFICATE` block of
+    /// 64-column base64 with `\n` line ends: a private key block the file also holds, a comment,
+    /// and the text between blocks reach neither file a launched process reads.
+    #[tokio::test]
+    async fn staging_writes_the_certificates_and_nothing_else_the_file_holds() {
+        let m = Machine::new();
+        let first = root_pem("first-root");
+        let second = root_pem("second-root");
+        let key = rcgen::KeyPair::generate().unwrap().serialize_pem();
+        let key_line = key.lines().nth(1).unwrap().to_string();
+        let canonical = |pem: &str| pem.replace("\r\n", "\n");
+        let net_ca = m.certs.join("net-ca.pem");
+        std::fs::write(
+            &net_ca,
+            format!(
+                "# issued by the platform team\n{}{key}between the blocks\n{second}",
+                canonical(&first).replace('\n', "\r\n")
+            ),
+        )
+        .unwrap();
+        let bundle = m.load(&net_ca, &[]).unwrap();
+        let session = m.tree.join("session");
+        bundle
+            .stage(&session, &mut confinement(&m.tree))
+            .await
+            .unwrap();
+
+        let staged = std::fs::read_to_string(session.join(BUNDLE_FILE)).unwrap();
+        assert_eq!(staged, canonical(&format!("{first}{second}")));
+        let combined = std::fs::read_to_string(session.join(SYSTEM_AND_BUNDLE_FILE)).unwrap();
+        for file in [&staged, &combined] {
+            for left_out in [
+                "PRIVATE KEY",
+                &key_line,
+                "platform team",
+                "between the blocks",
+            ] {
+                assert!(!file.contains(left_out), "`{left_out}` is staged: {file}");
+            }
+        }
+        assert!(combined.ends_with(&staged), "{combined}");
     }
 
     #[test]

@@ -7974,6 +7974,65 @@ async fn rebind_to_a_provider_that_does_not_resolve_is_withheld_and_refused() {
     assert!(engine.get_decision(&run, &decision).unwrap().open);
 }
 
+/// An answer is checked against the run as that answer leaves it. A waiting run whose runner's
+/// model the organization's policy forbids once it waits is repaired by `rebind` to an allowed
+/// model: `retry`, which keeps the forbidden model, is refused and records nothing, and `rebind`
+/// is accepted, records one `runner_rebound`, and the run goes on to finish on the new model.
+///
+/// Reached by: `crates/engine/src/engine.rs`, `crates/domain/src/fold.rs`
+#[tokio::test]
+async fn rebind_to_a_model_the_policy_allows_repairs_a_run_whose_model_it_forbids() {
+    let tmp = TempDir::new().unwrap();
+    let (engine, run, decision) = account_refused_run(&tmp).await;
+    engine.set_active_policy(Some(yunta_domain::policy::OrgPolicy {
+        models_allow: vec!["opus".into()],
+        ..yunta_domain::policy::OrgPolicy::default()
+    }));
+    std::fs::write(
+        tmp.path().join("repo/.yunta/config.yaml"),
+        "version: 1\nrunners:\n  primary:\n    provider: claude\n    model: opus\n",
+    )
+    .unwrap();
+    let (offered, reason) = rebind_entry(&engine, &run, &decision, false);
+    assert!(offered, "{reason:?}");
+
+    let actor = Actor::person("alice", Surface::Cli);
+    let recorded = engine.events_for_run(&run).unwrap().len();
+    let refused = engine
+        .resolve_decision(&answer(&run, &decision, "retry", None), actor.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(refused.rule.as_deref(), Some("policy_model_denied"));
+    assert!(refused.fix.contains("`sonnet`"), "{refused:?}");
+    assert_eq!(engine.events_for_run(&run).unwrap().len(), recorded);
+    assert!(engine.get_decision(&run, &decision).unwrap().open);
+
+    let trace = TestProviderTrace::new();
+    engine.set_provider_factory(ProtocolTestProvider::factory(
+        ProtocolTestMode::AutoFulfill,
+        Arc::clone(&trace),
+    ));
+    let view = engine
+        .resolve_decision(&answer(&run, &decision, "rebind", None), actor)
+        .await
+        .unwrap();
+    let rebound: Vec<String> = engine
+        .events_for_run(&run)
+        .unwrap()
+        .iter()
+        .filter_map(|event| match &event.body {
+            EventBody::RunnerRebound { config, .. } => Some(config.label()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rebound, ["claude / opus"]);
+    assert_eq!(view.status, RunStatus::Finished, "{view:?}");
+    assert_eq!(
+        trace.opened_providers.lock().unwrap().as_slice(),
+        &["claude".to_string()]
+    );
+}
+
 /// A grant raises a limit and never sets one: `run.grant` refuses a grant of a cap the run does
 /// not limit, whether its configuration says so with zero, as an unlimited token budget does, or
 /// by leaving the limit unset, as an unset session memory or a node with no timeout does, and

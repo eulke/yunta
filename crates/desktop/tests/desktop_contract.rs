@@ -1275,7 +1275,7 @@ async fn desktop_transport_coalesces_concurrent_connects_handoff_and_nonblocking
                             let Ok(RpcFrame::Request(req)) = parse_frame(line.as_bytes()) else { continue; };
                             let (res, stop_now) = match req.method.as_str() {
                                 "initialize" => (json!({
-                                    "protocol_version": 1,
+                                    "protocol_version": yunta_protocol::methods::PROTOCOL_VERSION,
                                     "server_version": "0.1.0",
                                     "capabilities": [],
                                     "actor_id": "local",
@@ -1336,7 +1336,7 @@ async fn desktop_transport_coalesces_concurrent_connects_handoff_and_nonblocking
                     };
                     let res = match req.method.as_str() {
                         "initialize" => json!({
-                            "protocol_version": 1,
+                            "protocol_version": yunta_protocol::methods::PROTOCOL_VERSION,
                             "server_version": "0.1.0",
                             "capabilities": [],
                             "actor_id": "local",
@@ -1404,7 +1404,7 @@ async fn desktop_transport_coalesces_concurrent_connects_handoff_and_nonblocking
                     }
                     let res = match req.method.as_str() {
                         "initialize" => json!({
-                            "protocol_version": 1,
+                            "protocol_version": yunta_protocol::methods::PROTOCOL_VERSION,
                             "server_version": "0.1.0",
                             "capabilities": [],
                             "actor_id": "local",
@@ -2446,7 +2446,7 @@ async fn target_desktop_transport_handshakes_desktop_surface_and_sends_exact_wir
                         .push((req.method.clone(), req.params.clone()));
                     let result = match req.method.as_str() {
                         "initialize" => json!({
-                            "protocol_version": 1,
+                            "protocol_version": yunta_protocol::methods::PROTOCOL_VERSION,
                             "server_version": "0.1.0",
                             "capabilities": [],
                             "actor_id": "local",
@@ -4856,7 +4856,7 @@ async fn target_desktop_transport_pools_http_fallback_and_records_connected_role
                             RpcResponse::ok(
                                 req.id,
                                 json!({
-                                    "protocol_version": 1,
+                                    "protocol_version": yunta_protocol::methods::PROTOCOL_VERSION,
                                     "server_version": "0.1.0-http",
                                     "capabilities": [],
                                     "actor_id": "runner-1",
@@ -5742,7 +5742,7 @@ fn target_transport_allows_concurrent_http_rpcs_and_nonblocking_switch_on_stalle
                     let method = body.get("method").and_then(Value::as_str).unwrap_or("");
                     let result = match method {
                         "initialize" => json!({
-                            "protocol_version": 1,
+                            "protocol_version": yunta_protocol::methods::PROTOCOL_VERSION,
                             "server_version": "0.1.0",
                             "capabilities": ["web"],
                             "actor_id": "test-admin",

@@ -541,6 +541,39 @@ async fn a_grant_answers_what_the_engine_raised() {
     );
 }
 
+/// A client of protocol 1 reads and writes `run.grant`, `decision.resolve` and the preflight
+/// report in shapes this daemon does not speak, so `initialize` refuses it as `incompatible`
+/// before any call it could not decode; a client of the current version is accepted.
+///
+/// Reached by: `crates/protocol/src/methods.rs`, `crates/server/src/dispatch.rs`
+#[tokio::test]
+async fn a_client_of_protocol_1_is_refused_at_initialize() {
+    use yunta_protocol::methods::PROTOCOL_VERSION;
+    use yunta_protocol::rpc::{RpcId, RpcRequest};
+
+    let (_tmp, _forge, disp) = setup_server_fixture();
+    let initialize = |version: u32| {
+        RpcRequest::new(
+            RpcId::Number(1),
+            "initialize",
+            json!({
+                "protocol_version": version,
+                "client_name": "older-client",
+                "client_version": "0.1.0",
+                "surface": "cli",
+            }),
+        )
+    };
+    let older = disp.handle(initialize(1), Surface::Cli).await;
+    let refused = older.error.expect("a client of protocol 1 is refused");
+    assert_eq!(refused.data.code, ErrorCode::Incompatible, "{refused:?}");
+    assert_eq!(refused.data.rule.as_deref(), Some("protocol_version"));
+    let current = disp
+        .handle(initialize(PROTOCOL_VERSION), Surface::Cli)
+        .await;
+    assert!(current.error.is_none(), "{:?}", current.error);
+}
+
 #[tokio::test]
 async fn authz_matrix_walks_every_method_and_role_over_http() {
     let (_tmp, _forge, disp) = setup_server_fixture();

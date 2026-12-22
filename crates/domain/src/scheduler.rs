@@ -927,7 +927,8 @@ fn next_inner(state: &RunState, plan: &CheckedWorkflow, is_subworkflow: bool) ->
 
 /// Returns the ephemeral environment required before executing `node`, checking both
 /// the node's own `environment:` field and (for command nodes) the referenced command spec.
-fn node_required_environment(
+#[must_use]
+pub fn node_required_environment(
     node: &crate::workflow::Node,
     config: &crate::config::RunConfig,
 ) -> Option<crate::id::EnvName> {
@@ -1123,6 +1124,53 @@ pub fn retains_checks(
         && resolve_walk_with_paths(state, plan, &paths)
             .active
             .contains(node)
+}
+
+/// The nodes of `plan` that no walk of a run started with `inputs` enters: a node whose `when:`
+/// reads the run's inputs alone and is false for them, and a node that requires a read from such
+/// a node. A run's inputs never change, so every walk excludes these nodes, and neither a failure
+/// route nor a gate option starts a node outside the walk.
+/// Not [`excluded_reasons`], which explains one walk: a gate's answer, an output, the changed
+/// paths and the open findings exclude a node now that a later walk may enter. A standby node
+/// and an invariant run outside the walk, so neither is ever in this set.
+#[must_use]
+pub fn nodes_inputs_rule_out(
+    plan: &CheckedWorkflow,
+    inputs: &BTreeMap<String, String>,
+) -> BTreeSet<NodeId> {
+    let env = input_env(inputs, plan);
+    let mut ruled_out = BTreeSet::new();
+    for id in &plan.topo_order {
+        let Some(node) = plan.workflow.nodes.get(id) else {
+            continue;
+        };
+        if node.common.standby || node.is_invariant() {
+            continue;
+        }
+        let needs_a_ruled_out_node = plan
+            .forward_deps
+            .get(id)
+            .into_iter()
+            .flatten()
+            .any(|dep| plan.has_required_read(id, dep) && ruled_out.contains(dep));
+        let false_for_the_inputs =
+            when_reads_inputs_alone(node) && when_matches(node, &env) == Some(false);
+        if needs_a_ruled_out_node || false_for_the_inputs {
+            ruled_out.insert(id.clone());
+        }
+    }
+    ruled_out
+}
+
+/// Whether the node's `when:` is a function of the run's inputs: every reference names an input
+/// and no call counts the open findings, which change while the run lives.
+fn when_reads_inputs_alone(node: &crate::workflow::Node) -> bool {
+    let Some((_, expr, _)) = &node.common.when else {
+        return false;
+    };
+    let mut refs = Vec::new();
+    crate::expr::collect_refs(expr, &mut refs);
+    refs.iter().all(|path| path.root == "inputs") && !crate::expr::expr_calls_open(expr)
 }
 
 pub(crate) struct Walk {
@@ -3400,6 +3448,60 @@ nodes:
                 if node.as_str() == "delivery" && menu[0].offered == matched && menu[1].offered),
                 "{steps:?}"
             );
+        }
+    }
+
+    /// A run's inputs never change, so a node whose `when:` reads them alone and is false runs
+    /// at no walk, and neither does a node that requires its output. What a later walk can
+    /// change rules nothing out: an input the request does not give, a gate's answer and the
+    /// open findings. Neither does an order alone (`after:`), nor a `when:` on a standby node,
+    /// which a route starts outside the walk.
+    #[test]
+    fn only_the_runs_inputs_rule_a_node_out_for_the_whole_run() {
+        let workflow = parse_workflow(
+            r#"version: 1
+defaults: {on_failure: {"*": ask}}
+inputs:
+  publish: {type: bool, default: false}
+  channel: {type: text}
+nodes:
+  ask: {kind: gate, options: [{id: go, label: Go}, {id: stop, label: Stop}]}
+  build: {kind: command, script: "true", when: 'inputs.publish', outputs: {note: text}}
+  announce: {kind: command, script: "true", context: [nodes.build.note]}
+  tidy: {kind: command, script: "true", after: [build]}
+  on-answer: {kind: command, script: "true", after: [ask], when: 'gates.ask == "go"'}
+  on-findings: {kind: command, script: "true", when: 'inputs.publish || open("major") > 0'}
+  on-channel: {kind: command, script: "true", when: 'inputs.channel == "beta"'}
+  repair: {kind: command, standby: true, script: "true", when: 'inputs.publish'}
+"#,
+        )
+        .unwrap();
+        let plan = check_workflow(workflow, &test_cfg(), &CheckContext::default()).unwrap();
+        let ruled_out = |inputs: &[(&str, &str)]| -> Vec<String> {
+            let inputs = inputs
+                .iter()
+                .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
+                .collect();
+            nodes_inputs_rule_out(&plan, &inputs)
+                .iter()
+                .map(ToString::to_string)
+                .collect()
+        };
+        assert_eq!(ruled_out(&[]), ["announce", "build"]);
+        assert_eq!(
+            ruled_out(&[("channel", "stable")]),
+            ["announce", "build", "on-channel"]
+        );
+        assert_eq!(
+            ruled_out(&[("publish", "true"), ("channel", "beta")]),
+            Vec::<String>::new()
+        );
+        // The scheduler agrees at the start of the run: it enters none of them.
+        let mut state = replay(&[mk_ev(1, base_created())]);
+        state.inputs.insert("channel".into(), "stable".into());
+        let entered = active_walk_nodes(&state, &plan);
+        for id in nodes_inputs_rule_out(&plan, &state.inputs) {
+            assert!(!entered.contains(&id), "{id}");
         }
     }
 

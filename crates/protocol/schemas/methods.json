@@ -1,5 +1,5 @@
 {
-  "protocol_version": 1,
+  "protocol_version": 2,
   "error_codes": [
     "invalid",
     "not_found",
@@ -1857,7 +1857,7 @@
                 "type": "object"
               },
               {
-                "description": "A provider a session of this run would start cannot launch on this machine: `issue` is\nthe launch issue's code, and the [`PreflightIssue`]'s message and fix are the issue's own.\nNot a launch issue the organization's policy states, which is a `PolicyDenied`.",
+                "description": "A provider a session of this run may start cannot launch on this machine: `issue` is the\nlaunch issue's code, and the [`PreflightIssue`]'s message and fix are the issue's own.\nAlso a provider whose gateway the configuration gets wrong for a runner that only a node\nthe request's inputs rule out names: `issue` is then the rule the start's gateway check\nrefuses with. Not a launch issue the organization's policy states, which is a\n`PolicyDenied`.",
                 "properties": {
                   "code": {
                     "const": "provider",
@@ -1950,7 +1950,7 @@
                 "type": "object"
               },
               {
-                "description": "The request's own choices are wrong: a gate it answers, an option it picks, a runner it\noverrides or one it overrides with whose provider's gateway a start refuses, or an input\nor idempotency key the engine keeps for the runs it starts itself. `rule` is the rule the\nrequest breaks.",
+                "description": "The request's own choices are wrong: a gate it answers, an option it picks, a runner it\noverrides, a runner it overrides with that no node uses and whose provider's gateway a\nstart refuses, or an input or idempotency key the engine keeps for the runs it starts\nitself. `rule` is the rule the request breaks.",
                 "properties": {
                   "code": {
                     "const": "override_invalid",
@@ -19305,7 +19305,7 @@
                 "description": "The declared source gives no value.",
                 "properties": {
                   "detail": {
-                    "description": "The source's own error, which can name a path or a helper on this machine.",
+                    "description": "How the source failed, which can name a path or a helper on this machine; never what a\nhelper printed, which a helper can fill with a credential.",
                     "type": "string"
                   },
                   "kind": {
@@ -44578,7 +44578,7 @@
                 "description": "The declared source gives no value.",
                 "properties": {
                   "detail": {
-                    "description": "The source's own error, which can name a path or a helper on this machine.",
+                    "description": "How the source failed, which can name a path or a helper on this machine; never what a\nhelper printed, which a helper can fill with a credential.",
                     "type": "string"
                   },
                   "kind": {

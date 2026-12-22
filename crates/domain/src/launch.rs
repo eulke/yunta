@@ -708,7 +708,8 @@ pub enum SecretIssue {
     /// The declared source gives no value.
     Unresolved {
         name: SecretName,
-        /// The source's own error, which can name a path or a helper on this machine.
+        /// How the source failed, which can name a path or a helper on this machine; never what a
+        /// helper printed, which a helper can fill with a credential.
         detail: String,
     },
 }
@@ -745,7 +746,9 @@ impl SecretIssue {
                 format!("contact a server administrator to repair the source of `secrets.{name}`")
             }
             (Self::Unresolved { name, .. }, false) => {
-                format!("repair the source of `secrets.{name}`")
+                format!(
+                    "repair the source of `secrets.{name}`; run a failing helper yourself to see what it prints, which Yunta keeps nowhere"
+                )
             }
         }
     }
@@ -1270,7 +1273,8 @@ impl ProviderIssue {
                     .to_string()
             }
             Self::GatewayUrlUnavailable { .. } => {
-                "make the gateway's host variable, file or command print its URL".to_string()
+                "make the gateway's host variable, file or command print its URL; run a failing command yourself to see what it prints, which Yunta keeps nowhere"
+                    .to_string()
             }
             Self::GatewayDenied { denial, .. } => match denial {
                 GatewayDenial::PersonalPrivateGateway | GatewayDenial::CeilingNone => {

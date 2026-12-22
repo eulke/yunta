@@ -73,17 +73,45 @@ fn resolve_secret_pairs<'n>(
 ) -> Result<BTreeMap<String, String>, SecretIssue> {
     let mut resolved = BTreeMap::new();
     for (key, name) in pairs {
-        let Some(src) = config.host.secrets.get(name) else {
-            return Err(SecretIssue::Undeclared { name: name.clone() });
-        };
-        let val =
-            resolve_secret_source(src, host_paths).map_err(|detail| SecretIssue::Unresolved {
-                name: name.clone(),
-                detail,
-            })?;
-        resolved.insert(key, val);
+        resolved.insert(key, resolve_secret(config, host_paths, name)?);
     }
     Ok(resolved)
+}
+
+/// The value of the declared secret `name` from the live `secrets:`, or the issue a launch is
+/// refused with when no trusted layer declares it or its source gives no value.
+fn resolve_secret(
+    config: &Config,
+    host_paths: &HostPaths,
+    name: &yunta_domain::id::SecretName,
+) -> Result<String, SecretIssue> {
+    let Some(src) = config.host.secrets.get(name) else {
+        return Err(SecretIssue::Undeclared { name: name.clone() });
+    };
+    resolve_secret_source(src, host_paths).map_err(|detail| SecretIssue::Unresolved {
+        name: name.clone(),
+        detail,
+    })
+}
+
+/// The issue a launch that resolves the secret `name` is refused with, as far as a check may
+/// find out, in the launch's own words. An `exec:` helper, and a `file:` that is a named pipe or
+/// a device, are read only by a launch, so a check reports nothing for them
+/// ([`yunta_sandbox::env::secret_source_failure`]).
+pub(crate) fn secret_launch_issue(
+    config: &Config,
+    host_paths: &HostPaths,
+    name: &yunta_domain::id::SecretName,
+) -> Option<SecretIssue> {
+    let Some(source) = config.host.secrets.get(name) else {
+        return Some(SecretIssue::Undeclared { name: name.clone() });
+    };
+    yunta_sandbox::env::secret_source_failure(source, host_paths).map(|detail| {
+        SecretIssue::Unresolved {
+            name: name.clone(),
+            detail,
+        }
+    })
 }
 
 /// Collects non-secret `env.pass` values from the daemon environment.
