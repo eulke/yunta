@@ -180,7 +180,7 @@ async fn evaluate_mention_request(
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("status") {
         return resolve_thread_status(state, origin, None).await;
     }
-    if let Some(rest) = trimmed.strip_prefix("status ") {
+    if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "status ") {
         let target = rest.trim();
         if !target.is_empty() {
             return resolve_thread_status(state, origin, Some(target.to_string())).await;

@@ -33,7 +33,7 @@ In a channel connected to a Yunta workspace, replies are visible only to you. Th
 2. You can also mention `@yunta` in a bound channel—for example, `@yunta Cap webhook retry backoff at 30s`, `@yunta workflows`, `@yunta diagnose webhook retries stall`, or `@yunta status` inside an existing thread. The bridge forwards the signed Slack context to the server and replies privately so decisions and project names stay out of public channel messages.
 3. If several projects qualify, use the work ID in the reply and choose one with `/yunta select <work-id> checkout`. A project name in the request can prompt a suggestion. You still choose the project. A missing or inaccessible destination stops the request.
 4. Check the workspace, project, workflow and write scope in the private reply. Use `/yunta start <work-id>` to start the run.
-5. Check progress with `/yunta status <work-id>`, `@yunta status` in the originating thread, or `/yunta --run <run-id> status` in the same channel. When Slack supplies a thread, status lookup resolves your persisted request there across restarts. Supply its ID if the thread contains several requests.
+5. Check progress with `/yunta status <work-id>`, `@yunta status` in the originating thread, or `/yunta --run <run-id> status` in the same channel. When Slack supplies a thread, status lookup resolves your persisted request privately across restarts, including after you continue the request into an initiative. Supply its ID if the thread contains several requests.
 
 To inspect workflows you can run in a workspace or ask for a read-only routing suggestion before submitting work, use the CLI or Slack commands:
 
@@ -96,9 +96,9 @@ yunta --server https://yunta.example --token "$YUNTA_TOKEN" bridge jira \
 
 Use an unscoped `bridge_relay` token (omit `--project` on `yunta token create`) when one bridge routes across multiple projects.
 
-For work another team owns, ask for an operation they publish to your workspace, such as `/yunta request reconcile Check the totals for order 42`. The owning team reviews the request in Yunta. You can track the request with its work ID without access to their project.
+For work another team owns, ask for an operation they publish to your workspace, such as `/yunta request reconcile --input order-id="ORD 42" Check the totals for order 42`. Repeat `--input KEY=VALUE` for each declared input and quote values that contain spaces or `=`. Slack replies never echo raw input values; the owning team reviews the request and its inputs in Yunta. You can track the request with its work ID without access to their project.
 
-If your own workflow depends on that operation, use `/yunta run yunta/fix --project checkout --operation reconcile Check order 42`. When the owning team's run finishes, check the request status and confirm your own run with `/yunta start <work-id>`.
+If your own workflow depends on that operation, use `/yunta run yunta/fix --project checkout --operation reconcile --input order-id="ORD 42" Check order 42`. Pass `--input` only when targeting an operation. When the owning team's run finishes, check the request status and confirm your own run with `/yunta start <work-id>`.
 
 Open Yunta for live instructions and decisions. The bridge skips public updates, message shortcuts and thread replies while the server manages workspaces.
 
