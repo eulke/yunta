@@ -304,40 +304,34 @@ pub fn format_decision_comment_with_run(
             }
         }
     }
-    let open_findings = decision.findings.iter().filter(|f| !f.settled).count();
-    if open_findings > 0 {
-        md.push_str(&format!("- **Open findings:** {open_findings}\n"));
+    md.push_str(&format!("- **Run** `{}`\n", decision.run.short_id()));
+    let brief = yunta_render::plan::review_brief(decision);
+    md.push_str(&format!(
+        "\n**Review** `{}`\n\n",
+        brief.question.replace('`', "'")
+    ));
+    for line in &brief.attention {
+        md.push_str(&format!("- `{}`\n", line.replace('`', "'")));
     }
-    if !decision.notes.is_empty() {
-        md.push_str(&format!("- **Notes recorded:** {}\n", decision.notes.len()));
+    if !brief.choices.is_empty() {
+        md.push_str("\n**What happens next**\n\n");
+        for choice in &brief.choices {
+            md.push_str(&format!("- `{}`\n", choice.replace('`', "'")));
+        }
     }
-    if !failure && !decision.question.trim().is_empty() {
-        md.push_str(&format!("\n{}\n", decision.question.trim()));
-    }
-    md.push_str("\nA mapped reviewer with permission can check the evidence and respond.\n");
-    if decision.menu.iter().any(|entry| entry.offered) {
-        md.push_str("\n**Options**\n");
-    }
-    for entry in decision.menu.iter().filter(|e| e.offered) {
-        let route = match (&entry.to_node, entry.next_round, entry.max_rounds) {
-            _ if failure && entry.option.as_str() == "retry" => " (retry on the same base)".into(),
-            _ if failure && entry.option.as_str() == "stop" => " (stop this attempt)".into(),
-            (Some(node), Some(round), Some(max)) => {
-                format!(" (loops to `{node}`, round {round}/{max})")
-            }
-            (Some(node), _, _) => format!(" (routes to `{node}`)"),
-            (None, _, _) => " (advances run)".to_string(),
-        };
-        let rec = if entry.recommended {
-            " [recommended]"
-        } else {
-            ""
-        };
-        md.push_str(&format!("- `{}`{route}{rec}\n", entry.option));
-    }
-    if decision.menu.iter().any(|entry| entry.offered) {
+    if brief.needs_answers || brief.choices.is_empty() {
+        md.push_str("\nA mapped reviewer can check the current choices and answer in Yunta.\n");
+    } else {
+        md.push_str("\nA mapped reviewer can reply here or in Yunta.\n");
         md.push_str(&format!(
-            "\nReply with `/yunta decide --decision {} <option>` or attach a note using `/yunta note <anchor> <text>` on one line.", decision.id
+            "\n`/yunta decide --decision {} <option>`\n",
+            decision.id
+        ));
+    }
+    if decision.open {
+        md.push_str(&format!(
+            "\nAdd a note with `/yunta note --decision {} <anchor> <text>`.",
+            decision.id
         ));
     }
 

@@ -1024,6 +1024,114 @@ pub(crate) fn build_operation_inputs_block(inputs: &BTreeMap<String, String>) ->
     )
 }
 
+/// Facts a person needs before opening the full review. The summary omits note text,
+/// operation inputs, command output, diff contents and answers from the linked account.
+pub struct ReviewBrief {
+    pub question: String,
+    pub attention: Vec<String>,
+    pub choices: Vec<String>,
+    pub needs_answers: bool,
+}
+
+impl ReviewBrief {
+    /// A compact review keeps the choices next to the evidence in a conversation.
+    pub fn document(&self, decision: &DecisionView) -> Document {
+        let mut doc = titled_doc(format!("{} · {}", decision.node, decision.run.short_id()))
+            .with(prose(&self.question));
+        for line in self.attention.iter().chain(&self.choices) {
+            doc = doc.with(prose(line));
+        }
+        doc
+    }
+}
+
+/// Limits a preview to a few lines while leaving room for choices in narrow clients.
+const BRIEF_LINE_CHARS: usize = 240;
+
+fn brief_line(raw: &str) -> String {
+    let mut text: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if let Some((end, _)) = text.char_indices().nth(BRIEF_LINE_CHARS) {
+        text.truncate(end);
+        text.push('…');
+    }
+    text
+}
+
+/// Summarizes the risk before the choices. An approval and an observed check are
+/// independent facts, even when the reviewer asks for the same outcome as a check.
+#[must_use]
+pub fn review_brief(view: &DecisionView) -> ReviewBrief {
+    let failure = view.kind == yunta_domain::event::DecisionKind::Failure;
+    let question = if !view.operation_inputs.is_empty() && !failure {
+        "Review the submitted operation inputs privately in Yunta.".into()
+    } else if failure {
+        "Check the failed step in Yunta before choosing how to recover.".into()
+    } else if view.question.trim().is_empty() {
+        format!("Review {} in Yunta.", view.node)
+    } else {
+        brief_line(&view.question)
+    };
+    let mut attention = Vec::new();
+    let open = view.findings.iter().filter(|f| !f.settled);
+    let total = open.clone().count();
+    if total > 0 || !view.notes.is_empty() {
+        attention.push(format!(
+            "Open findings: {total} · Notes recorded: {}",
+            view.notes.len()
+        ));
+    }
+    if !failure && view.operation_inputs.is_empty() {
+        if let Some(finding) = open.max_by_key(|f| f.severity) {
+            attention.push(format!("Check first · {}", brief_line(&finding.summary)));
+        }
+    }
+    let required = view
+        .questions
+        .iter()
+        .flat_map(|q| &q.questions)
+        .filter(|q| q.required)
+        .count();
+    if required > 0 {
+        attention.push(format!(
+            "Required answers: {required}. Open this decision in Yunta to answer."
+        ));
+    }
+    if !failure
+        && (view.plan.is_some()
+            || required > 0
+            || !view.diff_files.is_empty()
+            || !view.proof_files.is_empty())
+    {
+        attention.push(
+            "Compare the requested change with its proof. Approval alone does not verify it."
+                .into(),
+        );
+    }
+    let choices = view
+        .menu
+        .iter()
+        .filter(|e| view.open && e.offered)
+        .enumerate()
+        .map(|(index, entry)| {
+            let mut line = format_menu_entry(index + 1, entry, view, ChosenBy::Id);
+            if failure {
+                match entry.option.as_str() {
+                    "retry" => line.push_str(" · Retry on the same base"),
+                    "stop" => line.push_str(" · Stop this attempt"),
+                    _ => {}
+                }
+            }
+            line
+        })
+        .collect();
+    ReviewBrief {
+        question,
+        attention,
+        choices,
+        needs_answers: required > 0,
+    }
+}
+
 /// Renders a [`DecisionView`] as a complete semantic [`Document`] following the
 /// Plan Review order (`the change`, numbered tasks, `decided for you`, `out of
 /// scope`, `risks`, `findings`, `your notes`, and `options`).
@@ -1669,7 +1777,8 @@ pub fn format_menu_entry(
         let nexts: Vec<&str> = entry.next_nodes.iter().map(|n| n.as_str()).collect();
         let mut detail = format!("runs next: {}", nexts.join(", "));
         if let Some(count) = entry.next_task_count {
-            detail.push_str(&format!(" ({count} tasks)"));
+            let unit = if count == 1 { "task" } else { "tasks" };
+            detail.push_str(&format!(" ({count} {unit})"));
         }
         parts.push(detail);
     }
@@ -1681,9 +1790,15 @@ pub fn format_menu_entry(
             .filter(|r| r.target_kind != "no_session" && r.target_kind != "none")
             .count();
         let unreached = entry.note_routing.len().saturating_sub(carried);
-        parts.push(format!(
-            "notes: {carried} carried, {unreached} reach no session"
-        ));
+        if carried > 0 {
+            let unit = if carried == 1 { "note" } else { "notes" };
+            parts.push(format!("forwards {carried} {unit}"));
+        }
+        match unreached {
+            0 => {}
+            1 => parts.push("1 note stays in this review".into()),
+            n => parts.push(format!("{n} notes stay in this review")),
+        }
     }
 
     if !entry.settles_findings.is_empty() {
@@ -2025,6 +2140,23 @@ mod tests {
     use super::*;
     use yunta_domain::document::TaskChange;
     use yunta_domain::id::TaskId;
+
+    #[test]
+    fn brief_distinguishes_forwarded_notes_and_skips_withheld_choices() {
+        let mut view = crate::stories::sample_plan_review_decision();
+        let brief = review_brief(&view);
+        assert!(brief.choices[0].contains("1 task)"));
+        assert!(brief.choices[0].contains("forwards 1 note"));
+        assert!(!brief.choices[0].contains("no session"));
+
+        view.menu[0].note_routing[0].target_kind = "no_session".into();
+        view.menu[1].offered = false;
+        let restricted = review_brief(&view);
+        assert_eq!(restricted.choices.len(), 1);
+        assert!(restricted.choices[0].contains("1 note stays in this review"));
+        view.open = false;
+        assert!(review_brief(&view).choices.is_empty());
+    }
 
     #[test]
     fn finding_relates_to_task_matches_exact_id_and_change_path_without_substring_false_positives()

@@ -251,33 +251,36 @@ fn jira_review(
             md.push_str(&format!("- {summary}\n"));
         }
     }
-    let open_findings = decision.findings.iter().filter(|f| !f.settled).count();
-    if open_findings > 0 {
-        md.push_str(&format!("- **Open findings:** {open_findings}\n"));
+    let brief = yunta_render::plan::review_brief(decision);
+    md.push_str(&format!(
+        "\n**Review** `{}`\n\n",
+        brief.question.replace('`', "'")
+    ));
+    for line in &brief.attention {
+        md.push_str(&format!("- `{}`\n", line.replace('`', "'")));
     }
-    if !decision.notes.is_empty() {
-        md.push_str(&format!("- **Notes recorded:** {}\n", decision.notes.len()));
+    if !brief.choices.is_empty() {
+        md.push_str("\n**What happens next**\n\n");
+        for choice in &brief.choices {
+            md.push_str(&format!("- `{}`\n", choice.replace('`', "'")));
+        }
     }
-    if !failure && !decision.question.trim().is_empty() {
-        md.push_str(&format!("\n{}\n", decision.question.trim()));
+    if brief.needs_answers || brief.choices.is_empty() {
+        md.push_str("\nA mapped reviewer can check the current choices and answer in Yunta.\n");
+    } else {
+        md.push_str("\nA mapped reviewer can respond on this issue or in Yunta.\n");
+        md.push_str(&format!(
+            "\n`/yunta decide --decision {} <option>`\n",
+            decision.id
+        ));
     }
-    md.push_str("\nA mapped reviewer with permission can check the evidence and respond.\n");
-    let offered = decision.menu.iter().any(|entry| entry.offered);
-    if offered {
-        md.push_str("\n**Options**\n");
+    if decision.open {
+        md.push_str(&format!(
+            "\nAdd a note with `/yunta note --decision {} <anchor> <text>`.",
+            decision.id
+        ));
     }
-    for entry in decision.menu.iter().filter(|e| e.offered) {
-        let route = match &entry.to_node {
-            _ if failure && entry.option.as_str() == "retry" => " (retry on the same base)".into(),
-            _ if failure && entry.option.as_str() == "stop" => " (stop this attempt)".into(),
-            Some(node) => format!(" (routes to `{node}`)"),
-            None => " (advances run)".to_string(),
-        };
-        md.push_str(&format!("- `{}`{route}\n", entry.option));
-    }
-    if offered {
-        md.push_str(&format!("\nReply with `/yunta decide --decision {} <option>` or attach a note using `/yunta note <anchor> <text>`.",decision.id));
-    }
+
     linked_jira_update(&md, "Review and decide in Yunta", review_link)
 }
 
@@ -2194,6 +2197,37 @@ mod tests {
             work_item_fingerprint: Some("jira:acme:PAY-10".into()),
             project: None,
         }
+    }
+
+    /// The review shows the outstanding risk, proof boundary and the route each choice takes.
+    /// Reached by: `crates/render/src/plan.rs`, `crates/protocol/src/views.rs`
+    #[test]
+    fn review_card_shows_the_consequences_without_sharing_private_content() {
+        let mut review = yunta_render::stories::sample_plan_review_decision();
+        review.questions = Some(yunta_domain::document::QuestionsDocument::example());
+        review.notes[0].text = "PRIVATE_NOTE".into();
+        let body = markdown_to_adf(&format_jira_decision_markdown(&review, None)).to_string();
+        for line in [
+            "Document fallback when HOME is unset",
+            "implement",
+            "round 2 of 3",
+            "Required answers: 1",
+            "proof",
+        ] {
+            assert!(body.contains(line), "{body}");
+        }
+        assert!(!body.contains("PRIVATE_NOTE"));
+        assert!(!body.contains("/yunta decide"));
+        review
+            .operation_inputs
+            .insert("id".into(), "PRIVATE_INPUT".into());
+        let restricted = markdown_to_adf(&format_jira_decision_markdown(&review, None)).to_string();
+        assert!(!restricted.contains("PRIVATE_INPUT"));
+        assert!(!restricted.contains("Document fallback when HOME is unset"));
+        review.kind = yunta_domain::event::DecisionKind::Failure;
+        review.question = "PRIVATE_ERROR".into();
+        let failure = markdown_to_adf(&format_jira_decision_markdown(&review, None)).to_string();
+        assert!(!failure.contains("PRIVATE_ERROR"));
     }
 
     /// A linked failure exposes typed facts only and goes quiet on recovery.

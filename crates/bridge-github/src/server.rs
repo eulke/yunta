@@ -1420,6 +1420,40 @@ mod tests {
     use super::*;
     use yunta_forge::port::InMemoryForge;
 
+    /// The review shows the outstanding risk, proof boundary and the route each choice takes.
+    /// Reached by: `crates/render/src/plan.rs`, `crates/protocol/src/views.rs`, `crates/bridge-github/src/lib.rs`
+    #[test]
+    fn review_card_shows_the_consequences_without_sharing_private_content() {
+        let mut review = yunta_render::stories::sample_plan_review_decision();
+        review.questions = Some(yunta_domain::document::QuestionsDocument::example());
+        review.notes[0].text = "PRIVATE_NOTE".into();
+        let body =
+            crate::format_decision_comment_with_run(&review, None, crate::GITHUB_COMMENT_LIMIT);
+        for line in [
+            "Document fallback when HOME is unset",
+            "implement",
+            "round 2 of 3",
+            "Required answers: 1",
+            "proof",
+        ] {
+            assert!(body.contains(line), "{body}");
+        }
+        assert!(!body.contains("PRIVATE_NOTE"));
+        assert!(!body.contains("/yunta decide"));
+        review
+            .operation_inputs
+            .insert("id".into(), "PRIVATE_INPUT".into());
+        let restricted =
+            crate::format_decision_comment_with_run(&review, None, crate::GITHUB_COMMENT_LIMIT);
+        assert!(!restricted.contains("PRIVATE_INPUT"));
+        assert!(!restricted.contains("Document fallback when HOME is unset"));
+        review.kind = yunta_domain::event::DecisionKind::Failure;
+        review.question = "PRIVATE_ERROR".into();
+        let failure =
+            crate::format_decision_comment_with_run(&review, None, crate::GITHUB_COMMENT_LIMIT);
+        assert!(!failure.contains("PRIVATE_ERROR"));
+    }
+
     /// Historical evidence or a human approval cannot verify a new candidate.
     /// Reached by: `crates/bridge-github/src/lib.rs`, `crates/protocol/src/views.rs`
     #[test]
