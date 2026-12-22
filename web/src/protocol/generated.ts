@@ -52,6 +52,8 @@ export type AcceptedDeviation = {
   task?: TaskId | null | undefined;
 };
 
+export type Access = "read" | "run" | "approve";
+
 export type AckResult = {
   detail?: string | null | undefined;
   ok: boolean;
@@ -197,6 +199,12 @@ export type CallInputDocument = {
 export type CapKind = "tokens" | "wall_time" | "visits" | "depth" | "memory" | "processes" | "disk" | "session_tokens";
 
 export type Capability = "remote" | "web" | "schedules" | "webhooks" | "policy" | "gateway" | "cluster" | "merge_queue" | "environments" | "initiatives" | "metrics" | "learning" | "knowledge";
+
+export type Channel = {
+  channel_id: string;
+  project?: string | null | undefined;
+  team_id: string;
+};
 
 export type CliGatewayResolution = {
   kind: "unique";
@@ -587,6 +595,7 @@ export type EventBody = {
   project: ProjectId;
   runner_overrides?: Record<string, RunnerName> | undefined;
   spend_project?: string | null | undefined;
+  target?: RunTarget | null | undefined;
   work_item_fingerprint?: string | null | undefined;
   workflow: WorkflowName;
   workflow_digest: Digest;
@@ -1299,6 +1308,11 @@ export type InitiativeStageSpec = {
 
 export type InitiativeStageStatus = "pending" | "running" | "succeeded" | "no_changes" | "skipped" | "failed" | "merged_needs_compensation";
 
+export type InitiativeStartParams = {
+  id: string;
+  workspace?: string | null | undefined;
+};
+
 export type InitiativeState = "defined" | "running" | "paused" | "completed" | "aborted" | "failed";
 
 export type InitiativeView = {
@@ -1387,6 +1401,10 @@ export type KnowledgeSourceSpec = {
   source_id: string;
 };
 
+export type KnowledgeSourcesParams = {
+  project_id?: string | null | undefined;
+};
+
 export type KnowledgeSourcesResult = {
   sources: Array<KnowledgeSourceSpec>;
 };
@@ -1394,6 +1412,7 @@ export type KnowledgeSourcesResult = {
 export type KnowledgeStatus = "ok" | "timeout" | "error";
 
 export type KnowledgeSyncParams = {
+  project_id?: string | null | undefined;
   source_id?: string | null | undefined;
 };
 
@@ -1521,6 +1540,13 @@ export type McpServerConfig = {
   hosts?: Array<string> | undefined;
   secrets?: Array<SecretName> | undefined;
   url?: string | null | undefined;
+};
+
+export type Member = {
+  access: Access;
+  project: string;
+  slack_user_id?: string | null | undefined;
+  subject: string;
 };
 
 export type MergeQueueConfig = {
@@ -1730,6 +1756,13 @@ export type NoteView = {
   quoted_lines?: Array<[number, string]> | undefined;
   state: NoteState;
   text: string;
+};
+
+export type Operation = {
+  consumers: Array<string>;
+  name: string;
+  project: string;
+  workflow: string;
 };
 
 export type OptionId = string;
@@ -1981,6 +2014,7 @@ export type PreflightReport = {
   issues?: Array<PreflightIssue> | undefined;
   ok: boolean;
   project_initialized?: boolean | undefined;
+  target?: RunTarget | null | undefined;
   warnings: Array<string>;
   workflow: string;
 };
@@ -2127,6 +2161,7 @@ export type Receipt = {
   pending_usage?: Record<string, PendingUsage> | undefined;
   run: RunId;
   sessions?: Array<ReceiptSession> | undefined;
+  target?: RunTarget | null | undefined;
   through: Seq;
   tokens: TokenTotals;
   workflow_outputs?: Record<string, unknown> | undefined;
@@ -2251,7 +2286,9 @@ export type RunPreflightParams = {
   request?: string | null | undefined;
   runners?: Record<string, RunnerName> | undefined;
   with_changes?: boolean | undefined;
+  work_item?: string | null | undefined;
   workflow: string;
+  workspace?: string | null | undefined;
 };
 
 export type RunPruneParams = {
@@ -2278,7 +2315,9 @@ export type RunRequest = {
   request?: string | null | undefined;
   runners?: Record<string, RunnerName> | undefined;
   with_changes?: boolean | undefined;
+  work_item?: string | null | undefined;
   workflow: string;
+  workspace?: string | null | undefined;
 };
 
 export type RunResumeParams = {
@@ -2294,6 +2333,17 @@ export type RunStatsParams = {
 };
 
 export type RunStatus = "running" | "waiting" | "stopped" | "finished" | "closed";
+
+export type RunTarget = {
+  changed_paths: Array<string>;
+  dynamic_scope: boolean;
+  project_id: string;
+  repository?: string | null | undefined;
+  repository_id: ProjectId;
+  work_item?: string | null | undefined;
+  workspace?: string | null | undefined;
+  writable_paths: Array<string>;
+};
 
 export type RunView = {
   base_sha: string;
@@ -2313,6 +2363,7 @@ export type RunView = {
   sessions: Array<SessionView>;
   status: RunStatus;
   stop_reason?: StopReason | null | undefined;
+  target?: RunTarget | null | undefined;
   tasks: Array<TaskView>;
   trees: Array<TreeView>;
   usage: UsageView;
@@ -2461,6 +2512,14 @@ export type SignedPolicyBundle = {
 };
 
 export type SkillName = string;
+
+export type SlackOrigin = {
+  channel_id: string;
+  team_id: string;
+  thread_ts?: string | null | undefined;
+  trigger_id: string;
+  user_id: string;
+};
 
 export type SourceId = string;
 
@@ -2721,6 +2780,26 @@ export type WebhookSetParams = {
   url: string;
 };
 
+export type WorkAction = "select" | "start" | "accept" | "decline";
+
+export type WorkItem = {
+  actor: string;
+  can_respond: boolean;
+  choices: Array<string>;
+  id: string;
+  initiative_id?: string | null | undefined;
+  operation?: string | null | undefined;
+  preview?: RunTarget | null | undefined;
+  project?: string | null | undefined;
+  request: string;
+  run_id?: RunId | null | undefined;
+  source?: WorkItemSource | null | undefined;
+  status: WorkStatus;
+  suggested_project?: string | null | undefined;
+  workflow: string;
+  workspace: string;
+};
+
 export type WorkItemArtifact = {
   blob_digest: Digest;
   kind: string;
@@ -2754,16 +2833,43 @@ export type WorkItemPayload = {
 
 export type WorkItemPriority = "urgent" | "high" | "normal" | "low";
 
-export type WorkItemSource = "github" | "jira" | "sentry" | "datadog" | "snyk" | "zendesk" | "schedule";
+export type WorkItemSource = "github" | "jira" | "sentry" | "datadog" | "snyk" | "zendesk" | "slack" | "workspace" | "schedule";
 
 export type WorkItemTarget = {
   priority?: WorkItemPriority | undefined;
   project_id: string;
+  work_item?: string | null | undefined;
   workflow: string;
+  workspace?: string | null | undefined;
 };
 
 export type WorkItemTriggerActor = {
   external_account_id: string;
+};
+
+export type WorkListParams = {
+  slack?: SlackOrigin | null | undefined;
+  target?: string | null | undefined;
+  workspace?: string | null | undefined;
+};
+
+export type WorkRespondParams = {
+  action: WorkAction;
+  id: string;
+  project?: string | null | undefined;
+  slack?: SlackOrigin | null | undefined;
+};
+
+export type WorkStatus = "needs_selection" | "ready" | "requested" | "running" | "finished" | "declined" | "stopped" | "closed";
+
+export type WorkSubmitParams = {
+  idempotency_key: string;
+  operation?: string | null | undefined;
+  project?: string | null | undefined;
+  request: string;
+  slack?: SlackOrigin | null | undefined;
+  workflow: string;
+  workspace?: string | null | undefined;
 };
 
 export type WorkerAppendEventsParams = {
@@ -2991,6 +3097,18 @@ export type WorkflowSummaryView = {
   place: WorkflowPlace;
 };
 
+export type Workspace = {
+  available_operations?: Array<string> | undefined;
+  channels?: Array<Channel> | undefined;
+  id: string;
+  knowledge?: Array<string> | undefined;
+  members?: Array<Member> | undefined;
+  name: string;
+  operations?: Array<Operation> | undefined;
+  projects: Array<string>;
+  revision?: number | undefined;
+};
+
 export type WorkspaceConfig = {
   branch_template: string;
   edit_branch_template: string;
@@ -2999,6 +3117,11 @@ export type WorkspaceConfig = {
   vars?: Record<string, string> | undefined;
   warm?: Array<string> | undefined;
   worktree_template: string;
+};
+
+export type WorkspaceListResult = {
+  can_manage: boolean;
+  items: Array<Workspace>;
 };
 
 export type WorkspaceNamingConfig = {
@@ -3012,6 +3135,15 @@ export type WorkspacePreviewParams = {
   context?: NamingContext | undefined;
   existing_branches?: Array<string> | undefined;
   existing_worktrees?: Array<string> | undefined;
+};
+
+export type WorkspaceRemoveParams = {
+  id: string;
+  revision: number;
+};
+
+export type WorkspaceSaveParams = {
+  workspace: Workspace;
 };
 
 export type WorkspaceVarSpec = {
@@ -3102,6 +3234,13 @@ export const PROTOCOL_METHODS = [
   "policy.save",
   "audit.export",
   "workspace.preview",
+  "work.respond",
+  "work.submit",
+  "work.list",
+  "workspace.remove",
+  "workspace.save",
+  "workspace.enabled",
+  "workspace.list",
   "knowledge.sources",
   "knowledge.resolve",
   "knowledge.search",
@@ -3619,8 +3758,53 @@ export interface MethodMap {
     minRole: "viewer";
     errors: ProtocolErrorCode;
   };
-  "knowledge.sources": {
+  "work.respond": {
+    params: WorkRespondParams;
+    result: WorkItem;
+    minRole: "runner";
+    errors: ProtocolErrorCode;
+  };
+  "work.submit": {
+    params: WorkSubmitParams;
+    result: WorkItem;
+    minRole: "runner";
+    errors: ProtocolErrorCode;
+  };
+  "work.list": {
+    params: WorkListParams;
+    result: {
+      items: Array<WorkItem>;
+      next_cursor?: string | null | undefined;
+    };
+    minRole: "viewer";
+    errors: ProtocolErrorCode;
+  };
+  "workspace.remove": {
+    params: WorkspaceRemoveParams;
+    result: AckResult;
+    minRole: "admin";
+    errors: ProtocolErrorCode;
+  };
+  "workspace.save": {
+    params: WorkspaceSaveParams;
+    result: Workspace;
+    minRole: "admin";
+    errors: ProtocolErrorCode;
+  };
+  "workspace.enabled": {
     params: EmptyParams;
+    result: boolean;
+    minRole: "viewer";
+    errors: ProtocolErrorCode;
+  };
+  "workspace.list": {
+    params: EmptyParams;
+    result: WorkspaceListResult;
+    minRole: "viewer";
+    errors: ProtocolErrorCode;
+  };
+  "knowledge.sources": {
+    params: KnowledgeSourcesParams;
     result: KnowledgeSourcesResult;
     minRole: "viewer";
     errors: ProtocolErrorCode;
@@ -3770,7 +3954,7 @@ export interface MethodMap {
     errors: ProtocolErrorCode;
   };
   "initiative.start": {
-    params: InitiativeIdParams;
+    params: InitiativeStartParams;
     result: InitiativeView;
     minRole: "runner";
     errors: ProtocolErrorCode;

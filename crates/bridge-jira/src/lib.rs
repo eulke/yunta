@@ -1210,6 +1210,8 @@ async fn submit_jira_envelope(
             config.site_id, ev.issue_key, ev.webhook_event_id
         ),
         target: WorkItemTarget {
+            workspace: None,
+            work_item: None,
             project_id: config.default_project_id.clone(),
             workflow,
             priority: WorkItemPriority::default(),
@@ -2113,6 +2115,7 @@ mod tests {
         issue_to_run.insert("PAY-10".to_string(), active_run_id.clone());
 
         let old_finished_run = RunView {
+            target: None,
             id: old_run_id.clone(),
             revision: 5,
             workflow: "fix".into(),
@@ -2357,6 +2360,7 @@ mod tests {
 
         let make_run_json = |id: &RunId, status: yunta_domain::event::RunStatus| {
             serde_json::to_value(RunView {
+                target: None,
                 id: id.clone(),
                 revision: 1,
                 workflow: "fix".into(),

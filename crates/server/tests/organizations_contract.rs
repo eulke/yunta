@@ -212,6 +212,8 @@ async fn policy_model_refusal_remote_only_no_self_approval_verified_check_and_au
     );
 
     let req = RunRequest {
+        workspace: None,
+        work_item: None,
         workflow: "ship".into(),
         request: Some("Ship feature".into()),
         inputs: BTreeMap::new(),
@@ -523,6 +525,7 @@ async fn gateway_injects_provider_key_publishes_jwks_and_adds_under_20ms_median(
             at: yunta_domain::id::Timestamp::from_millis(1_700_000_000_000),
             actor: yunta_domain::event::Actor::engine(),
             body: yunta_domain::event::EventBody::RunCreated {
+                target: None,
                 project: yunta_domain::id::ProjectId::example(),
                 workflow: yunta_domain::id::WorkflowName::parse("ship").unwrap(),
                 workflow_digest: yunta_domain::id::Digest::of_bytes(b"ship"),

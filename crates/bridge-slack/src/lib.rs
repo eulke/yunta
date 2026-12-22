@@ -11,10 +11,12 @@
 //!
 //! Modules:
 //! - [`api`]: Slack Web API client (`chat.postMessage`, `views.open` with jittered retries).
+//! - `workspaces`: private Slack intake, project confirmation and scoped status.
 //! - [`blocks`]: validated Block Kit decision card, review-link button, confirmation modal, and receipt builders.
 
 pub mod api;
 pub mod blocks;
+mod workspaces;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
@@ -848,6 +850,13 @@ async fn prepare_slack_public_event(
             .await;
         match run_res {
             Ok(run) => {
+                if run
+                    .target
+                    .as_ref()
+                    .is_some_and(|target| target.workspace.is_some())
+                {
+                    return Ok(None);
+                }
                 if let Some((ch, ts)) = run
                     .work_item_fingerprint
                     .as_deref()
@@ -1755,8 +1764,12 @@ impl SlackBridgeServer {
         // Recover durable Slack channel/thread correlations once at startup. If startup recovery
         // fails, `recovery_complete` remains false so the first implicit command retries cleanly,
         // while persisted `live` flags keep restored live runs protected from eviction.
-        if let Err(err) = recover_slack_mappings(&client_arc, &correlations, &channel_state).await {
-            tracing::warn!(error = %err, "initial Slack run mapping recovery failed; will retry on command");
+        if matches!(workspaces::enabled(&client_arc).await, Ok(false)) {
+            if let Err(err) =
+                recover_slack_mappings(&client_arc, &correlations, &channel_state).await
+            {
+                tracing::warn!(error = %err, "initial Slack run mapping recovery failed");
+            }
         }
 
         let state = Arc::new(SlackServerState {
@@ -1816,6 +1829,9 @@ impl SlackBridgeServer {
                     let cstate = Arc::clone(&channel_state);
                     let flush_lock = Arc::clone(&thread_store_flush_lock);
                     async move {
+                        if workspaces::enabled(&c).await? {
+                            return Ok(());
+                        }
                         let (is_final, is_stopped) =
                             apply_slack_poller_lifecycle_event(&c, &ev, &corr, &cstate).await?;
                         let Some(api_client) = api_c.as_ref() else {
@@ -2275,6 +2291,9 @@ async fn handle_slack_events(
         )
             .into_response();
     };
+    if let Some(reply) = workspaces::ignore_live_event(&state.client).await {
+        return reply;
+    }
     let maybe_run = match resolve_slack_thread_run(&state, &channel, &thread_ts).await {
         Ok(rid) => rid,
         Err(err) => return map_err_response(err),
@@ -2353,6 +2372,8 @@ async fn handle_slack_events(
 #[derive(Debug, Deserialize)]
 struct SlackSlashForm {
     #[serde(default)]
+    team_id: String,
+    #[serde(default)]
     text: String,
     #[serde(default)]
     user_id: String,
@@ -2383,6 +2404,9 @@ async fn handle_slack_commands(
     };
     if let Err(err) = check_allowed_slack_user(&state.config, &form.user_id) {
         return map_err_response(err);
+    }
+    if let Some(reply) = workspaces::handle_command(&state, &form).await {
+        return reply;
     }
     let has_thread_ts = form
         .thread_ts
@@ -2432,11 +2456,13 @@ async fn handle_slack_commands(
                 ContentTrust::ExternalUntrusted
             };
             let envelope = WorkItemEnvelope {
-                source: WorkItemSource::Schedule,
+                source: WorkItemSource::Slack,
                 external_id: external_id.clone(),
                 fingerprint: format!("slack:{target_channel}:{fp_key}"),
                 idempotency_key: format!("slack:{external_id}"),
                 target: WorkItemTarget {
+                    workspace: None,
+                    work_item: None,
                     project_id: state.config.default_project_id.clone(),
                     workflow: wf.clone(),
                     priority: WorkItemPriority::default(),
@@ -2470,7 +2496,7 @@ async fn handle_slack_commands(
                 .await;
             match res {
                 Ok(ingested) => {
-                    if let Some(ref rid) = ingested.run_id {
+                    if let Some(rid) = ingested.run_id.as_ref().filter(|_| ingested.accepted) {
                         let initial_ts = form
                             .thread_ts
                             .as_deref()
@@ -2718,6 +2744,9 @@ async fn handle_slack_interactions(
         return map_err_response(err);
     }
 
+    if let Some(reply) = workspaces::ignore_live_event(&state.client).await {
+        return reply;
+    }
     match payload.kind.as_str() {
         "block_actions" => handle_slack_block_action(&state, payload).await,
         "message_action" => handle_slack_message_shortcut(&state, payload).await,
@@ -3407,6 +3436,7 @@ mod tests {
         let persisted_finished_c = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FE3").unwrap();
         let make_run_json = |id: &RunId, status: RunStatus| {
             serde_json::to_value(RunView {
+                target: None,
                 id: id.clone(),
                 revision: 2,
                 workflow: "fix".into(),
@@ -3575,6 +3605,7 @@ mod tests {
         let channel_run = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FG5").unwrap();
         let make_run_json = |id: &RunId, status: RunStatus, fp: &str| {
             serde_json::to_value(RunView {
+                target: None,
                 id: id.clone(),
                 revision: 2,
                 workflow: "fix".into(),
@@ -4268,6 +4299,7 @@ mod tests {
         let finished_on_secondary_c = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FH3").unwrap();
         let make_run_json = |id: &RunId, status: RunStatus, fp: &str| {
             serde_json::to_value(RunView {
+                target: None,
                 id: id.clone(),
                 revision: 2,
                 workflow: "fix".into(),
@@ -4573,6 +4605,7 @@ mod tests {
         let reval_resumed_c = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FJ3").unwrap();
         let make_run_json = |id: &RunId, status: RunStatus, fp: &str| {
             serde_json::to_value(RunView {
+                target: None,
                 id: id.clone(),
                 revision: 2,
                 workflow: "fix".into(),
@@ -5833,6 +5866,7 @@ mod tests {
         let failing_d = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FF4").unwrap();
         let make_run_json = |id: &RunId, fp: Option<&str>| {
             serde_json::to_value(RunView {
+                target: None,
                 id: id.clone(),
                 revision: 1,
                 workflow: "fix".into(),
@@ -6085,6 +6119,7 @@ mod tests {
 
         let make_run_json = |id: &RunId, fp: Option<&str>| {
             serde_json::to_value(RunView {
+                target: None,
                 id: id.clone(),
                 revision: 1,
                 workflow: "fix".into(),

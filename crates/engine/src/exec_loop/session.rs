@@ -2066,6 +2066,8 @@ pub(crate) async fn run_confined_session(
 /// A review group resolves and writes one authorized snapshot for every seat.
 /// The exact bytes in the review digest also supply each role's initial prompt.
 struct SessionKnowledge {
+    registry: Arc<crate::knowledge::KnowledgeRegistry>,
+    sources: Option<Vec<String>>,
     project_id: String,
     ro_dir: PathBuf,
     markdown: String,
@@ -2091,17 +2093,40 @@ impl SessionKnowledge {
             }
         }
         let project_id = state
-            .project
+            .target
             .as_ref()
-            .map(ToString::to_string)
+            .map(|t| t.project_id.clone())
+            .or_else(|| state.project.as_ref().map(ToString::to_string))
             .unwrap_or_else(|| "default".to_string());
+        let sources = state
+            .target
+            .as_ref()
+            .and_then(|t| t.workspace.as_deref())
+            .map(|id| engine.store_arc().workspace_knowledge(id, &project_id))
+            .transpose()
+            .map_err(|_| Failure::Infra {
+                detail: "Cannot resolve workspace sources".into(),
+                retries: 0,
+            })?;
+        let registry = if let Some(ids) = &sources {
+            Arc::new(
+                engine
+                    .knowledge()
+                    .scoped(|id| ids.iter().any(|s| s == id))
+                    .map_err(|_| Failure::Infra {
+                        detail: "Cannot prepare workspace sources".into(),
+                        retries: 0,
+                    })?,
+            )
+        } else {
+            Arc::clone(engine.knowledge())
+        };
         let ro_dir = engine
             .data_dir()
             .join("runs")
             .join(run_id.as_str())
             .join("ro");
-        let resolved = engine
-            .knowledge()
+        let resolved = registry
             .materialize_for_run_with_auth(
                 &ro_dir,
                 &KnowledgeResolveParams {
@@ -2118,6 +2143,8 @@ impl SessionKnowledge {
                 retries: 0,
             })?;
         Ok(Arc::new(Self {
+            registry,
+            sources,
             project_id,
             ro_dir,
             markdown: resolved.compiled.markdown,
@@ -2180,8 +2207,8 @@ async fn run_assigned_session(
         .iter()
         .map(|(k, vals)| (k.clone(), serde_json::json!(vals)))
         .collect();
-    let has_on_demand_knowledge = engine
-        .knowledge()
+    let has_on_demand_knowledge = knowledge
+        .registry
         .sources()
         .is_ok_and(|sources| !sources.is_empty())
         || (!inv.knowledge_rag.is_empty() && engine.rag().sources().is_ok_and(|s| !s.is_empty()));
@@ -2652,7 +2679,7 @@ async fn run_assigned_session(
 
             let knowledge_handler = has_on_demand_knowledge.then(|| {
                 SessionRunToolHandler::<yunta_store::backend::BlobBackend>::knowledge_handler(
-                    Arc::clone(engine.knowledge()),
+                    Arc::clone(&knowledge.registry),
                     knowledge.project_id.clone(),
                     Vec::new(),
                 )
@@ -2668,6 +2695,7 @@ async fn run_assigned_session(
                     let declared_rag_sources: BTreeSet<String> = inv
                         .knowledge_rag
                         .iter()
+                        .filter(|s|knowledge.sources.as_ref().is_none_or(|ids|ids.iter().any(|id|id==s.as_str())))
                         .map(|s| s.as_str().to_string())
                         .collect();
                     let network_is_none =

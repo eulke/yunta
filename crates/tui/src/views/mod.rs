@@ -17,8 +17,8 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::{Frame, Terminal};
 use surco_term::render_graph;
 use surco_tokens::Tone;
-use yunta_protocol::views::WorkflowGraphView;
-use yunta_render::views::workflow_graph_to_spec;
+use yunta_protocol::views::{RunTargetView, WorkflowGraphView};
+use yunta_render::views::{run_scope_label, run_target_label, workflow_graph_to_spec};
 
 use crate::geometry::{display_width, hard_wrap_tokens, pad_to_width, truncate_to_width};
 use crate::plan_review_state::{MIN_FULL_COLS, MIN_FULL_ROWS};
@@ -29,6 +29,18 @@ pub(crate) use palette::keymap_max_scroll;
 
 /// Maximum width of the floating `Space` which-key overlay box.
 const WHICH_KEY_WIDTH: u16 = 34;
+
+fn target_lines(target: &RunTargetView, width: usize, theme: &TuiTheme) -> Vec<Line<'static>> {
+    let label = run_target_label(target);
+    let scope = format!("Write scope: {}", run_scope_label(target));
+    let mut lines = Vec::new();
+    for (text, style) in [(label, theme.tone(Tone::Accent)), (scope, theme.body())] {
+        for chunk in hard_wrap_tokens(&text, width) {
+            lines.push(Line::from(Span::styled(chunk, style)));
+        }
+    }
+    lines
+}
 
 /// Renders the entire active screen, overlays, and pinned status chrome into `frame`.
 pub fn render_frame(frame: &mut Frame<'_>, app: &mut TuiApp, theme: &TuiTheme) {

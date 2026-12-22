@@ -26,6 +26,12 @@ pub struct CheckArgs {
 /// Arguments for `yunta run`.
 #[derive(Debug, Clone, Args)]
 pub struct RunArgs {
+    /// Select a product workspace for the target project.
+    #[arg(long, requires = "project")]
+    pub workspace: Option<String>,
+    /// Run in this registered project.
+    #[arg(long)]
+    pub project: Option<String>,
     /// Workflow name or `publisher/workflow` ref.
     pub workflow: String,
     /// Optional work request prompt.

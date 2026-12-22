@@ -415,6 +415,8 @@ nodes:
         let run = engine
             .start_run(
                 &RunRequest {
+                    workspace: None,
+                    work_item: None,
                     workflow: "gated".into(),
                     request: Some("修復 HTTP 504 リトライ上限".into()),
                     gates: Default::default(),
@@ -433,6 +435,8 @@ nodes:
         let _deploy_run = engine
             .start_run(
                 &RunRequest {
+                    workspace: None,
+                    work_item: None,
                     workflow: "deploy".into(),
                     request: Some("Release service canary".into()),
                     gates: Default::default(),
@@ -1149,6 +1153,8 @@ fi
         let run = engine
             .start_run(
                 &RunRequest {
+                    workspace: None,
+                    work_item: None,
                     workflow: "ask-plan".into(),
                     request: Some("Clarify validation rules".into()),
                     gates: Default::default(),
@@ -1313,6 +1319,8 @@ fi
             engine_start
                 .start_run(
                     &RunRequest {
+                        workspace: None,
+                        work_item: None,
                         workflow: "gated".into(),
                         request: Some("Live push run".into()),
                         gates: Default::default(),
@@ -1570,6 +1578,7 @@ fi
                 txt.contains("Start a run")
                     && txt.contains("demo/pack-check")
                     && txt.contains("verify")
+                    && txt.contains("Readiness: ready")
             });
             pty.send(b"\r");
             pty.wait_for(

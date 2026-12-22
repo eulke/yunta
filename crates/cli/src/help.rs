@@ -80,6 +80,7 @@ pub(crate) const GROUPS: [(&str, &[&str]); 6] = [
         "Platform",
         &[
             "workspace",
+            "work",
             "knowledge",
             "ingest",
             "merge-queue",

@@ -1326,7 +1326,7 @@ fn has_checkout(tree: &Path, base: &str) -> bool {
 /// Shared tree-audit helper used by both closing judgment and the live `check` tool.
 #[allow(clippy::too_many_arguments)]
 async fn audit_tree_against_policy(
-    workspace: &yunta_workspace::manager::WorkspaceManager,
+    workspace: &yunta_workspace::manager::WorktreeManager,
     tree: &Path,
     base_commit: &str,
     config: &Config,
@@ -2071,7 +2071,7 @@ mod tests {
         std::fs::write(repo.join("tests/repro.rs"), "// updated\n").unwrap();
         std::fs::write(repo.join("tests/sub/deep.rs"), "// escaped\n").unwrap();
 
-        let ws = yunta_workspace::manager::WorkspaceManager::new(repo.clone(), trees).unwrap();
+        let ws = yunta_workspace::manager::WorktreeManager::new(repo.clone(), trees).unwrap();
         let cfg = Config::default();
         let session_scope = vec!["tests/repro.rs".to_string(), "tests/sub".to_string()];
         let level0_test_paths = vec!["tests/*".to_string()];

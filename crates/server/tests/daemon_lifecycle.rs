@@ -380,6 +380,8 @@ nodes:
         eng_bg
             .start_run(
                 &RunRequest {
+                    workspace: None,
+                    work_item: None,
                     workflow: "hold-gate".into(),
                     request: Some("verify idle-exit run states".into()),
                     inputs: Default::default(),

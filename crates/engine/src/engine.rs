@@ -19,8 +19,8 @@ use yunta_domain::event::{
 };
 use yunta_domain::fold::{fold, ActiveCallFrame, RunState};
 use yunta_domain::id::{
-    DecisionId, Digest, GateId, LeaseId, NodeId, NodePath, OptionId, OutputName, ProjectId, RunId,
-    RunRef, RunRefMatch, RunnerName, Seq, SessionId, Timestamp, WorkflowName,
+    DecisionId, Digest, GateId, LeaseId, NodeId, NodePath, OptionId, OutputName, RunId, RunRef,
+    RunRefMatch, RunnerName, Seq, SessionId, Timestamp, WorkflowName,
 };
 use yunta_domain::ingestion::{
     effective_adoption_level, AdoptionLevel, ContentTrust, UntrustedMode,
@@ -70,7 +70,7 @@ use yunta_store::blobs::LocalBlobStore;
 use yunta_store::sqlite::{IncidentCheck, PreparedIngestItem, RunStatusCounts, SqliteStore};
 use yunta_store::traits::{BlobStore, EventStore, ObjectRefOwner, StoreError};
 use yunta_workspace::lease::TreeLease;
-use yunta_workspace::manager::WorkspaceManager;
+use yunta_workspace::manager::WorktreeManager;
 
 use crate::exec_loop::{
     default_provider_factory, next_temp_nonce, EngineRuntimeHandle, LiveSessionHandle,
@@ -479,7 +479,7 @@ fn resolve_default_base_branch_blocking(
     project_root: &Path,
     person_root: &Path,
     forge: &Arc<dyn ForgePort>,
-    workspace: &WorkspaceManager,
+    workspace: &WorktreeManager,
 ) -> String {
     if let Some(node_base) = explicit_node_base.map(str::trim).filter(|s| !s.is_empty()) {
         return node_base.to_string();
@@ -1370,11 +1370,12 @@ pub struct Engine {
     policy_generation: Arc<std::sync::atomic::AtomicU64>,
     config_cache: Mutex<(Option<CachedConfig>, Option<CachedConfig>)>,
     checked_wf_cache: Mutex<CheckedWfCache>,
+    pub(crate) repository_cache: Mutex<Option<crate::target::CachedRepository>>,
     adoption_levels: Arc<Mutex<BTreeMap<(String, String), u8>>>,
     ingest_permits: Arc<tokio::sync::Semaphore>,
     ingest_queue: Arc<Mutex<IngestGroupQueue>>,
     spend_hook: Arc<Mutex<Option<SpendHook>>>,
-    workspace: WorkspaceManager,
+    workspace: WorktreeManager,
     workflows: WorkflowStore,
     packs: PackManager,
     knowledge: Arc<KnowledgeRegistry>,
@@ -1516,7 +1517,7 @@ impl Engine {
         std::fs::create_dir_all(&data_dir).map_err(io_err)?;
         let run_counts = store.run_counts();
         let blobs = Arc::new(blobs);
-        let workspace = WorkspaceManager::new(project_root.clone(), data_dir.join("worktrees"))
+        let workspace = WorktreeManager::new(project_root.clone(), data_dir.join("worktrees"))
             .map_err(ws_err)?;
         let workflows = WorkflowStore::new(project_root.clone(), person_root.clone());
         let packs = PackManager::new(project_root.clone(), person_root.clone());
@@ -1557,6 +1558,7 @@ impl Engine {
             policy_generation: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             config_cache: Mutex::new((None, None)),
             checked_wf_cache: Mutex::new(CheckedWfCache::default()),
+            repository_cache: Mutex::new(None),
             adoption_levels: Arc::new(Mutex::new(BTreeMap::new())),
             ingest_permits: Arc::new(tokio::sync::Semaphore::new(INGEST_BLOCKING_PERMITS)),
             ingest_queue: Arc::new(Mutex::new(IngestGroupQueue::default())),
@@ -1631,9 +1633,8 @@ impl Engine {
                 ),
             ));
         }
-        let workspace =
-            WorkspaceManager::new(project_root.clone(), self.data_dir.join("worktrees"))
-                .map_err(ws_err)?;
+        let workspace = WorktreeManager::new(project_root.clone(), self.data_dir.join("worktrees"))
+            .map_err(ws_err)?;
         let workflows = WorkflowStore::new(project_root.clone(), self.person_root.clone());
         let packs = PackManager::new(project_root.clone(), self.person_root.clone());
         let knowledge = Arc::new(KnowledgeRegistry::new(
@@ -1655,6 +1656,7 @@ impl Engine {
             policy_generation: Arc::clone(&self.policy_generation),
             config_cache: Mutex::new((None, None)),
             checked_wf_cache: Mutex::new(CheckedWfCache::default()),
+            repository_cache: Mutex::new(None),
             adoption_levels: Arc::clone(&self.adoption_levels),
             ingest_permits: Arc::clone(&self.ingest_permits),
             ingest_queue: Arc::clone(&self.ingest_queue),
@@ -2960,7 +2962,7 @@ impl Engine {
     }
 
     /// Returns the workspace manager owning hermetic Git operations and worktrees.
-    pub fn workspace(&self) -> &WorkspaceManager {
+    pub fn workspace(&self) -> &WorktreeManager {
         &self.workspace
     }
 
@@ -3780,6 +3782,31 @@ impl Engine {
             .adoption_level
             .unwrap_or(yunta_domain::ingestion::MAX_ADOPTION_LEVEL);
         self.adoption_status_with_config_level(project_id, pack_ref, config_level, policy)
+    }
+
+    fn launch_adoption_level(
+        &self,
+        project: &str,
+        workflow: &str,
+        cfg: &Config,
+        policy: Option<&OrgPolicy>,
+    ) -> Result<Option<AdoptionLevel>, ProtocolError> {
+        let max = yunta_domain::ingestion::MAX_ADOPTION_LEVEL;
+        if cfg.adoption_level.is_none() && !policy.is_some_and(|p| p.adoption_max_level < max) {
+            return Ok(None);
+        }
+        let pack = if workflow.contains('/') {
+            workflow.to_owned()
+        } else {
+            format!("project/{workflow}")
+        };
+        let status = self.adoption_status_with_config_level(
+            project.to_owned(),
+            pack,
+            cfg.adoption_level.unwrap_or(max),
+            policy,
+        )?;
+        Ok(Some(status.effective_level))
     }
 
     fn adoption_status_with_config_level(
@@ -4740,7 +4767,7 @@ impl Engine {
         if let Some(org) = effective_policy.as_ref() {
             apply_policy_to_config(&mut cfg, org);
         }
-        {
+        let mut target = {
             let reachable = collect_reachable_workflows_for_gateways(
                 &wf,
                 &cfg,
@@ -4751,7 +4778,15 @@ impl Engine {
             let referenced = collect_referenced_runners_for_workflows(&reachable, &cfg);
             yunta_domain::config::validate_effective_config_gateways(&cfg, Some(&referenced))
                 .map_err(gateway_issue_to_protocol_error)?;
-        }
+            self.run_target(
+                &cfg,
+                &project_id,
+                env.target.workspace.as_deref(),
+                env.target.work_item.as_deref(),
+                &reachable,
+                Some(adoption.effective_level),
+            )
+        };
         if let Some(org) = effective_policy.as_ref() {
             self.enforce_workflow_pack_policy(
                 Some(&wf_path),
@@ -4941,7 +4976,6 @@ impl Engine {
             }
         };
         let base_sha = self.resolve_effective_base_sha(None, &cfg)?;
-        let project_typed = ProjectId::parse(&project_id).unwrap_or_else(|_| ProjectId::example());
         let wf_typed = WorkflowName::parse(wf_name_raw)
             .map_err(|e| ProtocolError::invalid("workflow_name", e.to_string()))?;
         let request_text = inputs.get("request").cloned();
@@ -4949,6 +4983,10 @@ impl Engine {
         // Build `RunCreated` and any deterministic pure-event initial step so incident dedup,
         // run creation, `run_starters`, and initial gate opening commit in one SQLite transaction.
         let candidate_run_id = self.next_run_id();
+        if target.workspace.is_some() && target.work_item.is_none() {
+            let key = format!("ingest:{candidate_run_id}");
+            target.work_item = Some(Digest::of_bytes(key.as_bytes()).hex().to_string());
+        }
         let now = (self.clock)();
         let now_ms = now.as_millis();
         let cooldown = params.cooldown_ms.unwrap_or(DEFAULT_INCIDENT_COOLDOWN_MS);
@@ -4959,7 +4997,8 @@ impl Engine {
             at: now,
             actor: actor.clone(),
             body: EventBody::RunCreated {
-                project: project_typed,
+                project: target.repository_id.clone(),
+                target: Some(Box::new(target)),
                 workflow: wf_typed,
                 workflow_digest: wf_digest.clone(),
                 config: Box::new(cfg.redacted_for_wire()),
@@ -6131,6 +6170,7 @@ impl Engine {
             (*cfg_report.effective).clone()
         };
 
+        let mut target = None;
         let mut workflow_uses_providers = false;
         match self
             .workflows
@@ -6307,6 +6347,21 @@ impl Engine {
                         reachable_wfs.push(cur);
                     }
                 }
+                let project = req.project.as_deref().unwrap_or("default");
+                let level = self.launch_adoption_level(
+                    project,
+                    &req.workflow,
+                    &cfg,
+                    active_policy.as_ref(),
+                )?;
+                target = Some(self.run_target(
+                    &cfg,
+                    project,
+                    req.workspace.as_deref(),
+                    req.work_item.as_deref(),
+                    &reachable_wfs,
+                    level,
+                ));
                 workflow_uses_providers = reachable_wfs.iter().any(|w| {
                     w.nodes
                         .values()
@@ -6743,6 +6798,7 @@ impl Engine {
         }
 
         Ok(PreflightReport {
+            target,
             ok: errors.is_empty() && issues.is_empty(),
             workflow: req.workflow.clone(),
             base_sha,
@@ -6812,6 +6868,20 @@ impl Engine {
         actor: Actor,
         allow_person: bool,
     ) -> Result<RunView, ProtocolError> {
+        self.start_admitted_run(req, project_key, actor, allow_person, None)
+            .await
+    }
+
+    /// A workspace admission reserves one run ID across retries while keeping the
+    /// same validation and policy boundary as an ordinary user launch.
+    pub async fn start_admitted_run(
+        &self,
+        req: &RunRequest,
+        project_key: Option<&str>,
+        actor: Actor,
+        allow_person: bool,
+        reserved: Option<RunId>,
+    ) -> Result<RunView, ProtocolError> {
         if req.inputs.contains_key("merge-repair-item-id")
             || req.inputs.contains_key("merge_repair_item_id")
         {
@@ -6832,7 +6902,7 @@ impl Engine {
                 ),
             ));
         }
-        self.start_run_internal(req, project_key, actor, allow_person, None, None)
+        self.start_run_internal(req, project_key, actor, allow_person, None, reserved)
             .await
     }
 
@@ -6853,14 +6923,12 @@ impl Engine {
         let canon_project_root = tokio::fs::canonicalize(&self.project_root)
             .await
             .unwrap_or_else(|_| self.project_root.clone());
-        let idempotency_scope = format!(
-            "{}\0{}",
-            project_key
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("default"),
-            canon_project_root.display()
-        );
+        let spend_project = project_key
+            .or(req.project.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default");
+        let idempotency_scope = format!("{}\0{}", spend_project, canon_project_root.display());
         if let Some(key) = &req.idempotency_key {
             let existing_id = self
                 .idempotency
@@ -6896,7 +6964,9 @@ impl Engine {
         )?;
         let inputs =
             validate_and_resolve_workflow_inputs(&wf, &req.inputs, req.request.as_deref())?;
-        {
+        let launch_level =
+            self.launch_adoption_level(spend_project, &req.workflow, &cfg, active_pol.as_ref())?;
+        let target = {
             let reachable = collect_reachable_workflows_for_gateways(
                 &wf,
                 &cfg,
@@ -6908,7 +6978,15 @@ impl Engine {
             referenced.extend(req.runners.values().cloned());
             yunta_domain::config::validate_effective_config_gateways(&cfg, Some(&referenced))
                 .map_err(gateway_issue_to_protocol_error)?;
-        }
+            self.run_target(
+                &cfg,
+                spend_project,
+                req.workspace.as_deref(),
+                req.work_item.as_deref(),
+                &reachable,
+                launch_level,
+            )
+        };
         if let Some(pol) = active_pol.as_ref() {
             self.enforce_packs_require_signature(Some(pol))?;
             self.enforce_workflow_pack_policy(
@@ -6936,15 +7014,6 @@ impl Engine {
             )?;
             enforce_ask_floor(&mut wf, &mut effective_gates, pol);
         }
-        let spend_project_for_adoption = project_key
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("default");
-        let pack_key_for_adoption = if req.workflow.contains('/') {
-            req.workflow.clone()
-        } else {
-            format!("project/{}", req.workflow)
-        };
         let mut check_ctx = self.workflows.build_check_context_for_workflow(
             &wf,
             Some(&req.workflow),
@@ -6954,29 +7023,15 @@ impl Engine {
             cfg.limits.call_depth,
         );
         check_ctx.runner_overrides = req.runners.clone();
-        let frozen_effective_level = if cfg.adoption_level.is_some()
-            || active_pol
-                .as_ref()
-                .is_some_and(|p| p.adoption_max_level < yunta_domain::ingestion::MAX_ADOPTION_LEVEL)
-        {
-            let st = self.adoption_status(
-                &AdoptionStatusParams {
-                    project_id: Some(spend_project_for_adoption.to_string()),
-                    pack_ref: Some(pack_key_for_adoption),
-                },
-                active_pol.as_ref(),
-            )?;
+        if let Some(level) = launch_level {
             enforce_adoption_level_on_workflow(
                 &mut wf,
                 &mut effective_gates,
                 &cfg,
-                st.effective_level,
+                level,
                 &check_ctx,
             )?;
-            Some(st.effective_level.as_u8())
-        } else {
-            None
-        };
+        }
         let mut checked = check_workflow(wf, &cfg, &check_ctx).map_err(|diags| {
             let msg = diags
                 .iter()
@@ -7015,23 +7070,8 @@ impl Engine {
             .map_err(store_err)?;
         let _wf_blob_pin = self.pin_in_flight_blob(wf_digest.clone());
 
-        let project_id = ProjectId::parse(
-            self.project_root
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("project")
-                .to_ascii_lowercase()
-                .replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "-"),
-        )
-        .unwrap_or_else(|_| ProjectId::example());
-
         let wf_name = WorkflowName::parse(&req.workflow)
             .map_err(|e| ProtocolError::invalid("workflow_name", e.to_string()))?;
-
-        let spend_project = project_key
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("default");
 
         let (workflow_pack, workflow_pack_digest) = self.classify_workflow_pack_origin(&wf_path);
         let created = Event {
@@ -7040,7 +7080,8 @@ impl Engine {
             at: (self.clock)(),
             actor: actor.clone(),
             body: EventBody::RunCreated {
-                project: project_id,
+                project: target.repository_id.clone(),
+                target: Some(Box::new(target)),
                 workflow: wf_name,
                 workflow_digest: wf_digest.clone(),
                 config: Box::new(cfg.redacted_for_wire()),
@@ -7048,7 +7089,7 @@ impl Engine {
                 inputs,
                 given_gates: effective_gates,
                 work_item_fingerprint: None,
-                effective_level: frozen_effective_level,
+                effective_level: launch_level.map(AdoptionLevel::as_u8),
                 spend_project: Some(spend_project.to_string()),
                 ask_always: req.ask_always,
                 runner_overrides: req.runners.clone(),
@@ -14167,6 +14208,8 @@ impl Engine {
                 }
             }
             let req = RunRequest {
+                workspace: None,
+                work_item: None,
                 workflow: wf_name.to_string(),
                 request: Some(format!(
                     "Repair PR #{} ({}) against `{}`: {failure_summary}",
@@ -19134,6 +19177,31 @@ nodes:
 
         let verified = engine.verify_run(&run.id).unwrap();
         assert!(verified.ok, "receipt must verify cleanly");
+        let target = finished.target.as_ref().unwrap();
+        assert_eq!(target.writable_paths, ["**"]);
+        assert_eq!(target.changed_paths, ["README.md"]);
+        let mut receipt = verified.receipt.unwrap();
+        assert_eq!(receipt.target.as_ref(), Some(target));
+        receipt.target = None;
+        let tampered = engine
+            .blobs
+            .put(
+                &serde_json::to_vec(&receipt).unwrap(),
+                DEFAULT_MAX_OBJECT_BYTES,
+            )
+            .unwrap();
+        let mut history = engine.events_for_run(&run.id).unwrap();
+        for event in &mut history {
+            if let EventBody::RunFinished { receipt, .. } = &mut event.body {
+                *receipt = tampered.clone();
+            }
+        }
+        let invalid = verify_run_receipt(&run.id, &history, engine.blobs.as_ref());
+        assert!(!invalid.ok);
+        assert!(invalid
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("receipt target")));
 
         // An unreadable workflow after a restart cannot stand in for an empty one.
         let sha = git.rev_parse(&proj, "HEAD").unwrap();
@@ -19224,6 +19292,132 @@ nodes:
         )
         .unwrap();
         (tmp, engine, forge)
+    }
+
+    /// Two unconnected repositories can share the same directory name.
+    /// Reached by: `crates/domain/src/id.rs`
+    #[tokio::test]
+    async fn same_named_local_repositories_keep_distinct_run_identities() {
+        let source = r#"version: 1
+nodes:
+  review: {kind: gate, ask: always, options: [{id: ok, label: Continue}]}
+"#;
+        let mut projects = BTreeSet::new();
+        for _ in 0..2 {
+            let (_temp, engine, run) = open_approval_case(source).await;
+            let events = engine.events_for_run(&run.id).unwrap();
+            let EventBody::RunCreated { project, .. } = &events.first().unwrap().body else {
+                panic!("missing run origin");
+            };
+            assert!(
+                projects.insert(project.clone()),
+                "unrelated projects share {project}"
+            );
+        }
+    }
+
+    /// A repository URL belongs to Git. Views and replay use the destination at launch.
+    /// Reached by: `crates/domain/src/config.rs`, `crates/engine/src/target.rs`, `crates/engine/src/projection.rs`
+    #[tokio::test]
+    async fn run_target_matches_preflight_ingestion_and_replay_after_a_remote_change() {
+        use yunta_domain::ingestion::{
+            WorkItemEnvelope, WorkItemPayload, WorkItemPriority, WorkItemSource, WorkItemTarget,
+        };
+        let (_temp, engine, _) = open_test_engine();
+        let engine = Arc::new(engine);
+        let git = engine.workspace().git();
+        let root = engine.project_root();
+        git.run(
+            root,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://alice:secret@example.test/acme/api.git?signature=private",
+            ],
+        )
+        .unwrap();
+        std::fs::write(
+            root.join(".yunta/config.yaml"),
+            "version: 1\nworkspace: {test_paths: [\"tests/**\"]}\n",
+        )
+        .unwrap();
+        engine
+            .workflows()
+            .save(
+                "ship",
+                &WorkflowPlace::Project,
+                r#"version: 1
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  review: {kind: gate, ask: always, options: [{id: ok, label: Continue}]}
+  edit: {kind: command, after: [review], permissions: edit, scope: test_paths, script: "true"}
+"#,
+                &ExpectedRevision::Absent,
+            )
+            .unwrap();
+        let request = RunRequest {
+            workflow: "ship".into(),
+            workspace: Some("payments".into()),
+            work_item: Some("API-42".into()),
+            ..Default::default()
+        };
+        let target = engine.preflight(&request).unwrap().target.unwrap();
+        assert_eq!(target.repository.as_deref(), Some("acme/api"));
+        assert_eq!(target.project_id, "default");
+        assert_eq!(target.workspace.as_deref(), Some("payments"));
+        assert_eq!(target.work_item.as_deref(), Some("API-42"));
+        assert_eq!(target.writable_paths, ["tests/**"]);
+        assert!(target.changed_paths.is_empty());
+        let actor = Actor::person("alice", Surface::Cli);
+        let run = engine.start_run(&request, actor.clone()).await.unwrap();
+        assert_eq!(run.target.as_ref(), Some(&target));
+        let logged = serde_json::to_string(&engine.events_for_run(&run.id).unwrap()).unwrap();
+        assert!(!logged.contains("alice:secret") && !logged.contains("signature=private"));
+        git.run(
+            root,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "git@example.test:acme/api.git",
+            ],
+        )
+        .unwrap();
+        let params = IngestionSubmitParams {
+            envelope: WorkItemEnvelope {
+                source: WorkItemSource::Slack,
+                external_id: "thread-42".into(),
+                fingerprint: "slack:thread-42".into(),
+                idempotency_key: "slack-42".into(),
+                target: WorkItemTarget {
+                    project_id: "default".into(),
+                    workflow: request.workflow.clone(),
+                    workspace: request.workspace.clone(),
+                    work_item: request.work_item.clone(),
+                    priority: WorkItemPriority::Normal,
+                },
+                trigger_actor: Default::default(),
+                content_trust: ContentTrust::Internal,
+                payload: WorkItemPayload {
+                    title: "Review".into(),
+                    ..Default::default()
+                },
+                callback: None,
+            },
+            cooldown_ms: None,
+        };
+        let result = engine.ingest_work_item(&params, None, actor).await.unwrap();
+        let ingested = engine.get_run(&result.run_id.unwrap()).unwrap();
+        assert_eq!(ingested.target.as_ref(), Some(&target));
+        git.run(root, &["remote", "set-url", "origin", "/Users/private"])
+            .unwrap();
+        let local = engine.preflight(&request).unwrap().target.unwrap();
+        assert!(local.repository.is_none());
+        assert!(!serde_json::to_string(&local).unwrap().contains("/Users/"));
+        assert_ne!(local.repository_id, target.repository_id);
+        assert_eq!(engine.get_run(&run.id).unwrap().target, Some(target));
     }
 
     async fn open_approval_case(source: &str) -> (TempDir, Engine, yunta_protocol::views::RunView) {
@@ -20533,6 +20727,8 @@ nodes:
                 fingerprint: format!("fp-{key}"),
                 idempotency_key: key.to_string(),
                 target: WorkItemTarget {
+                    workspace: None,
+                    work_item: None,
                     project_id: "default".into(),
                     workflow: "cached".into(),
                     priority: WorkItemPriority::Normal,

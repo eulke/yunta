@@ -21,9 +21,9 @@ use yunta_domain::id::{Digest, RunId};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::views::{
     DaemonStatusView, MigrationApplyResult, MigrationDomain, MigrationPlanView, MigrationRisk,
-    MigrationSeverity, PackSummary, PreflightReport, ProviderStatusView, RunView, StatsView,
-    VerifyReport, WorkflowCheckView, WorkflowGraphView, WorkflowInputKind, WorkflowInputView,
-    WorkflowSourceView, WorkflowSummaryView,
+    MigrationSeverity, PackSummary, PreflightReport, ProviderStatusView, RunTargetView, RunView,
+    StatsView, VerifyReport, WorkflowCheckView, WorkflowGraphView, WorkflowInputKind,
+    WorkflowInputView, WorkflowSourceView, WorkflowSummaryView,
 };
 
 use crate::blocks::{
@@ -39,6 +39,55 @@ pub use crate::method_views::{
 
 /// Maximum node columns per horizontal band before wrapping wide workflow graphs.
 const WORKFLOW_GRAPH_MAX_COLUMNS: usize = 5;
+
+/// Compact destination for run lists, details and terminal filters.
+#[must_use]
+pub fn run_target_label(target: &RunTargetView) -> String {
+    let mut label = match &target.workspace {
+        Some(workspace) => format!("{workspace} / {}", target.project_id),
+        None => target.project_id.clone(),
+    };
+    if let Some(repository) = &target.repository {
+        if repository != &target.project_id {
+            label.push_str(&format!(" ({repository})"));
+        }
+    }
+    if let Some(item) = &target.work_item {
+        label.push_str(&format!(" [{item}]"));
+    }
+    label
+}
+
+/// A runtime scope can permit writes even when no static paths are known.
+#[must_use]
+pub fn run_scope_label(target: &RunTargetView) -> String {
+    let mut scopes = target.writable_paths.clone();
+    if target.dynamic_scope {
+        scopes.push("paths selected at runtime".to_owned());
+    }
+    if scopes.is_empty() {
+        "read only".to_owned()
+    } else {
+        scopes.join(", ")
+    }
+}
+
+fn append_target_facts(rows: &mut Vec<KeyValueRow>, target: &RunTargetView) {
+    if let Some(workspace) = &target.workspace {
+        rows.push(kv_code("workspace", workspace));
+    }
+    rows.push(kv_code("project", &target.project_id));
+    if let Some(repository) = &target.repository {
+        rows.push(kv_code("repository", repository));
+    }
+    if let Some(item) = &target.work_item {
+        rows.push(kv_code("work item", item));
+    }
+    rows.push(kv("write scope", run_scope_label(target)));
+    if !target.changed_paths.is_empty() {
+        rows.push(kv_code("audited changes", target.changed_paths.join(", ")));
+    }
+}
 
 /// Renders a single [`RunView`] as a status page with header badges, facts,
 /// node route table, open decisions, and delivery verdicts.
@@ -95,6 +144,11 @@ pub fn render_run_status(run: &RunView) -> Document {
             ),
         ),
     ];
+    if let Some(target) = &run.target {
+        append_target_facts(&mut facts, target);
+    } else if let Some(project) = &run.project {
+        facts.push(kv_code("project", project));
+    }
     let (reviewed, required) = run.review_progress();
     if required > 0 {
         facts.push(kv(
@@ -343,6 +397,7 @@ pub fn render_run_list_with_all_ids(runs: &[RunView], all_ids: &[RunId]) -> Docu
     let mut stopped = Vec::new();
     let mut finalized = Vec::new();
 
+    let show_target = runs.iter().any(|run| run.target.is_some());
     for run in ordered_runs(runs) {
         let full = run.id.as_str();
         let short = run.id.short_id();
@@ -368,10 +423,20 @@ pub fn render_run_list_with_all_ids(runs: &[RunView], all_ids: &[RunId]) -> Docu
             }
             rt.push_run(TextRun::plain(unique_tail).tone(Tone::Accent))
         };
-        let row = TableRow::new(vec![
+        let mut cells = vec![
             id_cell,
             cell_toned(run_status_tone(run.status), run_status_label(run.status)),
             cell_plain(&run.workflow),
+        ];
+        if show_target {
+            let label = run
+                .target
+                .as_ref()
+                .map(run_target_label)
+                .or_else(|| run.project.clone());
+            cells.push(cell_plain(label.as_deref().unwrap_or("unknown")));
+        }
+        cells.extend([
             cell_plain(
                 run.request
                     .as_deref()
@@ -379,6 +444,7 @@ pub fn render_run_list_with_all_ids(runs: &[RunView], all_ids: &[RunId]) -> Docu
             ),
             cell_toned(Tone::Muted, format!("rev {}", run.revision)),
         ]);
+        let row = TableRow::new(cells);
         match run.status {
             RunStatus::Waiting => needs_you.push(row),
             RunStatus::Running => active.push(row),
@@ -395,20 +461,12 @@ pub fn render_run_list_with_all_ids(runs: &[RunView], all_ids: &[RunId]) -> Docu
         ("finished / closed", Tone::Muted, finalized),
     ] {
         if !rows.is_empty() {
-            doc = doc.with(section_toned(
-                tone,
-                label,
-                vec![table_block(
-                    vec![
-                        col_left("Run"),
-                        col_left("State"),
-                        col_left("Workflow"),
-                        col_left("Summary"),
-                        col_right("Rev"),
-                    ],
-                    rows,
-                )],
-            ));
+            let mut columns = vec![col_left("Run"), col_left("State"), col_left("Workflow")];
+            if show_target {
+                columns.push(col_left("Target"));
+            }
+            columns.extend([col_left("Summary"), col_right("Rev")]);
+            doc = doc.with(section_toned(tone, label, vec![table_block(columns, rows)]));
         }
     }
     doc
@@ -831,13 +889,21 @@ fn format_workflow_input_line(input: &WorkflowInputView) -> String {
     }
 }
 
+fn preflight_header(report: &PreflightReport) -> Document {
+    let mut rows = vec![
+        kv("status", if report.ok { "ready" } else { "blocked" }),
+        kv_code("base", &report.base_sha),
+    ];
+    if let Some(target) = &report.target {
+        append_target_facts(&mut rows, target);
+    }
+    titled_doc(format!("Preflight: {}", report.workflow)).with(kv_block(rows))
+}
+
 /// Renders a preflight report.
 #[must_use]
 pub fn render_preflight(report: &PreflightReport) -> Document {
-    let mut doc = titled_doc(format!("Preflight: {}", report.workflow)).with(kv_block(vec![
-        kv("status", if report.ok { "ready" } else { "blocked" }),
-        kv_code("base", &report.base_sha),
-    ]));
+    let mut doc = preflight_header(report);
     if !report.issues.is_empty() {
         for issue in &report.issues {
             doc = doc.with(problem_callout(&issue.message, Some(&issue.fix)));
@@ -864,10 +930,7 @@ pub fn render_preflight(report: &PreflightReport) -> Document {
 /// Renders only preflight status and warnings for advisory stderr output when preflight passes.
 #[must_use]
 pub fn render_preflight_warnings(report: &PreflightReport) -> Document {
-    let mut doc = titled_doc(format!("Preflight: {}", report.workflow)).with(kv_block(vec![
-        kv("status", if report.ok { "ready" } else { "blocked" }),
-        kv_code("base", &report.base_sha),
-    ]));
+    let mut doc = preflight_header(report);
     for warn in &report.warnings {
         doc = doc.with(note(format!("warning: {warn}")));
     }
@@ -908,6 +971,9 @@ pub fn render_receipt(receipt: &Receipt) -> Document {
         ),
         kv("cache hit rate", format!("{cache_hit_pct:.1}%")),
     ];
+    if let Some(target) = &receipt.target {
+        append_target_facts(&mut rows, target);
+    }
     for (start, pending) in &receipt.pending_usage {
         let observed = pending
             .reported
@@ -1264,6 +1330,13 @@ pub fn render_verify(report: &VerifyReport) -> Document {
     ];
     if let Some(digest) = &report.receipt_digest {
         rows.push(kv_code("digest", digest.as_str()));
+    }
+    if let Some(target) = report
+        .receipt
+        .as_ref()
+        .and_then(|receipt| receipt.target.as_ref())
+    {
+        append_target_facts(&mut rows, target);
     }
     let mut doc = titled_doc("Receipt verification").with(kv_block(rows));
     for reason in &report.reasons {
@@ -1806,6 +1879,7 @@ mod tests {
         let hidden_colliding_4 = RunId::parse("01ARZ3NDEKTSV4RRFFQ68G5FAV").expect("valid ulid");
 
         let sample_run = RunView {
+            target: None,
             id: visible_id.clone(),
             revision: 1,
             workflow: "ship".into(),

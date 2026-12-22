@@ -36,6 +36,8 @@ pub enum WorkItemSource {
     Datadog,
     Snyk,
     Zendesk,
+    Slack,
+    Workspace,
     Schedule,
 }
 
@@ -49,6 +51,8 @@ impl WorkItemSource {
             Self::Sentry => "sentry",
             Self::Datadog => "datadog",
             Self::Snyk => "snyk",
+            Self::Slack => "slack",
+            Self::Workspace => "workspace",
             Self::Zendesk => "zendesk",
             Self::Schedule => "schedule",
         }
@@ -170,6 +174,10 @@ pub enum WorkItemPriority {
 /// Target project, workflow, and scheduling priority for an ingested work item.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WorkItemTarget {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_item: Option<String>,
     pub project_id: String,
     pub workflow: String,
     #[serde(default)]

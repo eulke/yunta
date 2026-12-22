@@ -6,6 +6,21 @@ A checkout change may need an API update before the storefront can use it. Defin
 
 Start with a [team server](server.md) and [shared storage](metrics-rag-and-learning.md). For an existing cluster, go straight to [defining an initiative](#multi-repository-initiatives-and-adoption-level-3).
 
+## Request work from another team
+
+An initiative coordinates projects that the starter can run. Start one with `yunta initiative start rollout --workspace checkout` to require that workspace for every stage. Without a workspace flag, each project needs a single eligible workspace on a managed server. Each stage gets its own run ID. The server checks the stored starter's grants before it launches a dependent stage.
+
+For a private dependency, publish an operation from the owning workspace. For example, add the following entry to the `operations` array of the Payments workspace, which includes the registered `ledger` project. Install the `check-order` workflow there first.
+
+```json
+{"name":"reconcile","project":"ledger","workflow":"check-order","consumers":["checkout"]}
+```
+
+1. In Checkout, run `yunta work submit checkout "Check order 42" --operation reconcile --project shop --workflow review --key order-42`. The request text goes to Payments. Leave out the project and workflow for a standalone request.
+2. In Payments, open **Work → Work items**. A different person with approval access accepts or declines the request. From the CLI, use `yunta work respond <work-id> accept` or `yunta work respond <work-id> decline`.
+3. Payments reviews the external input and runs its own workflow. Checkout sees the status. The private project, run ID and artifacts stay with Payments.
+4. When the owner run finishes, confirm the Checkout run with `yunta work respond <work-id> start`. A stopped, closed or declined request cannot release the dependent run.
+
 ## Active-Passive Control Plane and WFQ scheduling
 
 - **Leader election (`pg_try_advisory_lock`)**: one Active Leader serializes `public_events.position`, `learning_events.signal_seq`, and forge operations while Standby instances promote automatically via `run_snapshots` within the 15-second failover budget without duplicating event positions.

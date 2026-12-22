@@ -79,7 +79,7 @@ pub fn ensure_run_tree_leased(
 }
 
 /// Executes `Step::LeaseTree`: prepares a real named worktree (and branch) under
-/// `worktrees_root`, acquires the lease in [`yunta_workspace::manager::WorkspaceManager::leases`],
+/// `worktrees_root`, acquires the lease in [`yunta_workspace::manager::WorktreeManager::leases`],
 /// and appends `TreeLeased` + `BranchBound`.
 pub fn execute_lease_tree(
     engine: &Engine,
@@ -2525,6 +2525,7 @@ fn build_and_store_receipt(
         }
     }
     let receipt = Receipt {
+        target: state.run_target(),
         run: run_id.clone(),
         through: through_seq,
         log_digest,
@@ -3578,6 +3579,7 @@ mod tests {
                 at: engine.now(),
                 actor: Actor::engine(),
                 body: EventBody::RunCreated {
+                    target: None,
                     project: yunta_domain::id::ProjectId::example(),
                     workflow: yunta_domain::id::WorkflowName::parse("ci").expect("wf name"),
                     workflow_digest: Digest::example(),
@@ -3764,6 +3766,7 @@ mod tests {
                 at: yunta_domain::id::Timestamp::from_millis(1_700_000_000_000),
                 actor: Actor::engine(),
                 body: EventBody::RunCreated {
+                    target: None,
                     project: yunta_domain::id::ProjectId::example(),
                     workflow: yunta_domain::id::WorkflowName::parse("wf").unwrap(),
                     workflow_digest: Digest::of_bytes(b"wf"),

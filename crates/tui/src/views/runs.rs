@@ -112,9 +112,13 @@ pub(crate) fn render_today(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, 
             }
             let cursor = if is_sel { theme.cursor_glyph() } else { " " };
             let row = format!(
-                "{cursor} {}  {}  {}",
+                "{cursor} {}  {}{}  {}",
                 run.id.short_id(),
                 run.workflow,
+                run.target
+                    .as_ref()
+                    .map(|t| format!("  {}", t.project_id))
+                    .unwrap_or_default(),
                 run.request.as_deref().unwrap_or("waiting at gate")
             );
             let style = if is_sel {
@@ -143,9 +147,13 @@ pub(crate) fn render_today(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, 
             }
             let cursor = if is_sel { theme.cursor_glyph() } else { " " };
             let row = format!(
-                "{cursor} {}  {}  {}",
+                "{cursor} {}  {}{}  {}",
                 run.id.short_id(),
                 run.workflow,
+                run.target
+                    .as_ref()
+                    .map(|t| format!("  {}", t.project_id))
+                    .unwrap_or_default(),
                 run.request.as_deref().unwrap_or("running")
             );
             let style = if is_sel {
@@ -362,7 +370,14 @@ fn render_runs_list_pane(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme:
             } else {
                 " "
             };
-            let row_text = if inner_w >= 40 {
+            let row_text = if let Some(target) = &run.target {
+                format!(
+                    "{cursor} {}  {}  {}",
+                    run.id.short_id(),
+                    run.workflow,
+                    target.project_id
+                )
+            } else if inner_w >= 40 {
                 format!(
                     "{cursor} {}  {:13}  rev {}",
                     run.id.short_id(),
@@ -424,6 +439,9 @@ fn render_run_preview_pane(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, them
         theme.primary(),
     )));
 
+    if let Some(target) = &run.target {
+        lines.extend(super::target_lines(target, inner_w, theme));
+    }
     if let Some(req) = &run.request {
         for wrapped in hard_wrap_tokens(req, inner_w) {
             lines.push(Line::from(Span::styled(wrapped, theme.body())));

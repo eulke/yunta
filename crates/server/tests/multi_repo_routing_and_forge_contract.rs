@@ -510,6 +510,7 @@ async fn per_project_forge_factory_trusted_token_scope_and_per_project_resume() 
             at: Timestamp::from_millis(1_760_000_000_000),
             actor: Actor::person("alice", Surface::Cli),
             body: EventBody::RunCreated {
+                target: None,
                 project: ProjectId::from_origin("proj-b"),
                 workflow: WorkflowName::parse("gate-b").unwrap(),
                 workflow_digest: wf_digest_b,
@@ -655,6 +656,8 @@ async fn fail_closed_project_and_run_routing_preserves_deleted_repo_history_and_
                 RpcId::Number(3),
                 "run.start",
                 serde_json::to_value(RunRequest {
+                    workspace: None,
+                    work_item: None,
                     workflow: "wf-b".into(),
                     request: Some("run in proj-b".into()),
                     inputs: BTreeMap::new(),
@@ -964,6 +967,8 @@ async fn multi_repo_isolation_guards_idempotency_branches_draft_prs_unregistered
                 RpcId::Number(2),
                 "run.start",
                 serde_json::to_value(RunRequest {
+                    workspace: None,
+                    work_item: None,
                     workflow: "wf-a".into(),
                     request: Some("same key A".into()),
                     inputs: BTreeMap::new(),
@@ -991,6 +996,8 @@ async fn multi_repo_isolation_guards_idempotency_branches_draft_prs_unregistered
                 RpcId::Number(3),
                 "run.start",
                 serde_json::to_value(RunRequest {
+                    workspace: None,
+                    work_item: None,
                     workflow: "wf-b".into(),
                     request: Some("same key B".into()),
                     inputs: BTreeMap::new(),
@@ -1149,6 +1156,7 @@ async fn multi_repo_isolation_guards_idempotency_branches_draft_prs_unregistered
                 at: Timestamp::from_millis(1_760_000_000_000),
                 actor: Actor::person("alice", Surface::Cli),
                 body: EventBody::RunCreated {
+                    target: None,
                     project: ProjectId::from_origin("proj-b"),
                     workflow: WorkflowName::parse("wf-b").unwrap(),
                     workflow_digest: wf_digest_b.clone(),
@@ -1488,6 +1496,7 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
                 at: Timestamp::from_millis(1_760_000_000_000),
                 actor: Actor::person("alice", Surface::Cli),
                 body: EventBody::RunCreated {
+                    target: None,
                     project: ProjectId::from_origin("alpha-repo"),
                     workflow: WorkflowName::parse("wf-a").unwrap(),
                     workflow_digest: snap.clone(),
@@ -1581,6 +1590,7 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
                 at: Timestamp::from_millis(1_760_000_000_100),
                 actor: Actor::person("alice", Surface::Cli),
                 body: EventBody::RunCreated {
+                    target: None,
                     project: ProjectId::from_origin("alpha-repo"),
                     workflow: WorkflowName::parse("wf-a").unwrap(),
                     workflow_digest: snap2,
@@ -1673,6 +1683,8 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
                 ),
                 idempotency_key: "scratch-unreg-1".into(),
                 target: yunta_domain::ingestion::WorkItemTarget {
+                    workspace: None,
+                    work_item: None,
                     project_id: "default".into(),
                     workflow: "wf-a".into(),
                     priority: yunta_domain::ingestion::WorkItemPriority::Normal,
@@ -2076,6 +2088,8 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
                 ),
                 idempotency_key: format!("scope-test-{id}"),
                 target: yunta_domain::ingestion::WorkItemTarget {
+                    workspace: None,
+                    work_item: None,
                     project_id: target_proj.into(),
                     workflow: wf.into(),
                     priority: yunta_domain::ingestion::WorkItemPriority::Normal,
@@ -2357,6 +2371,8 @@ server:
                 ),
                 idempotency_key: "route-override-777".into(),
                 target: yunta_domain::ingestion::WorkItemTarget {
+                    workspace: None,
+                    work_item: None,
                     project_id: "default".into(),
                     workflow: "triage".into(),
                     priority: yunta_domain::ingestion::WorkItemPriority::Normal,
@@ -3254,6 +3270,8 @@ server:
             ),
             idempotency_key: "route-mapped-888".into(),
             target: yunta_domain::ingestion::WorkItemTarget {
+                workspace: None,
+                work_item: None,
                 project_id: "default".into(),
                 workflow: "triage".into(),
                 priority: yunta_domain::ingestion::WorkItemPriority::Normal,
@@ -3368,6 +3386,8 @@ server:
             ),
             idempotency_key: "fast-path-unreg-999".into(),
             target: yunta_domain::ingestion::WorkItemTarget {
+                workspace: None,
+                work_item: None,
                 project_id: "default".into(),
                 workflow: "wf-a".into(),
                 priority: yunta_domain::ingestion::WorkItemPriority::Normal,

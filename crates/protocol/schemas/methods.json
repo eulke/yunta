@@ -1521,8 +1521,20 @@
             "default": false,
             "type": "boolean"
           },
+          "work_item": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "workflow": {
             "type": "string"
+          },
+          "workspace": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -1814,6 +1826,10 @@
               }
             ]
           },
+          "ProjectId": {
+            "description": "Stable project identifier derived by hashing the git remote URL (or canonical local path).",
+            "type": "string"
+          },
           "RemediationAction": {
             "description": "Actionable client remediation hint attached to a [`PreflightIssue`].",
             "oneOf": [
@@ -1886,6 +1902,64 @@
                 "type": "object"
               }
             ]
+          },
+          "RunTarget": {
+            "description": "The destination selected before launch, with observed paths supplied by replay.",
+            "properties": {
+              "changed_paths": {
+                "description": "Paths observed by tree audits, including edits that do not reach delivery.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "dynamic_scope": {
+                "description": "Tasks or run-relative scopes select additional paths during execution.",
+                "type": "boolean"
+              },
+              "project_id": {
+                "description": "Registration key used for routing and authorization.",
+                "type": "string"
+              },
+              "repository": {
+                "description": "Display name only. Local repositories have no public remote name.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "repository_id": {
+                "$ref": "#/$defs/ProjectId",
+                "description": "Stable digest of the repository origin, independent of the registration key."
+              },
+              "work_item": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "workspace": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "writable_paths": {
+                "description": "Declared write patterns across reachable workflows, before protected-path checks.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "project_id",
+              "repository_id",
+              "writable_paths",
+              "dynamic_scope",
+              "changed_paths"
+            ],
+            "type": "object"
           },
           "WorkflowInputKind": {
             "description": "Machine-readable input type exposed in [`WorkflowInputView`] for interactive launch forms.",
@@ -2031,6 +2105,16 @@
             "default": false,
             "type": "boolean"
           },
+          "target": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RunTarget"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "warnings": {
             "items": {
               "type": "string"
@@ -2138,8 +2222,20 @@
             "default": false,
             "type": "boolean"
           },
+          "work_item": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "workflow": {
             "type": "string"
+          },
+          "workspace": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -2803,6 +2899,10 @@
             ],
             "type": "object"
           },
+          "ProjectId": {
+            "description": "Stable project identifier derived by hashing the git remote URL (or canonical local path).",
+            "type": "string"
+          },
           "PullRequestView": {
             "description": "Pull request summary attached to a run.",
             "properties": {
@@ -2870,6 +2970,64 @@
               "closed"
             ],
             "type": "string"
+          },
+          "RunTarget": {
+            "description": "The destination selected before launch, with observed paths supplied by replay.",
+            "properties": {
+              "changed_paths": {
+                "description": "Paths observed by tree audits, including edits that do not reach delivery.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "dynamic_scope": {
+                "description": "Tasks or run-relative scopes select additional paths during execution.",
+                "type": "boolean"
+              },
+              "project_id": {
+                "description": "Registration key used for routing and authorization.",
+                "type": "string"
+              },
+              "repository": {
+                "description": "Display name only. Local repositories have no public remote name.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "repository_id": {
+                "$ref": "#/$defs/ProjectId",
+                "description": "Stable digest of the repository origin, independent of the registration key."
+              },
+              "work_item": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "workspace": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "writable_paths": {
+                "description": "Declared write patterns across reachable workflows, before protected-path checks.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "project_id",
+              "repository_id",
+              "writable_paths",
+              "dynamic_scope",
+              "changed_paths"
+            ],
+            "type": "object"
           },
           "SessionAccounting": {
             "description": "Per-session accounting from completed turns plus a separate live estimate.",
@@ -3380,6 +3538,16 @@
             "anyOf": [
               {
                 "$ref": "#/$defs/StopReason"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "target": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RunTarget"
               },
               {
                 "type": "null"
@@ -4132,6 +4300,10 @@
             ],
             "type": "object"
           },
+          "ProjectId": {
+            "description": "Stable project identifier derived by hashing the git remote URL (or canonical local path).",
+            "type": "string"
+          },
           "PullRequestView": {
             "description": "Pull request summary attached to a run.",
             "properties": {
@@ -4199,6 +4371,64 @@
               "closed"
             ],
             "type": "string"
+          },
+          "RunTarget": {
+            "description": "The destination selected before launch, with observed paths supplied by replay.",
+            "properties": {
+              "changed_paths": {
+                "description": "Paths observed by tree audits, including edits that do not reach delivery.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "dynamic_scope": {
+                "description": "Tasks or run-relative scopes select additional paths during execution.",
+                "type": "boolean"
+              },
+              "project_id": {
+                "description": "Registration key used for routing and authorization.",
+                "type": "string"
+              },
+              "repository": {
+                "description": "Display name only. Local repositories have no public remote name.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "repository_id": {
+                "$ref": "#/$defs/ProjectId",
+                "description": "Stable digest of the repository origin, independent of the registration key."
+              },
+              "work_item": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "workspace": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "writable_paths": {
+                "description": "Declared write patterns across reachable workflows, before protected-path checks.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "project_id",
+              "repository_id",
+              "writable_paths",
+              "dynamic_scope",
+              "changed_paths"
+            ],
+            "type": "object"
           },
           "SessionAccounting": {
             "description": "Per-session accounting from completed turns plus a separate live estimate.",
@@ -4709,6 +4939,16 @@
             "anyOf": [
               {
                 "$ref": "#/$defs/StopReason"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "target": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RunTarget"
               },
               {
                 "type": "null"
@@ -5475,6 +5715,10 @@
             ],
             "type": "object"
           },
+          "ProjectId": {
+            "description": "Stable project identifier derived by hashing the git remote URL (or canonical local path).",
+            "type": "string"
+          },
           "PullRequestView": {
             "description": "Pull request summary attached to a run.",
             "properties": {
@@ -5542,6 +5786,64 @@
               "closed"
             ],
             "type": "string"
+          },
+          "RunTarget": {
+            "description": "The destination selected before launch, with observed paths supplied by replay.",
+            "properties": {
+              "changed_paths": {
+                "description": "Paths observed by tree audits, including edits that do not reach delivery.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "dynamic_scope": {
+                "description": "Tasks or run-relative scopes select additional paths during execution.",
+                "type": "boolean"
+              },
+              "project_id": {
+                "description": "Registration key used for routing and authorization.",
+                "type": "string"
+              },
+              "repository": {
+                "description": "Display name only. Local repositories have no public remote name.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "repository_id": {
+                "$ref": "#/$defs/ProjectId",
+                "description": "Stable digest of the repository origin, independent of the registration key."
+              },
+              "work_item": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "workspace": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "writable_paths": {
+                "description": "Declared write patterns across reachable workflows, before protected-path checks.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "project_id",
+              "repository_id",
+              "writable_paths",
+              "dynamic_scope",
+              "changed_paths"
+            ],
+            "type": "object"
           },
           "RunView": {
             "description": "Complete folded snapshot of one run returned by `run.get` and `run:<id>` attach.",
@@ -5643,6 +5945,16 @@
                 "anyOf": [
                   {
                     "$ref": "#/$defs/StopReason"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "target": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunTarget"
                   },
                   {
                     "type": "null"
@@ -6855,6 +7167,10 @@
             ],
             "type": "object"
           },
+          "ProjectId": {
+            "description": "Stable project identifier derived by hashing the git remote URL (or canonical local path).",
+            "type": "string"
+          },
           "PullRequestView": {
             "description": "Pull request summary attached to a run.",
             "properties": {
@@ -6922,6 +7238,64 @@
               "closed"
             ],
             "type": "string"
+          },
+          "RunTarget": {
+            "description": "The destination selected before launch, with observed paths supplied by replay.",
+            "properties": {
+              "changed_paths": {
+                "description": "Paths observed by tree audits, including edits that do not reach delivery.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "dynamic_scope": {
+                "description": "Tasks or run-relative scopes select additional paths during execution.",
+                "type": "boolean"
+              },
+              "project_id": {
+                "description": "Registration key used for routing and authorization.",
+                "type": "string"
+              },
+              "repository": {
+                "description": "Display name only. Local repositories have no public remote name.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "repository_id": {
+                "$ref": "#/$defs/ProjectId",
+                "description": "Stable digest of the repository origin, independent of the registration key."
+              },
+              "work_item": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "workspace": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "writable_paths": {
+                "description": "Declared write patterns across reachable workflows, before protected-path checks.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "project_id",
+              "repository_id",
+              "writable_paths",
+              "dynamic_scope",
+              "changed_paths"
+            ],
+            "type": "object"
           },
           "SessionAccounting": {
             "description": "Per-session accounting from completed turns plus a separate live estimate.",
@@ -7432,6 +7806,16 @@
             "anyOf": [
               {
                 "$ref": "#/$defs/StopReason"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "target": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RunTarget"
               },
               {
                 "type": "null"
@@ -8238,6 +8622,10 @@
             ],
             "type": "object"
           },
+          "ProjectId": {
+            "description": "Stable project identifier derived by hashing the git remote URL (or canonical local path).",
+            "type": "string"
+          },
           "PullRequestView": {
             "description": "Pull request summary attached to a run.",
             "properties": {
@@ -8305,6 +8693,64 @@
               "closed"
             ],
             "type": "string"
+          },
+          "RunTarget": {
+            "description": "The destination selected before launch, with observed paths supplied by replay.",
+            "properties": {
+              "changed_paths": {
+                "description": "Paths observed by tree audits, including edits that do not reach delivery.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "dynamic_scope": {
+                "description": "Tasks or run-relative scopes select additional paths during execution.",
+                "type": "boolean"
+              },
+              "project_id": {
+                "description": "Registration key used for routing and authorization.",
+                "type": "string"
+              },
+              "repository": {
+                "description": "Display name only. Local repositories have no public remote name.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "repository_id": {
+                "$ref": "#/$defs/ProjectId",
+                "description": "Stable digest of the repository origin, independent of the registration key."
+              },
+              "work_item": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "workspace": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "writable_paths": {
+                "description": "Declared write patterns across reachable workflows, before protected-path checks.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "project_id",
+              "repository_id",
+              "writable_paths",
+              "dynamic_scope",
+              "changed_paths"
+            ],
+            "type": "object"
           },
           "SessionAccounting": {
             "description": "Per-session accounting from completed turns plus a separate live estimate.",
@@ -8815,6 +9261,16 @@
             "anyOf": [
               {
                 "$ref": "#/$defs/StopReason"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "target": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RunTarget"
               },
               {
                 "type": "null"
@@ -9597,6 +10053,10 @@
             ],
             "type": "object"
           },
+          "ProjectId": {
+            "description": "Stable project identifier derived by hashing the git remote URL (or canonical local path).",
+            "type": "string"
+          },
           "PullRequestView": {
             "description": "Pull request summary attached to a run.",
             "properties": {
@@ -9664,6 +10124,64 @@
               "closed"
             ],
             "type": "string"
+          },
+          "RunTarget": {
+            "description": "The destination selected before launch, with observed paths supplied by replay.",
+            "properties": {
+              "changed_paths": {
+                "description": "Paths observed by tree audits, including edits that do not reach delivery.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "dynamic_scope": {
+                "description": "Tasks or run-relative scopes select additional paths during execution.",
+                "type": "boolean"
+              },
+              "project_id": {
+                "description": "Registration key used for routing and authorization.",
+                "type": "string"
+              },
+              "repository": {
+                "description": "Display name only. Local repositories have no public remote name.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "repository_id": {
+                "$ref": "#/$defs/ProjectId",
+                "description": "Stable digest of the repository origin, independent of the registration key."
+              },
+              "work_item": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "workspace": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "writable_paths": {
+                "description": "Declared write patterns across reachable workflows, before protected-path checks.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "project_id",
+              "repository_id",
+              "writable_paths",
+              "dynamic_scope",
+              "changed_paths"
+            ],
+            "type": "object"
           },
           "SessionAccounting": {
             "description": "Per-session accounting from completed turns plus a separate live estimate.",
@@ -10174,6 +10692,16 @@
             "anyOf": [
               {
                 "$ref": "#/$defs/StopReason"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "target": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RunTarget"
               },
               {
                 "type": "null"
@@ -11145,6 +11673,10 @@
             ],
             "type": "object"
           },
+          "ProjectId": {
+            "description": "Stable project identifier derived by hashing the git remote URL (or canonical local path).",
+            "type": "string"
+          },
           "PullRequestView": {
             "description": "Pull request summary attached to a run.",
             "properties": {
@@ -11212,6 +11744,64 @@
               "closed"
             ],
             "type": "string"
+          },
+          "RunTarget": {
+            "description": "The destination selected before launch, with observed paths supplied by replay.",
+            "properties": {
+              "changed_paths": {
+                "description": "Paths observed by tree audits, including edits that do not reach delivery.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "dynamic_scope": {
+                "description": "Tasks or run-relative scopes select additional paths during execution.",
+                "type": "boolean"
+              },
+              "project_id": {
+                "description": "Registration key used for routing and authorization.",
+                "type": "string"
+              },
+              "repository": {
+                "description": "Display name only. Local repositories have no public remote name.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "repository_id": {
+                "$ref": "#/$defs/ProjectId",
+                "description": "Stable digest of the repository origin, independent of the registration key."
+              },
+              "work_item": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "workspace": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "writable_paths": {
+                "description": "Declared write patterns across reachable workflows, before protected-path checks.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "project_id",
+              "repository_id",
+              "writable_paths",
+              "dynamic_scope",
+              "changed_paths"
+            ],
+            "type": "object"
           },
           "SessionAccounting": {
             "description": "Per-session accounting from completed turns plus a separate live estimate.",
@@ -11722,6 +12312,16 @@
             "anyOf": [
               {
                 "$ref": "#/$defs/StopReason"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "target": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RunTarget"
               },
               {
                 "type": "null"
@@ -12474,6 +13074,10 @@
             ],
             "type": "object"
           },
+          "ProjectId": {
+            "description": "Stable project identifier derived by hashing the git remote URL (or canonical local path).",
+            "type": "string"
+          },
           "PullRequestView": {
             "description": "Pull request summary attached to a run.",
             "properties": {
@@ -12541,6 +13145,64 @@
               "closed"
             ],
             "type": "string"
+          },
+          "RunTarget": {
+            "description": "The destination selected before launch, with observed paths supplied by replay.",
+            "properties": {
+              "changed_paths": {
+                "description": "Paths observed by tree audits, including edits that do not reach delivery.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "dynamic_scope": {
+                "description": "Tasks or run-relative scopes select additional paths during execution.",
+                "type": "boolean"
+              },
+              "project_id": {
+                "description": "Registration key used for routing and authorization.",
+                "type": "string"
+              },
+              "repository": {
+                "description": "Display name only. Local repositories have no public remote name.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "repository_id": {
+                "$ref": "#/$defs/ProjectId",
+                "description": "Stable digest of the repository origin, independent of the registration key."
+              },
+              "work_item": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "workspace": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "writable_paths": {
+                "description": "Declared write patterns across reachable workflows, before protected-path checks.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "project_id",
+              "repository_id",
+              "writable_paths",
+              "dynamic_scope",
+              "changed_paths"
+            ],
+            "type": "object"
           },
           "SessionAccounting": {
             "description": "Per-session accounting from completed turns plus a separate live estimate.",
@@ -13051,6 +13713,16 @@
             "anyOf": [
               {
                 "$ref": "#/$defs/StopReason"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "target": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RunTarget"
               },
               {
                 "type": "null"
@@ -14093,6 +14765,16 @@
                     "type": [
                       "string",
                       "null"
+                    ]
+                  },
+                  "target": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/RunTarget"
+                      },
+                      {
+                        "type": "null"
+                      }
                     ]
                   },
                   "work_item_fingerprint": {
@@ -17969,6 +18651,64 @@
             ],
             "type": "string"
           },
+          "RunTarget": {
+            "description": "The destination selected before launch, with observed paths supplied by replay.",
+            "properties": {
+              "changed_paths": {
+                "description": "Paths observed by tree audits, including edits that do not reach delivery.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "dynamic_scope": {
+                "description": "Tasks or run-relative scopes select additional paths during execution.",
+                "type": "boolean"
+              },
+              "project_id": {
+                "description": "Registration key used for routing and authorization.",
+                "type": "string"
+              },
+              "repository": {
+                "description": "Display name only. Local repositories have no public remote name.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "repository_id": {
+                "$ref": "#/$defs/ProjectId",
+                "description": "Stable digest of the repository origin, independent of the registration key."
+              },
+              "work_item": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "workspace": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "writable_paths": {
+                "description": "Declared write patterns across reachable workflows, before protected-path checks.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "project_id",
+              "repository_id",
+              "writable_paths",
+              "dynamic_scope",
+              "changed_paths"
+            ],
+            "type": "object"
+          },
           "RunnerConfig": {
             "description": "Named runner mapping to a provider, optional model pin (`None` means provider automatic default),\noptional reasoning effort, and fallback chain.",
             "properties": {
@@ -18527,6 +19267,8 @@
               "datadog",
               "snyk",
               "zendesk",
+              "slack",
+              "workspace",
               "schedule"
             ],
             "type": "string"
@@ -18759,6 +19501,10 @@
             ],
             "type": "object"
           },
+          "ProjectId": {
+            "description": "Stable project identifier derived by hashing the git remote URL (or canonical local path).",
+            "type": "string"
+          },
           "ProviderId": {
             "description": "Identifier of a configured provider.",
             "type": "string"
@@ -18793,6 +19539,64 @@
           "RunId": {
             "description": "Unique ULID identifier of a workflow run.",
             "type": "string"
+          },
+          "RunTarget": {
+            "description": "The destination selected before launch, with observed paths supplied by replay.",
+            "properties": {
+              "changed_paths": {
+                "description": "Paths observed by tree audits, including edits that do not reach delivery.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "dynamic_scope": {
+                "description": "Tasks or run-relative scopes select additional paths during execution.",
+                "type": "boolean"
+              },
+              "project_id": {
+                "description": "Registration key used for routing and authorization.",
+                "type": "string"
+              },
+              "repository": {
+                "description": "Display name only. Local repositories have no public remote name.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "repository_id": {
+                "$ref": "#/$defs/ProjectId",
+                "description": "Stable digest of the repository origin, independent of the registration key."
+              },
+              "work_item": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "workspace": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "writable_paths": {
+                "description": "Declared write patterns across reachable workflows, before protected-path checks.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "project_id",
+              "repository_id",
+              "writable_paths",
+              "dynamic_scope",
+              "changed_paths"
+            ],
+            "type": "object"
           },
           "Seq": {
             "description": "Per-run gap-free event sequence number starting at 1.",
@@ -18901,6 +19705,16 @@
               "$ref": "#/$defs/ReceiptSession"
             },
             "type": "array"
+          },
+          "target": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RunTarget"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "through": {
             "$ref": "#/$defs/Seq"
@@ -19195,6 +20009,10 @@
             ],
             "type": "object"
           },
+          "ProjectId": {
+            "description": "Stable project identifier derived by hashing the git remote URL (or canonical local path).",
+            "type": "string"
+          },
           "ProviderId": {
             "description": "Identifier of a configured provider.",
             "type": "string"
@@ -19253,6 +20071,16 @@
                 },
                 "type": "array"
               },
+              "target": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunTarget"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "through": {
                 "$ref": "#/$defs/Seq"
               },
@@ -19303,6 +20131,64 @@
           "RunId": {
             "description": "Unique ULID identifier of a workflow run.",
             "type": "string"
+          },
+          "RunTarget": {
+            "description": "The destination selected before launch, with observed paths supplied by replay.",
+            "properties": {
+              "changed_paths": {
+                "description": "Paths observed by tree audits, including edits that do not reach delivery.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "dynamic_scope": {
+                "description": "Tasks or run-relative scopes select additional paths during execution.",
+                "type": "boolean"
+              },
+              "project_id": {
+                "description": "Registration key used for routing and authorization.",
+                "type": "string"
+              },
+              "repository": {
+                "description": "Display name only. Local repositories have no public remote name.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "repository_id": {
+                "$ref": "#/$defs/ProjectId",
+                "description": "Stable digest of the repository origin, independent of the registration key."
+              },
+              "work_item": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "workspace": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "writable_paths": {
+                "description": "Declared write patterns across reachable workflows, before protected-path checks.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "project_id",
+              "repository_id",
+              "writable_paths",
+              "dynamic_scope",
+              "changed_paths"
+            ],
+            "type": "object"
           },
           "Seq": {
             "description": "Per-run gap-free event sequence number starting at 1.",
@@ -23342,6 +24228,10 @@
             ],
             "type": "object"
           },
+          "ProjectId": {
+            "description": "Stable project identifier derived by hashing the git remote URL (or canonical local path).",
+            "type": "string"
+          },
           "PullRequestView": {
             "description": "Pull request summary attached to a run.",
             "properties": {
@@ -23409,6 +24299,64 @@
               "closed"
             ],
             "type": "string"
+          },
+          "RunTarget": {
+            "description": "The destination selected before launch, with observed paths supplied by replay.",
+            "properties": {
+              "changed_paths": {
+                "description": "Paths observed by tree audits, including edits that do not reach delivery.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "dynamic_scope": {
+                "description": "Tasks or run-relative scopes select additional paths during execution.",
+                "type": "boolean"
+              },
+              "project_id": {
+                "description": "Registration key used for routing and authorization.",
+                "type": "string"
+              },
+              "repository": {
+                "description": "Display name only. Local repositories have no public remote name.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "repository_id": {
+                "$ref": "#/$defs/ProjectId",
+                "description": "Stable digest of the repository origin, independent of the registration key."
+              },
+              "work_item": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "workspace": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "writable_paths": {
+                "description": "Declared write patterns across reachable workflows, before protected-path checks.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "project_id",
+              "repository_id",
+              "writable_paths",
+              "dynamic_scope",
+              "changed_paths"
+            ],
+            "type": "object"
           },
           "SessionAccounting": {
             "description": "Per-session accounting from completed turns plus a separate live estimate.",
@@ -23919,6 +24867,16 @@
             "anyOf": [
               {
                 "$ref": "#/$defs/StopReason"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "target": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RunTarget"
               },
               {
                 "type": "null"
@@ -26954,6 +27912,8 @@
               "datadog",
               "snyk",
               "zendesk",
+              "slack",
+              "workspace",
               "schedule"
             ],
             "type": "string"
@@ -30775,8 +31735,1253 @@
       }
     },
     {
-      "method": "knowledge.sources",
-      "mcp_tool": "knowledge_sources",
+      "method": "work.respond",
+      "mcp_tool": "work_respond",
+      "internal": false,
+      "min_role": "runner",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
+      ],
+      "params_schema": {
+        "$defs": {
+          "SlackOrigin": {
+            "properties": {
+              "channel_id": {
+                "type": "string"
+              },
+              "team_id": {
+                "type": "string"
+              },
+              "thread_ts": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "trigger_id": {
+                "type": "string"
+              },
+              "user_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "team_id",
+              "channel_id",
+              "user_id",
+              "trigger_id"
+            ],
+            "type": "object"
+          },
+          "WorkAction": {
+            "enum": [
+              "select",
+              "start",
+              "accept",
+              "decline"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "action": {
+            "$ref": "#/$defs/WorkAction"
+          },
+          "id": {
+            "type": "string"
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "slack": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/SlackOrigin"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "action"
+        ],
+        "title": "WorkRespondParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "ProjectId": {
+            "description": "Stable project identifier derived by hashing the git remote URL (or canonical local path).",
+            "type": "string"
+          },
+          "RunId": {
+            "description": "Unique ULID identifier of a workflow run.",
+            "type": "string"
+          },
+          "RunTarget": {
+            "description": "The destination selected before launch, with observed paths supplied by replay.",
+            "properties": {
+              "changed_paths": {
+                "description": "Paths observed by tree audits, including edits that do not reach delivery.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "dynamic_scope": {
+                "description": "Tasks or run-relative scopes select additional paths during execution.",
+                "type": "boolean"
+              },
+              "project_id": {
+                "description": "Registration key used for routing and authorization.",
+                "type": "string"
+              },
+              "repository": {
+                "description": "Display name only. Local repositories have no public remote name.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "repository_id": {
+                "$ref": "#/$defs/ProjectId",
+                "description": "Stable digest of the repository origin, independent of the registration key."
+              },
+              "work_item": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "workspace": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "writable_paths": {
+                "description": "Declared write patterns across reachable workflows, before protected-path checks.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "project_id",
+              "repository_id",
+              "writable_paths",
+              "dynamic_scope",
+              "changed_paths"
+            ],
+            "type": "object"
+          },
+          "WorkItemSource": {
+            "description": "Origin system of an ingested work item.",
+            "enum": [
+              "github",
+              "jira",
+              "sentry",
+              "datadog",
+              "snyk",
+              "zendesk",
+              "slack",
+              "workspace",
+              "schedule"
+            ],
+            "type": "string"
+          },
+          "WorkStatus": {
+            "enum": [
+              "needs_selection",
+              "ready",
+              "requested",
+              "running",
+              "finished",
+              "declined",
+              "stopped",
+              "closed"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "can_respond": {
+            "type": "boolean"
+          },
+          "choices": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "id": {
+            "type": "string"
+          },
+          "initiative_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "operation": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "preview": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RunTarget"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "request": {
+            "type": "string"
+          },
+          "run_id": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RunId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "source": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WorkItemSource"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "status": {
+            "$ref": "#/$defs/WorkStatus"
+          },
+          "suggested_project": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "workflow": {
+            "type": "string"
+          },
+          "workspace": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "workspace",
+          "request",
+          "workflow",
+          "choices",
+          "actor",
+          "status",
+          "can_respond"
+        ],
+        "title": "WorkItem",
+        "type": "object"
+      }
+    },
+    {
+      "method": "work.submit",
+      "mcp_tool": "work_submit",
+      "internal": false,
+      "min_role": "runner",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
+      ],
+      "params_schema": {
+        "$defs": {
+          "SlackOrigin": {
+            "properties": {
+              "channel_id": {
+                "type": "string"
+              },
+              "team_id": {
+                "type": "string"
+              },
+              "thread_ts": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "trigger_id": {
+                "type": "string"
+              },
+              "user_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "team_id",
+              "channel_id",
+              "user_id",
+              "trigger_id"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "idempotency_key": {
+            "type": "string"
+          },
+          "operation": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "request": {
+            "type": "string"
+          },
+          "slack": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/SlackOrigin"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "workflow": {
+            "type": "string"
+          },
+          "workspace": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "workflow",
+          "request",
+          "idempotency_key"
+        ],
+        "title": "WorkSubmitParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "ProjectId": {
+            "description": "Stable project identifier derived by hashing the git remote URL (or canonical local path).",
+            "type": "string"
+          },
+          "RunId": {
+            "description": "Unique ULID identifier of a workflow run.",
+            "type": "string"
+          },
+          "RunTarget": {
+            "description": "The destination selected before launch, with observed paths supplied by replay.",
+            "properties": {
+              "changed_paths": {
+                "description": "Paths observed by tree audits, including edits that do not reach delivery.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "dynamic_scope": {
+                "description": "Tasks or run-relative scopes select additional paths during execution.",
+                "type": "boolean"
+              },
+              "project_id": {
+                "description": "Registration key used for routing and authorization.",
+                "type": "string"
+              },
+              "repository": {
+                "description": "Display name only. Local repositories have no public remote name.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "repository_id": {
+                "$ref": "#/$defs/ProjectId",
+                "description": "Stable digest of the repository origin, independent of the registration key."
+              },
+              "work_item": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "workspace": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "writable_paths": {
+                "description": "Declared write patterns across reachable workflows, before protected-path checks.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "project_id",
+              "repository_id",
+              "writable_paths",
+              "dynamic_scope",
+              "changed_paths"
+            ],
+            "type": "object"
+          },
+          "WorkItemSource": {
+            "description": "Origin system of an ingested work item.",
+            "enum": [
+              "github",
+              "jira",
+              "sentry",
+              "datadog",
+              "snyk",
+              "zendesk",
+              "slack",
+              "workspace",
+              "schedule"
+            ],
+            "type": "string"
+          },
+          "WorkStatus": {
+            "enum": [
+              "needs_selection",
+              "ready",
+              "requested",
+              "running",
+              "finished",
+              "declined",
+              "stopped",
+              "closed"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "can_respond": {
+            "type": "boolean"
+          },
+          "choices": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "id": {
+            "type": "string"
+          },
+          "initiative_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "operation": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "preview": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RunTarget"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "request": {
+            "type": "string"
+          },
+          "run_id": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RunId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "source": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WorkItemSource"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "status": {
+            "$ref": "#/$defs/WorkStatus"
+          },
+          "suggested_project": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "workflow": {
+            "type": "string"
+          },
+          "workspace": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "workspace",
+          "request",
+          "workflow",
+          "choices",
+          "actor",
+          "status",
+          "can_respond"
+        ],
+        "title": "WorkItem",
+        "type": "object"
+      }
+    },
+    {
+      "method": "work.list",
+      "mcp_tool": "work_list",
+      "internal": false,
+      "min_role": "viewer",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
+      ],
+      "params_schema": {
+        "$defs": {
+          "SlackOrigin": {
+            "properties": {
+              "channel_id": {
+                "type": "string"
+              },
+              "team_id": {
+                "type": "string"
+              },
+              "thread_ts": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "trigger_id": {
+                "type": "string"
+              },
+              "user_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "team_id",
+              "channel_id",
+              "user_id",
+              "trigger_id"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "slack": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/SlackOrigin"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "target": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "workspace": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "title": "WorkListParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "ProjectId": {
+            "description": "Stable project identifier derived by hashing the git remote URL (or canonical local path).",
+            "type": "string"
+          },
+          "RunId": {
+            "description": "Unique ULID identifier of a workflow run.",
+            "type": "string"
+          },
+          "RunTarget": {
+            "description": "The destination selected before launch, with observed paths supplied by replay.",
+            "properties": {
+              "changed_paths": {
+                "description": "Paths observed by tree audits, including edits that do not reach delivery.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "dynamic_scope": {
+                "description": "Tasks or run-relative scopes select additional paths during execution.",
+                "type": "boolean"
+              },
+              "project_id": {
+                "description": "Registration key used for routing and authorization.",
+                "type": "string"
+              },
+              "repository": {
+                "description": "Display name only. Local repositories have no public remote name.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "repository_id": {
+                "$ref": "#/$defs/ProjectId",
+                "description": "Stable digest of the repository origin, independent of the registration key."
+              },
+              "work_item": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "workspace": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "writable_paths": {
+                "description": "Declared write patterns across reachable workflows, before protected-path checks.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "project_id",
+              "repository_id",
+              "writable_paths",
+              "dynamic_scope",
+              "changed_paths"
+            ],
+            "type": "object"
+          },
+          "WorkItem": {
+            "properties": {
+              "actor": {
+                "type": "string"
+              },
+              "can_respond": {
+                "type": "boolean"
+              },
+              "choices": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "id": {
+                "type": "string"
+              },
+              "initiative_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "operation": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "preview": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunTarget"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "project": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "request": {
+                "type": "string"
+              },
+              "run_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "source": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WorkItemSource"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "status": {
+                "$ref": "#/$defs/WorkStatus"
+              },
+              "suggested_project": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "workflow": {
+                "type": "string"
+              },
+              "workspace": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "workspace",
+              "request",
+              "workflow",
+              "choices",
+              "actor",
+              "status",
+              "can_respond"
+            ],
+            "type": "object"
+          },
+          "WorkItemSource": {
+            "description": "Origin system of an ingested work item.",
+            "enum": [
+              "github",
+              "jira",
+              "sentry",
+              "datadog",
+              "snyk",
+              "zendesk",
+              "slack",
+              "workspace",
+              "schedule"
+            ],
+            "type": "string"
+          },
+          "WorkStatus": {
+            "enum": [
+              "needs_selection",
+              "ready",
+              "requested",
+              "running",
+              "finished",
+              "declined",
+              "stopped",
+              "closed"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Paged list response carrying an opaque continuation cursor.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/$defs/WorkItem"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "Page",
+        "type": "object"
+      }
+    },
+    {
+      "method": "workspace.remove",
+      "mcp_tool": "workspace_remove",
+      "internal": false,
+      "min_role": "admin",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
+      ],
+      "params_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "revision": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "revision"
+        ],
+        "title": "WorkspaceRemoveParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Simple acknowledgment object returned by mutation methods.",
+        "properties": {
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok"
+        ],
+        "title": "AckResult",
+        "type": "object"
+      }
+    },
+    {
+      "method": "workspace.save",
+      "mcp_tool": "workspace_save",
+      "internal": false,
+      "min_role": "admin",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
+      ],
+      "params_schema": {
+        "$defs": {
+          "Access": {
+            "enum": [
+              "read",
+              "run",
+              "approve"
+            ],
+            "type": "string"
+          },
+          "Channel": {
+            "properties": {
+              "channel_id": {
+                "type": "string"
+              },
+              "project": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "team_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "team_id",
+              "channel_id"
+            ],
+            "type": "object"
+          },
+          "Member": {
+            "properties": {
+              "access": {
+                "$ref": "#/$defs/Access"
+              },
+              "project": {
+                "type": "string"
+              },
+              "slack_user_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "subject": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "subject",
+              "project",
+              "access"
+            ],
+            "type": "object"
+          },
+          "Operation": {
+            "properties": {
+              "consumers": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "name": {
+                "type": "string"
+              },
+              "project": {
+                "type": "string"
+              },
+              "workflow": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "project",
+              "workflow",
+              "consumers"
+            ],
+            "type": "object"
+          },
+          "Workspace": {
+            "properties": {
+              "available_operations": {
+                "description": "Derived for the caller. Only administrators see the full definitions.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "channels": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/Channel"
+                },
+                "type": "array"
+              },
+              "id": {
+                "type": "string"
+              },
+              "knowledge": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "members": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/Member"
+                },
+                "type": "array"
+              },
+              "name": {
+                "type": "string"
+              },
+              "operations": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/Operation"
+                },
+                "type": "array"
+              },
+              "projects": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "revision": {
+                "default": 0,
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "id",
+              "name",
+              "projects"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "workspace": {
+            "$ref": "#/$defs/Workspace"
+          }
+        },
+        "required": [
+          "workspace"
+        ],
+        "title": "WorkspaceSaveParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "Access": {
+            "enum": [
+              "read",
+              "run",
+              "approve"
+            ],
+            "type": "string"
+          },
+          "Channel": {
+            "properties": {
+              "channel_id": {
+                "type": "string"
+              },
+              "project": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "team_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "team_id",
+              "channel_id"
+            ],
+            "type": "object"
+          },
+          "Member": {
+            "properties": {
+              "access": {
+                "$ref": "#/$defs/Access"
+              },
+              "project": {
+                "type": "string"
+              },
+              "slack_user_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "subject": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "subject",
+              "project",
+              "access"
+            ],
+            "type": "object"
+          },
+          "Operation": {
+            "properties": {
+              "consumers": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "name": {
+                "type": "string"
+              },
+              "project": {
+                "type": "string"
+              },
+              "workflow": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "project",
+              "workflow",
+              "consumers"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "available_operations": {
+            "description": "Derived for the caller. Only administrators see the full definitions.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "channels": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/Channel"
+            },
+            "type": "array"
+          },
+          "id": {
+            "type": "string"
+          },
+          "knowledge": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "members": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/Member"
+            },
+            "type": "array"
+          },
+          "name": {
+            "type": "string"
+          },
+          "operations": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/Operation"
+            },
+            "type": "array"
+          },
+          "projects": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "revision": {
+            "default": 0,
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "projects"
+        ],
+        "title": "Workspace",
+        "type": "object"
+      }
+    },
+    {
+      "method": "workspace.enabled",
+      "mcp_tool": "workspace_enabled",
       "internal": false,
       "min_role": "viewer",
       "errors": [
@@ -30794,6 +32999,230 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "description": "Empty parameter object for parameterless methods.",
         "title": "EmptyParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "boolean",
+        "type": "boolean"
+      }
+    },
+    {
+      "method": "workspace.list",
+      "mcp_tool": "workspace_list",
+      "internal": false,
+      "min_role": "viewer",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
+      ],
+      "params_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Empty parameter object for parameterless methods.",
+        "title": "EmptyParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "Access": {
+            "enum": [
+              "read",
+              "run",
+              "approve"
+            ],
+            "type": "string"
+          },
+          "Channel": {
+            "properties": {
+              "channel_id": {
+                "type": "string"
+              },
+              "project": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "team_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "team_id",
+              "channel_id"
+            ],
+            "type": "object"
+          },
+          "Member": {
+            "properties": {
+              "access": {
+                "$ref": "#/$defs/Access"
+              },
+              "project": {
+                "type": "string"
+              },
+              "slack_user_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "subject": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "subject",
+              "project",
+              "access"
+            ],
+            "type": "object"
+          },
+          "Operation": {
+            "properties": {
+              "consumers": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "name": {
+                "type": "string"
+              },
+              "project": {
+                "type": "string"
+              },
+              "workflow": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "project",
+              "workflow",
+              "consumers"
+            ],
+            "type": "object"
+          },
+          "Workspace": {
+            "properties": {
+              "available_operations": {
+                "description": "Derived for the caller. Only administrators see the full definitions.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "channels": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/Channel"
+                },
+                "type": "array"
+              },
+              "id": {
+                "type": "string"
+              },
+              "knowledge": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "members": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/Member"
+                },
+                "type": "array"
+              },
+              "name": {
+                "type": "string"
+              },
+              "operations": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/Operation"
+                },
+                "type": "array"
+              },
+              "projects": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "revision": {
+                "default": 0,
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "id",
+              "name",
+              "projects"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "can_manage": {
+            "type": "boolean"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/$defs/Workspace"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "items",
+          "can_manage"
+        ],
+        "title": "WorkspaceListResult",
+        "type": "object"
+      }
+    },
+    {
+      "method": "knowledge.sources",
+      "mcp_tool": "knowledge_sources",
+      "internal": false,
+      "min_role": "viewer",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
+      ],
+      "params_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Select the project whose federated sources the caller can browse.",
+        "properties": {
+          "project_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "title": "KnowledgeSourcesParams",
         "type": "object"
       },
       "result_schema": {
@@ -31298,6 +33727,12 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "description": "Parameters for `knowledge.sync`.",
         "properties": {
+          "project_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "source_id": {
             "default": null,
             "type": [
@@ -31536,6 +33971,8 @@
               "datadog",
               "snyk",
               "zendesk",
+              "slack",
+              "workspace",
               "schedule"
             ],
             "type": "string"
@@ -31550,8 +33987,20 @@
               "project_id": {
                 "type": "string"
               },
+              "work_item": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "workflow": {
                 "type": "string"
+              },
+              "workspace": {
+                "type": [
+                  "string",
+                  "null"
+                ]
               }
             },
             "required": [
@@ -34680,16 +37129,22 @@
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "description": "Parameters targeting one initiative by `id`.",
+        "description": "Launch an initiative in one workspace, or resolve each stage from its project grants.",
         "properties": {
           "id": {
             "type": "string"
+          },
+          "workspace": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
           "id"
         ],
-        "title": "InitiativeIdParams",
+        "title": "InitiativeStartParams",
         "type": "object"
       },
       "result_schema": {
@@ -37041,6 +39496,16 @@
                     "type": [
                       "string",
                       "null"
+                    ]
+                  },
+                  "target": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/RunTarget"
+                      },
+                      {
+                        "type": "null"
+                      }
                     ]
                   },
                   "work_item_fingerprint": {
@@ -40917,6 +43382,64 @@
             ],
             "type": "string"
           },
+          "RunTarget": {
+            "description": "The destination selected before launch, with observed paths supplied by replay.",
+            "properties": {
+              "changed_paths": {
+                "description": "Paths observed by tree audits, including edits that do not reach delivery.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "dynamic_scope": {
+                "description": "Tasks or run-relative scopes select additional paths during execution.",
+                "type": "boolean"
+              },
+              "project_id": {
+                "description": "Registration key used for routing and authorization.",
+                "type": "string"
+              },
+              "repository": {
+                "description": "Display name only. Local repositories have no public remote name.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "repository_id": {
+                "$ref": "#/$defs/ProjectId",
+                "description": "Stable digest of the repository origin, independent of the registration key."
+              },
+              "work_item": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "workspace": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "writable_paths": {
+                "description": "Declared write patterns across reachable workflows, before protected-path checks.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "project_id",
+              "repository_id",
+              "writable_paths",
+              "dynamic_scope",
+              "changed_paths"
+            ],
+            "type": "object"
+          },
           "RunnerConfig": {
             "description": "Named runner mapping to a provider, optional model pin (`None` means provider automatic default),\noptional reasoning effort, and fallback chain.",
             "properties": {
@@ -41462,6 +43985,8 @@
               "datadog",
               "snyk",
               "zendesk",
+              "slack",
+              "workspace",
               "schedule"
             ],
             "type": "string"
@@ -42934,6 +45459,10 @@
             ],
             "type": "object"
           },
+          "ProjectId": {
+            "description": "Stable project identifier derived by hashing the git remote URL (or canonical local path).",
+            "type": "string"
+          },
           "PullRequestView": {
             "description": "Pull request summary attached to a run.",
             "properties": {
@@ -43023,6 +45552,64 @@
               "closed"
             ],
             "type": "string"
+          },
+          "RunTarget": {
+            "description": "The destination selected before launch, with observed paths supplied by replay.",
+            "properties": {
+              "changed_paths": {
+                "description": "Paths observed by tree audits, including edits that do not reach delivery.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "dynamic_scope": {
+                "description": "Tasks or run-relative scopes select additional paths during execution.",
+                "type": "boolean"
+              },
+              "project_id": {
+                "description": "Registration key used for routing and authorization.",
+                "type": "string"
+              },
+              "repository": {
+                "description": "Display name only. Local repositories have no public remote name.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "repository_id": {
+                "$ref": "#/$defs/ProjectId",
+                "description": "Stable digest of the repository origin, independent of the registration key."
+              },
+              "work_item": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "workspace": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "writable_paths": {
+                "description": "Declared write patterns across reachable workflows, before protected-path checks.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "project_id",
+              "repository_id",
+              "writable_paths",
+              "dynamic_scope",
+              "changed_paths"
+            ],
+            "type": "object"
           },
           "RunView": {
             "description": "Complete folded snapshot of one run returned by `run.get` and `run:<id>` attach.",
@@ -43124,6 +45711,16 @@
                 "anyOf": [
                   {
                     "$ref": "#/$defs/StopReason"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "target": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunTarget"
                   },
                   {
                     "type": "null"

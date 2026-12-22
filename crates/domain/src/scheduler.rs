@@ -288,6 +288,7 @@ pub fn project_call_state(
     RunState {
         run_id: root_state.run_id.clone(),
         project: root_state.project.clone(),
+        target: root_state.target.clone(),
         workflow: Some(frame.workflow.clone()),
         workflow_digest: Some(frame.workflow_digest.clone()),
         config: root_state.config.clone(),
@@ -1931,6 +1932,7 @@ pub fn run_pure_driver(
     let mut state = RunState::default();
     push(
         EventBody::RunCreated {
+            target: None,
             project: crate::id::ProjectId::example(),
             workflow: crate::id::WorkflowName::example(),
             workflow_digest: Digest::example(),
@@ -2252,6 +2254,7 @@ mod tests {
 
     fn base_created() -> EventBody {
         EventBody::RunCreated {
+            target: None,
             project: ProjectId::example(),
             workflow: WorkflowName::example(),
             workflow_digest: Digest::example(),

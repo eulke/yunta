@@ -497,6 +497,7 @@ async fn workspace_preview_custom_branch_and_manual_rename_rebind_replay_cleanly
             at: Timestamp::from_millis(1000),
             actor: Actor::engine(),
             body: EventBody::RunCreated {
+                target: None,
                 project: proj_id,
                 workflow: wf_name,
                 workflow_digest: Digest::example(),

@@ -16,6 +16,7 @@
 //! - `tools`: Per-session Unix-socket MCP run-tool server (`session-bridge` endpoint).
 //! - `exec_loop`: Real run execution loop (confinement, proxy, workspace leasing, 4-phase delivery judgment, live provider sessions, fallback handover, and parallel task integration).
 //! - `projection`: Pure event-log folding into [`yunta_protocol::views::RunView`], [`yunta_protocol::views::DecisionView`], stats, and receipt verification.
+//! - `target`: Repository identity and write scope shared by preflight, launch and ingestion.
 //! - `engine`: [`engine::Engine`] orchestrating runs, decisions, notes, forge sync, and recovery.
 
 pub mod backup;
@@ -30,5 +31,6 @@ pub mod notes;
 pub mod packs;
 pub mod projection;
 pub mod rag;
+mod target;
 pub mod tools;
 pub mod workflows;

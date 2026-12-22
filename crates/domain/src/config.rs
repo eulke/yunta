@@ -24,8 +24,8 @@ use crate::environment::{
     DEFAULT_ENV_MAX_TTL_SECS, DEFAULT_SERVICE_READINESS_TIMEOUT_SECS,
 };
 use crate::id::{
-    ByteSize, CommandName, DurationSpec, EnvName, GatewayId, McpServerName, ProviderId, RunnerName,
-    SecretName, SkillName, SourceId,
+    ByteSize, CommandName, DurationSpec, EnvName, GatewayId, McpServerName, ProjectId, ProviderId,
+    RunnerName, SecretName, SkillName, SourceId,
 };
 use crate::ingestion::{
     IngestionRouteMatch, IngestionRouteRule, WorkItemPriority, WorkItemSource, MAX_ADOPTION_LEVEL,
@@ -808,6 +808,50 @@ impl Default for ForgeConfig {
     }
 }
 
+impl ForgeConfig {
+    /// Resolves the configured forge name or the selected Git remote. Only explicit
+    /// `forge.repo` accepts a bare owner/repository pair. In Git it can be a local path.
+    pub fn repository_origin(&self, remote_url: Option<&str>) -> Option<(ProjectId, String)> {
+        let raw = self.repo.as_deref().or(remote_url)?.trim();
+        let parsed = if raw.contains("://") {
+            url::Url::parse(raw).ok()?
+        } else if let Some((authority, path)) = raw.split_once(':') {
+            if !authority.contains('@') || authority.contains('/') {
+                return None;
+            }
+            url::Url::parse(&format!("ssh://{authority}/{path}")).ok()?
+        } else if self.repo.is_some() && raw.split('/').count() == 2 && safe_repository_path(raw) {
+            url::Url::parse(&format!("https://github.com/{raw}")).ok()?
+        } else {
+            return None;
+        };
+        if !matches!(parsed.scheme(), "https" | "http" | "ssh" | "git") {
+            return None;
+        }
+        let path = parsed.path().trim_matches('/');
+        let name = path.strip_suffix(".git").unwrap_or(path);
+        if !name.contains('/') || !safe_repository_path(name) {
+            return None;
+        }
+        let mut host = parsed.host_str()?.to_ascii_lowercase();
+        match (parsed.scheme(), parsed.port()) {
+            ("ssh", Some(22)) | ("git", Some(9418)) | (_, None) => {}
+            (_, Some(port)) => host.push_str(&format!(":{port}")),
+        }
+        let origin = format!("{host}/{name}");
+        Some((ProjectId::from_origin(&origin), name.to_owned()))
+    }
+}
+
+fn safe_repository_path(path: &str) -> bool {
+    path.split('/').all(|part| {
+        !matches!(part, "" | "." | "..")
+            && part
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
+    })
+}
+
 /// Resolved frozen configuration attached to a run in `run_created`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Config {
@@ -907,10 +951,14 @@ impl Config {
     }
 
     /// Returns a clone safe to expose over RPC or persist in event logs, redacting any
-    /// embedded username/password credentials inside `upstream_proxy` or gateway literal URLs.
+    /// embedded credentials in proxy, gateway and repository URLs.
     #[must_use]
     pub fn redacted_for_wire(&self) -> Self {
         let mut out = self.clone();
+        out.forge.repo = self.forge.repository_origin(None).map(|(_, name)| name);
+        if !safe_repository_path(&out.forge.remote) {
+            out.forge.remote = "<redacted>".to_owned();
+        }
         if let Some(ref raw) = out.upstream_proxy {
             out.upstream_proxy = Some(redact_proxy_credentials(raw));
         }
@@ -5039,6 +5087,37 @@ pub fn compile_protected_globs_best_effort(patterns: &[String]) -> Option<globse
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repository_display_strips_credentials_and_never_treats_local_git_paths_as_names() {
+        let mut cfg = Config::default();
+        for local in [
+            "/Users/private",
+            "file:///home/private",
+            "../repo",
+            "org/repo",
+            r"C:\Users\private",
+        ] {
+            assert!(cfg.forge.repository_origin(Some(local)).is_none());
+        }
+        cfg.forge.repo =
+            Some("https://alice:secret@github.com/team/service.git?token=sensitive#ref".into());
+        let expected = cfg.forge.repository_origin(None).unwrap();
+        let wire = cfg.redacted_for_remote_wire();
+        assert_eq!(wire.forge.repo.as_deref(), Some("team/service"));
+        assert_eq!(wire.forge.repository_origin(None), Some(expected.clone()));
+        cfg.forge.repo = None;
+        assert_eq!(
+            cfg.forge
+                .repository_origin(Some("git@github.com:team/service.git")),
+            Some(expected)
+        );
+        cfg.forge.repo = Some("/Users/private".into());
+        cfg.forge.remote = "/Users/private".into();
+        let wire = cfg.redacted_for_wire();
+        assert!(wire.forge.repo.is_none());
+        assert!(!wire.forge.remote.contains("/Users/"));
+    }
 
     #[test]
     fn layer_resolution_shrinks_ceilings_and_raises_ask() {

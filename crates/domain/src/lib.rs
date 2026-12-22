@@ -25,6 +25,7 @@
 //! - `policy`: Organization policy ceilings, ceiling-monotonic clamping, and Ed25519 signed policy bundles.
 //! - `rag`: Federated `kind: rag` source configuration, anti-SSRF validation, deterministic replay keys, and chunk capping.
 //! - `shell`: POSIX/bash shell AST analyzer (`brush-parser`) and precompiled command policy matcher (`globset::GlobSet`).
+//! - `workspaces`: Project grants, channel bindings and work request resolution.
 //! - `workflow`: Workflow AST and parser for all six node kinds.
 //! - `event`: Append-only event log envelope, closed event/public-event enums, typed failures, and JSON Schema registry.
 //! - `check`: Static workflow checker (`CheckRule`), pack contents validator, and walk simulator.
@@ -57,4 +58,5 @@ pub mod scheduler;
 #[cfg(feature = "full")]
 pub mod shell;
 pub mod workflow;
+pub mod workspaces;
 pub mod yaml;

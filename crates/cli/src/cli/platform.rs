@@ -10,6 +10,18 @@ use super::args::DeploymentOutcomeArg;
 /// Subcommands under `yunta workspace`.
 #[derive(Debug, Clone, Subcommand)]
 pub enum WorkspaceAction {
+    /// Show visible workspaces and registered projects.
+    List,
+    /// Report whether the server enforces workspace grants.
+    Enabled,
+    /// Create or update a workspace from a JSON file with its current revision.
+    Save { file: PathBuf },
+    /// Remove a workspace at its current revision.
+    Remove {
+        id: String,
+        #[arg(long)]
+        revision: u64,
+    },
     /// Preview resolved branch and worktree paths.
     Preview {
         /// Branch name template override.
@@ -39,6 +51,39 @@ pub enum WorkspaceAction {
     },
 }
 
+/// Commands for durable requests and handoffs.
+#[derive(Debug, Clone, Subcommand)]
+pub enum WorkAction {
+    /// Show requests visible to this principal.
+    List {
+        #[arg(long)]
+        workspace: Option<String>,
+    },
+    /// Resolve a request without starting a run.
+    Submit {
+        workspace: String,
+        request: String,
+        #[arg(long, required_unless_present = "operation")]
+        workflow: Option<String>,
+        #[arg(long, requires = "workflow")]
+        project: Option<String>,
+        /// Ask the owner of a published operation to act first.
+        #[arg(long)]
+        operation: Option<String>,
+        /// Use the same key to retry the same submission.
+        #[arg(long)]
+        key: String,
+    },
+    /// Select a project, confirm a run or respond to a handoff.
+    Respond {
+        id: String,
+        #[arg(value_parser=["select","start","accept","decline"])]
+        action: String,
+        #[arg(long, required_if_eq("action", "select"))]
+        project: Option<String>,
+    },
+}
+
 /// Subcommands under `yunta ingest`.
 #[derive(Debug, Clone, Subcommand)]
 pub enum IngestAction {
@@ -56,7 +101,10 @@ pub enum IngestAction {
 #[derive(Debug, Clone, Subcommand)]
 pub enum KnowledgeAction {
     /// List configured federated knowledge sources.
-    Sources,
+    Sources {
+        #[arg(long)]
+        project: Option<String>,
+    },
     /// Preview compiled knowledge bundle and pins.
     Resolve {
         /// Optional project id for RBAC evaluation.
@@ -98,6 +146,8 @@ pub enum KnowledgeAction {
     },
     /// Synchronize configured knowledge mirrors.
     Sync {
+        #[arg(long)]
+        project: Option<String>,
         /// Optional source id to synchronize (defaults to all).
         source: Option<String>,
     },
@@ -222,6 +272,9 @@ pub enum InitiativeAction {
     },
     /// Start a defined initiative.
     Start {
+        /// Scope all stages to this workspace.
+        #[arg(long)]
+        workspace: Option<String>,
         /// Initiative id.
         id: String,
     },

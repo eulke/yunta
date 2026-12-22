@@ -19,11 +19,28 @@ Assume the team connects the project, installs the starter pack, and authorizes 
 | --- | --- | --- |
 | GitHub issue | `/yunta run yunta/fix` | Repository, issue number, title, body, issue type, labels, and reply destination. |
 | Jira ticket | `/yunta run yunta/fix` | Site, issue key, summary, description, issue type, labels, and reply destination. |
-| Slack channel | `/yunta run yunta/fix Cap webhook retry backoff at 30s` | Brief from the slash command plus channel and thread reply target. |
+| Slack channel | `/yunta run yunta/fix Cap webhook retry backoff at 30s` | Brief from the command, Slack team, channel, user and delivery identifier. |
 
 On GitHub and Jira, an explicit prompt **replaces** the body or description for this request. Omit it to reuse the original. The default workflow request combines title and body. Labels can guide routing. The bridges do not copy the entire comment history.
 
-In Slack, put the essential request in the slash command. Yunta does not fetch the channel backlog. An authorized reply in the linked thread can steer a live session. Channel-level slash commands target the latest active run in that channel or an explicit `--run <id>` reference. Use a decision card button, a thread message shortcut, or the slash command's confirmation dialog for a decision. A plain thread message cannot approve a change.
+In Slack, put the essential request in the slash command. Yunta does not fetch the channel backlog.
+
+## Choose a project from Slack
+
+In a channel connected to a Yunta workspace, replies are visible only to you. The Slack team and channel identify the workspace. Your access and the installed workflow determine which projects you can choose.
+
+1. Send `/yunta run yunta/fix Cap webhook retry backoff at 30s`. To name a destination, use `/yunta run yunta/fix --workspace store --project checkout Cap webhook retry backoff at 30s`.
+2. If several projects qualify, use the work ID in the reply and choose one with `/yunta select <work-id> checkout`. A project name in the request can prompt a suggestion. You still choose the project. A missing or inaccessible destination stops the request.
+3. Check the workspace, project, workflow and write scope in the private reply. Use `/yunta start <work-id>` to start the run.
+4. Check progress with `/yunta status <work-id>` or `/yunta --run <run-id> status` in the same channel. When Slack supplies a thread, `/yunta status` finds your request there across restarts. Supply its ID if the thread contains several requests.
+
+For work another team owns, ask for an operation they publish to your workspace, such as `/yunta request reconcile Check the totals for order 42`. The owning team reviews the request in Yunta. You can track the request with its work ID without access to their project.
+
+If your own workflow depends on that operation, use `/yunta run yunta/fix --project checkout --operation reconcile Check order 42`. When the owning team's run finishes, check the request status and confirm your own run with `/yunta start <work-id>`.
+
+Open Yunta for live instructions and decisions. The bridge skips public updates, message shortcuts and thread replies while the server manages workspaces.
+
+On a server without workspace configuration, the bridge starts runs directly. A channel command targets the latest active run or an explicit `--run <id>`. An authorized reply in the linked thread can steer a live session. Use a decision card, a thread message shortcut or the confirmation dialog for decisions.
 
 ## Continue a run
 
@@ -77,7 +94,9 @@ yunta --server https://yunta.example --token "$YUNTA_TOKEN" bridge jira \
 
 ## Connect Slack
 
-Configure the slash command at `/slack/commands`, event subscriptions at `/slack/events` and interactions at `/slack/interactions`. The receiver checks Slack signatures and timestamps. Configure allowed users before treating commands as internal. Give the bot access to the channel where it posts decisions.
+Configure the slash command at `/slack/commands`, event subscriptions at `/slack/events` and interactions at `/slack/interactions`. The receiver checks Slack signatures and timestamps. Configure allowed users before treating commands as internal.
+
+For private workspace commands, add the Slack team ID and channel ID to the workspace. Set a channel project if the channel has a default destination. Associate each Slack user ID with a member and grant access to the relevant projects. The bot's default channel and project do not grant access. For direct runs on a server without workspace configuration, give the bot access to the channel where it posts decisions.
 
 ```bash
 yunta --server https://yunta.example --token "$YUNTA_TOKEN" bridge slack \

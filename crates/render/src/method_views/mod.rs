@@ -253,6 +253,34 @@ pub fn render_method_typed(method: Method, val: &Value) -> Option<Document> {
         Method::AuditExport => serde_json::from_value::<AuditExportPage>(val.clone())
             .ok()
             .map(|p| render_audit_export(&p)),
+        Method::WorkspaceList => {
+            serde_json::from_value::<yunta_domain::workspaces::WorkspaceListResult>(val.clone())
+                .ok()
+                .map(|_| render_generic_value(method.name(), val))
+        }
+        Method::WorkspaceEnabled => serde_json::from_value::<bool>(val.clone())
+            .ok()
+            .map(|_| render_generic_value(method.name(), val)),
+        Method::WorkspaceSave => {
+            serde_json::from_value::<yunta_domain::workspaces::Workspace>(val.clone())
+                .ok()
+                .map(|_| render_generic_value(method.name(), val))
+        }
+        Method::WorkspaceRemove => {
+            serde_json::from_value::<yunta_protocol::methods::AckResult>(val.clone())
+                .ok()
+                .map(|_| render_generic_value(method.name(), val))
+        }
+        Method::WorkSubmit | Method::WorkRespond => {
+            serde_json::from_value::<yunta_domain::workspaces::WorkItem>(val.clone())
+                .ok()
+                .map(|_| render_generic_value(method.name(), val))
+        }
+        Method::WorkList => serde_json::from_value::<
+            yunta_protocol::views::Page<yunta_domain::workspaces::WorkItem>,
+        >(val.clone())
+        .ok()
+        .map(|_| render_generic_value(method.name(), val)),
         Method::WorkspacePreview => serde_json::from_value::<ResolvedWorkspaceNames>(val.clone())
             .ok()
             .map(|w| render_workspace_preview(&w)),

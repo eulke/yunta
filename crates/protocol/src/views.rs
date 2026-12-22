@@ -14,7 +14,7 @@ use yunta_domain::document::{
 use yunta_domain::event::{DecisionKind, RunOutcome, RunStatus, StopReason};
 use yunta_domain::id::{DecisionId, Digest, NodePath, OptionId, RunId, SessionId, Timestamp};
 
-pub use yunta_domain::event::Surface as RunViewSurface;
+pub use yunta_domain::event::{RunTarget as RunTargetView, Surface as RunViewSurface};
 
 /// Paged list response carrying an opaque continuation cursor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -28,6 +28,8 @@ pub struct Page<T> {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct RunView {
     pub id: RunId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<RunTargetView>,
     pub revision: u64,
     pub workflow: String,
     pub status: RunStatus,
@@ -1058,6 +1060,8 @@ impl WorkflowInputView {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PreflightReport {
     pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<RunTargetView>,
     pub workflow: String,
     pub base_sha: String,
     pub errors: Vec<String>,

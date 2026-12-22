@@ -1131,6 +1131,8 @@ async fn dispatch_github_event_inner(
                 fingerprint: WorkItemEnvelope::github_fingerprint(owner, repo, issue.number),
                 idempotency_key: format!("github:{external_id}:{delivery_suffix}"),
                 target: WorkItemTarget {
+                    workspace: None,
+                    work_item: None,
                     project_id: state.config.default_project_id.clone(),
                     workflow: state.config.default_workflow.clone(),
                     priority: WorkItemPriority::default(),
@@ -1225,6 +1227,8 @@ async fn dispatch_github_event_inner(
                     fingerprint: WorkItemEnvelope::github_fingerprint(owner, repo, issue.number),
                     idempotency_key: format!("github:{external_id}:{event_suffix}"),
                     target: WorkItemTarget {
+                        workspace: None,
+                        work_item: None,
                         project_id: state.config.default_project_id.clone(),
                         workflow: wf,
                         priority: WorkItemPriority::default(),
@@ -1370,6 +1374,7 @@ mod tests {
 
     fn make_github_run_view(id: &RunId, status: RunStatus, issue: u64) -> RunView {
         RunView {
+            target: None,
             id: id.clone(),
             revision: 1,
             workflow: "fix".into(),

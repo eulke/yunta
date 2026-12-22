@@ -71,6 +71,8 @@ pub(super) async fn handle_run(ctx: &CommandCtx<'_>, args: RunArgs) -> CliOutput
     let ask_always = matches!(args.ask, Some(AskArg::Always));
 
     let req = json!({
+        "workspace": args.workspace,
+        "project":args.project,
         "workflow": args.workflow,
         "request": args.request,
         "inputs": inputs,

@@ -417,6 +417,8 @@ async fn daemon_restart_parks_and_resumes_running_run() {
         eng_bg
             .start_run(
                 &RunRequest {
+                    workspace: None,
+                    work_item: None,
                     workflow: "hold-gate".into(),
                     request: Some("verify restart park-and-resume".into()),
                     inputs: Default::default(),
@@ -783,6 +785,8 @@ async fn stale_build_handoff_respects_exe_path_and_active_clients() {
         eng_bg
             .start_run(
                 &RunRequest {
+                    workspace: None,
+                    work_item: None,
                     workflow: "hold-gate".into(),
                     request: Some("block handoff while running".into()),
                     inputs: Default::default(),

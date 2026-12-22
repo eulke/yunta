@@ -68,6 +68,7 @@ fn argv(items: &[&str]) -> Vec<String> {
 
 fn sample_run_view(status: RunStatus) -> RunView {
     RunView {
+        target: None,
         id: RunId::example(),
         revision: 2,
         workflow: "yunta/fix".into(),
@@ -1921,6 +1922,7 @@ async fn preflight_exit_code_distinguishes_caller_input_or_override_errors_from_
     };
 
     let make_report = |issues: Vec<PreflightIssue>, errors: Vec<String>| PreflightReport {
+        target: None,
         ok: false,
         workflow: "yunta/fix".into(),
         base_sha: "abc1234".into(),

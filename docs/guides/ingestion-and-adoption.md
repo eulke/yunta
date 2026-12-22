@@ -8,6 +8,12 @@ A customer files a bug. A maintainer adds a label. A webhook retries the deliver
 
 [Walk through GitHub, Jira and Slack](bridges.md) to see the request and reply from the user's perspective.
 
+## Select a workspace for an incoming issue
+
+On a [managed server](workspace-and-knowledge.md), the server checks the GitHub or Jira actor against the project that the route selects. Map the external account to a subject or grant the provider identity, such as `github:442`, access to that project. If more than one workspace grants execution, supply `target.workspace` in the envelope. A retry returns the original run and work ID. A fresh run after the incident closes and its cooldown expires gets a separate work ID. Inspect both requests with `yunta work list`.
+
+A [Slack request](bridges.md) uses a signed team and channel binding. Its private reply can ask the sender to choose a project before confirming the run.
+
 ## Normalized ingestion and deduplication
 
 External bridges submit normalized `WorkItemEnvelope` payloads carrying:

@@ -1329,6 +1329,8 @@ nodes:
         .token;
 
     let start_req = RunRequest {
+        workspace: None,
+        work_item: None,
         workflow: "jira-parity".into(),
         request: Some("Jira canonical parity".into()),
         inputs: BTreeMap::new(),

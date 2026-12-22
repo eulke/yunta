@@ -1662,6 +1662,8 @@ async fn org_policy_network_ceiling_box_resume_stats_and_ingestion_contract() {
                     },
                     content_trust: ContentTrust::ExternalUntrusted,
                     target: WorkItemTarget {
+                        workspace: None,
+                        work_item: None,
                         project_id: "default".into(),
                         workflow: "gate-wf".into(),
                         priority: WorkItemPriority::Normal,

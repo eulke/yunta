@@ -670,6 +670,8 @@ nodes:
             .call(
                 "run.start",
                 &RunRequest {
+                    workspace: None,
+                    work_item: None,
                     workflow: "parity".into(),
                     request: Some("Ship parity".into()),
                     inputs: Default::default(),

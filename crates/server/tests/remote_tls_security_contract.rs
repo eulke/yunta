@@ -859,6 +859,7 @@ fn seed_live_run(disp: &Arc<Dispatcher>, nonce: u128) -> String {
             at: yunta_domain::id::Timestamp::from_millis(1_700_000_000_000),
             actor: yunta_domain::event::Actor::engine(),
             body: yunta_domain::event::EventBody::RunCreated {
+                target: None,
                 project: yunta_domain::id::ProjectId::example(),
                 workflow: yunta_domain::id::WorkflowName::parse("ship").unwrap(),
                 workflow_digest: yunta_domain::id::Digest::of_bytes(b"ship"),

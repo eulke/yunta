@@ -416,6 +416,13 @@ pub const fn cli_command_for_method(method: Method) -> Option<&'static str> {
         Method::PolicyStatus => Some("policy status"),
         Method::PolicySave => Some("policy save"),
         Method::AuditExport => Some("audit export"),
+        Method::WorkspaceList => Some("workspace list"),
+        Method::WorkspaceEnabled => Some("workspace enabled"),
+        Method::WorkspaceSave => Some("workspace save"),
+        Method::WorkspaceRemove => Some("workspace remove"),
+        Method::WorkList => Some("work list"),
+        Method::WorkSubmit => Some("work submit"),
+        Method::WorkRespond => Some("work respond"),
         Method::WorkspacePreview => Some("workspace preview"),
         Method::KnowledgeSources => Some("knowledge sources"),
         Method::KnowledgeResolve => Some("knowledge resolve"),
@@ -802,6 +809,7 @@ pub async fn execute_parsed(
             ctx.exec(Method::DocumentShape, json!({ "kind": document }))
                 .await
         }
+        Command::Work {action}=>platform::handle_work(&ctx,action).await,
         Command::Workspace { action } => platform::handle_workspace(&ctx, action).await,
         Command::Ingest { action } => platform::handle_ingest(&ctx, action).await,
         Command::Knowledge { action } => platform::handle_knowledge(&ctx, action).await,

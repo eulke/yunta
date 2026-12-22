@@ -628,12 +628,36 @@ pub struct CallInputDocument {
     pub origin_seq: Option<u64>,
 }
 
+/// The destination selected before launch, with observed paths supplied by replay.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RunTarget {
+    /// Registration key used for routing and authorization.
+    pub project_id: String,
+    /// Stable digest of the repository origin, independent of the registration key.
+    pub repository_id: ProjectId,
+    /// Display name only. Local repositories have no public remote name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_item: Option<String>,
+    /// Declared write patterns across reachable workflows, before protected-path checks.
+    pub writable_paths: Vec<String>,
+    /// Tasks or run-relative scopes select additional paths during execution.
+    pub dynamic_scope: bool,
+    /// Paths observed by tree audits, including edits that do not reach delivery.
+    pub changed_paths: Vec<String>,
+}
+
 /// Closed set of run event bodies stored in the append-only log.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum EventBody {
     RunCreated {
         project: ProjectId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<Box<RunTarget>>,
         workflow: WorkflowName,
         workflow_digest: Digest,
         config: Box<Config>,

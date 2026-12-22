@@ -19,6 +19,10 @@
 //! `run.delete`) remain available without touching local git branches when a run's repository
 //! directory has been removed.
 
+mod access;
+mod work;
+mod workspaces;
+
 use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::hash::{BuildHasher, Hasher};
@@ -1120,6 +1124,16 @@ impl Dispatcher {
         auth: &AuthContext,
         decision_id: &DecisionId,
     ) -> Result<(), ProtocolError> {
+        let catalog = self.catalog()?;
+        if catalog.restricted(auth) {
+            let store = self.engine.store_arc();
+            let id = yunta_store::traits::EventStore::decision_run_id(store.as_ref(), decision_id)
+                .map_err(store_err)?
+                .ok_or_else(workspaces::denied)?;
+            if !self.run_visible(&catalog, auth, &id) {
+                return Err(workspaces::denied());
+            }
+        }
         let Some(scoped) = auth.project.as_deref() else {
             return Ok(());
         };
@@ -1408,6 +1422,10 @@ impl Dispatcher {
     /// `metrics_enabled` opt-out, and `auth.project` tenant boundaries, returning an
     /// OpenMetrics exposition scoped strictly to `auth.project` when present.
     pub fn render_openmetrics_for_auth(&self, auth: &AuthContext) -> Result<String, ProtocolError> {
+        let managed = self
+            .catalog()?
+            .scope_request(self, auth, "metrics.export", &Value::Null)?;
+        let auth = managed.as_ref().unwrap_or(auth);
         let active_policy = self.policy.active_policy();
         if active_policy.as_ref().is_some_and(|p| !p.metrics_allowed) {
             return Err(ProtocolError::refused(
@@ -1852,10 +1870,14 @@ impl Dispatcher {
         let Some(obj) = params.as_object_mut() else {
             return Ok(());
         };
+        let catalog = self.catalog()?;
         let resolve_one = |raw: &str| -> Result<RunId, ProtocolError> {
             let run_ref = RunRef::parse(raw)
                 .map_err(|e| ProtocolError::invalid("invalid_run_ref", e.to_string()))?;
-            if let Some(scoped) = auth.project.as_deref() {
+            if catalog.restricted(auth) {
+                self.engine
+                    .resolve_run_ref_filtered(&run_ref, |id| self.run_visible(&catalog, auth, id))
+            } else if let Some(scoped) = auth.project.as_deref() {
                 self.engine.resolve_run_ref_filtered(&run_ref, |rid| {
                     self.run_belongs_to_project(rid, scoped)
                 })
@@ -1894,7 +1916,21 @@ impl Dispatcher {
         local_ctx: Option<&LocalProjectContext>,
         allow_local_project_root: bool,
     ) -> Result<Value, ProtocolError> {
+        match method {
+            "workspace.list" | "workspace.save" | "workspace.remove" | "workspace.enabled" => {
+                return self.workspace_method(method, params, auth)
+            }
+            "work.list" => return self.work_list(parse_params(params)?, auth),
+            "work.submit" => return self.work_submit(parse_params(params)?, auth),
+            "work.respond" => {
+                return Box::pin(self.work_respond(parse_params(params)?, auth, surface)).await
+            }
+            _ => {}
+        }
         self.resolve_run_ref_in_params(method, &mut params, auth)?;
+        let catalog = self.catalog()?;
+        let managed = catalog.scope_request(self, auth, method, &params)?;
+        let auth = managed.as_ref().unwrap_or(auth);
         let actor = Actor::person(auth.actor_id.clone(), surface);
 
         match method {
@@ -2049,7 +2085,17 @@ impl Dispatcher {
                 let items: Vec<String> = rows
                     .into_iter()
                     .filter(|(k, _)| auth.project.as_deref().is_none_or(|scoped| k == scoped))
-                    .map(|(k, v)| format!("{k}={v}"))
+                    .filter(|(k, _)| {
+                        !catalog.restricted(auth)
+                            || catalog.accessible(auth, k, yunta_domain::workspaces::Access::Read)
+                    })
+                    .map(|(k, v)| {
+                        if catalog.restricted(auth) {
+                            format!("{k}=")
+                        } else {
+                            format!("{k}={v}")
+                        }
+                    })
                     .collect();
                 to_val(Page {
                     items,
@@ -2090,6 +2136,9 @@ impl Dispatcher {
                         .store_arc()
                         .get_project(&name)
                         .map_err(store_err)?;
+                    if prev.as_deref() != Some(path.as_str()) {
+                        self.require_unbound_project(&name)?;
+                    }
                     self.engine
                         .store_arc()
                         .upsert_project(&name, &path)
@@ -2132,6 +2181,7 @@ impl Dispatcher {
                         .store_arc()
                         .get_project(&name)
                         .map_err(store_err)?;
+                    self.require_unbound_project(&name)?;
                     let rem = self
                         .engine
                         .store_arc()
@@ -2172,7 +2222,7 @@ impl Dispatcher {
                     .ok_or_else(|| ProtocolError::not_found("project", &name))?;
                 to_val(AckResult {
                     ok: true,
-                    detail: Some(found),
+                    detail: (!catalog.restricted(auth)).then_some(found),
                 })
             }
             "workflow.list" => {
@@ -2513,7 +2563,7 @@ impl Dispatcher {
                 }
             }
             "run.preflight" => {
-                let p: RunPreflightParams = parse_params(params)?;
+                let mut p: RunPreflightParams = parse_params(params)?;
                 let (project_id, target_engine) = self.resolve_project_override_engine(
                     auth,
                     local_ctx,
@@ -2521,6 +2571,8 @@ impl Dispatcher {
                     false,
                     "preflight run in project",
                 )?;
+                catalog.check_launch(auth, &project_id, &mut p.run)?;
+                p.run.project = Some(project_id.clone());
                 let mut report = target_engine.preflight_for_caller_with_mode(
                     &p.run,
                     p.mode,
@@ -2612,7 +2664,7 @@ impl Dispatcher {
                 to_val(report)
             }
             "run.start" => {
-                let p: RunRequest = parse_params(params)?;
+                let mut p: RunRequest = parse_params(params)?;
                 let (project_id, target_engine) = self.resolve_project_override_engine(
                     auth,
                     local_ctx,
@@ -2620,6 +2672,8 @@ impl Dispatcher {
                     true,
                     "start run in project",
                 )?;
+                catalog.check_launch(auth, &project_id, &mut p)?;
+                p.project = Some(project_id.clone());
                 // Validate configuration layers (fail-closed `config_invalid` / `project_not_initialized`,
                 // sanitized for remote callers) BEFORE policy checks.
                 let cfg_report =
@@ -2639,8 +2693,9 @@ impl Dispatcher {
                     auth.remote,
                     now_epoch_ms(),
                 )?;
+                let reserved = self.reserve_workspace_run(&catalog, &actor.id, &mut p)?;
                 let run = target_engine
-                    .start_run_for_project_scoped(&p, Some(&project_id), actor, !auth.remote)
+                    .start_admitted_run(&p, Some(&project_id), actor, !auth.remote, reserved)
                     .await?;
                 if auth.remote {
                     self.maybe_publish_verified_check(&run);
@@ -2662,6 +2717,7 @@ impl Dispatcher {
                     require_project_access(auth, exp, "list runs in project")?;
                 }
                 let mut runs = self.engine.list_runs()?;
+                runs.retain(|r| self.run_visible(&catalog, auth, &r.id));
                 let project_filter = explicit_proj.as_deref().or(auth.project.as_deref());
                 if let Some(scoped) = project_filter {
                     runs.retain(|r| self.run_belongs_to_project(&r.id, scoped));
@@ -2987,6 +3043,7 @@ impl Dispatcher {
                     vec![eng.get_run(&id)?]
                 } else {
                     let mut all_runs = self.engine.list_runs()?;
+                    all_runs.retain(|r| self.run_visible(&catalog, auth, &r.id));
                     let project_filter = explicit_proj.as_deref().or(auth.project.as_deref());
                     if let Some(scoped) = project_filter {
                         all_runs.retain(|r| self.run_belongs_to_project(&r.id, scoped));
@@ -3793,7 +3850,7 @@ impl Dispatcher {
             "provider.list" | "provider.status" => {
                 let (include_project, target_engine) =
                     self.resolve_optional_project_engine(auth, local_ctx)?;
-                let config = if include_project {
+                let config = if include_project && !catalog.restricted(auth) {
                     (*target_engine
                         .load_config_report_scoped(!auth.remote)
                         .effective)
@@ -4275,7 +4332,21 @@ impl Dispatcher {
             }
             "daemon.status" => {
                 let (live_runs, waiting_runs, active_clients, failed_deliveries) =
-                    if let Some(scoped) = auth.project.as_deref() {
+                    if catalog.restricted(auth) {
+                        let mut live = 0;
+                        let mut waiting = 0;
+                        for run in self.engine.list_runs()? {
+                            if !self.run_visible(&catalog, auth, &run.id) {
+                                continue;
+                            }
+                            match run.status {
+                                yunta_domain::event::RunStatus::Running => live += 1,
+                                yunta_domain::event::RunStatus::Waiting => waiting += 1,
+                                _ => {}
+                            }
+                        }
+                        (live, waiting, 0, 0)
+                    } else if let Some(scoped) = auth.project.as_deref() {
                         let summary = self
                             .engine
                             .store_arc()
@@ -4989,8 +5060,14 @@ impl Dispatcher {
                 to_val(target_engine.preview_workspace(&p)?)
             }
             "knowledge.sources" => {
-                let (_, target_engine) =
-                    self.resolve_request_project_engine(auth, local_ctx, false)?;
+                let p: yunta_protocol::methods::KnowledgeSourcesParams = parse_params(params)?;
+                let (_, target_engine) = self.resolve_project_override_engine(
+                    auth,
+                    local_ctx,
+                    p.project_id.as_deref(),
+                    false,
+                    "list project knowledge",
+                )?;
                 let mut sources = target_engine.knowledge().sources()?;
                 if let Ok(rag_sources) = target_engine.rag().sources() {
                     for rs in rag_sources {
@@ -5018,6 +5095,7 @@ impl Dispatcher {
                         proj_ok && group_ok
                     });
                 }
+                sources.retain(|s| catalog.source_visible(auth, &s.source_id));
                 to_val(KnowledgeSourcesResult { sources })
             }
             "knowledge.resolve" => {
@@ -5032,6 +5110,16 @@ impl Dispatcher {
                     require_project_access(auth, &exp, "resolve knowledge for project")?;
                 } else {
                     p.project_id = Some(proj_id);
+                }
+                if catalog.restricted(auth) {
+                    let registry = target_engine
+                        .knowledge()
+                        .scoped(|id| catalog.source_visible(auth, id))?;
+                    return to_val(registry.resolve_with_auth(
+                        &p,
+                        Some(target_engine.workspace().git()),
+                        || target_engine.remote_git_auth(),
+                    )?);
                 }
                 to_val(target_engine.resolve_knowledge(&p)?)
             }
@@ -5049,6 +5137,9 @@ impl Dispatcher {
                     p.project_id = Some(proj_id.clone());
                 }
                 if let Some(ref sid) = p.source_id {
+                    if !catalog.source_visible(auth, sid) {
+                        return Err(workspaces::denied());
+                    }
                     if target_engine.rag().has_source(sid) {
                         let node_path = yunta_domain::id::NodePath::parse("rpc")
                             .unwrap_or_else(|_| yunta_domain::id::NodePath::example());
@@ -5102,6 +5193,16 @@ impl Dispatcher {
                         return to_val(yunta_protocol::methods::KnowledgeSearchResult { hits });
                     }
                 }
+                if catalog.restricted(auth) {
+                    let registry = target_engine
+                        .knowledge()
+                        .scoped(|id| catalog.source_visible(auth, id))?;
+                    return to_val(registry.search_with_auth(
+                        &p,
+                        Some(target_engine.workspace().git()),
+                        || target_engine.remote_git_auth(),
+                    )?);
+                }
                 to_val(target_engine.search_knowledge(&p)?)
             }
             "knowledge.get" => {
@@ -5117,12 +5218,36 @@ impl Dispatcher {
                 } else {
                     p.project_id = Some(proj_id);
                 }
+                if !catalog.source_visible(auth, &p.source_id) {
+                    return Err(workspaces::denied());
+                }
+                if catalog.restricted(auth) {
+                    let registry = target_engine
+                        .knowledge()
+                        .scoped(|id| catalog.source_visible(auth, id))?;
+                    return to_val(registry.get_with_auth(
+                        &p,
+                        Some(target_engine.workspace().git()),
+                        || target_engine.remote_git_auth(),
+                    )?);
+                }
                 to_val(target_engine.get_knowledge(&p)?)
             }
             "knowledge.sync" => {
                 let p: KnowledgeSyncParams = parse_params(params)?;
-                let (_, target_engine) =
-                    self.resolve_request_project_engine(auth, local_ctx, false)?;
+                let (_, target_engine) = self.resolve_project_override_engine(
+                    auth,
+                    local_ctx,
+                    p.project_id.as_deref(),
+                    false,
+                    "sync project knowledge",
+                )?;
+                if p.source_id
+                    .as_deref()
+                    .is_some_and(|id| !catalog.source_visible(auth, id))
+                {
+                    return Err(workspaces::denied());
+                }
                 if let Some(scoped) = auth.project.as_deref() {
                     let Some(ref sid) = p.source_id else {
                         return Err(ProtocolError::new(
@@ -5394,6 +5519,16 @@ impl Dispatcher {
             }
             "initiative.define" => {
                 let p: InitiativeDefineParams = parse_params(params)?;
+                if catalog.revision > 0
+                    && self
+                        .engine
+                        .store_arc()
+                        .get_initiative(&p.spec.id)
+                        .map_err(store_err)?
+                        .is_some()
+                {
+                    return Err(workspaces::conflict());
+                }
                 require_initiative_spec_project_access(
                     auth,
                     &p.spec,
@@ -5415,8 +5550,10 @@ impl Dispatcher {
                 to_val(self.engine.initiative_check_scoped(&p.spec, !auth.remote))
             }
             "initiative.start" => {
-                let p: InitiativeIdParams = parse_params(params)?;
-                let view = self.start_initiative_authorized(&p.id, auth, actor).await?;
+                let p: yunta_protocol::methods::InitiativeStartParams = parse_params(params)?;
+                let view = self
+                    .start_initiative_authorized(&p.id, auth, actor, p.workspace.as_deref())
+                    .await?;
                 self.publish_initiative_change(&view.id, view.state);
                 to_val(view)
             }
@@ -5431,6 +5568,14 @@ impl Dispatcher {
             }
             "initiative.list" => {
                 let mut list = self.engine.initiative_list()?;
+                list.initiatives.retain(|v| {
+                    self.initiative_visible(
+                        &catalog,
+                        auth,
+                        &v.id,
+                        yunta_domain::workspaces::Access::Read,
+                    )
+                });
                 if let Some(scoped) = auth.project.as_deref() {
                     list.initiatives
                         .retain(|view| self.initiative_belongs_to_project(&view.id, scoped));
@@ -6338,6 +6483,16 @@ impl Dispatcher {
         let actor = Actor::person(&auth.actor_id, surface);
         let active_policy = self.policy.active_policy();
         let ingest_actor = self.resolve_ingestion_actor(auth, actor, &p.envelope)?;
+        let catalog = self.catalog()?;
+        if p.envelope.target.work_item.is_some()
+            || p.envelope.fingerprint.starts_with("workspace:")
+            || p.envelope.source == yunta_domain::ingestion::WorkItemSource::Workspace
+            || (p.envelope.source == yunta_domain::ingestion::WorkItemSource::Slack
+                && (catalog.revision > 0
+                    || auth.role != yunta_protocol::methods::Role::BridgeRelay))
+        {
+            return Err(workspaces::denied());
+        }
         let target_proj_trimmed = p.envelope.target.project_id.trim().to_string();
         p.envelope.target.project_id = target_proj_trimmed.clone();
         let scoped_project = auth.project.as_deref();
@@ -6364,7 +6519,9 @@ impl Dispatcher {
             && local_ctx.is_some()
             && (effective_target.is_empty() || effective_target == "default");
         let explicit_non_default = !effective_target.is_empty() && effective_target != "default";
-        let needs_routing_or_policy = active_policy.is_some()
+        let needs_routing_or_policy = catalog.revision > 0
+            || p.envelope.target.workspace.is_some()
+            || active_policy.is_some()
             || self.has_non_default_projects.load(Ordering::Acquire)
             || scoped_project.is_some()
             || explicit_non_default
@@ -6417,6 +6574,33 @@ impl Dispatcher {
                         ),
                     ));
                 }
+            }
+            let mut principal = auth.clone();
+            if auth.role == yunta_protocol::methods::Role::BridgeRelay && catalog.revision > 0 {
+                if !matches!(
+                    p.envelope.source,
+                    yunta_domain::ingestion::WorkItemSource::Github
+                        | yunta_domain::ingestion::WorkItemSource::Jira
+                ) || ingest_actor.relayed_by.is_none()
+                {
+                    return Err(workspaces::denied());
+                }
+                principal.actor_id = ingest_actor.id.clone();
+                principal.groups.clear();
+                p.envelope.content_trust = yunta_domain::ingestion::ContentTrust::ExternalUntrusted;
+            }
+            if let Some(id) = &p.envelope.target.workspace {
+                if !workspaces::permitted(
+                    catalog.get(id)?,
+                    &principal,
+                    &resolved_project,
+                    yunta_domain::workspaces::Access::Run,
+                ) {
+                    return Err(workspaces::denied());
+                }
+            } else if catalog.restricted(&principal) {
+                p.envelope.target.workspace =
+                    Some(catalog.single_workspace(&principal, &resolved_project)?);
             }
             let target_engine = self.engine_for_project(&resolved_project)?;
             let same_engine = target_engine.project_root() == root_engine.project_root();
@@ -6478,6 +6662,9 @@ impl Dispatcher {
                 )
                 .await?
         };
+        if let Some(id) = &res.run_id {
+            self.link_ingestion(&catalog, &p.envelope, id)?;
+        }
         if res.accepted {
             self.outbox.notify_deliveries();
         }
@@ -7063,6 +7250,8 @@ impl Dispatcher {
             return Err(finish_err(err));
         }
         let req = RunRequest {
+            workspace: None,
+            work_item: None,
             workflow: entry.workflow.clone(),
             request: Some(format!(
                 "scheduled firing of `{}` at {fire_at_ms}",
@@ -7554,6 +7743,7 @@ impl Dispatcher {
         id: &str,
         auth: &AuthContext,
         actor: Actor,
+        workspace: Option<&str>,
     ) -> Result<yunta_domain::initiative::InitiativeView, ProtocolError> {
         let (spec, _) = self
             .engine
@@ -7604,6 +7794,7 @@ impl Dispatcher {
             }
         }
 
+        self.admit_initiative(&spec, auth, workspace)?;
         let view = self.engine.initiative_start(id)?;
         self.spawn_running_initiative_stage_runs(&spec, view, actor, auth.remote)
             .await
@@ -8217,9 +8408,7 @@ impl Dispatcher {
         auth: &AuthContext,
         topic: &str,
     ) -> Result<(), ProtocolError> {
-        let Some(scoped) = auth.project.as_deref() else {
-            return Ok(());
-        };
+        let catalog = self.catalog()?;
         let raw_id = if let Some(rest) = topic
             .strip_prefix("run:")
             .and_then(|r| r.strip_suffix("/voice"))
@@ -8234,6 +8423,12 @@ impl Dispatcher {
                     "invalid_run_id",
                     format!("invalid run id `{id_str}` in subscription topic `{topic}`"),
                 ));
+            };
+            if !self.run_visible(&catalog, auth, &run_id) {
+                return Err(workspaces::denied());
+            }
+            let Some(scoped) = auth.project.as_deref() else {
+                return Ok(());
             };
             if !self.run_belongs_to_project(&run_id, scoped) {
                 return Err(ProtocolError::new(
@@ -8260,6 +8455,10 @@ impl Dispatcher {
     ) -> Option<RpcNotification> {
         if !notification_matches(subscribed, &notif) {
             return None;
+        }
+        let catalog = self.catalog().ok()?;
+        if catalog.restricted(auth) {
+            return self.filter_managed(&catalog, auth, notif);
         }
         let Some(scoped) = auth.project.as_deref() else {
             return Some(notif);
@@ -8411,7 +8610,9 @@ impl Dispatcher {
             let rendered_inputs = yunta_domain::initiative::render_stage_inputs(stage_spec, &view)
                 .map_err(|e| ProtocolError::invalid("initiative_inputs", e))?;
             let request_text = rendered_inputs.get("request").cloned();
-            let req = RunRequest {
+            let mut req = RunRequest {
+                workspace: None,
+                work_item: None,
                 workflow: stage_spec.workflow.clone(),
                 request: request_text,
                 inputs: rendered_inputs,
@@ -8423,12 +8624,15 @@ impl Dispatcher {
                 idempotency_key: Some(format!("initiative:{}:{}", spec.id, stage_spec.id)),
                 project: Some(stage_spec.project_id.clone()),
             };
+            let mut stage_actor = actor.clone();
+            let reserved = self.stage_admission(spec, &stage_id, &mut req, &mut stage_actor)?;
             let child_run = target_engine
-                .start_run_for_project_scoped(
+                .start_admitted_run(
                     &req,
                     Some(&stage_spec.project_id),
-                    actor.clone(),
-                    !remote,
+                    stage_actor,
+                    !remote && reserved.is_none(),
+                    reserved,
                 )
                 .await?;
             self.publish_run_change(&child_run);
@@ -8641,6 +8845,12 @@ pub(crate) fn build_initial_subscription_frames(
     sub: &SubscribeParams,
 ) -> Vec<RpcNotification> {
     let mut frames = Vec::new();
+    if dispatcher
+        .authorize_subscription_project_scope(auth, &sub.topic)
+        .is_err()
+    {
+        return frames;
+    }
     if let Some(raw_id) = sub
         .topic
         .strip_prefix("run:")

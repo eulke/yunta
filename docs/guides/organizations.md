@@ -4,6 +4,14 @@ A team wants every repository to use approved providers and protect the same che
 
 **Rollout order** · Define the limits → Sign the bundle → Verify the active policy → Check a representative workflow → Inspect the audit trail
 
+## Grant project access
+
+Create a [workspace](workspace-and-knowledge.md) to grant a person or an identity provider group access to a project. A person's strongest matching grant applies within that workspace. The token role and project scope still restrict each action. An unscoped administrator manages the catalog.
+
+A reader can inspect a project. A runner can also start work. An approver can also answer decisions and accept [requests from other teams](cluster-and-initiatives.md#request-work-from-another-team). Organization policy still governs providers, budget and approvals.
+
+Project history follows the registered project across workspaces. Share a project only with people who may see its runs. To share an operation without that visibility, publish it from the owning workspace. Workspace knowledge selection limits the sources a session can use. Each source still applies its own project and group rules.
+
 ## Policy ceilings and monotonic clamping
 
 An organization policy sits above project and person configuration layers and expresses ceilings only:

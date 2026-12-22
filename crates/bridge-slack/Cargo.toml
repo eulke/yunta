@@ -10,11 +10,13 @@ description = "Slack interactive decision card and slash-command bridge speaking
 [dependencies]
 axum.workspace = true
 backon.workspace = true
+clap.workspace = true
 jiff.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_urlencoded.workspace = true
+shlex.workspace = true
 slack-blocks.workspace = true
 surco-markdown.workspace = true
 tokio.workspace = true

@@ -31,6 +31,7 @@ fn main() -> ExitCode {
         at: Timestamp::example(),
         actor: Actor::engine(),
         body: EventBody::RunCreated {
+            target: None,
             project: ProjectId::example(),
             workflow: WorkflowName::example(),
             workflow_digest: Digest::example(),

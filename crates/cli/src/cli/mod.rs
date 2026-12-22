@@ -25,7 +25,7 @@ pub use self::ops::{
 pub use self::ops::{BridgeTarget, DaemonStartArgs};
 pub use self::platform::{
     AdoptionAction, DeploymentAction, IngestAction, InitiativeAction, KnowledgeAction,
-    LearningAction, MergeQueueAction, MetricsAction, WorkspaceAction,
+    LearningAction, MergeQueueAction, MetricsAction, WorkAction, WorkspaceAction,
 };
 pub use self::runs::{CheckArgs, DecideArgs, EventsAction, EventsArgs, RunArgs};
 
@@ -438,7 +438,13 @@ pub enum Command {
         document: Option<String>,
     },
 
-    /// Preview workspace branch and worktree naming.
+    /// Submit and track work across teams.
+    Work {
+        #[command(subcommand)]
+        action: WorkAction,
+    },
+
+    /// Manage workspaces and preview Git names.
     Workspace {
         #[command(subcommand)]
         action: WorkspaceAction,

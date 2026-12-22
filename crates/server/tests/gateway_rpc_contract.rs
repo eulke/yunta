@@ -222,6 +222,8 @@ nodes:
     let run = engine
         .start_run(
             &RunRequest {
+                workspace: None,
+                work_item: None,
                 workflow: "cmd-wf".into(),
                 request: None,
                 inputs: BTreeMap::new(),
@@ -283,6 +285,7 @@ nodes:
             at: Timestamp::from_millis(1_760_000_000_500),
             actor: yunta_domain::event::Actor::engine(),
             body: EventBody::RunCreated {
+                target: None,
                 project: yunta_domain::id::ProjectId::example(),
                 workflow: yunta_domain::id::WorkflowName::parse("agent-wf").unwrap(),
                 workflow_digest: yunta_domain::id::Digest::of_bytes(b"agent-wf"),
@@ -410,6 +413,7 @@ nodes:
     // `run.verify` redact dynamic and built-in gateway origins for remote callers while keeping
     // them visible locally.
     let receipt_obj = yunta_domain::document::Receipt {
+        target: None,
         pending_usage: Default::default(),
         run: sess_run_id.clone(),
         through: seq1.next().next(),
@@ -542,6 +546,8 @@ nodes:
             "run.preflight",
             json!(RunPreflightParams {
                 run: RunRequest {
+                    workspace: None,
+                    work_item: None,
                     workflow: "agent-wf".into(),
                     request: None,
                     inputs: BTreeMap::new(),
@@ -771,6 +777,8 @@ nodes:
             "run.preflight",
             json!(RunPreflightParams {
                 run: RunRequest {
+                    workspace: None,
+                    work_item: None,
                     workflow: "agent-wf".into(),
                     request: None,
                     inputs: BTreeMap::new(),
@@ -808,6 +816,8 @@ nodes:
         &local_admin,
         "run.start",
         json!(RunRequest {
+            workspace: None,
+            work_item: None,
             workflow: "agent-wf".into(),
             request: None,
             inputs: BTreeMap::new(),
@@ -831,6 +841,8 @@ nodes:
         &local_admin,
         "run.start",
         json!(RunRequest {
+            workspace: None,
+            work_item: None,
             workflow: "agent-wf".into(),
             request: None,
             inputs: BTreeMap::new(),
@@ -861,6 +873,8 @@ nodes:
         &local_admin,
         "run.start",
         json!(RunRequest {
+            workspace: None,
+            work_item: None,
             workflow: "agent-wf".into(),
             request: None,
             inputs: BTreeMap::new(),
@@ -885,6 +899,8 @@ nodes:
         &local_admin,
         "run.start",
         json!(RunRequest {
+            workspace: None,
+            work_item: None,
             workflow: "agent-wf".into(),
             request: None,
             inputs: BTreeMap::new(),

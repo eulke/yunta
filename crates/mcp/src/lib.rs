@@ -1720,6 +1720,7 @@ mod tests {
     #[test]
     fn decision_resolve_renders_run_view_markdown_not_json_fence() {
         let run = yunta_protocol::views::RunView {
+            target: None,
             id: yunta_domain::id::RunId::example(),
             revision: 3,
             workflow: "fragua".into(),

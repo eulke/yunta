@@ -2503,6 +2503,7 @@ mod tests {
                     at: Timestamp::from_millis(1_760_000_000_000),
                     actor: Actor::person("alice", Surface::Cli),
                     body: EventBody::RunCreated {
+                        target: None,
                         project: ProjectId::example(),
                         workflow: WorkflowName::parse("smoke").unwrap(),
                         workflow_digest: Digest::of_bytes(b"wf"),

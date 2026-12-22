@@ -6,7 +6,7 @@ use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 use surco_tokens::Tone;
 use yunta_protocol::views::RunView;
-use yunta_render::views::{node_status_tone, run_status_label, run_status_tone};
+use yunta_render::views::{node_status_tone, run_status_label, run_status_tone, run_target_label};
 
 use crate::geometry::{hard_wrap_tokens, pad_to_width, truncate_to_width};
 use crate::state::{RunDetailTab, TuiApp};
@@ -20,10 +20,11 @@ pub(crate) fn render_run_map(
     app: &mut TuiApp,
     theme: &TuiTheme,
 ) {
+    let has_target = app.active_run.as_ref().is_some_and(|r| r.target.is_some());
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(2),
+            Constraint::Length(if has_target { 3 } else { 2 }),
             Constraint::Min(5),
             Constraint::Length(1),
         ])
@@ -116,7 +117,11 @@ fn render_run_header(
     let w = usize::from(area.width);
     let rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Length(1)])
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(u16::from(run.target.is_some())),
+            Constraint::Length(1),
+        ])
         .split(area);
 
     let title_str = format!(
@@ -161,8 +166,16 @@ fn render_run_header(
             r0,
         );
     }
-    if let Some(&r1) = rows.get(1) {
-        frame.render_widget(Paragraph::new(tab_line).style(theme.canvas()), r1);
+    if let (Some(target), Some(&row)) = (&run.target, rows.get(1)) {
+        let label = run_target_label(target);
+        frame.render_widget(
+            Paragraph::new(truncate_to_width(&label, w, theme.ellipsis()))
+                .style(theme.tone(Tone::Accent)),
+            row,
+        );
+    }
+    if let Some(&row) = rows.get(2) {
+        frame.render_widget(Paragraph::new(tab_line).style(theme.canvas()), row);
     }
 }
 
@@ -432,6 +445,17 @@ fn render_receipt_tab(
     let inner_w = usize::from(area.width.saturating_sub(2)).max(1);
     let inner_h = usize::from(area.height.saturating_sub(2)).max(1);
     let mut lines: Vec<Line<'static>> = Vec::new();
+    if let Some(target) = &run.target {
+        lines.extend(super::target_lines(target, inner_w, theme));
+        if !target.changed_paths.is_empty() {
+            lines.push(Line::from(Span::styled("Audited changes", theme.primary())));
+            for path in &target.changed_paths {
+                for chunk in hard_wrap_tokens(path, inner_w) {
+                    lines.push(Line::from(Span::styled(chunk, theme.body())));
+                }
+            }
+        }
+    }
     match &app.active_receipt {
         Some((rid, receipt)) if rid == &run.id => {
             lines.push(Line::from(Span::styled(

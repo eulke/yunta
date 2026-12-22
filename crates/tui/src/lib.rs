@@ -85,6 +85,34 @@ mod tests {
     }
 
     #[test]
+    fn run_target_is_searchable_and_shows_scope_and_audited_paths_at_small_sizes() {
+        let mut app = seeded_app();
+        let target = yunta_protocol::views::RunTargetView {
+            project_id: "api".into(),
+            repository_id: yunta_domain::id::ProjectId::example(),
+            repository: Some("acme/api".into()),
+            workspace: Some("billing".into()),
+            work_item: Some("PAY-42".into()),
+            writable_paths: vec!["src/**".into()],
+            dynamic_scope: false,
+            changed_paths: vec!["src/invoice.rs".into()],
+        };
+        let run = app.runs.first_mut().unwrap();
+        run.target = Some(target);
+        app.active_run = Some(run.clone());
+        app.run_filter.set("PAY-42");
+        assert_eq!(app.visible_runs().len(), 1);
+        app.screen = ScreenId::RunMap;
+        app.run_detail_tab = RunDetailTab::Receipt;
+        for theme in [TuiTheme::plain_ascii(), TuiTheme::plain_unicode()] {
+            let text = assert_exact_grid_geometry(&mut app, 60, 24, &theme);
+            assert!(text.contains("billing / api (acme/api) [PAY-42]"), "{text}");
+            assert!(text.contains("Write scope: src/**"), "{text}");
+            assert!(text.contains("src/invoice.rs"), "{text}");
+        }
+    }
+
+    #[test]
     fn exact_unicode_width_geometry_holds_at_60x24_80x24_and_120x35_across_core_screens() {
         let sizes = [(60_u16, 24_u16), (80_u16, 24_u16), (120_u16, 35_u16)];
         let theme = TuiTheme::plain_unicode();
@@ -1607,6 +1635,7 @@ nodes:
             let pre_follow = app.apply_news(News::PreflightLoaded {
                 request_id: open_req_id,
                 report: PreflightReport {
+                    target: None,
                     ok: false,
                     workflow: "fragua".into(),
                     base_sha: "abc1234".into(),
@@ -1731,6 +1760,7 @@ nodes:
             let _ = app.apply_news(News::PreflightLoaded {
                 request_id: open_req_id,
                 report: PreflightReport {
+                    target: None,
                     ok: false,
                     workflow: "fragua".into(),
                     base_sha: "abc1234".into(),
@@ -1750,6 +1780,7 @@ nodes:
             let _ = app.apply_news(News::PreflightLoaded {
                 request_id: post_init_req_id,
                 report: PreflightReport {
+                    target: None,
                     ok: true,
                     workflow: "fragua".into(),
                     base_sha: "abc1234".into(),
@@ -1805,6 +1836,7 @@ nodes:
             let follow = app.apply_news(News::PreflightLoaded {
                 request_id: req_id,
                 report: PreflightReport {
+                    target: None,
                     ok: false,
                     workflow: "fragua".into(),
                     base_sha: "abc".into(),
@@ -1964,6 +1996,7 @@ nodes:
         let _ = admin_app.apply_news(News::PreflightLoaded {
             request_id: seq_redacted,
             report: PreflightReport {
+                target: None,
                 ok: false,
                 workflow: "fragua".into(),
                 base_sha: "abc".into(),
@@ -2018,6 +2051,7 @@ nodes:
         let _ = admin_app.apply_news(News::PreflightLoaded {
             request_id: seq_person,
             report: PreflightReport {
+                target: None,
                 ok: false,
                 workflow: "fragua".into(),
                 base_sha: "abc".into(),
@@ -2520,6 +2554,7 @@ nodes:
         let _ = app.apply_news(News::PreflightLoaded {
             request_id: seq,
             report: PreflightReport {
+                target: None,
                 ok: false,
                 workflow: "fragua".into(),
                 base_sha: String::new(),
@@ -2777,6 +2812,7 @@ nodes:
         let _ = app.apply_news(News::PreflightLoaded {
             request_id: seq_fix,
             report: PreflightReport {
+                target: None,
                 ok: true,
                 workflow: "yunta/fix".into(),
                 base_sha: "abc1234".into(),
@@ -2823,6 +2859,7 @@ nodes:
         let _ = app.apply_news(News::PreflightLoaded {
             request_id: app.start_form.preflight_seq,
             report: PreflightReport {
+                target: None,
                 ok: true,
                 workflow: "yunta/fix".into(),
                 base_sha: "abc1234".into(),
@@ -2869,6 +2906,7 @@ nodes:
         let _ = app.apply_news(News::PreflightLoaded {
             request_id: app.start_form.preflight_seq,
             report: PreflightReport {
+                target: None,
                 ok: true,
                 workflow: "yunta/merge-repair".into(),
                 base_sha: "abc1234".into(),
@@ -2961,6 +2999,7 @@ nodes:
         let _ = app.apply_news(News::PreflightLoaded {
             request_id: app.start_form.preflight_seq,
             report: PreflightReport {
+                target: None,
                 ok: true,
                 workflow: "yunta/fragua-guided".into(),
                 base_sha: "abc1234".into(),
@@ -3074,6 +3113,7 @@ nodes:
         let _ = alias_app.apply_news(News::PreflightLoaded {
             request_id: alias_app.start_form.preflight_seq,
             report: PreflightReport {
+                target: None,
                 ok: true,
                 workflow: "aliased".into(),
                 base_sha: "abc1234".into(),
@@ -3125,6 +3165,7 @@ nodes:
         let _ = alias_app.apply_news(News::PreflightLoaded {
             request_id: alias_app.start_form.preflight_seq,
             report: PreflightReport {
+                target: None,
                 ok: false,
                 workflow: "aliased".into(),
                 base_sha: "abc1234".into(),
@@ -3190,6 +3231,7 @@ nodes:
         let _ = gw_app.apply_news(News::PreflightLoaded {
             request_id: gw_app.start_form.preflight_seq,
             report: PreflightReport {
+                target: None,
                 ok: false,
                 workflow: "ship".into(),
                 base_sha: "abc1234".into(),

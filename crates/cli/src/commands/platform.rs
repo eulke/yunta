@@ -7,11 +7,43 @@ use yunta_protocol::methods::Method;
 use super::{CliOutput, CommandCtx};
 use crate::cli::{
     AdoptionAction, DeploymentAction, IngestAction, InitiativeAction, KnowledgeAction,
-    LearningAction, MergeQueueAction, WorkspaceAction,
+    LearningAction, MergeQueueAction, WorkAction, WorkspaceAction,
 };
+
+pub(super) async fn handle_work(ctx: &CommandCtx<'_>, action: WorkAction) -> CliOutput {
+    match action {
+        WorkAction::List{workspace}=>ctx.exec(Method::WorkList,json!({"workspace":workspace})).await,
+        WorkAction::Submit{workspace,workflow,project,request,operation,key}=>ctx.exec(Method::WorkSubmit,json!({"workspace":workspace,"project":project,"workflow":workflow.unwrap_or_default(),"request":request,"operation":operation,"idempotency_key":key})).await,
+        WorkAction::Respond{id,action,project}=>ctx.exec(Method::WorkRespond,json!({"id":id,"action":action,"project":project})).await,
+    }
+}
 
 pub(super) async fn handle_workspace(ctx: &CommandCtx<'_>, action: WorkspaceAction) -> CliOutput {
     match action {
+        WorkspaceAction::List => ctx.exec(Method::WorkspaceList, json!({})).await,
+        WorkspaceAction::Enabled => ctx.exec(Method::WorkspaceEnabled, json!({})).await,
+        WorkspaceAction::Remove { id, revision } => {
+            ctx.exec(
+                Method::WorkspaceRemove,
+                json!({"id":id,"revision":revision}),
+            )
+            .await
+        }
+        WorkspaceAction::Save { file } => {
+            let raw = match tokio::fs::read(&file).await {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    return CliOutput::err(format!("Cannot read {}. {e}\n", file.display()), 1)
+                }
+            };
+            let workspace =
+                match serde_json::from_slice::<yunta_domain::workspaces::Workspace>(&raw) {
+                    Ok(w) => w,
+                    Err(e) => return CliOutput::err(format!("Invalid workspace. {e}\n"), 2),
+                };
+            ctx.exec(Method::WorkspaceSave, json!({"workspace":workspace}))
+                .await
+        }
         WorkspaceAction::Preview {
             template,
             fallback,
@@ -91,7 +123,10 @@ pub(super) async fn handle_ingest(ctx: &CommandCtx<'_>, action: IngestAction) ->
 
 pub(super) async fn handle_knowledge(ctx: &CommandCtx<'_>, action: KnowledgeAction) -> CliOutput {
     match action {
-        KnowledgeAction::Sources => ctx.exec(Method::KnowledgeSources, json!({})).await,
+        KnowledgeAction::Sources { project } => {
+            ctx.exec(Method::KnowledgeSources, json!({"project_id":project}))
+                .await
+        }
         KnowledgeAction::Resolve { project, budget } => {
             ctx.exec(
                 Method::KnowledgeResolve,
@@ -135,9 +170,12 @@ pub(super) async fn handle_knowledge(ctx: &CommandCtx<'_>, action: KnowledgeActi
             )
             .await
         }
-        KnowledgeAction::Sync { source } => {
-            ctx.exec(Method::KnowledgeSync, json!({ "source_id": source }))
-                .await
+        KnowledgeAction::Sync { source, project } => {
+            ctx.exec(
+                Method::KnowledgeSync,
+                json!({ "source_id": source,"project_id":project }),
+            )
+            .await
         }
     }
 }
@@ -262,8 +300,12 @@ pub(super) async fn handle_initiative(ctx: &CommandCtx<'_>, action: InitiativeAc
             };
             ctx.exec(method, json!({ "spec": parsed })).await
         }
-        InitiativeAction::Start { id } => {
-            ctx.exec(Method::InitiativeStart, json!({ "id": id })).await
+        InitiativeAction::Start { id, workspace } => {
+            ctx.exec(
+                Method::InitiativeStart,
+                json!({ "id": id,"workspace":workspace }),
+            )
+            .await
         }
         InitiativeAction::Get { id } => ctx.exec(Method::InitiativeGet, json!({ "id": id })).await,
         InitiativeAction::Pause { id } => {

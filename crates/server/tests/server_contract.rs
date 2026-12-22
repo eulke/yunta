@@ -133,6 +133,7 @@ fn seed_waiting_turn(dispatcher: &Dispatcher, kind: yunta_domain::event::Decisio
     config.limits.weighted_tokens_per_session = 600;
     let mut bodies = vec![
         EventBody::RunCreated {
+            target: None,
             project: ProjectId::example(),
             workflow: WorkflowName::parse("quick").unwrap(),
             workflow_digest: Digest::of_bytes(SIMPLE_WORKFLOW.as_bytes()),
@@ -477,6 +478,8 @@ async fn transport_contract_matches_unix_socket_and_http() {
         .call(
             "run.start",
             &RunRequest {
+                workspace: None,
+                work_item: None,
                 workflow: "quick".into(),
                 request: Some("transport parity".into()),
                 inputs: BTreeMap::new(),
@@ -715,6 +718,8 @@ async fn webhooks_sign_hmac_retry_dead_letter_and_surface_in_healthz() {
         .call(
             "run.start",
             &RunRequest {
+                workspace: None,
+                work_item: None,
                 workflow: "quick".into(),
                 request: Some("webhook test".into()),
                 inputs: BTreeMap::new(),
@@ -1398,6 +1403,8 @@ async fn remote_viewer_cannot_probe_host_paths_or_person_config_and_gateway_v1_r
                     fingerprint: "probe:person:1".into(),
                     idempotency_key: "probe-person-idem-1".into(),
                     target: yunta_domain::ingestion::WorkItemTarget {
+                        workspace: None,
+                        work_item: None,
                         project_id: "default".into(),
                         workflow: "host-only-secret".into(),
                         priority: yunta_domain::ingestion::WorkItemPriority::Normal,
@@ -1605,6 +1612,7 @@ async fn remote_viewer_cannot_probe_host_paths_or_person_config_and_gateway_v1_r
             at: yunta_domain::id::Timestamp::from_millis(1_700_000_000_000),
             actor: yunta_domain::event::Actor::engine(),
             body: yunta_domain::event::EventBody::RunCreated {
+                target: None,
                 project: yunta_domain::id::ProjectId::example(),
                 workflow: yunta_domain::id::WorkflowName::parse("quick").unwrap(),
                 workflow_digest: yunta_domain::id::Digest::of_bytes(b"quick"),

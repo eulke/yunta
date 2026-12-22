@@ -449,6 +449,9 @@ fn append_preflight_lines(
     }
 
     if let Some(report) = &app.start_form.preflight {
+        if let Some(target) = &report.target {
+            lines.extend(super::target_lines(target, inner_w, theme));
+        }
         if report.ok {
             lines.push(Line::from(Span::styled(
                 truncate_to_width("Readiness: ready", inner_w, theme.ellipsis()),

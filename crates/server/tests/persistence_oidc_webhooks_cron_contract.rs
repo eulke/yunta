@@ -339,6 +339,8 @@ async fn sqlite_persistence_survives_daemon_restart_including_no_self_approval_a
             &alice_admin,
             "run.start",
             json!(RunRequest {
+                workspace: None,
+                work_item: None,
                 workflow: "gate-flow".into(),
                 request: Some("verify restart persistence".into()),
                 inputs: BTreeMap::new(),
@@ -632,6 +634,8 @@ nodes:
         &admin,
         "run.start",
         json!(RunRequest {
+            workspace: None,
+            work_item: None,
             workflow: "fast-flow".into(),
             request: None,
             inputs: BTreeMap::new(),
@@ -660,6 +664,8 @@ nodes:
         &admin,
         "run.start",
         json!(RunRequest {
+            workspace: None,
+            work_item: None,
             workflow: "open-net".into(),
             request: None,
             inputs: BTreeMap::new(),
@@ -681,6 +687,8 @@ nodes:
         &admin,
         "run.start",
         json!(RunRequest {
+            workspace: None,
+            work_item: None,
             workflow: "bad-host".into(),
             request: None,
             inputs: BTreeMap::new(),
@@ -707,6 +715,8 @@ nodes:
         &admin,
         "run.start",
         json!(RunRequest {
+            workspace: None,
+            work_item: None,
             workflow: "gate-flow".into(),
             request: None,
             inputs: BTreeMap::new(),
@@ -770,6 +780,8 @@ nodes:
         &admin,
         "run.start",
         json!(RunRequest {
+            workspace: None,
+            work_item: None,
             workflow: "fast-flow".into(),
             request: None,
             inputs: BTreeMap::new(),
@@ -804,6 +816,8 @@ async fn run_snapshots_blob_gc_and_backup_integrity_check() {
         &admin,
         "run.start",
         json!(RunRequest {
+            workspace: None,
+            work_item: None,
             workflow: "multi-step".into(),
             request: Some("snapshot test".into()),
             inputs: BTreeMap::new(),
@@ -1737,6 +1751,8 @@ runners:
         &admin,
         "run.start",
         json!(RunRequest {
+            workspace: None,
+            work_item: None,
             workflow: "fast-flow".into(),
             request: Some("gc root check".into()),
             inputs: BTreeMap::new(),
@@ -1758,6 +1774,8 @@ runners:
         &admin,
         "run.start",
         json!(RunRequest {
+            workspace: None,
+            work_item: None,
             workflow: "gate-flow".into(),
             request: Some("gated blob root check".into()),
             inputs: BTreeMap::new(),
@@ -2327,6 +2345,7 @@ async fn oidc_pkce_scheme_favicon_remote_cron_and_restart_resume_contract() {
             at: Timestamp::from_millis(now_ms()),
             actor: Actor::person("alice", Surface::Cli),
             body: EventBody::RunCreated {
+                target: None,
                 workflow: yunta_domain::id::WorkflowName::parse("fast-flow").unwrap(),
                 workflow_digest: wf_digest,
                 project: yunta_domain::id::ProjectId::example(),
@@ -2453,6 +2472,8 @@ limits:
         &admin,
         "run.start",
         json!(RunRequest {
+            workspace: None,
+            work_item: None,
             workflow: "trailing-dot".into(),
             request: None,
             inputs: BTreeMap::new(),
@@ -2488,6 +2509,8 @@ limits:
         &acme_auth,
         "run.start",
         json!(RunRequest {
+            workspace: None,
+            work_item: None,
             workflow: "gate-flow".into(),
             request: Some("acme scoped run".into()),
             inputs: BTreeMap::new(),
@@ -2543,6 +2566,8 @@ limits:
         &acme_auth,
         "run.start",
         json!(RunRequest {
+            workspace: None,
+            work_item: None,
             workflow: "fast-flow".into(),
             request: None,
             inputs: BTreeMap::new(),
@@ -2581,6 +2606,8 @@ limits:
         &admin,
         "run.start",
         json!(RunRequest {
+            workspace: None,
+            work_item: None,
             workflow: "fast-flow".into(),
             request: None,
             inputs: BTreeMap::new(),
@@ -2654,6 +2681,8 @@ async fn delegated_actor_rejects_non_bridge_roles_and_namespaces_replay_after_ma
         &approver_alice,
         "run.start",
         json!(RunRequest {
+            workspace: None,
+            work_item: None,
             workflow: "gate-flow".into(),
             request: None,
             inputs: BTreeMap::new(),

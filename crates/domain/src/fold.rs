@@ -12,7 +12,7 @@ use crate::config::Config;
 use crate::document::{FindingSeverity, TokenTotals};
 use crate::event::{
     CapKind, CriterionVerdict, DeadlineKind, DecisionKind, DecisionOption, Event, EventBody,
-    Failure, NoteKey, RunOutcome, RunStatus, StopReason,
+    Failure, NoteKey, RunOutcome, RunStatus, RunTarget, StopReason,
 };
 use crate::id::{
     DecisionId, Digest, EnvName, FindingId, GateId, LeaseId, NodePath, OptionId, OutputName,
@@ -110,6 +110,8 @@ pub struct ActiveCallFrame {
 pub struct RunState {
     pub run_id: Option<RunId>,
     pub project: Option<ProjectId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<Box<RunTarget>>,
     pub workflow: Option<WorkflowName>,
     pub workflow_digest: Option<Digest>,
     pub config: Config,
@@ -184,6 +186,7 @@ impl Default for RunState {
         Self {
             run_id: None,
             project: None,
+            target: None,
             workflow: None,
             workflow_digest: None,
             config: Config::default(),
@@ -230,6 +233,13 @@ impl Default for RunState {
 }
 
 impl RunState {
+    /// Replays the destination even when the project registration or its remote changes.
+    pub fn run_target(&self) -> Option<RunTarget> {
+        let mut target = self.target.as_deref()?.clone();
+        target.changed_paths = self.changed_paths.iter().cloned().collect();
+        Some(target)
+    }
+
     fn invalidate_delivery(&mut self) {
         self.delivery_judgments.clear();
         for frame in self.active_calls.values_mut() {
@@ -326,6 +336,7 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
     match &event.body {
         EventBody::RunCreated {
             project,
+            target,
             workflow,
             workflow_digest,
             config,
@@ -341,6 +352,7 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             ..
         } => {
             state.project = Some(project.clone());
+            state.target = target.clone();
             state.workflow = Some(workflow.clone());
             state.workflow_digest = Some(workflow_digest.clone());
             state.config = (**config).clone();

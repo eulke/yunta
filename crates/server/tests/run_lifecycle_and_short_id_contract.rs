@@ -288,6 +288,8 @@ async fn stop_and_close_terminate_live_sessions_preserve_vs_clean_worktree_and_r
     let admin_bg = admin.clone();
     let start_handle = tokio::spawn(async move {
         let req = RunRequest {
+            workspace: None,
+            work_item: None,
             workflow: "agent".into(),
             request: Some("Live session task".into()),
             inputs: BTreeMap::new(),
@@ -424,6 +426,8 @@ async fn run_delete_enforces_status_force_rbac_policy_audit_and_cascading_cleanu
         &admin,
         "run.start",
         json!(RunRequest {
+            workspace: None,
+            work_item: None,
             workflow: "gated".into(),
             request: Some("Wait for approval".into()),
             inputs: BTreeMap::new(),
@@ -444,6 +448,8 @@ async fn run_delete_enforces_status_force_rbac_policy_audit_and_cascading_cleanu
         &admin,
         "run.start",
         json!(RunRequest {
+            workspace: None,
+            work_item: None,
             workflow: "quick".into(),
             request: Some("Finish quickly".into()),
             inputs: BTreeMap::new(),
@@ -766,6 +772,8 @@ async fn run_prune_dry_run_matches_execute_and_respects_include_finished() {
     let admin = AuthContext::local_admin("local-admin".to_string());
 
     let start_wf = |wf: &str| RunRequest {
+        workspace: None,
+        work_item: None,
         workflow: wf.into(),
         request: Some(format!("run {wf}")),
         inputs: BTreeMap::new(),
@@ -875,6 +883,7 @@ async fn run_ref_suffix_resolves_uniquely_and_fails_closed_on_ambiguity() {
         at: Timestamp::from_millis(1_700_000_000_000),
         actor: Actor::person("local-admin", Surface::Cli),
         body: EventBody::RunCreated {
+            target: None,
             project: ProjectId::from_origin("test-proj"),
             workflow: WorkflowName::parse("quick").unwrap(),
             workflow_digest: wf_digest.clone(),
@@ -1006,6 +1015,8 @@ async fn close_on_live_session_and_stop_with_interrupted_turn_exit_cleanly() {
                 &admin_bg,
                 "run.start",
                 json!(RunRequest {
+                    workspace: None,
+                    work_item: None,
                     workflow: "agent".into(),
                     request: Some("Direct close live session".into()),
                     inputs: BTreeMap::new(),
@@ -1120,6 +1131,8 @@ async fn close_on_live_session_and_stop_with_interrupted_turn_exit_cleanly() {
                 &admin_bg,
                 "run.start",
                 json!(RunRequest {
+                    workspace: None,
+                    work_item: None,
                     workflow: "agent".into(),
                     request: Some("Interrupted turn stop test".into()),
                     inputs: BTreeMap::new(),
@@ -1208,6 +1221,8 @@ async fn multi_project_prune_and_shared_or_checked_out_branch_protection() {
     let secondary_engine = Arc::new(engine.for_project_root(secondary_repo.clone()).unwrap());
 
     let quick_req = RunRequest {
+        workspace: None,
+        work_item: None,
         workflow: "quick".into(),
         request: Some("finished run".into()),
         inputs: BTreeMap::new(),
@@ -1220,6 +1235,8 @@ async fn multi_project_prune_and_shared_or_checked_out_branch_protection() {
         project: None,
     };
     let gated_req = RunRequest {
+        workspace: None,
+        work_item: None,
         workflow: "gated".into(),
         request: Some("gated run".into()),
         inputs: BTreeMap::new(),
