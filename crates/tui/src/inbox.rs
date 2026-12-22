@@ -18,10 +18,12 @@ pub(crate) struct Selection {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Section {
     NeedsYou,
+    Recovery,
     ReadOnly,
     Receipt,
     Active,
     Stopped,
+    History,
 }
 
 #[derive(Clone, Copy)]
@@ -32,6 +34,11 @@ pub(crate) struct Row<'a> {
 }
 
 impl Row<'_> {
+    pub fn has_session(&self) -> bool {
+        self.run.status == RunStatus::Running
+            && self.run.sessions.iter().any(|s| s.active && !s.parked)
+    }
+
     pub fn key(&self) -> Selection {
         Selection {
             run: self.run.id.clone(),
@@ -78,39 +85,34 @@ impl TuiApp {
             .filter(|report| report.receipt_digest == run.receipt)
     }
 
-    pub(crate) fn inbox(&self) -> Inbox<'_> {
-        let mut rows = Vec::new();
-        let mut stopped = 0;
-        for run in &self.runs {
-            let start = rows.len();
-            for decision in run.decisions.iter().filter(|d| d.open) {
-                rows.push(Row {
-                    run,
-                    decision: Some(decision),
-                    section: if self.can(Method::DecisionResolve)
-                        && decision.can_resolve != Some(false)
-                    {
-                        Section::NeedsYou
-                    } else {
-                        Section::ReadOnly
-                    },
-                });
+    pub(crate) fn run_row<'a>(&self, run: &'a RunView) -> Row<'a> {
+        let decision = run.decisions.iter().filter(|d| d.open).min_by_key(|d| {
+            (
+                d.can_resolve == Some(false),
+                d.expires_at.is_none(),
+                d.expires_at,
+            )
+        });
+        self.case_row(run, decision)
+    }
+
+    fn case_row<'a>(&self, run: &'a RunView, decision: Option<&'a DecisionSummaryView>) -> Row<'a> {
+        let section = if let Some(d) = decision {
+            if self.can(Method::DecisionResolve) && d.can_resolve != Some(false) {
+                Section::NeedsYou
+            } else {
+                Section::ReadOnly
             }
-            if rows.len() != start {
-                continue;
-            }
-            let section = match run.status {
+        } else {
+            match run.status {
                 RunStatus::Waiting | RunStatus::Running => Section::Active,
-                RunStatus::Stopped => {
-                    stopped += 1;
+                RunStatus::Stopped
                     if matches!(run.stop_reason, Some(ref reason) if *reason != StopReason::Person)
-                        && self.can(Method::RunResume)
-                    {
-                        Section::NeedsYou
-                    } else {
-                        Section::Stopped
-                    }
+                        && self.can(Method::RunResume) =>
+                {
+                    Section::Recovery
                 }
+                RunStatus::Stopped => Section::Stopped,
                 RunStatus::Finished
                     if run.receipt.is_some()
                         && self.can(Method::RunVerify)
@@ -118,13 +120,31 @@ impl TuiApp {
                 {
                     Section::Receipt
                 }
-                RunStatus::Finished | RunStatus::Closed => continue,
-            };
-            rows.push(Row {
-                run,
-                decision: None,
-                section,
-            });
+                RunStatus::Finished | RunStatus::Closed => Section::History,
+            }
+        };
+        Row {
+            run,
+            decision,
+            section,
+        }
+    }
+
+    pub(crate) fn inbox(&self) -> Inbox<'_> {
+        let mut rows = Vec::new();
+        let mut stopped = 0;
+        for run in &self.runs {
+            let start = rows.len();
+            for decision in run.decisions.iter().filter(|d| d.open) {
+                rows.push(self.case_row(run, Some(decision)));
+            }
+            if rows.len() == start {
+                let row = self.case_row(run, None);
+                stopped += usize::from(run.status == RunStatus::Stopped);
+                if row.section != Section::History {
+                    rows.push(row);
+                }
+            }
         }
         rows.sort_by_key(|row| {
             let deadline = row.decision.and_then(|d| d.expires_at);
@@ -137,7 +157,7 @@ impl TuiApp {
         });
         let needs_you = rows
             .iter()
-            .take_while(|row| row.section == Section::NeedsYou)
+            .take_while(|row| matches!(row.section, Section::NeedsYou | Section::Recovery))
             .count();
         let query = self.run_filter.as_str().trim();
         if !query.is_empty() {

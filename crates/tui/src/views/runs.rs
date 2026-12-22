@@ -1,202 +1,761 @@
-//! `Inbox` and `Work` (`Runs`, `Queue`, `Initiatives`) Ratatui views.
+//! Inbox and Runs share a queue and a selection preview. Only the highlighted case
+//! gets a detailed inspection. The list stays in view while the preview moves
+//! below it on narrow terminals. Delivery and initiatives use the same shell.
 
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::{Constraint, Direction, Layout, Margin, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 use surco_tokens::Tone;
-use yunta_domain::event::RunStatus;
-use yunta_render::views::{run_status_label, run_status_tone};
+use yunta_domain::event::{DecisionKind, RunStatus};
+use yunta_protocol::methods::{Method, Role};
+use yunta_render::views::{
+    decision_kind_label, run_status_label, run_status_tone, stop_reason_label,
+};
 
-use crate::geometry::{hard_wrap_tokens, pad_to_width, truncate_to_width};
-use crate::state::{TuiApp, WorkTab};
+use crate::geometry::{display_width, hard_wrap_tokens, pad_to_width, truncate_to_width};
+use crate::inbox::{Row, Section};
+use crate::state::{ScreenId, TuiApp, WorkTab};
 use crate::theme::TuiTheme;
 use crate::views::{
     compact_target, render_canonical_dag_lines, render_cockpit_header, render_status_bar,
 };
 
-/// Minimum terminal columns for side-by-side Runs list and preview (`>= 80`).
+/// At 80 cells both a two-line case and a complete run identifier fit side by side.
 const SIDE_SPLIT_MIN_COLS: u16 = 80;
 
-/// List pane width at wide `>= 120` column terminals.
-const WIDE_LIST_COLS: u16 = 49;
-
-/// List pane width at medium `80..119` column terminals.
-const MEDIUM_LIST_COLS: u16 = 32;
-
-/// Upper list rows when stacked vertically at `60..79` columns.
-const STACKED_LIST_ROWS: u16 = 9;
-
-/// Renders the action-first `Inbox` overview screen.
-pub(crate) fn render_inbox(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, theme: &TuiTheme) {
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(2),
-            Constraint::Min(4),
-            Constraint::Length(1),
-        ])
-        .split(area);
-    let Some(&header_area) = chunks.first() else {
+pub(crate) fn render_inbox(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme: &TuiTheme) {
+    if app.practice_prompt {
+        render_practice(frame, area, app, theme);
         return;
-    };
-    let Some(&body_area) = chunks.get(1) else {
-        return;
-    };
-    let Some(&status_area) = chunks.get(2) else {
-        return;
-    };
-
-    render_cockpit_header(frame, header_area, app, theme);
-
-    use crate::inbox::Section;
+    }
     let inbox = app.inbox();
-    let inner_w = usize::from(body_area.width.saturating_sub(2)).max(1);
-    let inner_h = usize::from(body_area.height.saturating_sub(2)).max(1);
     let mut summary = if inbox.needs_you == 0 {
         "Nothing needs your action".to_string()
     } else {
         format!("Needs you: {}", inbox.needs_you)
     };
-    if inbox.stopped > 0 {
-        summary.push_str(&format!(" {} {} stopped", theme.sep(), inbox.stopped));
+    let running = app
+        .runs
+        .iter()
+        .filter(|r| r.status == RunStatus::Running)
+        .count();
+    for (count, label) in [(running, "running"), (inbox.stopped, "stopped")] {
+        if count > 0 {
+            summary.push_str(&format!(" {} {count} {label}", theme.sep()));
+        }
     }
-    if !app.connection.connected || app.connection.resyncing {
-        summary.push_str(" (stale)");
+    render_queue(
+        frame,
+        area,
+        app,
+        theme,
+        &summary,
+        &inbox.rows,
+        inbox.selected,
+    );
+}
+
+fn render_practice(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme: &TuiTheme) {
+    let [header, body, footer] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Fill(1),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+    queue_header(frame, header, app, "Practice", theme);
+    let body = body.inner(Margin {
+        horizontal: (area.width / 12).clamp(2, 12),
+        vertical: 2,
+    });
+    let mut lines = vec![
+        Line::styled("First run  /  Practice project", theme.primary()),
+        Line::default(),
+        Line::styled(
+            "1  Check README.md    2  Decide    3  Verify",
+            theme.tone(Tone::Accent),
+        ),
+        Line::default(),
+    ];
+    let action = if let Some(root) = &app.practice {
+        for text in [
+            "Create a separate Git repository and commit these files".to_string(),
+            format!("  {}",root.display()),
+            "  README.md".into(),
+            "  .yunta/config.yaml".into(),
+            "  .yunta/workflows/intro.yaml".into(),
+            String::new(),
+            "The workflow checks for a nonempty README and waits for your decision. Accept or check again, then verify the receipt.".into(),
+            "No AI provider required. The local daemon keeps the run history.".into(),
+        ] {
+            lines.extend(hard_wrap_tokens(&text,usize::from(body.width)).into_iter().map(|l|Line::styled(l,theme.body())));
+        }
+        if app.can_practice() {
+            key_line(&[("Enter", "Create and run"), ("Esc", "Cancel")], theme)
+        } else {
+            Line::styled(
+                "Check access and connection. Esc returns to Inbox.",
+                theme.tone(Tone::Warning),
+            )
+        }
+    } else {
+        Line::styled("Starting practice...  Esc returns to Inbox.", theme.muted())
+    };
+    frame.render_widget(Paragraph::new(lines), body);
+    frame.render_widget(Paragraph::new(action).style(theme.subtle()), footer);
+}
+
+fn render_runs(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme: &TuiTheme) {
+    let rows: Vec<_> = app
+        .visible_runs()
+        .into_iter()
+        .map(|run| app.run_row(run))
+        .collect();
+    let selected = rows
+        .iter()
+        .position(|row| Some(&row.run.id) == app.selected_run_id.as_ref())
+        .unwrap_or(0);
+    let scope = if app.show_all_runs { "All" } else { "Active" };
+    let summary = format!("{scope} {}/{}  a change scope", rows.len(), app.runs.len());
+    render_queue(frame, area, app, theme, &summary, &rows, selected);
+}
+
+fn queue_header(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, title: &str, theme: &TuiTheme) {
+    let w = usize::from(area.width);
+    let (state, tone) = if !app.connection.connected {
+        ("Offline", Tone::Danger)
+    } else if app.connection.resyncing {
+        ("Resyncing", Tone::Warning)
+    } else if app.is_in_maintenance() {
+        ("Maintenance", Tone::Warning)
+    } else {
+        ("Connected", Tone::Muted)
+    };
+    let role = match app.connected_role {
+        Some(Role::Admin) => " Admin",
+        Some(Role::Approver) => " Approver",
+        Some(Role::Runner) => " Runner",
+        Some(Role::Viewer) => " Viewer",
+        Some(Role::Worker) => " Worker",
+        Some(Role::BridgeRelay) => " Bridge relay",
+        Some(Role::Deployer) => " Deployer",
+        None => "",
+    };
+    let trailing = format!("{role}  {state}   ? Keys  ");
+    let name = format!("  yunta  / {title}");
+    let target_width = w
+        .saturating_sub(display_width(&name) + display_width(&trailing) + 2)
+        .min(display_width(&app.target_label));
+    let nav = Line::from(vec![
+        Span::styled(
+            pad_to_width(
+                &name,
+                w.saturating_sub(target_width + display_width(&trailing)),
+                theme.ellipsis(),
+            ),
+            theme.primary(),
+        ),
+        Span::styled(
+            truncate_to_width(&app.target_label, target_width, theme.ellipsis()),
+            theme.muted(),
+        ),
+        Span::styled(role, theme.muted()),
+        Span::styled(format!("  {state}"), theme.tone(tone)),
+        Span::styled("   ? Keys  ", theme.tone(Tone::Accent)),
+    ]);
+    frame.render_widget(Paragraph::new(nav).style(theme.subtle()), area);
+}
+
+fn key_line(hints: &[(&'static str, &'static str)], theme: &TuiTheme) -> Line<'static> {
+    Line::from(
+        hints
+            .iter()
+            .flat_map(|(key, label)| {
+                [
+                    Span::styled(*key, theme.tone(Tone::Accent)),
+                    Span::styled(format!(" {label}  "), theme.body()),
+                ]
+            })
+            .collect::<Vec<_>>(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_queue(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    app: &TuiApp,
+    theme: &TuiTheme,
+    summary: &str,
+    rows: &[Row<'_>],
+    selected: usize,
+) {
+    let inbox = app.screen == ScreenId::Inbox;
+    let title = if inbox { "Inbox" } else { "Runs" };
+    let [header, body, footer] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Fill(1),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+    queue_header(frame, header, app, title, theme);
+    let wide = area.width >= SIDE_SPLIT_MIN_COLS;
+    let body = body.inner(Margin {
+        horizontal: (area.width / 26).clamp(1, 8),
+        vertical: u16::from(area.height >= 28),
+    });
+    let w = usize::from(body.width);
+    let mut lines = Vec::new();
+    let filter = if app.filter_active {
+        "Esc undo"
+    } else if !app.run_filter.is_empty() {
+        "Esc clear"
+    } else {
+        "/ Filter"
+    };
+    let lead = format!("{title}  ");
+    lines.push(Line::from(vec![
+        Span::styled(lead.clone(), theme.primary()),
+        Span::styled(
+            pad_to_width(
+                summary,
+                w.saturating_sub(lead.len() + filter.len() + 1),
+                theme.ellipsis(),
+            ),
+            theme.muted(),
+        ),
+        Span::styled(format!(" {filter}"), theme.tone(Tone::Accent)),
+    ]));
+    if let Some(message) = app
+        .last_error
+        .as_ref()
+        .map(super::error_line)
+        .or_else(|| {
+            app.maintenance_reason()
+                .map(|reason| format!("{reason}  M migrations"))
+        })
+        .or_else(|| app.connection.stale_notice.clone())
+        .or_else(|| {
+            (!app.connection.connected || app.connection.resyncing)
+                .then(|| "Showing last update. Press r to refresh.".to_string())
+        })
+        .or_else(|| app.notice.clone())
+    {
+        lines.push(Line::from(Span::styled(
+            truncate_to_width(&message, w, theme.ellipsis()),
+            theme.tone(Tone::Warning),
+        )));
     }
-    let mut header_lines = vec![Line::from(Span::styled(
-        truncate_to_width(&summary, inner_w, theme.ellipsis()),
-        theme.primary(),
-    ))];
     if app.filter_active || !app.run_filter.is_empty() {
-        let filter = format!("/ {}", app.run_filter.as_str());
-        header_lines.push(Line::from(Span::styled(
-            truncate_to_width(&filter, inner_w, theme.ellipsis()),
+        let query = if app.filter_active {
+            let (before, after) = app.run_filter.split_at_cursor();
+            format!("/ {before}|{after}")
+        } else {
+            format!("/ {}", app.run_filter.as_str())
+        };
+        lines.push(Line::from(Span::styled(
+            truncate_to_width(&query, w, theme.ellipsis()),
             theme.tone(Tone::Accent),
         )));
     }
-    let mut body_lines = Vec::new();
-    let mut selected_body_row = None;
+
+    let [summary_area, rest] = Layout::vertical([
+        Constraint::Length(u16::try_from(lines.len()).unwrap_or(1)),
+        Constraint::Fill(1),
+    ])
+    .areas(body);
+    frame.render_widget(Paragraph::new(lines), summary_area);
+    let list_w = body.width / 2 - body.width / 25;
+    let width = if wide { list_w - 1 } else { body.width };
+    let (mut list, cursor) = queue_lines(rows, selected, width, !wide && rows.len() > 2, theme);
+    let filters = !app.run_filter.is_empty();
+    if list.is_empty() {
+        let empty = if filters {
+            "No matching runs. Esc clears the filter."
+        } else if app.runs.is_empty() && !app.can(Method::RunStart) {
+            "No runs yet. Press r to refresh."
+        } else if app.runs.is_empty() {
+            "No runs yet. Press s to choose a workflow."
+        } else if inbox {
+            "Inbox clear. Press 1 to browse runs."
+        } else {
+            "No active runs. Press a to show history."
+        };
+        list.extend(
+            hard_wrap_tokens(empty, usize::from(width))
+                .into_iter()
+                .map(|l| Line::styled(l, theme.body())),
+        );
+    }
+    let grid_h = if wide && inbox {
+        u16::try_from(list.len())
+            .unwrap_or(u16::MAX)
+            .saturating_add(4)
+            .max(15)
+    } else {
+        rest.height
+    };
+    let [grid, hint] = Layout::vertical([
+        Constraint::Length(grid_h.min(rest.height.saturating_sub(2))),
+        Constraint::Fill(1),
+    ])
+    .areas(rest);
+    let block = Block::default()
+        .borders(Borders::TOP | Borders::BOTTOM)
+        .border_set(theme.border_set())
+        .border_style(theme.border(false));
+    let inside = block.inner(grid);
+    frame.render_widget(block, grid);
+    let [list_area, preview_area] = if wide {
+        Layout::horizontal([Constraint::Length(list_w), Constraint::Fill(1)]).areas(inside)
+    } else {
+        Layout::vertical([
+            Constraint::Length(
+                (inside.height / 2)
+                    .min(8)
+                    .min(u16::try_from(list.len()).unwrap_or(u16::MAX)),
+            ),
+            Constraint::Fill(1),
+        ])
+        .areas(inside)
+    };
+    let offset = compute_cursor_window(list.len(), cursor, usize::from(list_area.height));
+    frame.render_widget(
+        Paragraph::new(list.into_iter().skip(offset).collect::<Vec<_>>()),
+        list_area,
+    );
+    let divider = Block::default()
+        .borders(if wide { Borders::LEFT } else { Borders::TOP })
+        .border_style(theme.border(false))
+        .border_set(theme.border_set());
+    let preview = divider.inner(preview_area).inner(Margin {
+        horizontal: if wide { 2 } else { 0 },
+        vertical: u16::from(wide && preview_area.height >= 12),
+    });
+    frame.render_widget(divider, preview_area);
+    if let Some(row) = rows.get(selected) {
+        render_inspector(frame, preview, app, *row, theme);
+    } else {
+        let guidance = if filters {
+            "Search by ID, workflow, step, status, project or work item."
+        } else if app.can(Method::RunStart) {
+            "Start a run
+Choose a workflow and check its readiness before launch.
+
+7 Providers    S Settings"
+        } else {
+            "Read only
+Ask a project operator to start a run."
+        };
+        frame.render_widget(
+            Paragraph::new(guidance)
+                .wrap(ratatui::widgets::Wrap { trim: true })
+                .style(theme.muted()),
+            preview,
+        );
+    }
+    let help = if app.practice.is_some() && app.can_practice() && inbox {
+        key_line(
+            &[
+                ("g", "Try a first run"),
+                ("", "Local practice without a provider"),
+            ],
+            theme,
+        )
+    } else if inbox {
+        key_line(
+            &[("r", "Refresh"), ("7", "Providers"), ("S", "Settings")],
+            theme,
+        )
+    } else {
+        key_line(
+            &[
+                ("Space", "Actions"),
+                ("2", "Delivery"),
+                ("6", "Initiatives"),
+            ],
+            theme,
+        )
+    };
+    frame.render_widget(Paragraph::new(help), hint);
+    let keys = if app.filter_active {
+        key_line(
+            &[("Enter", "Apply"), ("Esc", "Undo"), ("Ctrl+U", "Clear")],
+            theme,
+        )
+    } else if app.space_chord {
+        key_line(&[("Space", "Actions"), ("Esc", "Cancel")], theme)
+    } else {
+        let switch = if inbox { ("1", "Runs") } else { ("i", "Inbox") };
+        key_line(
+            &[
+                ("j/k", "Move"),
+                ("Enter", "Open"),
+                if app.can(Method::RunStart) {
+                    ("s", "Start")
+                } else {
+                    ("r", "Refresh")
+                },
+                switch,
+                (":", "Jump"),
+                ("q", "Quit"),
+            ],
+            theme,
+        )
+    };
+    frame.render_widget(Paragraph::new(keys).style(theme.subtle()), footer);
+}
+
+fn queue_lines(
+    rows: &[Row<'_>],
+    selected: usize,
+    width: u16,
+    compact: bool,
+    theme: &TuiTheme,
+) -> (Vec<Line<'static>>, Option<usize>) {
     let mut group = None;
-    for (i, row) in inbox.rows.iter().enumerate() {
+    let mut lines = Vec::new();
+    let mut cursor = None;
+    let w = usize::from(width);
+    for (i, row) in rows.iter().enumerate() {
         if group != Some(row.section) {
-            let (title, tone) = match row.section {
-                Section::NeedsYou => ("Review or recover", Tone::Warning),
-                Section::ReadOnly => ("Read only", Tone::Muted),
-                Section::Active => ("In progress", Tone::Info),
-                Section::Stopped => ("Paused or stopped", Tone::Muted),
-                Section::Receipt => ("Verify receipts", Tone::Info),
+            let name = match row.section {
+                Section::NeedsYou => "Needs a decision",
+                Section::Recovery => "Paused or stopped / needs you",
+                Section::ReadOnly => "Read only",
+                Section::Active => "In progress",
+                Section::Stopped => "Paused or stopped",
+                Section::Receipt => "Verify receipts",
+                Section::History => "History",
             };
-            body_lines.push(Line::from(Span::styled(title, theme.tone(tone))));
+            lines.push(Line::styled(name, theme.muted()));
             group = Some(row.section);
         }
-        let selected = inbox.selected == i;
-        if selected {
-            selected_body_row = Some(body_lines.len());
+        let active = i == selected;
+        if active {
+            cursor = Some(lines.len());
         }
-        let cursor = if selected { theme.cursor_glyph() } else { " " };
         let run = row.run;
-        let label = if let Some(d) = row.decision {
-            format!(
-                "{} {}",
-                yunta_render::views::decision_kind_label(d.kind),
-                d.node
-            )
+        let id = run
+            .target
+            .as_ref()
+            .and_then(|t| t.work_item.as_deref())
+            .unwrap_or_else(|| run.id.short_id());
+        let state = if row.section == Section::Receipt {
+            "verify"
         } else {
-            run_status_label(run.status).to_string()
+            run_status_label(run.status)
         };
-        let title = format!(
-            "{cursor} {}  {label}  {}  {}",
-            run.id.short_id(),
-            run.workflow,
-            run.target
-                .as_ref()
-                .map(compact_target)
-                .unwrap_or_else(|| run.project.clone().unwrap_or_default())
+        let mut heading = format!(
+            "{} {id}  {}",
+            if active { theme.cursor_glyph() } else { " " },
+            run.workflow
         );
-        body_lines.push(Line::from(Span::styled(
-            pad_to_width(&title, inner_w, theme.ellipsis()),
-            if selected {
-                theme.selected()
-            } else {
-                theme.body()
-            },
-        )));
-        let detail = if row.section == Section::Receipt {
-            "v verify the receipt for this run".into()
-        } else if let Some(failure) = run.failures.iter().rev().find(|failure| {
-            row.decision.is_none_or(|d| {
-                d.kind == yunta_domain::event::DecisionKind::Failure && d.node == failure.node
-            })
-        }) {
-            if let Some(at) = failure.retry_at.filter(|_| row.section == Section::Active) {
-                let delay = at.as_millis().saturating_sub(failure.at.as_millis()).max(0);
-                format!(
-                    "Attempt {} failed. Retry scheduled after {delay} ms.",
-                    failure.visit
-                )
-            } else {
-                crate::inbox::failure_summary(failure)
+        if compact && !active {
+            if let Some(d) = row.decision {
+                heading.push_str(&format!(" / {}", d.node));
             }
-        } else if let Some(d) = row.decision {
-            format!("{}  {}", d.id, run.request.as_deref().unwrap_or(""))
-        } else if let Some(reason) = run.stop_reason.as_ref() {
-            yunta_render::views::stop_reason_label(reason).to_string()
+        }
+        let description = if let Some(d) = row.decision {
+            format!(
+                "  {}  {}",
+                d.node,
+                run.request
+                    .as_deref()
+                    .unwrap_or_else(|| decision_kind_label(d.kind))
+            )
+        } else if let Some(request) = &run.request {
+            format!("  {request}")
+        } else if let Some(reason) = &run.stop_reason {
+            format!("  Stopped by {}", stop_reason_label(reason))
         } else {
-            run.request.clone().unwrap_or_default()
+            format!(
+                "  {}  rev {}",
+                run.project.as_deref().unwrap_or(run.id.short_id()),
+                run.revision
+            )
         };
-        if !detail.is_empty() {
-            body_lines.push(Line::from(Span::styled(
-                truncate_to_width(&format!("  {detail}"), inner_w, theme.ellipsis()),
-                theme.muted(),
-            )));
+        let style = if active {
+            theme.selected()
+        } else {
+            theme.body()
+        };
+        lines.push(Line::from(vec![
+            Span::styled(
+                pad_to_width(
+                    &heading,
+                    w.saturating_sub(state.len() + 2),
+                    theme.ellipsis(),
+                ),
+                style,
+            ),
+            Span::styled(
+                format!(" {state} "),
+                style.patch(theme.tone(run_status_tone(run.status))),
+            ),
+        ]));
+        if !compact || active {
+            lines.push(Line::styled(
+                pad_to_width(&description, w, theme.ellipsis()),
+                if active { style } else { theme.muted() },
+            ));
         }
     }
-    if inbox.rows.is_empty() {
-        let hint = if !app.run_filter.is_empty() {
-            "No matches. Press / to edit the filter or Ctrl+U in the filter to clear it."
-        } else if cfg!(unix) && app.target_label == "local" {
-            "Press s to choose a workflow or 1 to see all runs. For practice without an AI provider, quit with q and run yunta practice. For a team server, run yunta login --help."
+    (lines, cursor)
+}
+
+fn render_inspector(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    app: &TuiApp,
+    row: Row<'_>,
+    theme: &TuiTheme,
+) {
+    let run = row.run;
+    let w = usize::from(area.width);
+    let inbox = app.screen == ScreenId::Inbox;
+    let sep = theme.sep();
+    let target = run
+        .target
+        .as_ref()
+        .map(compact_target)
+        .or_else(|| run.project.clone())
+        .unwrap_or_else(|| app.target_label.clone());
+    let mut lines = Vec::new();
+    let mut add = |label: &str, text: String, tone| {
+        let field = if label.is_empty() {
+            String::new()
         } else {
-            "Press 1 to inspect runs or r to refresh."
+            format!("{label:<10}")
         };
-        for text in hard_wrap_tokens(hint, inner_w) {
-            body_lines.push(Line::from(Span::styled(text, theme.muted())));
-        }
-    }
-
-    let body_h = inner_h.saturating_sub(header_lines.len()).max(1);
-    let offset = compute_cursor_window(body_lines.len(), selected_body_row, body_h);
-    header_lines.extend(body_lines.into_iter().skip(offset).take(body_h));
-
-    let block = Block::default()
-        .title(" Inbox ")
-        .borders(Borders::ALL)
-        .border_set(theme.border_set())
-        .border_style(theme.border(true))
-        .style(theme.surface());
-    frame.render_widget(Paragraph::new(header_lines).block(block), body_area);
-
-    render_status_bar(
-        frame,
-        status_area,
-        if app.filter_active {
-            "FILTER"
-        } else {
-            "NORMAL"
-        },
-        "Inbox",
-        if app.filter_active {
-            "Enter apply  Esc undo  Ctrl+U clear"
-        } else {
-            "j/k move  / find  Enter open  ? help  q quit"
-        },
-        theme,
+        lines.push(Line::from(vec![
+            Span::styled(field.clone(), theme.muted()),
+            Span::styled(
+                truncate_to_width(&text, w.saturating_sub(field.len()), theme.ellipsis()),
+                theme.tone(tone),
+            ),
+        ]));
+    };
+    add(
+        "",
+        format!(
+            "{}  {} {sep} rev {}",
+            run.workflow,
+            run.id.short_id(),
+            run.revision
+        ),
+        Tone::Strong,
     );
+    if let Some(d) = row.decision {
+        add(
+            "",
+            format!(
+                "{target} / {} {sep} {}",
+                d.node,
+                decision_kind_label(d.kind)
+            ),
+            Tone::Muted,
+        );
+    } else {
+        add(
+            "",
+            format!("{target} {sep} {}", run_status_label(run.status)),
+            Tone::Muted,
+        );
+    }
+    if let Some(failure) = run.failures.iter().rev().find(|failure| {
+        row.decision
+            .is_none_or(|d| d.kind == DecisionKind::Failure && d.node == failure.node)
+    }) {
+        if let Some(at) = failure.retry_at.filter(|_| row.section == Section::Active) {
+            let delay = at.as_millis().saturating_sub(failure.at.as_millis()).max(0);
+            add(
+                "",
+                format!("Retry scheduled after {delay} ms"),
+                Tone::Warning,
+            );
+        }
+        add("", crate::inbox::failure_summary(failure), Tone::Danger);
+    }
+    if let Some(d) = row.decision {
+        let open = run.findings.iter().filter(|f| !f.settled).count();
+        let visit = run
+            .route
+            .nodes
+            .iter()
+            .find(|n| n.path == d.node)
+            .map(|n| format!("visit {} {sep} ", n.visits))
+            .unwrap_or_default();
+        add(
+            "Review",
+            format!("{visit}{} notes", d.note_count),
+            Tone::Default,
+        );
+        if let Some(finding) = run.findings.iter().find(|f| !f.settled) {
+            add(
+                "Findings",
+                format!("{open} open {sep} {}", finding.summary),
+                Tone::Warning,
+            );
+        }
+        if row.section == Section::ReadOnly {
+            add(
+                "Access",
+                "Read only. Ask an approver.".into(),
+                Tone::Warning,
+            );
+        }
+        if let Some(step) = run.route.nodes.iter().rev().find(|n| {
+            n.in_walk && matches!(n.status.as_str(), "done" | "finished") && n.path != d.node
+        }) {
+            add("Complete", step.path.to_string(), Tone::Success);
+        }
+        let decision = if w < 10 + d.id.as_str().len() {
+            super::plan_review::short_decision_id(&d.id)
+        } else {
+            d.id.as_str()
+        };
+        add("Decision", decision.to_string(), Tone::Muted);
+    } else if let Some(reason) = &run.stop_reason {
+        add("Stopped", stop_reason_label(reason).into(), Tone::Warning);
+        add("Base", run.base_sha.clone(), Tone::Muted);
+    } else if let Some(digest) = &run.receipt {
+        let verdict = match app.verification(run) {
+            Some(report) if report.ok => "Verified",
+            Some(_) => "Invalid",
+            None => "Receipt",
+        };
+        add(verdict, digest.to_string(), Tone::Default);
+    } else {
+        if let Some(session) = run.sessions.iter().find(|s| s.active) {
+            add(
+                "Session",
+                format!("{} / {}", session.node, session.runner),
+                Tone::Default,
+            );
+        }
+        let cap = if run.usage.cap > 0 {
+            format!(" / {}", run.usage.cap)
+        } else {
+            String::new()
+        };
+        add(
+            "Tokens",
+            format!("{}{cap} weighted", run.usage.weighted_tokens),
+            Tone::Default,
+        );
+    }
+    if let Some(original) = &run.corrects {
+        add("Corrects", original.to_string(), Tone::Muted);
+    }
+    if let Some(req) = &run.request {
+        for chunk in hard_wrap_tokens(req, w).into_iter().take(2) {
+            add("", chunk, Tone::Default);
+        }
+    }
+    if !inbox {
+        if let Some(target) = &run.target {
+            lines.extend(super::target_lines(target, w, theme));
+            if !target.changed_paths.is_empty() || !target.rejected_paths.is_empty() {
+                let state = if run.outcome == Some(yunta_domain::event::RunOutcome::Delivered) {
+                    "observed"
+                } else {
+                    "not delivered"
+                };
+                lines.push(Line::styled(
+                    format!(
+                        "Audited paths ({state}): {}, {} rejected",
+                        target.changed_paths.len(),
+                        target.rejected_paths.len()
+                    ),
+                    theme.muted(),
+                ));
+            }
+        }
+        let (done, required) = run.review_progress();
+        if required > 0 {
+            lines.push(Line::styled(
+                format!("Reviews {done}/{required}"),
+                theme.body(),
+            ));
+        }
+        // A clipped graph can hide the selected gate or half of an edge.
+        let room = usize::from(area.height).saturating_sub(lines.len() + 1);
+        let diagram = app
+            .run_graphs
+            .get(&run.id)
+            .or_else(|| app.workflow_graphs.get(&run.workflow))
+            .filter(|_| room > 0)
+            .map(|graph| render_canonical_dag_lines(graph, area.width, theme))
+            .filter(|diagram| diagram.len() <= room);
+        if let Some(diagram) = diagram {
+            lines.extend(diagram.into_iter().map(|l| Line::styled(l, theme.body())));
+        } else {
+            lines.extend(
+                run.route
+                    .nodes
+                    .iter()
+                    .filter(|n| n.in_walk)
+                    .take(room)
+                    .map(|n| {
+                        let waiting = n.status != "failed"
+                            && run.decisions.iter().any(|d| d.open && d.node == n.path);
+                        let state = if waiting {
+                            "waiting"
+                        } else {
+                            n.status.as_str()
+                        };
+                        let text = format!("{} {}  {state}", theme.node_glyph(state), n.path);
+                        Line::styled(truncate_to_width(&text, w, theme.ellipsis()), theme.body())
+                    }),
+            );
+        }
+    }
+    let mut actions = if inbox && row.decision.is_some() {
+        let action = if row.section == Section::ReadOnly {
+            "Inspect"
+        } else if row
+            .decision
+            .is_some_and(|d| d.kind == DecisionKind::Failure)
+        {
+            "Review failure"
+        } else {
+            "Review decision"
+        };
+        vec![("Enter", action), ("m", "Map")]
+    } else if inbox && row.section == Section::Receipt {
+        vec![("Enter", "Receipt"), ("v", "Verify")]
+    } else if inbox && row.has_session() {
+        vec![("Enter", "Session"), ("m", "Map")]
+    } else {
+        let mut actions = vec![("Enter", "Run map")];
+        if row.decision.is_some() {
+            actions.push(("d", "Review"));
+        } else if run.status == RunStatus::Stopped && app.can(Method::RunResume) {
+            actions.push(("u", "Resume"));
+        } else if run.status == RunStatus::Running && app.can(Method::RunStop) {
+            actions.push(("x", "Stop"));
+        }
+        actions
+    };
+    if !app.connection.connected || app.connection.resyncing || app.is_in_maintenance() {
+        actions.retain(|(k, _)| !matches!(*k, "x" | "u" | "v"));
+    }
+    let h = usize::from(area.height).saturating_sub(1);
+    lines.truncate(h);
+    if lines.len() < h {
+        lines.push(Line::default());
+    }
+    lines.push(key_line(&actions, theme));
+    frame.render_widget(Paragraph::new(lines), area);
 }
 
 /// Renders the `Work` cockpit (`Runs` / `Queue` / `Initiatives`).
 pub(crate) fn render_work(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme: &TuiTheme) {
+    if app.work_tab == WorkTab::Runs {
+        render_runs(frame, area, app, theme);
+        return;
+    }
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -218,27 +777,7 @@ pub(crate) fn render_work(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme
     render_cockpit_header(frame, header_area, app, theme);
 
     match app.work_tab {
-        WorkTab::Runs => {
-            render_runs_split(frame, body_area, app, theme);
-            let mode = if app.filter_active {
-                "FILTER"
-            } else {
-                "NORMAL"
-            };
-            let hints = if app.filter_active {
-                "Enter keep  Esc revert  Ctrl+U clear"
-            } else if app.space_chord {
-                "Space ...  Esc cancel"
-            } else if app
-                .selected_run()
-                .is_some_and(|r| r.status == RunStatus::Waiting)
-            {
-                "j/k move  / filter  a all  d decide  s start  Enter open  Space cmds  q quit"
-            } else {
-                "j/k move  / filter  a all  s start  Enter open  Space cmds  q quit"
-            };
-            render_status_bar(frame, status_area, mode, "Runs", hints, theme);
-        }
+        WorkTab::Runs => {}
         WorkTab::Queue => {
             render_merge_queue(frame, body_area, app, theme);
             render_status_bar(
@@ -262,310 +801,6 @@ pub(crate) fn render_work(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme
             );
         }
     }
-}
-
-fn render_runs_split(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme: &TuiTheme) {
-    let (list_area, preview_area) = if area.width >= SIDE_SPLIT_MIN_COLS {
-        let list_w = if area.width >= 120 {
-            WIDE_LIST_COLS
-        } else {
-            MEDIUM_LIST_COLS
-        }
-        .min(area.width.saturating_sub(24));
-        let cols = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Length(list_w), Constraint::Min(20)])
-            .split(area);
-        let Some(&l) = cols.first() else {
-            return;
-        };
-        let Some(&p) = cols.get(1) else {
-            return;
-        };
-        (l, p)
-    } else {
-        let rows = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Length(STACKED_LIST_ROWS), Constraint::Min(6)])
-            .split(area);
-        let Some(&l) = rows.first() else {
-            return;
-        };
-        let Some(&p) = rows.get(1) else {
-            return;
-        };
-        (l, p)
-    };
-
-    render_runs_list_pane(frame, list_area, app, theme);
-    render_run_preview_pane(frame, preview_area, app, theme);
-}
-
-fn render_runs_list_pane(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme: &TuiTheme) {
-    let visible = app.visible_runs();
-    let inner_w = usize::from(area.width.saturating_sub(2)).max(1);
-    let scope_label = if app.show_all_runs { "All" } else { "Active" };
-    let filter_display = if app.filter_active {
-        let (before, after) = app.run_filter.split_at_cursor();
-        format!("/ {before}|{after}")
-    } else if !app.run_filter.is_empty() {
-        format!("/ {}", app.run_filter.as_str())
-    } else {
-        String::new()
-    };
-
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    let header = format!(
-        "{scope_label} {}/{}  {filter_display}",
-        visible.len(),
-        app.runs.len()
-    );
-    lines.push(Line::from(Span::styled(
-        truncate_to_width(&header, inner_w, theme.ellipsis()),
-        theme.muted(),
-    )));
-
-    let block = Block::default()
-        .title(" Runs ")
-        .borders(Borders::ALL)
-        .border_set(theme.border_set())
-        .border_style(theme.border(!app.filter_active))
-        .style(theme.surface());
-    let inner_h = usize::from(block.inner(area).height).max(1);
-
-    let mut body_lines: Vec<Line<'static>> = Vec::new();
-    let mut selected_row_idx: Option<usize> = None;
-
-    if visible.is_empty() {
-        body_lines.push(Line::default());
-        let empty_msg = if app.runs.is_empty() {
-            "No runs yet. Press s to start a run."
-        } else if !app.run_filter.is_empty() {
-            "No runs match filter. Press / to edit or Ctrl+U in filter."
-        } else {
-            "No active runs. Press a to show finished and closed runs."
-        };
-        for l in hard_wrap_tokens(empty_msg, inner_w) {
-            body_lines.push(Line::from(Span::styled(l, theme.muted())));
-        }
-    } else {
-        let selected_id = app.selected_run().map(|r| &r.id);
-        let mut last_group: Option<&'static str> = None;
-        let can_resolve = app.can(yunta_protocol::methods::Method::DecisionResolve);
-        for run in visible {
-            let group = match run.status {
-                RunStatus::Waiting
-                    if !can_resolve || yunta_render::views::decisions_read_only(run) =>
-                {
-                    "Read only"
-                }
-                RunStatus::Waiting => "Needs you",
-                RunStatus::Running => "Running",
-                RunStatus::Stopped => "Stopped",
-                RunStatus::Finished | RunStatus::Closed => "Finished / closed",
-            };
-            if last_group != Some(group) {
-                body_lines.push(Line::from(Span::styled(
-                    truncate_to_width(group, inner_w, theme.ellipsis()),
-                    theme.tone(run_status_tone(run.status)),
-                )));
-                last_group = Some(group);
-            }
-            let is_selected = selected_id == Some(&run.id);
-            if is_selected {
-                selected_row_idx = Some(body_lines.len());
-            }
-            let cursor = if is_selected {
-                theme.cursor_glyph()
-            } else {
-                " "
-            };
-            let row_text = if let Some(target) = &run.target {
-                let dest = compact_target(target);
-                format!("{cursor} {}  {}  {dest}", run.id.short_id(), run.workflow)
-            } else if inner_w >= 40 {
-                format!(
-                    "{cursor} {}  {:13}  rev {}",
-                    run.id.short_id(),
-                    truncate_to_width(&run.workflow, 13, theme.ellipsis()),
-                    run.revision
-                )
-            } else {
-                format!("{cursor} {}  {}", run.id.short_id(), run.workflow)
-            };
-            let style = if is_selected {
-                theme.selected()
-            } else {
-                theme.body()
-            };
-            body_lines.push(Line::from(Span::styled(
-                pad_to_width(&row_text, inner_w, theme.ellipsis()),
-                style,
-            )));
-        }
-    }
-
-    // Pin the scope/filter header on row 0 and window body_lines around the selected run.
-    let body_h = inner_h.saturating_sub(1);
-    let offset = compute_cursor_window(body_lines.len(), selected_row_idx, body_h);
-    lines.extend(body_lines.into_iter().skip(offset).take(body_h));
-    frame.render_widget(Paragraph::new(lines).block(block), area);
-}
-
-fn render_run_preview_pane(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme: &TuiTheme) {
-    let inner_w = usize::from(area.width.saturating_sub(2)).max(1);
-    let Some(run) = app.selected_run() else {
-        let block = Block::default()
-            .title(" Preview ")
-            .borders(Borders::ALL)
-            .border_set(theme.border_set())
-            .border_style(theme.border(false))
-            .style(theme.surface());
-        frame.render_widget(
-            Paragraph::new("Select a run to inspect live status and workflow topology.")
-                .style(theme.muted())
-                .block(block),
-            area,
-        );
-        return;
-    };
-
-    let title = format!(" Preview {} {} ", theme.sep(), run.id.short_id());
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    let head = format!(
-        "{} {} {} {} rev {}",
-        run.workflow,
-        theme.sep(),
-        run_status_label(run.status),
-        theme.sep(),
-        run.revision
-    );
-    lines.push(Line::from(Span::styled(
-        truncate_to_width(&head, inner_w, theme.ellipsis()),
-        theme.primary(),
-    )));
-
-    if let Some(target) = &run.target {
-        lines.extend(super::target_lines(target, inner_w, theme));
-        if !target.changed_paths.is_empty() || !target.rejected_paths.is_empty() {
-            let delivered = run.outcome == Some(yunta_domain::event::RunOutcome::Delivered);
-            let mut summary = format!(
-                "Audited paths ({}): {}",
-                if delivered {
-                    "observed"
-                } else {
-                    "not delivered"
-                },
-                target.changed_paths.len()
-            );
-            if !target.rejected_paths.is_empty() {
-                summary.push_str(&format!(", {} rejected", target.rejected_paths.len()));
-            }
-            for wrapped in hard_wrap_tokens(&summary, inner_w) {
-                lines.push(Line::from(Span::styled(
-                    wrapped,
-                    if target.rejected_paths.is_empty() {
-                        theme.muted()
-                    } else {
-                        theme.tone(Tone::Warning)
-                    },
-                )));
-            }
-        }
-    }
-    if let Some(req) = &run.request {
-        for wrapped in hard_wrap_tokens(req, inner_w) {
-            lines.push(Line::from(Span::styled(wrapped, theme.body())));
-        }
-    }
-    lines.push(Line::default());
-
-    let (done, required) = run.review_progress();
-    if required > 0 {
-        lines.push(Line::from(Span::styled(
-            format!("Reviews {done}/{required}"),
-            theme.body(),
-        )));
-    }
-    if let Some(graph) = app
-        .run_graphs
-        .get(&run.id)
-        .or_else(|| app.workflow_graphs.get(&run.workflow))
-    {
-        let dag_lines = render_canonical_dag_lines(graph, area.width.saturating_sub(2), theme);
-        for l in dag_lines {
-            lines.push(Line::from(Span::styled(l, theme.body())));
-        }
-        lines.push(Line::default());
-    } else if !run.route.nodes.is_empty() {
-        let strip: String = run
-            .route
-            .nodes
-            .iter()
-            .map(|n| format!("{} {}", theme.node_glyph(&n.status), n.path.as_str()))
-            .collect::<Vec<_>>()
-            .join(" -> ");
-        for wrapped in hard_wrap_tokens(&strip, inner_w) {
-            lines.push(Line::from(Span::styled(wrapped, theme.body())));
-        }
-        lines.push(Line::default());
-    }
-
-    let open_dec = run.decisions.iter().find(|d| d.open);
-    if let Some(dec) = open_dec {
-        let dec_line = format!(
-            "Decision {} {} {} notes",
-            dec.id.as_str(),
-            theme.sep(),
-            dec.note_count
-        );
-        lines.push(Line::from(Span::styled(
-            truncate_to_width(&dec_line, inner_w, theme.ellipsis()),
-            theme.tone(Tone::Warning),
-        )));
-        lines.push(Line::from(Span::styled(
-            truncate_to_width(
-                "Press d to open the Plan Review Desk.",
-                inner_w,
-                theme.ellipsis(),
-            ),
-            theme.muted(),
-        )));
-    } else if let Some(reason) = &run.stop_reason {
-        let stop_line = format!(
-            "Stopped ({}). Press u to resume or c to close.",
-            yunta_render::views::stop_reason_label(reason)
-        );
-        lines.push(Line::from(Span::styled(
-            truncate_to_width(&stop_line, inner_w, theme.ellipsis()),
-            theme.tone(Tone::Warning),
-        )));
-    } else {
-        let tok_line = format!(
-            "Tokens {} weighted, {} live, {} reserved, {} available",
-            run.usage.weighted_tokens,
-            run.pending_tokens().0,
-            run.pending_tokens().1,
-            run.available_tokens()
-                .map_or_else(|| "unlimited".into(), |n| n.to_string())
-        );
-        lines.push(Line::from(Span::styled(
-            truncate_to_width(&tok_line, inner_w, theme.ellipsis()),
-            theme.muted(),
-        )));
-    }
-
-    let block = Block::default()
-        .title(truncate_to_width(
-            &title,
-            usize::from(area.width.saturating_sub(2)),
-            theme.ellipsis(),
-        ))
-        .borders(Borders::ALL)
-        .border_set(theme.border_set())
-        .border_style(theme.border(false))
-        .style(theme.surface());
-    frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
 fn render_merge_queue(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme: &TuiTheme) {

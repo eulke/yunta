@@ -134,6 +134,121 @@ mod tests {
         );
     }
 
+    /// Selecting a file follows its actual line, including when an earlier file fills the pane.
+    /// Reached by: `crates/tui/src/state.rs`, `crates/tui/src/views/plan_review.rs`, `crates/tui/src/plan_review_state.rs`
+    #[test]
+    fn review_files_proof_and_confirmation_keep_the_queue_context() {
+        let mut app = seeded_app();
+        app.screen = ScreenId::Inbox;
+        let mut review = app.plan_review.take().unwrap();
+        let task = &mut review.decision.plan.as_mut().unwrap().tasks[0];
+        let mut second = task.changes[0].clone();
+        task.changes[0].code = Some("line of code\n".repeat(70));
+        second.at = "src/other.rs".into();
+        second.code = Some("fn selected_file() {}".into());
+        task.changes = vec![task.changes[0].clone(), second];
+        let key = |c| KeyEvent::plain(KeyCode::Char(c));
+        let esc = KeyEvent::plain(KeyCode::Esc);
+        let enter = KeyEvent::plain(KeyCode::Enter);
+        app.handle_key(key('/'), false);
+        app.handle_paste("fragua");
+        app.handle_key(enter, false);
+        app.handle_key(enter, false);
+        app.apply_news(News::DecisionLoaded {
+            decision: review.decision,
+            revision: Some(4),
+        });
+        assert_eq!(app.screen, ScreenId::PlanReview);
+        for c in ['w', 'w'] {
+            app.handle_key(key(c), false);
+        }
+        for (width, height) in [(60, 24), (120, 35)] {
+            let text =
+                assert_exact_grid_geometry(&mut app, width, height, &TuiTheme::plain_unicode());
+            assert!(
+                text.contains("fn selected_file") && text.contains("Line 1  src/other.rs"),
+                "{text}"
+            );
+        }
+        let old_cursor = app.plan_review.as_ref().unwrap().target_cursor;
+        app.handle_key(key('p'), false);
+        app.handle_key(key('w'), false);
+        let pr = app.plan_review.as_ref().unwrap();
+        assert!(
+            pr.show_proof
+                && matches!(
+                    pr.note_targets()[pr.target_cursor].part,
+                    Part::ProofFile { .. }
+                )
+        );
+        app.handle_key(key('p'), false);
+        assert_eq!(app.plan_review.as_ref().unwrap().target_cursor, old_cursor);
+        let action = app.handle_key(key('a'), false);
+        assert!(action.effects.is_empty());
+        assert!(app.plan_review.as_ref().unwrap().confirm.is_some());
+        app.handle_key(esc, false);
+        app.handle_key(esc, false);
+        assert_eq!(app.screen, ScreenId::Inbox);
+        assert_eq!(app.run_filter.as_str(), "fragua");
+        assert_eq!(app.inbox().rows.len(), 1);
+    }
+
+    /// A practice preview has no effects until a focused local operator confirms.
+    /// Reached by: `crates/tui/src/runtime.rs`, `crates/tui/src/state.rs`, `crates/cli/src/lib.rs`
+    #[test]
+    fn local_first_run_rechecks_focus_role_connection_and_repeat() {
+        use yunta_protocol::methods::Role;
+        let mut app = seeded_app();
+        app.screen = ScreenId::Inbox;
+        app.practice = Some("/tmp/preview".into());
+        let g = KeyEvent::plain(KeyCode::Char('g'));
+        let enter = KeyEvent::plain(KeyCode::Enter);
+        assert!(app.handle_key(g, false).foreground.is_none());
+        assert!(app.practice_prompt);
+        let text = assert_exact_grid_geometry(&mut app, 60, 24, &TuiTheme::plain_unicode());
+        assert!(text.contains("/tmp/preview") && text.contains("Create and run"));
+        assert!(app.handle_key(enter, true).foreground.is_none());
+        app.terminal_focused = false;
+        assert!(app.handle_key(enter, false).foreground.is_none());
+        app.terminal_focused = true;
+        app.connected_role = Some(Role::Viewer);
+        assert!(app.handle_key(enter, false).foreground.is_none());
+        app.connected_role = Some(Role::Admin);
+        app.connection.resyncing = true;
+        assert!(app.handle_key(enter, false).foreground.is_none());
+        app.connection.resyncing = false;
+        assert!(matches!(
+            app.handle_key(enter, false).foreground,
+            Some(state::Foreground::StartPractice)
+        ));
+        app.handle_key(KeyEvent::plain(KeyCode::Esc), false);
+        app.target_label = "remote".into();
+        app.handle_key(g, false);
+        assert!(!app.practice_prompt);
+    }
+
+    /// Editing a search and cancelling it restores focus. Delayed reads stay in the background.
+    /// Reached by: `crates/tui/src/inbox.rs`, `crates/tui/src/state.rs`
+    #[test]
+    fn inbox_undo_restores_the_case_and_ignores_a_late_review() {
+        let mut app = seeded_app();
+        app.screen = ScreenId::Inbox;
+        let decision = app.plan_review.take().unwrap().decision;
+        app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
+        app.handle_key(KeyEvent::plain(KeyCode::Char('j')), false);
+        let selected = app.inbox_selection.clone();
+        app.apply_news(News::DecisionLoaded {
+            decision,
+            revision: Some(4),
+        });
+        assert_eq!(app.screen, ScreenId::Inbox);
+        app.handle_key(KeyEvent::plain(KeyCode::Char('/')), false);
+        app.handle_paste("no-such-workflow");
+        assert!(app.inbox().rows.is_empty());
+        app.handle_key(KeyEvent::plain(KeyCode::Esc), false);
+        assert_eq!(app.inbox_selection, selected);
+    }
+
     /// A filter can combine fields, but one term cannot span unrelated values.
     /// Reached by: `crates/tui/src/intent.rs`, `crates/tui/src/inbox.rs`, `crates/tui/src/state.rs`
     #[test]
@@ -2197,6 +2312,11 @@ nodes:
             assert!(
                 ready_txt.contains("Status: ready for inputs"),
                 "post-init green preflight must show ready status at {cols}x{rows}:\n{ready_txt}"
+            );
+            let keys = ready_txt.lines().last().unwrap();
+            assert!(
+                keys.contains("Enter start") && keys.contains("Esc back"),
+                "{keys}"
             );
             let start_out = app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
             assert!(start_out

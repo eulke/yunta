@@ -62,6 +62,7 @@ You can start, follow, and review the same run from any client—or from an opti
 
 ![The CLI, TUI, web app, desktop app, and MCP connect directly to the Yunta daemon. Optional bridges connect GitHub, Jira, and Slack.](assets/entry-points.svg)
 
+- [Command line (CLI)](guides/cli.md) — Check launch conditions, start a run, and act on a decision from the shell.
 - [Interactive terminal (TUI)](guides/tui.md) — Start runs, inspect diffs, leave line notes, and confirm decisions from the keyboard.
 - [Web app and Studio](guides/web.md) — Review changes in Decision Desk and edit workflow YAML visually in Studio.
 - [Desktop app](guides/desktop.md) — Manage multiple daemons, native notifications, and embedded terminals.

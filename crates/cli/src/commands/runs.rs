@@ -58,6 +58,217 @@ pub(super) fn run_from_result(method: Method, val: &Value) -> Option<RunView> {
     }
 }
 
+/// On a terminal, put the evidence and the next action together. The full
+/// protocol rendering remains available in redirected output and JSON.
+pub(super) fn terminal_summary(
+    ctx: &CommandCtx<'_>,
+    method: Method,
+    value: &Value,
+) -> Option<String> {
+    use yunta_render::views::{
+        node_status_tone, run_outcome_label, run_scope_label, run_status_tone, run_target_label,
+        stop_reason_label,
+    };
+    use yunta_tui::geometry::sanitize_terminal_text as clean;
+
+    let paint = ctx.stream.stream_paints(ctx.flags.color).0;
+    let mut theme =
+        yunta_tui::TuiTheme::from_lookup(|key| ctx.stream.env_var(key), ctx.flags.color);
+    if let Some(glyphs) = ctx.flags.glyphs {
+        theme.glyphs = glyphs;
+    }
+    let sep = theme.sep();
+    let mut out = String::new();
+    let mut line = |tone, text: String| {
+        out.push_str(&paint.word(tone, &clean(&text)));
+        out.push('\n');
+    };
+    if method == Method::RunVerify {
+        let report: yunta_protocol::views::VerifyReport =
+            serde_json::from_value(value.clone()).ok()?;
+        if !report.ok || !report.reasons.is_empty() {
+            return None;
+        }
+        let receipt = report.receipt?;
+        let digest = report.receipt_digest?;
+        line(
+            Tone::Success,
+            format!(
+                "{}  Receipt verified {sep} through event {}",
+                theme.node_glyph("done"),
+                receipt.through
+            ),
+        );
+        if let Some(target) = &receipt.target {
+            line(Tone::Default, run_target_label(target));
+        }
+        line(Tone::Muted, format!("Run     {}", report.run_id));
+        line(Tone::Muted, format!("Digest  {digest}"));
+        return Some(out);
+    }
+    if !matches!(
+        method,
+        Method::RunStart
+            | Method::RunGet
+            | Method::RunResume
+            | Method::RunStop
+            | Method::DecisionResolve
+    ) {
+        return None;
+    }
+    let run = run_from_result(method, value)?;
+    let id = &run.id;
+    line(
+        run_status_tone(run.status),
+        format!(
+            "{}  {id}  {} {sep} rev {}",
+            run.workflow,
+            run.status.as_str(),
+            run.revision
+        ),
+    );
+    if method == Method::DecisionResolve {
+        let resolution = serde_json::from_value(value.clone()).ok()?;
+        for applied in yunta_render::plan::applied_lines(&resolution) {
+            line(Tone::Success, applied);
+        }
+    }
+    if let Some(target) = &run.target {
+        line(Tone::Muted, format!("Target  {}", run_target_label(target)));
+        line(Tone::Muted, format!("Writes  {}", run_scope_label(target)));
+        if target.workspace.is_some()
+            || !target.writable_paths.is_empty()
+            || !target.rejected_paths.is_empty()
+            || target.dynamic_scope
+        {
+            if let Some(protected) = yunta_render::views::run_protected_label(target) {
+                line(Tone::Muted, format!("Protected  {protected}"));
+            }
+            if !target.rejected_paths.is_empty() {
+                line(
+                    Tone::Warning,
+                    format!("Rejected  {}", target.rejected_paths.join(", ")),
+                );
+            }
+        }
+    } else if let Some(project) = &run.project {
+        line(Tone::Muted, format!("Project  {project}"));
+    }
+    if let Some(original) = run.corrects.as_ref() {
+        line(Tone::Muted, format!("Corrects  {original}"));
+    }
+    if let Some(req) = &run.request {
+        line(Tone::Default, req.clone());
+    }
+    for node in run.route.nodes.iter().filter(|n| {
+        n.in_walk && (n.visits > 0 || matches!(n.status.as_str(), "waiting" | "running" | "failed"))
+    }) {
+        let visit = if node.visits > 1 {
+            format!(" {sep} visit {}", node.visits)
+        } else {
+            String::new()
+        };
+        let waiting =
+            node.status != "failed" && run.decisions.iter().any(|d| d.open && d.node == node.path);
+        let state = if waiting {
+            "waiting"
+        } else {
+            node.status.as_str()
+        };
+        let glyph = if waiting {
+            "?"
+        } else {
+            theme.node_glyph(state)
+        };
+        line(
+            node_status_tone(state),
+            format!("  {glyph}  {:<14}  {state}{visit}", node.path.as_str()),
+        );
+    }
+    if let Some(reason) = &run.stop_reason {
+        line(
+            Tone::Warning,
+            format!(
+                "Stopped by {} {sep} base {}",
+                stop_reason_label(reason),
+                run.base_sha
+            ),
+        );
+    }
+    if let Some(summary) = yunta_render::views::failure_summary(&run, None) {
+        line(Tone::Danger, format!("Last failure  {summary}"));
+    }
+    if let Some(outcome) = run.outcome {
+        line(
+            Tone::Default,
+            format!("Outcome  {}", run_outcome_label(outcome)),
+        );
+    }
+    if let Some(pr) = &run.pull_request {
+        line(
+            Tone::Default,
+            format!("PR #{}  {}  {}", pr.number, pr.state, pr.url),
+        );
+    }
+    if run.usage.weighted_tokens > 0 {
+        line(
+            Tone::Muted,
+            format!("{} weighted tokens", run.usage.weighted_tokens),
+        );
+    }
+    let open: Vec<_> = run.decisions.iter().filter(|d| d.open).collect();
+    let can = |method| {
+        ctx.transport
+            .connected_role()
+            .is_none_or(|r| r.can_invoke(method))
+    };
+    if !open.is_empty() {
+        if open.iter().all(|d| d.can_resolve == Some(false)) || !can(Method::DecisionResolve) {
+            line(
+                Tone::Warning,
+                "Read only. Ask an authorized approver to review.".into(),
+            );
+        } else if open.iter().any(|d| d.kind == DecisionKind::Failure) {
+            line(
+                Tone::Warning,
+                "Review the failed attempt before retrying on the same commit.".into(),
+            );
+        } else {
+            line(
+                Tone::Warning,
+                "Waiting for a decision. Inspect the options before choosing.".into(),
+            );
+        }
+        for d in &open {
+            let suffix = if open.len() > 1 {
+                format!(" --decision {}", d.id)
+            } else {
+                String::new()
+            };
+            line(Tone::Accent, format!("  yunta decide {id}{suffix}"));
+        }
+    } else if run.status == RunStatus::Stopped {
+        line(Tone::Accent, format!("  yunta events {id}"));
+        if can(Method::RunResume) {
+            line(
+                Tone::Default,
+                format!("Resume on the same base with yunta resume {id}"),
+            );
+        }
+        if can(Method::RunStart) {
+            line(
+                Tone::Default,
+                format!("For a committed fix, use --corrects {id} on a new run."),
+            );
+        }
+    } else if run.receipt.is_some() && can(Method::RunVerify) {
+        line(Tone::Accent, format!("  yunta verify {id}"));
+    } else if run.status == RunStatus::Running {
+        line(Tone::Accent, format!("  yunta status {id} --follow"));
+    }
+    Some(out)
+}
+
 pub(super) fn append_next_command(
     ctx: &CommandCtx<'_>,
     method: Method,
@@ -174,6 +385,13 @@ pub(super) async fn handle_run(ctx: &CommandCtx<'_>, args: RunArgs) -> CliOutput
         "idempotency_key": args.idempotency_key,
     });
 
+    if args.preflight {
+        let mut out = ctx.exec(Method::RunPreflight, req).await;
+        if !ctx.flags.json && !ctx.flags.tsv && out.exit_code == 0 {
+            out.stdout.push_str("No run started. Review the target and warnings, then repeat without --preflight to launch.\n");
+        }
+        return out;
+    }
     if !ctx.flags.json && !ctx.flags.tsv {
         match ctx.invoke(Method::RunPreflight, req.clone()).await {
             Err(err) if yunta_client::reached_no_daemon(&err) => return ctx.render_error(&err),
@@ -940,6 +1158,50 @@ async fn describe_decision(ctx: &CommandCtx<'_>, method: Method, value: Value) -
         .await
         .ok()
         .and_then(|v| serde_json::from_value::<RunView>(v).ok());
+    if ctx.human_terminal()
+        && method == Method::DecisionGet
+        && decision.open
+        && decision.plan.is_none()
+        && decision.questions.is_none()
+        && decision.document_deliverers.is_empty()
+        && decision.notes.is_empty()
+        && decision.findings.is_empty()
+        && decision.operation_inputs.is_empty()
+        && decision.proof_files.is_empty()
+        && decision.diff_files.is_empty()
+        && decision.base_criteria.is_empty()
+        && decision.config_drift.is_none()
+        && decision.previous_round.is_none()
+        && decision.recommendation.is_none()
+        && decision.launch_issues.is_empty()
+    {
+        use yunta_render::plan::{format_menu_entry, ChosenBy};
+        let visit = snapshot
+            .as_ref()
+            .and_then(|r| r.route.nodes.iter().find(|n| n.path == decision.node))
+            .map_or_else(String::new, |n| format!("  visit {}", n.visits));
+        let paint = ctx.stream.stream_paints(ctx.flags.color).0;
+        let heading = format!("{}{visit}  {}", decision.node, decision.id);
+        out.stdout = format!(
+            "{}\n{}\n",
+            paint.word(Tone::Strong, &heading),
+            yunta_tui::geometry::sanitize_terminal_text(&decision.question)
+        );
+        for (i, entry) in decision.menu.iter().enumerate() {
+            let label = format_menu_entry(i + 1, entry, &decision, ChosenBy::Id);
+            out.stdout.push_str(&format!(
+                "  {}\n",
+                paint.word(
+                    if entry.offered {
+                        Tone::Default
+                    } else {
+                        Tone::Muted
+                    },
+                    &yunta_tui::geometry::sanitize_terminal_text(&label)
+                )
+            ));
+        }
+    }
     if let Some(target) = snapshot.as_ref().and_then(|run| {
         run.target
             .as_ref()

@@ -22,6 +22,16 @@ For another MCP client, choose the standard input/output transport (`stdio`), se
 
 Start a new session in the repository. For local runs, Yunta uses the directory where the client starts `yunta mcp` to identify the project. On Windows, [connect to a team server](server.md) instead.
 
+## Check the connection and destination
+
+Ask your assistant to use `workflow_list` and report which project it can see. If the tools are missing, check the command and working directory with `yunta mcp --help` and restart the client session. The server uses standard output for MCP messages. Run [shell commands](cli.md) in a separate terminal.
+
+The server supplies a short guide on connection. Each tool description includes the minimum role. Tool responses include a suggested next step when one is available. Clients can read the protocol data in `structuredContent`. The suggestion performs no operation.
+
+For a new project, ask the assistant to preview `project_init` with `dry_run` set to `true`. Check the root, proposed configuration and provider before allowing a write. To add a workflow, check its source with `workflow_check`, inspect the diagnostics and approve `workflow_save` with `expected` set to `{"kind":"absent"}`. For edits, use `{"kind":"revision","sha256":"<revision>"}` with the revision from `workflow_get`. Read a conflict again before saving.
+
+For a workspace, use `workspace_workflows` and `work_diagnose` to inspect routing. Check the intended project, workspace, inputs and write scope with `run_preflight` in launch mode. Ask the assistant to show any blockers and warnings before it calls `run_start`.
+
 ## Try the retry backoff fix
 
 In a [configured project](configure.md#check-readiness), ask your assistant to inspect the workflow first.
@@ -46,7 +56,7 @@ The practice check exits with status 7 twice. A successful tool call means the a
 
 For a workspace correction, ask the assistant to read the stopped run with `run_get`. Use the same workflow, project, and workspace for `run_preflight` and `run_start`. Pass the stopped run ID as `corrects` only to `run_start`. Omit `work_item` so Yunta assigns a new one.
 
-The first `decision_resolve` call omits `confirmation_token`. Its `-32002` response contains the consequences, review revision and a single-use token. Check the destination, option, input, and consequences before you approve. The assistant repeats the same request with the token only after you agree.
+The first `decision_resolve` call omits `confirmation_token`. Its `-32002` response is a preview. The error data includes the option, answers, feedback text, consequences, review revision and a single-use token. The decision stays open. Check the destination, option, input, and consequences before you approve. The assistant repeats the same request with the token only after you agree.
 
 If another reviewer adds a note, ask the assistant to reread the decision and show the updated preview. A different option needs a separate preview. A closed decision needs no further confirmation. Read `run_get` to see what happened. When a receipt exists, ask the assistant to call `run_verify` and report `ok` and any reasons for failure.
 

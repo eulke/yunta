@@ -39,6 +39,23 @@ nodes:
       test -s receipt.txt || { echo 'Missing receipt.txt' >&2; exit 7; }
 "#;
 
+pub(crate) fn practice_root() -> PathBuf {
+    std::env::temp_dir().join(format!(
+        "yunta-practice-{}-{}",
+        std::process::id(),
+        jiff::Timestamp::now().as_millisecond()
+    ))
+}
+
+pub(crate) fn create_intro(root: &Path) -> io::Result<()> {
+    create_repository(
+        root,
+        "intro",
+        INTRO,
+        &yunta_sandbox::host_paths::HostPaths::from_process().path_var,
+    )
+}
+
 /// Prepares a local practice project, or returns the preview or refusal to print.
 pub fn prepare_practice(
     args: PracticeArgs,
@@ -46,13 +63,7 @@ pub fn prepare_practice(
     stream: StreamContext,
     path_var: &str,
 ) -> Result<(PathBuf, RunArgs), CliOutput> {
-    let directory = args.directory.unwrap_or_else(|| {
-        std::env::temp_dir().join(format!(
-            "yunta-practice-{}-{}",
-            std::process::id(),
-            jiff::Timestamp::now().as_millisecond()
-        ))
-    });
+    let directory = args.directory.unwrap_or_else(practice_root);
     let fail = |e: io::Error| {
         render_error_output(
             &ProtocolError::internal(format!(

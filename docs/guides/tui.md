@@ -2,7 +2,11 @@
 
 Run `yunta tui` in your repository. The Inbox shows decisions you can answer, stops you can recover from, work in progress and receipts you can verify. A read-only decision or a deliberate stop stays visible without adding to the number that needs your attention. Press `s` to choose a workflow and read the readiness check.
 
-To practice locally on macOS or Linux without an AI provider, run `yunta practice` and read the proposed files before you agree. A waiting run returns exit code 3. In `yunta tui`, select its `intro` decision and press `Enter`. Press `2` and confirm with `Enter` to repeat the check. When the map shows the new waiting decision, press `d` to open it, choose `1` to accept and confirm. Once the run finishes, press `3` and then `v` to verify its receipt.
+## Try a first run
+
+On macOS or Linux, press `g` in a local Inbox to preview a separate Git repository. Read the destination and proposed files. Press `Esc` to cancel or `Enter` to create the repository and start the check. The example needs no AI provider. The daemon keeps the run history and your original project stays selected for other launches.
+
+When the `intro` decision opens, choose `1` to accept, then press `Enter` to confirm. To check again first, choose `2` and confirm. When the map shows a new waiting decision, press `d` to open it. After the run finishes, press `3` and then `v` to verify its receipt. Press `i` to return to the Inbox. To try a failed check, follow the [shell guide](cli.md#recover-from-a-failed-step).
 
 To jump to a known run, use `yunta status <run-id>` for the map or `yunta decide <run-id>` for review. Use `--json` to inspect the same run in a script.
 
@@ -12,16 +16,16 @@ When stdout or stdin is redirected, `--json`, `--tsv`, or `--no-tui` is supplied
 
 | Where you are | What to do |
 | --- | --- |
-| Inbox | Use `j` and `k` to select a case. Type `/` to filter by workspace, project, repository, work item, run, step, or decision. Combine terms with spaces. Press `Enter` to inspect the selected case, `m` for its run map or `v` on a receipt to verify it. |
+| Inbox | Use `j` and `k` to select a case. Type `/` to filter by workspace, project, repository, work item, run, step, or decision. Combine terms with spaces. Press `Enter` to apply the filter, `Esc` to undo an edit or `Esc` again to clear the applied filter. The preview follows the highlighted case, beside the list at 80 columns and below it on smaller screens. Press `Enter` for the decision, active session, receipt or map. Use `m` for the map, `l` for an active session, or `v` to verify a receipt. |
 | Start | Choose a workflow with `j` and `k`, then move between fields with `Tab` (or `j`/`k`). Press `i` to edit a text field and `Enter` or `Esc` to leave it. On a `bool` or `enum` input, `Left` and `Right` pick a choice and `Space` moves to the next one. Press `Enter` to start once the hints offer `Enter start`. |
 | Work | Press `1` for runs, `2` for the queue or `6` for initiatives. Use `/` to filter runs and `Enter` to inspect one. |
 | Run detail | Press `1` for the map, `2` for live output, `3` for the receipt or `4` for events. Press `d` to decide. Use `Esc` to return to the list. |
 | Live session | Use `m` to send a message, `!` to interrupt, `G` to follow the tail and `Esc` to return. |
 | Review | Use `Tab` to switch places, `j` and `k` to move, `p` to reveal proof and `n` for notes. |
 
-From the runs list, press `t` for the Inbox. Use `3` for packs, `4` for Health and `5` for Knowledge. In Knowledge, switch tabs with `Tab`. Use `/` to search. Check the selected item carefully before using `s` to sync a source or `x` to dismiss a proposal.
+Press `Esc` to return from a review or live session to the screen where you opened it. From the runs list, map, session or review, press `i` for the Inbox when you are outside a text field or confirmation. The runs list also accepts `t`. Use `3` for packs, `4` for Health and `5` for Knowledge. In Knowledge, switch tabs with `Tab`. Use `/` to search. Check the selected item carefully before using `s` to sync a source or `x` to dismiss a proposal.
 
-If a step fails, open **Failure review** to see the attempts and any recorded exit status. Retry repeats the step on the same commit. Stop keeps the history. On the map, `x` asks to stop an active run and `u` asks to resume a stopped run. Press `Enter` to confirm or `Esc` to cancel.
+If a step fails, open **Failure review** to see the attempts and any recorded exit status. Retry repeats the step on the same commit. Stop keeps the history. In the Inbox or on the map, `x` asks to stop an active run and `u` asks to resume a stopped run. Press `Enter` to confirm or `Esc` to cancel.
 
 To use a committed fix, open the stopped run in the same project and press `C`. The form keeps the original workflow, request, project, and workspace. Check the destination and write scope. Review the new base, choose any inputs and gate settings, then press `Enter` to start a separate run. Press `Esc` to return without launching. From a shell, use `yunta run <workflow> --corrects <stopped-run-id>`. The command looks up the original project and workspace. A workspace correction gets a new work item.
 
@@ -51,16 +55,16 @@ For a blocked start (including an unreachable provider gateway, which offers `[P
 
 Check the destination in the review header. If the decision includes **Operation inputs**, inspect each quoted value before you approve. For a **Read only** decision, ask an authorized approver to review it.
 
-Press `n` in Plan Review to start a note.
+Press `b` for the overview or `f` for findings. Press `w` to jump to the first line of the next file in a task, wrapping at the end. Press `p` to switch between changes and proof. Each view remembers your line and horizontal position while you stay on the task. From the overview, either key takes you to the first task. Press `n` to start a note.
 
 - Move the mark with `↑` and `↓` over parts, per-criterion proof items, and source/proof lines (or pre-select a range with `v` then `j`/`k`).
 - Press `tab` to stretch the passage over additional lines and `shift+tab` to shrink it, writing the exact same `decision_noted` passage as `yunta decide <run-id> --note <start>-<end>@<part> "<text>"`.
 - Press `Ctrl+E` to edit the draft in `$VISUAL` or `$EDITOR`. Saving in the editor returns to the same passage. The draft remains private until you press `Enter` in Yunta.
 - Press `Enter` to save the note to the daemon or `Esc` to close the composer and keep the draft on that passage during this session.
 
-Answer any required questions. For a yes or no, press `y` or `n`. Use the number keys for choices and `a` to edit free text. A default assumption can satisfy a question. If an answer is missing, Yunta moves the cursor to that question.
+Press `Q` to jump to questions. Answer any required questions. For a yes or no, press `y` or `n`. Use the number keys for choices and `a` to edit free text. A default assumption can satisfy a question. If an answer is missing, Yunta moves the cursor to that question.
 
-Choose an option with `1` through `9`. Read the confirmation footer, including note routing, proof changes and any unresolved findings. Scroll with `j` and `k` if necessary, or with `Up` and `Down` while the confirmation's field holds text; the footer names the keys that scroll. Press `Enter` to confirm or `Esc` to cancel. Each option keeps its own draft feedback. A stale review or a lost connection requires another look before you can confirm.
+Choose an option with `1` through `9`. Outside questions, `a` selects approve or accept when the menu offers exactly one of them. Use `x` for adjust when available. Each shortcut opens the same confirmation as the numbered choice. Read the confirmation footer, including note routing, proof changes and any unresolved findings. Scroll with `j` and `k` if necessary, or with `Up` and `Down` while the confirmation's field holds text; the footer names the keys that scroll. Press `Enter` to confirm or `Esc` to cancel. Each option keeps its own draft feedback. A stale review or a lost connection requires another look before you can confirm.
 
 ## Failure and cap decisions
 

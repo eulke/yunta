@@ -1,0 +1,44 @@
+# Run a workflow from the shell
+
+Use `yunta --help` to find commands and `yunta run --help` to see launch options. For a keyboard-driven queue, open the [terminal Inbox](tui.md).
+
+## Try a local run
+
+On macOS or Linux, use `yunta practice --dry-run` to preview the example. To keep it in a directory you can revisit, choose a new path.
+
+```sh
+yunta practice --directory ./practice
+```
+
+Check the destination and confirm. Yunta creates a Git repository, commits the example and checks its README without an AI provider. An attached run that waits for a decision returns exit code `3`. Keep the run ID. The command prints the next step.
+
+Use `yunta decide <run-id> --no-tui` to read the question and available options in the shell. Use the command beside your choice. In this example, `accept` finishes the check and `repeat` asks Yunta to check again. When more than one decision is open, keep the `--decision` ID in the command.
+
+Use `yunta status <run-id> --follow` to follow progress after a choice. Once a receipt exists, check it with `yunta verify <run-id>`. A recorded decision and a verified receipt describe different steps.
+
+## Check a launch before starting it
+
+From the example repository, compare the static check with a launch check.
+
+```sh
+cd practice
+yunta list
+yunta check intro
+yunta run intro --preflight
+```
+
+The preflight shows the base and destination, access to files, delivery conditions, warnings and any blockers. A successful check starts no run. Review the report and repeat the command without `--preflight` to launch. Use `--detach` on the launch if you want the ID immediately.
+
+In your own repository, preview setup with `yunta init --dry-run`. Choose a workflow with `yunta list`, inspect its inputs with `yunta show <workflow>` and include the request and inputs in the preflight. For a registered project, pass the same `--project` and `--workspace` on both commands. Check the target before approving work. A read-only decision needs an authorized approver.
+
+## Recover from a failed step
+
+Use `yunta practice --failure` for an example that checks for a missing file. Inspect the failed attempt and exit status with `yunta status <run-id> --no-tui`, then read the options with `yunta decide <run-id> --no-tui`. Retry uses the same commit. Stop keeps the history. Use `yunta events <run-id>` for the timeline.
+
+For a committed fix, start from the stopped run's project. Use `yunta run <workflow> --corrects <stopped-run-id> --preflight` and check the new base and workspace. Remove `--preflight` to launch a separate run.
+
+## Use a script
+
+Pass `--json` for protocol data or `--tsv` for tab-separated records. Redirecting standard output keeps the detailed stream view. Use `--no-tui` for a short terminal summary without opening a full-screen view. Inspect the [exit codes](../reference/protocol.md#cli-output-modes-and-exit-codes) before treating a waiting run as a failure.
+
+[Connect an MCP client](mcp.md) · [Set up a repository](configure.md)

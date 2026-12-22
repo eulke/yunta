@@ -75,6 +75,9 @@ pub struct RunArgs {
     /// Override a runner mapping as `ROLE=RUNNER`.
     #[arg(long = "runner", value_name = "ROLE=RUNNER", value_parser = parse_key_value)]
     pub runners: Vec<KeyValue>,
+    /// Check the exact launch request, target, and blockers without starting a run.
+    #[arg(long, conflicts_with = "detach")]
+    pub preflight: bool,
     /// Start the run and return immediately.
     #[arg(short, long)]
     pub detach: bool,

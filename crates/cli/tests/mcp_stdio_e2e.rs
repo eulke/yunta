@@ -191,6 +191,12 @@ nodes:
             let init_resp = self.recv().await;
             assert_eq!(init_resp["id"], "init-1");
             assert_eq!(init_resp["result"]["serverInfo"]["name"], "yunta");
+            let guide = init_resp["result"]["instructions"].as_str().unwrap();
+            assert!(
+                guide.contains("project_init")
+                    && guide.contains("run_preflight")
+                    && guide.contains("explicit approval")
+            );
             self.send(&json!({
                 "jsonrpc": "2.0",
                 "method": "notifications/initialized"
@@ -254,6 +260,13 @@ nodes:
             .call_tool(json!(2), "run_get", json!({"run_id":run_id}))
             .await;
         assert_eq!(read["result"]["isError"], false);
+        let handoff = read["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            handoff.contains("decision_get")
+                && handoff.contains(decision_id.as_str().unwrap())
+                && handoff.contains("pause for the user"),
+            "{handoff}"
+        );
         let attempts = &read["result"]["structuredContent"]["failures"];
         assert_eq!(attempts.as_array().unwrap().len(), 2);
         assert_eq!(attempts[1]["exit_code"], 7);
@@ -274,6 +287,11 @@ nodes:
             .await;
         let data = &preview["error"]["data"];
         assert_eq!(data["failure"], attempts[1], "{preview}");
+        assert_eq!(data["answers"], json!({}));
+        assert!(preview["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("approval"));
         let target = &read["result"]["structuredContent"]["target"];
         assert!(target.is_object(), "{read}");
         assert_eq!(&data["target"], target, "{preview}");

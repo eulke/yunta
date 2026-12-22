@@ -8,7 +8,7 @@ mod ops;
 mod organizations;
 mod platform;
 #[cfg(unix)]
-mod practice;
+pub(crate) mod practice;
 #[cfg(unix)]
 pub use self::practice::prepare_practice;
 mod routing;
@@ -207,6 +207,10 @@ pub(crate) struct CommandCtx<'a> {
 }
 
 impl<'a> CommandCtx<'a> {
+    pub(crate) fn human_terminal(&self) -> bool {
+        self.stream.stdout_tty && !self.flags.json && !self.flags.tsv
+    }
+
     pub(crate) fn is_remote_target(&self) -> bool {
         self.flags
             .server
@@ -287,6 +291,11 @@ impl<'a> CommandCtx<'a> {
         val: &Value,
         graph_format: Option<&str>,
     ) -> CliOutput {
+        if self.human_terminal() {
+            if let Some(summary) = runs::terminal_summary(self, method, val) {
+                return CliOutput::ok(summary);
+            }
+        }
         let mut out = format_method_output(method, val, self.flags, self.stream, graph_format);
         if !self.flags.json && !self.flags.tsv && out.exit_code == 0 {
             runs::append_next_command(self, method, val, &mut out.stdout);

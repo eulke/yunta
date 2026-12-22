@@ -539,6 +539,9 @@ pub enum Command {
     Tui,
 
     /// Run the control MCP server over stdio.
+    #[command(
+        after_help = "Connect from the repository and start a new client session.\n\n  codex mcp add yunta -- yunta mcp\n  claude mcp add --transport stdio yunta -- yunta mcp\n\nInspect workflow_list, check the target with run_preflight, then use run_start.\nUse run_get and decision_get to review. Show the user the decision_resolve preview before confirming. Use run_verify to check the receipt."
+    )]
     Mcp,
 
     /// Authenticate with a remote Yunta server.

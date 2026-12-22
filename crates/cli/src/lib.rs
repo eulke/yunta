@@ -819,6 +819,36 @@ impl yunta_mcp::McpTransport for SocketRpcTransport {
 
 #[cfg(unix)]
 impl yunta_tui::TuiTransport for SocketRpcTransport {
+    fn practice_root(&self) -> Option<PathBuf> {
+        Some(commands::practice::practice_root())
+    }
+
+    fn start_practice(
+        &self,
+        root: PathBuf,
+    ) -> BoxFuture<'_, Result<yunta_protocol::views::RunView, ProtocolError>> {
+        Box::pin(async move {
+            let directory = root.clone();
+            tokio::task::spawn_blocking(move || commands::practice::create_intro(&directory))
+                .await
+                .map_err(|err| ProtocolError::internal(err.to_string()))?
+                .map_err(|err| {
+                    ProtocolError::internal(format!(
+                        "Cannot create practice in {}. {err}",
+                        root.display()
+                    ))
+                })?;
+            // A separate initialization binds only this launch to the example repository.
+            let project = Self::new(self.socket_path.clone(), Surface::Tui, false)
+                .with_quiet_notices(true)
+                .with_project_root(Some(root));
+            let result = project
+                .call_inner(Method::RunStart, serde_json::json!({"workflow":"intro"}))
+                .await?;
+            serde_json::from_value(result).map_err(|err| ProtocolError::internal(err.to_string()))
+        })
+    }
+
     fn invoke<'a>(
         &'a self,
         method: Method,

@@ -907,6 +907,11 @@ fn decode_or_map<T: serde::de::DeserializeOwned>(
 /// Typed daemon responses and live push notifications delivered into [`crate::state::TuiApp`].
 #[derive(Debug, Clone)]
 pub enum News {
+    PracticeCompleted {
+        root: std::path::PathBuf,
+        result: Result<RunView, ProtocolError>,
+        next_root: Option<std::path::PathBuf>,
+    },
     ConnectedRole(Option<Role>),
     PreflightLoaded {
         request_id: u64,

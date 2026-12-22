@@ -1494,8 +1494,14 @@ fi
                 let txt = scr.contents();
                 scr.alternate_screen() && txt.contains("Runs") && txt.contains("gated")
             });
-            // Press Enter to open RunMap on the active run.
+            // An active session opens directly from Inbox. The map remains one key away.
             pty.send(b"\r");
+            pty.wait_for("live session opened from Inbox", |scr| {
+                scr.contents().contains("LiveSession")
+            });
+            pty.send(b"\x1b");
+            pty.wait_for("back to Inbox", |scr| scr.contents().contains("Inbox"));
+            pty.send(b"m");
             pty.wait_for("RunMap opened for active run", |scr| {
                 let txt = scr.contents();
                 txt.contains("RunMap") && txt.contains("rev ")

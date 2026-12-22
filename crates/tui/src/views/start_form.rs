@@ -64,7 +64,7 @@ pub(crate) fn render_start_form(
         )
     } else {
         (
-            "Pick a workflow, set gates or inputs, and press Enter to launch.".to_string(),
+            "Choose a workflow and check its target before launch.".to_string(),
             theme.muted(),
         )
     };
@@ -120,25 +120,31 @@ pub(crate) fn render_start_form(
     } else {
         "START"
     };
-    let hints = build_start_hints(app);
+    let hints = build_start_hints(app, area.width);
     render_status_bar(frame, status_area, mode, "Start a run", &hints, theme);
 }
 
-fn build_start_hints(app: &TuiApp) -> String {
-    if app.correction_source().is_some() && !app.start_form.typing() {
-        return "Enter start correction  Esc cancel  Tab inputs".into();
+fn build_start_hints(app: &TuiApp, width: u16) -> String {
+    if app.correction_source().is_some() && app.start_offered() {
+        return "Enter start correction  Esc cancel".into();
     }
     if app.start_form.typing() {
         return "Type text | Enter/Esc finish field".to_string();
     }
     if app.start_form.starting.is_some() {
-        return "Held until the run exists or the daemon refuses it | Esc back".to_string();
+        return "Starting...  Esc back keeps it running".to_string();
     }
     let rems = app.start_form_remediations();
     if rems.is_empty() {
-        let keys = "Tab field | j/k cycle | i edit | g gate | e $EDITOR | r recheck | Esc back";
+        let keys = if width < 80 {
+            "Tab next  i edit  Esc back"
+        } else if width < 110 {
+            "j/k pick  Tab next  i edit  r check  Esc back"
+        } else {
+            "j/k pick  Tab field  i edit  g gate  e $EDITOR  r recheck  ? keys  Esc back"
+        };
         return if app.start_offered() {
-            format!("Enter start | {keys}")
+            format!("Enter start  {keys}")
         } else {
             keys.to_string()
         };
@@ -170,11 +176,13 @@ fn build_start_hints(app: &TuiApp) -> String {
             RemediationAction::InspectWorkflow { .. } => {}
         }
     }
-    push_part("i edit");
-    push_part("J/K scroll");
     push_part("r recheck");
     push_part("Esc back");
-    parts.join(" | ")
+    if width >= 80 {
+        push_part("i edit");
+        push_part("J/K scroll");
+    }
+    parts.join("  ")
 }
 
 fn render_form_fields(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, theme: &TuiTheme) {

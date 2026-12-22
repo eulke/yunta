@@ -945,6 +945,73 @@ async fn correcting_a_run_keeps_its_route_through_preflight_and_launch() {
     }
 }
 
+/// Preflight checks the launch request without starting work or decorating JSON.
+/// Reached by: `crates/cli/src/cli/runs.rs`, `crates/cli/src/commands/runs.rs`
+#[tokio::test]
+async fn preflight_alone_checks_the_same_request_as_launch() {
+    let report =
+        json!({"workflow":"yunta/fix","base_sha":"abc123","ok":true,"warnings":[],"errors":[]});
+    let mut args = vec![
+        "run",
+        "yunta/fix",
+        "--project",
+        "ledger",
+        "--workspace",
+        "payments",
+        "--input",
+        "region=west",
+        "--preflight",
+        "--json",
+    ];
+    let tx = RecordingTransport::new(report.clone());
+    let out = run_cli_with_context(&argv(&args), &tx, StreamContext::non_tty()).await;
+    assert_eq!(out.exit_code, 0, "{}", out.stderr);
+    assert_eq!(serde_json::from_str::<Value>(&out.stdout).unwrap(), report);
+    let calls = tx.recorded();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, Method::RunPreflight);
+    assert_eq!(calls[0].1["inputs"]["region"], "west");
+    assert_eq!(calls[0].1["workspace"], "payments");
+    args.truncate(args.len() - 2);
+    args.push("--detach");
+    let tx = RecordingTransport::with_responses(vec![
+        Ok(report),
+        Ok(json!(sample_run_view(RunStatus::Running))),
+    ]);
+    let out = run_cli_with_context(&argv(&args), &tx, StreamContext::non_tty()).await;
+    assert_eq!(out.exit_code, 0, "{}", out.stderr);
+    assert_eq!(tx.recorded()[0], calls[0]);
+}
+
+/// A live gate can report its step as running until the person chooses.
+/// Reached by: `crates/cli/src/commands/runs.rs`, `crates/cli/src/commands/mod.rs`
+#[tokio::test]
+async fn terminal_status_explains_waiting_access_while_pipes_keep_the_run_view() {
+    let mut run = sample_run_view(RunStatus::Waiting);
+    run.request = Some("Fix test\x1b[31m".into());
+    let id = run.id.clone();
+    let mut val = json!(run);
+    val["decisions"] = json!([{"id":yunta_domain::id::DecisionId::example(),"node":"verify","kind":"gate","open":true,"note_count":0,"can_resolve":false}]);
+    let args = argv(&["status", id.as_str(), "--no-tui", "--color", "never"]);
+    let tx = RecordingTransport::new(val.clone());
+    let mut tty = StreamContext::non_tty();
+    tty.stdout_tty = true;
+    let out = run_cli_with_context(&args, &tx, tty).await;
+    assert_eq!(out.exit_code, 0, "{}", out.stderr);
+    assert!(
+        out.stdout.contains("Read only") && out.stdout.contains("yunta decide"),
+        "{}",
+        out.stdout
+    );
+    assert!(!out.stdout.contains("running") && !out.stdout.contains('\x1b'));
+    let pipe = run_cli_with_context(&args, &tx, StreamContext::non_tty()).await;
+    assert!(
+        pipe.stdout.contains("Route") && pipe.stdout.contains("running"),
+        "{}",
+        pipe.stdout
+    );
+}
+
 #[tokio::test]
 async fn run_detach_returns_immediately_while_non_detach_follows_until_settled() {
     let preflight = json!({

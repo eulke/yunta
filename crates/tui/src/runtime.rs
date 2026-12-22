@@ -89,6 +89,23 @@ impl From<io::Error> for TuiError {
 
 /// Async protocol transport consumed by [`DaemonPerformer`].
 pub trait TuiTransport: Send + Sync {
+    /// Only a local host can offer a fresh example repository for preview.
+    fn practice_root(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+
+    /// Creates the previewed repository and starts its provider-free workflow.
+    fn start_practice(
+        &self,
+        _root: std::path::PathBuf,
+    ) -> BoxFuture<'_, Result<RunView, ProtocolError>> {
+        Box::pin(async {
+            Err(ProtocolError::internal(
+                "Practice requires a local project.",
+            ))
+        })
+    }
+
     fn invoke<'a>(
         &'a self,
         method: Method,
@@ -1202,6 +1219,7 @@ pub fn run_tui_with_options<T: TuiTransport + 'static>(
     };
 
     let mut app = TuiApp::with_initial_view(initial);
+    app.practice = transport.practice_root();
     if let Some(label) = transport.target_label() {
         let trimmed = label.trim();
         if !trimmed.is_empty() {
@@ -1376,6 +1394,21 @@ fn handle_tty_event<T: TuiTransport + 'static>(
                 Some(crate::state::Foreground::Suspend) => {
                     suspend_and_recover(terminal, reader, app)?;
                     return Ok(None);
+                }
+                Some(crate::state::Foreground::StartPractice) => {
+                    if let Some(root) = app.practice.take() {
+                        let transport = Arc::clone(&performer.transport);
+                        let tx = news_tx.clone();
+                        performer.runtime.spawn(async move {
+                            let result = transport.start_practice(root.clone()).await;
+                            // best-effort: the user may leave while the local example starts.
+                            let _ = tx.send(News::PracticeCompleted {
+                                root,
+                                result,
+                                next_root: transport.practice_root(),
+                            });
+                        });
+                    }
                 }
                 Some(crate::state::Foreground::EditNote) => {
                     if let Some(review) = &mut app.plan_review {

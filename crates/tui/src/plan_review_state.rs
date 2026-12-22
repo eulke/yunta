@@ -225,6 +225,8 @@ pub struct PlanReviewState {
     pub horizontal_pan: usize,
     pub show_proof: bool,
     pub target_cursor: usize,
+    /// Cursor, vertical offset and pan in the other view of the same task.
+    other_view: (usize, usize, usize),
     pub visual_anchor: Option<usize>,
     pub visual_end: Option<usize>,
     pub note_draft: Option<ActiveNoteDraft>,
@@ -310,6 +312,7 @@ impl PlanReviewState {
             horizontal_pan: 0,
             show_proof: false,
             target_cursor: 0,
+            other_view: (0, 0, 0),
             visual_anchor: None,
             visual_end: None,
             note_draft: None,
@@ -541,6 +544,7 @@ impl PlanReviewState {
         self.scroll = 0;
         self.horizontal_pan = 0;
         self.show_proof = false;
+        self.other_view = (0, 0, 0);
         self.target_cursor = 0;
         self.clear_visual_selection();
         self.validation_error = None;
@@ -641,10 +645,48 @@ impl PlanReviewState {
     pub fn toggle_proof(&mut self) {
         if matches!(self.active_place_kind(), PlanPlaceKind::Task(_)) {
             self.show_proof = !self.show_proof;
-            self.scroll = 0;
-            self.target_cursor = 0;
+            std::mem::swap(&mut self.other_view.0, &mut self.target_cursor);
+            std::mem::swap(&mut self.other_view.1, &mut self.scroll);
+            std::mem::swap(&mut self.other_view.2, &mut self.horizontal_pan);
             self.clear_visual_selection();
         }
+    }
+
+    /// Move to the first line of the next file, wrapping inside the selected task.
+    pub(crate) fn next_file(&mut self) {
+        let targets = self.note_targets();
+        let mut first = None;
+        for (idx, target) in targets.iter().enumerate() {
+            if target.line != Some(1)
+                || !matches!(target.part, Part::Change { .. } | Part::ProofFile { .. })
+            {
+                continue;
+            }
+            first.get_or_insert(idx);
+            if idx > self.target_cursor {
+                first = Some(idx);
+                break;
+            }
+        }
+        if let Some(idx) = first {
+            self.target_cursor = idx;
+            self.scroll = idx;
+            self.horizontal_pan = 0;
+            self.clear_visual_selection();
+        }
+    }
+
+    /// Named shortcuts only arm an unambiguous option in the engine's menu.
+    pub(crate) fn option_shortcut(&self, key: char) -> Option<usize> {
+        let mut offered = self.decision.menu.iter().enumerate().filter(|(_, entry)| {
+            entry.offered
+                && matches!(
+                    (key, entry.option.as_str()),
+                    ('a', "approve" | "accept") | ('x', "adjust")
+                )
+        });
+        let (index, _) = offered.next()?;
+        offered.next().is_none().then_some(index + 1)
     }
 
     /// Computes addressable note targets for the currently selected place,
@@ -1050,6 +1092,13 @@ impl PlanReviewState {
             || self.decision.menu != fresh.menu
             || self.decision.operation_inputs != fresh.operation_inputs
             || self.decision.config_drift != fresh.config_drift;
+        if self.decision.plan != fresh.plan || self.decision.proof_files != fresh.proof_files {
+            self.other_view = (0, 0, 0);
+            self.target_cursor = 0;
+            self.scroll = 0;
+            self.horizontal_pan = 0;
+            self.clear_visual_selection();
+        }
         self.decision = fresh;
         self.review_rev = new_review_rev;
         self.review_rev_verified = true;

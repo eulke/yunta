@@ -120,8 +120,12 @@ pub(crate) fn render_run_map(
         && app.can(yunta_protocol::methods::Method::RunVerify)
     {
         "v verify receipt  j/k scroll  Esc back"
+    } else if run.decisions.iter().any(|d| d.open) {
+        "d review  4 events  Esc back  i Inbox"
+    } else if run.receipt.is_some() {
+        "3 receipt  4 events  Esc back  i Inbox"
     } else {
-        "1 DAG 2 Voice 3 Receipt 4 Events  j/k scroll  d decide  v live  m steer  ! interrupt  Esc back"
+        "v live  4 events  ? keys  Esc back  i Inbox"
     };
     render_status_bar(frame, status_area, mode, "RunMap", hints, theme);
 }
@@ -161,8 +165,22 @@ pub(crate) fn render_live_session(
     let mode = if app.steering { "STEER" } else { "VOICE" };
     let hints = if app.steering {
         "Enter send  Esc cancel"
+    } else if app.session_control(yunta_protocol::methods::Method::SessionSteer)
+        && app
+            .active_run
+            .as_ref()
+            .is_some_and(|run| app.run_row(run).has_session())
+    {
+        "m steer  ! interrupt  x stop  Esc back"
+    } else if app
+        .active_run
+        .as_ref()
+        .is_some_and(|run| run.status == yunta_domain::event::RunStatus::Stopped)
+        && app.session_control(yunta_protocol::methods::Method::RunResume)
+    {
+        "u resume  Esc back  i Inbox"
     } else {
-        "j/k scroll  End tail  m steer  ! interrupt  Esc back"
+        "j/k scroll  End tail  Esc back  i Inbox"
     };
     render_status_bar(frame, status_area, mode, "LiveSession", hints, theme);
 }
@@ -467,7 +485,7 @@ fn render_voice_pane(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, theme:
     if app.voice.is_empty() {
         app.voice_scroll = 0;
         lines.push(Line::from(Span::styled(
-            "No live voice messages yet. Press m to steer or ! to interrupt.",
+            "No live voice messages yet.",
             theme.muted(),
         )));
     } else {
@@ -598,18 +616,17 @@ fn render_receipt_tab(
                 ),
                 theme.primary(),
             )));
-            lines.push(Line::from(Span::styled(
-                truncate_to_width(
-                    &format!(
-                        "Delivered: {}   Digest: {}",
-                        receipt.delivered_commit.as_deref().unwrap_or("none"),
-                        receipt.log_digest.as_str()
-                    ),
-                    inner_w,
-                    theme.ellipsis(),
+            for fact in [
+                format!(
+                    "Delivered: {}",
+                    receipt.delivered_commit.as_deref().unwrap_or("none")
                 ),
-                theme.body(),
-            )));
+                format!("Log digest: {}", receipt.log_digest.as_str()),
+            ] {
+                for chunk in hard_wrap_tokens(&fact, inner_w) {
+                    lines.push(Line::styled(chunk, theme.body()));
+                }
+            }
             lines.push(Line::from(Span::styled(
                 truncate_to_width(
                     &format!(

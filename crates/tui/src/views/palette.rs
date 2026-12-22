@@ -206,7 +206,10 @@ fn contextual_keymap_entries(screen: ScreenId) -> Vec<(&'static str, Cow<'static
             rows.extend([
                 ("/", "Filter by project, run, decision, or step"),
                 ("Enter / d", "Inspect the selected case"),
-                ("m", "Open the run map"),
+                ("m / l", "Open the run map / live session"),
+                ("x / u", "Stop / Resume the highlighted run"),
+                ("g", "Preview a local practice run when available"),
+                ("Esc", "Undo an edit or clear an applied filter"),
                 ("v", "Verify the selected receipt"),
                 ("s / r", "Start a run / refresh Inbox"),
             ]);
@@ -240,7 +243,10 @@ fn contextual_keymap_entries(screen: ScreenId) -> Vec<(&'static str, Cow<'static
             rows.extend([
                 ("[ / ] / Tab", "Previous / Next review place"),
                 ("b / f", "Jump to The Change / Findings"),
-                ("p", "Fold / unfold task proof"),
+                ("p / w", "Switch changes and proof / Next file"),
+                ("Q", "Jump to questions"),
+                ("a / x", "Arm approve or accept / adjust when offered"),
+                ("i", "Return to Inbox"),
                 ("h / l / 0", "Pan long code lines left / right / reset"),
                 ("v / n", "Visual passage range / Compose note"),
                 ("Ctrl+E", "Edit the active note in $EDITOR"),
