@@ -4,10 +4,12 @@ import {
   Activity,
   BookOpen,
   Boxes,
+  Building2,
   Cpu,
   FileCode2,
   GitBranch,
   Inbox,
+  Layers,
   Play,
   Search,
   Server,
@@ -80,6 +82,18 @@ export function CommandPalette({
                 </PaletteItem>
                 <PaletteItem onSelect={() => go("/work")} icon={<GitBranch className="h-4 w-4" />}>
                   Work — Runs, Merge Queue, Initiatives
+                </PaletteItem>
+                <PaletteItem
+                  onSelect={() => go("/workspace")}
+                  icon={<Layers className="h-4 w-4" />}
+                >
+                  Workspace — Overview, projects, operations, automations
+                </PaletteItem>
+                <PaletteItem
+                  onSelect={() => go("/settings/organization")}
+                  icon={<Building2 className="h-4 w-4" />}
+                >
+                  Organizations &amp; teams
                 </PaletteItem>
                 <PaletteItem onSelect={() => go("/health")} icon={<Activity className="h-4 w-4" />}>
                   Health

@@ -9,11 +9,16 @@ yunta open <run-id>
 
 ## Navigate the workspace
 
-Use the header to [create a workspace](workspace-and-knowledge.md), change its projects or switch to another product. In **Work → Work items**, select a destination, inspect the preview and confirm the request. Open a run to compare the declared write scope with the files that actually change.
+Use the header to [create a workspace](workspace-and-knowledge.md), change its projects, or switch to another product. Choose **Workspace** in the navigation bar (or **Overview** inside the workspace picker) to open the workspace hub for the active product:
 
+- **Overview & Projects:** Inspect the linked organization, delegated workspace administrators, team project ownership (for visibility only; effective access comes from workspace grants), your effective project access (`read`, `run`, or `approve`), and installed workflows per project with links to Workflow Studio.
+- **Knowledge & Members:** Review attached knowledge sources (with a link to **Knowledge** for search and learning proposals), delegated workspace administrators, and project grants for users, teams (`team:<id>`), and identity groups (`group:<name>`). Delegated workspace administrators update only members and Slack channels—they cannot elevate their own access, view or edit automations, or remove the workspace.
+- **Operations & Automations:** View published operations with declared input/output contracts and operations shared by other workspaces. Unscoped server administrators and owners of the workspace's organization view and edit Slack, GitHub, and Jira [workspace automations](bridges.md#route-work-with-workspace-automations); automations stay hidden from delegated workspace administrators and regular members.
+- **Organizations & Teams:** Open **Settings → Organization** (or **Organizations & teams** in the workspace picker) to manage [organizations and teams](organizations.md). Solo and local use does not require them. Unscoped server administrators create or remove organizations and assign registered projects—saving the first organization or workspace activates workspace project grants server-wide while the server-wide signed policy stays in effect. Organization owners update their organization's name and owners and manage its teams and workspaces.
 - **Today:** Lists every open decision waiting on a human. Choose **Start run** to check workflow readiness (config, providers, and defaults) and fill declared inputs—required inputs appear directly while optional inputs stay grouped under **Workflow inputs**, with drafts isolated per project and workflow.
 - **Project switcher:** On multi-repository daemons, use the header selector to scope runs, workflows, settings, packs, merge queue, knowledge, and Health metrics to one project.
-- **Work → Runs:** Inspect active and past runs, follow live voice output, send steering messages, verify receipts, and read the event trail behind any decision.
+- **Work → Runs & Work items:** Inspect active and past runs, submit standalone or local-continuation requests (including declared operation inputs), open any work item's **History** drawer for revisions, linked runs, and delivery receipts, continue an existing request into a defined initiative, or run read-only **Diagnose request** before confirming any destination (diagnosis never starts a run automatically).
+- **Work → Initiatives:** Define and validate multi-repository [initiatives](cluster-and-initiatives.md#published-operations-as-initiative-dag-stages) combining workflow and published operation stages, wire declared `${stages.<id>.outputs.<name>}` values into downstream inputs, start standalone or from an existing work item, and inspect stage deliveries and outputs.
 
 ## Review changes in Decision Desk
 

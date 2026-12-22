@@ -390,6 +390,7 @@ describe("AppShell maintenance gating and auth retry", () => {
               ]
             : [],
         } as never;
+      if (method === "workspace.workflows") return { workspace: "payments", items: [] } as never;
       if (method === "run.list") return { items: [] } as never;
       return {} as never;
     });
@@ -429,6 +430,20 @@ describe("AppShell maintenance gating and auth retry", () => {
     vi.spyOn(yuntaClient, "initialize").mockResolvedValue(ADMIN_INIT);
     const call = vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
       if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "workspace.list")
+        return {
+          can_manage: true,
+          items: [
+            {
+              id: "shop",
+              name: "Shop",
+              projects: ["api"],
+              can_manage: true,
+              can_configure: true,
+              project_access: { api: "approve" },
+            },
+          ],
+        } as never;
       if (method === "initiative.list")
         return {
           initiatives: [

@@ -81,7 +81,8 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
   const access = useWorkspaceAccess(workspaceReady);
   const runner = hasMinimumRole(initQuery.data?.role, "runner");
   const canRun = runner && access.canStart;
-  const canApprove = hasMinimumRole(initQuery.data?.role, "approver");
+  const canApprove =
+    hasMinimumRole(initQuery.data?.role, "approver") && access.canApproveActiveProject;
   const canAdmin = hasMinimumRole(initQuery.data?.role, "admin");
   const immutableRetention = policyQuery.data?.policy.immutable_run_retention ?? false;
 

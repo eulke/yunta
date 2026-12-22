@@ -10,6 +10,7 @@ import {
   useSyncExternalStore,
 } from "react";
 import { useActiveProject } from "../lib/project";
+import { resolveProjectAccess, resolveWorkspacePermissions } from "../lib/workspaceAccess";
 import {
   extractConflictRevision,
   isUnauthenticatedError,
@@ -25,6 +26,7 @@ import type {
   DecisionNoteParams,
   DecisionResolveParams,
   DecisionView,
+  InitiativeDefineParams,
   KnowledgeGetParams,
   KnowledgeSearchParams,
   KnowledgeSyncParams,
@@ -34,6 +36,8 @@ import type {
   MergeQueueEvictParams,
   MergeQueueItemIdParams,
   MergeQueueStatusView,
+  MethodParams,
+  MethodResult,
   MetricsSummaryParams,
   MigrationApplyParams,
   MigrationDomain,
@@ -53,9 +57,20 @@ import type {
   WorkflowCheckParams,
   WorkflowPlace,
   WorkflowSaveParams,
+  WorkItem,
+  Workspace,
   WorkspacePreviewParams,
 } from "./generated";
 import { type WsConnectionState, YuntaWsStream } from "./ws";
+
+export type OrganizationRecord = MethodResult<"organization.list">["items"][number];
+export type TeamRecord = MethodResult<"team.list">["items"][number];
+export type WorkspaceAutomation = NonNullable<Workspace["automations"]>[number];
+export type WorkspaceWorkflowItem = MethodResult<"workspace.workflows">["items"][number];
+export type WorkDiagnoseParams = MethodParams<"work.diagnose">;
+export type WorkDiagnoseSuggestion = MethodResult<"work.diagnose">["suggestions"][number];
+export type WorkItemHistoryEntry = NonNullable<WorkItem["history"]>[number];
+export type WorkItemRunRef = NonNullable<WorkItem["runs"]>[number];
 
 export const queryKeys = {
   initialize: ["initialize"] as const,
@@ -77,8 +92,14 @@ export const queryKeys = {
       ? (["workflowGraph", { workflow, runId, project }] as const)
       : (["workflowGraph", { workflow, runId }] as const),
   projects: ["projects"] as const,
+  organizations: ["organizations"] as const,
+  teams: ["teams"] as const,
   workspaces: ["workspaces"] as const,
+  workspaceEnabled: ["workspaceEnabled"] as const,
+  workspaceWorkflows: (workspace: string | null) => ["workspaceWorkflows", workspace] as const,
   workItems: ["workItems"] as const,
+  workItemDetail: (id: string, workspace?: string | null) =>
+    ["workItemDetail", workspace ?? null, id] as const,
   mergeQueue: (projectId?: string) => ["mergeQueue", projectId ?? null] as const,
   mergeQueueVerify: (itemId: string) => ["mergeQueueVerify", itemId] as const,
   initiatives: ["initiatives"] as const,
@@ -262,8 +283,13 @@ function invalidateAllRealtimeCaches(
   void queryClient.invalidateQueries({ queryKey: ["preflight"] });
   void queryClient.invalidateQueries({ queryKey: ["workflows"] });
   void queryClient.invalidateQueries({ queryKey: queryKeys.projects });
+  void queryClient.invalidateQueries({ queryKey: queryKeys.organizations });
+  void queryClient.invalidateQueries({ queryKey: queryKeys.teams });
   void queryClient.invalidateQueries({ queryKey: queryKeys.workspaces });
+  void queryClient.invalidateQueries({ queryKey: queryKeys.workspaceEnabled });
+  void queryClient.invalidateQueries({ queryKey: ["workspaceWorkflows"] });
   void queryClient.invalidateQueries({ queryKey: queryKeys.workItems });
+  void queryClient.invalidateQueries({ queryKey: ["workItemDetail"] });
   void queryClient.invalidateQueries({ queryKey: ["mergeQueue"] });
   void queryClient.invalidateQueries({ queryKey: ["mergeQueueVerify"] });
   void queryClient.invalidateQueries({ queryKey: queryKeys.initiatives });
@@ -758,6 +784,16 @@ export function useInitiatives(enabled = true) {
   });
 }
 
+export function useInitiative(id: string | null, enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.initiative(id ?? ""),
+    queryFn: () => yuntaClient.call("initiative.get", { id: id ?? "" }),
+    enabled: enabled && Boolean(id),
+    staleTime: 5_000,
+    retry: false,
+  });
+}
+
 export function usePacks(global = false, enabled = true, project?: string | null) {
   const effectiveProject = global ? null : (project ?? null);
   return useQuery({
@@ -923,6 +959,81 @@ export function useMetricsFlaky(enabled = true) {
   });
 }
 
+export function useOrganizations(enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.organizations,
+    queryFn: () => yuntaClient.call("organization.list", {}),
+    enabled,
+    staleTime: 10_000,
+    retry: false,
+  });
+}
+
+export function useOrganizationMutations() {
+  const qc = useQueryClient();
+  const invalidate = async () => {
+    await Promise.all(
+      [
+        queryKeys.organizations,
+        queryKeys.teams,
+        queryKeys.workspaces,
+        queryKeys.workspaceEnabled,
+      ].map((queryKey) => qc.invalidateQueries({ queryKey })),
+    );
+  };
+  return {
+    save: useMutation({
+      mutationFn: (organization: MethodParams<"organization.save">["organization"]) =>
+        yuntaClient.call("organization.save", { organization }),
+      onSuccess: invalidate,
+      onError: () => void qc.invalidateQueries({ queryKey: queryKeys.organizations }),
+    }),
+    remove: useMutation({
+      mutationFn: (params: MethodParams<"organization.remove">) =>
+        yuntaClient.call("organization.remove", params),
+      onSuccess: invalidate,
+      onError: () => void qc.invalidateQueries({ queryKey: queryKeys.organizations }),
+    }),
+  };
+}
+
+export function useTeams(enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.teams,
+    queryFn: () => yuntaClient.call("team.list", {}),
+    enabled,
+    staleTime: 10_000,
+    retry: false,
+  });
+}
+
+export function useTeamMutations() {
+  const qc = useQueryClient();
+  const invalidate = async () => {
+    await Promise.all(
+      [
+        queryKeys.teams,
+        queryKeys.organizations,
+        queryKeys.workspaces,
+        queryKeys.workspaceEnabled,
+      ].map((queryKey) => qc.invalidateQueries({ queryKey })),
+    );
+  };
+  return {
+    save: useMutation({
+      mutationFn: (team: MethodParams<"team.save">["team"]) =>
+        yuntaClient.call("team.save", { team }),
+      onSuccess: invalidate,
+      onError: () => void qc.invalidateQueries({ queryKey: queryKeys.teams }),
+    }),
+    remove: useMutation({
+      mutationFn: (params: MethodParams<"team.remove">) => yuntaClient.call("team.remove", params),
+      onSuccess: invalidate,
+      onError: () => void qc.invalidateQueries({ queryKey: queryKeys.teams }),
+    }),
+  };
+}
+
 export function useWorkspaces(enabled = true) {
   return useQuery({
     queryKey: queryKeys.workspaces,
@@ -934,22 +1045,81 @@ export function useWorkspaces(enabled = true) {
   });
 }
 
-export function useWorkspaceAccess(enabled: boolean) {
+export function useWorkspaceEnabled(enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.workspaceEnabled,
+    queryFn: () => yuntaClient.call("workspace.enabled", {}),
+    enabled,
+    staleTime: 10_000,
+    retry: false,
+  });
+}
+
+export function useWorkspaceWorkflows(workspace: string | null, enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.workspaceWorkflows(workspace),
+    queryFn: () => yuntaClient.call("workspace.workflows", { workspace: workspace ?? "" }),
+    enabled: enabled && Boolean(workspace),
+    staleTime: 15_000,
+    retry: false,
+  });
+}
+
+export function useWorkspaceAccess(enabled: boolean, workflows?: readonly WorkspaceWorkflowItem[]) {
   const { activeProject, activeWorkspace } = useActiveProject();
+  const initQuery = useInitialize(enabled);
   const catalog = useWorkspaces(enabled && Boolean(activeWorkspace));
   const workspace = catalog.data?.items?.find((item) => item.id === activeWorkspace);
-  const runnableProjects =
-    workspace?.projects.filter(
-      (project) =>
-        catalog.data?.can_manage ||
-        workspace.members?.some((grant) => grant.project === project && grant.access !== "read"),
-    ) ?? [];
+  const needsWorkflowFallback =
+    enabled &&
+    Boolean(activeWorkspace) &&
+    workflows === undefined &&
+    Boolean(workspace) &&
+    workspace?.project_access == null;
+  const workflowsQuery = useWorkspaceWorkflows(activeWorkspace, needsWorkflowFallback);
+
+  const canManageCatalog = Boolean(catalog.data?.can_manage && !catalog.isError);
+  const perms = catalog.isError
+    ? { canManage: false, canConfigure: false }
+    : resolveWorkspacePermissions(workspace, canManageCatalog);
+  const effectiveWorkflows = workflows ?? workflowsQuery.data?.items;
+  const accessOptions = {
+    actorId: initQuery.data?.actor_id,
+    role: initQuery.data?.role,
+    workflows: effectiveWorkflows,
+    catalogCanManage: canManageCatalog,
+  };
+  const projectAccess = (project: string | null | undefined) =>
+    catalog.isError ? null : resolveProjectAccess(workspace, project, accessOptions).access;
+  const canRunProject = (project: string | null | undefined) =>
+    !catalog.isError && resolveProjectAccess(workspace, project, accessOptions).canRun;
+  const readableProjects = catalog.isError
+    ? []
+    : (workspace?.projects.filter((project) => projectAccess(project) !== null) ?? []);
+  const runnableProjects = catalog.isError
+    ? []
+    : (workspace?.projects.filter((project) => canRunProject(project)) ?? []);
+  const activeProjectAccess = projectAccess(activeProject);
   return {
+    init: initQuery,
+    role: initQuery.data?.role,
+    isLoading:
+      initQuery.isLoading ||
+      catalog.isLoading ||
+      (needsWorkflowFallback && workflowsQuery.isLoading),
     catalog,
     workspace,
+    canManageCatalog,
+    canManageWorkspace: perms.canManage,
+    canConfigureWorkspace: perms.canConfigure,
+    projectAccess,
+    canRunProject,
+    readableProjects,
     runnableProjects,
+    canApproveActiveProject: activeWorkspace === null || activeProjectAccess === "approve",
     canStart:
-      activeWorkspace === null || (!catalog.isError && runnableProjects.includes(activeProject)),
+      activeWorkspace === null ||
+      (!catalog.isError && Boolean(workspace) && canRunProject(activeProject)),
   };
 }
 
@@ -958,6 +1128,22 @@ export function useWorkItems(workspace: string | null) {
     queryKey: [...queryKeys.workItems, workspace],
     queryFn: () => yuntaClient.call("work.list", workspace ? { workspace } : {}),
     refetchInterval: 5_000,
+  });
+}
+
+export function useWorkItemDetail(id: string | null, workspace: string | null, enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.workItemDetail(id ?? "", workspace),
+    queryFn: () => yuntaClient.call("work.list", { target: id ?? "" }),
+    enabled: enabled && Boolean(id),
+    staleTime: 5_000,
+    retry: false,
+  });
+}
+
+export function useWorkDiagnose() {
+  return useMutation({
+    mutationFn: (params: WorkDiagnoseParams) => yuntaClient.call("work.diagnose", params),
   });
 }
 
@@ -1347,15 +1533,38 @@ export function useInitiativeMutations() {
   const qc = useQueryClient();
   const invalidate = () => {
     void qc.invalidateQueries({ queryKey: queryKeys.initiatives });
+    void qc.invalidateQueries({ queryKey: ["initiative"] });
     void qc.invalidateQueries({ queryKey: queryKeys.workItems });
+    void qc.invalidateQueries({ queryKey: ["workItemDetail"] });
   };
   return {
+    check: useMutation({
+      mutationFn: (params: InitiativeDefineParams) => yuntaClient.call("initiative.check", params),
+    }),
+    define: useMutation({
+      mutationFn: (params: InitiativeDefineParams) => yuntaClient.call("initiative.define", params),
+      onSuccess: invalidate,
+    }),
     start: useMutation({
-      mutationFn: (id: string) =>
-        yuntaClient.call("initiative.start", {
+      mutationFn: (
+        input:
+          | string
+          | {
+              id: string;
+              workspace?: string | null | undefined;
+              work_item?: string | null | undefined;
+            },
+      ) => {
+        const id = typeof input === "string" ? input : input.id;
+        const workspace =
+          typeof input === "string" ? activeWorkspace : (input.workspace ?? activeWorkspace);
+        const workItem = typeof input === "string" ? undefined : input.work_item;
+        return yuntaClient.call("initiative.start", {
           id,
-          ...(activeWorkspace ? { workspace: activeWorkspace } : {}),
-        }),
+          ...(workspace ? { workspace } : {}),
+          ...(workItem ? { work_item: workItem } : {}),
+        });
+      },
       onSuccess: invalidate,
     }),
     pause: useMutation({

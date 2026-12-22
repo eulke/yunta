@@ -5,6 +5,7 @@ import {
   AlertTriangle,
   BookOpen,
   Boxes,
+  Building2,
   Cpu,
   FileCode2,
   GitBranch,
@@ -61,6 +62,7 @@ const LazyWorkspacePicker = lazy(async () => {
 const PRIMARY_NAV = [
   { to: "/today", label: "Today", icon: Inbox },
   { to: "/work", label: "Work", icon: GitBranch },
+  { to: "/workspace", label: "Workspace", icon: Layers },
   { to: "/editor", label: "Studio", icon: FileCode2 },
   { to: "/health", label: "Health", icon: Activity },
   { to: "/knowledge", label: "Knowledge", icon: BookOpen },
@@ -144,8 +146,12 @@ export function AppShell({ children }: { children: ReactNode }) {
       void queryClient.invalidateQueries({ queryKey: ["metricsSummary"] });
       void queryClient.invalidateQueries({ queryKey: ["metricsFlaky"] });
       void queryClient.invalidateQueries({ queryKey: queryKeys.projects });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.organizations });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.teams });
       void queryClient.invalidateQueries({ queryKey: queryKeys.workspaces });
+      void queryClient.invalidateQueries({ queryKey: ["workspaceWorkflows"] });
       void queryClient.invalidateQueries({ queryKey: queryKeys.workItems });
+      void queryClient.invalidateQueries({ queryKey: ["workItemDetail"] });
       void queryClient.invalidateQueries({ queryKey: queryKeys.policyStatus });
       void queryClient.invalidateQueries({ queryKey: queryKeys.providers });
       void queryClient.invalidateQueries({ queryKey: queryKeys.providerModels });
@@ -352,6 +358,12 @@ export function AppShell({ children }: { children: ReactNode }) {
                 sideOffset={6}
                 className="z-50 min-w-[200px] rounded-md border border-border-default bg-surface-overlay p-1 shadow-md"
               >
+                <MenuLink to="/workspace" icon={<Layers className="h-4 w-4" />}>
+                  Workspace
+                </MenuLink>
+                <MenuLink to="/settings/organization" icon={<Building2 className="h-4 w-4" />}>
+                  Organizations &amp; teams
+                </MenuLink>
                 <MenuLink to="/editor" icon={<FileCode2 className="h-4 w-4" />}>
                   Workflows
                 </MenuLink>
@@ -439,7 +451,7 @@ export function AppShell({ children }: { children: ReactNode }) {
           aria-label="Mobile navigation"
           className="fixed bottom-0 left-0 right-0 z-30 flex lg:hidden items-center justify-around border-t border-border-subtle bg-surface-base px-1 py-1.5"
         >
-          {[PRIMARY_NAV[0], PRIMARY_NAV[1], PRIMARY_NAV[3], PRIMARY_NAV[4]].map((item) => {
+          {[PRIMARY_NAV[0], PRIMARY_NAV[1], PRIMARY_NAV[4], PRIMARY_NAV[5]].map((item) => {
             const Icon = item.icon;
             const active =
               pathname === item.to ||

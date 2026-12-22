@@ -1370,12 +1370,84 @@ async fn vite_assets_route_serves_immutable_files_and_blocks_traversal() {
     .await;
     assert_eq!(dot_status, 404);
 
-    let (trav_status, _, _) = send_req(
+    let trav_status = send_req(
         addr,
         &format!("GET /assets/../index.html HTTP/1.1\r\nHost: {addr}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"),
     )
-    .await;
+    .await
+    .0;
     assert_eq!(trav_status, 404);
+
+    // Exact `/workspace` SPA route supports direct navigation, query params, and session-link
+    // redemption while keeping `/workspace/<unknown>` and unrelated paths 404.
+    let ws_tok_resp = disp
+        .handle(
+            RpcRequest::new(
+                RpcId::Number(204),
+                "token.create",
+                json!({
+                    "name": "workspace-deep-link",
+                    "role": "admin",
+                    "purpose": "gate_link"
+                }),
+            ),
+            Surface::Cli,
+        )
+        .await;
+    assert!(ws_tok_resp.error.is_none());
+    let ws_tok = ws_tok_resp
+        .result
+        .unwrap()
+        .get("token")
+        .and_then(|v| v.as_str())
+        .unwrap()
+        .to_string();
+
+    let (ws_redeem_status, ws_redeem_hdrs, _) = send_req(
+        addr,
+        &format!(
+            "GET /workspace?t={ws_tok}&tab=members HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert_eq!(ws_redeem_status, 303);
+    let ws_location = ws_redeem_hdrs
+        .lines()
+        .find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.trim().eq_ignore_ascii_case("location").then(|| v.trim())
+        })
+        .expect("Location header present");
+    assert_eq!(ws_location, "/workspace?tab=members");
+    let ws_cookie = extract_set_cookie(&ws_redeem_hdrs).expect("session cookie");
+
+    for path in ["/workspace", "/workspace?tab=members"] {
+        let (st, hdrs, body) = send_req(
+            addr,
+            &format!(
+                "GET {path} HTTP/1.1\r\nHost: {addr}\r\nCookie: {ws_cookie}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(st, 200, "expected 200 for {path}");
+        assert!(
+            hdrs.to_ascii_lowercase()
+                .contains("cache-control: no-store"),
+            "expected no-store on {path}, got:\n{hdrs}"
+        );
+        assert!(String::from_utf8_lossy(&body).contains("/assets/index-abc123.js"));
+    }
+
+    for missing in ["/workspace/unknown", "/not-a-route"] {
+        let (st, _, _) = send_req(
+            addr,
+            &format!(
+                "GET {missing} HTTP/1.1\r\nHost: {addr}\r\nCookie: {ws_cookie}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(st, 404, "expected 404 for {missing}");
+    }
 
     srv.stop().await;
 }

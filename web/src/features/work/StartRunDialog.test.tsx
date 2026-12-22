@@ -973,6 +973,7 @@ describe("StartRunDialog", () => {
             },
           ],
         } as never;
+      if (method === "workspace.workflows") return { workspace: "checkout", items: [] } as never;
       if (method === "workflow.list") return { items: WORKFLOWS } as never;
       if (method === "run.preflight")
         return {

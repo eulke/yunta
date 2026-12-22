@@ -17,6 +17,7 @@ import type { RunDetailTab } from "../features/runs/RunDetailPage";
 import type { SettingsScope } from "../features/settings/SettingsPage";
 import { TodayPage } from "../features/today/TodayPage";
 import type { RunStatusFilter, WorkSearchParams, WorkTab } from "../features/work/WorkPage";
+import type { WorkspaceSearchParams, WorkspaceTab } from "../features/workspace/WorkspacePage";
 
 // Route-level code splitting keeps the initial /today bundle lean (<= 250 KiB gz)
 // and defers @shikijs/core, echarts, @xyflow/react, CodeMirror, and domain-wasm
@@ -74,6 +75,11 @@ const LazyProvidersPage = lazy(async () => {
 const LazyDaemonPage = lazy(async () => {
   const mod = await import("../features/admin/DaemonPage");
   return { default: mod.DaemonPage };
+});
+
+const LazyWorkspacePage = lazy(async () => {
+  const mod = await import("../features/workspace/WorkspacePage");
+  return { default: mod.WorkspacePage };
 });
 
 function RouteFallback({ label }: { label: string }) {
@@ -408,6 +414,34 @@ const daemonRoute = createRoute({
   ),
 });
 
+const workspaceRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/workspace",
+  validateSearch: (search: Record<string, unknown>): WorkspaceSearchParams => {
+    const out: WorkspaceSearchParams = {};
+    if (
+      search.tab === "overview" ||
+      search.tab === "projects" ||
+      search.tab === "knowledge" ||
+      search.tab === "members" ||
+      search.tab === "operations" ||
+      search.tab === "automations" ||
+      search.tab === "settings"
+    ) {
+      out.tab = search.tab as WorkspaceTab;
+    }
+    return out;
+  },
+  component: function WorkspaceRouteView() {
+    const search = workspaceRoute.useSearch();
+    return (
+      <Suspense fallback={<RouteFallback label="Loading workspace" />}>
+        <LazyWorkspacePage search={search} />
+      </Suspense>
+    );
+  },
+});
+
 const queueRedirectRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/queue",
@@ -440,6 +474,7 @@ const routeTree = rootRoute.addChildren([
   packsRoute,
   providersRoute,
   daemonRoute,
+  workspaceRoute,
   queueRedirectRoute,
   initiativesRedirectRoute,
 ]);
