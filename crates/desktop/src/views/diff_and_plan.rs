@@ -3,8 +3,8 @@
 //! controls, and syntax-highlighted file buffer renderer.
 //!
 //! All syntax spans map 1:1 to `surco_tokens::SyntaxPalette` via [`crate::syntax`].
-//! Decision foot actions strictly arm the Layer 2 [`ConfirmationSheet`] and never
-//! approve in a single click.
+//! On wide panes the questions and action strip sit beside the evidence. Smaller panes
+//! put the strip below it. Both layouts arm the same [`ConfirmationSheet`].
 //!
 //! Words come from the view: an option's button reads the engine's label when the view gives
 //! one, and the summary paints the drift a failure carries as the engine words it. A withheld
@@ -36,6 +36,7 @@ use yunta_protocol::methods::DecisionNoteParams;
 use yunta_protocol::views::{DecisionMenuEntry, DecisionView, FindingView};
 use yunta_render::plan::{option_label, runner_change_line};
 
+use super::components::{heading, plural, run_identity, stage_name, stages, Icon};
 use crate::actions::PRIMARY_MOD_LABEL;
 use crate::connection::DaemonConnection;
 use crate::syntax::{
@@ -51,23 +52,49 @@ use crate::workspace::{
     WindowOrigin,
 };
 
-/// Width in logical pixels of the left 7-place navigation rail inside Plan Review (`168px`).
-const PLACE_RAIL_WIDTH_PX: f32 = 168.0;
-
-/// Maximum place items visible simultaneously in compact rail windowing (`5` rows).
-const COMPACT_RAIL_WINDOW_SIZE: usize = 5;
-
-/// Viewport width threshold below which the place rail windows compactly (`920px`).
-const COMPACT_RAIL_BREAKPOINT_PX: f32 = 920.0;
-
-/// Sticky plan review foot strip height in logical pixels (`34px`).
-const REVIEW_FOOT_STRIP_PX: f32 = 34.0;
+/// A 330px decision column leaves at least 550px for the file and line gutters.
+const REVIEW_SPLIT_WIDTH: f32 = 880.0;
 
 /// Line-number gutter width in logical pixels for unified diff rows (`42px`).
 const DIFF_GUTTER_PX: f32 = 42.0;
 
 /// Maximum scrollable height in logical pixels for read-only operation inputs on a decision (`240px`).
 const DECISION_OPERATION_INPUTS_MAX_HEIGHT_PX: f32 = 240.0;
+
+/// A private passage belongs to a single decision, even if the next round edits the same lines.
+pub(super) struct DraftPassage<'a> {
+    file: &'a str,
+    start: usize,
+    end: usize,
+    text: &'a str,
+}
+
+pub(super) fn draft_passages<'a>(
+    state: &'a DesktopStore,
+    run: &RunId,
+    decision: &DecisionId,
+) -> impl Iterator<Item = DraftPassage<'a>> {
+    let prefix = format!("{decision}:");
+    state
+        .sessions
+        .get(run.as_str())
+        .into_iter()
+        .flat_map(|session| &session.note_drafts)
+        .filter_map(move |(key, text)| {
+            let (range, file) = key.strip_prefix(&prefix)?.split_once('@')?;
+            let (start, end) = range.split_once('-').unwrap_or((range, range));
+            let start = start.parse().ok()?;
+            let end = end.parse().ok()?;
+            (start > 0 && start <= end && !file.is_empty() && !text.trim().is_empty()).then_some(
+                DraftPassage {
+                    file,
+                    start,
+                    end,
+                    text,
+                },
+            )
+        })
+}
 
 /// Exact task/path prefix matcher pairing findings to plan tasks without naive substring collisions.
 #[must_use]
@@ -124,7 +151,7 @@ pub fn finding_matches_task(finding: &FindingView, task: &TaskItem) -> bool {
     })
 }
 
-/// Computes a vertically windowed slice `[start..end)` of `total` rail items centered around `active`.
+/// Centers a bounded strip of workflow stages on the active node.
 #[must_use]
 pub fn windowed_rail_range(total: usize, active: usize, max_visible: usize) -> (usize, usize) {
     if total <= max_visible || max_visible == 0 {
@@ -156,7 +183,7 @@ pub struct PlanReviewView {
     note_composer_open: bool,
     note_composer_text: String,
     last_seen_committed_note_seq: u64,
-    rail_window_offset: usize,
+    panel_collapsed: bool,
     last_diff_mode: DiffViewMode,
     cached_diff_sig: Option<(DecisionId, String, u64)>,
     cached_unified: Vec<DiffRow>,
@@ -211,9 +238,9 @@ impl PlanReviewView {
         .detach();
 
         cx.observe(&store, |this, store, cx| {
-            let (theme, is_readonly, committed) = {
+            let (theme, committed) = {
                 let s = store.read(cx);
-                (s.theme, s.is_read_only(), s.last_committed_note.clone())
+                (s.theme, s.last_committed_note.clone())
             };
             if let Some((rid, did, committed_key, submitted_text, seq)) = committed {
                 if seq > this.last_seen_committed_note_seq {
@@ -230,17 +257,16 @@ impl PlanReviewView {
                     }
                 }
             }
-            let dec_closed = this
+            let disabled = this
                 .decision_id
                 .as_ref()
-                .and_then(|id| store.read(cx).loaded_decisions.get(id))
-                .is_some_and(|d| !d.open);
-            let disabled = is_readonly || dec_closed;
+                .is_none_or(|id| !store.read(cx).review_editable(id));
             this.note_input.update(cx, |inp, _| {
                 inp.set_theme(theme);
                 inp.set_disabled(disabled, None);
             });
-            for inp in this.question_inputs.values() {
+            for ((_, id, _), inp) in &this.question_inputs {
+                let disabled = !store.read(cx).review_editable(id);
                 inp.update(cx, |i, _| {
                     i.set_theme(theme);
                     i.set_disabled(disabled, None);
@@ -280,7 +306,7 @@ impl PlanReviewView {
             note_composer_open: false,
             note_composer_text: String::new(),
             last_seen_committed_note_seq: initial_committed_seq,
-            rail_window_offset: 0,
+            panel_collapsed: false,
             last_diff_mode: initial_mode,
             cached_diff_sig: None,
             cached_unified: Vec::new(),
@@ -292,6 +318,9 @@ impl PlanReviewView {
     pub fn set_target(&mut self, run_id: RunId, decision_id: DecisionId) {
         if self.run_id.as_ref() != Some(&run_id) || self.decision_id.as_ref() != Some(&decision_id)
         {
+            if self.decision_id.is_some() {
+                self.active_place = PlanPlace::Summary;
+            }
             self.run_id = Some(run_id);
             self.decision_id = Some(decision_id);
             self.active_diff_file = None;
@@ -353,6 +382,88 @@ impl PlanReviewView {
         let handle = self.note_input.read(cx).focus_handle(cx);
         window.focus(&handle, cx);
         cx.notify();
+    }
+
+    fn draft_rows(
+        &self,
+        dec: &DecisionView,
+        theme: &DesktopTheme,
+        cx: &Context<Self>,
+    ) -> Vec<gpui::Div> {
+        let state = self.store.read(cx);
+        let drafts = draft_passages(state, &dec.run, &dec.id);
+        drafts
+            .enumerate()
+            .map(|(idx, draft)| {
+                let file = draft.file.to_owned();
+                let (start, end) = (draft.start, draft.end);
+                let range = if start == end {
+                    format!("L{start}")
+                } else {
+                    format!("L{start}–{end}")
+                };
+                let can_edit = state.review_editable(&dec.id)
+                    && (dec.diff_files.contains_key(&file) || dec.proof_files.contains_key(&file));
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_shrink_0()
+                    .gap(theme.scaled(6.))
+                    .p(theme.scaled(14.))
+                    .rounded(theme.scaled(7.))
+                    .bg(theme.surface_subtle())
+                    .child(heading(
+                        format!("Unsent draft · {file} · {range}"),
+                        13.,
+                        theme,
+                    ))
+                    .child(
+                        div()
+                            .text_size(theme.scaled(13.))
+                            .child(draft.text.to_owned()),
+                    )
+                    .when(can_edit, |row| {
+                        row.child(
+                            div()
+                                .id(("resume-draft", idx))
+                                .debug_selector(|| format!("resume-draft-{idx}"))
+                                .cursor_pointer()
+                                .text_color(theme.tone_accent_fg())
+                                .text_size(theme.scaled(12.))
+                                .child("Continue writing")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    let Some(id) = &this.decision_id else { return };
+                                    let store = this.store.clone();
+                                    let state = store.read(cx);
+                                    if !state.review_editable(id) {
+                                        return;
+                                    }
+                                    let Some(dec) = state.loaded_decisions.get(id) else {
+                                        return;
+                                    };
+                                    this.ensure_diff_cache(&file, dec, state);
+                                    this.active_place = PlanPlace::Diff;
+                                    this.selected_line_anchor = Some(start);
+                                    this.select_diff_line(
+                                        Some(file.clone()),
+                                        end,
+                                        true,
+                                        window,
+                                        cx,
+                                    );
+                                    if let Some(ix) = this
+                                        .cached_unified
+                                        .iter()
+                                        .position(|r| r.new_line == Some(start))
+                                    {
+                                        this.diff_scroll
+                                            .scroll_to_item(ix, gpui::ScrollStrategy::Center);
+                                    }
+                                })),
+                        )
+                    })
+            })
+            .collect()
     }
 
     fn is_any_text_input_focused(&self, window: &Window, cx: &App) -> bool {
@@ -528,11 +639,9 @@ impl PlanReviewView {
         let Some(run_id) = self.run_id.clone() else {
             return;
         };
-        let (theme, is_readonly) = {
-            let s = self.store.read(cx);
-            (s.theme, s.is_read_only())
-        };
-        let disabled = is_readonly || !dec.open;
+        let state = self.store.read(cx);
+        let theme = state.theme;
+        let disabled = !state.review_editable(&dec.id);
 
         for q in &qdoc.questions {
             if q.kind != QuestionType::Text {
@@ -668,11 +777,7 @@ impl PlanReviewView {
                 cx.notify();
             }),
             "q" => self.active_place = PlanPlace::Questions,
-            "n" if self.active_place == PlanPlace::Diff
-                && dec.open
-                && s.can_answer_decision(&id)
-                && s.online() =>
-            {
+            "n" if self.active_place == PlanPlace::Diff && s.review_editable(&id) => {
                 let Some((_, file, _)) = &self.cached_diff_sig else {
                     return;
                 };
@@ -733,10 +838,13 @@ impl Render for PlanReviewView {
             .read(cx)
             .pending_plan_jump
             .as_ref()
-            .filter(|(orig, _, _)| *orig == self.origin)
+            .filter(|(orig, id, _, _)| *orig == self.origin && *id == decision_id)
             .cloned();
-        if let Some((_, jump_place, jump_file)) = pending_jump {
+        if let Some((_, _, jump_place, jump_file)) = pending_jump {
+            self.last_store_place = self.store.read(cx).plan_review_ui.active_place;
             self.active_place = jump_place;
+            let focus = self.focus.clone();
+            window.defer(cx, move |window, cx| window.focus(&focus, cx));
             if let Some(f) = jump_file {
                 self.active_diff_file = Some(f);
             }
@@ -803,6 +911,10 @@ impl Render for PlanReviewView {
                 .into_any_element();
         };
 
+        // A session switch can notify observers before this pane binds the new decision.
+        self.note_input.update(cx, |input, _| {
+            input.set_disabled(is_readonly || !dec.open, None)
+        });
         self.ensure_question_inputs(&dec, cx);
         let lines = decision_place_lines(&dec, words.as_ref());
 
@@ -882,173 +994,147 @@ impl Render for PlanReviewView {
             self.ensure_diff_cache(f, &dec, store_ref);
         }
 
-        let compact_rail = f32::from(window.viewport_size().width) < COMPACT_RAIL_BREAKPOINT_PX;
-        let active_place_idx = PlanPlace::ALL
-            .iter()
-            .position(|p| *p == self.active_place)
-            .unwrap_or(0);
-        let max_offset = PlanPlace::ALL
-            .len()
-            .saturating_sub(COMPACT_RAIL_WINDOW_SIZE);
-        let (rail_start, rail_end) = if compact_rail {
-            let start = if active_place_idx < self.rail_window_offset
-                || active_place_idx >= self.rail_window_offset + COMPACT_RAIL_WINDOW_SIZE
-            {
-                let (s, _) = windowed_rail_range(
-                    PlanPlace::ALL.len(),
-                    active_place_idx,
-                    COMPACT_RAIL_WINDOW_SIZE,
-                );
-                self.rail_window_offset = s;
-                s
-            } else {
-                self.rail_window_offset.min(max_offset)
-            };
-            (
-                start,
-                (start + COMPACT_RAIL_WINDOW_SIZE).min(PlanPlace::ALL.len()),
-            )
-        } else {
-            (0, PlanPlace::ALL.len())
-        };
-
-        let mut rail = div()
-            .w(px(PLACE_RAIL_WIDTH_PX))
-            .h_full()
+        let s = self.store.read(cx);
+        let width = super::components::pane_width(s, self.origin, window) / theme.zoom;
+        let compact = width < 680. || f32::from(window.viewport_size().height) / theme.zoom < 560.;
+        let has_panel = width >= REVIEW_SPLIT_WIDTH
+            && dec
+                .questions
+                .as_ref()
+                .is_some_and(|q| !q.questions.is_empty());
+        let side = has_panel && !self.panel_collapsed && self.active_place != PlanPlace::Questions;
+        let run = s.runs.iter().find(|r| r.id == run_id);
+        let mut header = div()
             .flex()
             .flex_col()
-            .bg(theme.surface_subtle())
-            .border_r_1()
+            .flex_shrink_0()
+            .gap(theme.scaled(7.))
+            .px(theme.scaled(if compact { 14. } else { 22. }))
+            .py(theme.scaled(if compact { 8. } else { 15. }))
+            .border_b_1()
             .border_color(theme.border_subtle())
-            .p(theme.space(surco_tokens::Space::Sm))
-            .gap(theme.space(surco_tokens::Space::Xxs))
-            .child(
-                div()
-                    .px(theme.space(surco_tokens::Space::Sm))
-                    .pb(theme.space(surco_tokens::Space::Xs))
-                    .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(theme.ink_muted())
-                    .child("REVIEW"),
-            );
-
-        if rail_start > 0 {
-            rail = rail.child(
-                div()
-                    .id("plan-rail-scroll-up")
-                    .cursor_pointer()
-                    .px(theme.space(surco_tokens::Space::Sm))
-                    .py(theme.space(surco_tokens::Space::Xxs))
-                    .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
-                    .hover(|st| st.bg(theme.control_highlight()))
-                    .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
-                    .text_color(theme.ink_muted())
-                    .child(SharedString::from(format!("▲ +{rail_start} above")))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.rail_window_offset = this.rail_window_offset.saturating_sub(1);
-                        cx.notify();
-                    })),
-            );
-        }
-
-        for place in PlanPlace::ALL.get(rail_start..rail_end).unwrap_or(&[]) {
-            let place = *place;
-            let is_active = place == self.active_place;
-            let badge_count = match place {
-                PlanPlace::Summary => dec.operation_inputs.len(),
-                PlanPlace::Tasks => dec.plan.as_ref().map_or(0, |p| p.tasks.len()),
-                PlanPlace::Diff => diff_file_names.len(),
-                PlanPlace::Proof => dec.base_criteria.len() + dec.proof_files.len(),
-                PlanPlace::Questions => dec.questions.as_ref().map_or(0, |q| q.questions.len()),
-                PlanPlace::FindingsNotes => dec.findings.len() + dec.notes.len(),
-                _ => 0,
-            };
-            let visited = opened_places.contains(place.place_key());
-            rail = rail.child(
-                div()
-                    .id(SharedString::from(format!(
-                        "plan-place-{}",
-                        place.place_key()
-                    )))
-                    .cursor_pointer()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .px(theme.space(surco_tokens::Space::Sm))
-                    .py(theme.space(surco_tokens::Space::Xs))
-                    .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
-                    .bg(if is_active {
-                        theme.control_selected()
-                    } else {
-                        gpui::transparent_black()
-                    })
-                    .hover(|st| st.bg(theme.control_highlight()))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.active_place = place;
-                        this.mark_and_emit_place_opened(place.place_key().to_string(), cx);
-                        window.focus(&this.focus, cx);
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(theme.space(surco_tokens::Space::Sm))
-                            .child(
-                                div()
-                                    .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
-                                    .text_color(if visited {
-                                        theme.tone_success_fg()
-                                    } else {
-                                        theme.ink_disabled()
-                                    })
-                                    .child(if visited { "✓" } else { "·" }),
-                            )
-                            .child(
-                                div()
-                                    .text_size(theme.scaled(12.5))
-                                    .font_weight(if is_active {
-                                        gpui::FontWeight::SEMIBOLD
-                                    } else {
-                                        gpui::FontWeight::NORMAL
-                                    })
-                                    .text_color(if is_active {
-                                        theme.ink_primary()
-                                    } else {
-                                        theme.ink_body()
-                                    })
-                                    .child(place.label()),
-                            ),
-                    )
-                    .when(badge_count > 0, |row| {
+            .text_size(theme.scaled(12.))
+            .text_color(theme.ink_muted());
+        if let Some(run) = run {
+            let (key, title) = run_identity(run);
+            let location = super::factory_views::run_destination(run);
+            let store = self.store.clone();
+            let connection = self.connection.clone();
+            let target = crate::inbox::InboxTarget::Run(run.id.clone());
+            let crumbs = div()
+                .flex()
+                .items_center()
+                .gap(theme.scaled(7.))
+                .child(Icon::Folder.draw(&theme, 15., theme.ink_muted()))
+                .when_some(location, |row, name| {
+                    row.child(div().min_w_0().truncate().child(name))
+                        .child(Icon::Next.draw(&theme, 13., theme.ink_muted()))
+                })
+                .child(key)
+                .child(Icon::Next.draw(&theme, 13., theme.ink_muted()))
+                .child(div().min_w_0().truncate().child(run.workflow.clone()))
+                .child(div().flex_1())
+                .when(
+                    has_panel && self.active_place != PlanPlace::Questions,
+                    |row| {
                         row.child(
                             div()
-                                .font_family(mono_font_family())
-                                .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
-                                .text_color(theme.ink_muted())
-                                .child(SharedString::from(badge_count.to_string())),
+                                .id("toggle-review-panel")
+                                .cursor_pointer()
+                                .text_color(theme.tone_accent_fg())
+                                .child(if self.panel_collapsed {
+                                    "Show decision"
+                                } else {
+                                    "Hide decision"
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.panel_collapsed = !this.panel_collapsed;
+                                    cx.notify();
+                                })),
                         )
-                    }),
-            );
+                    },
+                )
+                .child(
+                    div()
+                        .id("review-run-map")
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(theme.scaled(5.))
+                        .hover(|st| st.text_color(theme.tone_accent_fg()))
+                        .child(Icon::Studio.draw(&theme, 14., theme.ink_body()))
+                        .child("Run map")
+                        .on_click(move |_, _, cx| {
+                            store.update(cx, |s, cx| {
+                                s.open_case(&target);
+                                cx.notify();
+                            });
+                            connection.update(cx, |c, cx| c.sync_active_session_data(cx));
+                        }),
+                );
+            header = header
+                .child(crumbs)
+                .child(heading(title, if compact { 17. } else { 22. }, &theme).truncate());
+            if !compact {
+                header = header.child(stages(run, &dec.node, &theme));
+            }
         }
 
-        if rail_end < PlanPlace::ALL.len() {
-            let below = PlanPlace::ALL.len() - rail_end;
-            rail = rail.child(
+        let mut tabs = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .flex_shrink_0()
+            .gap(theme.scaled(4.))
+            .px(theme.scaled(13.))
+            .border_b_1()
+            .border_color(theme.border_subtle());
+        for place in PlanPlace::ALL {
+            let is_active = place == self.active_place;
+            let (text, count) = match place {
+                PlanPlace::Summary => (
+                    if dec.plan.is_some() {
+                        "Plan"
+                    } else {
+                        "Summary"
+                    },
+                    dec.operation_inputs.len(),
+                ),
+                PlanPlace::Design => ("Design", 0),
+                PlanPlace::Tasks => ("Tasks", dec.plan.as_ref().map_or(0, |p| p.tasks.len())),
+                PlanPlace::Diff => ("Changes", dec.diff_files.len()),
+                PlanPlace::Proof => ("Proof", dec.proof_files.len()),
+                PlanPlace::Questions => ("Questions", unanswered.len()),
+                PlanPlace::FindingsNotes => ("Notes", dec.notes.len()),
+            };
+            let label = if count > 0 && !compact {
+                format!("{text}  {count}")
+            } else {
+                text.into()
+            };
+            let id = format!("plan-place-{}", place.place_key());
+            tabs = tabs.child(
                 div()
-                    .id("plan-rail-scroll-down")
+                    .id(SharedString::from(id.clone()))
+                    .debug_selector(|| id)
+                    .role(gpui::Role::Button)
+                    .aria_label(place.label())
                     .cursor_pointer()
-                    .px(theme.space(surco_tokens::Space::Sm))
-                    .py(theme.space(surco_tokens::Space::Xxs))
-                    .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
+                    .px(theme.scaled(if compact { 6. } else { 9. }))
+                    .py(theme.scaled(10.))
+                    .text_size(theme.scaled(12.5))
+                    .text_color(theme.ink_body())
+                    .when(is_active, |tab| {
+                        tab.text_color(theme.tone_accent_fg())
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .border_b_2()
+                            .border_color(theme.tone_accent_fg())
+                    })
                     .hover(|st| st.bg(theme.control_highlight()))
-                    .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
-                    .text_color(theme.ink_muted())
-                    .child(SharedString::from(format!("▼ +{below} below")))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.rail_window_offset = (this.rail_window_offset + 1).min(max_offset);
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.active_place = place;
+                        window.focus(&this.focus, cx);
                         cx.notify();
                     })),
             );
@@ -1081,16 +1167,18 @@ impl Render for PlanReviewView {
             PlanPlace::Questions => {
                 self.render_questions_place(&run_id, &dec, &unanswered, is_readonly, &theme, cx)
             }
-            PlanPlace::FindingsNotes => render_findings_notes_place(&dec, &theme),
+            PlanPlace::FindingsNotes => {
+                render_findings_notes_place(&dec, &theme, self.draft_rows(&dec, &theme, cx))
+            }
         };
 
         let mut menu_buttons = div()
             .flex()
-            .flex_row()
+            .flex_wrap()
             .items_center()
             .gap(theme.space(surco_tokens::Space::Sm));
         let store_ref = self.store.read(cx);
-        for (idx, line) in lines.iter().enumerate() {
+        for line in &lines {
             if line.kind == PlaceLineKind::Resolved {
                 menu_buttons = menu_buttons.child(
                     div()
@@ -1104,7 +1192,12 @@ impl Render for PlanReviewView {
                 );
             }
             if let PlaceLineKind::Option(option) = &line.kind {
-                let Some(entry) = dec.menu.iter().find(|entry| &entry.option == option) else {
+                let Some((idx, entry)) = dec
+                    .menu
+                    .iter()
+                    .enumerate()
+                    .find(|(_, entry)| &entry.option == option)
+                else {
                     continue;
                 };
                 let req_blocked = store_ref.option_requires_questions(&dec.id, &entry.option)
@@ -1126,6 +1219,11 @@ impl Render for PlanReviewView {
                             entry.option
                         )))
                         .debug_selector(|| format!("decision-option-{opt_id}"))
+                        .role(gpui::Role::Button)
+                        .min_h(theme.scaled(30.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
                         .when(pressable, |el| el.cursor_pointer())
                         .px(theme.space(surco_tokens::Space::Md))
                         .py(theme.space(surco_tokens::Space::Xs))
@@ -1166,61 +1264,151 @@ impl Render for PlanReviewView {
             }
         }
 
-        let foot_strip = div()
+        let mut actions = div()
+            .id("review-actions")
             .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .h(theme.scaled(REVIEW_FOOT_STRIP_PX))
-            .px(theme.space(surco_tokens::Space::Md))
-            .bg(theme.surface_subtle())
+            .flex_col()
+            .flex_shrink_0()
+            .gap(theme.scaled(8.))
+            .px(theme.scaled(16.))
+            .py(theme.scaled(11.))
+            .max_h(theme.scaled(if side { 240. } else { 132. }))
+            .overflow_y_scroll()
             .border_t_1()
             .border_color(theme.border_subtle())
-            .child(
+            .text_color(theme.ink_muted())
+            .text_size(theme.scaled(12.));
+        let mut status = div()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap(theme.scaled(8.))
+            .child(format!(
+                "d/{} · {} · {}",
+                short_decision_id(&dec.id),
+                plural(dec.notes.len(), "note"),
+                plural(dec.findings.len(), "finding")
+            ));
+        if is_readonly {
+            let s = self.store.read(cx);
+            let reason = if !s.online() {
+                "Offline · Reconnect to answer"
+            } else if s.stale_decisions.contains(&dec.id) {
+                "This review changed · Refresh before answering"
+            } else {
+                "Read-only access"
+            };
+            status = status.child(div().text_color(theme.tone_warning_fg()).child(reason));
+        } else if !unanswered.is_empty() {
+            status = status.child(
                 div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(theme.space(surco_tokens::Space::Md))
-                    .child(
+                    .id("review-strip-jump-questions")
+                    .cursor_pointer()
+                    .text_color(theme.tone_warning_fg())
+                    .child(format!("Answer required · {}", unanswered.join(", ")))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.active_place = PlanPlace::Questions;
+                        cx.notify();
+                    })),
+            );
+        }
+        if side {
+            if let Some(entry) = dec.menu.iter().find(|entry| {
+                entry.offered && entry.option.as_str() == "approve" && !entry.next_nodes.is_empty()
+            }) {
+                let next = entry
+                    .next_nodes
+                    .iter()
+                    .map(stage_name)
+                    .collect::<Vec<_>>()
+                    .join(" → ");
+                let tasks = entry
+                    .next_task_count
+                    .map(|n| format!(" · {}", plural(n, "task")))
+                    .unwrap_or_default();
+                actions = actions.child(
+                    div()
+                        .text_color(theme.ink_body())
+                        .child(format!("On approval · {next}{tasks}")),
+                );
+            }
+        }
+        actions = actions.child(status).child(menu_buttons);
+        let evidence = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(tabs)
+            .child(place_body);
+        let mut body = div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .overflow_hidden()
+            .child(evidence);
+        let mut bottom = None;
+        if side {
+            let questions =
+                self.render_questions_place(&run_id, &dec, &unanswered, is_readonly, &theme, cx);
+            let open = dec.findings.iter().filter(|f| !f.settled).count();
+            let panel = div()
+                .id("review-decision-panel")
+                .debug_selector(|| "review-decision-panel".into())
+                .flex_shrink_0()
+                .w(theme.scaled(330.))
+                .flex()
+                .flex_col()
+                .border_l_1()
+                .border_color(theme.border_subtle())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(theme.scaled(8.))
+                        .px(theme.scaled(16.))
+                        .h(theme.scaled(42.))
+                        .flex_shrink_0()
+                        .border_b_1()
+                        .border_color(theme.border_subtle())
+                        .child(Icon::Waiting.draw(&theme, 16., theme.tone_warning_fg()))
+                        .child(heading(
+                            if dec.plan.is_some() {
+                                "Plan review"
+                            } else {
+                                "Decision"
+                            },
+                            15.,
+                            &theme,
+                        )),
+                )
+                .when(open > 0, |col| {
+                    col.child(
                         div()
-                            .font_family(mono_font_family())
-                            .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
-                            .text_color(theme.ink_muted())
-                            .child(SharedString::from(format!(
-                                "d/{} | {} notes | {} findings",
-                                short_decision_id(&dec.id),
-                                dec.notes.len(),
-                                dec.findings.len()
-                            ))),
+                            .id("review-open-findings")
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .px(theme.scaled(16.))
+                            .pt(theme.scaled(14.))
+                            .gap(theme.scaled(7.))
+                            .text_size(theme.scaled(12.))
+                            .text_color(theme.tone_warning_fg())
+                            .child(Icon::Flag.draw(&theme, 15., theme.tone_warning_fg()))
+                            .child(plural(open, "open finding"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.active_place = PlanPlace::FindingsNotes;
+                                cx.notify();
+                            })),
                     )
-                    .when(!unanswered.is_empty(), |row| {
-                        row.child(
-                            div()
-                                .id("review-strip-jump-questions")
-                                .cursor_pointer()
-                                .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
-                                .text_color(theme.tone_warning_fg())
-                                .child(SharedString::from(format!(
-                                    "Answer required: {}",
-                                    unanswered.join(", ")
-                                )))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.active_place = PlanPlace::Questions;
-                                    cx.notify();
-                                })),
-                        )
-                    })
-                    .when(is_readonly, |row| {
-                        row.child(
-                            div()
-                                .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
-                                .text_color(theme.tone_info_fg())
-                                .child("Read-only access"),
-                        )
-                    }),
-            )
-            .child(menu_buttons);
+                })
+                .child(questions)
+                .child(actions);
+            body = body.child(panel);
+        } else {
+            bottom = Some(actions);
+        }
 
         div()
             .id("plan-review-desk-root")
@@ -1231,22 +1419,8 @@ impl Render for PlanReviewView {
             .overflow_hidden()
             .bg(theme.surface_base())
             .on_key_down(cx.listener(Self::handle_key_down))
-            .child(
-                div()
-                    .flex_1()
-                    .flex()
-                    .flex_row()
-                    .overflow_hidden()
-                    .child(rail)
-                    .child(
-                        div()
-                            .flex_1()
-                            .flex()
-                            .flex_col()
-                            .overflow_hidden()
-                            .child(place_body),
-                    ),
-            )
+            .child(header)
+            .child(body)
             .children(render_decision_message(&lines, &theme))
             .when_some(
                 self.store
@@ -1261,7 +1435,7 @@ impl Render for PlanReviewView {
                     )
                 },
             )
-            .child(foot_strip)
+            .children(bottom)
             .into_any_element()
     }
 }
@@ -1292,17 +1466,21 @@ impl PlanReviewView {
             .border_color(theme.border_subtle());
 
         let mut file_pills = div()
+            .id("review-diff-files")
             .flex()
-            .flex_row()
+            .flex_1()
+            .min_w_0()
             .items_center()
             .gap(theme.space(surco_tokens::Space::Xs))
-            .overflow_hidden();
+            .overflow_x_scroll();
         for (idx, f) in diff_files.iter().enumerate() {
             let is_sel = active_file == Some(f.as_str());
             let f_click = f.clone();
             file_pills = file_pills.child(
                 div()
                     .id(SharedString::from(format!("diff-file-tab-{idx}-{f}")))
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
                     .cursor_pointer()
                     .px(theme.space(surco_tokens::Space::Sm))
                     .py(theme.space(surco_tokens::Space::Xs))
@@ -1369,10 +1547,8 @@ impl PlanReviewView {
                     .hover(|st| st.bg(theme.control_highlight()))
                     .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                     .text_color(theme.ink_primary())
-                    .child(SharedString::from(format!(
-                        "{} ({PRIMARY_MOD_LABEL}+Shift+D)",
-                        diff_mode.label()
-                    )))
+                    .aria_label(format!("Toggle layout · {PRIMARY_MOD_LABEL}+Shift+D"))
+                    .child(diff_mode.label())
                     .on_click(move |_, _, cx| {
                         store_mode.update(cx, |s, cx| {
                             s.plan_review_ui.diff_mode = s.plan_review_ui.diff_mode.toggle();
@@ -1449,10 +1625,11 @@ impl PlanReviewView {
                         .child(SharedString::from(range_label)),
                 )
                 .child(div().flex_1().child(self.note_input.clone()))
-                .when(!is_readonly, |bar| {
+                .when(!is_readonly && dec.open, |bar| {
                     bar.child(
                         div()
                             .id("diff-note-attach-btn")
+                            .debug_selector(|| "diff-note-attach".into())
                             .cursor_pointer()
                             .px(theme.space(surco_tokens::Space::Sm))
                             .py(theme.space(surco_tokens::Space::Xs))
@@ -1741,6 +1918,7 @@ impl PlanReviewView {
         let can_edit = dec.open && !is_readonly;
         let mut col = div()
             .id("plan-questions-scroll")
+            .min_h_0()
             .flex_1()
             .flex()
             .flex_col()
@@ -1752,7 +1930,7 @@ impl PlanReviewView {
                     .text_size(theme.scaled(13.5))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(theme.ink_primary())
-                    .child("Structured Questions"),
+                    .child("Questions"),
             );
 
         let Some(ref qdoc) = dec.questions else {
@@ -1772,73 +1950,30 @@ impl PlanReviewView {
             let current = store_ref
                 .question_answer(run_id, &dec.id, &qid)
                 .map(str::to_string);
-            let is_missing_required = unanswered.contains(&qid);
-
+            let missing = unanswered.contains(&qid);
             let mut card = div()
-                .p(theme.space(surco_tokens::Space::Md))
-                .rounded(theme.radius(surco_tokens::RadiusStep::Sm))
-                .border_1()
-                .border_color(if is_missing_required {
-                    theme.tone_warning_fg()
-                } else {
-                    theme.border_subtle()
-                })
-                .bg(theme.surface_subtle())
                 .flex()
                 .flex_col()
-                .gap(theme.space(surco_tokens::Space::Sm))
+                .flex_shrink_0()
+                .gap(theme.scaled(8.))
+                .border_t_1()
+                .border_color(theme.border_subtle())
+                .pt(theme.scaled(12.))
                 .child(
                     div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_size(theme.scaled(12.5))
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(theme.ink_primary())
-                                .child(SharedString::from(q.text.clone())),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .gap(theme.space(surco_tokens::Space::Sm))
-                                .when(q.required, |row| {
-                                    row.child(
-                                        div()
-                                            .text_size(
-                                                theme.type_px(surco_tokens::TypeRole::Caption),
-                                            )
-                                            .text_color(if is_missing_required {
-                                                theme.tone_warning_fg()
-                                            } else {
-                                                theme.ink_muted()
-                                            })
-                                            .child("required"),
-                                    )
-                                })
-                                .when_some(q.assumes.clone(), |row, assumed| {
-                                    row.child(
-                                        div()
-                                            .px(theme.space(surco_tokens::Space::Sm))
-                                            .py(theme.space(surco_tokens::Space::Xxs))
-                                            .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
-                                            .bg(theme.tone_warning_bg())
-                                            .font_family(mono_font_family())
-                                            .text_size(
-                                                theme.type_px(surco_tokens::TypeRole::Caption),
-                                            )
-                                            .text_color(theme.tone_warning_fg())
-                                            .child(SharedString::from(format!(
-                                                "assumes: {assumed}"
-                                            ))),
-                                    )
-                                }),
-                        ),
-                );
-
+                        .text_size(theme.scaled(12.))
+                        .text_color(if missing {
+                            theme.tone_warning_fg()
+                        } else {
+                            theme.ink_muted()
+                        })
+                        .child(if q.required {
+                            "Required answer"
+                        } else {
+                            "Optional"
+                        }),
+                )
+                .child(heading(q.text.clone(), 13., theme));
             match q.kind {
                 QuestionType::Choice => {
                     let mut pills = div()
@@ -1857,6 +1992,7 @@ impl PlanReviewView {
                         pills = pills.child(
                             div()
                                 .id(SharedString::from(format!("q-choice-{qid}-{v_idx}")))
+                                .debug_selector(|| format!("q-choice-{qid}-{v_idx}"))
                                 .when(can_edit, |el| el.cursor_pointer())
                                 .px(theme.space(surco_tokens::Space::Md))
                                 .py(theme.space(surco_tokens::Space::Xs))
@@ -1962,6 +2098,14 @@ impl PlanReviewView {
                 }
             }
 
+            if let Some(assumed) = &q.assumes {
+                card = card.child(
+                    div()
+                        .text_size(theme.scaled(12.))
+                        .text_color(theme.ink_muted())
+                        .child(format!("Assumes {assumed}")),
+                );
+            }
             col = col.child(card);
         }
 
@@ -2263,8 +2407,8 @@ fn option_button_label(entry: &DecisionMenuEntry) -> String {
         return format!("{label}...");
     }
     match entry.option.as_str() {
-        "approve" => "Approve & Proceed...".to_string(),
-        "adjust" => "Request Adjustment...".to_string(),
+        "approve" => "Approve...".to_string(),
+        "adjust" => "Request changes...".to_string(),
         "answer" => "Submit Answers...".to_string(),
         other => format!("{other}..."),
     }
@@ -2506,6 +2650,19 @@ fn render_summary_place(
                             prev.option_taken
                         ))),
                 )
+                .children(prev.part_changes.iter().map(|(part, state)| {
+                    use yunta_protocol::views::PartDiffState;
+                    let status = match state {
+                        PartDiffState::New => "New",
+                        PartDiffState::Stands => "Unchanged",
+                        PartDiffState::Changed => "Changed",
+                        PartDiffState::Gone => "Removed",
+                        PartDiffState::Settled => "Settled",
+                    };
+                    div()
+                        .text_size(theme.scaled(12.5))
+                        .child(format!("{part} · {status}"))
+                }))
                 .when_some(prev.answer_text.clone(), |c, txt| {
                     c.child(
                         div()
@@ -2589,7 +2746,11 @@ fn render_design_place(dec: &DecisionView, theme: &DesktopTheme) -> gpui::AnyEle
     col.into_any_element()
 }
 
-fn render_findings_notes_place(dec: &DecisionView, theme: &DesktopTheme) -> gpui::AnyElement {
+fn render_findings_notes_place(
+    dec: &DecisionView,
+    theme: &DesktopTheme,
+    drafts: Vec<gpui::Div>,
+) -> gpui::AnyElement {
     let mut col = div()
         .id("plan-findings-notes-scroll")
         .flex_1()
@@ -2610,6 +2771,15 @@ fn render_findings_notes_place(dec: &DecisionView, theme: &DesktopTheme) -> gpui
                 ))),
         );
 
+    col = col.children(drafts);
+    if dec.findings.is_empty() && dec.notes.is_empty() {
+        col = col.child(
+            div()
+                .text_color(theme.ink_muted())
+                .text_size(theme.scaled(13.))
+                .child("No recorded findings or notes on this review."),
+        );
+    }
     for f in &dec.findings {
         let sev_col = match f.severity {
             FindingSeverity::Blocking => theme.tone_danger_fg(),

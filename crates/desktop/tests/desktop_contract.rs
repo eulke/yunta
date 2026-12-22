@@ -7772,6 +7772,163 @@ fn receipt_verification_cannot_move_to_another_delivery() {
     assert!(matches!(inbox.check(&run), Some(ReceiptCheck::Failed(_))));
 }
 
+/// Reading the Inbox never acknowledges evidence. A link opens only its own review,
+/// and a private draft stays scoped when another decision or a global tab takes focus.
+/// Reached by: `crates/desktop/src/views/inbox.rs`, `crates/desktop/src/views/diff_and_plan.rs`, `crates/desktop/src/windows/main_window.rs`, `crates/desktop/src/windows/main_window/navigation.rs`, `crates/desktop/src/workspace.rs`
+#[gpui::test]
+fn inbox_links_and_open_runs_restore_the_right_review_and_unsent_passage(cx: &mut TestAppContext) {
+    use yunta_desktop::workspace::{FactorySection, TabKind, WorkSubtab};
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (store, connection, run, decision) = cx.update(|cx| {
+        cx.bind_keys(build_keybindings());
+        let preview = DaemonTarget::OfflinePreview.to_option();
+        let mut state = DesktopStore::new(preview.clone(), vec![preview], Default::default(), None);
+        let (run, summary) = state.all_open_decisions().remove(0);
+        state.open_inbox();
+        state.inbox.return_to = None;
+        let store = cx.new(|_| state);
+        let connection = cx.new(|cx| {
+            DaemonConnection::new(
+                Arc::new(StubTransport),
+                rt.handle().clone(),
+                store.clone(),
+                cx,
+            )
+        });
+        (store, connection, run, summary.id)
+    });
+    let main = cx.add_window(|window, cx| {
+        let view = MainWindow::new(store.clone(), connection.clone(), window, cx);
+        window.focus(&gpui::Focusable::focus_handle(&view, cx), cx);
+        view
+    });
+    let mut ui = VisualTestContext::from_window(main.into(), cx);
+    ui.run_until_parked();
+    let click = |ui: &mut VisualTestContext, selector: &'static str| {
+        let bounds = ui
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("Missing {selector}"));
+        ui.simulate_click(bounds.center(), gpui::Modifiers::none());
+        ui.run_until_parked();
+    };
+    store.read_with(&ui, |s, _| {
+        assert!(!s
+            .opened_places_for_decision(&run, &decision)
+            .contains("diff"));
+    });
+    click(&mut ui, "inbox-review");
+    store.read_with(&ui, |s, _| {
+        assert_eq!(s.active_run().unwrap().id, run);
+        assert!(s
+            .opened_places_for_decision(&run, &decision)
+            .contains("diff"));
+        assert!(s.armed_confirmation.is_none());
+    });
+    ui.simulate_keystrokes("n");
+    ui.simulate_input("Follow up");
+    ui.run_until_parked();
+    let key = store.read_with(&ui, |s, _| {
+        s.active_session()
+            .unwrap()
+            .note_drafts
+            .keys()
+            .next()
+            .cloned()
+            .unwrap()
+    });
+    click(&mut ui, "nav-all-runs");
+    store.read_with(&ui, |s, _| {
+        assert_eq!(s.work_subtab, WorkSubtab::Runs);
+        assert!(matches!(
+            s.active_session().unwrap().active_tab().unwrap().kind,
+            TabKind::FactoryView {
+                section: FactorySection::Work
+            }
+        ));
+    });
+    click(
+        &mut ui,
+        Box::leak(format!("sidebar-run-{run}").into_boxed_str()),
+    );
+    store.read_with(&ui, |s, _| {
+        assert!(matches!(&s.active_session().unwrap().active_tab().unwrap().kind, TabKind::PlanReview { decision_id, .. } if *decision_id == decision));
+    });
+    click(&mut ui, "nav-inbox");
+    click(&mut ui, "inbox-unsent");
+    click(&mut ui, "resume-draft-0");
+    ui.simulate_input(" here");
+    ui.run_until_parked();
+    store.read_with(&ui, |s, _| {
+        assert_eq!(
+            s.active_session().unwrap().note_drafts[&key],
+            "Follow up here"
+        );
+        assert!(s.armed_confirmation.is_none());
+        assert_eq!(s.pending_decision_count(), 1);
+    });
+    store.update(&mut ui, |s, cx| {
+        s.connected_role = Some(yunta_protocol::methods::Role::Viewer);
+        cx.notify();
+    });
+    ui.run_until_parked();
+    assert!(ui.debug_bounds("diff-note-attach").is_none());
+    ui.simulate_input(" blocked");
+    ui.run_until_parked();
+    store.read_with(&ui, |s, _| {
+        assert_eq!(s.pending_decision_count(), 0);
+        assert_eq!(
+            s.active_session().unwrap().note_drafts[&key],
+            "Follow up here"
+        );
+    });
+}
+
+/// Actionable failures come before reviews. A viewer sees the same records without a badge.
+/// Reached by: `crates/desktop/src/inbox.rs`, `crates/desktop/src/workspace.rs`
+#[test]
+fn inbox_uses_one_order_for_open_decisions_progress_and_history() {
+    use yunta_desktop::inbox::InboxTarget;
+    use yunta_domain::event::{DecisionKind, RunStatus};
+    use yunta_domain::id::{DecisionId, RunId};
+    let preview = DaemonTarget::OfflinePreview.to_option();
+    let mut s = DesktopStore::new(preview.clone(), vec![preview], Default::default(), None);
+    let mut waiting = make_test_run(RunId::example(), RunStatus::Waiting, "review");
+    let review = waiting.decisions[0].id.clone();
+    let mut failure = waiting.decisions[0].clone();
+    failure.kind = DecisionKind::Failure;
+    failure.id = DecisionId::parse("01ARZ3NDEKTSV4RRFFQ69G5FDY").unwrap();
+    waiting.decisions.push(failure.clone());
+    let mut running = make_test_run(
+        RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FBW").unwrap(),
+        RunStatus::Running,
+        "build",
+    );
+    running.decisions.clear();
+    let mut finished = make_test_run(
+        RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FCW").unwrap(),
+        RunStatus::Finished,
+        "done",
+    );
+    finished.decisions.clear();
+    s.apply_runs_snapshot(vec![finished.clone(), running.clone(), waiting.clone()]);
+    assert_eq!(
+        s.inbox_targets(),
+        vec![
+            InboxTarget::Decision(waiting.id.clone(), failure.id),
+            InboxTarget::Decision(waiting.id, review),
+            InboxTarget::Run(running.id),
+            InboxTarget::Run(finished.id),
+        ]
+    );
+    assert_eq!(s.pending_decision_count(), 2);
+    s.connected_role = Some(yunta_protocol::methods::Role::Viewer);
+    assert_eq!(s.inbox_targets().len(), 4);
+    assert_eq!(s.pending_decision_count(), 0);
+}
+
 #[gpui::test]
 fn inbox_keyboard_handoff_returns_to_selected_private_text(cx: &mut TestAppContext) {
     use yunta_domain::id::DecisionId;

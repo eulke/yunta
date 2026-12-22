@@ -1934,7 +1934,7 @@ impl DaemonConnection {
                         FactorySection::Migrations => {
                             s.migration_plan.is_none() && s.migration_plan_error.is_none()
                         }
-                        FactorySection::Inbox => false,
+                        FactorySection::Inbox | FactorySection::Workflows => false,
                         FactorySection::Work => {
                             s.maintenance_reason.is_none()
                                 && s.merge_queue.is_none()
@@ -2005,6 +2005,22 @@ impl DaemonConnection {
                 .and_then(crate::workspace::SessionContinuity::active_tab)
                 .map(|t| &t.kind);
             let mut decs = Vec::new();
+            // Fetch just the prominent review. Merely showing a summary never records a visit.
+            if matches!(
+                tab_kind,
+                Some(TabKind::FactoryView {
+                    section: FactorySection::Inbox
+                })
+            ) && s.online()
+                && s.connected_role
+                    .is_some_and(|role| role.can_invoke(Method::DecisionGet))
+            {
+                if let Some(crate::inbox::InboxTarget::Decision(run, id)) = s.priority_review() {
+                    if !s.loaded_decisions.contains_key(&id) || s.stale_decisions.contains(&id) {
+                        decs.push((run, id));
+                    }
+                }
+            }
             if let Some(TabKind::PlanReview {
                 run_id,
                 decision_id,
@@ -5371,7 +5387,7 @@ impl DaemonConnection {
                 self.run_preflight(wf, cx);
             }
             _ if in_maintenance => {}
-            FactorySection::Inbox => {}
+            FactorySection::Inbox | FactorySection::Workflows => {}
             FactorySection::Work => {
                 self.load_work_items(None, cx);
                 self.load_merge_queue(cx);

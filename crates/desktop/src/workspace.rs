@@ -78,6 +78,7 @@ pub const OVERVIEW_SESSION_ID: &str = "workspace";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum FactorySection {
     Inbox,
+    Workflows,
     StartRun,
     Work,
     Workspaces,
@@ -91,8 +92,9 @@ pub enum FactorySection {
 
 impl FactorySection {
     /// Ordered list of all on-demand control-plane sections.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Inbox,
+        Self::Workflows,
         Self::StartRun,
         Self::Work,
         Self::Workspaces,
@@ -109,6 +111,7 @@ impl FactorySection {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Inbox => "Inbox",
+            Self::Workflows => "Workflows",
             Self::StartRun => "Start Run",
             Self::Work => "Work",
             Self::Workspaces => "Workspaces",
@@ -126,6 +129,7 @@ impl FactorySection {
     pub const fn subtitle(self) -> &'static str {
         match self {
             Self::Inbox => "Decisions, stopped checks and delivery receipts",
+            Self::Workflows => "Inspect workflow routes and open YAML in Workflow Studio",
             Self::StartRun => "Preflight readiness check, project setup, and workflow launch",
             Self::Work => "Work items inbox, runs, merge queue, and multi-repository initiatives",
             Self::Workspaces => {
@@ -145,6 +149,7 @@ impl FactorySection {
     pub const fn glyph(self) -> &'static str {
         match self {
             Self::Inbox => "◆",
+            Self::Workflows => "◇",
             Self::StartRun => "▶",
             Self::Work => "▤",
             Self::Workspaces => "◫",
@@ -1489,7 +1494,7 @@ pub struct DesktopStore {
     pub armed_migration_confirmation: Option<ArmedMigrationConfirmation>,
 
     pub plan_review_ui: PlanReviewUiState,
-    pub pending_plan_jump: Option<(WindowOrigin, PlanPlace, Option<String>)>,
+    pub pending_plan_jump: Option<(WindowOrigin, DecisionId, PlanPlace, Option<String>)>,
     pub stale_decisions: BTreeSet<DecisionId>,
     pub decision_invalidation_seq: BTreeMap<DecisionId, u64>,
     pub run_mutation_seq: u64,
@@ -2518,6 +2523,31 @@ impl DesktopStore {
         self.active_session_id = session_id.to_string();
         self.context_menu_run = None;
         self.persist_geometry();
+    }
+
+    /// A run link restores the editor unless a global view covers it.
+    pub(crate) fn show_run(&mut self, session_id: &str) {
+        self.switch_session(session_id);
+        if self
+            .active_session()
+            .and_then(|s| s.active_tab())
+            .is_none_or(|tab| {
+                matches!(
+                    tab.kind,
+                    TabKind::FactoryView { .. } | TabKind::Workflow { .. }
+                )
+            })
+        {
+            if let Some(id) = self.active_run().map(|r| r.id.clone()) {
+                let target = self
+                    .open_decisions
+                    .get(&id)
+                    .and_then(|list| list.iter().find(|d| d.open))
+                    .map(|d| crate::inbox::InboxTarget::Decision(id.clone(), d.id.clone()))
+                    .unwrap_or(crate::inbox::InboxTarget::Run(id));
+                self.open_case(&target);
+            }
+        }
     }
 
     /// Closes a top-level session tab without deleting the run on the daemon.

@@ -1,12 +1,20 @@
 # Use the desktop app
 
-Open `yunta-desktop` to see **Inbox**. **Needs you** counts decisions you can answer and unexpected stops you can address. A decision that covers a stop counts once. Read-only reviews and completed runs stay available below the actionable items. Opening an alert or dismissing it leaves the count unchanged.
+Open `yunta-desktop` to see **Inbox**. The badge counts decisions you can answer and unexpected stops you can address. A decision that covers a stop counts once. Opening or dismissing an alert leaves the count unchanged.
 
-**Inbox** covers all projects you can see on the connected daemon. Choosing a workspace filters the **Sessions** dock and sets the destination for new work. Check the workspace and project on each review and its confirmation sheet. An item stays visible when you can read it but lack permission to act. Choose **Workspaces** to check project access.
+**Inbox** covers all projects you can see on the connected daemon. Items that need intervention appear first. The featured review shows its workflow stages, question and available evidence. Select **What changed**, a finding or the note count to open that part of the review. Reading the Inbox summary leaves the evidence unacknowledged. Reviews you can only read stay available without increasing the badge.
 
-For a first local run, choose **Practice locally**. Copy `yunta practice --dry-run` into a terminal, inspect the destination, then run `yunta practice` and confirm. Use the same local daemon as the app. Refresh **Inbox**, open the README check and try **Check again**. Open the replacement decision, accept it, then choose **Verify receipt** on the finished run. The [practice guide](../tutorial.md#practice-in-a-new-folder) also shows how to use an explicit destination.
+Use **In progress** to follow a run and **Recent history** for completed runs and receipts. On a small screen, scroll past the active runs to reach history and help. **All runs** includes runs you close in the sidebar. **Delivery** opens the work queues. Choosing a workspace filters **Open runs** and **Sessions and files** and sets the destination for new work. Check the project on the review and confirmation sheet. Choose **Workspaces** to check access.
 
-To use a team server, choose **Join a team** or select a server at launch. For an offline walkthrough, use `yunta-desktop --preview`. In the sample review, compare the Retry-After question with the proof for the 30-second cap.
+## Get started
+
+**Getting started** opens automatically when Inbox is empty. With runs in the Inbox, use the **Getting started** link beside history.
+
+- For a first local run, use **Practice locally**. Copy `yunta practice --dry-run` into a terminal, inspect the destination, then run `yunta practice` and confirm. Use the same local daemon as the app. Refresh **Inbox**, open the README check and try **Check again**. Open the replacement decision, accept it, then choose **Verify receipt** on the finished run. Use `yunta practice --failure` to try recovery. The [practice guide](../tutorial.md#practice-in-a-new-folder) also shows how to use an explicit destination.
+- To use your own local repository, choose **Connect repository**. Enter the path or drop the Git folder on the sidebar. Choose **New run** to check a workflow.
+- To use a team server, choose **Join a team**, then **Connect Remote Server**. You can also select a server at launch.
+
+For an offline walkthrough, use `yunta-desktop --preview`. Open **Review changes** and compare the Retry-After question with the proof for the 30-second cap.
 
 ## Launching
 
@@ -46,6 +54,10 @@ On Windows, where there is no local Unix domain socket daemon, `yunta-desktop` c
 
 Use **Cmd** on macOS and **Ctrl** on Linux and Windows for the shortcuts below.
 
+On a wide review with questions, **Hide decision** gives the evidence more room. **Show decision** restores the questions and actions beside it. In a narrow window, open **Questions** and use the action bar below the evidence. **Run map** shows the full route, visits, tasks and usage.
+
+An **unsent draft** link opens **Notes**. Choose **Continue writing** to restore the file and line range. The note stays private until you attach it. If your access changes or the review goes stale, you can still read the draft.
+
 1. Press **Cmd+I** or choose **Inbox** from the tray. Use **↑** and **↓** to select a case and **Enter** to open it. Desktop alerts, where supported, open the case only when you select them. **Cmd+Shift+I** takes you back to the interrupted tab and its draft.
 2. With focus on the review, use **←** and **→** to move between sections, **D** for the diff and **Q** for questions. In the diff, move between lines with **↑** and **↓** and press **N** to draft a note. Toggle the diff layout with **Cmd+Shift+D**.
 3. Answer required questions and press the number beside an available option. Read the proposed action. **Space** acknowledges unopened items and **Tab** focuses adjustment instructions when available. Choose **Confirm** or press **Cmd+Enter** in the focused sheet. Plain **Enter** leaves the decision open.
@@ -80,9 +92,11 @@ The desktop app grants more only through a decision's `grant`. To raise a run's 
 
 ## Inspect files and steer the agent
 
-Open the left dock with **Cmd+B** or **Ctrl+B** for sessions and files. Open the agent dock with **Alt+Cmd+B** or **Alt+Ctrl+B** to follow live activity and send guidance.
+Toggle navigation with **Cmd+B** or **Ctrl+B**. Choose **Sessions and files** to browse projects and worktree files. **Cmd+1** focuses sessions and **Cmd+2** focuses files. Choose **Main navigation** to return. The focus button in the title bar temporarily hides the docks and tab strip. **Esc** exits focus mode.
 
-On a local macOS or Linux worktree, open a login shell with **Ctrl+backtick** or use **Open in $EDITOR** (terminal editors such as `vim`, `nvim`, `nano`, `hx`, and `emacs -nw` open directly inside the embedded terminal dock). A Windows or remote connection offers a read-only file inspector. Use the daemon selector in the title bar to change servers.
+Choose **Agent** on a run or press **Alt+Cmd+B** or **Alt+Ctrl+B** to follow live activity and send guidance.
+
+On a local macOS or Linux worktree, open a login shell with **Ctrl+backtick** or use **Open in $EDITOR** (terminal editors such as `vim`, `nvim`, `nano`, `hx`, and `emacs -nw` open directly inside the embedded terminal dock). A Windows or remote connection offers a read-only file inspector. Select the connection in the status bar or your role in Inbox to change servers.
 
 ## Start or edit work
 
@@ -100,7 +114,7 @@ The form holds the request and one text for each input you set to something othe
 
 Use **Recheck Preflight** after resolving a reported readiness problem. Open Settings with **Cmd+,** or **Ctrl+,** to inspect scopes and preview project edits. Saving project configuration requires administrator access.
 
-Open **Cmd+K** or **Ctrl+K** and select a workflow YAML file. Use the arrows to select a node. **F** toggles **Focus connections** to show just the selected node’s links. The layout and source stay in place. Press **C**, select another node and press **Enter** to link them or **Backspace** to disconnect them. Choose a dependency to reroute it.
+Choose **Workflows** and select a workflow to open it in **Workflow Studio**. You can also use **Cmd+K** or **Ctrl+K** and select a workflow YAML file. Use the arrows to select a node. **F** toggles **Focus connections** to show just the selected node’s links. The layout and source stay in place. Press **C**, select another node and press **Enter** to link them or **Backspace** to disconnect them. Choose a dependency to reroute it.
 
 Select a gate and press the number next to an option. Change its label, destination or limit. Choose **Apply** or press **Cmd+Enter** or **Ctrl+Enter**. Review the YAML, undo any unwanted change, then choose **Check** and **Save**. If a property is still open, apply or cancel it first. See [the same workflow in Studio](web.md#edit-a-workflow-in-studio).
 

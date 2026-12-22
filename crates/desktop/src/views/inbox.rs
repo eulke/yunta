@@ -1,384 +1,983 @@
-//! Inbox and run history use the same targets as the tray. The selected row
-//! follows its decision ID across reordered snapshots. Reading a row never resolves it.
+//! The same ordered cases drive keyboard selection and the two columns.
+//! A review link asks the destination view to open a place. Only that view
+//! records a visit, so seeing a summary here never acknowledges evidence.
 
-use gpui::{div, prelude::*, App, ClipboardItem, Entity, ScrollHandle, SharedString};
-use surco_tokens::{RadiusStep, Space};
+use std::collections::BTreeMap;
+
+use gpui::{
+    div, prelude::*, relative, App, ClipboardItem, Div, Entity, FontWeight, ScrollAnchor,
+    ScrollHandle, SharedString, Stateful, Window,
+};
+use surco_tokens::Space;
 use yunta_domain::event::{DecisionKind, RunStatus};
 use yunta_protocol::methods::Method;
-use yunta_protocol::views::RunView;
+use yunta_protocol::views::{DecisionSummaryView, DecisionView, PartDiffState, RunView};
 
-use super::factory_views::{primary_btn, run_destination, small_btn};
-use crate::actions::PRIMARY_MOD_LABEL;
+use super::components::{badge, heading, plural, run_identity, stage_name, stages, Icon};
+use super::factory_views::{run_destination, small_btn};
 use crate::connection::DaemonConnection;
-use crate::inbox::{attempt_summary, stop_summary, InboxTarget, ReceiptCheck};
+use crate::inbox::{attempt_summary, stop_summary, Case, Group, InboxTarget, ReceiptCheck};
 use crate::theme::DesktopTheme;
-use crate::workspace::{short_decision_id, DesktopStore, FactorySection, StatusNotice};
+use crate::workspace::{
+    role_label, short_decision_id, DesktopStore, FactorySection, PlanPlace, StatusNotice,
+    WindowOrigin, WorkSubtab,
+};
 
-fn practice(store: &Entity<DesktopStore>, theme: &DesktopTheme) -> gpui::Div {
-    div().flex().flex_col().gap(theme.space(Space::Sm))
-        .child("Practice locally · No provider required")
-        .child(div().text_color(theme.ink_muted()).child("In a local terminal, preview a disposable Git project. Confirm its destination in the second command. Use the same local daemon and refresh Inbox to review the README check."))
-        .child(div().flex().flex_wrap().gap(theme.space(Space::Sm)).children(
-            ["yunta practice --dry-run","yunta practice"].into_iter().map(|command| {
-                let store = store.clone();
-                small_btn(command,&format!("Copy  {command}"),true,theme,move |_,_,cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(command.into()));
-                    store.update(cx,|s,cx| {
-                        s.status_notice = Some(StatusNotice{message:format!("Copied {command}"),is_error:false});
-                        cx.notify();
-                    });
-                })
-            })
-        ))
+#[derive(Default)]
+pub(crate) struct InboxScroll {
+    handle: ScrollHandle,
+    anchors: BTreeMap<InboxTarget, ScrollAnchor>,
 }
 
-pub fn render(
+impl InboxScroll {
+    pub(crate) fn reveal(&self, target: &InboxTarget, window: &mut Window, cx: &mut App) {
+        if let Some(anchor) = self.anchors.get(target) {
+            anchor.scroll_to(window, cx);
+        }
+    }
+}
+
+struct Desk<'a> {
+    store: &'a Entity<DesktopStore>,
+    connection: &'a Entity<DaemonConnection>,
+    state: &'a DesktopStore,
+    theme: &'a DesktopTheme,
+    compact: bool,
+}
+
+fn deadline(summary: &DecisionSummaryView) -> Option<String> {
+    let deadline = summary.expires_at?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let left = i128::from(deadline.as_millis()) - now as i128;
+    Some(if left > 0 {
+        format!("Due in {} min", (left + 59999) / 60000)
+    } else {
+        "Deadline reached".into()
+    })
+}
+
+fn context(run: &RunView) -> String {
+    let (key, _) = run_identity(run);
+    let destination = run_destination(run).unwrap_or_else(|| run.workflow.clone());
+    let mut text = format!("{destination}  /  {key}");
+    if let Some(original) = &run.corrects {
+        text.push_str(&format!("  ·  Corrects r/{}", original.short_id()));
+    }
+    text
+}
+
+fn column(t: &DesktopTheme, gap: f32) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .min_w_0()
+        .flex_shrink_0()
+        .gap(t.scaled(gap))
+}
+
+impl Desk<'_> {
+    fn link(&self, id: &'static str, label: &'static str) -> Stateful<Div> {
+        let t = self.theme;
+        div()
+            .id(id)
+            .role(gpui::Role::Button)
+            .debug_selector(|| id.to_owned())
+            .cursor_pointer()
+            .text_color(t.tone_accent_fg())
+            .text_size(t.scaled(12.))
+            .flex()
+            .items_center()
+            .gap(t.scaled(6.))
+            .hover(|s| s.underline())
+            .child(label)
+            .child(Icon::Arrow.draw(t, 14., t.tone_accent_fg()))
+    }
+
+    fn open_section(
+        &self,
+        section: FactorySection,
+    ) -> impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static {
+        let store = self.store.clone();
+        let conn = self.connection.clone();
+        move |_, _, cx| {
+            store.update(cx, |s, cx| {
+                if section == FactorySection::Work {
+                    s.work_subtab = WorkSubtab::Runs;
+                    s.work_status_filter = None;
+                }
+                s.open_factory_tab(section);
+                cx.notify();
+            });
+            conn.update(cx, |c, cx| c.hydrate_factory_section(section, cx));
+        }
+    }
+
+    fn open(
+        &self,
+        target: &InboxTarget,
+        place: Option<PlanPlace>,
+    ) -> impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static {
+        let store = self.store.clone();
+        let conn = self.connection.clone();
+        let target = target.clone();
+        move |_, _, cx| {
+            cx.stop_propagation();
+            store.update(cx, |s, cx| {
+                s.open_case(&target);
+                if let (InboxTarget::Decision(run, id), Some(place)) = (&target, place) {
+                    if s.open_decisions
+                        .get(run)
+                        .is_some_and(|list| list.iter().any(|d| d.id == *id && d.open))
+                    {
+                        s.pending_plan_jump = Some((WindowOrigin::Main, id.clone(), place, None));
+                    }
+                }
+                cx.notify();
+            });
+            conn.update(cx, |c, cx| c.sync_active_session_data(cx));
+        }
+    }
+
+    fn header(&self, compact: bool) -> Div {
+        let s = self.state;
+        let t = self.theme;
+        let count = s.pending_decision_count();
+        let status = if !s.online() {
+            s.inbox.last_sync.map_or_else(
+                || "Waiting for the daemon".to_owned(),
+                |sync| {
+                    format!(
+                        "Last known · {count} pending · Refreshed {}s ago",
+                        sync.elapsed().as_secs()
+                    )
+                },
+            )
+        } else {
+            match count {
+                0 if s.runs.is_empty() => "Start a workflow or connect a project.".into(),
+                0 => "Nothing needs your action.".into(),
+                1 => "One item needs your attention.".into(),
+                n => format!("{n} items need your attention."),
+            }
+        };
+        let store = self.store.clone();
+        let role = s.connected_role.map(role_label).unwrap_or("Connection");
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(t.scaled(8.))
+            .child(
+                column(t, 4.)
+                    .flex_1()
+                    .child(
+                        heading("Inbox", if compact { 28. } else { 36. }, t)
+                            .font_weight(FontWeight::BOLD),
+                    )
+                    .child(div().text_color(t.ink_body()).child(status)),
+            )
+            .child(
+                div()
+                    .id("inbox-access")
+                    .role(gpui::Role::Button)
+                    .aria_label("Connection and project access")
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(t.scaled(6.))
+                    .text_size(t.scaled(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .rounded(t.scaled(6.))
+                    .border_1()
+                    .border_color(t.border_default())
+                    .px(t.scaled(12.))
+                    .h(t.scaled(32.))
+                    .hover(|st| st.bg(t.control_highlight()))
+                    .child(div().size(t.scaled(7.)).rounded_full().bg(
+                        if s.online() && !s.is_read_only() {
+                            t.tone_success_fg()
+                        } else {
+                            t.tone_warning_fg()
+                        },
+                    ))
+                    .child(if s.online() { role } else { "Offline" })
+                    .on_click(move |_, _, cx| {
+                        store.update(cx, |s, cx| {
+                            s.daemon_popover_open = true;
+                            cx.notify();
+                        })
+                    }),
+            )
+    }
+
+    fn help(&self, empty: bool) -> Div {
+        let s = self.state;
+        let t = self.theme;
+        let store = self.store.clone();
+        let local = cfg!(unix) && !s.active_daemon.is_remote && !s.active_daemon.is_preview;
+        let description = if local {
+            "Practice here or connect a project."
+        } else if s.active_daemon.is_preview {
+            "Explore a review or connect a team server."
+        } else {
+            "Check your access and choose a project."
+        };
+        let mut help = column(t, if empty { 13. } else { 6. })
+            .py(t.scaled(if empty { 0. } else { 12. }))
+            .child(
+                heading(
+                    if empty {
+                        "Getting started"
+                    } else {
+                        "New to Yunta?"
+                    },
+                    if empty { 19. } else { 13. },
+                    t,
+                )
+                .text_color(t.ink_body()),
+            )
+            .when(!empty, |col| {
+                col.child(div().text_color(t.ink_body()).child(description))
+            });
+        if !empty {
+            help = help.child(
+                self.link(
+                    "inbox-practice",
+                    if s.inbox.practice_open {
+                        "Hide getting started"
+                    } else {
+                        "Getting started"
+                    },
+                )
+                .on_click(move |_, _, cx| {
+                    store.update(cx, |s, cx| {
+                        s.inbox.practice_open = !s.inbox.practice_open;
+                        cx.notify();
+                    })
+                }),
+            );
+        }
+        if !empty && !s.inbox.practice_open {
+            return help;
+        }
+        if local {
+            help = help.child(
+                setup_path(
+                    t,
+                    Icon::Workflow,
+                    "Practice locally",
+                    "Try a README check in a disposable Git project. No provider required.",
+                )
+                .child(practice(self.store, t)),
+            );
+        }
+        let manage = !s.workspace_picker.items.is_empty() || s.workspace_picker.can_manage;
+        let connect = local && !s.is_read_only();
+        if connect || manage || s.can_open_start_form() {
+            let project = self.store.clone();
+            let links = div()
+                .flex()
+                .flex_wrap()
+                .gap(t.scaled(15.))
+                .when(connect, |row| {
+                    row.child(
+                        self.link("inbox-add-project", "Connect repository")
+                            .on_click(move |_, _, cx| {
+                                project.update(cx, |s, cx| {
+                                    s.needs_project_picker = true;
+                                    cx.notify();
+                                });
+                            }),
+                    )
+                })
+                .when(s.can_open_start_form(), |row| {
+                    row.child(
+                        self.link(
+                            "inbox-new-run",
+                            if s.start_correction.is_some() {
+                                "Continue correction"
+                            } else {
+                                "New run"
+                            },
+                        )
+                        .on_click(self.open_section(FactorySection::StartRun)),
+                    )
+                })
+                .when(manage, |row| {
+                    row.child(
+                        self.link("inbox-workspaces", "Workspaces")
+                            .on_click(self.open_section(FactorySection::Workspaces)),
+                    )
+                });
+            let (title, purpose) = if connect {
+                ("My repository", "Choose a Git folder with a commit. Check the workflow and its inputs before starting.")
+            } else {
+                (
+                    "Projects",
+                    "Check your workspace, project and access before starting.",
+                )
+            };
+            help = help.child(setup_path(t, Icon::Folder, title, purpose).child(links));
+        }
+        let team = self.store.clone();
+        help.child(
+            setup_path(
+                t,
+                Icon::System,
+                "Shared server",
+                "Use your team’s server address and check your project access.",
+            )
+            .child(
+                self.link(
+                    "inbox-join",
+                    if s.active_daemon.is_remote {
+                        "Connection"
+                    } else {
+                        "Join a team"
+                    },
+                )
+                .on_click(move |_, _, cx| {
+                    team.update(cx, |s, cx| {
+                        s.daemon_popover_open = true;
+                        cx.notify();
+                    })
+                }),
+            ),
+        )
+        .when(!empty, |col| {
+            col.child(
+                div()
+                    .text_size(t.scaled(12.))
+                    .text_color(t.ink_muted())
+                    .child("↑ ↓  Select a case    Enter  Open"),
+            )
+        })
+    }
+
+    fn detail(
+        &self,
+        target: &InboxTarget,
+        icon: Icon,
+        title: String,
+        description: String,
+        place: PlanPlace,
+    ) -> Stateful<Div> {
+        let t = self.theme;
+        let id = place.place_key();
+        div()
+            .id(id)
+            .role(gpui::Role::Button)
+            .debug_selector(|| format!("inbox-place-{id}"))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .gap(t.scaled(12.))
+            .min_h(t.scaled(if self.compact { 55. } else { 69. }))
+            .px(t.scaled(16.))
+            .py(t.scaled(if self.compact { 7. } else { 12. }))
+            .hover(|st| st.bg(t.control_highlight()))
+            .child(icon.draw(
+                t,
+                17.,
+                if place == PlanPlace::FindingsNotes {
+                    t.tone_warning_fg()
+                } else {
+                    t.ink_muted()
+                },
+            ))
+            .child(
+                column(t, 2.).flex_1().child(heading(title, 13., t)).child(
+                    div()
+                        .text_size(t.scaled(12.))
+                        .text_color(t.ink_muted())
+                        .child(description),
+                ),
+            )
+            .child(Icon::Next.draw(t, 15., t.ink_primary()))
+            .on_click(self.open(target, Some(place)))
+    }
+
+    fn priority(&self, case: &Case<'_>, summary: &DecisionSummaryView) -> Div {
+        let t = self.theme;
+        let s = self.state;
+        let compact = self.compact;
+        let run = case.run;
+        let (_, title) = run_identity(run);
+        let dec = s
+            .loaded_decisions
+            .get(&summary.id)
+            .filter(|d| d.run == run.id && d.open && !s.stale_decisions.contains(&summary.id));
+        let read_only = case.group == Group::ReadOnly;
+        let mut card = column(t, if compact { 9. } else { 15. })
+            .p(t.scaled(if compact { 13. } else { 20. }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(t.scaled(8.))
+                    .text_color(t.ink_muted())
+                    .child(Icon::Folder.draw(t, 16., t.ink_muted()))
+                    .child(div().flex_1().min_w_0().child(context(run)))
+                    .when_some(deadline(summary), |row, due| {
+                        row.child(div().text_color(t.tone_warning_fg()).child(due))
+                    })
+                    .child(badge(
+                        if read_only { "View only" } else { "Waiting" },
+                        t.tone_warning_fg(),
+                        t.tone_warning_bg(),
+                        t,
+                    )),
+            )
+            .child(heading(title, if compact { 18. } else { 20. }, t))
+            .child(stages(run, &summary.node, t));
+        let prompt = dec
+            .map(|d| d.question.clone())
+            .filter(|q| !q.trim().is_empty())
+            .unwrap_or_else(|| {
+                format!(
+                    "Decision at {} · d/{}",
+                    summary.node,
+                    short_decision_id(&summary.id)
+                )
+            });
+        card = card.child(div().text_color(t.ink_body()).child(prompt));
+        let mut action = ("Open review", PlanPlace::Summary);
+        if let Some(d) = dec {
+            card = card.child(self.evidence(case, d));
+            if !d.diff_files.is_empty() {
+                action = ("Review changes", PlanPlace::Diff);
+            } else if !s
+                .unanswered_required_questions(&run.id, &summary.id)
+                .is_empty()
+            {
+                action = ("Review questions", PlanPlace::Questions);
+            } else if !d.proof_files.is_empty() || !d.base_criteria.is_empty() {
+                action = ("Review proof", PlanPlace::Proof);
+            }
+        }
+        if read_only {
+            card = card.child(div().text_color(t.ink_muted()).child(
+                if s.can_answer_decision(&summary.id) {
+                    "No answer is available for this decision."
+                } else {
+                    "Ask a project approver to answer this decision."
+                },
+            ));
+            action = ("View review", PlanPlace::Summary);
+        }
+        let notes = dec.map_or(summary.note_count, |d| {
+            d.notes.len().max(summary.note_count)
+        });
+        let unsent = super::diff_and_plan::draft_passages(s, &run.id, &summary.id).count();
+        card.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(t.scaled(8.))
+                .child(
+                    div()
+                        .id("inbox-notes")
+                        .role(gpui::Role::Button)
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(t.scaled(5.))
+                        .text_color(t.ink_muted())
+                        .text_size(t.scaled(12.))
+                        .hover(|st| st.text_color(t.tone_accent_fg()))
+                        .child(Icon::Note.draw(t, 15., t.ink_muted()))
+                        .child(plural(notes, "note"))
+                        .on_click(self.open(&case.target, Some(PlanPlace::FindingsNotes))),
+                )
+                .when(unsent > 0, |row| {
+                    row.child(
+                        div()
+                            .id("inbox-unsent")
+                            .debug_selector(|| "inbox-unsent".into())
+                            .cursor_pointer()
+                            .text_color(t.tone_accent_fg())
+                            .child(plural(unsent, "unsent draft"))
+                            .on_click(self.open(&case.target, Some(PlanPlace::FindingsNotes))),
+                    )
+                })
+                .child(
+                    div()
+                        .id("inbox-review")
+                        .role(gpui::Role::Button)
+                        .debug_selector(|| "inbox-review".into())
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(t.scaled(7.))
+                        .px(t.scaled(13.))
+                        .h(t.scaled(32.))
+                        .rounded(t.scaled(6.))
+                        .bg(t.control_primary_bg())
+                        .text_color(t.control_primary_ink())
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .hover(|st| st.bg(t.control_primary_highlight()))
+                        .child(action.0)
+                        .child(Icon::Arrow.draw(t, 15., t.control_primary_ink()))
+                        .on_click(self.open(&case.target, Some(action.1))),
+                ),
+        )
+    }
+
+    fn evidence(&self, case: &Case<'_>, d: &DecisionView) -> Div {
+        let t = self.theme;
+        let mut facts = Vec::new();
+        if let Some(previous) = &d.previous_round {
+            let changes = previous
+                .part_changes
+                .values()
+                .filter(|s| !matches!(s, PartDiffState::Stands))
+                .count();
+            facts.push(plural(changes, "changed part"));
+        }
+        if !d.diff_files.is_empty() {
+            facts.push(plural(d.diff_files.len(), "file"));
+        }
+        if let Some(plan) = &d.plan {
+            facts.push(plural(plan.tasks.len(), "task"));
+        }
+        if facts.is_empty() {
+            facts.push(format!("{} · d/{}", d.node, short_decision_id(&d.id)));
+        }
+        let link = if d.previous_round.is_some() {
+            ("What changed", PlanPlace::Summary)
+        } else if !d.diff_files.is_empty() {
+            ("Changes", PlanPlace::Diff)
+        } else {
+            ("Decision details", PlanPlace::Summary)
+        };
+        let mut block = column(t, 0.)
+            .border_1()
+            .border_color(t.border_subtle())
+            .rounded(t.scaled(9.))
+            .overflow_hidden()
+            .child(self.detail(
+                &case.target,
+                Icon::Changes,
+                link.0.into(),
+                facts.join(" · "),
+                link.1,
+            ));
+        let finding = d
+            .findings
+            .iter()
+            .filter(|f| !f.settled)
+            .max_by_key(|f| f.severity);
+        let required = self.state.unanswered_required_questions(&d.run, &d.id);
+        let next = if let Some(f) = finding {
+            let mut description = format!("Open · {:?}", f.severity);
+            if let Some(location) = &f.location {
+                description.push_str(&format!(" · {location}"));
+            }
+            Some((
+                Icon::Flag,
+                f.summary.clone(),
+                description,
+                PlanPlace::FindingsNotes,
+            ))
+        } else if !required.is_empty() {
+            Some((
+                Icon::Note,
+                "Answer required".into(),
+                required.join(", "),
+                PlanPlace::Questions,
+            ))
+        } else if !d.proof_files.is_empty() || !d.base_criteria.is_empty() {
+            Some((
+                Icon::Done,
+                "Inspect proof".into(),
+                format!(
+                    "{} · {}",
+                    plural(d.proof_files.len(), "proof file"),
+                    plural(d.base_criteria.len(), "check")
+                ),
+                PlanPlace::Proof,
+            ))
+        } else {
+            None
+        };
+        if let Some((icon, title, description, place)) = next {
+            block = block
+                .child(div().h(gpui::px(1.)).bg(t.border_subtle()))
+                .child(self.detail(&case.target, icon, title, description, place));
+        }
+        block
+    }
+
+    fn row(&self, case: &Case<'_>) -> Div {
+        let t = self.theme;
+        let run = case.run;
+        let mut meta = vec![context(run)];
+        let (_, mut title) = run_identity(run);
+        let (icon, label, color, bg) = match case.group {
+            Group::Intervention => (
+                Icon::Alert,
+                "Needs you",
+                t.tone_warning_fg(),
+                t.tone_warning_bg(),
+            ),
+            Group::Review => (
+                Icon::Waiting,
+                "Waiting",
+                t.tone_warning_fg(),
+                t.tone_warning_bg(),
+            ),
+            Group::ReadOnly => (Icon::Waiting, "View only", t.ink_body(), t.surface_subtle()),
+            Group::Stopped => (
+                Icon::Alert,
+                if self.state.can_control_run(&run.id) {
+                    "Stopped"
+                } else {
+                    "View only"
+                },
+                t.tone_warning_fg(),
+                t.tone_warning_bg(),
+            ),
+            Group::History => (Icon::History, "", t.ink_muted(), t.surface_subtle()),
+            Group::Progress => (
+                Icon::Activity,
+                if run.status == RunStatus::Running {
+                    "Running"
+                } else {
+                    run.status.as_str()
+                },
+                t.tone_accent_fg(),
+                t.control_selected(),
+            ),
+        };
+        if let Some(summary) = case.decision {
+            if summary.kind != DecisionKind::Failure {
+                meta.push(format!(
+                    "{} · d/{}",
+                    summary.node,
+                    short_decision_id(&summary.id)
+                ));
+            }
+            meta.extend(deadline(summary));
+            if let Some(d) = self
+                .state
+                .loaded_decisions
+                .get(&summary.id)
+                .filter(|_| !self.state.stale_decisions.contains(&summary.id))
+            {
+                title = d.question.clone();
+            }
+            if summary.kind == DecisionKind::Failure {
+                if let Some(f) = run.failures.iter().rev().find(|f| f.node == summary.node) {
+                    meta.push(attempt_summary(f));
+                } else {
+                    meta.push(format!("{} failed", summary.node));
+                }
+            }
+            let drafts =
+                super::diff_and_plan::draft_passages(self.state, &run.id, &summary.id).count();
+            if drafts > 0 {
+                meta.push(plural(drafts, "unsent draft"));
+            }
+            if summary.kind == DecisionKind::Cap {
+                meta.push("Limit reached".into());
+            }
+        } else if run.status == RunStatus::Stopped {
+            meta.push(stop_summary(run.stop_reason.as_ref()));
+            if let Some(f) = run.failures.last() {
+                meta.push(attempt_summary(f));
+            }
+        } else if case.group == Group::History {
+            meta.push(run.status.as_str().to_owned());
+            let visits = run
+                .route
+                .nodes
+                .iter()
+                .map(|node| node.visits as usize)
+                .sum();
+            if visits > 0 {
+                meta.push(plural(visits, "visit"));
+            }
+        } else {
+            if let Some(node) = run
+                .route
+                .nodes
+                .iter()
+                .find(|n| n.status == "running" || n.status == "waiting")
+            {
+                meta.push(stage_name(&node.path));
+            }
+            if let Some(f) = run.failures.last() {
+                meta.push(format!("Last failure · {}", attempt_summary(f)));
+            }
+        }
+        div()
+            .flex()
+            .items_center()
+            .gap(t.scaled(12.))
+            .min_h(t.scaled(if self.compact { 55. } else { 69. }))
+            .px(t.scaled(15.))
+            .py(t.scaled(12.))
+            .child(icon.draw(t, 17., color))
+            .child(
+                column(t, 2.).flex_1().child(heading(title, 13., t)).child(
+                    div()
+                        .text_size(t.scaled(12.))
+                        .text_color(t.ink_muted())
+                        .child(meta.join(" · ")),
+                ),
+            )
+            .when(!label.is_empty(), |row| {
+                row.child(badge(label, color, bg, t))
+            })
+            .child(Icon::Next.draw(t, 15., t.ink_primary()))
+    }
+
+    fn card(&self, case: &Case<'_>, priority: bool, anchor: ScrollAnchor) -> Stateful<Div> {
+        let t = self.theme;
+        let selected = self.state.inbox.selection.as_ref() == Some(&case.target);
+        let id = match &case.target {
+            InboxTarget::Run(run) => format!("inbox-run-{run}"),
+            InboxTarget::Decision(run, id) => format!("inbox-decision-{run}-{id}"),
+        };
+        let content = if let Some(summary) = case.decision.filter(|_| priority) {
+            self.priority(case, summary)
+        } else {
+            self.row(case)
+        };
+        div()
+            .id(SharedString::from(id.clone()))
+            .debug_selector(|| id)
+            .anchor_scroll(Some(anchor))
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .cursor_pointer()
+            .border_1()
+            .border_color(if selected {
+                t.border_focus()
+            } else if priority {
+                t.border_default()
+            } else {
+                t.border_subtle()
+            })
+            .rounded(t.scaled(if priority { 11. } else { 9. }))
+            .bg(t.surface_base())
+            .when(priority, |panel| {
+                panel.shadow(t.shadow(t.tokens.shadows.sm))
+            })
+            .when(!priority, |panel| {
+                panel.hover(|st| st.bg(t.control_highlight()))
+            })
+            .on_click(self.open(&case.target, None))
+            .child(content)
+            .when(case.run.receipt.is_some(), |card| {
+                card.child(
+                    receipt(case.run, self.state, self.connection)
+                        .text_size(t.scaled(12.))
+                        .px(t.scaled(16.))
+                        .pb(t.scaled(12.)),
+                )
+            })
+    }
+}
+
+pub(crate) fn render(
     store: &Entity<DesktopStore>,
     connection: &Entity<DaemonConnection>,
-    scroll: &ScrollHandle,
+    scroll: &mut InboxScroll,
+    width: f32,
     cx: &App,
 ) -> gpui::AnyElement {
     let s = store.read(cx);
     let t = &s.theme;
-    let count = s.pending_decision_count();
-    let targets = s.inbox_targets();
-    let selected = s
-        .inbox
-        .selection
-        .as_ref()
-        .filter(|key| targets.contains(key))
-        .or(targets.first());
-    let stopped = s
-        .runs
-        .iter()
-        .filter(|run| run.status == RunStatus::Stopped)
-        .count();
-    let heading = if !s.online() {
-        s.inbox.last_sync.map_or_else(
-            || "Waiting for the daemon".to_string(),
-            |time| {
-                format!(
-                    "Last known · {count} pending · Refreshed {}s ago",
-                    time.elapsed().as_secs()
-                )
-            },
-        )
-    } else if count > 0 {
-        format!("Needs you · {count}")
-    } else if stopped > 0 {
-        format!("Nothing needs your action · {stopped} stopped")
-    } else {
-        "Nothing needs your action".to_string()
+    let compact = width / t.zoom < 800.;
+    let desk = Desk {
+        store,
+        connection,
+        state: s,
+        theme: t,
+        compact,
     };
-    let local = !s.active_daemon.is_remote && !s.active_daemon.is_preview && cfg!(unix);
-    let has_workspaces = !s.workspace_picker.items.is_empty() || s.workspace_picker.can_manage;
-    let access = s.connected_role.map_or_else(
-        || "Checking access".into(),
-        |role| {
-            let permission = if !s.workspace_picker.items.is_empty() {
-                "All accessible projects"
-            } else if s.can_answer() {
-                "Review and answer"
-            } else if s.is_read_only() {
-                "Read only"
-            } else {
-                "Run workflows · Decisions need an approver"
-            };
-            format!("{} · {permission}", crate::workspace::role_label(role))
-        },
-    );
-    let mut header = div()
-        .flex()
-        .flex_col()
-        .gap(t.space(Space::Sm))
-        .flex_shrink_0()
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .justify_between()
-                .items_center()
-                .gap(t.space(Space::Sm))
-                .child(
-                    div()
-                        .text_size(t.scaled(19.0))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .child(heading),
-                )
-                .child(div().text_color(t.ink_muted()).child(access)),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .gap(t.space(Space::Sm))
-                .when(s.can_open_start_form(), |row| {
-                    let store = store.clone();
-                    let connection = connection.clone();
-                    row.child(primary_btn(
-                        "inbox-new-run",
-                        if s.start_correction.is_some() {
-                            "Continue correction"
-                        } else {
-                            "New run"
-                        },
-                        s.online(),
-                        t,
-                        move |_, _, cx| {
-                            store.update(cx, |s, cx| {
-                                s.open_factory_tab(FactorySection::StartRun);
-                                cx.notify();
-                            });
-                            connection.update(cx, |c, cx| {
-                                c.hydrate_factory_section(FactorySection::StartRun, cx)
-                            });
-                        },
-                    ))
-                })
-                .when(has_workspaces, |row| {
-                    let store = store.clone();
-                    let connection = connection.clone();
-                    row.child(small_btn(
-                        "inbox-workspaces",
-                        "Workspaces",
-                        s.online(),
-                        t,
-                        move |_, _, cx| {
-                            store.update(cx, |s, cx| {
-                                s.open_factory_tab(FactorySection::Workspaces);
-                                cx.notify();
-                            });
-                            connection.update(cx, |c, cx| {
-                                c.hydrate_factory_section(FactorySection::Workspaces, cx)
-                            });
-                        },
-                    ))
-                })
-                .when(local, |row| {
-                    let project = store.clone();
-                    let practice = store.clone();
-                    row.when(!targets.is_empty(), |row| {
-                        row.child(small_btn(
-                            "inbox-practice",
-                            "Practice locally",
-                            true,
-                            t,
-                            move |_, _, cx| {
-                                practice.update(cx, |s, cx| {
-                                    s.inbox.practice_open = !s.inbox.practice_open;
-                                    cx.notify();
-                                });
-                            },
-                        ))
-                    })
-                    .child(small_btn(
-                        "inbox-add-project",
-                        "Connect repository",
-                        true,
-                        t,
-                        move |_, _, cx| {
-                            project.update(cx, |s, cx| {
-                                s.needs_project_picker = true;
-                                cx.notify();
-                            });
-                        },
-                    ))
-                })
-                .child(small_btn(
-                    "inbox-join",
-                    if local { "Join a team" } else { "Connection" },
-                    true,
-                    t,
-                    {
-                        let store = store.clone();
-                        move |_, _, cx| {
-                            store.update(cx, |s, cx| {
-                                s.daemon_popover_open = true;
-                                cx.notify();
-                            })
-                        }
-                    },
-                ))
-                .child(small_btn("inbox-refresh", "Refresh", true, t, {
-                    let connection = connection.clone();
-                    move |_, _, cx| connection.update(cx, |c, cx| c.refresh_all(cx))
-                })),
-        );
-    if local && (targets.is_empty() || s.inbox.practice_open) {
-        header = header.child(practice(store, t));
-    }
+    let cases = s.inbox_cases();
+    let priority = cases
+        .iter()
+        .find(|c| c.priority_review())
+        .map(|c| &c.target);
+    let padding = if compact {
+        20.
+    } else {
+        (width * 0.05).clamp(24., 58.)
+    };
+    let mut page = column(t, if compact { 10. } else { 18. })
+        .w_full()
+        .max_w(t.scaled(1120.))
+        .px(t.scaled(padding))
+        .py(t.scaled(if compact { 14. } else { 32. }))
+        .child(desk.header(compact));
     if s.inbox.alert_error {
-        header = header.child(
+        page = page.child(
             div()
                 .text_color(t.tone_warning_fg())
                 .child("Desktop alerts unavailable. You can still review every item here."),
         );
     }
-    if !targets.is_empty() {
-        header = header.child(div().text_color(t.ink_muted()).child(format!(
-            "↑ ↓  Select     Enter  Open     {PRIMARY_MOD_LABEL}+Shift+V  Verify receipt"
-        )));
+    if s.start_correction.is_some() {
+        page = page.child(
+            desk.link("resume-correction", "Continue correction")
+                .on_click(desk.open_section(FactorySection::StartRun)),
+        );
     }
-    let mut rows = div()
-        .id("inbox-scroll")
-        .track_scroll(scroll)
-        .overflow_y_scroll()
-        .flex_1()
-        .min_h_0()
-        .flex()
-        .flex_col()
-        .gap(t.space(Space::Sm));
-    for (index, target) in targets.iter().enumerate() {
-        let Some(run) = s.runs.iter().find(|run| run.id == *target.run()) else {
+    let mut main = column(t, if compact { 10. } else { 15. }).when(!compact, |col| col.flex_1());
+    let mut side = column(t, 15.).when(!compact, |col| col.w(relative(0.35)));
+    let mut previous = None;
+    let mut history = false;
+    scroll.anchors.clear();
+    for case in &cases {
+        let anchor = ScrollAnchor::for_handle(scroll.handle.clone());
+        scroll.anchors.insert(case.target.clone(), anchor.clone());
+        let card = desk.card(case, priority == Some(&case.target), anchor);
+        if case.group == Group::History {
+            if !history {
+                side = side.child(heading("Recent history", 15., t));
+                history = true;
+            }
+            side = side.child(card);
             continue;
-        };
-        let mut meta = vec![];
-        if let Some(destination) = run_destination(run) {
-            meta.push(destination);
         }
-        if let Some(original) = &run.corrects {
-            meta.push(format!("Corrects r/{}", original.short_id()));
-        }
-        meta.push(run.workflow.clone());
-        meta.push(format!("r/{}", run.id.short_id()));
-        let label = match target {
-            InboxTarget::Decision(_, id) => {
-                let Some(summary) = s
-                    .open_decisions
-                    .get(&run.id)
-                    .and_then(|list| list.iter().find(|d| d.id == *id))
-                else {
-                    continue;
-                };
-                meta.push(format!("{} · d/{}", summary.node, short_decision_id(id)));
-                if let Some(deadline) = summary.expires_at {
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_millis();
-                    let left = i128::from(deadline.as_millis()) - now as i128;
-                    meta.push(if left > 0 {
-                        format!("Due in {} min", (left + 59999) / 60000)
-                    } else {
-                        "Deadline reached".into()
-                    });
-                }
-                if summary.kind == DecisionKind::Failure {
-                    run.failures
-                        .iter()
-                        .rev()
-                        .find(|f| f.node == summary.node)
-                        .map(attempt_summary)
-                        .unwrap_or_else(|| "Check failed · Details unavailable".into())
-                } else {
-                    s.loaded_decisions
-                        .get(id)
-                        .map(|d| d.question.clone())
-                        .unwrap_or_else(|| {
-                            run.request
-                                .clone()
-                                .unwrap_or_else(|| format!("Decision at {}", summary.node))
-                        })
-                }
+        if previous != Some(case.group) {
+            let title = match case.group {
+                Group::Review => Some("Needs review"),
+                Group::ReadOnly => Some("For your information"),
+                Group::Stopped => Some("Stopped"),
+                Group::Progress => Some("In progress"),
+                _ => None,
+            };
+            if let Some(title) = title {
+                main = main.child(
+                    div()
+                        .flex()
+                        .justify_between()
+                        .items_center()
+                        .child(heading(title, 15., t))
+                        .when(case.group == Group::Review, |row| {
+                            row.child(
+                                desk.link("inbox-all-runs", "All runs")
+                                    .on_click(desk.open_section(FactorySection::Work)),
+                            )
+                        }),
+                );
             }
-            InboxTarget::Run(_) => {
-                meta.push(run.status.as_str().to_string());
-                if run.status == RunStatus::Stopped {
-                    stop_summary(run.stop_reason.as_ref())
-                } else if let Some(failure) = run
-                    .failures
-                    .last()
-                    .filter(|_| run.status == RunStatus::Running)
-                {
-                    format!("In progress · {}", attempt_summary(failure))
-                } else {
-                    run.request.clone().unwrap_or_else(|| run.workflow.clone())
-                }
-            }
-        };
-        let open = target.clone();
-        let store_open = store.clone();
-        let conn = connection.clone();
-        let active = selected == Some(target);
-        let mut row = div()
-            .id(SharedString::from(match target {
-                InboxTarget::Run(run) => format!("inbox-run-{run}"),
-                InboxTarget::Decision(run, id) => format!("inbox-decision-{run}-{id}"),
-            }))
-            .flex_shrink_0()
-            .cursor_pointer()
-            .p(t.space(Space::Md))
-            .rounded(t.radius(RadiusStep::Sm))
-            .border_1()
-            .border_color(if active {
-                t.control_selected_border()
-            } else {
-                t.border_subtle()
-            })
-            .bg(if active {
-                t.control_selected()
-            } else {
-                t.surface_raised()
-            })
-            .hover(|style| style.bg(t.control_highlight()))
-            .flex()
-            .flex_col()
-            .gap(t.space(Space::Xs))
-            .on_click(move |_, _, cx| {
-                store_open.update(cx, |s, cx| {
-                    s.open_case(&open);
-                    cx.notify();
-                });
-                conn.update(cx, |c, cx| c.sync_active_session_data(cx));
-            })
-            .child(
-                div()
-                    .flex()
-                    .justify_between()
-                    .gap(t.space(Space::Sm))
-                    .child(
-                        div()
-                            .text_size(t.scaled(14.0))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(t.ink_primary())
-                            .child(label),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_color(if index < count {
-                                t.tone_warning_fg()
-                            } else {
-                                t.ink_muted()
-                            })
-                            .child(if index < count {
-                                "Needs you  ›"
-                            } else if matches!(target, InboxTarget::Decision(..))
-                                || (run.status == RunStatus::Stopped && !s.can_control_run(&run.id))
-                            {
-                                "View only  ›"
-                            } else {
-                                "Open  ›"
-                            }),
-                    ),
-            )
-            .child(div().text_color(t.ink_muted()).child(meta.join(" · ")));
-        if run.receipt.is_some() {
-            row = row.child(receipt(run, s, connection));
         }
-        rows = rows.child(row);
+        previous = Some(case.group);
+        main = main.child(card);
     }
+    if cases.is_empty() {
+        main = main.child(desk.help(true));
+    } else {
+        if previous.is_none() {
+            main = main.child(heading("All caught up", 20., t)).child(
+                div()
+                    .text_color(t.ink_body())
+                    .child("Open a completed run to inspect its route and receipt."),
+            );
+        }
+        if !history {
+            side = side.child(heading("Recent history", 15., t)).child(
+                column(t, 4.)
+                    .p(t.scaled(16.))
+                    .rounded(t.scaled(9.))
+                    .border_1()
+                    .border_color(t.border_subtle())
+                    .child(heading("No completed runs yet", 13., t))
+                    .child(
+                        div()
+                            .text_size(t.scaled(12.))
+                            .text_color(t.ink_muted())
+                            .child("Finished runs and receipts appear here."),
+                    ),
+            );
+        }
+        side = side.child(desk.help(false));
+    }
+    if !cases.iter().any(|c| c.group == Group::Review) && !cases.is_empty() {
+        main = main.child(
+            desk.link("inbox-all-runs", "All runs")
+                .on_click(desk.open_section(FactorySection::Work)),
+        );
+    }
+    page = page.child(
+        div()
+            .flex()
+            .when(compact, |row| row.flex_col())
+            .items_start()
+            .gap(t.scaled(25.))
+            .child(main.when(compact, |col| col.w_full()))
+            .when(!cases.is_empty(), |row| {
+                row.child(side.when(compact, |col| col.w_full()))
+            }),
+    );
     div()
+        .id("inbox-scroll")
         .flex()
+        .flex_col()
         .flex_1()
         .min_h_0()
-        .flex_col()
-        .p(t.space(Space::Lg))
-        .gap(t.space(Space::Md))
-        .text_size(t.scaled(12.5))
-        .child(header)
-        .child(rows)
+        .items_center()
+        .track_scroll(&scroll.handle)
+        .overflow_y_scroll()
+        .text_size(t.scaled(13.))
+        .line_height(t.scaled(19.))
+        .text_color(t.ink_primary())
+        .child(page)
         .into_any_element()
+}
+
+fn setup_path(t: &DesktopTheme, icon: Icon, title: &'static str, purpose: &'static str) -> Div {
+    column(t, 7.)
+        .p(t.scaled(15.))
+        .rounded(t.scaled(9.))
+        .border_1()
+        .border_color(t.border_subtle())
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(t.scaled(8.))
+                .child(icon.draw(t, 16., t.tone_accent_fg()))
+                .child(heading(title, 14., t)),
+        )
+        .child(div().text_color(t.ink_body()).child(purpose))
+}
+
+fn practice(store: &Entity<DesktopStore>, theme: &DesktopTheme) -> Div {
+    let copy = |command: &'static str, label: &str| {
+        let store = store.clone();
+        small_btn(command, label, true, theme, move |_, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(command.into()));
+            store.update(cx, |s, cx| {
+                s.status_notice = Some(StatusNotice {
+                    message: format!("Copied {command}"),
+                    is_error: false,
+                });
+                cx.notify();
+            });
+        })
+    };
+    column(theme, 8.)
+        .text_size(theme.scaled(12.))
+        .text_color(theme.ink_muted())
+        .child("Use a terminal connected to the same daemon. Preview the destination, then run the second command and confirm. Refresh Inbox to review the result.")
+        .child(div().flex().flex_wrap().gap(theme.space(Space::Sm))
+            .child(copy("yunta practice --dry-run", "Copy  yunta practice --dry-run"))
+            .child(copy("yunta practice", "Copy  yunta practice")))
+        .child(div().flex().items_center().flex_wrap().gap(theme.scaled(8.))
+            .child("To practice recovery")
+            .child(copy("yunta practice --failure", "Copy  yunta practice --failure")))
 }
 
 pub fn receipt(

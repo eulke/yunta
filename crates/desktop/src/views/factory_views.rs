@@ -1,10 +1,6 @@
-//! On-demand control-plane workstation views (`Start Run`, `Work`, `Health`,
-//! `Knowledge`, `Settings`, `Migrations`, `Packs`, and `Providers`) reachable
-//! via `Cmd+K`, `Cmd+N`, or `Cmd+,`.
-//!
-//! Every view honors all seven [`OperationalState`] modes (including calm
-//! `PolicyOff` notices and `ReadOnly` / non-Admin mutation locks) and renders
-//! Health telemetry with GPU `PathBuilder` charts paired with a tabular toggle.
+//! The sidebar and command palette open the same control-plane tabs. The work
+//! view owns run filters and delivery queues. System tabs share one header.
+//! Each view uses the connected actor’s permissions and operational state.
 
 mod initiatives;
 mod work_items;
@@ -41,13 +37,10 @@ use crate::theme::{mono_font_family, DesktopTheme};
 use crate::views::confirmation::ConfirmationSheet;
 use crate::views::text_input::{TextInput, TextInputEvent};
 use crate::workspace::{
-    format_migration_domain, format_migration_risk, format_run_status, run_status_glyph,
-    ConfigScope, DesktopStore, FactorySection, OperationalState, ProviderProbe, StartField,
-    WindowOrigin, WorkSubtab, CONFIRMATION_ARM_LOCK_MS,
+    format_migration_domain, format_migration_risk, format_run_status, ConfigScope, DesktopStore,
+    FactorySection, OperationalState, ProviderProbe, StartField, WindowOrigin, WorkSubtab,
+    CONFIRMATION_ARM_LOCK_MS,
 };
-
-/// Top header strip height inside factory control-plane views (`36px`).
-const FACTORY_HEADER_PX: f32 = 36.0;
 
 /// GPU bar-chart height in logical pixels inside Health quadrant cards (`64px`).
 const HEALTH_CHART_HEIGHT_PX: f32 = 64.0;
@@ -88,7 +81,7 @@ pub struct FactoryWorkspaceView {
     confirmation: Option<Entity<ConfirmationSheet>>,
     origin: WindowOrigin,
     active_section: FactorySection,
-    pub(crate) inbox_scroll: gpui::ScrollHandle,
+    pub(crate) inbox_scroll: super::inbox::InboxScroll,
     focus: FocusHandle,
     workspace_name_input: Entity<TextInput>,
     start_workflow_input: Entity<TextInput>,
@@ -386,7 +379,7 @@ impl FactoryWorkspaceView {
             confirmation: None,
             origin: WindowOrigin::Main,
             active_section: FactorySection::Work,
-            inbox_scroll: gpui::ScrollHandle::new(),
+            inbox_scroll: Default::default(),
             focus: cx.focus_handle(),
             workspace_name_input,
             start_workflow_input,
@@ -1081,7 +1074,7 @@ impl FactoryWorkspaceView {
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .child(section_label("START WORKFLOW RUN", theme))
+                .child(super::components::heading("Check readiness", 15., theme))
                 .child(small_btn(
                     "start-run-recheck-btn",
                     "Recheck Preflight",
@@ -1183,7 +1176,7 @@ impl FactoryWorkspaceView {
             .flex()
             .flex_col()
             .gap(theme.space(Space::Sm))
-            .child(section_label("WORKFLOW", theme));
+            .child(super::components::heading("Workflow", 15., theme));
 
         if !workflows.is_empty() {
             wf_card = wf_card.child(
@@ -1200,8 +1193,8 @@ impl FactoryWorkspaceView {
                             .id(SharedString::from(chip_id.clone()))
                             .debug_selector(|| chip_id)
                             .px(theme.space(Space::Sm))
-                            .py(theme.space(Space::Xxs))
-                            .rounded(theme.radius(RadiusStep::Xs))
+                            .py(theme.scaled(5.))
+                            .rounded(theme.scaled(6.))
                             .bg(if selected {
                                 theme.control_selected()
                             } else {
@@ -1231,16 +1224,16 @@ impl FactoryWorkspaceView {
         }
 
         let request_heading = if request_required {
-            "REQUEST *"
+            "Request *"
         } else {
-            "REQUEST (OPTIONAL)"
+            "Request (optional)"
         };
         wf_card = wf_card
             .when(correcting, |card| card.child(active_wf.clone()))
             .when(!correcting, |card| {
                 card.child(self.start_workflow_input.clone())
             })
-            .child(section_label(request_heading, theme));
+            .child(super::components::heading(request_heading, 13., theme));
         if let Some(desc) = request_desc {
             wf_card = wf_card.child(
                 div()
@@ -1347,6 +1340,10 @@ impl FactoryWorkspaceView {
                             this.trigger_start_run(cx);
                         }),
                     )
+                    .px(theme.scaled(15.))
+                    .py(theme.scaled(7.))
+                    .rounded(theme.scaled(6.))
+                    .text_size(theme.scaled(13.))
                     .debug_selector(|| "start-run-submit-btn".to_string()),
                 ),
         );
@@ -1968,75 +1965,173 @@ impl FactoryWorkspaceView {
     }
 
     fn render_header(&self, theme: &DesktopTheme, cx: &mut Context<Self>) -> gpui::AnyElement {
+        use super::components::heading;
         let cur = self.active_section;
+        let state = self.store.read(cx);
+        let system = [
+            FactorySection::Providers,
+            FactorySection::Packs,
+            FactorySection::Migrations,
+        ];
+        let title = match cur {
+            FactorySection::StartRun if state.start_correction.is_some() => "Continue correction",
+            FactorySection::StartRun => "New run",
+            FactorySection::Work if state.work_subtab == WorkSubtab::Runs => "All runs",
+            FactorySection::Work => "Delivery",
+            _ if system.contains(&cur) => "System",
+            _ => cur.label(),
+        };
         div()
             .flex()
-            .flex_row()
+            .flex_shrink_0()
+            .flex_wrap()
             .items_center()
-            .justify_between()
-            .h(theme.scaled(FACTORY_HEADER_PX))
-            .px(theme.space(surco_tokens::Space::Md))
-            .bg(theme.surface_subtle())
+            .gap(theme.scaled(10.))
+            .px(theme.scaled(20.))
+            .py(theme.scaled(14.))
             .border_b_1()
             .border_color(theme.border_subtle())
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(theme.space(surco_tokens::Space::Xs))
-                    .children(FactorySection::ALL.into_iter().map(|sec| {
-                        let active = sec == cur;
-                        let slug = sec.label().to_ascii_lowercase().replace(' ', "-");
-                        div()
-                            .id(SharedString::from(format!("factory-nav-{slug}")))
-                            .cursor_pointer()
-                            .px(theme.space(surco_tokens::Space::Sm))
-                            .py(theme.space(surco_tokens::Space::Xs))
-                            .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
-                            .bg(if active {
-                                theme.control_selected()
+            .child(heading(title, 22., theme))
+            .when(system.contains(&cur), |row| {
+                row.children(system.into_iter().map(|section| {
+                    let active = section == cur;
+                    div()
+                        .id(SharedString::from(format!("system-{}", section.label())))
+                        .cursor_pointer()
+                        .px(theme.scaled(10.))
+                        .py(theme.scaled(5.))
+                        .rounded(theme.scaled(6.))
+                        .text_size(theme.scaled(13.))
+                        .text_color(theme.ink_body())
+                        .when(active, |tab| {
+                            tab.bg(theme.control_selected())
+                                .text_color(theme.tone_accent_fg())
+                        })
+                        .hover(|st| st.bg(theme.control_highlight()))
+                        .child(section.label())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.jump_to_factory_section(section, cx)
+                        }))
+                }))
+            })
+            .child(div().flex_1())
+            .when(!state.active_daemon.is_preview, |bar| {
+                bar.child(small_btn(
+                    "factory-refresh-btn",
+                    "Refresh",
+                    true,
+                    theme,
+                    cx.listener(move |this, _, _, cx| {
+                        this.connection.update(cx, |c, cx| {
+                            if cur == FactorySection::Workflows {
+                                c.refresh_all(cx)
                             } else {
-                                gpui::transparent_black()
-                            })
-                            .hover(|st| st.bg(theme.control_highlight()))
-                            .text_size(theme.scaled(12.0))
-                            .font_weight(if active {
-                                gpui::FontWeight::SEMIBOLD
-                            } else {
-                                gpui::FontWeight::NORMAL
-                            })
-                            .text_color(if active {
-                                theme.ink_primary()
-                            } else {
-                                theme.ink_muted()
-                            })
-                            .child(SharedString::from(format!(
-                                "{} {}",
-                                sec.glyph(),
-                                sec.label()
-                            )))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.store.update(cx, |s, cx| {
-                                    s.open_factory_tab(sec);
-                                    cx.notify();
-                                });
-                                this.connection
-                                    .update(cx, |c, cx| c.hydrate_factory_section(sec, cx));
-                            }))
-                    })),
-            )
-            .child(small_btn(
-                "factory-refresh-btn",
-                "Refresh",
-                true,
-                theme,
-                cx.listener(move |this, _, _, cx| {
-                    this.connection
-                        .update(cx, |c, cx| c.hydrate_factory_section(cur, cx));
-                }),
-            ))
+                                c.hydrate_factory_section(cur, cx)
+                            }
+                        });
+                    }),
+                ))
+            })
             .into_any_element()
+    }
+
+    fn render_workflows(&self, t: &DesktopTheme, cx: &mut Context<Self>) -> gpui::AnyElement {
+        use super::components::{heading, Icon};
+        let state = self.store.read(cx);
+        let mut body = div()
+            .id("workflow-catalog")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(t.scaled(12.))
+            .p(t.scaled(20.))
+            .text_size(t.scaled(13.))
+            .text_color(t.ink_body())
+            .child("Select a workflow to inspect its route and YAML in Workflow Studio.");
+        if state.workflows.is_empty() {
+            body = body
+                .child(heading("No workflows available", 16., t))
+                .child("Choose a project with workflows or inspect the installed packs.")
+                .child(
+                    div()
+                        .flex()
+                        .gap(t.scaled(8.))
+                        .child(small_btn(
+                            "workflow-packs",
+                            "Packs",
+                            true,
+                            t,
+                            cx.listener(|this, _, _, cx| {
+                                this.jump_to_factory_section(FactorySection::Packs, cx)
+                            }),
+                        ))
+                        .child(small_btn(
+                            "workflow-workspaces",
+                            "Workspaces",
+                            true,
+                            t,
+                            cx.listener(|this, _, _, cx| {
+                                this.jump_to_factory_section(FactorySection::Workspaces, cx)
+                            }),
+                        )),
+                );
+        }
+        for workflow in &state.workflows {
+            let name = workflow.name.clone();
+            let count = state.runs.iter().filter(|r| r.workflow == name).count();
+            let scope = match &workflow.place {
+                yunta_protocol::views::WorkflowPlace::Person => "Personal",
+                yunta_protocol::views::WorkflowPlace::Project => "Project",
+                yunta_protocol::views::WorkflowPlace::OtherProject { project } => project.as_str(),
+            };
+            body = body.child(
+                div()
+                    .id(SharedString::from(format!("workflow-catalog-{name}")))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(t.scaled(14.))
+                    .p(t.scaled(16.))
+                    .flex_shrink_0()
+                    .rounded(t.scaled(9.))
+                    .border_1()
+                    .border_color(t.border_subtle())
+                    .hover(|st| st.bg(t.control_highlight()))
+                    .child(Icon::Workflow.draw(t, 18., t.tone_accent_fg()))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(t.scaled(4.))
+                            .child(heading(name.clone(), 15., t))
+                            .child(workflow.description.clone())
+                            .child(
+                                div()
+                                    .text_color(t.ink_muted())
+                                    .text_size(t.scaled(12.))
+                                    .child(format!(
+                                        "{scope} · {} · {}",
+                                        super::components::plural(workflow.node_count, "node"),
+                                        super::components::plural(count, "run")
+                                    )),
+                            ),
+                    )
+                    .child(Icon::Next.draw(t, 16., t.ink_body()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.store.update(cx, |s, cx| {
+                            s.open_workflow_tab(name.clone());
+                            cx.notify();
+                        });
+                        this.connection
+                            .update(cx, |c, cx| c.sync_active_session_data(cx));
+                    })),
+            );
+        }
+        body.into_any_element()
     }
 
     fn render_work(&self, theme: &DesktopTheme, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -2062,6 +2157,8 @@ impl FactoryWorkspaceView {
         };
 
         let subtab_bar = div()
+            .flex_wrap()
+            .flex_shrink_0()
             .flex()
             .flex_row()
             .items_center()
@@ -2132,14 +2229,16 @@ impl FactoryWorkspaceView {
         let content: gpui::AnyElement = match subtab {
             WorkSubtab::WorkItems => self.render_work_items(theme, cx),
             WorkSubtab::Runs => {
-                let filters: [(Option<RunStatus>, &str); 5] = [
+                let filters: [(Option<RunStatus>, &str); 6] = [
                     (None, "All"),
                     (Some(RunStatus::Waiting), "Waiting"),
                     (Some(RunStatus::Running), "Running"),
                     (Some(RunStatus::Stopped), "Stopped"),
                     (Some(RunStatus::Finished), "Finished"),
+                    (Some(RunStatus::Closed), "Closed"),
                 ];
                 let filter_bar = div()
+                    .flex_wrap()
                     .flex()
                     .flex_row()
                     .items_center()
@@ -2151,6 +2250,7 @@ impl FactoryWorkspaceView {
                             .flex()
                             .flex_row()
                             .gap(theme.space(surco_tokens::Space::Sm))
+                            .flex_wrap()
                             .children(filters.into_iter().map(|(st_opt, lbl)| {
                                 let active = status_filter == st_opt;
                                 div()
@@ -2182,7 +2282,7 @@ impl FactoryWorkspaceView {
                     .child(primary_btn(
                         "work-open-start-run-btn",
                         "Start Run",
-                        !is_readonly,
+                        self.store.read(cx).can_open_start_form(),
                         theme,
                         cx.listener(|this, _, _, cx| {
                             this.jump_to_factory_section(FactorySection::StartRun, cx);
@@ -2215,28 +2315,34 @@ impl FactoryWorkspaceView {
                         let can_delete = self.store.read(cx).can_delete_run(&run.id);
                         let rid_resume = run.id.clone();
                         let rid_delete = run.id.clone();
-                        let status_col = match run.status {
-                            RunStatus::Waiting => theme.tone_warning_fg(),
-                            RunStatus::Running => theme.tone_info_fg(),
-                            RunStatus::Finished => theme.tone_success_fg(),
-                            _ => theme.ink_muted(),
+                        use super::components::{
+                            badge, heading, plural, run_identity, run_status, stage_name,
                         };
-                        let title = run
-                            .request
-                            .clone()
-                            .unwrap_or_else(|| format!("{} run", run.workflow));
-                        let branch = run.branch.clone().unwrap_or_else(|| "detached".to_string());
-                        let target = run
-                            .target
-                            .as_ref()
-                            .map(|target| {
-                                format!(
-                                    "{} | {} audited paths | ",
-                                    workspaces::destination(target),
-                                    target.changed_paths.len()
-                                )
-                            })
-                            .unwrap_or_default();
+                        let (icon, fg, bg) = run_status(run.status, theme);
+                        let (key, title) = run_identity(&run);
+                        let mut meta = Vec::new();
+                        meta.extend(run_destination(&run));
+                        meta.push(format!("r/{}", run.id.short_id()));
+                        meta.push(run.workflow.clone());
+                        if let Some(target) = &run.target {
+                            meta.push(plural(target.changed_paths.len(), "audited path"));
+                        }
+                        if let Some(step) = run
+                            .route
+                            .nodes
+                            .iter()
+                            .find(|n| matches!(n.status.as_str(), "running" | "waiting"))
+                        {
+                            meta.push(stage_name(&step.path));
+                        }
+                        if let Some(branch) = &run.branch {
+                            meta.push(branch.clone());
+                        }
+                        let title = if key.starts_with("r/") {
+                            title
+                        } else {
+                            format!("{key} · {title}")
+                        };
                         let is_running_or_waiting =
                             matches!(run.status, RunStatus::Running | RunStatus::Waiting);
                         let is_stopped = run.status == RunStatus::Stopped;
@@ -2248,82 +2354,47 @@ impl FactoryWorkspaceView {
                         rows = rows.child(
                             div()
                                 .id(SharedString::from(format!("work-run-{}", run.id)))
+                                .role(gpui::Role::Button)
                                 .cursor_pointer()
-                                .p(theme.space(surco_tokens::Space::Md))
-                                .rounded(theme.radius(surco_tokens::RadiusStep::Sm))
-                                .bg(theme.surface_raised())
+                                .p(theme.scaled(15.))
+                                .rounded(theme.scaled(9.))
                                 .border_1()
                                 .border_color(theme.border_subtle())
                                 .hover(|st| st.bg(theme.control_highlight()))
                                 .flex()
-                                .flex_row()
                                 .items_center()
-                                .justify_between()
-                                .gap(theme.space(surco_tokens::Space::Md))
+                                .gap(theme.scaled(12.))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.store.update(cx, |s, cx| {
-                                        s.switch_session(&rid_open);
+                                        s.show_run(&rid_open);
                                         cx.notify();
                                     });
                                     this.connection
                                         .update(cx, |c, cx| c.sync_active_session_data(cx));
                                 }))
+                                .child(icon.draw(theme, 17., fg))
                                 .child(
                                     div()
                                         .flex_1()
+                                        .min_w_0()
                                         .flex()
                                         .flex_col()
-                                        .gap(theme.space(surco_tokens::Space::Xxs))
+                                        .gap(theme.scaled(4.))
+                                        .child(heading(title, 14., theme))
                                         .child(
                                             div()
-                                                .flex()
-                                                .flex_row()
-                                                .items_center()
-                                                .gap(theme.space(surco_tokens::Space::Sm))
-                                                .child(
-                                                    div()
-                                                        .text_color(status_col)
-                                                        .text_size(theme.type_px(
-                                                            surco_tokens::TypeRole::Caption,
-                                                        ))
-                                                        .child(run_status_glyph(run.status)),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .font_family(mono_font_family())
-                                                        .text_size(theme.type_px(
-                                                            surco_tokens::TypeRole::Caption,
-                                                        ))
-                                                        .text_color(theme.ink_muted())
-                                                        .child(SharedString::from(format!(
-                                                            "r/{} | {}",
-                                                            run.id.short_id(),
-                                                            run.workflow
-                                                        ))),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_size(theme.scaled(12.5))
-                                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                                        .text_color(theme.ink_primary())
-                                                        .child(SharedString::from(title)),
-                                                ),
+                                                .text_size(theme.scaled(12.))
+                                                .text_color(theme.ink_muted())
+                                                .child(meta.join(" · ")),
                                         )
                                         .child(
                                             div()
-                                                .font_family(mono_font_family())
-                                                .text_size(
-                                                    theme.type_px(surco_tokens::TypeRole::Caption),
-                                                )
+                                                .text_size(theme.scaled(12.))
                                                 .text_color(theme.ink_muted())
-                                                .child(SharedString::from(format!(
-                                                    "{target}{} | branch {} | {}",
-                                                    format_run_status(run.status),
-                                                    branch,
-                                                    crate::workspace::format_run_progress(&run)
-                                                ))),
+                                                .child(crate::workspace::format_run_progress(&run)),
                                         ),
                                 )
+                                .child(badge(format_run_status(run.status), fg, bg, theme))
                                 .child(
                                     div()
                                         .flex()
@@ -4923,8 +4994,16 @@ impl Render for FactoryWorkspaceView {
         let body = match self.active_section {
             FactorySection::StartRun => self.render_start_run(&theme, cx),
             FactorySection::Inbox => {
-                super::inbox::render(&self.store, &self.connection, &self.inbox_scroll, cx)
+                let width = super::components::pane_width(self.store.read(cx), self.origin, window);
+                super::inbox::render(
+                    &self.store,
+                    &self.connection,
+                    &mut self.inbox_scroll,
+                    width,
+                    cx,
+                )
             }
+            FactorySection::Workflows => self.render_workflows(&theme, cx),
             FactorySection::Work => self.render_work(&theme, cx),
             FactorySection::Workspaces => self.render_workspaces_admin(&theme, cx),
             FactorySection::Health => self.render_health(&theme, cx),

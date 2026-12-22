@@ -975,6 +975,7 @@ impl Render for ConfirmationSheet {
         });
 
         let unanswered_row = (!unanswered_req.is_empty()).then(|| {
+            let decision = arm.decision_id.clone();
             let req_list = unanswered_req.join(", ");
             div()
                 .flex()
@@ -1001,8 +1002,12 @@ impl Render for ConfirmationSheet {
                         .on_click(move |_, _, cx| {
                             store_q_jump.update(cx, |s, cx| {
                                 s.disarm_confirmation();
-                                s.pending_plan_jump =
-                                    Some((origin_for_jump, PlanPlace::Questions, None));
+                                s.pending_plan_jump = Some((
+                                    origin_for_jump,
+                                    decision.clone(),
+                                    PlanPlace::Questions,
+                                    None,
+                                ));
                                 cx.notify();
                             });
                         }),
@@ -1065,8 +1070,12 @@ impl Render for ConfirmationSheet {
                                         };
                                         // Navigate the originating window directly to the unopened place;
                                         // PlanReviewView marks it opened only once actually displayed.
-                                        s.pending_plan_jump =
-                                            Some((origin_for_jump, target_place, target_file));
+                                        s.pending_plan_jump = Some((
+                                            origin_for_jump,
+                                            dec_for_jump.clone(),
+                                            target_place,
+                                            target_file,
+                                        ));
                                         cx.notify();
                                     });
                                 }),

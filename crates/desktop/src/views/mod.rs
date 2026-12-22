@@ -12,6 +12,7 @@ use crate::theme::{mono_font_family, DesktopTheme};
 use crate::workspaces_model::format_operation_inputs_for_display;
 
 pub mod canvas;
+pub(crate) mod components;
 pub mod confirmation;
 pub mod diff_and_plan;
 pub mod factory_views;

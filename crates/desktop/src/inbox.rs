@@ -5,11 +5,11 @@
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-use yunta_domain::event::{RunStatus, StopReason};
+use yunta_domain::event::{DecisionKind, RunStatus, StopReason};
 use yunta_domain::id::{DecisionId, Digest, RunId};
 use yunta_domain::workspaces::Access;
 use yunta_protocol::methods::Method;
-use yunta_protocol::views::{RunView, VerifyReport};
+use yunta_protocol::views::{DecisionSummaryView, RunView, VerifyReport};
 
 use crate::workspace::{
     ConnectionState, DesktopStore, FactorySection, TabKind, OVERVIEW_SESSION_ID,
@@ -119,6 +119,16 @@ impl DesktopStore {
             })
     }
 
+    pub(crate) fn review_editable(&self, id: &DecisionId) -> bool {
+        self.online()
+            && self.can_answer_decision(id)
+            && !self.stale_decisions.contains(id)
+            && self
+                .loaded_decisions
+                .get(id)
+                .is_some_and(|decision| decision.open)
+    }
+
     /// The last-known count remains visible while disconnected. Actions require a live read.
     pub fn attention(&self) -> Vec<InboxTarget> {
         let mut targets = Vec::new();
@@ -191,24 +201,104 @@ impl DesktopStore {
     }
 }
 
+/// Reading order is also the keyboard order. Deadlines break ties within a group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Group {
+    Intervention,
+    Review,
+    ReadOnly,
+    Stopped,
+    Progress,
+    History,
+}
+
+pub(crate) struct Case<'a> {
+    pub target: InboxTarget,
+    pub run: &'a RunView,
+    pub decision: Option<&'a DecisionSummaryView>,
+    pub group: Group,
+}
+
+impl Case<'_> {
+    pub(crate) fn priority_review(&self) -> bool {
+        matches!(self.group, Group::Review | Group::ReadOnly)
+            && self
+                .decision
+                .is_some_and(|d| !matches!(d.kind, DecisionKind::Failure | DecisionKind::Cap))
+    }
+}
+
 impl DesktopStore {
+    /// Keep one entry per decision, or one per run without a decision.
+    pub(crate) fn inbox_cases(&self) -> Vec<Case<'_>> {
+        let actions: std::collections::BTreeSet<_> = self.attention().into_iter().collect();
+        let mut cases = Vec::new();
+        for run in &self.runs {
+            if let Some(decisions) = self
+                .open_decisions
+                .get(&run.id)
+                .filter(|list| list.iter().any(|d| d.open))
+            {
+                for decision in decisions.iter().filter(|d| d.open) {
+                    let target = InboxTarget::Decision(run.id.clone(), decision.id.clone());
+                    let group = if !actions.contains(&target) {
+                        Group::ReadOnly
+                    } else if matches!(decision.kind, DecisionKind::Failure | DecisionKind::Cap) {
+                        Group::Intervention
+                    } else {
+                        Group::Review
+                    };
+                    cases.push(Case {
+                        target,
+                        run,
+                        decision: Some(decision),
+                        group,
+                    });
+                }
+            } else {
+                let target = InboxTarget::Run(run.id.clone());
+                let group = match run.status {
+                    RunStatus::Stopped if actions.contains(&target) => Group::Intervention,
+                    RunStatus::Stopped => Group::Stopped,
+                    RunStatus::Finished | RunStatus::Closed => Group::History,
+                    _ => Group::Progress,
+                };
+                cases.push(Case {
+                    target,
+                    run,
+                    decision: None,
+                    group,
+                });
+            }
+        }
+        cases.sort_by(|a, b| {
+            a.group
+                .cmp(&b.group)
+                .then_with(|| match (a.decision, b.decision) {
+                    (Some(a), Some(b)) => (a.expires_at.is_none(), a.expires_at, &a.id).cmp(&(
+                        b.expires_at.is_none(),
+                        b.expires_at,
+                        &b.id,
+                    )),
+                    _ => a.decision.is_some().cmp(&b.decision.is_some()),
+                })
+        });
+        cases
+    }
+
     /// Navigation keeps every permitted decision, even for viewers with no badge.
     pub fn inbox_targets(&self) -> Vec<InboxTarget> {
-        let mut result = self.attention();
-        let actions: std::collections::BTreeSet<_> = result.iter().cloned().collect();
-        for (run, decision) in self.all_open_decisions() {
-            let key = InboxTarget::Decision(run, decision.id);
-            if !actions.contains(&key) {
-                result.push(key);
-            }
-        }
-        for run in &self.runs {
-            let key = InboxTarget::Run(run.id.clone());
-            if !self.open_decisions.contains_key(&run.id) && !actions.contains(&key) {
-                result.push(key);
-            }
-        }
-        result
+        self.inbox_cases()
+            .into_iter()
+            .map(|case| case.target)
+            .collect()
+    }
+
+    pub(crate) fn priority_review(&self) -> Option<InboxTarget> {
+        self.inbox_cases()
+            .into_iter()
+            .find(Case::priority_review)
+            .map(|case| case.target)
     }
 
     pub fn open_case(&mut self, target: &InboxTarget) {

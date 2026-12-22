@@ -13,7 +13,7 @@
 //! - `theme`: Direct `surco-tokens` to GPUI color, typography, shadow, spacing, syntax, and ANSI palette mapper.
 //! - `tray`: Main-thread OS system tray (`tray-icon` + `ksni`) and non-destructive [`NotificationService`].
 //! - `views`: IME `TextInput`, virtualized Agent voice stream, Raycast `Cmd+K` switcher, Layer 2 confirmation sheet, 7-place Plan Review & Diff desk, 120fps Workflow Canvas, and on-demand control-plane views.
-//! - `windows`: Focus-first 5-dock main workstation window and true multi-window tear-off manager.
+//! - `windows` owns the navigation rail, resizable docks and detached windows.
 //! - `workspace`: Shared reactive `DesktopStore` preserving continuity, canonical tear-offs, and confirmation safety gates.
 //! - `workspaces_model`: Wire models, validation, delegated permission evaluation, and UI state for workspace administration and the Work Items inbox.
 
@@ -118,8 +118,7 @@ impl Default for DesktopConfig {
 ///
 /// When launched from macOS Finder or Dock (`cwd == /`), falls back to the last
 /// opened project directory saved in `desktop-geometry.json` if it still exists,
-/// returning `(None, true)` so the workspace opens an explicit project picker
-/// instead of silently binding to `/`.
+/// returning `(None, true)` when the user needs to select a project in Inbox.
 #[must_use]
 pub fn resolve_launch_project_root(
     cwd: Option<&Path>,
@@ -198,9 +197,8 @@ pub fn launch_desktop(config: DesktopConfig, runtime: tokio::runtime::Handle) {
                 persisted.clone(),
                 geometry_path,
             );
-            if !st.active_daemon.is_preview {
-                st.open_inbox();
-            }
+            st.open_inbox();
+            st.inbox.return_to = None;
             st
         });
         let store_for_app_quit = store.clone();
