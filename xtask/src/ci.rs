@@ -484,7 +484,9 @@ pub(crate) const JOBS: &[Job] = &[
     Job {
         id: "windows-client",
         os: Os::Windows,
-        timeout_minutes: 15,
+        // The steps take 2 to 9 minutes on a hosted runner, and nextest takes five more to end
+        // a test that hangs. The limit leaves room for both, so such a test fails by name.
+        timeout_minutes: 20,
         extra_targets: "",
         steps: &[
             Step::Shell {
