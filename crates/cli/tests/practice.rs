@@ -120,7 +120,7 @@ fn practice_repeats_accepts_and_verifies_without_provider_credentials() {
         tsv.starts_with(id) && tsv.trim_end_matches('\n').split('\t').count() == 5,
         "{tsv}"
     );
-    let repeat = home.json(&["decide", id, "repeat"], 0);
+    let repeat = &home.json(&["decide", id, "repeat"], 0)["run"];
     assert_eq!(repeat["status"], "waiting");
     let open = repeat["decisions"]
         .as_array()
@@ -151,7 +151,7 @@ fn practice_stops_then_verifies_a_correction_without_rewriting_the_failure() {
     for detail in ["Attempt 2", "exit 7", "same commit", "stop"] {
         assert!(prompt.contains(detail), "{prompt}");
     }
-    let stopped = home.json(&["decide", id, "stop"], 0);
+    let stopped = &home.json(&["decide", id, "stop"], 0)["run"];
     assert_eq!(stopped["status"], "stopped");
     let repo = home.0.path().join("shop");
     std::fs::write(repo.join("receipt.txt"), "checked\n").unwrap();

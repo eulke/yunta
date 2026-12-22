@@ -43,6 +43,21 @@ enum FollowResult {
     Interrupted,
 }
 
+/// Run mutations that also report what the engine applied wrap the run in a result.
+pub(super) fn run_from_result(method: Method, val: &Value) -> Option<RunView> {
+    use yunta_protocol::methods::{DecisionResolveResult, RunGrantResult};
+
+    match method {
+        Method::RunGrant => serde_json::from_value::<RunGrantResult>(val.clone())
+            .ok()
+            .map(|result| result.run),
+        Method::DecisionResolve => serde_json::from_value::<DecisionResolveResult>(val.clone())
+            .ok()
+            .map(|result| result.run),
+        _ => serde_json::from_value(val.clone()).ok(),
+    }
+}
+
 pub(super) fn append_next_command(
     ctx: &CommandCtx<'_>,
     method: Method,
@@ -60,7 +75,7 @@ pub(super) fn append_next_command(
         | Method::RunResume
         | Method::RunStop
         | Method::DecisionResolve => {
-            let Ok(run) = serde_json::from_value::<RunView>(val.clone()) else {
+            let Some(run) = run_from_result(method, val) else {
                 return;
             };
             let id = run.id;

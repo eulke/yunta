@@ -466,6 +466,34 @@ mod tests {
         }
     }
 
+    /// Loading an open review records its first place only for someone who can answer.
+    /// Reached by: `crates/tui/src/state.rs`, `crates/tui/src/inbox.rs`
+    #[test]
+    fn opening_a_review_marks_the_first_place_only_for_an_eligible_reviewer() {
+        use yunta_protocol::methods::Role;
+
+        for (role, open, expected) in [
+            (Role::Approver, true, 1),
+            (Role::Viewer, true, 0),
+            (Role::Approver, false, 0),
+        ] {
+            let mut app = seeded_app();
+            app.apply_news(News::ConnectedRole(Some(role)));
+            let mut review = app.plan_review.take().unwrap();
+            review.decision.open = open;
+            app.screen = ScreenId::PlanReview;
+            let effects = app.apply_news(News::DecisionLoaded {
+                decision: review.decision,
+                revision: Some(review.review_rev),
+            });
+            let marks = effects
+                .iter()
+                .filter(|effect| matches!(effect, Effect::MarkDecisionOpened { .. }))
+                .count();
+            assert_eq!(marks, expected, "{role:?}, open={open}");
+        }
+    }
+
     #[test]
     fn review_retains_feedback_per_option_and_disarms_on_permission_loss() {
         let mut app = seeded_app();

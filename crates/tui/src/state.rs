@@ -3941,7 +3941,9 @@ impl TuiApp {
                         if self.can(Method::DecisionMarkOpened)
                             && state.decision.open
                             && self.can_answer(&state.decision)
-                        {}
+                        {
+                            effects.push(state.mark_active_place_effect());
+                        }
                         if stale_against_live {
                             effects.extend(state.ask_read(live));
                         }

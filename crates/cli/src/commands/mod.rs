@@ -1104,21 +1104,7 @@ fn format_tsv_output(method: Method, val: &Value) -> Option<String> {
         | Method::RunClose
         | Method::RunSync
         | Method::DecisionResolve => {
-            let run = match method {
-                Method::RunGrant => {
-                    serde_json::from_value::<yunta_protocol::methods::RunGrantResult>(val.clone())
-                        .ok()?
-                        .run
-                }
-                Method::DecisionResolve => {
-                    serde_json::from_value::<yunta_protocol::methods::DecisionResolveResult>(
-                        val.clone(),
-                    )
-                    .ok()?
-                    .run
-                }
-                _ => serde_json::from_value::<yunta_protocol::views::RunView>(val.clone()).ok()?,
-            };
+            let run = runs::run_from_result(method, val)?;
             let status = yunta_render::views::run_status_label(run.status).to_string();
             let req = run.request.as_deref().unwrap_or("");
             Some(tsv_line(&[

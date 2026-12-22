@@ -304,7 +304,7 @@ nodes:
             .call_tool(json!(6), "decision_resolve", payload.clone())
             .await;
         assert_eq!(
-            accepted["result"]["structuredContent"]["status"], "stopped",
+            accepted["result"]["structuredContent"]["run"]["status"], "stopped",
             "{accepted}"
         );
         let duplicate = client

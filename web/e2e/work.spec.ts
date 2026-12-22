@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { test as base, expect, type Page } from "@playwright/test";
-import type { RunView } from "../src/protocol/generated";
+import type { RunGrantResult, RunView } from "../src/protocol/generated";
 import { buildIsolatedEnv, makeShortTmpDir, YUNTA_BIN } from "./daemon";
 
 type WorkRun = {
@@ -39,7 +39,7 @@ const test = base.extend<{ workRun: WorkRun }>({
       await use({
         initial,
         status: () => cli(["status", initial.id]),
-        grant: (tokens) => cli(["grant", initial.id, String(tokens)]),
+        grant: (tokens) => cli<RunGrantResult>(["grant", initial.id, String(tokens)]).run,
         checkDeleted() {
           const result = invoke("--json", "status", initial.id);
           expect(result.status).toBe(1);
@@ -132,8 +132,9 @@ test("Work blocks confirmations when another client changes the run or the brows
   workRun,
 }) => {
   const { dialog, open, confirm } = workActions(page);
-  const checkStale = async (action: RegExp, button: RegExp) => {
+  const checkStale = async (action: RegExp, button: RegExp, input?: string) => {
     await open(action);
+    if (input !== undefined) await dialog.getByRole("textbox").fill(input);
     const submit = dialog.getByRole("button", { name: button });
     await expect(submit).toBeEnabled();
     const newer = workRun.grant(1);
@@ -146,15 +147,8 @@ test("Work blocks confirmations when another client changes the run or the brows
   await open(/^Stop$/);
   await confirm("Stop run");
   await checkStale(/^Resume$/, /Resume run/);
-  await checkStale(/^Grant cap/, /^Add .+ weighted tokens/);
-  await open(/^Switch runner/);
-  await dialog.getByRole("textbox").fill("other");
-  const switchRunner = dialog.getByRole("button", { name: "Resume with runner" });
-  await expect(switchRunner).toBeEnabled();
-  workRun.grant(1);
-  await expect(dialog.getByText(/run changed/i)).toBeVisible();
-  await expect(switchRunner).toBeDisabled();
-  await confirm("Cancel");
+  await checkStale(/^Grant cap/, /^Add 37 weighted tokens/, "37");
+  await checkStale(/^Switch runner/, /Resume with runner/, "other");
   await checkStale(/^Close/, /^Close run/);
   await checkStale(/^Delete/, /Force delete stopped run/);
   await open(/^Resume$/);
