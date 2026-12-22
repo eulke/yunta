@@ -1077,7 +1077,11 @@ impl FactoryWorkspaceView {
                 .child(super::components::heading("Check readiness", 15., theme))
                 .child(small_btn(
                     "start-run-recheck-btn",
-                    "Recheck Preflight",
+                    if report_ok.is_some() || start_err.is_some() {
+                        "Check again"
+                    } else {
+                        "Check readiness"
+                    },
                     takes_edits && !preflight_loading,
                     theme,
                     cx.listener(move |this, _, _, cx| {
@@ -1976,7 +1980,7 @@ impl FactoryWorkspaceView {
         let title = match cur {
             FactorySection::StartRun if state.start_correction.is_some() => "Continue correction",
             FactorySection::StartRun => "New run",
-            FactorySection::Work if state.work_subtab == WorkSubtab::Runs => "All runs",
+            FactorySection::Work if state.work_subtab == WorkSubtab::Runs => "Runs",
             FactorySection::Work => "Delivery",
             _ if system.contains(&cur) => "System",
             _ => cur.label(),
@@ -2169,12 +2173,12 @@ impl FactoryWorkspaceView {
             .border_color(theme.border_subtle())
             .children(
                 [
+                    (WorkSubtab::Runs, "runs", format!("Runs ({})", runs.len())),
                     (
                         WorkSubtab::WorkItems,
                         "work-items",
                         format!("Work Items ({work_items_count})"),
                     ),
-                    (WorkSubtab::Runs, "runs", format!("Runs ({})", runs.len())),
                     (
                         WorkSubtab::MergeQueue,
                         "merge-queue",
@@ -2197,20 +2201,16 @@ impl FactoryWorkspaceView {
                         .cursor_pointer()
                         .px(theme.space(surco_tokens::Space::Sm))
                         .py(theme.space(surco_tokens::Space::Xs))
-                        .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
-                        .bg(if active {
-                            theme.control_selected()
+                        .rounded(theme.scaled(5.))
+                        .hover(|st| st.bg(theme.control_highlight()))
+                        .when(active, |t| t.bg(theme.control_selected()))
+                        .text_size(theme.scaled(13.))
+                        .text_color(if active {
+                            theme.tone_accent_fg()
                         } else {
-                            theme.surface_subtle()
+                            theme.ink_muted()
                         })
-                        .border_1()
-                        .border_color(if active {
-                            theme.control_selected_border()
-                        } else {
-                            theme.border_subtle()
-                        })
-                        .text_size(theme.scaled(12.0))
-                        .text_color(theme.ink_primary())
+                        .font_weight(gpui::FontWeight::MEDIUM)
                         .child(SharedString::from(label))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.disarm_destructive();
@@ -2281,7 +2281,7 @@ impl FactoryWorkspaceView {
                     )
                     .child(primary_btn(
                         "work-open-start-run-btn",
-                        "Start Run",
+                        "+ New run",
                         self.store.read(cx).can_open_start_form(),
                         theme,
                         cx.listener(|this, _, _, cx| {
@@ -2313,7 +2313,32 @@ impl FactoryWorkspaceView {
                         let rid_stop = run.id.clone();
                         let can_control = self.store.read(cx).can_control_run(&run.id);
                         let can_delete = self.store.read(cx).can_delete_run(&run.id);
-                        let rid_resume = run.id.clone();
+                        let store = self.store.clone();
+                        let conn = self.connection.clone();
+                        let decision = run.decisions.iter().find(|d| d.open);
+                        let failure = run.failures.iter().rev().find(|f| {
+                            decision.map_or(run.status == RunStatus::Stopped, |d| {
+                                d.kind == yunta_domain::event::DecisionKind::Failure
+                                    && f.node == d.node
+                            })
+                        });
+                        let detail = failure
+                            .map(crate::inbox::attempt_summary)
+                            .or_else(|| decision.map(|d| format!("Awaiting review · {}", d.node)))
+                            .unwrap_or_else(|| crate::workspace::format_run_progress(&run));
+                        let label = decision.map_or("Open", |d| {
+                            if self.store.read(cx).can_answer_decision(&d.id)
+                                && self.store.read(cx).online()
+                            {
+                                "Review"
+                            } else {
+                                "View"
+                            }
+                        });
+                        let target = decision.map(|d| {
+                            crate::inbox::InboxTarget::Decision(run.id.clone(), d.id.clone())
+                        });
+                        let open_id = run.id.to_string();
                         let rid_delete = run.id.clone();
                         use super::components::{
                             badge, heading, plural, run_identity, run_status, stage_name,
@@ -2336,7 +2361,7 @@ impl FactoryWorkspaceView {
                             meta.push(stage_name(&step.path));
                         }
                         if let Some(branch) = &run.branch {
-                            meta.push(branch.clone());
+                            meta.push(format!("Branch {branch}"));
                         }
                         let title = if key.starts_with("r/") {
                             title
@@ -2390,17 +2415,52 @@ impl FactoryWorkspaceView {
                                         .child(
                                             div()
                                                 .text_size(theme.scaled(12.))
-                                                .text_color(theme.ink_muted())
-                                                .child(crate::workspace::format_run_progress(&run)),
+                                                .text_color(if failure.is_some() {
+                                                    theme.tone_danger_fg()
+                                                } else {
+                                                    theme.ink_body()
+                                                })
+                                                .child(detail),
                                         ),
                                 )
-                                .child(badge(format_run_status(run.status), fg, bg, theme))
+                                .child(badge(
+                                    if failure.is_some() && decision.is_some() {
+                                        "Failed step"
+                                    } else {
+                                        format_run_status(run.status)
+                                    },
+                                    fg,
+                                    bg,
+                                    theme,
+                                ))
                                 .child(
                                     div()
                                         .flex()
                                         .flex_row()
                                         .gap(theme.space(surco_tokens::Space::Xs))
-                                        .when(is_running_or_waiting, |r| {
+                                        .when(!is_stopped || decision.is_some(), |r| {
+                                            r.child(primary_btn(
+                                                &format!("open-run-{}", run.id),
+                                                label,
+                                                true,
+                                                theme,
+                                                move |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                    store.update(cx, |s, cx| {
+                                                        if let Some(case) = &target {
+                                                            s.open_case(case);
+                                                        } else {
+                                                            s.show_run(&open_id);
+                                                        }
+                                                        cx.notify();
+                                                    });
+                                                    conn.update(cx, |c, cx| {
+                                                        c.sync_active_session_data(cx)
+                                                    });
+                                                },
+                                            ))
+                                        })
+                                        .when(is_running_or_waiting && can_control, |r| {
                                             let action =
                                                 PendingDestructiveAction::StopRun(rid_stop.clone());
                                             if let Some(unlocked) = self.armed_state_for(&action) {
@@ -2451,22 +2511,12 @@ impl FactoryWorkspaceView {
                                                 ))
                                             }
                                         })
-                                        .when(is_stopped, |r| {
-                                            r.child(small_btn(
-                                                &format!("work-resume-{}", run.id),
-                                                "Resume",
-                                                can_control,
-                                                theme,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.connection.update(cx, |c, cx| {
-                                                        c.run_lifecycle_action(
-                                                            Method::RunResume,
-                                                            rid_resume.clone(),
-                                                            cx,
-                                                        )
-                                                    });
-                                                }),
+                                        .when(is_stopped && can_control, |r| {
+                                            r.child(resume_controls(
+                                                &run,
+                                                &self.store,
+                                                &self.connection,
+                                                cx,
                                             ))
                                         })
                                         .when(is_deletable, |r| {
@@ -4871,9 +4921,9 @@ fn start_caption(s: &DesktopStore, workflow: &str) -> String {
     }
     let Some(report) = s.start_settled_report() else {
         return if s.start_run_error.is_some() {
-            "Preflight failed; click Recheck Preflight to try again.".to_string()
+            "Readiness check failed. Choose Check again to retry.".to_string()
         } else {
-            "Click Recheck Preflight to check this workflow.".to_string()
+            "Check readiness before launching this workflow.".to_string()
         };
     };
     if s.start_run_asked.as_ref() != Some(&s.start_run_request_for(workflow)) {
@@ -5430,6 +5480,93 @@ fn section_label(text: &str, theme: &DesktopTheme) -> gpui::Div {
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .text_color(theme.ink_muted())
         .child(SharedString::from(text.to_string()))
+}
+
+pub(crate) fn resume_controls(
+    run: &yunta_protocol::views::RunView,
+    store: &Entity<DesktopStore>,
+    connection: &Entity<DaemonConnection>,
+    cx: &App,
+) -> gpui::Div {
+    let s = store.read(cx);
+    let enabled = s.can_control_run(&run.id) && s.online();
+    let theme = &s.theme;
+    let review = s.resume_review.as_ref().is_some_and(|(id, rev, at)| {
+        id == &run.id && *rev == run.revision && at.elapsed().as_secs() < 30
+    });
+    let id = run.id.clone();
+    let revision = run.revision;
+    let cancel = store.clone();
+    let st = store.clone();
+    let conn = connection.clone();
+    let mut row = div()
+        .flex()
+        .items_center()
+        .flex_wrap()
+        .gap(theme.scaled(6.));
+    if review {
+        row = row
+            .child(
+                div()
+                    .text_size(theme.scaled(12.))
+                    .child(format!("Keep this base · r{} · may spend tokens", revision)),
+            )
+            .child(small_btn(
+                &format!("cancel-resume-{id}"),
+                "Cancel",
+                true,
+                theme,
+                move |_, _, cx| {
+                    cx.stop_propagation();
+                    cancel.update(cx, |s, cx| {
+                        s.resume_review = None;
+                        cx.notify();
+                    });
+                },
+            ));
+    }
+    row.child(small_btn(
+        &format!("resume-{id}"),
+        if review {
+            "Confirm resume"
+        } else {
+            "Resume…"
+        },
+        enabled,
+        theme,
+        move |_, _, cx| {
+            cx.stop_propagation();
+            let send = st.update(cx, |s, cx| {
+                cx.notify();
+                if !s.online()
+                    || !s.can_control_run(&id)
+                    || !s.runs.iter().any(|r| {
+                        r.id == id && r.revision == revision && r.status == RunStatus::Stopped
+                    })
+                {
+                    s.resume_review = None;
+                    return false;
+                }
+                if review
+                    && s.resume_review.take().is_some_and(|(rid, rev, at)| {
+                        rid == id
+                            && rev == revision
+                            && at.elapsed().as_millis() >= 400
+                            && at.elapsed().as_secs() < 30
+                    })
+                {
+                    return true;
+                }
+                s.resume_review = Some((id.clone(), revision, Instant::now()));
+                false
+            });
+            if send {
+                conn.update(cx, |c, cx| {
+                    c.run_lifecycle_action(Method::RunResume, id.clone(), cx)
+                });
+            }
+        },
+    ))
 }
 
 pub(crate) fn small_btn(

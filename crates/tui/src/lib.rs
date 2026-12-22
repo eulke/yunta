@@ -550,6 +550,11 @@ mod tests {
                 && text.contains("Attempt 2 failed"),
             "{text}"
         );
+        let detail = assert_exact_grid_geometry(&mut app, 110, 44, &theme);
+        assert!(
+            detail.contains(&format!(".yunta/workflows/{}.yaml", run.workflow)),
+            "{detail}"
+        );
         run.revision += 1;
         run.status = RunStatus::Stopped;
         run.stop_reason = Some(StopReason::Person);

@@ -193,11 +193,14 @@
   border-color: var(--s-border-subtle);
 }
 .studio-trail {
+  flex-wrap: wrap;
   overflow: auto;
+  max-height: 6rem;
   scrollbar-width: thin;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 .studio-trail > * {
+  max-width: 100%;
   flex: none;
 }
 .studio-trail :where(span, strong) + span {
@@ -533,6 +536,12 @@
   border: 2px solid var(--s-tone-accent-fg);
   pointer-events: none;
 }
+.studio-step .studio-port-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  padding-block: 4px;
+}
 .studio-map .studio-port-row .react-flow__handle::before {
   max-height: 27px;
 }
@@ -678,6 +687,7 @@
     font-size: 11px;
   }
   .studio-trail {
+    max-height: 4.5rem;
     padding-bottom: 1px;
   }
   .studio-trail button {

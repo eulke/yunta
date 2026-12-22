@@ -157,7 +157,7 @@ const WorkflowNodeCard = memo(function WorkflowNodeCard({
           >
             <KindGlyph kind={node.kind} />
           </span>
-          <span className="truncate font-mono text-code font-semibold text-ink-primary">
+          <span className="break-all font-mono text-code font-semibold text-ink-primary">
             {node.id}
           </span>
         </div>
@@ -203,8 +203,10 @@ const WorkflowNodeCard = memo(function WorkflowNodeCard({
               key={opt.id}
               className="studio-port-row relative flex items-center justify-between px-3 min-h-7 text-caption"
             >
-              <span className="truncate text-ink-muted">{opt.label}</span>
-              <span className="font-mono text-ink-primary">{opt.id}</span>
+              <span className="break-words [overflow-wrap:anywhere] text-ink-muted">
+                {opt.label}
+              </span>
+              <span className="font-mono text-right break-all text-ink-primary">{opt.id}</span>
               <Handle
                 type="source"
                 id={`opt:${opt.id}`}
@@ -401,7 +403,7 @@ function CanvasViewportSync({
     const root = containerRef.current;
     if (!root) return;
     root.classList.toggle("studio-overview", zoom < 0.86);
-    root.style.setProperty("--studio-label-size", `${Math.min(38, 12 / zoom)}px`);
+    root.style.setProperty("--studio-label-size", `${Math.min(28, 12 / zoom)}px`);
     root.style.setProperty("--studio-port-size", `${Math.min(76, 26 / zoom)}px`);
   }, [zoom, containerRef]);
   const fittedSigRef = useRef<string | null>(null);

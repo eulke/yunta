@@ -1,5 +1,6 @@
 import { Link } from "@tanstack/react-router";
 import { ArrowRight, ChevronRight, FileDiff, Flag, FolderGit2, MessageSquare } from "lucide-react";
+import { primaryAction } from "../../components/RunAction";
 import { RunStages } from "../../components/RunStages";
 import { useDecisionDraft } from "../../lib/drafts";
 import { formatRelativeExpiry, shortRunId } from "../../lib/format";
@@ -27,7 +28,7 @@ export function ReviewLink({
   } = useDecisionDraft(actorId, runId, decisionId);
   return (
     <Link
-      className="inline-flex min-h-10 items-center justify-center gap-2 rounded-sm bg-ctrl-primary-bg px-3 text-label font-semibold text-ctrl-primary-ink hover:bg-ctrl-primary-highlight"
+      className={primaryAction}
       to="/runs/$runId/decisions/$decisionId"
       params={{ runId, decisionId }}
       search={anchor ? { place: anchor.place, lines: anchor.lines } : {}}

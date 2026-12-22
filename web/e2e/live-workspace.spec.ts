@@ -234,7 +234,7 @@ test.describe("Live Yunta Web Workspace", () => {
 
     // Work
     await page.goto(`${BASE_URL}/work`, { waitUntil: "networkidle" });
-    await expect(page.getByRole("heading", { name: "All runs" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Runs", exact: true })).toBeVisible();
     await expect(page.getByRole("tab", { name: "Merge Queue" })).toBeVisible();
     await expect(page.getByRole("tab", { name: "Initiatives" })).toBeVisible();
     await maybeShot(page, testInfo.project.name, "work");
@@ -243,10 +243,16 @@ test.describe("Live Yunta Web Workspace", () => {
     );
     expect(overflowWork).toBeLessThanOrEqual(1);
     const filters = page.getByRole("group", { name: "Status filter" });
-    for (const name of ["Running", "Finished"]) {
-      await filters.getByRole("button", { name }).click();
-      await expect(filters.getByRole("button", { name })).toHaveAttribute("aria-pressed", "true");
-      expect(new URL(page.url()).searchParams.get("status")).toBe(name.toLowerCase());
+    for (const [name, status] of [
+      ["Running", "running"],
+      ["History", "finished"],
+    ] as const) {
+      await filters.getByRole("button", { name, exact: true }).click();
+      await expect(filters.getByRole("button", { name, exact: true })).toHaveAttribute(
+        "aria-pressed",
+        "true",
+      );
+      await expect.poll(() => new URL(page.url()).searchParams.get("status")).toBe(status);
     }
 
     // Health (lazy ECharts + accessible table toggle + range filter)
@@ -1000,8 +1006,17 @@ nodes:
   const notice = page.getByRole("button", { name: /Review failures/ });
   await expect(notice).toBeVisible({ timeout: 10000 });
   await assertDraft();
-  await notice.click();
   const dialog = page.getByRole("dialog");
+  for (let i = 0; i < 60 && !(await notice.evaluate((el) => el === document.activeElement)); i++) {
+    await page.keyboard.press("Shift+Tab");
+  }
+  await expect(notice).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(dialog).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+  await assertDraft();
+  await notice.click();
   await expect(dialog.getByRole("listitem").filter({ hasText: "Exit 7" })).toHaveCount(2);
   await maybeShot(page, info.project.name, "failure-review");
   await dialog.getByRole("button", { name: "Stop run…" }).click();

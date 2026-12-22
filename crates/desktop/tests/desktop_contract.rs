@@ -6364,6 +6364,18 @@ fn gpui_steer_rollback_run_delete_resync_and_decision_mark_opened_hold(cx: &mut 
     stopped_seed.revision = 3;
     let mut live_seed = make_test_run(run_live_id.clone(), RunStatus::Running, "ship");
     live_seed.revision = 4;
+    live_seed.sessions.push(yunta_protocol::views::SessionView {
+        id: yunta_domain::id::SessionId::example(),
+        node: yunta_domain::id::NodePath::parse("ship").unwrap(),
+        visit: 1,
+        runner: "test".into(),
+        provider: "test".into(),
+        model: "test".into(),
+        active: true,
+        parked: false,
+        accounting: None,
+        backend: yunta_domain::launch::SandboxBackend::External,
+    });
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -7089,7 +7101,12 @@ fn resync_reconciles_deleted_runs_and_file_cache_isolates_worktrees() {
     );
 
     // Late failed steer rollback and late existing-run update for deleted run_a must NOT resurrect it.
-    store.rollback_optimistic_steer(&run_a, 1, "queued steer");
+    store.rollback_optimistic_steer(
+        &run_a,
+        &(yunta_domain::id::SessionId::example(), 1),
+        1,
+        "queued steer",
+    );
     let late_deleted = make_test_run(run_a.clone(), RunStatus::Stopped, "ship");
     store.apply_existing_run_update(late_deleted);
     assert!(
@@ -7877,7 +7894,7 @@ fn inbox_links_and_open_runs_restore_the_right_review_and_unsent_passage(cx: &mu
             .cloned()
             .unwrap()
     });
-    click(&mut ui, "nav-all-runs");
+    click(&mut ui, "nav-runs");
     store.read_with(&ui, |s, _| {
         assert_eq!(s.work_subtab, WorkSubtab::Runs);
         assert!(matches!(

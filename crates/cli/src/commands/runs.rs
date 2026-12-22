@@ -1250,6 +1250,21 @@ async fn describe_decision(ctx: &CommandCtx<'_>, method: Method, value: Value) -
         if may_answer && offered("stop") {
             out.stdout
                 .push_str("Stop ends this attempt and keeps its history.\n");
+            if ctx
+                .transport
+                .connected_role()
+                .is_none_or(|role| role.can_invoke(Method::RunStart))
+            {
+                if let Some(run) = snapshot.as_ref().filter(|r| {
+                    !r.workflow.starts_with('-')
+                        && !r.workflow.is_empty()
+                        && r.workflow
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"-_./".contains(&b))
+                }) {
+                    out.stdout.push_str(&format!("After stopping and committing the fix, check the destination and new base with\n  yunta run {} --corrects {id} --preflight\n",run.workflow));
+                }
+            }
         }
     }
     if may_answer {

@@ -4,12 +4,14 @@ Open `yunta-desktop` to see **Inbox**. The badge counts decisions you can answer
 
 **Inbox** covers all projects you can see on the connected daemon. Items that need intervention appear first. The featured review shows its workflow stages, question and available evidence. Select **What changed**, a finding or the note count to open that part of the review. Reading the Inbox summary leaves the evidence unacknowledged. Reviews you can only read stay available without increasing the badge.
 
-Use **In progress** to follow a run and **Recent history** for completed runs and receipts. On a small screen, scroll past the active runs to reach history and help. **All runs** includes runs you close in the sidebar. **Delivery** opens the work queues. Choosing a workspace filters **Open runs** and **Sessions and files** and sets the destination for new work. Check the project on the review and confirmation sheet. Choose **Workspaces** to check access.
+Choose **Runs** to open a run or jump directly to a decision. **Review** opens the decision for an eligible approver. **View** opens it for inspection. Confirm **Resume** after checking the base and revision.
+
+Use **In progress** to follow a run and **Recent history** for completed runs and receipts. On a small screen, scroll past the active runs to reach history and help. **Runs** includes runs you close in the sidebar. **Delivery** opens the work queues. Choosing a workspace filters **Open runs** and **Sessions and files** and sets the destination for new work. Check the project on the review and confirmation sheet. Choose **Workspaces** to check access.
 
 Open a completed run and choose **Verify receipt**. **Finished** describes the run. The receipt has its own status.
 
 - **Verification unavailable** means the app lacks a result for this receipt. Check the connection, refresh the run and try again.
-- **Verification failed** means the daemon reports a problem with this receipt. A change in the event format can cause a log digest mismatch even when the saved events remain intact. Keep the original receipt and log. Use **Copy diagnostic** to share the full reason and run ID with the project owner before relying on the result.
+- **Verification failed** means the daemon reports a problem with this receipt. A change in the event format can cause a log digest mismatch even when the saved events remain intact. Keep the original receipt and log. Open **Receipt details** to compare the recorded and recomputed log digests when the daemon provides both. **Copy receipt digest** copies the full receipt identifier without display spaces. Use **Copy diagnostic** to share the full reason and run ID with the project owner before relying on the result.
 
 ## Get started
 
@@ -69,11 +71,13 @@ An **unsent draft** link opens **Notes**. Choose **Continue writing** to restore
 4. If the run changes, a stale confirmation closes. Review the current revision before choosing again. During a disconnect, the app keeps the last known count and your drafts. Reconnect before signing.
 5. Press **Cmd+Shift+O** to move the active tab to its own window. Closing that window returns the tab and cancels any pending confirmation there.
 
-A failed check shows the recorded attempts and available exit codes. **Retry** and **Resume this run** use the same base commit. To [check a fix on a new commit](../tutorial.md#recover-from-a-failed-command), stop the original run and commit your changes. Open the stopped run and choose **Prepare correction**. Review the inputs and choose **Start correction**. The new run links to the original and keeps its workflow, project and workspace. You need run access in that workspace.
+A failed check shows the recorded attempts and available exit codes. **Retry** and **Resume** use the same base commit. To [check a fix on a new commit](../tutorial.md#recover-from-a-failed-command), stop the original run and commit your changes. Open the stopped run and choose **Prepare correction**. Review the inputs and choose **Start correction**. The new run links to the original and keeps its workflow, project and workspace. You need run access in that workspace.
 
 **Back to new run** restores your ordinary draft. To return to the correction draft, choose **Prepare correction** on the same stopped run. A successful start clears only the submitted draft. Select a finished run and press **Cmd+Shift+V** to [verify its receipt](../tutorial.md#verify-the-receipt) against the connected daemon.
 
 ## Failure and cap decisions
+
+For a failed step, check the workflow path and base commit in the summary. **Open current workflow** opens the current definition in the default project. Return to **Review** to decide.
 
 A failure or cap decision reads in the engine's words, the same as `yunta decide <run-id>` prints them. The summary shows the question and, when your configuration changed since the run started, what changed:
 
@@ -99,7 +103,7 @@ The desktop app grants more only through a decision's `grant`. To raise a run's 
 
 Toggle navigation with **Cmd+B** or **Ctrl+B**. Choose **Sessions and files** to browse projects and worktree files. **Cmd+1** focuses sessions and **Cmd+2** focuses files. Choose **Main navigation** to return. The focus button in the title bar temporarily hides the docks and tab strip. **Esc** exits focus mode.
 
-Choose **Agent** on a run or press **Alt+Cmd+B** or **Alt+Ctrl+B** to follow live activity and send guidance.
+Choose **Agent** on a run or press **Alt+Cmd+B** or **Alt+Ctrl+B** to follow live activity and send guidance. Choose **Live** beside a step in the run map to target that visit. Copy or clear a draft before switching agents. If a send fails after you change visits or start another draft, the message stays in Live with a failure notice. A tool with an unknown outcome stays unverified.
 
 On a local macOS or Linux worktree, open a login shell with **Ctrl+backtick** or use **Open in $EDITOR** (terminal editors such as `vim`, `nvim`, `nano`, `hx`, and `emacs -nw` open directly inside the embedded terminal dock). A Windows or remote connection offers a read-only file inspector. Select the connection in the status bar or your role in Inbox to change servers.
 
@@ -110,14 +114,14 @@ Choose **New run** or press **Cmd+N** or **Ctrl+N**. If you use workspaces, choo
 The form holds the request and one text for each input you set to something other than its default. When you leave a field or pick a choice, its text is trimmed. A text that is then empty, or equal to the input's default, holds nothing: the field shows the default again and no request carries it, so the workflow applies its default as written. Closing the form or switching daemon leaves the field you are in the same way. Leaving a field whose text changed, or picking a choice, runs the readiness check again with what the form holds; typing alone does not. When a report shows that the form holds something other than what it asked with, such as a text that turns out to be the input's default, the check runs again by itself, unless you are typing in a field.
 
 - The status reads `ready for inputs` when nothing blocks filling the form in, `blocked` when something stops the run, and `checking` while the check runs. The readiness check does not look at required inputs left empty: those are checked when the run starts, where the daemon refuses the start and the form names the field.
-- The status reads `not checked` when the form holds no check for its workflow: while you type a workflow name, until you leave the field; after a check the daemon could not answer; and on a daemon you come back to while its start is still in flight. The line beside **Start Run** says what to do, such as **Recheck Preflight**.
+- The status reads `not checked` when the form holds no check for its workflow: while you type a workflow name, until you leave the field; after a check the daemon could not answer; and on a daemon you come back to while its start is still in flight. The line beside **Start Run** says what to do, such as **Check readiness**.
 - A missing or invalid input shows under its field in the engine's words, such as ``input `count` expects an integer``. Other blockers show as cards with their fix. An unreachable provider gateway links to **Providers**, which displays each profile's gateway origin, access class, and status badge. A launch the organization's policy refuses shows the policy's fix and offers no provider check.
 - **Start Run** is enabled only when the last check found nothing to fix in what the form holds and nothing is in flight; the line beside it says why it waits.
 - The form pauses while the daemon checks and records the start. You can close the form or switch daemons. If you stay on the same destination, a successful start opens the run as soon as it exists. If the daemon refuses the start, the form shows the reason and focuses the first field that needs attention.
 - A `bool` input shows `true` and `false` side by side. With a default, that one starts chosen; with none, neither is, and one click answers either. With a choice focused, the Left and Right arrows pick the value before or after.
 - While the app runs, each daemon, workspace and project has a separate draft. Switching destinations and back restores the request and each workflow's inputs, then checks readiness again. A successful start clears the request and that workflow's inputs only at the destination you submitted.
 
-Use **Recheck Preflight** after resolving a reported readiness problem. Open Settings with **Cmd+,** or **Ctrl+,** to inspect scopes and preview project edits. Saving project configuration requires administrator access.
+Choose **Check readiness** before launch and **Check again** after resolving a reported problem. Open Settings with **Cmd+,** or **Ctrl+,** to inspect scopes and preview project edits. Saving project configuration requires administrator access.
 
 Choose **Workflows** and select a workflow to open it in **Workflow Studio**. You can also use **Cmd+K** or **Ctrl+K** and select a workflow YAML file. Use the arrows to select a node. **F** toggles **Focus connections** to show just the selected node’s links. The layout and source stay in place. Press **C**, select another node and press **Enter** to link them or **Backspace** to disconnect them. Choose a dependency to reroute it.
 

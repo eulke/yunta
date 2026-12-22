@@ -151,14 +151,14 @@ function CaseList({
                   aria-haspopup="dialog"
                   onClick={() => review(item)}
                 >
-                  Review options <ArrowRight className="size-4" />
+                  Review failure <ArrowRight className="size-4" />
                 </button>
               ) : decision ? (
                 <ReviewLink
                   actorId={actorId}
                   runId={run.id}
                   decisionId={decision.id}
-                  label={readOnly ? "Inspect" : failed ? "Review options" : "Review"}
+                  label={readOnly ? "Inspect" : failed ? "Review failure" : "Review"}
                 />
               ) : (
                 <Link className={actionClass} to="/runs/$runId" params={{ runId: run.id }}>

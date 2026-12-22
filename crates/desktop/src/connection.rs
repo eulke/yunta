@@ -2457,11 +2457,45 @@ impl DaemonConnection {
         false
     }
 
+    fn selected_agent(
+        &self,
+        run_id: &RunId,
+        cx: &mut Context<Self>,
+    ) -> Option<(yunta_domain::id::SessionId, u32)> {
+        let s = self.store.read(cx);
+        let target = s
+            .runs
+            .iter()
+            .find(|r| &r.id == run_id)
+            .and_then(|r| s.live_agent(r))
+            .map(|a| (a.id.clone(), a.visit));
+        let Some((id, visit)) = target else {
+            self.store.update(cx, |s, cx| {
+                s.status_notice = Some(StatusNotice {
+                    message: "Select an active agent in the run map. Your draft stays here.".into(),
+                    is_error: true,
+                });
+                cx.notify();
+            });
+            return None;
+        };
+        self.store.update(cx, |s, _| {
+            if let Some(state) = s.sessions.get_mut(run_id.as_str()) {
+                state.live_target = Some((id.clone(), visit));
+            }
+        });
+        Some((id, visit))
+    }
+
     /// Sends an operator steer message to the active run session via `session.steer`.
     pub fn steer_session(&self, run_id: RunId, message: String, cx: &mut Context<Self>) {
         if message.trim().is_empty() || !self.allow_run_action(Method::SessionSteer, &run_id, cx) {
             return;
         }
+        let Some(target) = self.selected_agent(&run_id, cx) else {
+            return;
+        };
+        let session_id = target.0.clone();
         let next_seq = self
             .store
             .read(cx)
@@ -2470,10 +2504,9 @@ impl DaemonConnection {
             .and_then(|v| v.last().map(|e| e.seq + 1))
             .unwrap_or(1);
         self.store.update(cx, |s, cx| {
-            s.append_voice_entry(
-                run_id.clone(),
-                crate::workspace::VoiceEntry::steer(next_seq, message.clone()),
-            );
+            let mut echo = crate::workspace::VoiceEntry::steer(next_seq, message.clone());
+            echo.source = Some(session_id.clone());
+            s.append_voice_entry(run_id.clone(), echo);
             s.set_steer_draft_for_run(&run_id, String::new());
             cx.notify();
         });
@@ -2497,7 +2530,7 @@ impl DaemonConnection {
                             Method::SessionSteer,
                             json!(SessionMessageParams {
                                 run_id,
-                                session_id: None,
+                                session_id: Some(session_id),
                                 message: Some(message),
                                 delegated_actor: None,
                             }),
@@ -2525,6 +2558,7 @@ impl DaemonConnection {
                         Ok(Ok(ack)) => {
                             s.rollback_optimistic_steer(
                                 &run_id_for_rollback,
+                                &target,
                                 next_seq,
                                 &msg_for_rollback,
                             );
@@ -2538,6 +2572,7 @@ impl DaemonConnection {
                         Ok(Err(err)) => {
                             s.rollback_optimistic_steer(
                                 &run_id_for_rollback,
+                                &target,
                                 next_seq,
                                 &msg_for_rollback,
                             );
@@ -2549,6 +2584,7 @@ impl DaemonConnection {
                         Err(join_err) => {
                             s.rollback_optimistic_steer(
                                 &run_id_for_rollback,
+                                &target,
                                 next_seq,
                                 &msg_for_rollback,
                             );
@@ -2570,6 +2606,9 @@ impl DaemonConnection {
         if !self.allow_run_action(Method::SessionInterrupt, &run_id, cx) {
             return;
         }
+        let Some((session_id, _)) = self.selected_agent(&run_id, cx) else {
+            return;
+        };
         if self.store.read(cx).active_daemon.is_preview {
             self.store.update(cx, |s, cx| {
                 s.status_notice = Some(StatusNotice {
@@ -2595,7 +2634,7 @@ impl DaemonConnection {
                             Method::SessionInterrupt,
                             json!(SessionMessageParams {
                                 run_id,
-                                session_id: None,
+                                session_id: Some(session_id),
                                 message: None,
                                 delegated_actor: None,
                             }),

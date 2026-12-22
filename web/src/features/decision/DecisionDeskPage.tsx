@@ -39,7 +39,7 @@ import {
   useRunTopicSubscription,
   useWorkspaceAccess,
 } from "../../protocol/queries";
-import { failureDetail } from "../inbox/inbox";
+import { failureDetail, recoveryEffect } from "../inbox/inbox";
 import { DecisionBar } from "./DecisionBar";
 import {
   buildDecisionPlaces,
@@ -449,7 +449,16 @@ export function DecisionDeskPage({
   // Keyboard walkthrough: [, j/k, n (next unopened), p (toggle proof), c (decision bar), Esc.
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.metaKey || event.ctrlKey || event.altKey || isTypingOrDialogOpen(event.target)) {
+      if (
+        event.defaultPrevented ||
+        event
+          .composedPath()
+          .some((el) => el instanceof HTMLElement && el.getAttribute("role") === "dialog") ||
+        event.metaKey ||
+        event.ctrlKey ||
+        event.altKey ||
+        isTypingOrDialogOpen(event.target)
+      ) {
         return;
       }
       if (event.key === "[") {
@@ -783,6 +792,13 @@ export function DecisionDeskPage({
                 {decision.kind} · {decision.id.slice(-6)}
               </span>
             )}
+            {decision.kind === "failure" &&
+              decision.resolved_option === "retry" &&
+              run?.status === "stopped" && (
+                <span className="text-tone-warning-fg">
+                  Retry recorded. Resume this run to start the next attempt.
+                </span>
+              )}
             {nextDecision ? (
               <Link
                 to="/runs/$runId/decisions/$decisionId"
@@ -900,6 +916,48 @@ export function DecisionDeskPage({
                     <ErrorBanner error={mutations.addNote.error} />
                   ) : null}
 
+                  {activePlaceId === "overview" && decision.kind === "failure" && run ? (
+                    <section className="space-y-3 [overflow-wrap:anywhere]">
+                      <h2 className="font-semibold text-title2">{decision.node} failed</h2>
+                      <p className="text-label text-ink-muted">Commit {run.base_sha}</p>
+                      <ol className="divide-y divide-border-subtle">
+                        {run.failures
+                          ?.filter((f) => f.node === decision.node)
+                          .map((f) => (
+                            <li className="py-2 text-body" key={`${f.visit}-${f.at}`}>
+                              Attempt {f.visit} · {f.kind.replaceAll("_", " ")}
+                              {f.exit_code != null ? ` · Exit ${f.exit_code}` : ""} ·{" "}
+                              {new Date(f.at).toLocaleString()}
+                            </li>
+                          ))}
+                      </ol>
+                      <p className="text-label text-ink-muted">
+                        Raw output is not included in this review. Inspect {decision.node} in{" "}
+                        {run.workflow} at the commit above.
+                      </p>
+                      <Link
+                        className="inline-flex min-h-10 items-center text-tone-accent-fg underline"
+                        to="/runs/$runId"
+                        params={{ runId }}
+                        search={{ tab: "events" }}
+                      >
+                        Inspect run events
+                      </Link>
+                      {decision.open ? (
+                        <div className="space-y-2">
+                          <h3 className="font-semibold">What happens next</h3>
+                          {decision.menu
+                            .filter((m) => m.offered)
+                            .map((m) => (
+                              <p className="text-body" key={m.option}>
+                                <strong>{m.label ?? m.option}</strong> ·{" "}
+                                {recoveryEffect(m.option, run.status === "stopped")}
+                              </p>
+                            ))}
+                        </div>
+                      ) : null}
+                    </section>
+                  ) : null}
                   {activePlaceId === "overview" ? (
                     <OverviewPlace decision={decision} onJumpPlace={(id) => selectPlace(id)} />
                   ) : activePlaceId.startsWith("task:") ? (
@@ -1033,7 +1091,7 @@ export function DecisionDeskPage({
                   <p>{urgent[0].summary}</p>
                 </div>
               )}
-              {decision.question && decision.question !== title && (
+              {decision.kind !== "failure" && decision.question && decision.question !== title && (
                 <div className="space-y-2 p-5">
                   <h3 className="text-caption text-ink-muted">Decision requested</h3>
                   <p className="whitespace-pre-wrap text-body text-ink-primary">
@@ -1055,21 +1113,24 @@ export function DecisionDeskPage({
                   </button>
                 </div>
               )}
-              {decision.menu.some(
-                (entry) => entry.offered && (entry.to_node || entry.next_nodes?.length),
-              ) && (
-                <section className="space-y-3 p-5">
-                  <h3 className="text-caption text-ink-muted">What happens next</h3>
-                  {decision.menu
-                    .filter((entry) => entry.offered && (entry.to_node || entry.next_nodes?.length))
-                    .map((entry) => (
-                      <p key={entry.option} className="text-label text-ink-primary">
-                        <strong>{entry.label || entry.option}</strong> →{" "}
-                        {entry.to_node || entry.next_nodes?.join(", ")}
-                      </p>
-                    ))}
-                </section>
-              )}
+              {decision.kind !== "failure" &&
+                decision.menu.some(
+                  (entry) => entry.offered && (entry.to_node || entry.next_nodes?.length),
+                ) && (
+                  <section className="space-y-3 p-5">
+                    <h3 className="text-caption text-ink-muted">What happens next</h3>
+                    {decision.menu
+                      .filter(
+                        (entry) => entry.offered && (entry.to_node || entry.next_nodes?.length),
+                      )
+                      .map((entry) => (
+                        <p key={entry.option} className="text-label text-ink-primary">
+                          <strong>{entry.label || entry.option}</strong> →{" "}
+                          {entry.to_node || entry.next_nodes?.join(", ")}
+                        </p>
+                      ))}
+                  </section>
+                )}
               {unsent.length > 0 && (
                 <div className="p-5 text-label text-ink-muted">
                   {unsent.length} private {unsent.length === 1 ? "draft" : "drafts"} in this tab
@@ -1078,6 +1139,7 @@ export function DecisionDeskPage({
             </div>
           )}
           <DecisionBar
+            stopped={run?.status === "stopped"}
             decision={decision}
             actorKey={actorId}
             runRevision={

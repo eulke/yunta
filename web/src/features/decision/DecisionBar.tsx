@@ -28,6 +28,7 @@ export function DecisionBar({
   decision,
   actorKey,
   runRevision,
+  stopped = false,
   signingIssue,
   noteCount,
   unsentCount = 0,
@@ -50,6 +51,7 @@ export function DecisionBar({
   decision: DecisionView;
   actorKey?: string | undefined;
   runRevision: number | undefined;
+  stopped?: boolean;
   signingIssue?: string | undefined;
   noteCount: number;
   unsentCount?: number;
@@ -338,7 +340,11 @@ export function DecisionBar({
                 const isPrimary = entry.option === primaryOption;
                 const displayLabel = formatOptionLabel(entry);
                 const consequenceBits: string[] = [];
-                if (entry.to_node) {
+                if (decision.kind === "failure" && entry.option === "retry") {
+                  consequenceBits.push(stopped ? "resume required" : "same commit");
+                } else if (decision.kind === "failure" && entry.option === "stop") {
+                  consequenceBits.push("keep history");
+                } else if (entry.to_node) {
                   consequenceBits.push(`→ ${entry.to_node}`);
                 } else if (entry.next_nodes && entry.next_nodes.length > 0) {
                   consequenceBits.push(`→ ${entry.next_nodes.join(", ")}`);
@@ -347,7 +353,10 @@ export function DecisionBar({
                   consequenceBits.push(`round ${entry.next_round} of ${entry.max_rounds}`);
                 }
                 if (entry.note_routing && entry.note_routing.length > 0) {
-                  consequenceBits.push(`${entry.note_routing.length} notes`);
+                  const forwarded = entry.note_routing.filter(
+                    (r) => r.target_kind !== "no_session" && r.target_kind !== "none",
+                  ).length;
+                  consequenceBits.push(`${noteCount} saved · ${forwarded} forwarded`);
                 }
                 return (
                   <Button
@@ -422,7 +431,7 @@ export function DecisionBar({
               </h2>
               <p className="text-caption text-ink-muted">
                 {decision.kind === "failure"
-                  ? recoveryEffect(selectedEntry.option)
+                  ? recoveryEffect(selectedEntry.option, stopped)
                   : otherDecisions > 0
                     ? `This records your answer. The run still needs ${otherDecisions} more ${otherDecisions === 1 ? "decision" : "decisions"}.`
                     : decision.kind === "scope" || decision.kind === "contest"
@@ -499,7 +508,7 @@ export function DecisionBar({
             {selectedEntry.note_routing && selectedEntry.note_routing.length > 0 ? (
               <div>
                 <p className="font-medium text-ink-primary">
-                  Carried notes ({selectedEntry.note_routing.length}):
+                  Note destinations ({selectedEntry.note_routing.length})
                 </p>
                 <ul className="mt-1 space-y-0.5 pl-4 list-disc">
                   {selectedEntry.note_routing.map((dest) => (

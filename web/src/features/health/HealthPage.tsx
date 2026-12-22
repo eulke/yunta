@@ -23,7 +23,7 @@ import {
   useWorkspaceAccess,
 } from "../../protocol/queries";
 import { HealthOverview } from "./HealthOverview";
-import { HealthRuns, type Inspection } from "./HealthRuns";
+import { HealthRuns, type Inspection, type InspectionPosition } from "./HealthRuns";
 import { HealthSnapshot } from "./HealthSnapshot";
 import {
   buildHealthData,
@@ -46,10 +46,26 @@ const RANGES: readonly HealthRange[] = ["7d", "30d", "90d"];
 const MINUTE_MS = 60_000;
 const ALL_PROJECTS_SENTINEL = "*";
 
-function visibleRuns(selected: Inspection["runs"], current: Inspection["runs"]) {
-  const ids = new Set(selected.map((r) => r.id));
+function visibleRuns(selected: string[], current: Inspection["runs"]) {
+  const ids = new Set(selected);
   return current.filter((run) => ids.has(run.id));
 }
+
+type SavedInspection = Omit<Inspection, "runs"> & {
+  scope: string;
+  ids: string[];
+  position: InspectionPosition;
+};
+type SavedHealth = {
+  workspace: string | null;
+  project: string | null;
+  range: HealthRange;
+  actor?: string | undefined;
+  view: View;
+  metric: Metric;
+  workflow: string;
+  selection: SavedInspection;
+};
 
 export function HealthPage({ search }: { search: HealthSearchParams }) {
   const navigate = useNavigate();
@@ -73,7 +89,7 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
     [nowMinuteMs, range],
   );
 
-  const { maintenanceReason, workspaceReady } = useMaintenanceState();
+  const { initQuery, maintenanceReason, workspaceReady } = useMaintenanceState();
   const access = useWorkspaceAccess(workspaceReady);
   const policyQuery = usePolicyStatus(workspaceReady);
   const projectsQuery = useProjects(workspaceReady);
@@ -179,9 +195,19 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
     });
   };
 
-  const [view, setView] = useState<View>("Overview");
-  const [metric, setMetric] = useState<Metric>("rate");
-  const [workflow, setWorkflow] = useState("");
+  const [saved] = useState<SavedHealth | undefined>(() => {
+    const entry = window.history.state?.healthInspection as SavedHealth | undefined;
+    return entry &&
+      entry.workspace === (activeWorkspace ?? null) &&
+      entry.project === selectedProject &&
+      entry.range === range &&
+      entry.actor === initQuery?.data?.actor_id
+      ? entry
+      : undefined;
+  });
+  const [view, setView] = useState<View>(saved?.view ?? "Overview");
+  const [metric, setMetric] = useState<Metric>(saved?.metric ?? "rate");
+  const [workflow, setWorkflow] = useState(saved?.workflow ?? "");
   const [help, setHelp] = useState(false);
   const scope = JSON.stringify([
     activeWorkspace,
@@ -189,8 +215,30 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
     range,
     ...Array.from(data.denied).sort(),
   ]);
-  const [selection, setSelection] = useState<(Inspection & { scope: string }) | null>(null);
-  const inspect = (target: Inspection) => setSelection({ ...target, scope });
+  const [selection, setSelection] = useState<SavedInspection | null>(saved?.selection ?? null);
+  const inspect = ({ runs, ...target }: Inspection) =>
+    setSelection({
+      ...target,
+      ids: runs.map((r) => r.id),
+      scope,
+      position: { page: 0, all: false, pending: false, costOrder: false, id: "" },
+    });
+  const remember = (position: InspectionPosition | null) => {
+    const healthInspection: SavedHealth | undefined =
+      selection && position
+        ? {
+            workspace: activeWorkspace ?? null,
+            project: selectedProject,
+            actor: initQuery?.data?.actor_id,
+            range,
+            view,
+            metric,
+            workflow,
+            selection: { ...selection, position },
+          }
+        : undefined;
+    window.history.replaceState({ ...window.history.state, healthInspection }, "");
+  };
   const summary = metricsQuery.data;
   const fullWindow =
     summary?.window?.since_ms === sinceMs && summary.window.until_ms === nowMinuteMs;
@@ -456,9 +504,14 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
           )}
           {selection?.scope === scope && runsQuery.isSuccess && !data.denied.has("flow") && (
             <HealthRuns
-              selection={{ ...selection, runs: visibleRuns(selection.runs, data.contributors) }}
+              selection={{ ...selection, runs: visibleRuns(selection.ids, data.contributors) }}
               denied={data.denied}
-              close={() => setSelection(null)}
+              position={selection.position.id ? selection.position : undefined}
+              remember={remember}
+              close={() => {
+                remember(null);
+                setSelection(null);
+              }}
             />
           )}
         </>

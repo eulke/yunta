@@ -966,18 +966,21 @@ async fn prepare_slack_public_event(
                 _ => None,
             };
             let mut card = build_decision_card(&dec, review_link.as_deref());
+            let run: RunView = client
+                .call(
+                    "run.get",
+                    &RunIdParams {
+                        run_id: ev.run_id.clone(),
+                    },
+                )
+                .await?;
+            if !run.decisions.iter().any(|d| d.id == dec.id && d.open) {
+                return Ok(None);
+            }
+            let revision = format!("Run {} · revision r{}", run.id.short_id(), run.revision);
+            card.plain_fallback = format!("{revision}\n{}", card.plain_fallback);
+            card.blocks.insert(0, markdown_section_block(revision));
             if dec.kind == yunta_domain::event::DecisionKind::Failure {
-                let run: RunView = client
-                    .call(
-                        "run.get",
-                        &RunIdParams {
-                            run_id: ev.run_id.clone(),
-                        },
-                    )
-                    .await?;
-                if !run.decisions.iter().any(|d| d.id == dec.id && d.open) {
-                    return Ok(None);
-                }
                 let detail = yunta_render::views::failure_summary(&run, Some(&dec.node))
                     .unwrap_or_else(|| {
                         "Diagnostic unavailable. Inspect this step in Yunta.".into()

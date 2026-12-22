@@ -1,7 +1,8 @@
-import { Link, useNavigate } from "@tanstack/react-router";
+import { Link, useLocation, useNavigate } from "@tanstack/react-router";
 import {
   AlertTriangle,
   Archive,
+  ArrowRight,
   ArrowUpRight,
   CircleCheck,
   CircleDot,
@@ -9,6 +10,7 @@ import {
   MoreHorizontal,
   PauseCircle,
   Play,
+  Plus,
   RefreshCw,
   Search,
   ShieldAlert,
@@ -17,8 +19,9 @@ import {
   Zap,
 } from "lucide-react";
 import { ContextMenu, DropdownMenu } from "radix-ui";
-import { lazy, Suspense, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { ConfirmModal } from "../../components/ConfirmModal";
+import { RunAction, RunTabs, rowAction } from "../../components/RunAction";
 import { RunTarget } from "../../components/RunTarget";
 import {
   EmptyState,
@@ -26,9 +29,11 @@ import {
   LoadingSkeleton,
   MaintenanceNotice,
 } from "../../components/StateNotice";
-import { Button, ModalDialog, TonePill } from "../../components/ui";
+import { Button, ModalDialog } from "../../components/ui";
 import {
+  decodeUlidTimestampMs,
   formatBytes,
+  formatRelativeAge,
   formatStopReason,
   formatTokens,
   groupRuns,
@@ -37,7 +42,6 @@ import {
   shortRunId,
 } from "../../lib/format";
 import { useActiveProject } from "../../lib/project";
-import { runStatusTone } from "../../lib/ui-helpers";
 import { hasMinimumRole } from "../../protocol/client";
 import {
   CAP_KINDS,
@@ -55,6 +59,7 @@ import {
   useRuns,
   useWorkspaceAccess,
 } from "../../protocol/queries";
+import { focusStep, reviewLabel, runDecision, statusOf } from "../runs/runView";
 import { InitiativesTab } from "./InitiativesTab";
 import { MergeQueueTab } from "./MergeQueueTab";
 import { WorkItems } from "./WorkItems";
@@ -75,10 +80,18 @@ export interface WorkSearchParams {
   q?: string;
 }
 
+declare module "@tanstack/react-router" {
+  interface HistoryState {
+    runList?: { filters: WorkSearchParams; id: string };
+    returnRow?: string | undefined;
+  }
+}
 export function WorkPage({ search }: { search: WorkSearchParams }) {
   const navigate = useNavigate();
   const tab: WorkTab = search.tab ?? "runs";
-  const statusFilter: RunStatusFilter = search.status ?? "active";
+  const statusFilter: RunStatusFilter = search.status ?? "all";
+  const returnRow = useLocation({ select: (l) => l.state.returnRow });
+  const restored = useRef(false);
   const queryText = search.q ?? "";
   const workflowFilter = search.workflow ?? "";
 
@@ -135,24 +148,35 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
   };
 
   const rawRuns = runsQuery.data?.items ?? [];
+  useEffect(() => {
+    if (!returnRow || restored.current || !rawRuns.length) return;
+    const row = document.getElementById(`run-${returnRow}`);
+    if (row) {
+      restored.current = true;
+      row.focus({ preventScroll: true });
+      row.scrollIntoView?.({ block: "center" });
+    }
+  }, [rawRuns, returnRow]);
   const filteredRuns = useMemo(() => {
     const q = queryText.trim().toLowerCase();
-    return rawRuns.filter((run) => {
-      if (statusFilter === "active" && (run.status === "closed" || run.status === "finished"))
-        return false;
-      if (statusFilter === "running" && run.status !== "running") return false;
-      if (statusFilter === "finished" && run.status !== "finished" && run.status !== "closed")
-        return false;
-      if (statusFilter === "waiting" && run.status !== "waiting") return false;
-      if (statusFilter === "stopped" && run.status !== "stopped") return false;
-      if (workflowFilter && run.workflow !== workflowFilter) return false;
-      if (q) {
-        const hay =
-          `${run.id} ${shortRunId(run.id)} ${run.workflow} ${run.target?.project_id ?? run.project ?? ""} ${run.target?.repository ?? ""} ${run.target?.workspace ?? ""} ${run.target?.work_item ?? ""} ${run.request ?? ""} ${run.branch ?? ""}`.toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
-    });
+    return rawRuns
+      .filter((run) => {
+        if (statusFilter === "active" && (run.status === "closed" || run.status === "finished"))
+          return false;
+        if (statusFilter === "running" && run.status !== "running") return false;
+        if (statusFilter === "finished" && run.status !== "finished" && run.status !== "closed")
+          return false;
+        if (statusFilter === "waiting" && run.status !== "waiting") return false;
+        if (statusFilter === "stopped" && run.status !== "stopped") return false;
+        if (workflowFilter && run.workflow !== workflowFilter) return false;
+        if (q) {
+          const hay =
+            `${run.id} ${shortRunId(run.id)} ${run.workflow} ${run.target?.project_id ?? run.project ?? ""} ${run.target?.repository ?? ""} ${run.target?.workspace ?? ""} ${run.target?.work_item ?? ""} ${run.request ?? ""} ${run.branch ?? ""} ${run.base_sha} ${run.route.nodes.map((n) => n.path).join(" ")} ${run.failures?.map((f) => f.node).join(" ") ?? ""}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      })
+      .sort((a, b) => b.id.localeCompare(a.id));
   }, [rawRuns, statusFilter, workflowFilter, queryText]);
 
   const grouped = useMemo(() => groupRuns(filteredRuns), [filteredRuns]);
@@ -225,14 +249,14 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
     <main className="mx-auto w-full max-w-5xl px-4 py-7 md:px-9 md:py-9">
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
-          <h1 className="text-[1.625rem] font-semibold tracking-tight text-ink-primary">
-            {tab === "runs" ? "All runs" : tab === "items" ? "Work items" : "Delivery"}
+          <h1 className="text-[1.875rem] font-semibold tracking-tight text-ink-primary">
+            {tab === "runs" ? "Runs" : tab === "items" ? "Work items" : "Delivery"}
           </h1>
           <p className="mt-1 text-label text-ink-muted [overflow-wrap:anywhere]">
             {activeWorkspace ? `${activeWorkspace} / ` : ""}
             {activeProject ? `${activeProject} · ` : ""}
             {tab === "runs"
-              ? "Find a run, review a decision or check a receipt."
+              ? "Newest first in each group"
               : tab === "items"
                 ? "Track requests and review what another team submitted."
                 : "Merge queue and work across repositories."}
@@ -241,64 +265,60 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
 
         <div className="flex flex-wrap items-center gap-2">
           {!maintenanceReason && tab === "runs" && canAdmin ? (
-            <Button
-              variant="secondary"
-              size="sm"
-              disabled={immutableRetention || Boolean(activeProject)}
-              title={
-                immutableRetention
-                  ? "Disabled by organization immutable run retention policy"
-                  : activeProject
-                    ? "Leave the workspace and switch to Default project to clean up runs across projects"
-                    : "Preview and clean up closed or finished runs across all projects"
-              }
-              onClick={() => openPruneDialog(false)}
-            >
-              <Archive className="h-3.5 w-3.5" />
-              Clean up
-            </Button>
+            <DropdownMenu.Root>
+              <DropdownMenu.Trigger asChild>
+                <Button variant="ghost" aria-label="Run administration">
+                  <MoreHorizontal className="size-4" />
+                </Button>
+              </DropdownMenu.Trigger>
+              <DropdownMenu.Portal>
+                <DropdownMenu.Content
+                  align="end"
+                  className="z-50 max-w-72 rounded-md border border-border-default bg-surface-overlay p-2 text-label shadow-md"
+                >
+                  <DropdownMenu.Item
+                    className="flex gap-2 items-center min-h-11 cursor-pointer px-2 rounded-sm focus:bg-ctrl-highlight data-[disabled]:opacity-60"
+                    disabled={immutableRetention || Boolean(activeProject)}
+                    onSelect={() => openPruneDialog(false)}
+                  >
+                    <Archive className="size-4" />
+                    Clean up runs across projects…
+                  </DropdownMenu.Item>
+                  {immutableRetention || activeProject ? (
+                    <p className="max-w-56 p-2 text-caption">
+                      {immutableRetention
+                        ? "Retention policy prevents cleanup."
+                        : "Leave the workspace and switch to the default project to clean up runs."}
+                    </p>
+                  ) : null}
+                </DropdownMenu.Content>
+              </DropdownMenu.Portal>
+            </DropdownMenu.Root>
           ) : null}
           {!maintenanceReason && canRun ? (
-            <Button variant="primary" size="sm" onClick={() => setStartOpen(true)}>
-              <Play className="h-3.5 w-3.5" />
-              Start run
+            <Button variant="primary" onClick={() => setStartOpen(true)}>
+              <Plus className="size-4" /> New run
             </Button>
           ) : null}
         </div>
       </div>
 
-      {/* Segmented primary tabs */}
-      <div
-        role="tablist"
-        aria-label="Work sections"
-        className="mt-5 flex items-center gap-1 overflow-x-auto whitespace-nowrap border-b border-border-subtle"
-      >
-        {(
-          [
-            ["runs", "Runs"],
-            ["items", "Work items"],
-            ["queue", "Merge Queue"],
-            ["initiatives", "Initiatives"],
-          ] as const
-        ).map(([key, label]) => (
-          <button
-            key={key}
-            role="tab"
-            type="button"
-            aria-selected={tab === key}
-            onClick={() => updateSearch({ tab: key })}
-            className={`border-b-2 px-3.5 py-2 text-label font-medium transition-colors cursor-pointer ${
-              tab === key
-                ? "border-tone-accent-solid text-ink-primary"
-                : "border-transparent text-ink-muted hover:text-ink-primary"
-            }`}
-          >
-            {label}
-          </button>
-        ))}
+      <div className="mt-4">
+        <RunTabs
+          name="Work sections"
+          tabs={
+            [
+              ["runs", "Runs"],
+              ["items", "Work items"],
+              ["queue", "Merge Queue"],
+              ["initiatives", "Initiatives"],
+            ] as const
+          }
+          active={tab}
+          select={(key) => updateSearch({ tab: key })}
+        />
       </div>
-
-      <div className="mt-5">
+      <div id="run-panel" className="mt-4" role="tabpanel" aria-labelledby={`run-tab-${tab}`}>
         {maintenanceReason ? (
           <MaintenanceNotice reason={maintenanceReason} />
         ) : tab === "items" ? (
@@ -312,17 +332,17 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
             {/* Filter bar synced to URL */}
             <div className="flex flex-wrap items-center justify-between gap-3">
               <fieldset
-                className="m-0 border-0 p-1 flex min-w-0 flex-wrap items-center gap-0.5 bg-surface-subtle rounded-md"
+                className="m-0 grid grid-cols-3 sm:flex w-full sm:w-auto border-0 min-w-0 gap-1"
                 aria-label="Status filter"
               >
                 {(
                   [
                     ["all", "All"],
-                    ["active", "Active"],
+                    ["active", "Unfinished"],
                     ["waiting", "Waiting"],
                     ["running", "Running"],
                     ["stopped", "Stopped"],
-                    ["finished", "Finished"],
+                    ["finished", "History"],
                   ] as const
                 ).map(([val, label]) => (
                   <button
@@ -330,9 +350,9 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
                     type="button"
                     aria-pressed={statusFilter === val}
                     onClick={() => updateSearch({ status: val })}
-                    className={`rounded-sm px-2.5 py-1.5 text-caption font-medium transition-colors cursor-pointer ${
+                    className={`rounded-md px-1.5 min-h-11 sm:min-h-10 text-label font-medium transition-colors cursor-pointer ${
                       statusFilter === val
-                        ? "shadow-sm bg-surface-base text-ink-primary"
+                        ? "bg-ctrl-highlight text-tone-accent-fg"
                         : "text-ink-muted hover:bg-ctrl-highlight hover:text-ink-primary"
                     }`}
                   >
@@ -341,7 +361,7 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
                 ))}
               </fieldset>
 
-              <div className="flex flex-wrap items-center gap-2">
+              <div className="flex min-w-0 w-full sm:w-auto flex-1 items-center justify-end gap-2">
                 {workflowsPresent.length > 1 || workflowFilter.length > 0 ? (
                   <select
                     aria-label="Filter by workflow"
@@ -350,7 +370,7 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
                       const val = e.target.value;
                       updateSearch(val ? { workflow: val } : { workflow: "" });
                     }}
-                    className="rounded-sm border border-border-default bg-surface-base px-2.5 py-1.5 text-label text-ink-primary focus:border-border-focus focus:outline-none"
+                    className="min-w-0 min-h-11 max-w-[45%] rounded-md border border-border-default bg-surface-base px-2.5 py-1.5 text-label text-ink-primary focus:border-border-focus focus:outline-none"
                   >
                     <option value="">All workflows</option>
                     {workflowFilter && !workflowsPresent.includes(workflowFilter) ? (
@@ -364,15 +384,15 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
                   </select>
                 ) : null}
 
-                <div className="relative">
+                <div className="relative min-w-0 flex-1 sm:max-w-56">
                   <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-ink-muted" />
                   <input
                     type="search"
                     value={queryText}
                     onChange={(e) => updateSearch({ q: e.target.value })}
-                    placeholder="Filter runs…"
+                    placeholder="Find a run or step"
                     aria-label="Filter runs"
-                    className="w-52 rounded-sm border border-border-default bg-surface-base pl-8 pr-2.5 py-1.5 text-label text-ink-primary placeholder:text-ink-muted focus:border-border-focus focus:outline-none"
+                    className="w-full min-h-11 rounded-md border border-border-default bg-surface-base pl-8 pr-2.5 py-1.5 text-label text-ink-primary placeholder:text-ink-muted focus:border-border-focus focus:outline-none"
                   />
                 </div>
               </div>
@@ -413,7 +433,7 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
               <EmptyState
                 title="No matching runs"
                 description={
-                  queryText || workflowFilter || statusFilter !== "active"
+                  queryText || workflowFilter || statusFilter !== "all"
                     ? "Try clearing your search or status filter."
                     : "Start a run to watch tasks, judgments, and human gates here."
                 }
@@ -422,20 +442,24 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
               <div className="space-y-6">
                 {RUN_GROUP_ORDER.map((groupKey) => {
                   const items = grouped[groupKey];
+                  const groupName =
+                    groupKey === "needs_you" ? "Waiting for review" : RUN_GROUP_LABELS[groupKey];
                   if (items.length === 0) {
                     return null;
                   }
                   return (
-                    <section key={groupKey} aria-label={RUN_GROUP_LABELS[groupKey]}>
+                    <section key={groupKey} aria-label={groupName}>
                       <div className="mb-2 flex items-center justify-between">
                         <h2 className="text-label font-medium text-ink-muted">
-                          {RUN_GROUP_LABELS[groupKey]} ({items.length})
+                          {groupName} ({items.length})
                         </h2>
                       </div>
                       <ul className="divide-y divide-border-subtle rounded-lg border border-border-subtle">
                         {items.map((run) => (
                           <RunListRow
                             key={run.id}
+                            filters={search}
+                            actorId={initQuery.data?.actor_id}
                             run={run}
                             canRun={canRun}
                             canApprove={canApprove}
@@ -834,6 +858,8 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
 }
 
 function RunListRow({
+  filters,
+  actorId,
   run,
   canRun,
   canApprove,
@@ -847,6 +873,8 @@ function RunListRow({
   onClose,
   onDelete,
 }: {
+  filters: WorkSearchParams;
+  actorId: string | undefined;
   run: RunView;
   canRun: boolean;
   canApprove: boolean;
@@ -860,20 +888,22 @@ function RunListRow({
   onClose: () => void;
   onDelete: () => void;
 }) {
-  const offered = canApprove
-    ? run.decisions.find((d) => d.open && d.can_resolve !== false)
-    : undefined;
-  const openDecision = offered ?? run.decisions.find((d) => d.open);
+  const openDecision = runDecision(run, canApprove);
+  const historyState = { runList: { filters, id: run.id } };
+  const incident = openDecision?.kind === "failure";
+  const failed = run.failures?.findLast((f) => !openDecision || f.node === openDecision.node);
+  const live = run.status === "running" && run.sessions.some((s) => s.active && !s.parked);
   const stopReasonText = formatStopReason(run.stop_reason);
-  const Icon = openDecision
-    ? Diamond
-    : run.status === "stopped"
-      ? PauseCircle
-      : run.status === "running"
-        ? CircleDot
-        : CircleCheck;
-  const node =
-    openDecision?.node ?? run.route.nodes.find((step) => step.status === "running")?.path;
+  const Icon = incident
+    ? AlertTriangle
+    : openDecision
+      ? Diamond
+      : run.status === "stopped"
+        ? PauseCircle
+        : run.status === "running"
+          ? CircleDot
+          : CircleCheck;
+  const node = focusStep(run, openDecision);
   const workItem = run.target?.work_item;
   const location = [run.target?.workspace, run.target?.project_id ?? run.project]
     .filter(Boolean)
@@ -900,7 +930,7 @@ function RunListRow({
             className="flex items-center gap-2 rounded-sm px-2.5 py-1.5 text-label text-ink-primary outline-none hover:bg-ctrl-highlight"
           >
             <ArrowUpRight className="h-3.5 w-3.5 text-tone-warning-fg" />
-            {offered ? "Decide" : "View decision"}
+            {reviewLabel(openDecision, canApprove)}
           </Link>
         </ItemComp>
       ) : null}
@@ -982,41 +1012,67 @@ function RunListRow({
     <ContextMenu.Root>
       <ContextMenu.Trigger asChild>
         <li className="px-4 py-3.5 hover:bg-ctrl-highlight/40 transition-colors [overflow-wrap:anywhere]">
-          <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
             <Icon
               aria-hidden="true"
-              className={`hidden sm:block size-4 shrink-0 ${openDecision ? "text-tone-warning-fg" : run.status === "running" ? "text-tone-accent-fg" : "text-ink-muted"}`}
+              className={`size-5 self-start mt-1 shrink-0 ${incident ? "text-tone-danger-fg" : openDecision ? "text-tone-warning-fg" : run.status === "running" ? "text-tone-accent-fg" : "text-ink-muted"}`}
             />
-            <div className="min-w-0 flex-1 basis-56 space-y-1">
+            <div className="min-w-0 flex-1 basis-44 space-y-1">
               <Link
                 to="/runs/$runId"
                 params={{ runId: run.id }}
-                className="block text-label font-semibold text-ink-primary hover:text-tone-accent-fg hover:underline"
+                id={`run-${run.id}`}
+                state={historyState}
+                className="block py-0.5 text-[1rem] leading-snug tracking-tight font-semibold text-ink-primary hover:text-tone-accent-fg hover:underline"
               >
-                {workItem ? (
-                  <span className="inline-block max-w-44 truncate align-bottom" title={workItem}>
-                    {workItem}
-                  </span>
-                ) : (
-                  shortRunId(run.id)
-                )}
-                {" · "}
                 {run.request?.trim() || run.workflow}
               </Link>
-              <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-caption text-ink-muted">
-                {location && <span>{location} ·</span>}
-                <span>{run.workflow}</span>
-                {node && <span>· {node}</span>}
-                {workItem && <span>· {shortRunId(run.id)}</span>}
-                {run.tasks.length > 0 && (
+              <p className="text-label">
+                <span
+                  className={
+                    incident
+                      ? "font-semibold text-tone-danger-fg"
+                      : openDecision
+                        ? "font-medium text-tone-warning-fg"
+                        : "font-medium text-ink-body"
+                  }
+                >
+                  {incident ? "Step failed" : statusOf(run, openDecision, canApprove)}
+                </span>
+                {node && <> · {node}</>}
+                {failed && (incident || run.status === "stopped") ? (
                   <span>
-                    · {run.tasks.length} {run.tasks.length === 1 ? "task" : "tasks"}
+                    {" "}
+                    · Attempt {failed.visit}
+                    {failed.exit_code != null ? ` · Exit ${failed.exit_code}` : ""}
                   </span>
-                )}
-                {run.usage.weighted_tokens > 0 && (
-                  <span>· {formatTokens(run.usage.weighted_tokens)} tokens</span>
-                )}
-              </div>
+                ) : null}
+                {incident ? <span> · {statusOf(run, openDecision, canApprove)}</span> : null}
+                {run.status === "closed" && run.outcome ? " · closed" : null}
+              </p>
+              <p className="text-caption text-ink-muted">
+                <span>{run.workflow}</span> ·{" "}
+                {[
+                  location,
+                  workItem,
+                  `Run ${shortRunId(run.id)}`,
+                  run.branch
+                    ? `Branch ${run.branch}`
+                    : run.base_sha
+                      ? `Base ${run.base_sha.slice(0, 8)}`
+                      : null,
+                  decodeUlidTimestampMs(run.id)
+                    ? `Started ${formatRelativeAge(decodeUlidTimestampMs(run.id))}`
+                    : null,
+                  run.corrects ? `Correction for ${shortRunId(run.corrects)}` : null,
+                  run.tasks.length ? `${run.tasks.length} tasks` : null,
+                  run.usage.weighted_tokens
+                    ? `${formatTokens(run.usage.weighted_tokens)} tokens`
+                    : null,
+                ]
+                  .filter(Boolean)
+                  .join(" · ")}
+              </p>
               {stopReasonText && (
                 <p className="text-caption text-tone-danger-fg">{stopReasonText}</p>
               )}
@@ -1051,35 +1107,38 @@ function RunListRow({
               ) : null}
             </div>
 
-            <div className="flex flex-wrap items-center gap-2">
-              <TonePill tone={runStatusTone(run.status)}>
-                {run.status === "waiting" ? (offered ? "Needs you" : "Waiting") : run.status}
-              </TonePill>
-              {run.outcome && <TonePill tone="neutral">{run.outcome}</TonePill>}
+            <div className="flex flex-wrap items-center gap-2 ml-auto">
               {openDecision ? (
-                <Link
-                  to="/runs/$runId/decisions/$decisionId"
-                  params={{ runId: run.id, decisionId: openDecision.id }}
-                  className="inline-flex items-center gap-1 rounded-sm bg-ctrl-primary-bg px-2.5 py-1 text-label font-medium text-ctrl-primary-ink hover:bg-ctrl-primary-highlight"
-                >
-                  {offered ? "Decide" : "View decision"}
-                </Link>
+                <RunAction
+                  actorId={actorId}
+                  run={run}
+                  decision={openDecision}
+                  canApprove={canApprove}
+                />
               ) : (
                 <Link
+                  state={historyState}
                   to="/runs/$runId"
                   params={{ runId: run.id }}
-                  className="rounded-sm border border-border-default bg-surface-base px-2.5 py-1 text-label text-ink-primary hover:bg-ctrl-highlight"
+                  search={run.receipt ? { tab: "receipt" } : live ? { tab: "logs" } : {}}
+                  className={rowAction}
                 >
-                  Open
+                  {run.receipt
+                    ? "View receipt"
+                    : live
+                      ? "Open Live"
+                      : run.status === "stopped"
+                        ? "Review recovery"
+                        : "View run"}{" "}
+                  <ArrowRight className="size-4" />
                 </Link>
               )}
-
               <DropdownMenu.Root>
                 <DropdownMenu.Trigger asChild>
                   <button
                     type="button"
                     aria-label={`Actions for run ${shortRunId(run.id)}`}
-                    className="rounded-sm p-1.5 text-ink-muted hover:bg-ctrl-highlight hover:text-ink-primary cursor-pointer"
+                    className="rounded-sm size-11 flex justify-center items-center text-ink-muted hover:bg-ctrl-highlight hover:text-ink-primary cursor-pointer"
                   >
                     <MoreHorizontal className="h-4 w-4" />
                   </button>

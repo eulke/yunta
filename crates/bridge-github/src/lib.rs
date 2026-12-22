@@ -295,7 +295,8 @@ pub fn format_decision_comment_with_run(
             ));
         }
         md.push_str(&format!(
-            "- **Yunta verification:** {}\n",
+            "- **Run revision:** r{}\n- **Yunta verification:** {}\n",
+            run.revision,
             verification(run)
         ));
         if failure {

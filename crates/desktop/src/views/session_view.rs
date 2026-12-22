@@ -70,10 +70,13 @@ impl AgentDockView {
 
         let store_for_input = store.clone();
         let conn_for_input = connection.clone();
-        cx.subscribe(&composer, move |this, _, event, cx| match event {
+        cx.subscribe(&composer, move |_, _, event, cx| match event {
             TextInputEvent::Changed(text) => {
-                store_for_input.update(cx, |s, _| {
+                store_for_input.update(cx, |s, cx| {
                     s.set_steer_draft(text.clone());
+                    if text.is_empty() {
+                        cx.notify();
+                    }
                 });
             }
             TextInputEvent::Submitted(text) => {
@@ -82,6 +85,7 @@ impl AgentDockView {
                     let run = s.active_run();
                     let writable = run.is_some_and(|r| {
                         s.can_control_run(&r.id)
+                            && s.live_agent(r).is_some()
                             && !matches!(r.status, RunStatus::Finished | RunStatus::Closed)
                     });
                     (run.map(|r| r.id.clone()), writable)
@@ -91,7 +95,6 @@ impl AgentDockView {
                         let trimmed = text.trim().to_string();
                         if !trimmed.is_empty() {
                             conn_for_input.update(cx, |c, cx| c.steer_session(rid, trimmed, cx));
-                            this.composer.update(cx, |input, cx| input.clear(cx));
                         }
                     }
                 }
@@ -108,13 +111,15 @@ impl AgentDockView {
                     run.map_or_else(|| s.is_read_only(), |r| !s.can_control_run(&r.id));
                 let finished = run
                     .is_some_and(|r| matches!(r.status, RunStatus::Finished | RunStatus::Closed));
-                let disabled = is_readonly || run.is_none() || finished;
+                let no_target = run.and_then(|r| s.live_agent(r)).is_none();
                 let placeholder = if is_readonly {
                     "Read-only access: steering is disabled".to_string()
                 } else if run.is_none() {
                     "Select an active session to steer...".to_string()
                 } else if finished {
-                    "Session finished: steering is disabled".to_string()
+                    "Session finished".to_string()
+                } else if no_target {
+                    "Select a live agent in the run map".to_string()
                 } else {
                     "Steer active session (Enter to send, Shift+Enter for newline)...".to_string()
                 };
@@ -122,6 +127,7 @@ impl AgentDockView {
                     .active_session()
                     .map(|sess| sess.steer_draft.clone())
                     .unwrap_or_default();
+                let disabled = is_readonly || ((no_target || finished) && draft.is_empty());
                 (
                     s.theme,
                     s.active_session_id.clone(),
@@ -209,7 +215,11 @@ impl Render for AgentDockView {
                     .map_or_else(|| s.is_read_only(), |r| !s.can_control_run(&r.id)),
             )
         };
-        let can_control = !is_readonly
+        let active_agent = active_run
+            .as_ref()
+            .and_then(|r| self.store.read(cx).live_agent(r));
+        let can_control = active_agent.is_some()
+            && !is_readonly
             && active_run
                 .as_ref()
                 .is_some_and(|r| !matches!(r.status, RunStatus::Finished | RunStatus::Closed));
@@ -254,18 +264,12 @@ impl Render for AgentDockView {
             }
         }
 
-        let header_title = active_run
-            .as_ref()
-            .and_then(|r| r.sessions.last().map(|sess| sess.node.to_string()))
-            .unwrap_or_else(|| "agent".to_string());
-        let model_caption = active_run
-            .as_ref()
-            .and_then(|r| {
-                r.sessions
-                    .last()
-                    .map(|sess| format!("{} / {}", sess.runner, sess.model))
-            })
-            .unwrap_or_else(|| "idle".to_string());
+        let header_title = active_agent.map_or_else(
+            || "Live".into(),
+            |a| format!("{} · visit {}", a.node, a.visit),
+        );
+        let model_caption =
+            active_agent.map_or_else(|| "No agent selected".into(), |a| a.model.clone());
 
         let conn_interrupt = self.connection.clone();
         let run_for_interrupt = active_run.as_ref().map(|r| r.id.clone());
@@ -321,7 +325,7 @@ impl Render for AgentDockView {
                     } else {
                         theme.ink_disabled()
                     })
-                    .child("■ Stop")
+                    .child("Interrupt")
                     .on_click(move |_, _, cx| {
                         if !can_control {
                             return;
@@ -408,7 +412,14 @@ impl Render for AgentDockView {
                         .map(Vec::as_slice)
                         .unwrap_or(&[]);
                     if let Some(entry) = entries.get(idx) {
-                        render_voice_row(idx, entry, &run_id, &list_theme, store_for_list.clone())
+                        render_voice_row(
+                            idx,
+                            entry,
+                            &run_id,
+                            &list_theme,
+                            store_for_list.clone(),
+                            cx,
+                        )
                     } else {
                         div().into_any_element()
                     }
@@ -456,6 +467,14 @@ impl Render for AgentDockView {
                             .text_color(theme.ink_muted())
                             .child(if is_readonly {
                                 "Read-only observer mode"
+                            } else if !can_control
+                                && self
+                                    .store
+                                    .read(cx)
+                                    .active_session()
+                                    .is_some_and(|s| !s.steer_draft.is_empty())
+                            {
+                                "Agent unavailable · copy or clear draft"
                             } else if !can_control {
                                 "Steering inactive"
                             } else {
@@ -497,7 +516,6 @@ impl Render for AgentDockView {
                                         conn_send.update(cx, |c, cx| {
                                             c.steer_session(rid, draft, cx);
                                         });
-                                        composer_for_send.update(cx, |input, cx| input.clear(cx));
                                     }
                                 }
                             }),
@@ -535,7 +553,20 @@ fn render_voice_row(
     run_id: &yunta_domain::id::RunId,
     theme: &DesktopTheme,
     store: Entity<DesktopStore>,
+    cx: &gpui::App,
 ) -> gpui::AnyElement {
+    let source = entry.source.as_ref().map(|id| {
+        store
+            .read(cx)
+            .runs
+            .iter()
+            .find(|r| &r.id == run_id)
+            .and_then(|r| r.sessions.iter().find(|a| &a.id == id))
+            .map_or_else(
+                || id.to_string(),
+                |a| format!("{} · visit {}", a.node, a.visit),
+            )
+    });
     match &entry.kind {
         VoiceEntryKind::AgentProse => div()
             .px(theme.space(surco_tokens::Space::Md))
@@ -543,6 +574,12 @@ fn render_voice_row(
             .text_size(theme.scaled(13.0))
             .line_height(theme.code_line_px())
             .text_color(theme.ink_body())
+            .children(source.map(|label| {
+                div()
+                    .text_size(theme.scaled(11.))
+                    .text_color(theme.ink_muted())
+                    .child(label)
+            }))
             .child(SharedString::from(entry.text.clone()))
             .into_any_element(),
         VoiceEntryKind::OperatorSteer => div()
@@ -632,7 +669,11 @@ fn render_voice_row(
                             div()
                                 .font_family(mono_font_family())
                                 .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
-                                .text_color(theme.tone_success_fg())
+                                .text_color(match status.as_str() {
+                                    "failed" => theme.tone_danger_fg(),
+                                    "finished" => theme.tone_success_fg(),
+                                    _ => theme.ink_muted(),
+                                })
                                 .child(SharedString::from(status.clone())),
                         ),
                 );

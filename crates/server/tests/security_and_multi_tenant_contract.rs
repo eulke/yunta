@@ -2614,6 +2614,20 @@ nodes:
         delegated_steer_err.rule.as_deref(),
         Some("run_already_final")
     );
+    let wrong_target = rpc_call(
+        &disp,
+        &bridge_relay,
+        "session.steer",
+        json!({
+            "run_id": run_b.id,
+            "session_id": SessionId::example(),
+            "message": "wrong worker session",
+            "delegated_actor": steer_delegated
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(wrong_target.rule.as_deref(), Some("session_unavailable"));
     // Retrying with the SAME webhook_event_id on active `run_b` must succeed (proving replay key
     // was NOT burned by the rejected finalized-run steer).
     rpc_call(
@@ -2622,7 +2636,7 @@ nodes:
         "session.steer",
         json!({
             "run_id": run_b.id,
-            "session_id": SessionId::example(),
+            "session_id": yunta_domain::cluster::worker_session_id(&run_b.id, epoch_b),
             "message": "active delegated steer",
             "delegated_actor": steer_delegated
         }),

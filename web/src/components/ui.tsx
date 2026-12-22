@@ -1,6 +1,6 @@
 import { X } from "lucide-react";
 import { Dialog as RadixDialog } from "radix-ui";
-import type { ButtonHTMLAttributes, ReactNode } from "react";
+import { type ButtonHTMLAttributes, type ReactNode, useRef } from "react";
 
 export type ButtonVariant = "primary" | "secondary" | "ghost" | "danger";
 export type ButtonSize = "sm" | "md";
@@ -17,8 +17,8 @@ const BUTTON_VARIANTS: Record<ButtonVariant, string> = {
 };
 
 const BUTTON_SIZES: Record<ButtonSize, string> = {
-  sm: "h-7 px-2.5 text-label gap-1.5 rounded-sm",
-  md: "h-8 px-3 text-label gap-2 rounded-sm",
+  sm: "min-h-11 sm:min-h-8 px-2.5 text-label gap-1.5 rounded-sm",
+  md: "min-h-11 sm:min-h-10 px-3 text-label gap-2 rounded-sm",
 };
 
 export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
@@ -101,6 +101,7 @@ export function ModalDialog({
   onCloseAutoFocus?: (event: Event) => void;
   maxWidthClass?: string;
 }) {
+  const previous = useRef<HTMLElement | null>(null);
   const handleOpenChange = (next: boolean) => {
     if (!next && dismissDisabled) {
       return;
@@ -112,7 +113,21 @@ export function ModalDialog({
       <RadixDialog.Portal>
         <RadixDialog.Overlay className="fixed inset-0 z-50 bg-surface-scrim" />
         <RadixDialog.Content
-          onCloseAutoFocus={onCloseAutoFocus}
+          onOpenAutoFocus={() => {
+            if (document.activeElement instanceof HTMLElement)
+              previous.current = document.activeElement;
+          }}
+          onCloseAutoFocus={(event) => {
+            onCloseAutoFocus?.(event);
+            if (
+              !event.defaultPrevented &&
+              previous.current?.isConnected &&
+              previous.current !== document.body
+            ) {
+              event.preventDefault();
+              previous.current.focus({ preventScroll: true });
+            }
+          }}
           {...(description ? {} : { "aria-describedby": undefined })}
           onEscapeKeyDown={(e) => {
             if (dismissDisabled) {

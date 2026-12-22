@@ -131,7 +131,10 @@ function Practice() {
           </button>
         </div>
       </div>
-      <div className="mt-6 flex items-center gap-4 flex-wrap">
+      <p className="mt-4 text-label">
+        This is a preview. Copy the commands to run the exercise in a terminal on your computer.
+      </p>
+      <div className="mt-3 flex items-center gap-4 flex-wrap">
         <Button
           variant="primary"
           aria-expanded={commands}
@@ -139,10 +142,10 @@ function Practice() {
           className="min-h-10"
         >
           <Terminal className="size-4" />
-          {commands ? "Hide commands" : "Run on my computer"}
+          {commands ? "Hide commands" : "Show terminal commands"}
         </Button>
         <Link className="text-tone-accent-fg hover:underline" to="/work" search={{ status: "all" }}>
-          Explore workspace <ArrowRight className="inline size-3.5" />
+          Browse all runs <ArrowRight className="inline size-3.5" />
         </Link>
       </div>
       {commands && (
@@ -224,9 +227,10 @@ export function GettingStarted({
         <Link
           className="col-span-full mt-3 hidden border-t border-border-subtle p-3 pt-5 text-label text-ink-muted hover:text-tone-accent-fg md:block"
           to={firstVisit ? "/work" : "/inbox"}
-          search={{}}
+          search={firstVisit ? { status: "active" } : {}}
         >
-          {firstVisit ? "Explore runs" : "Back to Inbox"} <ArrowRight className="inline size-3.5" />
+          {firstVisit ? "View unfinished runs" : "Back to Inbox"}{" "}
+          <ArrowRight className="inline size-3.5" />
         </Link>
       </fieldset>
       <div className="min-w-0 space-y-4 text-body text-ink-muted">

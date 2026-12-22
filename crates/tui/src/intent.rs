@@ -202,10 +202,12 @@ pub enum Effect {
     },
     SteerSession {
         run_id: RunId,
+        session_id: yunta_domain::id::SessionId,
         text: String,
     },
     InterruptSession {
         run_id: RunId,
+        session_id: yunta_domain::id::SessionId,
     },
     GetDaemonStatus,
     GetProviderStatus,
@@ -348,7 +350,7 @@ impl Effect {
             | Self::AddNote { run_id, .. }
             | Self::ResolveDecision { run_id, .. }
             | Self::SteerSession { run_id, .. }
-            | Self::InterruptSession { run_id } => Some(run_id),
+            | Self::InterruptSession { run_id, .. } => Some(run_id),
             Self::GetWorkflowGraph { run_id, .. } => run_id.as_ref(),
             _ => None,
         }
@@ -381,9 +383,9 @@ impl Effect {
             | Self::StopRun { run_id }
             | Self::CloseRun { run_id }
             | Self::SyncRun { run_id } => json!({ "run_id": run_id.as_str() }),
-            Self::InterruptSession { run_id } => to_json(SessionMessageParams {
+            Self::InterruptSession { run_id, session_id } => to_json(SessionMessageParams {
                 run_id: run_id.clone(),
-                session_id: None,
+                session_id: Some(session_id.clone()),
                 message: None,
                 delegated_actor: None,
             }),
@@ -505,9 +507,13 @@ impl Effect {
                     expected_revision: *expected_revision,
                 },
             }),
-            Self::SteerSession { run_id, text } => to_json(SessionMessageParams {
+            Self::SteerSession {
+                run_id,
+                session_id,
+                text,
+            } => to_json(SessionMessageParams {
                 run_id: run_id.clone(),
-                session_id: None,
+                session_id: Some(session_id.clone()),
                 message: Some(text.clone()),
                 delegated_actor: None,
             }),
@@ -727,7 +733,7 @@ impl Effect {
                 })
             }
             Self::SteerSession { run_id, .. } => News::SessionSteered(run_id.clone()),
-            Self::InterruptSession { run_id } => News::SessionInterrupted(run_id.clone()),
+            Self::InterruptSession { run_id, .. } => News::SessionInterrupted(run_id.clone()),
             Self::GetDaemonStatus => decode_or_err::<DaemonStatusView>(val, News::DaemonStatus),
             Self::GetProviderStatus => {
                 decode_or_err::<Vec<ProviderStatusView>>(val, News::ProvidersLoaded)
@@ -1453,8 +1459,12 @@ mod tests {
             Effect::SteerSession {
                 run_id: run_id.clone(),
                 text: "steer".into(),
+                session_id: yunta_domain::id::SessionId::example(),
             },
-            Effect::InterruptSession { run_id },
+            Effect::InterruptSession {
+                run_id,
+                session_id: yunta_domain::id::SessionId::example(),
+            },
             Effect::GetDaemonStatus,
             Effect::GetProviderStatus,
             Effect::GetMergeQueueStatus,

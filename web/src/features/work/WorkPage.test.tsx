@@ -166,7 +166,7 @@ describe("Work decisions", () => {
 
   it("links directly to the first decision the operator can resolve", async () => {
     renderPending([restricted, { ...restricted, id: "allowed", can_resolve: true }]);
-    const link = await screen.findByRole("link", { name: "Decide" });
+    const link = await screen.findByRole("link", { name: /Review changes|Review decision/ });
     expect(link.getAttribute("href")).toContain("/decisions/allowed");
     expect(screen.getByText("Needs you")).toBeTruthy();
   });

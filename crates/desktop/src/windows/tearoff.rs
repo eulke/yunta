@@ -829,7 +829,7 @@ fn render_session_pane(
         return render_state_panel(
             theme,
             "Session not found",
-            "Choose another run from All runs.",
+            "Choose another run from Runs.",
             None,
             None,
         );
@@ -927,19 +927,8 @@ fn render_session_pane(
             );
         }
     }
-    if let Some(digest) = &run.receipt {
-        col = col.child(
-            block()
-                .child(crate::views::inbox::receipt(run, s, connection))
-                .child(
-                    div()
-                        .w_full()
-                        .truncate()
-                        .text_size(theme.scaled(12.))
-                        .text_color(theme.ink_muted())
-                        .child(digest.to_string()),
-                ),
-        );
+    if run.receipt.is_some() {
+        col = col.child(block().child(crate::views::inbox::receipt(run, s, store, connection)));
     }
     if run.status == RunStatus::Stopped {
         col = col.child(
@@ -948,24 +937,9 @@ fn render_session_pane(
                 .child(crate::inbox::stop_summary(run.stop_reason.as_ref())),
         );
         if s.can_control_run(&run.id) && s.online() {
-            let conn = connection.clone();
-            let id = run.id.clone();
-            col = col.child(
-                div()
-                    .id("session-resume")
-                    .cursor_pointer()
-                    .text_color(theme.tone_info_fg())
-                    .child("Resume this run")
-                    .on_click(move |_, _, cx| {
-                        conn.update(cx, |c, cx| {
-                            c.run_lifecycle_action(
-                                yunta_protocol::methods::Method::RunResume,
-                                id.clone(),
-                                cx,
-                            )
-                        })
-                    }),
-            );
+            col = col.child(crate::views::factory_views::resume_controls(
+                run, store, connection, cx,
+            ));
         }
         if s.online() && s.can_prepare_correction(run) {
             let conn = connection.clone();
@@ -1026,10 +1000,60 @@ fn render_session_pane(
         );
     }
     let mut route = block().child(heading("Run map", 16., theme));
-    for node in &run.route.nodes {
+    let mut linked_tasks = std::collections::BTreeSet::new();
+    let mut nodes: Vec<_> = run.route.nodes.iter().collect();
+    nodes.sort_by_key(|n| {
+        !(n.parked_by.is_some() || matches!(n.status.as_str(), "failed" | "running" | "waiting"))
+    });
+    for node in nodes {
+        let parked =
+            node.parked_by.is_some() || run.decisions.iter().any(|d| d.open && d.node == node.path);
+        let state = if parked && node.status != "failed" {
+            "Awaiting review".into()
+        } else {
+            node.status.clone()
+        };
+        let mut details = Vec::new();
+        for session in run.sessions.iter().filter(|a| a.node == node.path).rev() {
+            if let Some(task) = session
+                .accounting
+                .as_ref()
+                .and_then(|a| a.task.as_ref())
+                .and_then(|id| run.tasks.iter().find(|t| &t.id == id))
+            {
+                if linked_tasks.insert(task.id.clone()) {
+                    details.push(format!("{} · {}", task.title, task.status));
+                }
+            }
+        }
+        if let Some(failure) = run.failures.iter().rev().find(|f| f.node == node.path) {
+            details.push(crate::inbox::attempt_summary(failure));
+        }
+        let agents = run
+            .sessions
+            .iter()
+            .filter(|a| a.node == node.path && a.active && !a.parked)
+            .map(|a| {
+                let st = store.clone();
+                let id = run.id.clone();
+                let target = (a.id.clone(), a.visit);
+                crate::views::factory_views::small_btn(
+                    &format!("open-agent-{}", a.id),
+                    &format!("Live · visit {}", a.visit),
+                    true,
+                    theme,
+                    move |_, _, cx| {
+                        st.update(cx, |s, cx| {
+                            s.switch_session(id.as_str());
+                            s.select_agent(&id, target.clone());
+                            cx.notify();
+                        });
+                    },
+                )
+            });
         let (icon, color) = match node.status.as_str() {
             "done" | "finished" => (Icon::Done, theme.tone_success_fg()),
-            "running" if node.parked_by.is_none() => (Icon::Active, theme.tone_accent_fg()),
+            "running" if !parked => (Icon::Active, theme.tone_accent_fg()),
             "running" | "waiting" => (Icon::Waiting, theme.tone_warning_fg()),
             "failed" => (Icon::Alert, theme.tone_danger_fg()),
             _ => (Icon::Pending, theme.ink_muted()),
@@ -1048,6 +1072,12 @@ fn render_session_pane(
                         .flex_1()
                         .min_w_0()
                         .child(heading(node.path.to_string(), 13., theme))
+                        .children(details.into_iter().map(|text| {
+                            div()
+                                .text_size(theme.scaled(12.))
+                                .text_color(theme.ink_body())
+                                .child(text)
+                        }))
                         .child(
                             div()
                                 .text_color(theme.ink_muted())
@@ -1063,26 +1093,36 @@ fn render_session_pane(
                         .text_color(theme.ink_muted())
                         .child(plural(node.visits as usize, "visit")),
                 )
-                .child(div().text_color(color).child(node.status.clone())),
+                .children(agents)
+                .child(div().text_color(color).child(state)),
         );
     }
     if !run.route.nodes.is_empty() {
         col = col.child(route);
     }
-    if !run.tasks.is_empty() {
-        col = col.child(block().child(heading("Tasks", 16., theme)).children(
-            run.tasks.iter().map(|task| {
-                div()
-                    .flex()
-                    .gap(theme.scaled(10.))
-                    .child(div().flex_1().min_w_0().child(task.title.clone()))
-                    .child(
+    if run
+        .tasks
+        .iter()
+        .any(|task| !linked_tasks.contains(&task.id))
+    {
+        col = col.child(
+            block().child(heading("Tasks", 16., theme)).children(
+                run.tasks
+                    .iter()
+                    .filter(|task| !linked_tasks.contains(&task.id))
+                    .map(|task| {
                         div()
-                            .text_color(theme.ink_muted())
-                            .child(task.status.clone()),
-                    )
-            }),
-        ));
+                            .flex()
+                            .gap(theme.scaled(10.))
+                            .child(div().flex_1().min_w_0().child(task.title.clone()))
+                            .child(
+                                div()
+                                    .text_color(theme.ink_muted())
+                                    .child(task.status.clone()),
+                            )
+                    }),
+            ),
+        );
     }
     let mut progress = block()
         .child(heading("Usage", 15., theme))

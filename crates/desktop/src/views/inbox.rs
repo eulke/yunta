@@ -780,7 +780,7 @@ impl Desk<'_> {
             .child(content)
             .when(case.run.receipt.is_some(), |card| {
                 card.child(
-                    receipt(case.run, self.state, self.connection)
+                    receipt(case.run, self.state, self.store, self.connection)
                         .text_size(t.scaled(12.))
                         .px(t.scaled(16.))
                         .pb(t.scaled(12.)),
@@ -869,7 +869,7 @@ pub(crate) fn render(
                         .child(heading(title, 15., t))
                         .when(case.group == Group::Review, |row| {
                             row.child(
-                                desk.link("inbox-all-runs", "All runs")
+                                desk.link("inbox-all-runs", "Runs")
                                     .on_click(desk.open_section(FactorySection::Work)),
                             )
                         }),
@@ -909,7 +909,7 @@ pub(crate) fn render(
     }
     if !cases.iter().any(|c| c.group == Group::Review) && !cases.is_empty() {
         main = main.child(
-            desk.link("inbox-all-runs", "All runs")
+            desk.link("inbox-all-runs", "Runs")
                 .on_click(desk.open_section(FactorySection::Work)),
         );
     }
@@ -983,9 +983,31 @@ fn practice(store: &Entity<DesktopStore>, theme: &DesktopTheme) -> Div {
             .child(copy("yunta practice --failure", "Copy  yunta practice --failure")))
 }
 
+// GPUI wraps at whitespace. Only the display copy groups long hashes.
+fn readable_diagnostic(text: &str) -> String {
+    let mut count = 0;
+    let mut result = String::new();
+    for ch in text.chars() {
+        if ch.is_ascii_hexdigit() {
+            if count == 16 {
+                result.push(' ');
+                count = 0;
+            }
+            count += 1;
+        } else {
+            count = 0;
+        }
+        result.push(ch);
+    }
+    result
+        .replace("recorded `", "\nRecorded `")
+        .replace(", recomputed `", "\nRecomputed `")
+}
+
 pub fn receipt(
     run: &RunView,
     s: &DesktopStore,
+    store: &Entity<DesktopStore>,
     connection: &Entity<DaemonConnection>,
 ) -> gpui::Div {
     let t = &s.theme;
@@ -1033,30 +1055,97 @@ pub fn receipt(
             },
         ));
     }
-    let panel = column(t, 6.).w_full();
+    let Some(digest) = &run.receipt else {
+        return actions;
+    };
+    let expanded = s.receipt_details.as_ref() == Some(&run.id);
+    let toggle = store.clone();
+    let id = run.id.clone();
+    actions = actions.child(small_btn(
+        &format!("show-digest-{id}"),
+        if expanded {
+            "Hide details"
+        } else {
+            "Receipt details"
+        },
+        true,
+        t,
+        move |_, _, cx| {
+            cx.stop_propagation();
+            toggle.update(cx, |s, cx| {
+                s.receipt_details = (!expanded).then(|| id.clone());
+                cx.notify();
+            });
+        },
+    ));
+    let detail = |text: String| {
+        div()
+            .w_full()
+            .whitespace_normal()
+            .text_size(t.scaled(12.))
+            .text_color(t.ink_muted())
+            .child(text)
+    };
+    let mut panel = column(t, 6.).w_full().child(actions);
     if let Some((reason, guidance)) = issue {
         let diagnostic = format!("Run {} · {label}\n{reason}", run.id);
-        actions = actions.child(small_btn(
-            &format!("receipt-details-{}", run.id),
-            "Copy diagnostic",
-            true,
-            t,
-            move |_, _, cx| {
-                cx.stop_propagation();
-                cx.write_to_clipboard(ClipboardItem::new_string(diagnostic.clone()));
-            },
-        ));
-        return panel
-            .child(actions)
+        let summary = if expanded {
+            reason.as_str()
+        } else {
+            reason
+                .split_once(": recorded `")
+                .map_or(reason.as_str(), |(message, _)| message)
+        };
+        panel = panel
+            .child(detail(readable_diagnostic(summary)))
             .child(div().w_full().text_color(t.ink_body()).child(guidance))
-            .child(
-                div()
-                    .w_full()
-                    .truncate()
-                    .text_size(t.scaled(12.))
-                    .text_color(t.ink_muted())
-                    .child(reason.clone()),
-            );
+            .child(small_btn(
+                &format!("receipt-details-{}", run.id),
+                "Copy diagnostic",
+                true,
+                t,
+                move |_, _, cx| {
+                    cx.stop_propagation();
+                    cx.write_to_clipboard(ClipboardItem::new_string(diagnostic.clone()));
+                },
+            ));
     }
-    panel.child(actions)
+    if expanded {
+        let recorded = digest.to_string();
+        panel = panel
+            .child(detail(format!(
+                "Receipt digest\n{}",
+                readable_diagnostic(&recorded)
+            )))
+            .child(small_btn(
+                &format!("copy-digest-{}", run.id),
+                "Copy receipt digest",
+                true,
+                t,
+                move |_, _, cx| {
+                    cx.stop_propagation();
+                    cx.write_to_clipboard(ClipboardItem::new_string(recorded.clone()));
+                },
+            ));
+    }
+    panel
+}
+
+#[cfg(test)]
+mod tests {
+    use super::readable_diagnostic;
+
+    #[test]
+    fn diagnostic_separates_both_log_digests_and_wraps_long_hex_values() {
+        let saved = "abcd".repeat(16);
+        let checked = "1234".repeat(16);
+        let text = readable_diagnostic(&format!(
+            "receipt `log_digest` mismatch: recorded `{saved}`, recomputed `{checked}`"
+        ));
+        assert!(text.contains("\nRecorded `abcdabcdabcdabcd "));
+        assert!(text.contains("\nRecomputed `1234123412341234 "));
+        assert!(text.replace(' ', "").contains(&saved));
+        assert!(text.replace(' ', "").contains(&checked));
+        assert_eq!(readable_diagnostic("Disconnected"), "Disconnected");
+    }
 }

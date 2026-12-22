@@ -1712,6 +1712,11 @@ pub struct Engine {
     shutting_down: Arc<std::sync::atomic::AtomicBool>,
 }
 
+enum SteeringTarget {
+    Local(SessionId, LiveSessionHandle),
+    Worker(SessionId, yunta_domain::cluster::WorkerLeaseRecord),
+}
+
 pub(crate) struct RecordedCall {
     pub(crate) frame: Option<ActiveCallFrame>,
     pub(crate) completed: bool,
@@ -11238,13 +11243,21 @@ impl Engine {
         Ok(())
     }
 
-    /// Validates that `params.run_id` exists and is not already in a final state before
+    /// Checks the destination before
     /// consuming a delegated bridge replay key for `session.steer` or `session.interrupt`.
     pub fn validate_steer_session(
         &self,
         params: &SessionMessageParams,
     ) -> Result<(), ProtocolError> {
-        let state = self.load_existing_run_state(&params.run_id)?;
+        self.steering_target(params, &self.load_existing_run_state(&params.run_id)?)
+            .map(|_| ())
+    }
+
+    fn steering_target(
+        &self,
+        params: &SessionMessageParams,
+        state: &RunState,
+    ) -> Result<SteeringTarget, ProtocolError> {
         if state.status.is_final() {
             return Err(ProtocolError::refused(
                 "run_already_final",
@@ -11255,7 +11268,64 @@ impl Engine {
                 ),
             ));
         }
-        Ok(())
+        let unavailable = || {
+            ProtocolError::refused(
+            "session_unavailable",
+            "This session is no longer accepting messages. Keep your draft and select a live session.",
+        )
+        };
+        let lease = self
+            .store
+            .get_worker_lease(params.run_id.as_str())
+            .map_err(store_err)?;
+        let worker = lease.map(|lease| {
+            (
+                yunta_domain::cluster::worker_session_id(&params.run_id, lease.lease_epoch),
+                lease,
+            )
+        });
+        let mut active = state
+            .active_sessions
+            .keys()
+            .filter(|id| {
+                !state.parked_sessions.contains_key(*id)
+                    && !worker.as_ref().is_some_and(|(target, _)| target == *id)
+            })
+            .chain(worker.iter().map(|(id, _)| id));
+        let session = match params.session_id.as_ref() {
+            Some(id) => id,
+            None => {
+                let first = active.next().ok_or_else(unavailable)?;
+                if active.next().is_some() {
+                    return Err(ProtocolError::refused(
+                        "session_required",
+                        "Several sessions are active. Select the session to address.",
+                    ));
+                }
+                first
+            }
+        }
+        .clone();
+        if state.parked_sessions.contains_key(&session) {
+            return Err(unavailable());
+        }
+        if let Some((id, lease)) = worker {
+            if id == session {
+                return Ok(SteeringTarget::Worker(session, lease));
+            }
+        }
+        if !state.active_sessions.contains_key(&session) {
+            return Err(unavailable());
+        }
+        let handle = self
+            .live_sessions
+            .lock()
+            .map_err(|_| unavailable())?
+            .get(&session)
+            .filter(|h| h.run_id == params.run_id)
+            .cloned()
+            .ok_or_else(unavailable)?;
+        Ok(SteeringTarget::Local(session, handle))
     }
 
     pub(crate) fn stop_and_fence_workers(
@@ -12184,25 +12254,18 @@ impl Engine {
         })
     }
 
-    /// Records a durable steer or interrupt message for a session and delivers it
-    /// directly to the live [`yunta_providers::port::SessionControl`] if the session is currently active.
+    /// Records acceptance for one live target. The dispatcher forwards only to the selected lease.
     pub async fn steer_session(
         &self,
         params: &SessionMessageParams,
         interrupt: bool,
         actor: Actor,
-    ) -> Result<(), ProtocolError> {
-        self.validate_steer_session(params)?;
-        let events = self.events_for_run(&params.run_id)?;
-        let mut state = RunState::default();
-        for ev in &events {
-            state = fold(state, ev);
-        }
-        let session = params
-            .session_id
-            .clone()
-            .or_else(|| state.active_sessions.keys().next().cloned())
-            .unwrap_or_else(SessionId::example);
+    ) -> Result<Option<yunta_domain::cluster::WorkerLeaseRecord>, ProtocolError> {
+        let state = self.load_existing_run_state(&params.run_id)?;
+        let target = self.steering_target(params, &state)?;
+        let session = match &target {
+            SteeringTarget::Local(id, _) | SteeringTarget::Worker(id, _) => id,
+        };
         let msg = params.message.as_deref().unwrap_or("");
         let digest = self
             .blobs
@@ -12218,23 +12281,27 @@ impl Engine {
                 interrupt,
             },
         )?;
-        let live_handle = self
-            .live_sessions
-            .lock()
-            .ok()
-            .and_then(|m| m.get(&session).cloned());
-        if let Some(handle) = live_handle {
-            if !msg.trim().is_empty() {
-                if let Ok(mut q) = handle.steer_inbox.lock() {
-                    q.push_back((msg.to_string(), digest, interrupt));
+        match target {
+            SteeringTarget::Worker(_, lease) => Ok(Some(lease)),
+            SteeringTarget::Local(_, handle) => {
+                if !msg.trim().is_empty() {
+                    handle
+                        .steer_inbox
+                        .lock()
+                        .map_err(|_| {
+                            ProtocolError::refused(
+                                "session_unavailable",
+                                "Session inbox unavailable. Keep your draft.",
+                            )
+                        })?
+                        .push_back((msg.to_string(), digest, interrupt));
                 }
-            }
-            if interrupt {
-                // best-effort: signal turn interruption so the session loop drains the steer inbox at turn boundary.
-                let _ = handle.control.interrupt().await;
+                if interrupt {
+                    handle.control.interrupt().await.map_err(|_|ProtocolError::refused("interrupt_unconfirmed","Yunta records the request but the agent does not confirm interruption. Check the session before retrying."))?;
+                }
+                Ok(None)
             }
         }
-        Ok(())
     }
 
     /// Returns the folded [`RunView`] snapshot for `run_id`.

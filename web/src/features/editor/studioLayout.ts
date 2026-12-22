@@ -41,8 +41,13 @@ export type StudioFlowNode =
 export type StudioFlowEdge = Edge<WorkflowEdgeData, "workflowEdge">;
 
 function estimateNodeHeight(node: WasmGraphNode): number {
-  const gateExtra = node.options.length > 0 ? node.options.length * 28 + 8 : 0;
-  return NODE_BASE_HEIGHT + gateExtra;
+  const gateExtra = node.options.reduce(
+    (sum, option) =>
+      sum + Math.max(32, 18 * Math.ceil(Math.max(option.label.length, option.id.length) / 12) + 8),
+    node.options.length ? 8 : 0,
+  );
+  const labelLines = Math.ceil(node.id.length / 14);
+  return NODE_BASE_HEIGHT + gateExtra + 20 * Math.max(0, labelLines - 1);
 }
 
 export interface StudioLayoutInput {
@@ -77,6 +82,8 @@ export function buildStudioFlowElements(args: StudioLayoutInput): {
     }
   }
 
+  const heightOf = (node: WasmGraphNode) =>
+    estimateNodeHeight(node) + (runNodeMap.has(node.id) ? 28 : 0);
   const primaryNodes = graph.nodes.filter((n) => !n.standby);
   const standbyNodes = graph.nodes.filter((n) => n.standby);
   const primarySet = new Set(primaryNodes.map((n) => n.id));
@@ -87,7 +94,7 @@ export function buildStudioFlowElements(args: StudioLayoutInput): {
   g.setGraph({ rankdir: "LR", nodesep: 44, ranksep: 78, marginx: 24, marginy: 24 });
 
   for (const n of primaryNodes) {
-    g.setNode(n.id, { width: NODE_WIDTH, height: estimateNodeHeight(n) });
+    g.setNode(n.id, { width: NODE_WIDTH, height: heightOf(n) });
   }
   for (const e of graph.edges) {
     // Exclude loop-back edges from dagre rank calculation so forward flow stays left-to-right.
@@ -102,7 +109,7 @@ export function buildStudioFlowElements(args: StudioLayoutInput): {
 
   for (const n of primaryNodes) {
     const pos = g.node(n.id);
-    const height = estimateNodeHeight(n);
+    const height = heightOf(n);
     const x = pos ? Math.round(pos.x - NODE_WIDTH / 2) : 24;
     const y = pos ? Math.round(pos.y - height / 2) : 24;
     maxBottomY = Math.max(maxBottomY, y + height);
@@ -127,7 +134,7 @@ export function buildStudioFlowElements(args: StudioLayoutInput): {
 
   // Secondary standby lane group positioned cleanly below the primary graph.
   if (standbyNodes.length > 0) {
-    const maxStandbyH = Math.max(...standbyNodes.map(estimateNodeHeight), NODE_BASE_HEIGHT);
+    const maxStandbyH = Math.max(...standbyNodes.map(heightOf), NODE_BASE_HEIGHT);
     const groupW =
       STANDBY_PAD_X * 2 +
       standbyNodes.length * NODE_WIDTH +
@@ -153,7 +160,7 @@ export function buildStudioFlowElements(args: StudioLayoutInput): {
         type: "workflowNode",
         parentId: STANDBY_GROUP_ID,
         initialWidth: NODE_WIDTH,
-        initialHeight: estimateNodeHeight(n),
+        initialHeight: heightOf(n),
         extent: "parent",
         position: {
           x: STANDBY_PAD_X + idx * (NODE_WIDTH + STANDBY_GAP_X),

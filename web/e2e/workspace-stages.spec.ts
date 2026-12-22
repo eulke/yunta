@@ -431,7 +431,9 @@ test.describe("Live Workspace Stages E2E", () => {
 
       await runLink.click();
       await expect(page).toHaveURL(/\/runs\//);
-      const openDecisionLink = page.getByRole("link", { name: "Open waiting decision" });
+      const openDecisionLink = page.getByRole("link", {
+        name: /Review changes|Review failure|Review decision|View decision/,
+      });
       await expect(openDecisionLink).toBeVisible({ timeout: 10_000 });
       await openDecisionLink.click();
       await expect(page).toHaveURL(/\/decisions\//);

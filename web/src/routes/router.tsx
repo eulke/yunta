@@ -247,7 +247,7 @@ const runDetailRoute = createRoute({
           </main>
         }
       >
-        <LazyRunDetailPage key={runId} runId={runId} tab={tab ?? "map"} />
+        <LazyRunDetailPage key={runId} runId={runId} tab={tab} />
       </Suspense>
     );
   },

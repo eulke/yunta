@@ -1421,7 +1421,7 @@ impl OpenTaskSession {
                             session_id: self.session_id.clone(),
                             seq: self.voice_seq,
                             turn: Some(self.turn_ordinal),
-                            kind: "tool".to_string(),
+                            kind: format!("tool_{phase_label}"),
                             text: txt,
                         });
                     }

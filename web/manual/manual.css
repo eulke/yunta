@@ -967,7 +967,6 @@ pre {
   text-align: right;
   padding-right: 14px;
   color: var(--s-ink-muted);
-  opacity: 0.6;
   user-select: none;
   font-variant-numeric: tabular-nums;
 }

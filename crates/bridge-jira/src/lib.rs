@@ -246,6 +246,9 @@ fn jira_review(
         decision.run.short_id(),
         decision.id
     );
+    if let Some(run) = run {
+        md.push_str(&format!("- **Run revision:** r{}\n", run.revision));
+    }
     if failure {
         if let Some(summary) = run.and_then(|r| failure_summary(r, Some(&decision.node))) {
             md.push_str(&format!("- {summary}\n"));

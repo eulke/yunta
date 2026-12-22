@@ -20,12 +20,14 @@ When stdout or stdin is redirected, `--json`, `--tsv`, or `--no-tui` is supplied
 | Start | Choose a workflow with `j` and `k`, then move between fields with `Tab` (or `j`/`k`). Press `i` to edit a text field and `Enter` or `Esc` to leave it. On a `bool` or `enum` input, `Left` and `Right` pick a choice and `Space` moves to the next one. Press `Enter` to start once the hints offer `Enter start`. |
 | Work | Press `1` for runs, `2` for the queue or `6` for initiatives. Use `/` to filter runs and `Enter` to inspect one. |
 | Run detail | Press `1` for the map, `2` for live output, `3` for the receipt or `4` for events. Press `d` to decide. Use `Esc` to return to the list. |
-| Live session | Use `m` to send a message, `!` to interrupt, `G` to follow the tail and `Esc` to return. |
+| Live session | When several agents are active, select the step on the map. Use `m` to check the recipient and write a message, Enter to send it, `!` to interrupt, `G` to follow the tail and `Esc` to return. |
 | Review | Use `Tab` to switch places, `j` and `k` to move, `p` to reveal proof and `n` for notes. |
+
+The footer shows what Enter opens on the selected row. The map starts on the step that needs attention. A message draft belongs to its run, agent and visit. If the visit ends, the draft stays unsent.
 
 Press `Esc` to return from a review or live session to the screen where you opened it. From the runs list, map, session or review, press `i` for the Inbox when you are outside a text field or confirmation. The runs list also accepts `t`. Use `3` for packs, `4` for Health and `5` for Knowledge. In Knowledge, switch tabs with `Tab`. Use `/` to search. Check the selected item carefully before using `s` to sync a source or `x` to dismiss a proposal.
 
-If a step fails, open **Failure review** to see the attempts and any recorded exit status. Retry repeats the step on the same commit. Stop keeps the history. In the Inbox or on the map, `x` asks to stop an active run and `u` asks to resume a stopped run. Press `Enter` to confirm or `Esc` to cancel.
+If a step fails, open **Failure review** to see the attempts, any recorded exit status and the workflow file. Check the named step against the base commit. A personal workflow lives under the daemon user's home directory. Retry repeats the step on the same commit. Stop keeps the history. In the Inbox or on the map, `x` asks to stop an active run and `u` asks to resume a stopped run. Press `Enter` to confirm or `Esc` to cancel.
 
 To use a committed fix, open the stopped run in the same project and press `C`. The form keeps the original workflow, request, project, and workspace. Check the destination and write scope. Review the new base, choose any inputs and gate settings, then press `Enter` to start a separate run. Press `Esc` to return without launching. From a shell, use `yunta run <workflow> --corrects <stopped-run-id>`. The command looks up the original project and workspace. A workspace correction gets a new work item.
 

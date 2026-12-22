@@ -343,19 +343,25 @@ export function StartRunDialog({
     else onOpenChange(false);
   };
 
-  const withheld = startWithheld({
-    maintenance: Boolean(maintenanceReason),
-    checkingAccess,
-    accessDenied,
-    readOnly: readOnlyDenied,
-    mismatchedTarget,
-    workflow,
-    starting,
-    initializing: initProjectMutation.isPending,
-    editPending,
-    checkFailed: preflightQuery.isError,
-    report,
-  });
+  const [confirmedBase, setConfirmedBase] = useState<string>();
+  const sameBase = correction && report?.ok && correction.base_sha === report.base_sha;
+  const baseKey = correction && report ? `${correction.id}:${report.base_sha}` : undefined;
+  const withheld =
+    sameBase && confirmedBase !== baseKey
+      ? "Confirm that you want to repeat the same commit."
+      : startWithheld({
+          maintenance: Boolean(maintenanceReason),
+          checkingAccess,
+          accessDenied,
+          readOnly: readOnlyDenied,
+          mismatchedTarget,
+          workflow,
+          starting,
+          initializing: initProjectMutation.isPending,
+          editPending,
+          checkFailed: preflightQuery.isError,
+          report,
+        });
 
   const optionalKey = `${draftScope}::${workflow}`;
   const optionalHeld = layout.optional.some(
@@ -592,6 +598,38 @@ export function StartRunDialog({
       }
     >
       <form onSubmit={(e) => e.preventDefault()} className="space-y-4">
+        {correction && report && !mismatchedTarget ? (
+          <section className="space-y-2 rounded-md bg-surface-subtle p-3 text-label [overflow-wrap:anywhere]">
+            <h3 className="font-semibold">Correction base</h3>
+            <p>Previous commit · {correction.base_sha}</p>
+            <p>Selected commit · {report.base_sha}</p>
+            {sameBase ? (
+              <>
+                <p className="text-tone-warning-fg" role="alert">
+                  The commit has not changed. Commit your fix first or explicitly repeat this
+                  commit.
+                </p>
+                <label className="flex items-center gap-2 min-h-11">
+                  <input
+                    type="checkbox"
+                    checked={confirmedBase === baseKey}
+                    onChange={(e) => setConfirmedBase(e.target.checked ? baseKey : undefined)}
+                  />
+                  Repeat on the same commit
+                </label>
+              </>
+            ) : null}
+            <Button
+              disabled={mutationBusy}
+              onClick={() => {
+                setConfirmedBase(undefined);
+                void preflightQuery.refetch();
+              }}
+            >
+              Check commit again
+            </Button>
+          </section>
+        ) : null}
         {maintenanceReason ? (
           <div
             role="alert"

@@ -3257,13 +3257,12 @@ impl Dispatcher {
                     eng.validate_steer_session(&p)?;
                     self.commit_delegated_approval_replay(replay.as_ref())?;
                 }
-                let lease = eng
-                    .store_arc()
-                    .get_worker_lease(p.run_id.as_str())
-                    .map_err(|e| {
-                        ProtocolError::new(ErrorCode::Internal, Some("store"), e.to_string())
-                    })?;
-                eng.steer_session(&p, false, effective_actor).await?;
+                let lease = eng.steer_session(&p, false, effective_actor).await?;
+                let detail = if lease.is_some() {
+                    "Yunta records the message and requests worker delivery. Agent receipt is unconfirmed."
+                } else {
+                    "Yunta queues the message for this session. Agent receipt is unconfirmed."
+                };
                 self.broadcast_worker_control(
                     &p.run_id,
                     lease,
@@ -3273,7 +3272,7 @@ impl Dispatcher {
                 );
                 to_val(AckResult {
                     ok: true,
-                    detail: None,
+                    detail: Some(detail.into()),
                 })
             }
             "session.interrupt" => {
@@ -3286,17 +3285,14 @@ impl Dispatcher {
                     eng.validate_steer_session(&p)?;
                     self.commit_delegated_approval_replay(replay.as_ref())?;
                 }
-                let lease = eng
-                    .store_arc()
-                    .get_worker_lease(p.run_id.as_str())
-                    .map_err(|e| {
-                        ProtocolError::new(ErrorCode::Internal, Some("store"), e.to_string())
-                    })?;
-                eng.steer_session(&p, true, effective_actor).await?;
+                let lease = eng.steer_session(&p, true, effective_actor).await?;
                 self.broadcast_worker_control(&p.run_id, lease, WorkerControlSignal::Interrupt);
                 to_val(AckResult {
                     ok: true,
-                    detail: None,
+                    detail: Some(
+                        "Yunta accepts the interrupt request. Check the session for its outcome."
+                            .into(),
+                    ),
                 })
             }
             "pack.list" => {

@@ -113,7 +113,7 @@ impl FactorySection {
             Self::Inbox => "Inbox",
             Self::Workflows => "Workflows",
             Self::StartRun => "Start Run",
-            Self::Work => "Work",
+            Self::Work => "Runs",
             Self::Workspaces => "Workspaces",
             Self::Health => "Health",
             Self::Knowledge => "Knowledge",
@@ -803,7 +803,17 @@ impl EditorTab {
         let short = run.id.short_id();
         Self {
             id: format!("session:{}", run.id),
-            title: format!("Session r/{short}"),
+            title: format!(
+                "{} · r/{short}",
+                run.target
+                    .as_ref()
+                    .and_then(|t| t.work_item.as_deref())
+                    .or(run.request.as_deref())
+                    .unwrap_or(&run.workflow)
+                    .chars()
+                    .take(38)
+                    .collect::<String>()
+            ),
             kind: TabKind::Session {
                 run_id: run.id.clone(),
             },
@@ -931,6 +941,7 @@ pub struct VoiceEntry {
     pub kind: VoiceEntryKind,
     pub text: String,
     pub expanded: bool,
+    pub source: Option<yunta_domain::id::SessionId>,
     cursor: Option<VoiceCursor>,
 }
 
@@ -943,6 +954,7 @@ impl VoiceEntry {
             kind: VoiceEntryKind::AgentProse,
             text: text.into(),
             expanded: false,
+            source: None,
             cursor: None,
         }
     }
@@ -955,6 +967,7 @@ impl VoiceEntry {
             kind: VoiceEntryKind::OperatorSteer,
             text: text.into(),
             expanded: false,
+            source: None,
             cursor: None,
         }
     }
@@ -981,6 +994,7 @@ impl VoiceEntry {
             },
             text,
             expanded: false,
+            source: None,
             cursor: None,
         }
     }
@@ -991,21 +1005,36 @@ impl VoiceEntry {
         let cursor = msg.cursor();
         let mut entry = match msg.kind.as_str() {
             "steer" | "human" => Self::steer(msg.seq, msg.text),
-            "tool" | "tool_call" | "tool_result" => {
-                let mut parts = msg.text.splitn(2, ' ');
-                let tool = parts.next().unwrap_or("Tool").to_string();
-                let rest = parts.next().unwrap_or("").to_string();
-                Self::tool(msg.seq, tool, rest.clone(), "ok", rest)
+            "tool" | "tool_call" | "tool_result" | "tool_error" | "tool_finished"
+            | "tool_started" => {
+                let (tool, rest) = msg.text.split_once(" (").unwrap_or((&msg.text, ""));
+                let marker = rest.split_once(')').map(|(phase, _)| phase);
+                let phase = match msg.kind.as_str() {
+                    "tool_error" => "failed",
+                    "tool_started" => "running",
+                    "tool_finished" => "finished",
+                    "tool_call" => "called",
+                    _ => match marker {
+                        Some("error") => "failed",
+                        Some("started") => "running",
+                        Some("finished") => "finished",
+                        _ => "unknown",
+                    },
+                };
+                let arg = rest.split_once("): ").map_or("", |(_, arg)| arg);
+                Self::tool(msg.seq, tool, arg, phase, msg.text.clone())
             }
             "system" | "status" => Self {
                 seq: msg.seq,
                 kind: VoiceEntryKind::SystemNotice,
                 text: msg.text,
                 expanded: false,
+                source: None,
                 cursor: None,
             },
             _ => Self::agent(msg.seq, msg.text),
         };
+        entry.source = Some(msg.session_id);
         entry.cursor = Some(cursor);
         entry
     }
@@ -1023,6 +1052,7 @@ pub struct SessionContinuity {
     pub cursor_line: usize,
     pub cursor_col: usize,
     pub steer_draft: String,
+    pub live_target: Option<(yunta_domain::id::SessionId, u32)>,
     pub note_drafts: BTreeMap<String, String>,
     pub question_answers: BTreeMap<String, String>,
     pub adjustments: BTreeMap<(DecisionId, OptionId), String>,
@@ -1456,6 +1486,8 @@ pub struct DesktopStore {
     pub workspace_admin: WorkspaceAdminState,
     pub work_inbox: WorkInboxState,
     pub runs: Vec<RunView>,
+    pub resume_review: Option<(RunId, u64, std::time::Instant)>,
+    pub receipt_details: Option<RunId>,
     pub workflows: Vec<WorkflowSummaryView>,
     pub open_decisions: BTreeMap<RunId, Vec<DecisionSummaryView>>,
     pub loaded_decisions: BTreeMap<DecisionId, DecisionView>,
@@ -1601,6 +1633,8 @@ impl DesktopStore {
             workspace_admin: WorkspaceAdminState::default(),
             work_inbox: WorkInboxState::default(),
             runs: Vec::new(),
+            resume_review: None,
+            receipt_details: None,
             workflows: Vec::new(),
             open_decisions: BTreeMap::new(),
             loaded_decisions: BTreeMap::new(),
@@ -2520,6 +2554,10 @@ impl DesktopStore {
         if !self.session_tabs.iter().any(|s| s == session_id) {
             self.session_tabs.push(session_id.to_string());
         }
+        if self.active_session_id != session_id {
+            self.resume_review = None;
+            self.receipt_details = None;
+        }
         self.active_session_id = session_id.to_string();
         self.context_menu_run = None;
         self.persist_geometry();
@@ -2910,6 +2948,41 @@ impl DesktopStore {
         self.invalidate_review_arm();
     }
 
+    /// An old draft stays bound to its visit even if a replacement agent starts.
+    #[must_use]
+    pub fn live_agent<'a>(
+        &self,
+        run: &'a RunView,
+    ) -> Option<&'a yunta_protocol::views::SessionView> {
+        let mut live = run
+            .sessions
+            .iter()
+            .filter(|a| a.active && !a.parked && run.status == RunStatus::Running);
+        let state = self.sessions.get(run.id.as_str());
+        if let Some((id, visit)) = state.and_then(|s| s.live_target.as_ref()) {
+            return live.find(|a| &a.id == id && a.visit == *visit);
+        }
+        let first = live.next()?;
+        live.next().is_none().then_some(first)
+    }
+
+    /// Selecting a different visit never transfers a draft to another agent.
+    pub fn select_agent(&mut self, id: &RunId, target: (yunta_domain::id::SessionId, u32)) {
+        let Some(state) = self.sessions.get_mut(id.as_str()) else {
+            return;
+        };
+        if !state.steer_draft.is_empty() && state.live_target.as_ref() != Some(&target) {
+            self.status_notice = Some(StatusNotice {
+                message: "Copy or clear your draft before changing agents.".into(),
+                is_error: true,
+            });
+            return;
+        }
+        state.live_target = Some(target);
+        self.right_dock_open = true;
+        self.focused_pane = FocusedPane::Agent;
+    }
+
     /// Updates the unsent steer composer draft for a specific `run_id`.
     pub fn set_steer_draft_for_run(&mut self, run_id: &RunId, text: String) {
         let run_key = run_id.as_str().to_string();
@@ -2921,28 +2994,55 @@ impl DesktopStore {
 
     /// Updates the unsent steer composer draft for the active session.
     pub fn set_steer_draft(&mut self, text: String) {
-        self.active_session_mut().steer_draft = text;
+        let target = self
+            .active_run()
+            .and_then(|run| self.live_agent(run))
+            .map(|a| (a.id.clone(), a.visit));
+        let state = self.active_session_mut();
+        if state.steer_draft.is_empty() && !text.is_empty() && target.is_some() {
+            state.live_target = target;
+        }
+        state.steer_draft = text;
     }
 
-    /// Rolls back an optimistic steer voice entry when `session.steer` fails and restores
-    /// the unsent draft text if the run still exists and the operator has not typed a replacement.
-    pub fn rollback_optimistic_steer(&mut self, run_id: &RunId, seq: u64, message: &str) {
-        if let Some(stream) = self.voice_streams.get_mut(run_id) {
-            if let Some(pos) = stream.iter().rposition(|entry| {
-                entry.seq == seq
-                    && matches!(entry.kind, VoiceEntryKind::OperatorSteer)
-                    && entry.text == message
-            }) {
-                stream.remove(pos);
-            }
-        }
+    /// Returns a rejected message to its own empty composer. When the operator has
+    /// moved on, the original turn remains readable without changing the new draft.
+    pub fn rollback_optimistic_steer(
+        &mut self,
+        run_id: &RunId,
+        target: &(yunta_domain::id::SessionId, u32),
+        seq: u64,
+        message: &str,
+    ) {
         if !self.runs.iter().any(|r| r.id == *run_id) {
             return;
         }
-        if let Some(sess) = self.sessions.get_mut(run_id.as_str()) {
-            if sess.steer_draft.trim().is_empty() {
-                sess.steer_draft = message.to_string();
-            }
+        let restore = self
+            .sessions
+            .get_mut(run_id.as_str())
+            .is_some_and(|session| {
+                if session.live_target.as_ref() != Some(target) || !session.steer_draft.is_empty() {
+                    return false;
+                }
+                session.steer_draft = message.to_string();
+                true
+            });
+        let Some(stream) = self.voice_streams.get_mut(run_id) else {
+            return;
+        };
+        let Some(pos) = stream.iter().rposition(|entry| {
+            entry.seq == seq
+                && entry.source.as_ref() == Some(&target.0)
+                && matches!(entry.kind, VoiceEntryKind::OperatorSteer)
+                && entry.text == message
+        }) else {
+            return;
+        };
+        if restore {
+            stream.remove(pos);
+        } else if let Some(entry) = stream.get_mut(pos) {
+            entry.kind = VoiceEntryKind::SystemNotice;
+            entry.text = format!("Send failed · {} · visit {}\n{message}", target.0, target.1);
         }
     }
 
@@ -3676,6 +3776,8 @@ impl DesktopStore {
         self.armed_migration_confirmation = None;
         self.active_daemon = daemon.clone();
         self.inbox = Default::default();
+        self.resume_review = None;
+        self.receipt_details = None;
         self.latency_ms = None;
         self.daemon_status = None;
         self.connected_role = None;
@@ -4686,7 +4788,7 @@ impl DesktopStore {
                 subtitle: format!("r/{short} - {}", run.workflow),
                 accessory: state_text.to_string(),
                 match_indices: Vec::new(),
-                preview_title: format!("Session r/{short}"),
+                preview_title: format!("Run r/{short}"),
                 preview_lines,
                 target: PaletteTarget::SwitchSession(run.id.as_str().to_string()),
             });
@@ -5123,6 +5225,27 @@ pub fn format_migration_risk(risk: MigrationRisk) -> &'static str {
 mod tests {
     use super::*;
 
+    #[test]
+    fn tool_activity_preserves_phase_and_never_assumes_success() {
+        for (kind, text, expected) in [
+            ("tool", "build (error): broken", "failed"),
+            ("tool", "build (started)", "running"),
+            ("tool", "build", "unknown"),
+            ("tool_error", "build (finished)", "failed"),
+            ("tool_finished", "build", "finished"),
+        ] {
+            let row = VoiceEntry::from_protocol(VoiceMessage {
+                run_id: RunId::example(),
+                session_id: yunta_domain::id::SessionId::example(),
+                seq: 1,
+                turn: Some(1),
+                kind: kind.into(),
+                text: text.into(),
+            });
+            assert!(matches!(row.kind,VoiceEntryKind::ToolCall{status,..} if status==expected));
+        }
+    }
+
     fn preview_store() -> DesktopStore {
         let opt = DaemonOption {
             id: "preview".to_string(),
@@ -5136,6 +5259,27 @@ mod tests {
             PersistedWorkspaceGeometry::default(),
             None,
         )
+    }
+
+    #[test]
+    fn failed_steer_stays_with_the_original_visit_after_an_agent_switch() {
+        let mut store = preview_store();
+        let run = store.runs[0].id.clone();
+        store.switch_session(run.as_str());
+        let sender = (yunta_domain::id::SessionId::example(), 1);
+        let other = (sender.0.clone(), 2);
+        store.select_agent(&run, sender.clone());
+        let mut sent = VoiceEntry::steer(1, "Check the cap");
+        sent.source = Some(sender.0.clone());
+        store.append_voice_entry(run.clone(), sent);
+        store.select_agent(&run, other.clone());
+        store.rollback_optimistic_steer(&run, &sender, 1, "Check the cap");
+        let active = store.active_session().unwrap();
+        assert_eq!(active.live_target, Some(other));
+        assert!(active.steer_draft.is_empty());
+        let notice = store.voice_streams[&run].last().expect("rejected message");
+        assert!(matches!(notice.kind, VoiceEntryKind::SystemNotice));
+        assert!(notice.text.contains("Check the cap"));
     }
 
     #[test]

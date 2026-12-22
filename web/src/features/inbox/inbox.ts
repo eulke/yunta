@@ -17,7 +17,9 @@ export function failureDetail(run: RunView, node: string) {
   return `${node} · ${label} · Attempt ${failure.visit}${exit}`;
 }
 
-export function recoveryEffect(option: string) {
+export function recoveryEffect(option: string, stopped = false) {
+  if (stopped && option === "retry")
+    return "Retry records your choice. The run stays stopped until you resume on this commit.";
   switch (option) {
     case "retry":
       return "Retry checks this run again with the same base. To include a new commit, stop and start a correction.";

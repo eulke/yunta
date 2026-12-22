@@ -1129,7 +1129,7 @@ pub async fn execute_effect(transport: &dyn TuiTransport, effect: Effect) -> New
                 | Effect::SyncRun { run_id }
                 | Effect::DeleteRun { run_id, .. }
                 | Effect::SteerSession { run_id, .. }
-                | Effect::InterruptSession { run_id },
+                | Effect::InterruptSession { run_id, .. },
                 _,
             ) => News::RunRefused {
                 run_id: run_id.clone(),

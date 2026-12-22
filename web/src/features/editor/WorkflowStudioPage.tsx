@@ -1,3 +1,4 @@
+import { focusStep } from "../runs/runView";
 import "./studio.css";
 import { useQueryClient } from "@tanstack/react-query";
 import { Link, useBlocker, useNavigate } from "@tanstack/react-router";
@@ -657,13 +658,32 @@ export function WorkflowStudioPage({
   const graph = checkResult?.graph;
   const links = connectionsFor(graph?.edges ?? [], selectedNode?.id ?? "");
   const opened = useRef(false);
+  const trace = traceVisible ? overlayRunQuery.data : undefined;
+  const traceStep = trace
+    ? focusStep(
+        trace,
+        trace.decisions.find((d) => d.open),
+      )
+    : undefined;
+  const tracePending = Boolean(
+    search.run && (runsQuery.isLoading || (traceVisible && overlayRunQuery.isLoading)),
+  );
   useEffect(() => {
     if (opened.current || !graph?.nodes.length) return;
+    if (selectedNodeId || pending) {
+      opened.current = true;
+      return;
+    }
+    if (tracePending) return;
     opened.current = true;
+    const match = graph.nodes.find((n) => n.id === traceStep);
     const node =
-      graph.nodes.find((n) => n.kind === "gate" && n.options.some((o) => o.to)) ?? graph.nodes[0];
+      match ??
+      graph.nodes.find((n) => n.kind === "gate" && n.options.some((o) => o.to)) ??
+      graph.nodes[0];
     if (node) setSelectedNodeId(node.id);
-  }, [graph]);
+    if (match) requestFocus(match.id, ...connectionsFor(graph.edges, match.id).neighbors);
+  }, [graph, traceStep, tracePending, pending, selectedNodeId, requestFocus]);
   const showTab = (tab: InspectorTab) => {
     if (mode === "canvas") setMode("split");
     setInspectorTab(tab);
@@ -1702,6 +1722,12 @@ export function WorkflowStudioPage({
             <Tabs.Content value="run" className="flex-1 min-h-0 overflow-auto">
               <div className="studio-trace space-y-3 p-4">
                 <h2>Run trace</h2>
+                {traceStep && graph && !graph.nodes.some((n) => n.id === traceStep) ? (
+                  <p role="status">
+                    The recorded step {traceStep} is missing from this definition. Check the run
+                    events before editing.
+                  </p>
+                ) : null}
                 {runsQuery.isError ? (
                   <ErrorBanner error={runsQuery.error} onRetry={() => void runsQuery.refetch()} />
                 ) : runsQuery.isLoading ? (

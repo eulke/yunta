@@ -1572,7 +1572,7 @@ impl MainWindow {
         }
         nav = nav
             .child(self.nav_button(section(FactorySection::Inbox), Icon::Inbox, "Inbox", cx))
-            .child(self.nav_button(Destination::AllRuns, Icon::Layers, "All runs", cx))
+            .child(self.nav_button(Destination::AllRuns, Icon::Layers, "Runs", cx))
             .child(self.nav_button(
                 section(FactorySection::Workflows),
                 Icon::Workflow,

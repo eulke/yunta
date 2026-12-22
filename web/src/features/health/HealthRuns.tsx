@@ -1,6 +1,6 @@
 import { Link } from "@tanstack/react-router";
 import { ChevronRight } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Button, ModalDialog } from "../../components/ui";
 import { decodeUlidTimestampMs, formatTokens, shortRunId } from "../../lib/format";
 import type { RunView } from "../../protocol/generated";
@@ -22,19 +22,36 @@ export interface Inspection {
   metric?: Metric;
 }
 
+export type InspectionPosition = {
+  page: number;
+  all: boolean;
+  pending: boolean;
+  costOrder: boolean;
+  id: string;
+};
 export function HealthRuns({
+  position,
+  remember,
   selection,
   denied,
   close,
 }: {
   selection: Inspection;
+  position?: InspectionPosition | undefined;
+  remember?: (position: InspectionPosition) => void;
   denied: Set<string>;
   close: () => void;
 }) {
-  const [page, setPage] = useState(0);
-  const [all, setAll] = useState(false);
-  const [pending, setPending] = useState(false);
-  const [costOrder, setCostOrder] = useState(false);
+  const [page, setPage] = useState(position?.page ?? 0);
+  const [all, setAll] = useState(position?.all ?? false);
+  const [pending, setPending] = useState(position?.pending ?? false);
+  const [costOrder, setCostOrder] = useState(position?.costOrder ?? false);
+  const origin = useRef<HTMLAnchorElement>(null);
+  useEffect(() => {
+    if (!position) return;
+    const frame = requestAnimationFrame(() => origin.current?.focus());
+    return () => cancelAnimationFrame(frame);
+  }, [position]);
   const { runs, metric } = selection;
   const matching = metric ? runs.filter((run) => contributes(metric, run)) : runs;
   const excluded = runs.length - matching.length;
@@ -111,7 +128,12 @@ export function HealthRuns({
             const visits = denied.has("quality_rework") ? null : extraVisits(run);
             return (
               <li key={run.id}>
-                <Link to="/runs/$runId" params={{ runId: run.id }}>
+                <Link
+                  ref={position?.id === run.id ? origin : undefined}
+                  to="/runs/$runId"
+                  params={{ runId: run.id }}
+                  onClick={() => remember?.({ page: index, all, pending, costOrder, id: run.id })}
+                >
                   <span>
                     <strong>
                       {shortRunId(run.id)} · {run.workflow}

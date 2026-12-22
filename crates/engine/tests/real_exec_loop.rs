@@ -3089,6 +3089,10 @@ nodes:
     script: "exit 2"
     on_failure:
       command: { retry: 1 }
+  publish:
+    kind: command
+    after: [flaky]
+    script: "exit 0"
 "#;
     engine
         .workflows()
@@ -3117,6 +3121,40 @@ nodes:
         .count();
     assert_eq!(starts, 2, "expected initial attempt + 1 automatic retry");
     let dec1 = run1.decisions.iter().find(|d| d.open).unwrap().id.clone();
+    let menu = engine.get_decision(&run1.id, &dec1).unwrap().menu;
+    let retry = menu
+        .iter()
+        .find(|opt| opt.option.as_str() == "retry")
+        .unwrap();
+    assert_eq!(
+        retry
+            .next_nodes
+            .iter()
+            .map(|n| n.as_str())
+            .collect::<Vec<_>>(),
+        ["flaky"]
+    );
+    assert!(menu
+        .iter()
+        .find(|opt| opt.option.as_str() == "stop")
+        .unwrap()
+        .next_nodes
+        .is_empty());
+    let no_agent = engine
+        .steer_session(
+            &SessionMessageParams {
+                run_id: run1.id.clone(),
+                session_id: None,
+                message: Some("Check this".into()),
+                delegated_actor: None,
+            },
+            false,
+            Actor::person("alice", Surface::Cli),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(no_agent.rule.as_deref(), Some("session_unavailable"));
+    assert_eq!(ev1.len(), engine.events_for_run(&run1.id).unwrap().len());
     let stopped = engine
         .resolve_decision(
             &DecisionResolveParams {

@@ -6,7 +6,7 @@ Find a guide or try a working example.
 2. [Connect my project](guides/configure.md#initialize-the-project) — Prepare a Git repository and check prerequisites.
 3. [Review a change](guides/web.md#review-changes-in-decision-desk) — Read the patch and compare its proof before signing.
 4. [Handle an interruption](guides/web.md#handle-a-failure-during-a-review) — Resolve a failure and return to your draft.
-5. [Fix a missing receipt.txt](tutorial.md#recover-from-a-failed-command) — Recover from a failed file check.
+5. [Recover from a failed file check](tutorial.md#recover-from-a-failed-command) — Retry after a command fails.
 6. [Verify a receipt](tutorial.md#verify-the-receipt) — Check the recorded outcome against the event log.
 
 ## Agents write code. Yunta runs the workflow.

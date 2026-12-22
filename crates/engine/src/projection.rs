@@ -2468,14 +2468,22 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                 .and_then(|go| go.max)
         });
         let intervention = matches!(kind, DecisionKind::Scope | DecisionKind::Contest);
-        let next_nodes = if intervention {
+        // A recovery option acts on the failed visit before any downstream dependency can run.
+        let recovery = kind == DecisionKind::Failure;
+        let next_nodes = if recovery {
+            if opt.id.as_str() == "retry" {
+                vec![node.clone()]
+            } else {
+                Vec::new()
+            }
+        } else if intervention {
             vec![node.clone()]
         } else if opt.to.is_none() {
             downstream_next_nodes.clone()
         } else {
             Vec::new()
         };
-        let settles_findings = if opt.to.is_none() {
+        let settles_findings = if !recovery && opt.to.is_none() {
             open_finding_counts.clone()
         } else {
             BTreeMap::new()
@@ -2502,7 +2510,7 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
             next_nodes,
             next_task_count: plan
                 .as_ref()
-                .filter(|_| !intervention)
+                .filter(|_| !intervention && !recovery)
                 .map(|p| p.tasks.len()),
             settles_findings,
             note_routing: routing,

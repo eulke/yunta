@@ -61,3 +61,12 @@
 .react-flow__edgelabel-renderer {
   z-index: 1005;
 }
+
+html {
+  scroll-padding-block: 4.5rem;
+}
+@media (max-width: 767px) {
+  html {
+    scroll-padding-block-end: calc(5rem + env(safe-area-inset-bottom));
+  }
+}

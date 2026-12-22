@@ -41,6 +41,7 @@ export function Interruption({ cases, live }: { cases: InboxCase[]; live: boolea
   const incidents = cases.filter((item) => !item.decision || item.decision.kind === "failure");
   const [open, setOpen] = useState<InboxCase | null>(null);
   const restore = useRef<ReturnType<typeof captureEditor>>(null);
+  const closing = useRef(false);
   const [notice, setNotice] = useState("");
   const announced = useRef(new Set<string>());
   const button = useRef<HTMLButtonElement>(null);
@@ -50,9 +51,37 @@ export function Interruption({ cases, live }: { cases: InboxCase[]; live: boolea
     for (const item of fresh) announced.current.add(item.key);
     setNotice(fresh.map(caseTitle).join(". "));
   }, [incidents, live]);
+  useEffect(() => {
+    if (open) return;
+    // Tab can cross several controls before reaching the bell.
+    const remember = (event: KeyboardEvent) => {
+      if (event.key !== "Tab") {
+        if (event.key.length === 1 || event.key === "Backspace") restore.current = null;
+        return;
+      }
+      if (restore.current) return;
+      const el = document.activeElement;
+      if (
+        el instanceof HTMLTextAreaElement ||
+        el instanceof HTMLInputElement ||
+        (el instanceof HTMLElement && el.isContentEditable)
+      )
+        restore.current = captureEditor();
+    };
+    const clear = () => {
+      restore.current = null;
+    };
+    document.addEventListener("pointerdown", clear, true);
+    document.addEventListener("keydown", remember, true);
+    return () => {
+      document.removeEventListener("pointerdown", clear, true);
+      document.removeEventListener("keydown", remember, true);
+    };
+  }, [open]);
   const show = () => {
     if (!incidents[0] || open) return;
     if (document.activeElement !== button.current) restore.current = captureEditor();
+    closing.current = false;
     setOpen(incidents[0]);
   };
   return (
@@ -85,11 +114,18 @@ export function Interruption({ cases, live }: { cases: InboxCase[]; live: boolea
             live={live}
             choose={setOpen}
             cases={incidents}
+            onCloseAutoFocus={(event) => {
+              if (!restore.current) return;
+              event.preventDefault();
+              if (closing.current) {
+                const previous = restore.current;
+                restore.current = null;
+                previous();
+              }
+            }}
             close={() => {
+              closing.current = true;
               setOpen(null);
-              const previous = restore.current;
-              restore.current = null;
-              if (previous) requestAnimationFrame(previous);
             }}
           />
         </Suspense>

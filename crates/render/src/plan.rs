@@ -1083,6 +1083,7 @@ pub fn review_brief(view: &DecisionView) -> ReviewBrief {
     if !failure && view.operation_inputs.is_empty() {
         if let Some(finding) = open.max_by_key(|f| f.severity) {
             attention.push(format!("Check first · {}", brief_line(&finding.summary)));
+            attention.push("Review the open findings and the candidate before approving.".into());
         }
     }
     let required = view
@@ -1113,7 +1114,11 @@ pub fn review_brief(view: &DecisionView) -> ReviewBrief {
         .filter(|e| view.open && e.offered)
         .enumerate()
         .map(|(index, entry)| {
-            let mut line = format_menu_entry(index + 1, entry, view, ChosenBy::Id);
+            let mut choice = entry.clone();
+            if total > 0 {
+                choice.recommended = false;
+            }
+            let mut line = format_menu_entry(index + 1, &choice, view, ChosenBy::Id);
             if failure {
                 match entry.option.as_str() {
                     "retry" => line.push_str(" · Retry on the same base"),

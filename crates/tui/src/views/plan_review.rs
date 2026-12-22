@@ -534,7 +534,12 @@ fn build_the_change_lines(
     let dec = &pr.decision;
 
     if dec.kind == yunta_domain::event::DecisionKind::Failure {
-        if let Some(run) = app.active_run.as_ref().filter(|run| run.id == dec.run) {
+        if let Some(run) = app
+            .active_run
+            .as_ref()
+            .filter(|run| run.id == dec.run)
+            .or_else(|| app.runs.iter().find(|run| run.id == dec.run))
+        {
             for failure in run
                 .failures
                 .iter()
@@ -548,6 +553,25 @@ fn build_the_change_lines(
                     theme.tone(Tone::Danger),
                 );
             }
+            let personal = run.project.as_deref().is_none_or(|p| p == "default")
+                && app.workflows.iter().any(|workflow| {
+                    workflow.name == run.workflow
+                        && matches!(workflow.place, yunta_protocol::views::WorkflowPlace::Person)
+                });
+            let scope = if personal {
+                "Personal"
+            } else {
+                run.project.as_deref().unwrap_or("Project")
+            };
+            push_wrapped(
+                &mut lines,
+                &format!(
+                    "Inspect {} in {scope} · .yunta/workflows/{}.yaml",
+                    dec.node, run.workflow
+                ),
+                width,
+                theme.body(),
+            );
             push_wrapped(
                 &mut lines,
                 &format!("Base {}", run.base_sha),
@@ -557,7 +581,7 @@ fn build_the_change_lines(
         }
         push_wrapped(
             &mut lines,
-            "Command output unavailable. Inspect the step before choosing.",
+            "Command output unavailable. Compare the step with the base before retrying.",
             width,
             theme.body(),
         );

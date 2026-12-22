@@ -105,7 +105,7 @@ test.describe("Guided Onboarding & Maintenance Migrations", () => {
       await expect(itemReview.getByText("frontend", { exact: true })).toBeVisible();
       await itemReview.getByRole("button", { name: "Cancel" }).click();
       await page.getByRole("tab", { name: "Runs", exact: true }).click();
-      await page.getByRole("button", { name: "Start run" }).click();
+      await page.getByRole("button", { name: "New run" }).click();
       const review = page.getByRole("dialog", { name: "Start a run" });
       await expect(review.getByText("frontend", { exact: true })).toBeVisible();
       await expect(review.getByText("shop", { exact: true })).toBeVisible();
@@ -117,8 +117,12 @@ test.describe("Guided Onboarding & Maintenance Migrations", () => {
       await expect(review.getByText(/Writable paths/)).toBeVisible();
       await review.getByRole("button", { name: "Start run" }).click();
       await expect(page).toHaveURL(/\/runs\/[0-9A-Z]+/, { timeout: 15_000 });
-      await expect(page.getByRole("main").getByText("frontend", { exact: true })).toBeVisible();
-      await expect(page.getByRole("main").getByText("shop", { exact: true })).toBeVisible();
+      await expect(
+        page.getByRole("main").getByText("frontend", { exact: true }).filter({ visible: true }),
+      ).toBeVisible();
+      await expect(
+        page.getByRole("main").getByText("shop", { exact: true }).filter({ visible: true }),
+      ).toBeVisible();
       expect(
         await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth),
       ).toBeLessThanOrEqual(1);
@@ -204,7 +208,7 @@ test.describe("Guided Onboarding & Maintenance Migrations", () => {
       expect(new URL(page.url()).searchParams.has("t")).toBe(false);
 
       await expect(page.getByRole("heading", { level: 1 })).toBeVisible({ timeout: 10_000 });
-      await page.getByRole("button", { name: "Run on my computer" }).click();
+      await page.getByRole("button", { name: "Show terminal commands" }).click();
       await expect(page.getByText("yunta practice --dry-run", { exact: true })).toBeVisible();
       await page.getByRole("button", { name: /My repository/ }).click();
       await page.getByRole("button", { name: "Choose a workflow" }).click();
@@ -245,7 +249,11 @@ test.describe("Guided Onboarding & Maintenance Migrations", () => {
       await submitBtn.click();
       await expect(page).toHaveURL(/\/runs\/[0-9A-Z]+/, { timeout: 15_000 });
       await expect(page.getByText("onboarding-flow").first()).toBeVisible({ timeout: 10_000 });
-      await expect(page.getByRole("link", { name: "Open waiting decision" })).toBeVisible({
+      await expect(
+        page.getByRole("link", {
+          name: /Review changes|Review failure|Review decision|View decision/,
+        }),
+      ).toBeVisible({
         timeout: 10_000,
       });
 

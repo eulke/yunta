@@ -28,9 +28,17 @@ Use the header to [create a workspace](workspace-and-knowledge.md), change its p
 
 ## Start a run
 
-Choose **New run** in the header or **Start run** in Runs. Pick a workflow and review its steps, the destination and the writable paths. **Check readiness** repeats the checks without starting a run.
+Choose **New run** in the header or in Runs. Pick a workflow and review its steps, the destination and the writable paths. **Check readiness** repeats the checks without starting a run.
 
-In **Runs**, choose **Running** for work in progress or **Finished** to find completed and closed runs. Filter by workflow, project or work item. Expand **Repository and permissions** to inspect the target.
+In **Runs**, choose **Running** for work in progress or **History** for completed and closed runs. Filter by workflow, step, run ID or work item. Open a run and choose **Runs** to return to the same filters and row. Expand **Repository and permissions** to inspect the target.
+
+## Follow a run
+
+A run with an active agent opens in **Live**. A pending review takes priority. **Steps** focuses the current visit, including the attempt and exit code for a failure. **Show map** reveals the alternatives. Open **Events** on a step for the recorded history. Use the arrow keys, Home and End to move between views.
+
+In **Live**, check the agent, step and visit before sending. Each conversation keeps its own draft while you switch recipients. You can write the next message while the first waits for a response. **Accepted by Yunta** confirms that Yunta accepts your request. Check the conversation for the agent’s reply. Scroll up to pause automatic following. **Interrupt turn** asks the agent to end its turn and keeps the run open.
+
+A finished run can have an unverified receipt. Choose **Receipt** to check the recorded evidence and download it. A mismatch can also indicate a difference in event formats. Keep the original and copy the diagnostic for the project owner. If the check is unavailable, reconnect and try again.
 
 The form holds the request and a text for each input you set to something other than its default. Leaving a field trims its text, and a text left empty or equal to the default holds nothing: the field shows the default again and the workflow applies it. Leaving a field whose text changed, or picking a choice, runs the readiness check again with what the form holds; typing alone does not.
 
@@ -71,11 +79,13 @@ If you leave the start dialog to fix a prerequisite, choose **Recheck and contin
 4. Review the inputs and start the correction. The original workspace, project and workflow stay fixed even when you open the run from another project. A correction gets a new work item. If the repository or workspace changes, start a separate run. When the correction finishes, choose **Verify receipt**. **Runs → Work items → History** links the correction to its source and shows delivery checks by commit.
 5. Choose **Back to my work** to return to the open review and its text selection.
 
+If the correction still points to the original commit, commit your fix and check readiness again. Choose **Repeat on the same commit** only when you intend to test the same base.
+
 [Practice with a missing file](../tutorial.md#recover-from-a-failed-command)
 
 ## Compare periods in Health
 
-Choose a project and period. Health compares runs that start in adjacent periods of equal length. Each boundary belongs to the later period. Dates label the ends of rolling 24-hour intervals in UTC. Project metrics cover all accessible workspaces. Opening a project in **Runs** keeps it filtered to the selected workspace.
+Choose a project and period. Open a contributing run and use the browser Back button to return to the report, workflow and selected row. Health compares runs that start in adjacent periods of equal length. Each boundary belongs to the later period. Dates label the ends of rolling 24-hour intervals in UTC. Project metrics cover all accessible workspaces. Opening a project in **Runs** keeps it filtered to the selected workspace.
 
 Choose a workflow and select a metric to chart it. In **Volume**, switch between daily and weekly counts for longer periods. Use the arrow keys on the chart or choose **Table**, then open a date to inspect the runs behind the value. **Previous period** toggles the comparison. **Needs intervention** narrows the list to waiting and stopped runs.
 
@@ -102,6 +112,8 @@ Each option's button carries the engine's label, such as **apply the new runner 
 To raise a stopped run's cap without a decision, choose **Grant cap…** on its row under **Runs**. Pick any cap, and for a cap a node holds pick a node of the run or leave **the whole run**; the token budget is the run's alone, so it asks for no node. Type the amount in the cap's notation, such as `10m` or `20,000`. The engine's refusal shows under the field, and after a grant the page shows the engine's answer beside the run's short id, such as `granted node sort 10m more of wall time`, until you open the dialog again or leave the page.
 
 ## Edit a workflow in Studio
+
+Open the workflow from a run to inspect its trace. Studio selects the step that needs attention when the current definition contains it. Subsequent updates leave your selection in place.
 
 In **Studio**, search by name or description and filter by source. Select a workflow to preview its map or YAML, then choose **Open in Studio**. **Workspace → Projects** opens the selected project's copy. Pack workflows and projects with read access open read-only. Within a workspace the save menu offers projects where you have run access. If access changes during editing, your unsaved work stays in the tab.
 

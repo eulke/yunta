@@ -25,17 +25,26 @@ export function CaseDialog({
   close,
   choose,
   cases,
+  onCloseAutoFocus,
 }: {
   item: InboxCase;
   live: boolean;
   close: () => void;
   choose: (next: InboxCase) => void;
   cases: InboxCase[];
+  onCloseAutoFocus?: ((event: Event) => void) | undefined;
 }) {
-  return <Incident key={item.key} {...{ item, live, close, choose, cases }} />;
+  return <Incident key={item.key} {...{ item, live, close, choose, cases, onCloseAutoFocus }} />;
 }
 
-function Incident({ item, live, close, choose, cases }: Parameters<typeof CaseDialog>[0]) {
+function Incident({
+  item,
+  live,
+  close,
+  choose,
+  cases,
+  onCloseAutoFocus,
+}: Parameters<typeof CaseDialog>[0]) {
   const [correction, setCorrection] = useState(false);
   const [replacement, setReplacement] = useState<RunView | null>(null);
   const [verify, setVerify] = useState(false);
@@ -100,6 +109,7 @@ function Incident({ item, live, close, choose, cases }: Parameters<typeof CaseDi
   );
   return (
     <ModalDialog
+      {...(onCloseAutoFocus ? { onCloseAutoFocus } : {})}
       open
       onOpenChange={(next) => {
         if (!next) close();
@@ -166,7 +176,7 @@ function Incident({ item, live, close, choose, cases }: Parameters<typeof CaseDi
             {stale ? <p role="alert">The decision changed. Review the current options.</p> : null}
             {pending && !stale ? (
               <div className="space-y-3">
-                <p role="status">{recoveryEffect(pending.option)}</p>
+                <p role="status">{recoveryEffect(pending.option, run.status === "stopped")}</p>
                 {!latestFailure ? (
                   <p role="alert">The diagnostic is unavailable. Check the run before deciding.</p>
                 ) : null}

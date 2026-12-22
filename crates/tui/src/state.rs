@@ -628,6 +628,8 @@ pub struct TuiApp {
     pub voice_tailing: bool,
     pub voice_unread_below: usize,
     pub steer_input: TextEditBuffer,
+    steer_visit: Option<(RunId, yunta_domain::id::SessionId, u32)>,
+    steer_drafts: BTreeMap<(RunId, yunta_domain::id::SessionId, u32), TextEditBuffer>,
     pub steering: bool,
 
     pub plan_review: Option<PlanReviewState>,
@@ -769,6 +771,8 @@ impl TuiApp {
             voice_tailing: true,
             voice_unread_below: 0,
             steer_input: TextEditBuffer::new(),
+            steer_visit: None,
+            steer_drafts: BTreeMap::new(),
             steering: false,
             plan_review: None,
             draft_reviews: BTreeMap::new(),
@@ -2473,11 +2477,10 @@ impl TuiApp {
                 UpdateOutcome::handled(Vec::new())
             }
             KeyCode::Char('m') if self.session_control(Method::SessionSteer) => {
-                self.steering = true;
-                UpdateOutcome::handled(Vec::new())
+                self.session_action(false)
             }
             KeyCode::Char('!') if self.session_control(Method::SessionInterrupt) => {
-                UpdateOutcome::handled(vec![Effect::InterruptSession { run_id: run.id }])
+                self.session_action(true)
             }
             KeyCode::Char('o') => {
                 let ids = self.available_runner_overrides();
@@ -2553,6 +2556,7 @@ impl TuiApp {
 
     fn set_active_run(&mut self, run: Option<RunView>) {
         if self.active_run.as_ref().map(|r| &r.id) != run.as_ref().map(|r| &r.id) {
+            self.steering = false;
             self.voice.clear();
             self.voice_scroll = 0;
             self.voice_tailing = true;
@@ -2579,6 +2583,11 @@ impl TuiApp {
                     rows.extend(crate::geometry::hard_wrap_tokens(&row, width));
                 }
                 row = format!("[#{} {}] ", msg.seq, msg.kind);
+                if let Some(run) = self.active_run.as_ref().filter(|r| r.sessions.len() > 1) {
+                    if let Some(agent) = run.sessions.iter().find(|a| a.id == msg.session_id) {
+                        row.push_str(&format!("{} / visit {}  ", agent.node, agent.visit));
+                    }
+                }
             }
             row.push_str(&msg.text);
             previous = Some(cursor);
@@ -2616,16 +2625,10 @@ impl TuiApp {
                 UpdateOutcome::handled(Vec::new())
             }
             KeyCode::Char('m') if self.session_control(Method::SessionSteer) => {
-                self.steering = true;
-                UpdateOutcome::handled(Vec::new())
+                self.session_action(false)
             }
             KeyCode::Char('!') if self.session_control(Method::SessionInterrupt) => {
-                if let Some(run) = &self.active_run {
-                    return UpdateOutcome::handled(vec![Effect::InterruptSession {
-                        run_id: run.id.clone(),
-                    }]);
-                }
-                UpdateOutcome::handled(Vec::new())
+                self.session_action(true)
             }
             KeyCode::Char('k') | KeyCode::Up => {
                 if self.voice_tailing {
@@ -2709,6 +2712,84 @@ impl TuiApp {
         }
     }
 
+    fn focus_incident(run: &RunView) -> usize {
+        let nodes = &run.route.nodes;
+        nodes
+            .iter()
+            .position(|n| {
+                n.parked_by.is_some() || run.decisions.iter().any(|d| d.open && d.node == n.path)
+            })
+            .or_else(|| {
+                nodes
+                    .iter()
+                    .position(|n| matches!(n.status.as_str(), "failed" | "running" | "waiting"))
+            })
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn live_target(&self) -> Option<&yunta_protocol::views::SessionView> {
+        let run = self.active_run.as_ref()?;
+        let mut live = run
+            .sessions
+            .iter()
+            .filter(|a| a.active && !a.parked && run.status == RunStatus::Running);
+        let first = live.next()?;
+        if live.next().is_none() {
+            return Some(first);
+        }
+        let node = run.route.nodes.get(self.selected_node)?;
+        let mut here = run
+            .sessions
+            .iter()
+            .filter(|a| a.active && !a.parked && a.node == node.path);
+        let agent = here.next()?;
+        here.next().is_none().then_some(agent)
+    }
+
+    fn session_action(&mut self, interrupt: bool) -> UpdateOutcome {
+        let Some((run_id, session_id, visit)) = self
+            .active_run
+            .as_ref()
+            .zip(self.live_target())
+            .map(|(r, a)| (r.id.clone(), a.id.clone(), a.visit))
+        else {
+            self.notice = Some("Select one active agent in the run map first.".into());
+            return UpdateOutcome::handled(vec![]);
+        };
+        if interrupt {
+            return UpdateOutcome::handled(vec![Effect::InterruptSession { run_id, session_id }]);
+        }
+        let key = (run_id, session_id, visit);
+        if self.steer_visit.as_ref() != Some(&key) {
+            if let Some(old) = self.steer_visit.take() {
+                if !self.steer_input.as_str().is_empty() {
+                    self.steer_drafts.insert(
+                        old,
+                        std::mem::replace(&mut self.steer_input, TextEditBuffer::new()),
+                    );
+                }
+            }
+            self.steer_input = self.steer_drafts.remove(&key).unwrap_or_default();
+            self.steer_visit = Some(key);
+        }
+        self.steering = true;
+        self.run_detail_tab = RunDetailTab::Voice;
+        UpdateOutcome::handled(vec![])
+    }
+
+    pub(crate) fn draft_agent(&self) -> Option<&yunta_protocol::views::SessionView> {
+        let (id, target, visit) = self.steer_visit.as_ref()?;
+        let run = self.active_run.as_ref()?;
+        run.sessions.iter().find(|a| {
+            &run.id == id
+                && run.status == RunStatus::Running
+                && a.active
+                && !a.parked
+                && &a.id == target
+                && a.visit == *visit
+        })
+    }
+
     fn handle_steer_input_key(&mut self, key: KeyEvent) -> UpdateOutcome {
         match key.code {
             KeyCode::Esc => {
@@ -2720,6 +2801,12 @@ impl TuiApp {
                     self.notice = Some("Check your access and connection before sending.".into());
                     return UpdateOutcome::handled(Vec::new());
                 }
+                let Some(session_id) = self.draft_agent().map(|a| a.id.clone()) else {
+                    self.notice = Some(
+                        "This visit ended. Draft kept. Press Esc to return to the map.".into(),
+                    );
+                    return UpdateOutcome::handled(vec![]);
+                };
                 self.steering = false;
                 let text = self.steer_input.as_str().trim().to_string();
                 self.steer_input.clear();
@@ -2728,6 +2815,7 @@ impl TuiApp {
                 }
                 if let Some(run) = &self.active_run {
                     return UpdateOutcome::handled(vec![Effect::SteerSession {
+                        session_id,
                         run_id: run.id.clone(),
                         text,
                     }]);
@@ -3868,7 +3956,7 @@ impl TuiApp {
                 if !self.is_editor_recovery_locked() {
                     self.screen = ScreenId::RunMap;
                 }
-                self.selected_node = 0;
+                self.selected_node = Self::focus_incident(&run);
                 if let Some(eff) = self.request_run_graph_if_idle(&run.workflow, &run.id) {
                     effects.push(eff);
                 }
@@ -3884,7 +3972,7 @@ impl TuiApp {
                     if !self.is_editor_recovery_locked() {
                         self.screen = ScreenId::RunMap;
                     }
-                    self.selected_node = 0;
+                    self.selected_node = Self::focus_incident(&run);
                     if let Some(eff) = self.request_run_graph_if_idle(&run.workflow, &run_id) {
                         effects.push(eff);
                     }
@@ -4381,7 +4469,10 @@ impl TuiApp {
                 self.say_about_run(&run_id, RunWords::said("Steering message queued."));
             }
             News::SessionInterrupted(run_id) => {
-                self.say_about_run(&run_id, RunWords::said("Interrupt sent to live session."));
+                self.say_about_run(
+                    &run_id,
+                    RunWords::said("Yunta accepted the interrupt. Check the agent status."),
+                );
             }
             News::DaemonStatus(status) => {
                 let was_in_maintenance = self.is_in_maintenance();
@@ -5226,7 +5317,7 @@ impl TuiApp {
         self.pending_open_run = Some(run.id.clone());
         self.screen = ScreenId::RunMap;
         self.run_detail_tab = RunDetailTab::Dag;
-        self.selected_node = 0;
+        self.selected_node = Self::focus_incident(run);
         let mut effects = vec![Effect::GetRun {
             run_id: run.id.clone(),
         }];
@@ -7750,6 +7841,40 @@ mod decision_receipt_tests {
 mod voice_tests {
     use super::*;
     use yunta_protocol::methods::DecisionResolveResult;
+
+    #[test]
+    fn steering_stays_on_the_selected_visit_and_rejects_a_replacement() {
+        let mut app = seeded_app();
+        let mut run = app.runs[0].clone();
+        run.status = RunStatus::Running;
+        run.sessions = (0..2)
+            .map(|i| yunta_protocol::views::SessionView {
+                id: yunta_domain::id::SessionId::from_parts(17, i as u128),
+                node: run.route.nodes[i].path.clone(),
+                visit: 1,
+                active: true,
+                parked: false,
+                accounting: None,
+                runner: "test".into(),
+                provider: "test".into(),
+                model: "test".into(),
+                backend: yunta_domain::launch::SandboxBackend::External,
+            })
+            .collect();
+        app.set_active_run(Some(run.clone()));
+        app.selected_node = 1;
+        app.session_action(false);
+        app.steer_input.insert_paste("Keep this");
+        assert_eq!(app.draft_agent().unwrap().id, run.sessions[1].id);
+        run.sessions[1].active = false;
+        app.set_active_run(Some(run.clone()));
+        assert!(app.draft_agent().is_none());
+        app.handle_steer_input_key(KeyEvent::plain(KeyCode::Enter));
+        assert_eq!(app.steer_input.as_str(), "Keep this");
+        app.session_action(false);
+        assert!(app.steer_input.as_str().is_empty());
+        assert_eq!(app.draft_agent().unwrap().id, run.sessions[0].id);
+    }
 
     #[test]
     fn live_shortcut_keeps_only_the_selected_runs_voice() {

@@ -1146,7 +1146,9 @@ impl Render for PlanReviewView {
                 &lines,
                 &theme,
                 &op_state,
-                self.store.read(cx).runs.iter().find(|r| r.id == run_id),
+                self.store.read(cx),
+                self.store.clone(),
+                self.connection.clone(),
             ),
             PlanPlace::Design => render_design_place(&dec, &theme),
             PlanPlace::Tasks => {
@@ -1430,8 +1432,13 @@ impl Render for PlanReviewView {
                     .find(|run| run.id == run_id && run.receipt.is_some()),
                 |root, run| {
                     root.child(
-                        super::inbox::receipt(run, self.store.read(cx), &self.connection)
-                            .px(theme.space(surco_tokens::Space::Md)),
+                        super::inbox::receipt(
+                            run,
+                            self.store.read(cx),
+                            &self.store,
+                            &self.connection,
+                        )
+                        .px(theme.space(surco_tokens::Space::Md)),
                     )
                 },
             )
@@ -2455,8 +2462,11 @@ fn render_summary_place(
     lines: &[PlaceLine],
     theme: &DesktopTheme,
     op_state: &OperationalState,
-    run: Option<&yunta_protocol::views::RunView>,
+    workspace: &DesktopStore,
+    store: Entity<DesktopStore>,
+    connection: Entity<DaemonConnection>,
 ) -> gpui::AnyElement {
+    let run = workspace.runs.iter().find(|r| r.id == dec.run);
     let mut col = div()
         .id("plan-summary-scroll")
         .flex_1()
@@ -2497,10 +2507,46 @@ fn render_summary_place(
         for attempt in history.rev() {
             details = details.child(crate::inbox::attempt_summary(attempt));
         }
-        details = details
-            .child("Command output unavailable. Inspect the step and commit before retrying.");
+        details = details.child("Command output is unavailable. Inspect the step before retrying.");
         if let Some(run) = run {
-            details = details.child(format!("Base commit · {}", run.base_sha));
+            let local = run.project.as_deref().is_none_or(|p| p == "default");
+            let personal = local
+                && workspace.workflows.iter().any(|workflow| {
+                    workflow.name == run.workflow
+                        && matches!(workflow.place, yunta_protocol::views::WorkflowPlace::Person)
+                });
+            let scope = if personal {
+                "Personal"
+            } else {
+                run.project.as_deref().unwrap_or("Project")
+            };
+            details = details
+                .child(format!("{scope} · .yunta/workflows/{}.yaml", run.workflow))
+                .child(format!("Step {} · Base commit {}", dec.node, run.base_sha));
+            if local {
+                let name = run.workflow.clone();
+                let id = run.id.clone();
+                let open = super::factory_views::small_btn(
+                    "inspect-workflow",
+                    "Open current workflow",
+                    true,
+                    theme,
+                    move |_, _, cx| {
+                        let load = store.update(cx, |s, cx| {
+                            s.switch_session(id.as_str());
+                            s.open_workflow_tab(name.clone());
+                            cx.notify();
+                            !s.workflow_editors.contains_key(&name)
+                        });
+                        if load {
+                            connection.update(cx, |c, cx| c.load_workflow_source(name.clone(), cx));
+                        }
+                    },
+                );
+                details = details
+                    .child(open)
+                    .child("The editor shows the current definition. Return via the Review tab.");
+            }
         }
         col = col.child(details);
     }

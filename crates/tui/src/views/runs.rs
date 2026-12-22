@@ -116,7 +116,12 @@ fn render_runs(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme: &TuiTheme
         .position(|row| Some(&row.run.id) == app.selected_run_id.as_ref())
         .unwrap_or(0);
     let scope = if app.show_all_runs { "All" } else { "Active" };
-    let summary = format!("{scope} {}/{}  a change scope", rows.len(), app.runs.len());
+    let toggle = if app.show_all_runs {
+        "Active only"
+    } else {
+        "Show all"
+    };
+    let summary = format!("{scope} {}/{}  a {toggle}", rows.len(), app.runs.len());
     render_queue(frame, area, app, theme, &summary, &rows, selected);
 }
 
@@ -387,23 +392,59 @@ Ask a project operator to start a run."
         key_line(&[("Space", "Actions"), ("Esc", "Cancel")], theme)
     } else {
         let switch = if inbox { ("1", "Runs") } else { ("i", "Inbox") };
-        key_line(
-            &[
-                ("j/k", "Move"),
-                ("Enter", "Open"),
-                if app.can(Method::RunStart) {
-                    ("s", "Start")
-                } else {
-                    ("r", "Refresh")
-                },
-                switch,
-                (":", "Jump"),
-                ("q", "Quit"),
-            ],
-            theme,
-        )
+        let mut keys = rows
+            .get(selected)
+            .map(|r| row_actions(r, app, inbox))
+            .unwrap_or_default();
+        keys.extend([
+            ("j/k", "Move"),
+            if app.can(Method::RunStart) {
+                ("s", "Start")
+            } else {
+                ("r", "Refresh")
+            },
+            switch,
+            (":", "Jump"),
+            ("q", "Quit"),
+        ]);
+        key_line(&keys, theme)
     };
     frame.render_widget(Paragraph::new(keys).style(theme.subtle()), footer);
+}
+
+fn row_actions(row: &Row<'_>, app: &TuiApp, inbox: bool) -> Vec<(&'static str, &'static str)> {
+    let run = row.run;
+    let mut actions = if inbox && row.decision.is_some() {
+        let action = if row.section == Section::ReadOnly {
+            "Inspect"
+        } else if row
+            .decision
+            .is_some_and(|d| d.kind == DecisionKind::Failure)
+        {
+            "Review failure"
+        } else {
+            "Review decision"
+        };
+        vec![("Enter", action), ("m", "Map")]
+    } else if inbox && row.section == Section::Receipt {
+        vec![("Enter", "Receipt"), ("v", "Verify")]
+    } else if inbox && row.has_session() {
+        vec![("Enter", "Session"), ("m", "Map")]
+    } else {
+        let mut actions = vec![("Enter", "Run map")];
+        if row.decision.is_some() {
+            actions.push(("d", "Review"));
+        } else if run.status == RunStatus::Stopped && app.can(Method::RunResume) {
+            actions.push(("u", "Resume"));
+        } else if run.status == RunStatus::Running && app.can(Method::RunStop) {
+            actions.push(("x", "Stop"));
+        }
+        actions
+    };
+    if !app.connection.connected || app.connection.resyncing || app.is_in_maintenance() {
+        actions.retain(|(k, _)| !matches!(*k, "x" | "u" | "v"));
+    }
+    actions
 }
 
 fn queue_lines(
@@ -711,36 +752,7 @@ fn render_inspector(
             );
         }
     }
-    let mut actions = if inbox && row.decision.is_some() {
-        let action = if row.section == Section::ReadOnly {
-            "Inspect"
-        } else if row
-            .decision
-            .is_some_and(|d| d.kind == DecisionKind::Failure)
-        {
-            "Review failure"
-        } else {
-            "Review decision"
-        };
-        vec![("Enter", action), ("m", "Map")]
-    } else if inbox && row.section == Section::Receipt {
-        vec![("Enter", "Receipt"), ("v", "Verify")]
-    } else if inbox && row.has_session() {
-        vec![("Enter", "Session"), ("m", "Map")]
-    } else {
-        let mut actions = vec![("Enter", "Run map")];
-        if row.decision.is_some() {
-            actions.push(("d", "Review"));
-        } else if run.status == RunStatus::Stopped && app.can(Method::RunResume) {
-            actions.push(("u", "Resume"));
-        } else if run.status == RunStatus::Running && app.can(Method::RunStop) {
-            actions.push(("x", "Stop"));
-        }
-        actions
-    };
-    if !app.connection.connected || app.connection.resyncing || app.is_in_maintenance() {
-        actions.retain(|(k, _)| !matches!(*k, "x" | "u" | "v"));
-    }
+    let actions = row_actions(&row, app, inbox);
     let h = usize::from(area.height).saturating_sub(1);
     lines.truncate(h);
     if lines.len() < h {

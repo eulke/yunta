@@ -187,7 +187,9 @@ export function OverviewPlace({
       )}
 
       <section className="space-y-2">
-        <h2 className="text-title2 text-ink-primary">The change</h2>
+        <h2 className="text-title2 text-ink-primary">
+          {decision.kind === "failure" ? "Recovery question" : "The change"}
+        </h2>
         <p className="text-body text-ink-body whitespace-pre-wrap">
           {plan?.description || plan?.summary || decision.question}
         </p>

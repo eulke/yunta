@@ -35,7 +35,7 @@ In your own repository, preview setup with `yunta init --dry-run`. Choose a work
 
 Use `yunta practice --failure` for an example that checks for a missing file. Inspect the failed attempt and exit status with `yunta status <run-id> --no-tui`, then read the options with `yunta decide <run-id> --no-tui`. Retry uses the same commit. Stop keeps the history. Use `yunta events <run-id>` for the timeline.
 
-For a committed fix, start from the stopped run's project. Use `yunta run <workflow> --corrects <stopped-run-id> --preflight` and check the new base and workspace. Remove `--preflight` to launch a separate run.
+The failure menu shows the correction preflight to operators who can start a run. For a committed fix, start from the stopped run's project. Use `yunta run <workflow> --corrects <stopped-run-id> --preflight` and check the new base and workspace. Remove `--preflight` to launch a separate run.
 
 ## Use a script
 

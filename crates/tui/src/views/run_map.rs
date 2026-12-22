@@ -204,16 +204,29 @@ fn render_run_header(
         ])
         .split(area);
 
-    let title_str = format!(
-        "Run {} {} {} {} {} {} rev {}",
-        run.id.as_str(),
-        theme.sep(),
-        run.workflow,
-        theme.sep(),
-        run_status_label(run.status),
-        theme.sep(),
-        run.revision
-    );
+    let title_str = if w < 85 {
+        format!(
+            "{}  {}  {}  {}",
+            run_status_label(run.status),
+            run.route
+                .nodes
+                .get(app.selected_node)
+                .map_or("Run", |n| n.path.as_str()),
+            run.id.short_id(),
+            run.workflow
+        )
+    } else {
+        format!(
+            "Run {} {} {} {} {} {} rev {}",
+            run.id.as_str(),
+            theme.sep(),
+            run.workflow,
+            theme.sep(),
+            run_status_label(run.status),
+            theme.sep(),
+            run.revision
+        )
+    };
     let tab_span = |key: &str, label: &str, active: bool| {
         let s = format!("[{key}] {label}  ");
         if active {
@@ -351,7 +364,18 @@ fn render_dag_tab(
         )));
     }
     if let Some(failure) = run.failures.last() {
-        let detail = format!("Last failure  {}", crate::inbox::failure_summary(failure));
+        let detail = if dag_inner_w < 65 {
+            format!(
+                "Failed{}  {}  attempt {}",
+                failure
+                    .exit_code
+                    .map_or_else(String::new, |c| format!("  Exit {c}")),
+                failure.node,
+                failure.visit
+            )
+        } else {
+            format!("Last failure  {}", crate::inbox::failure_summary(failure))
+        };
         dag_lines.push(Line::from(Span::styled(
             truncate_to_width(&detail, dag_inner_w, theme.ellipsis()),
             theme.tone(Tone::Warning),
@@ -420,11 +444,22 @@ fn render_dag_tab(
             selected_node_line = Some(node_lines.len());
         }
         let cursor = if selected { theme.cursor_glyph() } else { " " };
+        let state = if n.status != "failed"
+            && (n.parked_by.is_some() || run.decisions.iter().any(|d| d.open && d.node == n.path))
+        {
+            "review"
+        } else {
+            n.status.as_str()
+        };
         let row = format!(
             "{cursor} {} {}  {} (v{})",
             theme.node_glyph(&n.status),
-            n.path.as_str(),
-            n.status,
+            truncate_to_width(
+                n.path.as_str(),
+                node_inner_w.saturating_sub(state.len() + 13),
+                theme.ellipsis()
+            ),
+            state,
             n.visits
         );
         let style = if selected {
@@ -531,7 +566,10 @@ fn render_voice_pane(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, theme:
         let (before, after) = app.steer_input.split_at_cursor();
         let prompt = format!("Steer > {before}|{after}");
         let s_block = Block::default()
-            .title(" Steer Live Session ")
+            .title(app.draft_agent().map_or_else(
+                || " Visit ended  draft kept ".to_string(),
+                |a| format!(" To {}  visit {} ", a.node, a.visit),
+            ))
             .borders(Borders::ALL)
             .border_set(theme.border_set())
             .border_style(theme.border(true))

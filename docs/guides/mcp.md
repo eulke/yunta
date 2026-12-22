@@ -48,6 +48,8 @@ Ask the assistant for the status of that run, or open it in the [web app](web.md
 
 ## Review a failure with your assistant
 
+The assistant needs both `decision_get` and `run_get`. Ask it to match the step and show the base commit, recorded attempts and any missing diagnostics before offering a choice.
+
 For local practice, run `yunta practice --failure` from a terminal and approve the proposed setup. Start the assistant from the example directory and give it the run ID.
 
 > Read this run using `run_get`. Show me the failed step, how many times it ran and its last exit status. Use `decision_get` to inspect the open decision. Preview retry and wait for my answer.
