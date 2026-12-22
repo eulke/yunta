@@ -280,10 +280,11 @@ pub(crate) const JOBS: &[Job] = &[
     Job {
         id: "test-macos",
         os: Os::MacOs,
-        // The steps take 13 to 23 minutes on a hosted runner, and a slow runner passes 25 with
-        // every test green and the release build of the last step unfinished. The limit stops a
-        // hung job, not a healthy one on a slow runner.
-        timeout_minutes: 40,
+        // The steps take 13 to 23 minutes on a hosted runner and 35 on a day of slow runners, 16
+        // of them in the release build of the last step. A test that hangs ends by itself after
+        // five minutes, so the limit stops a hung build or runner, not a healthy job on a slow
+        // runner.
+        timeout_minutes: 60,
         extra_targets: "",
         steps: &[
             Step::Shell {
