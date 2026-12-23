@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::environment::{validate_environment_spec, EnvValidationError, EnvironmentSpec};
-use crate::id::Digest;
+use crate::id::{Digest, RunId, SessionId};
 
 /// Maximum compressed portable checkpoint artifact size (`32 MiB`).
 pub const MAX_CHECKPOINT_BYTES: u64 = 32 * 1024 * 1024;
@@ -177,6 +177,26 @@ pub struct WorkerLeaseRecord {
     pub run_id: String,
     pub worker_id: String,
     pub lease_epoch: u64,
+}
+
+/// The voice stream and control channel refer to the same fenced worker attempt.
+#[must_use]
+pub fn worker_session_id(run_id: &RunId, lease_epoch: u64) -> SessionId {
+    let digest =
+        Digest::of_bytes(format!("worker-session:{}:{lease_epoch}", run_id.as_str()).as_bytes());
+    let hex = digest
+        .as_str()
+        .strip_prefix("sha256:")
+        .unwrap_or(digest.as_str());
+    let ts_ms = hex
+        .get(..12)
+        .and_then(|s| u64::from_str_radix(s, 16).ok())
+        .unwrap_or(1_700_000_000_000);
+    let entropy = hex
+        .get(12..32)
+        .and_then(|s| u128::from_str_radix(s, 16).ok())
+        .unwrap_or(u128::from(lease_epoch));
+    SessionId::from_parts(ts_ms, entropy)
 }
 
 /// Worker slots and claims belong to the durable run starter. Queue labels never grant access.

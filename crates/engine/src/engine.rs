@@ -54,7 +54,7 @@ use yunta_protocol::methods::{
     KnowledgeSyncResult, LearningDismissParams, LearningProposalsResult, LearningSignalsParams,
     LearningSignalsResult, LearningTriggerParams, LearningTriggerResult, MetricsExportResult,
     MetricsFlakyResult, PreflightMode, RunDeleteParams, RunDeleteResult, RunGrantParams,
-    RunGrantResult, RunPruneParams, RunPruneResult, RunRequest, RunResumeParams,
+    RunGrantResult, RunPruneParams, RunPruneResult, RunRequest, RunResumeParams, RunStartParams,
     SessionMessageParams, WorkspacePreviewParams,
 };
 use yunta_protocol::views::{
@@ -1632,6 +1632,14 @@ fn turn_for<K: Ord + Clone>(turns: &KeyedTurns<K>, key: &K) -> Arc<tokio::sync::
 
 type ActiveLeaseMap = Arc<Mutex<BTreeMap<(RunId, LeaseId), (TreeLease, bool)>>>;
 
+enum RunOrigin {
+    Requested {
+        reserved: Option<RunId>,
+        corrects: Option<RunId>,
+    },
+    MergeRepair(String),
+}
+
 struct PendingWorkerSignals {
     worker_id: String,
     epoch: u64,
@@ -1695,6 +1703,7 @@ pub struct Engine {
     builtin_gateway_info_hook: Arc<Mutex<Option<BuiltinGatewayInfoHook>>>,
     cached_resolved_secrets: Arc<Mutex<VecDeque<String>>>,
     extra_redaction_secrets: Arc<Mutex<Option<ExtraSecretsHook>>>,
+    pub(crate) quota_notices: Arc<crate::execution::QuotaNotices>,
     run_prs: Arc<Mutex<BTreeMap<RunId, u64>>>,
     run_pushed_shas: Arc<Mutex<BTreeMap<(RunId, String), String>>>,
     worker_control_signals: Arc<Mutex<BTreeMap<RunId, PendingWorkerSignals>>>,
@@ -1702,6 +1711,11 @@ pub struct Engine {
     external_sandbox: bool,
     remote_mode: Arc<std::sync::atomic::AtomicBool>,
     shutting_down: Arc<std::sync::atomic::AtomicBool>,
+}
+
+enum SteeringTarget {
+    Local(SessionId, LiveSessionHandle),
+    Worker(SessionId, yunta_domain::cluster::WorkerLeaseRecord),
 }
 
 pub(crate) struct RecordedCall {
@@ -1894,6 +1908,7 @@ impl Engine {
             builtin_gateway_info_hook: Arc::new(Mutex::new(None)),
             cached_resolved_secrets: Arc::new(Mutex::new(VecDeque::new())),
             extra_redaction_secrets: Arc::new(Mutex::new(None)),
+            quota_notices: Arc::default(),
             run_prs: Arc::new(Mutex::new(BTreeMap::new())),
             run_pushed_shas: Arc::new(Mutex::new(BTreeMap::new())),
             worker_control_signals: Arc::new(Mutex::new(BTreeMap::new())),
@@ -2001,6 +2016,7 @@ impl Engine {
             builtin_gateway_info_hook: Arc::clone(&self.builtin_gateway_info_hook),
             cached_resolved_secrets: Arc::new(Mutex::new(VecDeque::new())),
             extra_redaction_secrets: Arc::clone(&self.extra_redaction_secrets),
+            quota_notices: Arc::clone(&self.quota_notices),
             run_prs: Arc::clone(&self.run_prs),
             run_pushed_shas: Arc::clone(&self.run_pushed_shas),
             worker_control_signals: Arc::clone(&self.worker_control_signals),
@@ -3380,6 +3396,23 @@ impl Engine {
         project_filter: Option<&str>,
         since_ms: Option<i64>,
     ) -> Result<MetricsSummaryView, ProtocolError> {
+        self.metrics_summary_for_project_window(policy, project_filter, since_ms, None)
+    }
+
+    /// Includes the start of the period and excludes its end.
+    pub fn metrics_summary_for_project_window(
+        &self,
+        policy: Option<&OrgPolicy>,
+        project_filter: Option<&str>,
+        since_ms: Option<i64>,
+        until_ms: Option<i64>,
+    ) -> Result<MetricsSummaryView, ProtocolError> {
+        if matches!((since_ms,until_ms), (Some(start),Some(end)) if end <= start) {
+            return Err(ProtocolError::invalid(
+                "metrics_window",
+                "Choose a period that ends after it starts.",
+            ));
+        }
         if policy.is_some_and(|p| !p.metrics_allowed) {
             return Err(ProtocolError::refused(
                 "feature_disabled",
@@ -3407,7 +3440,7 @@ impl Engine {
             since_ms
         };
         let raw = store
-            .compute_metrics_summary_for_project_since(project_filter, effective_since)
+            .compute_metrics_summary_for_project_window(project_filter, effective_since, until_ms)
             .map_err(store_err)?;
         let denied = policy
             .map(|p| p.metrics_groups_deny.as_slice())
@@ -5406,6 +5439,32 @@ impl Engine {
         })
     }
 
+    /// Previews one layer over the layers it inherits from. A broken parent leaves
+    /// the editable draft available without claiming an effective value.
+    pub fn preview_config(
+        &self,
+        scope: ConfigScope,
+        source: &str,
+        edits: &[yunta_domain::settings::ConfigEdit],
+        allow_person: bool,
+    ) -> Result<yunta_domain::settings::ConfigForm, String> {
+        let include_person =
+            allow_person && !self.is_remote_mode() && scope == ConfigScope::Project;
+        let parents = read_trusted_host_layers(
+            &self.data_dir,
+            include_person.then_some(self.person_root.as_path()),
+        );
+        let policy = self.active_policy();
+        yunta_domain::settings::layered_form(source, scope, edits, parents.ok(), |resolved| {
+            if let Some(policy) = &policy {
+                apply_policy_to_config(resolved, policy);
+                let ceiling = policy.adoption_max_level;
+                resolved.run.adoption_level =
+                    Some(resolved.run.adoption_level.unwrap_or(ceiling).min(ceiling));
+            }
+        })
+    }
+
     /// Returns the loaded project config clamped by any active organization policy ceilings.
     pub fn load_config(&self) -> Config {
         (*self.load_config_arc()).clone()
@@ -6545,6 +6604,7 @@ impl Engine {
             }
         }
 
+        let mut execution = yunta_protocol::views::ExecutionPlan::default();
         let mut launches: Vec<(
             yunta_domain::id::ProviderId,
             yunta_domain::config::LoadsPolicy,
@@ -6683,7 +6743,8 @@ impl Engine {
                 // applying hierarchical runner overrides where present and deduplicating identical
                 // `(target, depth)` states when no path-specific override targets the subtree.
                 // The root is walked without the nodes `left_out` names, which call nothing.
-                let reachable = |left_out: &BTreeSet<NodeId>| -> Vec<Workflow> {
+                let reachable = |left_out: &BTreeSet<NodeId>| {
+                    let mut calls = Vec::new();
                     let mut reachable_wfs: Vec<Workflow> = Vec::new();
                     let mut root = wf.clone();
                     root.nodes.retain(|id, _| !left_out.contains(id));
@@ -6698,9 +6759,10 @@ impl Engine {
                     };
                     let mut q: VecDeque<(Option<NodePath>, Workflow, Vec<String>, u32)> =
                         VecDeque::from([(None, root, vec![req.workflow.clone()], 0)]);
-                    let mut seen_states: BTreeSet<(Option<NodePath>, String, u32)> =
-                        BTreeSet::from([(None, req.workflow.clone(), 0)]);
+                    let mut seen_states =
+                        BTreeMap::from([((None, req.workflow.clone(), 0), 0usize)]);
                     while let Some((cur_prefix, cur, stack, cur_depth)) = q.pop_front() {
+                        let mut children = Vec::new();
                         for (nid, node) in &cur.nodes {
                             if let NodeKind::Call(c) = &node.kind {
                                 let target = c.workflow.as_str().to_string();
@@ -6720,49 +6782,57 @@ impl Engine {
                                 } else {
                                     (None, target.clone(), next_depth)
                                 };
-                                if seen_states.insert(state_key) {
-                                    if let Ok((_, mut sub_wf)) =
-                                        self.workflows.get_scoped(&target, None, allow_person)
-                                    {
-                                        let mut dummy_gates = BTreeMap::new();
-                                        // best-effort: apply valid hierarchical overrides so preflight checks effective runners.
-                                        let _ = apply_call_overrides_raw(
-                                            &mut sub_wf,
-                                            &mut dummy_gates,
-                                            &child_path,
-                                            req.ask_always,
-                                            &req.runners,
-                                            &cfg.run,
-                                        );
-                                        let mut next_stack = stack.clone();
-                                        next_stack.push(target);
-                                        q.push_back((
-                                            Some(child_path),
-                                            sub_wf,
-                                            next_stack,
-                                            next_depth,
-                                        ));
-                                    }
+                                if let Some(&index) = seen_states.get(&state_key) {
+                                    children.push((nid.clone(), index));
+                                } else if let Ok((_, mut sub_wf)) =
+                                    self.workflows.get_scoped(&target, None, allow_person)
+                                {
+                                    let index = seen_states.len();
+                                    seen_states.insert(state_key, index);
+                                    children.push((nid.clone(), index));
+                                    let mut dummy_gates = BTreeMap::new();
+                                    // best-effort: apply valid hierarchical overrides so preflight checks effective runners.
+                                    let _ = apply_call_overrides_raw(
+                                        &mut sub_wf,
+                                        &mut dummy_gates,
+                                        &child_path,
+                                        req.ask_always,
+                                        &req.runners,
+                                        &cfg.run,
+                                    );
+                                    let mut next_stack = stack.clone();
+                                    next_stack.push(target);
+                                    q.push_back((Some(child_path), sub_wf, next_stack, next_depth));
                                 }
                             }
                         }
+                        calls.push(children);
                         reachable_wfs.push(cur);
                     }
-                    reachable_wfs
+                    (reachable_wfs, calls)
                 };
-                let reachable_wfs = reachable(&BTreeSet::new());
+                let reachable_graph = reachable(&BTreeSet::new());
+                let reachable_wfs = &reachable_graph.0;
                 target = Some(self.run_target(
                     &cfg,
                     spend_project,
                     req.workspace.as_deref(),
                     req.work_item.as_deref(),
-                    &reachable_wfs,
+                    reachable_wfs,
                     level,
                 ));
                 // What the request can launch: a node its inputs rule out starts no session and
                 // no command, so the launch report asks nothing of this machine for it.
-                let launchable_wfs = (!ruled_out.is_empty()).then(|| reachable(&ruled_out));
-                let launchable_wfs = launchable_wfs.as_deref().unwrap_or(&reachable_wfs);
+                let filtered = (!ruled_out.is_empty()).then(|| reachable(&ruled_out));
+                let (launchable_wfs, calls) = filtered.as_ref().unwrap_or(&reachable_graph);
+                execution = crate::execution::plan(
+                    self,
+                    launchable_wfs,
+                    calls,
+                    &cfg,
+                    active_policy.as_ref(),
+                    is_remote,
+                );
                 let workflow_uses_providers = reachable_wfs.iter().any(|w| {
                     w.nodes
                         .values()
@@ -6880,7 +6950,7 @@ impl Engine {
                 // sub-workflows so preflight matches what `check_workflow` and execution require.
                 let mut missing_runners: BTreeSet<String> = BTreeSet::new();
                 let mut missing_commands: BTreeSet<String> = BTreeSet::new();
-                for cur_wf in &reachable_wfs {
+                for cur_wf in reachable_wfs {
                     for node in cur_wf.nodes.values() {
                         match &node.kind {
                             NodeKind::Agent(a) => {
@@ -7138,6 +7208,7 @@ impl Engine {
         }
 
         let report = PreflightReport {
+            execution,
             mode,
             target,
             workflow: req.workflow.clone(),
@@ -7198,8 +7269,10 @@ impl Engine {
             project_key,
             actor,
             allow_person,
-            None,
-            Some(reserved_run_id),
+            RunOrigin::Requested {
+                reserved: Some(reserved_run_id),
+                corrects: None,
+            },
         )
         .await
     }
@@ -7228,31 +7301,42 @@ impl Engine {
         reserved: Option<RunId>,
     ) -> Result<RunView, ProtocolError> {
         refuse_reserved_names(req)?;
-        self.start_run_internal(req, project_key, actor, allow_person, None, reserved)
-            .await
+        self.start_run_internal(
+            req,
+            project_key,
+            actor,
+            allow_person,
+            RunOrigin::Requested {
+                reserved,
+                corrects: None,
+            },
+        )
+        .await
     }
 
-    /// Admits the run `req` asks for as [`Self::start_run_for_project_scoped`] does, and drives
+    /// Admits the run `params` asks for as [`Self::start_run_for_project_scoped`] does, and drives
     /// nothing: a start a caller requests, which `launch_report` refuses when it fails. The
     /// report is asked only once no run holds the request's idempotency key or reserved run id,
     /// so a retried start gets its run back whatever the report would say now.
     pub async fn admit_run_for_project_scoped(
         &self,
-        req: &RunRequest,
+        params: &RunStartParams,
         project_key: Option<&str>,
         actor: Actor,
         allow_person: bool,
         reserved: Option<RunId>,
         launch_report: impl Future<Output = Result<(), ProtocolError>>,
     ) -> Result<Admission, ProtocolError> {
-        refuse_reserved_names(req)?;
+        refuse_reserved_names(&params.run)?;
         self.admit_run(
-            req,
+            &params.run,
             project_key,
             actor,
             allow_person,
-            None,
-            reserved,
+            RunOrigin::Requested {
+                reserved,
+                corrects: params.corrects.clone(),
+            },
             launch_report,
         )
         .await
@@ -7356,8 +7440,7 @@ impl Engine {
         project_key: Option<&str>,
         actor: Actor,
         allow_person: bool,
-        merge_repair_item_id: Option<String>,
-        reserved_run_id: Option<RunId>,
+        origin: RunOrigin,
     ) -> Result<RunView, ProtocolError> {
         let admission = self
             .admit_run(
@@ -7365,8 +7448,7 @@ impl Engine {
                 project_key,
                 actor.clone(),
                 allow_person,
-                merge_repair_item_id,
-                reserved_run_id,
+                origin,
                 std::future::ready(Ok(())),
             )
             .await?;
@@ -7393,17 +7475,19 @@ impl Engine {
     /// (schedules, work-item ingestion, merge-queue repair), which no report refuses: what these
     /// checks let through, such as a provider that cannot launch, the run's first session says
     /// in a decision.
-    #[allow(clippy::too_many_arguments)]
     async fn admit_run(
         &self,
         req: &RunRequest,
         project_key: Option<&str>,
         actor: Actor,
         allow_person: bool,
-        merge_repair_item_id: Option<String>,
-        reserved_run_id: Option<RunId>,
+        origin: RunOrigin,
         launch_report: impl Future<Output = Result<(), ProtocolError>>,
     ) -> Result<Admission, ProtocolError> {
+        let (merge_repair_item_id, reserved_run_id, corrects) = match origin {
+            RunOrigin::Requested { reserved, corrects } => (None, reserved, corrects),
+            RunOrigin::MergeRepair(item) => (Some(item), None, None),
+        };
         let spend_project = project_key
             .or(req.project.as_deref())
             .map(str::trim)
@@ -7446,10 +7530,38 @@ impl Engine {
                 .and_then(|map| map.get(key).cloned())
         });
         if let Some(existing) = keyed {
-            return self
-                .get_run(&existing)
-                .map(|run| Admission::AlreadyStarted(Box::new(run)));
+            let existing = self.get_run(&existing)?;
+            if existing.corrects != corrects {
+                return Err(ProtocolError::invalid(
+                    "correction_source",
+                    "This request key belongs to a different run. Use a fresh key.",
+                ));
+            }
+            return Ok(Admission::AlreadyStarted(Box::new(existing)));
         }
+        let correction_target = if let Some(original) = &corrects {
+            let previous = self.get_run(original)?;
+            if previous.project.as_deref() != Some(spend_project) {
+                return Err(ProtocolError::not_found("run", original.as_str()));
+            }
+            if previous.status != RunStatus::Stopped || previous.workflow != req.workflow {
+                return Err(ProtocolError::invalid(
+                    "correction_source",
+                    "Choose a stopped run of this workflow.",
+                ));
+            }
+            if let Some(workspace) = previous.target.as_ref().and_then(|t| t.workspace.as_ref()) {
+                if req.workspace.as_ref() != Some(workspace) {
+                    return Err(ProtocolError::invalid(
+                        "correction_source",
+                        "Select the workspace of the stopped run.",
+                    ));
+                }
+            }
+            previous.target
+        } else {
+            None
+        };
         launch_report.await?;
 
         let StartConfig {
@@ -7517,6 +7629,13 @@ impl Engine {
             &reachable,
             level,
         );
+        if correction_target.is_some_and(|previous| previous.repository_id != target.repository_id)
+        {
+            return Err(ProtocolError::invalid(
+                "correction_source",
+                "This project now points to a different repository. Start a separate run.",
+            ));
+        }
         let mut checked = self.workflow_as_started(
             wf,
             &mut effective_gates,
@@ -7625,13 +7744,12 @@ impl Engine {
                     "organization policy changed concurrently before run creation; retry",
                 ))
             } else {
+                let mut batch = vec![(created.actor.clone(), created.body)];
+                if let Some(original) = corrects {
+                    batch.push((created.actor, EventBody::RunCorrectionLinked { original }));
+                }
                 self.store
-                    .append_admitted_batch(
-                        &run_id,
-                        created.at,
-                        vec![(created.actor, created.body)],
-                        cfg.run.limits.parallel_runs,
-                    )
+                    .append_admitted_batch(&run_id, created.at, batch, cfg.run.limits.parallel_runs)
                     .map(|_| ())
                     .map_err(store_err)
             }
@@ -11166,13 +11284,21 @@ impl Engine {
         Ok(())
     }
 
-    /// Validates that `params.run_id` exists and is not already in a final state before
+    /// Checks the destination before
     /// consuming a delegated bridge replay key for `session.steer` or `session.interrupt`.
     pub fn validate_steer_session(
         &self,
         params: &SessionMessageParams,
     ) -> Result<(), ProtocolError> {
-        let state = self.load_existing_run_state(&params.run_id)?;
+        self.steering_target(params, &self.load_existing_run_state(&params.run_id)?)
+            .map(|_| ())
+    }
+
+    fn steering_target(
+        &self,
+        params: &SessionMessageParams,
+        state: &RunState,
+    ) -> Result<SteeringTarget, ProtocolError> {
         if state.status.is_final() {
             return Err(ProtocolError::refused(
                 "run_already_final",
@@ -11183,7 +11309,64 @@ impl Engine {
                 ),
             ));
         }
-        Ok(())
+        let unavailable = || {
+            ProtocolError::refused(
+            "session_unavailable",
+            "This session is no longer accepting messages. Keep your draft and select a live session.",
+        )
+        };
+        let lease = self
+            .store
+            .get_worker_lease(params.run_id.as_str())
+            .map_err(store_err)?;
+        let worker = lease.map(|lease| {
+            (
+                yunta_domain::cluster::worker_session_id(&params.run_id, lease.lease_epoch),
+                lease,
+            )
+        });
+        let mut active = state
+            .active_sessions
+            .keys()
+            .filter(|id| {
+                !state.parked_sessions.contains_key(*id)
+                    && !worker.as_ref().is_some_and(|(target, _)| target == *id)
+            })
+            .chain(worker.iter().map(|(id, _)| id));
+        let session = match params.session_id.as_ref() {
+            Some(id) => id,
+            None => {
+                let first = active.next().ok_or_else(unavailable)?;
+                if active.next().is_some() {
+                    return Err(ProtocolError::refused(
+                        "session_required",
+                        "Several sessions are active. Select the session to address.",
+                    ));
+                }
+                first
+            }
+        }
+        .clone();
+        if state.parked_sessions.contains_key(&session) {
+            return Err(unavailable());
+        }
+        if let Some((id, lease)) = worker {
+            if id == session {
+                return Ok(SteeringTarget::Worker(session, lease));
+            }
+        }
+        if !state.active_sessions.contains_key(&session) {
+            return Err(unavailable());
+        }
+        let handle = self
+            .live_sessions
+            .lock()
+            .map_err(|_| unavailable())?
+            .get(&session)
+            .filter(|h| h.run_id == params.run_id)
+            .cloned()
+            .ok_or_else(unavailable)?;
+        Ok(SteeringTarget::Local(session, handle))
     }
 
     pub(crate) fn stop_and_fence_workers(
@@ -12112,25 +12295,18 @@ impl Engine {
         })
     }
 
-    /// Records a durable steer or interrupt message for a session and delivers it
-    /// directly to the live [`yunta_providers::port::SessionControl`] if the session is currently active.
+    /// Records acceptance for one live target. The dispatcher forwards only to the selected lease.
     pub async fn steer_session(
         &self,
         params: &SessionMessageParams,
         interrupt: bool,
         actor: Actor,
-    ) -> Result<(), ProtocolError> {
-        self.validate_steer_session(params)?;
-        let events = self.events_for_run(&params.run_id)?;
-        let mut state = RunState::default();
-        for ev in &events {
-            state = fold(state, ev);
-        }
-        let session = params
-            .session_id
-            .clone()
-            .or_else(|| state.active_sessions.keys().next().cloned())
-            .unwrap_or_else(SessionId::example);
+    ) -> Result<Option<yunta_domain::cluster::WorkerLeaseRecord>, ProtocolError> {
+        let state = self.load_existing_run_state(&params.run_id)?;
+        let target = self.steering_target(params, &state)?;
+        let session = match &target {
+            SteeringTarget::Local(id, _) | SteeringTarget::Worker(id, _) => id,
+        };
         let msg = params.message.as_deref().unwrap_or("");
         let digest = self
             .blobs
@@ -12146,23 +12322,27 @@ impl Engine {
                 interrupt,
             },
         )?;
-        let live_handle = self
-            .live_sessions
-            .lock()
-            .ok()
-            .and_then(|m| m.get(&session).cloned());
-        if let Some(handle) = live_handle {
-            if !msg.trim().is_empty() {
-                if let Ok(mut q) = handle.steer_inbox.lock() {
-                    q.push_back((msg.to_string(), digest, interrupt));
+        match target {
+            SteeringTarget::Worker(_, lease) => Ok(Some(lease)),
+            SteeringTarget::Local(_, handle) => {
+                if !msg.trim().is_empty() {
+                    handle
+                        .steer_inbox
+                        .lock()
+                        .map_err(|_| {
+                            ProtocolError::refused(
+                                "session_unavailable",
+                                "Session inbox unavailable. Keep your draft.",
+                            )
+                        })?
+                        .push_back((msg.to_string(), digest, interrupt));
                 }
-            }
-            if interrupt {
-                // best-effort: signal turn interruption so the session loop drains the steer inbox at turn boundary.
-                let _ = handle.control.interrupt().await;
+                if interrupt {
+                    handle.control.interrupt().await.map_err(|_|ProtocolError::refused("interrupt_unconfirmed","Yunta records the request but the agent does not confirm interruption. Check the session before retrying."))?;
+                }
+                Ok(None)
             }
         }
-        Ok(())
     }
 
     /// Returns the folded [`RunView`] snapshot for `run_id`.
@@ -12189,6 +12369,16 @@ impl Engine {
                 })
             });
         let mut view = project_run_view(run_id, &events, wf, req);
+        if let Some(original) = &view.corrects {
+            if self
+                .store_arc()
+                .get_run_status(original.as_str())
+                .map_err(store_err)?
+                .is_none()
+            {
+                view.corrects = None;
+            }
+        }
         if let Some(checked) = checked.as_ref() {
             let state = events.iter().fold(RunState::default(), fold);
             let reasons = yunta_domain::scheduler::excluded_reasons(&state, checked);
@@ -15215,8 +15405,7 @@ impl Engine {
                     Some(&item.project_id),
                     Actor::engine(),
                     allow_person,
-                    Some(item.item_id.clone()),
-                    None,
+                    RunOrigin::MergeRepair(item.item_id.clone()),
                 )
                 .await
             {
@@ -20057,7 +20246,7 @@ pub(crate) fn builtin_hosts(cli: Option<KnownCli>) -> BTreeSet<String> {
     .unwrap_or_default()
 }
 
-fn validate_runner_override_against_policy(
+pub(crate) fn validate_runner_override_against_policy(
     runner_name: &str,
     cfg: &Config,
     policy: &OrgPolicy,
@@ -23426,8 +23615,12 @@ nodes:
         let second_checked = Arc::new(AtomicBool::new(false));
         let second_checked_flag = Arc::clone(&second_checked);
 
+        let params = RunStartParams {
+            run: req,
+            ..Default::default()
+        };
         let first = engine.admit_run_for_project_scoped(
-            &req,
+            &params,
             Some("default"),
             actor.clone(),
             true,
@@ -23438,7 +23631,7 @@ nodes:
             },
         );
         let second = engine.admit_run_for_project_scoped(
-            &req,
+            &params,
             Some("default"),
             actor.clone(),
             true,
@@ -23480,7 +23673,10 @@ nodes:
         };
         let err = engine
             .admit_run_for_project_scoped(
-                &ordinary_req,
+                &RunStartParams {
+                    run: ordinary_req,
+                    ..Default::default()
+                },
                 Some("default"),
                 actor,
                 true,

@@ -1,26 +1,11 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useRouterState } from "@tanstack/react-router";
-import {
-  Activity,
-  AlertTriangle,
-  BookOpen,
-  Boxes,
-  Building2,
-  Cpu,
-  FileCode2,
-  GitBranch,
-  Inbox,
-  Keyboard,
-  Layers,
-  MoreHorizontal,
-  Search,
-  Server,
-  Settings,
-  SunMoon,
-} from "lucide-react";
-import { DropdownMenu } from "radix-ui";
+import { AlertTriangle, GraduationCap, Layers, Plus, Search, SunMoon } from "lucide-react";
 import { lazy, type ReactNode, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import yuntaLogo from "../brand/yunta.svg?no-inline";
+import { Interruption } from "../features/inbox/Interruption";
+import { useInbox } from "../features/inbox/useInbox";
+import { SetupReturn, SetupReturnTarget } from "../features/work/SetupReturn";
 import { parseProjectEntry, useActiveProject } from "../lib/project";
 import { useTheme } from "../lib/theme";
 import { isTypingOrDialogOpen } from "../lib/ui-helpers";
@@ -36,10 +21,9 @@ import {
   useInitialize,
   useProjects,
   useRealtime,
-  useRuns,
-  useWorkspaceAccess,
 } from "../protocol/queries";
 import { ConfirmModal } from "./ConfirmModal";
+import { MoreMenu, SectionLinks } from "./Navigation";
 import { SessionRequiredScreen } from "./SessionRequiredScreen";
 import { ReadOnlyBanner } from "./StateNotice";
 import { ModalDialog } from "./ui";
@@ -59,15 +43,6 @@ const LazyWorkspacePicker = lazy(async () => {
   return { default: mod.WorkspacePicker };
 });
 
-const PRIMARY_NAV = [
-  { to: "/today", label: "Today", icon: Inbox },
-  { to: "/work", label: "Work", icon: GitBranch },
-  { to: "/workspace", label: "Workspace", icon: Layers },
-  { to: "/editor", label: "Studio", icon: FileCode2 },
-  { to: "/health", label: "Health", icon: Activity },
-  { to: "/knowledge", label: "Knowledge", icon: BookOpen },
-] as const;
-
 export function AppShell({ children }: { children: ReactNode }) {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
@@ -82,6 +57,7 @@ export function AppShell({ children }: { children: ReactNode }) {
   const workspaceReady = initQuery.isSuccess && !authError && !maintenanceReason;
   const { activeProject, activeWorkspace, setActiveProject, checkSwitchGuard } = useActiveProject();
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [setupTarget, setSetupTarget] = useState<HTMLDivElement | null>(null);
   const [pendingProjectSwitch, setPendingProjectSwitch] = useState<{
     next: string | null;
     workspace: string | null;
@@ -95,18 +71,17 @@ export function AppShell({ children }: { children: ReactNode }) {
         .filter((entry) => entry.id.length > 0),
     [projectsQuery.data?.items],
   );
-  const { catalog: workspacesQuery, workspace, canStart } = useWorkspaceAccess(workspaceReady);
+  const {
+    access,
+    unavailable,
+    runs: activeRunsQuery,
+    actionable,
+    count: waitingDecisionCount,
+  } = useInbox(workspaceReady, false);
+  const { workspace, canStart } = access;
   const projectOptions = activeWorkspace
-    ? (workspace?.projects ?? [])
+    ? access.readableProjects
     : registeredProjects.map(({ id }) => id).filter((id) => id !== "default");
-  const unavailable = activeWorkspace !== null && !projectOptions.includes(activeProject);
-  const activeRunsQuery = useRuns(
-    false,
-    workspaceReady && !unavailable,
-    activeProject,
-    activeWorkspace,
-  );
-
   const selectProject = (next: string | null, workspace: string | null) => {
     setPickerOpen(false);
     if (next === activeProject && workspace === activeWorkspace) return;
@@ -157,11 +132,6 @@ export function AppShell({ children }: { children: ReactNode }) {
       void queryClient.invalidateQueries({ queryKey: queryKeys.providerModels });
     }
   }, [maintenanceReason, queryClient]);
-
-  const waitingDecisionCount = (activeRunsQuery.data?.items ?? []).reduce(
-    (sum, run) => sum + run.decisions.filter((d) => d.open).length,
-    0,
-  );
 
   useEffect(() => {
     if (notificationsEnabled && waitingDecisionCount > 0) {
@@ -220,6 +190,8 @@ export function AppShell({ children }: { children: ReactNode }) {
 
   const role = initQuery.data?.role;
   const isReadOnly = isReadOnlyRole(role);
+  const mayLaunch = workspaceReady && !unavailable && canStart && hasMinimumRole(role, "runner");
+
   const isDecisionRoute = pathname.includes("/decisions/");
   const isStudioCanvasRoute = pathname.startsWith("/editor/");
   const isFocusRoute = isDecisionRoute || isStudioCanvasRoute;
@@ -240,55 +212,46 @@ export function AppShell({ children }: { children: ReactNode }) {
           : "Offline";
 
   return (
-    <div className="min-h-dvh bg-surface-canvas text-ink-body flex flex-col">
-      <header className="sticky top-0 z-30 h-[52px] shrink-0 border-b border-border-subtle bg-surface-base px-2 sm:px-4 md:px-6 flex items-center justify-between gap-1 sm:gap-3">
-        <div className="flex items-center gap-5 min-w-0">
-          <Link to="/today" className="shrink-0 hover:opacity-90">
-            <img src={yuntaLogo} alt="Yunta" width="92" height="24" />
+    <div className="min-h-dvh bg-surface-base text-ink-body flex flex-col">
+      <header className="sticky top-0 z-30 h-[52px] lg:h-[58px] shrink-0 border-b border-border-subtle bg-surface-base px-2.5 sm:px-4 xl:px-8 flex items-center justify-between gap-1 sm:gap-2 xl:gap-3">
+        <div className="flex items-center gap-2 xl:gap-4 min-w-0">
+          <Link to="/inbox" className="shrink-0 hover:opacity-90">
+            <img
+              src={yuntaLogo}
+              alt="Yunta"
+              className="w-[74px] sm:w-[94px]"
+              width="94"
+              height="24"
+            />
           </Link>
 
-          {!isFocusRoute ? (
-            <nav aria-label="Primary" className="hidden lg:flex items-center gap-1">
-              {PRIMARY_NAV.map((item) => {
-                const active =
-                  pathname === item.to ||
-                  (item.to === "/work" &&
-                    (pathname.startsWith("/runs") || pathname.startsWith("/work"))) ||
-                  (item.to === "/editor" && pathname.startsWith("/editor"));
-                return (
-                  <Link
-                    key={item.to}
-                    to={item.to}
-                    className={`inline-flex items-center gap-1.5 rounded-sm px-2.5 py-1.5 text-label transition-colors ${
-                      active
-                        ? "bg-ctrl-selected text-ink-primary"
-                        : "text-ink-muted hover:bg-ctrl-highlight hover:text-ink-primary"
-                    }`}
-                  >
-                    <span>{item.label}</span>
-                    {item.to === "/today" && waitingDecisionCount > 0 ? (
-                      <span className="font-mono text-caption text-tone-warning-fg tabular-nums">
-                        {waitingDecisionCount}
-                      </span>
-                    ) : null}
-                  </Link>
-                );
-              })}
-            </nav>
-          ) : null}
+          <nav aria-label="Primary" className="hidden lg:flex items-center gap-1">
+            <SectionLinks count={waitingDecisionCount} />
+          </nav>
         </div>
 
         <div className="flex min-w-0 items-center gap-1 sm:gap-2">
+          <Interruption
+            key={JSON.stringify([initQuery.data?.actor_id, activeWorkspace, activeProject])}
+            cases={actionable}
+            live={
+              workspaceReady &&
+              !unavailable &&
+              connectionState === "connected" &&
+              !activeRunsQuery.isError
+            }
+          />
           {workspaceReady ? (
             <button
               type="button"
               aria-label={workspace ? `Workspaces, active ${workspace.name}` : "Workspaces"}
               aria-haspopup="dialog"
               onClick={() => setPickerOpen(true)}
-              className="inline-flex min-w-0 shrink-0 max-w-40 items-center gap-1.5 rounded-sm px-2 py-1 text-label text-ink-primary hover:bg-ctrl-highlight cursor-pointer"
+              title="Switch workspace"
+              className="inline-flex min-w-0 shrink-0 max-w-32 items-center gap-1.5 rounded-sm px-2 py-1 text-label text-ink-primary hover:bg-ctrl-highlight cursor-pointer"
             >
               <Layers className="h-4 w-4 shrink-0" />
-              <span className="hidden sm:block truncate">{workspace?.name ?? "Workspaces"}</span>
+              <span className="hidden xl:block truncate">{workspace?.name ?? "Workspaces"}</span>
             </button>
           ) : null}
           {projectOptions.length > 0 || activeProject ? (
@@ -297,7 +260,7 @@ export function AppShell({ children }: { children: ReactNode }) {
               value={activeProject ?? ""}
               onChange={(e) => selectProject(e.target.value || null, activeWorkspace)}
               disabled={unavailable}
-              className="min-w-0 max-w-28 sm:max-w-44 rounded-sm border border-border-default bg-surface-subtle px-2 py-1 text-caption text-ink-primary truncate cursor-pointer"
+              className="min-w-0 max-w-20 sm:max-w-36 rounded-sm border border-border-default bg-surface-subtle px-2 py-1 text-caption text-ink-primary truncate cursor-pointer"
             >
               {!activeWorkspace ? <option value="">Default project</option> : null}
               {activeProject && !projectOptions.includes(activeProject) ? (
@@ -315,21 +278,45 @@ export function AppShell({ children }: { children: ReactNode }) {
             type="button"
             onClick={() => setPaletteOpen(true)}
             aria-label="Open command palette"
-            className="inline-flex items-center gap-2 rounded-sm border border-border-default bg-surface-subtle px-2.5 py-1 text-caption text-ink-muted hover:bg-ctrl-highlight hover:text-ink-primary cursor-pointer"
+            title="Search or jump to · ⌘K"
+            className="inline-flex size-9 shrink-0 items-center justify-center rounded-sm text-ink-muted hover:bg-ctrl-highlight hover:text-ink-primary cursor-pointer"
           >
-            <Search className="h-3.5 w-3.5" />
-            <span className="hidden xl:inline">Jump to…</span>
-            <kbd className="hidden xl:inline font-mono text-caption text-ink-muted">⌘K</kbd>
+            <Search className="size-4" />
           </button>
 
+          {mayLaunch && pathname !== "/work" && pathname !== "/editor" && !isFocusRoute ? (
+            <button
+              type="button"
+              aria-label="New run"
+              title="New run"
+              onClick={() => setStartRunOpen(true)}
+              className="inline-flex h-9 min-w-9 shrink-0 cursor-pointer items-center justify-center gap-2 rounded-sm bg-ctrl-primary-bg px-2 sm:px-3 text-label font-semibold text-ctrl-primary-ink hover:bg-ctrl-primary-highlight"
+            >
+              <Plus className="size-4" />
+              <span className="hidden sm:inline">New run</span>
+            </button>
+          ) : null}
+          {!isFocusRoute && (
+            <Link
+              to="/inbox"
+              search={{ guide: "start" }}
+              title="Getting started"
+              aria-label="Getting started"
+              className="hidden sm:inline-flex size-9 shrink-0 items-center justify-center text-ink-muted hover:bg-ctrl-highlight rounded-sm"
+            >
+              <GraduationCap className="size-[18px]" />
+            </Link>
+          )}
           <span
             role="status"
             title={`Realtime connection: ${wsLabel}`}
             aria-label={`Realtime connection: ${wsLabel}`}
-            className="inline-flex items-center gap-1.5 rounded-full border border-border-subtle bg-surface-subtle px-2 py-0.5 text-caption text-ink-muted"
+            className="inline-flex shrink-0 items-center gap-1.5 text-caption text-ink-muted"
           >
             <span className={`h-1.5 w-1.5 rounded-full ${wsTone}`} aria-hidden="true" />
-            <span className="hidden sm:inline">{wsLabel}</span>
+            <span className={connectionState === "connected" ? "sr-only" : "hidden xl:inline"}>
+              {wsLabel}
+            </span>
           </span>
 
           <button
@@ -337,59 +324,12 @@ export function AppShell({ children }: { children: ReactNode }) {
             onClick={cycleTheme}
             aria-label={`Switch theme (current ${theme})`}
             title={`Theme: ${theme}`}
-            className="rounded-sm p-1.5 text-ink-muted hover:bg-ctrl-highlight hover:text-ink-primary cursor-pointer"
+            className="hidden sm:block rounded-sm p-2 text-ink-muted hover:bg-ctrl-highlight hover:text-ink-primary cursor-pointer"
           >
             <SunMoon className="h-4 w-4" />
           </button>
 
-          <DropdownMenu.Root>
-            <DropdownMenu.Trigger asChild>
-              <button
-                type="button"
-                aria-label="More destinations"
-                className="rounded-sm p-1.5 text-ink-muted hover:bg-ctrl-highlight hover:text-ink-primary cursor-pointer"
-              >
-                <MoreHorizontal className="h-4 w-4" />
-              </button>
-            </DropdownMenu.Trigger>
-            <DropdownMenu.Portal>
-              <DropdownMenu.Content
-                align="end"
-                sideOffset={6}
-                className="z-50 min-w-[200px] rounded-md border border-border-default bg-surface-overlay p-1 shadow-md"
-              >
-                <MenuLink to="/workspace" icon={<Layers className="h-4 w-4" />}>
-                  Workspace
-                </MenuLink>
-                <MenuLink to="/settings/organization" icon={<Building2 className="h-4 w-4" />}>
-                  Organizations &amp; teams
-                </MenuLink>
-                <MenuLink to="/editor" icon={<FileCode2 className="h-4 w-4" />}>
-                  Workflows
-                </MenuLink>
-                <MenuLink to="/packs" icon={<Boxes className="h-4 w-4" />}>
-                  Packs
-                </MenuLink>
-                <MenuLink to="/providers" icon={<Cpu className="h-4 w-4" />}>
-                  Providers
-                </MenuLink>
-                <MenuLink to="/daemon" icon={<Server className="h-4 w-4" />}>
-                  Daemon
-                </MenuLink>
-                <DropdownMenu.Separator className="my-1 h-px bg-border-subtle" />
-                <MenuLink to="/settings/person" icon={<Settings className="h-4 w-4" />}>
-                  Settings
-                </MenuLink>
-                <DropdownMenu.Item
-                  onSelect={() => setShortcutsOpen(true)}
-                  className="flex items-center gap-2 rounded-sm px-2.5 py-1.5 text-label text-ink-primary outline-none hover:bg-ctrl-highlight cursor-pointer"
-                >
-                  <Keyboard className="h-4 w-4 text-ink-muted" />
-                  Keyboard shortcuts
-                </DropdownMenu.Item>
-              </DropdownMenu.Content>
-            </DropdownMenu.Portal>
-          </DropdownMenu.Root>
+          <MoreMenu focus={isFocusRoute} onShortcuts={() => setShortcutsOpen(true)} />
         </div>
       </header>
 
@@ -431,7 +371,16 @@ export function AppShell({ children }: { children: ReactNode }) {
         </div>
       ) : null}
 
-      {unavailable && workspaceReady && !workspacesQuery.isLoading ? (
+      {initQuery.data?.actor_id && !isReadOnly && !unavailable ? (
+        <SetupReturn
+          target={setupTarget}
+          key={JSON.stringify([initQuery.data.actor_id, activeWorkspace, activeProject])}
+          actor={initQuery.data.actor_id}
+          workspace={activeWorkspace}
+          project={activeProject ?? null}
+        />
+      ) : null}
+      {unavailable && workspaceReady && !access.isLoading ? (
         <div role="alert" className="bg-tone-warning-bg py-2 px-4 text-label text-tone-warning-fg">
           The selected workspace or project is unavailable.{" "}
           <button
@@ -444,40 +393,19 @@ export function AppShell({ children }: { children: ReactNode }) {
         </div>
       ) : null}
 
-      <div className={`flex-1 min-w-0 ${isFocusRoute ? "" : "pb-16 lg:pb-8"}`}>{children}</div>
+      <div
+        className={`flex-1 min-w-0 ${isFocusRoute ? "" : "pb-[calc(4.5rem+env(safe-area-inset-bottom))] lg:pb-8"}`}
+      >
+        <SetupReturnTarget.Provider value={setSetupTarget}>{children}</SetupReturnTarget.Provider>
+      </div>
 
       {!isFocusRoute ? (
         <nav
           aria-label="Mobile navigation"
-          className="fixed bottom-0 left-0 right-0 z-30 flex lg:hidden items-center justify-around border-t border-border-subtle bg-surface-base px-1 py-1.5"
+          className="fixed bottom-0 inset-x-0 z-30 grid grid-cols-[1fr_0.95fr_1.35fr_1.15fr_0.9fr] lg:hidden items-center border-t border-border-subtle bg-surface-base px-1 pt-1.5 pb-[max(6px,env(safe-area-inset-bottom))]"
         >
-          {[PRIMARY_NAV[0], PRIMARY_NAV[1], PRIMARY_NAV[4], PRIMARY_NAV[5]].map((item) => {
-            const Icon = item.icon;
-            const active =
-              pathname === item.to ||
-              (item.to === "/work" &&
-                (pathname.startsWith("/runs") || pathname.startsWith("/work")));
-            return (
-              <Link
-                key={item.to}
-                to={item.to}
-                className={`flex flex-col items-center gap-0.5 rounded-sm px-2 py-1 text-caption ${
-                  active ? "text-tone-accent-fg font-medium" : "text-ink-muted"
-                }`}
-              >
-                <Icon className="h-4 w-4" />
-                <span>{item.label}</span>
-              </Link>
-            );
-          })}
-          <button
-            type="button"
-            onClick={() => setPaletteOpen(true)}
-            className="flex flex-col items-center gap-0.5 rounded-sm px-2 py-1 text-caption text-ink-muted cursor-pointer"
-          >
-            <Search className="h-4 w-4" />
-            <span>More</span>
-          </button>
+          <SectionLinks mobile count={waitingDecisionCount} />
+          <MoreMenu mobile onShortcuts={() => setShortcutsOpen(true)} />
         </nav>
       ) : null}
 
@@ -492,9 +420,8 @@ export function AppShell({ children }: { children: ReactNode }) {
           <LazyCommandPalette
             open={paletteOpen}
             onOpenChange={setPaletteOpen}
-            {...(hasMinimumRole(role, "runner") && canStart && !maintenanceReason
-              ? { onOpenStartRun: () => setStartRunOpen(true) }
-              : {})}
+            available={workspaceReady && !unavailable}
+            {...(mayLaunch ? { onOpenStartRun: () => setStartRunOpen(true) } : {})}
           />
         </Suspense>
       ) : null}
@@ -547,20 +474,6 @@ export function AppShell({ children }: { children: ReactNode }) {
         </dl>
       </ModalDialog>
     </div>
-  );
-}
-
-function MenuLink({ to, icon, children }: { to: string; icon: ReactNode; children: ReactNode }) {
-  return (
-    <DropdownMenu.Item asChild>
-      <Link
-        to={to}
-        className="flex items-center gap-2 rounded-sm px-2.5 py-1.5 text-label text-ink-primary outline-none hover:bg-ctrl-highlight"
-      >
-        <span className="text-ink-muted">{icon}</span>
-        <span>{children}</span>
-      </Link>
-    </DropdownMenu.Item>
   );
 }
 

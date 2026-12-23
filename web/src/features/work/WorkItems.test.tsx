@@ -737,6 +737,8 @@ describe("Work items", () => {
     expect(await drawer.findByText("r1")).toBeTruthy();
     expect(drawer.getByText("Submitted")).toBeTruthy();
     expect(drawer.getByText("stage deploy-api")).toBeTruthy();
+    expect(drawer.getByText("No verification result")).toBeTruthy();
+    expect(drawer.queryByText("Verified")).toBeNull();
     expect(drawer.getByRole("link", { name: "Open run →" })).toBeTruthy();
     expect(drawer.getByRole("link", { name: "Receipt →" })).toBeTruthy();
     expect(drawer.getByRole("link", { name: "Open initiative →" })).toBeTruthy();

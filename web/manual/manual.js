@@ -18,6 +18,23 @@ function toggleMenu(open) {
 }
 menu?.addEventListener("click", () => toggleMenu(menu.getAttribute("aria-expanded") !== "true"));
 
+function focusSection() {
+  const target = document.getElementById(location.hash.slice(1));
+  if (!target?.matches("main :is(h1,h2,h3,h4)")) return;
+  const header = document.querySelector(".site-header");
+  target.style.scrollMarginTop = `${(header?.offsetHeight ?? 0) + 12}px`;
+  target.focus({ preventScroll: true });
+  target.scrollIntoView({ block: "start" });
+}
+window.addEventListener("hashchange", focusSection);
+window.addEventListener("load", focusSection);
+document.addEventListener("click", (event) => {
+  const link = event.target.closest("#topics a, #results a");
+  if (!link) return;
+  toggleMenu(false);
+  if (link.href === location.href && link.hash) focusSection();
+});
+
 // Theme switcher (auto -> dark -> light) + themed SVG asset sync.
 const THEME_ORDER = ["auto", "dark", "light"];
 function readTheme() {
@@ -126,15 +143,18 @@ function findSections() {
   for (const entry of window.manualSections) {
     const heading = entry.heading.toLowerCase();
     const title = entry.title.toLowerCase();
-    const text = `${heading} ${title} ${entry.text.toLowerCase()}`;
+    const aliases = entry.aliases ?? [];
+    const text = `${heading} ${title} ${entry.text.toLowerCase()} ${aliases.join(" ")}`;
     if (terms.every((term) => text.includes(term))) {
-      const score = heading.includes(query)
-        ? 4
-        : title.includes(query)
-          ? 3
-          : entry.text.toLowerCase().includes(query)
-            ? 2
-            : 1;
+      const score = aliases.includes(query)
+        ? 5
+        : heading.includes(query)
+          ? 4
+          : title.includes(query)
+            ? 3
+            : entry.text.toLowerCase().includes(query)
+              ? 2
+              : 1;
       matches.push({ entry, score });
     }
   }
@@ -157,8 +177,17 @@ function findSections() {
     results.append(link);
   }
   if (!matches.length) results.append(element("p", "No matches. Try a shorter phrase."));
+  fitResults();
 }
 
+function fitResults() {
+  if (!results || results.hidden) return;
+  results.style.right = "";
+  const left = results.getBoundingClientRect().left;
+  if (left < 8) results.style.right = `${left - 8}px`;
+}
+
+window.addEventListener("resize", fitResults);
 search?.addEventListener("input", findSections);
 search?.addEventListener("focus", findSections);
 
@@ -190,7 +219,8 @@ document.addEventListener("keydown", (event) => {
     search?.focus();
   }
   if (!results || results.hidden || !event.target.closest('[role="search"]')) return;
-  if (event.key === "Enter" && event.target === search) results.querySelector("a")?.click();
+  if (event.key === "Enter" && event.target === search && !event.isComposing)
+    results.querySelector("a")?.click();
   if (event.key === "ArrowDown" || event.key === "ArrowUp") {
     event.preventDefault();
     const next =

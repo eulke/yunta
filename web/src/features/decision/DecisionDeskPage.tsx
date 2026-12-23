@@ -1,11 +1,21 @@
 import { Link, useNavigate } from "@tanstack/react-router";
-import { ArrowLeft, Check, Copy, PanelLeftClose, PanelLeftOpen } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  ArrowLeft,
+  Check,
+  Copy,
+  Diamond,
+  Flag,
+  Network,
+  PanelLeftClose,
+  PanelLeftOpen,
+} from "lucide-react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { CodeDiffViewer } from "../../components/CodeDiffViewer";
+import { RunStages } from "../../components/RunStages";
 import { ErrorBanner, LoadingSkeleton, MaintenanceNotice } from "../../components/StateNotice";
 import { Button, EvidenceDrawer, TonePill } from "../../components/ui";
 import { splitNumberedLines } from "../../lib/diff";
-import { useDecisionDraft } from "../../lib/drafts";
+import { decisionDraftStore, useDecisionDraft } from "../../lib/drafts";
 import {
   formatAppliedRunner,
   formatLinesParam,
@@ -27,7 +37,9 @@ import {
   useRun,
   useRunEvents,
   useRunTopicSubscription,
+  useWorkspaceAccess,
 } from "../../protocol/queries";
+import { failureDetail, recoveryEffect } from "../inbox/inbox";
 import { DecisionBar } from "./DecisionBar";
 import {
   buildDecisionPlaces,
@@ -106,7 +118,18 @@ export function DecisionDeskPage({
   useRunTopicSubscription(workspaceReady ? runId : undefined, false, runQuery.data?.revision);
 
   const actorId = initQuery.data?.actor_id;
-  const canApprove = hasMinimumRole(initQuery.data?.role, "approver");
+  const access = useWorkspaceAccess(workspaceReady, { run: runQuery.data });
+  const canApprove =
+    !!runQuery.data &&
+    access.canApproveActiveProject &&
+    hasMinimumRole(initQuery.data?.role, "approver") &&
+    runQuery.data?.decisions.find((item) => item.id === decisionId)?.can_resolve !== false;
+  const signingIssue =
+    connectionState !== "connected"
+      ? "Signing is paused until you reconnect. Your draft stays in this tab."
+      : runQuery.isError || decisionQuery.isError
+        ? "Signing is paused. Reload the run to check the current decision."
+        : undefined;
   const draft = useDecisionDraft(actorId, runId, decisionId);
   const decision = decisionQuery.data;
   const run = runQuery.data;
@@ -144,7 +167,7 @@ export function DecisionDeskPage({
     return places[0]?.id ?? "overview";
   }, [search.place, places, decision?.kind]);
 
-  const [railCollapsed, setRailCollapsed] = useState(false);
+  const [railCollapsed, setRailCollapsed] = useState(true);
   const [mobileShowPlaces, setMobileShowPlaces] = useState(false);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [showProof, setShowProof] = useState(false);
@@ -153,8 +176,6 @@ export function DecisionDeskPage({
     (open: boolean) => {
       setConfirmOpen(open);
       if (open) {
-        setSelectedRange(null);
-        setSelectedBlockKey(null);
         // A refusal belongs to the confirmation it answered, never to the next one opened.
         resetResolve();
       }
@@ -179,6 +200,55 @@ export function DecisionDeskPage({
   useEffect(() => {
     setSelectedRange(parseLinesParam(search.lines));
   }, [search.lines]);
+
+  const restoredKey = useRef("");
+  const saved = draft.state.anchor;
+  const unsent = Object.entries(draft.state.noteDrafts);
+  useEffect(() => {
+    if (!decision?.open || !actorId || restoredKey.current === draft.key) return;
+    restoredKey.current = draft.key;
+    if (
+      !saved ||
+      saved.place !== activePlaceId ||
+      !draft.state.noteDrafts[saved.part] ||
+      (search.lines && search.lines !== saved.lines)
+    )
+      return;
+    setSelectedBlockKey(saved.part);
+    setSelectedRange(parseLinesParam(saved.lines));
+  }, [
+    actorId,
+    activePlaceId,
+    decision?.open,
+    draft.key,
+    draft.state.noteDrafts,
+    saved,
+    search.lines,
+  ]);
+
+  const focused = useRef("");
+  useLayoutEffect(() => {
+    if (confirmOpen) {
+      focused.current = "";
+      return;
+    }
+    if (
+      !saved ||
+      !canApprove ||
+      focused.current === draft.key ||
+      !decision?.open ||
+      !saved.selection ||
+      !selectedRange ||
+      activePlaceId !== saved.place
+    )
+      return;
+    const field = cardScrollRef.current?.querySelector<HTMLInputElement>("[data-note-part]");
+    if (!field || field.dataset.notePart !== saved.part) return;
+    focused.current = draft.key;
+    const { start, end, direction } = saved.selection;
+    field.focus({ preventScroll: true });
+    field.setSelectionRange(start, end, direction);
+  }, [activePlaceId, canApprove, decision?.open, draft.key, confirmOpen, saved, selectedRange]);
 
   // Reset reading scroll whenever the active place changes unless an explicit line range is targeted.
   const hasExplicitRangeRef = useRef(Boolean(search.lines));
@@ -379,7 +449,16 @@ export function DecisionDeskPage({
   // Keyboard walkthrough: [, j/k, n (next unopened), p (toggle proof), c (decision bar), Esc.
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.metaKey || event.ctrlKey || event.altKey || isTypingOrDialogOpen(event.target)) {
+      if (
+        event.defaultPrevented ||
+        event
+          .composedPath()
+          .some((el) => el instanceof HTMLElement && el.getAttribute("role") === "dialog") ||
+        event.metaKey ||
+        event.ctrlKey ||
+        event.altKey ||
+        isTypingOrDialogOpen(event.target)
+      ) {
         return;
       }
       if (event.key === "[") {
@@ -469,6 +548,29 @@ export function DecisionDeskPage({
   const questions = decision.questions?.questions ?? [];
   const missingReq = missingRequiredQuestions(questions, draft.state.questionAnswers);
 
+  const recordSelection = (field: EventTarget) => {
+    if (
+      !(field instanceof HTMLInputElement) ||
+      !saved ||
+      field.dataset.notePart !== saved.part ||
+      field.selectionStart == null ||
+      field.selectionEnd == null
+    )
+      return;
+    draft.rememberSelection({
+      start: field.selectionStart,
+      end: field.selectionEnd,
+      direction: field.selectionDirection ?? "none",
+    });
+  };
+  const editNote = (part: string, text: string) => {
+    const lines = formatLinesParam(selectedRange);
+    draft.setNoteDraft(
+      part,
+      text,
+      lines && run ? { part, lines, place: activePlaceId, revision: run.revision } : undefined,
+    );
+  };
   const handleSubmitNote = (
     part: Part,
     passage: Passage | null,
@@ -486,6 +588,8 @@ export function DecisionDeskPage({
       },
       {
         onSuccess: () => {
+          if (decisionDraftStore.get(draft.key).noteDrafts[cKey] !== draft.state.noteDrafts[cKey])
+            return;
           draft.setNoteDraft(cKey, "");
           setSelectedBlockKey(null);
           setSelectedRange(null);
@@ -520,11 +624,45 @@ export function DecisionDeskPage({
   };
 
   const reviewablePlaceCount = places.filter(isReviewablePlace).length;
+  const files = places.filter((p) => p.group === "files");
+  const tasks = places.filter((p) => p.group === "tasks");
+  const urgent = (decision.findings ?? []).filter(
+    (f) => !f.settled && (f.severity === "blocking" || f.severity === "major"),
+  );
+  const activeFiles = activePlaceId.startsWith("file:");
+  const activeTask = activePlaceId.startsWith("task:");
+  const tabs = [
+    {
+      label: decision.plan ? "Plan" : "Overview",
+      id: "overview",
+      open: activePlaceId === "overview",
+    },
+    ...(files[0]
+      ? [{ label: "Changes", id: files[0].id, open: activeFiles, count: files.length }]
+      : []),
+    ...(tasks[0]
+      ? [{ label: "Proof", id: activeTask ? activePlaceId : tasks[0].id, open: activeTask }]
+      : []),
+    ...places
+      .filter((place) => ["findings", "questions", "notes"].includes(place.id))
+      .map((place) => ({
+        label: place.id === "notes" ? "Notes" : place.label,
+        id: place.id,
+        open: activePlaceId === place.id,
+        count: place.badge,
+      })),
+  ];
+  const alternatives = activeFiles ? files : activeTask ? tasks : [];
+  const title =
+    run?.request?.trim() ||
+    decision.plan?.summary ||
+    decision.question.split("\n")[0] ||
+    decision.node;
 
   return (
-    <div className="flex h-[calc(100dvh-52px)] flex-col overflow-hidden bg-surface-canvas">
+    <div className="flex h-[calc(100dvh-52px)] lg:h-[calc(100dvh-58px)] flex-col overflow-hidden bg-surface-base">
       {/* Top context strip */}
-      <div className="shrink-0 border-b border-border-subtle bg-surface-base px-4 py-2.5 md:px-6">
+      <div className="shrink-0 border-b border-border-subtle bg-surface-base px-4 py-2 md:px-6 md:py-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2 min-w-0">
             <Link
@@ -536,11 +674,18 @@ export function DecisionDeskPage({
               <span className="font-mono">{shortRunId(runId)}</span>
             </Link>
             <span className="text-caption text-ink-muted">·</span>
-            <span className="text-label text-ink-primary">{run?.workflow ?? "workflow"}</span>
+            {run?.target?.workspace ? (
+              <span className="break-all text-caption text-ink-muted">
+                {run.target.workspace} / {run.target.project_id}
+              </span>
+            ) : null}
+            <span className="text-label text-ink-primary truncate max-w-52">
+              {run?.workflow ?? "workflow"}
+            </span>
             <span className="text-caption text-ink-muted">·</span>
             <span className="font-mono text-caption text-ink-muted">{decision.node}</span>
             <TonePill tone={decision.open ? "warning" : "success"}>
-              {decision.open ? "Needs you" : "Resolved"}
+              {decision.open ? (canApprove ? "Needs you" : "Waiting for an approver") : "Resolved"}
             </TonePill>
             {decision.previous_round ? <TonePill tone="info">Round 2+</TonePill> : null}
           </div>
@@ -583,13 +728,50 @@ export function DecisionDeskPage({
           </div>
         </div>
 
-        <p className="mt-1 truncate text-body text-ink-primary font-medium">
-          {renderBacktickSpans(
-            intervention
-              ? (decision.question.split("\n")[0] ?? decision.question)
-              : decision.plan?.summary || decision.question,
-          )}
-        </p>
+        <h1
+          className="mt-1 truncate text-title3 md:text-title1 text-ink-primary font-semibold"
+          title={title}
+        >
+          {renderBacktickSpans(title)}
+        </h1>
+        {run && (
+          <div className="mt-1 hidden md:flex items-center justify-between gap-4">
+            <RunStages run={run} node={decision.node} />
+            <Link
+              to="/runs/$runId"
+              params={{ runId }}
+              search={{ tab: "map" }}
+              className="ml-auto inline-flex shrink-0 items-center gap-2 py-1 text-caption text-ink-muted hover:text-tone-accent-fg"
+            >
+              <Network className="size-4" />
+              Run map
+            </Link>
+          </div>
+        )}
+        {decision.kind === "failure" && run ? (
+          <p className="mt-1 text-label text-tone-danger-fg">{failureDetail(run, decision.node)}</p>
+        ) : null}
+        {saved && decision.open && run && saved.revision !== run.revision ? (
+          <p role="status" className="mt-1 text-label text-tone-warning-fg">
+            Your private note is from revision {saved.revision}. Review revision {run.revision}{" "}
+            before sharing it.
+          </p>
+        ) : null}
+        {unsent.length > 0 && !decision.open ? (
+          <details className="text-label">
+            <summary className="cursor-pointer">Private notes · {unsent.length} unsent</summary>
+            <ul className="max-h-36 overflow-y-auto divide-y divide-border-default">
+              {unsent.map(([part, text]) => (
+                <li className="py-2" key={part}>
+                  <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">{text}</p>
+                  <Button size="sm" variant="ghost" onClick={() => draft.setNoteDraft(part, "")}>
+                    Discard private note
+                  </Button>
+                </li>
+              ))}
+            </ul>
+          </details>
+        ) : null}
         {risk && (
           <p role="status" className="mt-1 text-caption text-tone-warning-fg">
             {remainingTokens.toLocaleString()} weighted tokens left. At the current average,
@@ -610,6 +792,13 @@ export function DecisionDeskPage({
                 {decision.kind} · {decision.id.slice(-6)}
               </span>
             )}
+            {decision.kind === "failure" &&
+              decision.resolved_option === "retry" &&
+              run?.status === "stopped" && (
+                <span className="text-tone-warning-fg">
+                  Retry recorded. Resume this run to start the next attempt.
+                </span>
+              )}
             {nextDecision ? (
               <Link
                 to="/runs/$runId/decisions/$decisionId"
@@ -627,219 +816,385 @@ export function DecisionDeskPage({
             ) : null}
           </div>
         )}
-        {run?.request ? (
-          <p className="truncate text-caption text-ink-muted">You asked: {run.request}</p>
-        ) : null}
       </div>
-
-      {/* Middle split: Left place rail + bounded-scroll reading card (dimmed & inert during Step 2) */}
-      <div
-        data-decision-reading="true"
-        inert={confirmOpen}
-        aria-hidden={confirmOpen || undefined}
-        className={`relative flex flex-1 min-h-0 overflow-hidden transition-opacity duration-150 ${
-          confirmOpen ? "opacity-40 pointer-events-none select-none" : ""
-        }`}
-      >
-        {/* Desktop left rail */}
-        {!railCollapsed ? (
-          <aside
-            aria-label="Decision places"
-            className="hidden md:flex w-[224px] shrink-0 flex-col overflow-y-auto border-r border-border-subtle bg-surface-subtle p-2.5"
+      <div className="flex flex-1 min-h-0 flex-col lg:flex-row">
+        <div
+          data-decision-reading="true"
+          inert={confirmOpen}
+          aria-hidden={confirmOpen || undefined}
+          className={`relative flex flex-1 flex-col min-w-0 min-h-0 overflow-hidden transition-opacity duration-150 ${
+            confirmOpen ? "opacity-40 pointer-events-none select-none" : ""
+          }`}
+        >
+          <nav
+            aria-label="Review sections"
+            className="flex min-h-11 items-stretch gap-5 shrink-0 overflow-x-auto px-4 md:px-6 border-b border-border-subtle"
           >
-            <PlaceRailList
-              places={places}
-              activePlaceId={activePlaceId}
-              openedPlaces={mergedOpenedPlaces}
-              onSelect={(id) => selectPlace(id)}
-            />
-          </aside>
-        ) : null}
+            {tabs.map((tab) => (
+              <button
+                type="button"
+                key={tab.id}
+                aria-current={tab.open ? "page" : undefined}
+                onClick={() => {
+                  setShowProof(tab.label === "Proof");
+                  if (tab.id !== activePlaceId || mobileShowPlaces) selectPlace(tab.id);
+                }}
+                className="cursor-pointer text-label inline-flex shrink-0 items-center gap-1.5 border-b-2 border-transparent text-ink-muted hover:text-tone-accent-fg aria-current:border-tone-accent-solid aria-current:text-tone-accent-fg aria-current:font-semibold"
+              >
+                {tab.label}
+                {"count" in tab && tab.count && (
+                  <span className="rounded-sm bg-surface-subtle px-1 text-[11px] text-ink-muted">
+                    {tab.count}
+                  </span>
+                )}
+              </button>
+            ))}
+          </nav>
+          <div className="flex flex-1 min-h-0">
+            {!railCollapsed ? (
+              <aside
+                aria-label="Decision places"
+                className="hidden md:flex w-[224px] shrink-0 flex-col overflow-y-auto border-r border-border-subtle bg-surface-subtle p-2.5"
+              >
+                <PlaceRailList
+                  places={places}
+                  activePlaceId={activePlaceId}
+                  openedPlaces={mergedOpenedPlaces}
+                  onSelect={(id) => selectPlace(id)}
+                />
+              </aside>
+            ) : null}
 
-        {/* Mobile two-step Places list OR reading card (zero double-scroll!) */}
-        {mobileShowPlaces ? (
-          <aside
-            aria-label="Decision places mobile"
-            className="flex md:hidden flex-1 flex-col overflow-y-auto bg-surface-subtle p-3"
-          >
-            <PlaceRailList
-              places={places}
-              activePlaceId={activePlaceId}
-              openedPlaces={mergedOpenedPlaces}
-              onSelect={(id) => selectPlace(id)}
-            />
-          </aside>
-        ) : (
-          <main
-            ref={cardScrollRef}
-            className="min-w-0 flex-1 overflow-y-auto px-4 py-5 md:px-8 md:py-6"
-          >
-            <div className="mx-auto w-full max-w-[76ch] space-y-5">
-              {decisionQuery.isError ? (
-                <ErrorBanner
-                  error={decisionQuery.error}
-                  onRetry={() => void decisionQuery.refetch()}
+            {/* Mobile two-step Places list OR reading card (zero double-scroll!) */}
+            {mobileShowPlaces ? (
+              <aside
+                aria-label="Decision places mobile"
+                className="flex md:hidden flex-1 flex-col overflow-y-auto bg-surface-subtle p-3"
+              >
+                <PlaceRailList
+                  places={places}
+                  activePlaceId={activePlaceId}
+                  openedPlaces={mergedOpenedPlaces}
+                  onSelect={(id) => selectPlace(id)}
                 />
-              ) : null}
-              {runQuery.isError ? (
-                <ErrorBanner error={runQuery.error} onRetry={() => void runQuery.refetch()} />
-              ) : null}
-              {mutations.addNote.isError ? <ErrorBanner error={mutations.addNote.error} /> : null}
+              </aside>
+            ) : (
+              <main
+                ref={cardScrollRef}
+                onSelectCapture={(event) => recordSelection(event.target)}
+                onBlurCapture={(event) => recordSelection(event.target)}
+                className="min-w-0 flex-1 overflow-y-auto px-4 py-4 md:px-6 md:py-6"
+              >
+                <div className="mx-auto w-full max-w-[920px] space-y-5">
+                  {alternatives.length > 1 && (
+                    <label className="flex items-center gap-3 text-label text-ink-muted">
+                      {activeFiles ? "File" : "Task"}
+                      <select
+                        aria-label={activeFiles ? "Changed file" : "Proof task"}
+                        className="min-w-0 max-w-full rounded-sm border border-border-default bg-surface-base px-2 py-1.5 text-ink-primary"
+                        value={activePlaceId}
+                        onChange={(e) => selectPlace(e.target.value)}
+                      >
+                        {alternatives.map((place) => (
+                          <option key={place.id} value={place.id}>
+                            {place.label}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
+                  {decisionQuery.isError ? (
+                    <ErrorBanner
+                      error={decisionQuery.error}
+                      onRetry={() => void decisionQuery.refetch()}
+                    />
+                  ) : null}
+                  {runQuery.isError ? (
+                    <ErrorBanner error={runQuery.error} onRetry={() => void runQuery.refetch()} />
+                  ) : null}
+                  {mutations.addNote.isError ? (
+                    <ErrorBanner error={mutations.addNote.error} />
+                  ) : null}
 
-              {activePlaceId === "overview" ? (
-                <OverviewPlace decision={decision} onJumpPlace={(id) => selectPlace(id)} />
-              ) : activePlaceId.startsWith("task:") ? (
-                <TaskPlace
-                  decision={decision}
-                  taskId={activePlaceId.slice(5)}
-                  showProof={showProof}
-                  onToggleProof={() => setShowProof((prev) => !prev)}
-                  selectedBlockKey={selectedBlockKey}
-                  selectedRange={selectedRange}
-                  noteDrafts={draft.state.noteDrafts}
-                  canComment={canComment}
-                  savingNote={mutations.addNote.isPending}
-                  onSelectBlockRange={(bKey, range) => {
-                    setSelectedBlockKey(range ? bKey : null);
-                    setSelectedRange(range);
-                  }}
-                  onDraftChange={draft.setNoteDraft}
-                  onSubmitNote={handleSubmitNote}
-                  onDeleteNote={handleDeleteNote}
-                  onOpenProofDrawer={(taskId, path, content) =>
-                    setDrawerProof({ taskId, path, content })
-                  }
-                />
-              ) : activePlaceId.startsWith("file:") ? (
-                <ChangedFilePlace
-                  decision={decision}
-                  path={activePlaceId.slice(5)}
-                  selectedRange={selectedRange}
-                  noteDrafts={draft.state.noteDrafts}
-                  canComment={canComment}
-                  savingNote={mutations.addNote.isPending}
-                  onSelectRange={(range) => {
-                    setSelectedBlockKey(range ? `changed_file:${activePlaceId.slice(5)}` : null);
-                    setSelectedRange(range);
-                  }}
-                  onDraftChange={draft.setNoteDraft}
-                  onSubmitNote={handleSubmitNote}
-                  onDeleteNote={handleDeleteNote}
-                />
-              ) : activePlaceId === "choices" ? (
-                <ChoicesPlace
-                  decision={decision}
-                  canComment={canComment}
-                  savingNote={mutations.addNote.isPending}
-                  onSubmitNote={handleSubmitNote}
-                  onDeleteNote={handleDeleteNote}
-                />
-              ) : activePlaceId === "out_of_scope" ? (
-                <SimpleListPlace
-                  title="Out of scope"
-                  items={decision.plan?.out_of_scope ?? []}
-                  part={{ kind: "out_of_scope" }}
-                  notes={notesForPart(decision.notes ?? [], (p) => p.kind === "out_of_scope")}
-                  canComment={canComment}
-                  savingNote={mutations.addNote.isPending}
-                  onSubmitNote={handleSubmitNote}
-                  onDeleteNote={handleDeleteNote}
-                />
-              ) : activePlaceId === "risks" ? (
-                <SimpleListPlace
-                  title="Risks"
-                  items={decision.plan?.risks ?? []}
-                  part={{ kind: "risks" }}
-                  notes={notesForPart(decision.notes ?? [], (p) => p.kind === "risks")}
-                  canComment={canComment}
-                  savingNote={mutations.addNote.isPending}
-                  onSubmitNote={handleSubmitNote}
-                  onDeleteNote={handleDeleteNote}
-                />
-              ) : activePlaceId === "findings" ? (
-                <FindingsPlace
-                  decision={decision}
-                  canComment={canComment}
-                  savingNote={mutations.addNote.isPending}
-                  onSubmitNote={handleSubmitNote}
-                  onDeleteNote={handleDeleteNote}
-                />
-              ) : activePlaceId === "questions" ? (
-                <QuestionsPlace
-                  decision={decision}
-                  answers={draft.state.questionAnswers}
-                  canEdit={canApprove && decision.open}
-                  onChangeAnswer={draft.setQuestionAnswer}
-                />
-              ) : activePlaceId === "notes" ? (
-                <NotesPlace
-                  notes={decision.notes ?? []}
-                  canDelete={canComment}
-                  onJump={(note) => {
-                    if (isProofPart(note.part)) {
-                      setShowProof(true);
-                    }
-                    selectPlace(placeIdForPart(note.part), note.passage, partKey(note.part));
-                  }}
-                  onDelete={handleDeleteNote}
-                />
-              ) : null}
+                  {activePlaceId === "overview" && decision.kind === "failure" && run ? (
+                    <section className="space-y-3 [overflow-wrap:anywhere]">
+                      <h2 className="font-semibold text-title2">{decision.node} failed</h2>
+                      <p className="text-label text-ink-muted">Commit {run.base_sha}</p>
+                      <ol className="divide-y divide-border-subtle">
+                        {run.failures
+                          ?.filter((f) => f.node === decision.node)
+                          .map((f) => (
+                            <li className="py-2 text-body" key={`${f.visit}-${f.at}`}>
+                              Attempt {f.visit} · {f.kind.replaceAll("_", " ")}
+                              {f.exit_code != null ? ` · Exit ${f.exit_code}` : ""} ·{" "}
+                              {new Date(f.at).toLocaleString()}
+                            </li>
+                          ))}
+                      </ol>
+                      <p className="text-label text-ink-muted">
+                        Raw output is not included in this review. Inspect {decision.node} in{" "}
+                        {run.workflow} at the commit above.
+                      </p>
+                      <Link
+                        className="inline-flex min-h-10 items-center text-tone-accent-fg underline"
+                        to="/runs/$runId"
+                        params={{ runId }}
+                        search={{ tab: "events" }}
+                      >
+                        Inspect run events
+                      </Link>
+                      {decision.open ? (
+                        <div className="space-y-2">
+                          <h3 className="font-semibold">What happens next</h3>
+                          {decision.menu
+                            .filter((m) => m.offered)
+                            .map((m) => (
+                              <p className="text-body" key={m.option}>
+                                <strong>{m.label ?? m.option}</strong> ·{" "}
+                                {recoveryEffect(m.option, run.status === "stopped")}
+                              </p>
+                            ))}
+                        </div>
+                      ) : null}
+                    </section>
+                  ) : null}
+                  {activePlaceId === "overview" ? (
+                    <OverviewPlace decision={decision} onJumpPlace={(id) => selectPlace(id)} />
+                  ) : activePlaceId.startsWith("task:") ? (
+                    <TaskPlace
+                      decision={decision}
+                      taskId={activePlaceId.slice(5)}
+                      showProof={showProof}
+                      onToggleProof={() => setShowProof((prev) => !prev)}
+                      selectedBlockKey={selectedBlockKey}
+                      selectedRange={confirmOpen ? null : selectedRange}
+                      noteDrafts={draft.state.noteDrafts}
+                      canComment={canComment}
+                      savingNote={mutations.addNote.isPending}
+                      onSelectBlockRange={(bKey, range) => {
+                        setSelectedBlockKey(range ? bKey : null);
+                        setSelectedRange(range);
+                      }}
+                      onDraftChange={editNote}
+                      onSubmitNote={handleSubmitNote}
+                      onDeleteNote={handleDeleteNote}
+                      onOpenProofDrawer={(taskId, path, content) =>
+                        setDrawerProof({ taskId, path, content })
+                      }
+                    />
+                  ) : activePlaceId.startsWith("file:") ? (
+                    <ChangedFilePlace
+                      decision={decision}
+                      path={activePlaceId.slice(5)}
+                      selectedRange={confirmOpen ? null : selectedRange}
+                      noteDrafts={draft.state.noteDrafts}
+                      canComment={canComment}
+                      savingNote={mutations.addNote.isPending}
+                      onSelectRange={(range) => {
+                        setSelectedBlockKey(
+                          range ? `changed_file:${activePlaceId.slice(5)}` : null,
+                        );
+                        setSelectedRange(range);
+                      }}
+                      onDraftChange={editNote}
+                      onSubmitNote={handleSubmitNote}
+                      onDeleteNote={handleDeleteNote}
+                    />
+                  ) : activePlaceId === "choices" ? (
+                    <ChoicesPlace
+                      decision={decision}
+                      canComment={canComment}
+                      savingNote={mutations.addNote.isPending}
+                      onSubmitNote={handleSubmitNote}
+                      onDeleteNote={handleDeleteNote}
+                    />
+                  ) : activePlaceId === "out_of_scope" ? (
+                    <SimpleListPlace
+                      title="Out of scope"
+                      items={decision.plan?.out_of_scope ?? []}
+                      part={{ kind: "out_of_scope" }}
+                      notes={notesForPart(decision.notes ?? [], (p) => p.kind === "out_of_scope")}
+                      canComment={canComment}
+                      savingNote={mutations.addNote.isPending}
+                      onSubmitNote={handleSubmitNote}
+                      onDeleteNote={handleDeleteNote}
+                    />
+                  ) : activePlaceId === "risks" ? (
+                    <SimpleListPlace
+                      title="Risks"
+                      items={decision.plan?.risks ?? []}
+                      part={{ kind: "risks" }}
+                      notes={notesForPart(decision.notes ?? [], (p) => p.kind === "risks")}
+                      canComment={canComment}
+                      savingNote={mutations.addNote.isPending}
+                      onSubmitNote={handleSubmitNote}
+                      onDeleteNote={handleDeleteNote}
+                    />
+                  ) : activePlaceId === "findings" ? (
+                    <FindingsPlace
+                      decision={decision}
+                      canComment={canComment}
+                      savingNote={mutations.addNote.isPending}
+                      onSubmitNote={handleSubmitNote}
+                      onDeleteNote={handleDeleteNote}
+                    />
+                  ) : activePlaceId === "questions" ? (
+                    <QuestionsPlace
+                      decision={decision}
+                      answers={draft.state.questionAnswers}
+                      canEdit={canApprove && decision.open}
+                      onChangeAnswer={draft.setQuestionAnswer}
+                    />
+                  ) : activePlaceId === "notes" ? (
+                    <NotesPlace
+                      notes={decision.notes ?? []}
+                      canDelete={canComment}
+                      onJump={(note) => {
+                        if (isProofPart(note.part)) {
+                          setShowProof(true);
+                        }
+                        selectPlace(placeIdForPart(note.part), note.passage, partKey(note.part));
+                      }}
+                      onDelete={handleDeleteNote}
+                    />
+                  ) : null}
+                </div>
+              </main>
+            )}
+          </div>
+        </div>
+        <aside
+          aria-label="Decision"
+          className="flex min-h-0 max-lg:max-h-[45%] max-lg:data-[confirming=true]:max-h-[78%] shrink-0 flex-col lg:w-[min(31vw,380px)] lg:border-l lg:border-border-subtle lg:bg-surface-canvas"
+          data-confirming={confirmOpen}
+        >
+          {!confirmOpen && decision.open && (
+            <div className="hidden min-h-0 flex-1 overflow-y-auto lg:block divide-y divide-border-subtle [overflow-wrap:anywhere]">
+              <h2 className="flex items-center gap-2 h-11 px-5 text-title3 text-ink-primary">
+                <Diamond className="size-4 text-tone-warning-fg" />
+                {decision.plan
+                  ? "Plan review"
+                  : decision.kind === "failure"
+                    ? "Recovery"
+                    : "Decision"}
+              </h2>
+              {urgent[0] && (
+                <div className="space-y-2 p-5 text-label">
+                  <button
+                    type="button"
+                    onClick={() => selectPlace("findings")}
+                    className="inline-flex cursor-pointer gap-2 items-center text-tone-warning-fg hover:underline"
+                  >
+                    <Flag className="size-4" />
+                    {urgent.length} open {urgent.length === 1 ? "finding" : "findings"} →
+                  </button>
+                  <p>{urgent[0].summary}</p>
+                </div>
+              )}
+              {decision.kind !== "failure" && decision.question && decision.question !== title && (
+                <div className="space-y-2 p-5">
+                  <h3 className="text-caption text-ink-muted">Decision requested</h3>
+                  <p className="whitespace-pre-wrap text-body text-ink-primary">
+                    {decision.question}
+                  </p>
+                </div>
+              )}
+              {questions.length > 0 && activePlaceId !== "questions" && (
+                <div className="p-5">
+                  <button
+                    type="button"
+                    onClick={() => selectPlace("questions")}
+                    className="cursor-pointer text-label text-tone-accent-fg hover:underline"
+                  >
+                    {missingReq.length
+                      ? `Answer ${missingReq.length} required ${missingReq.length === 1 ? "question" : "questions"}`
+                      : "Review answers"}{" "}
+                    →
+                  </button>
+                </div>
+              )}
+              {decision.kind !== "failure" &&
+                decision.menu.some(
+                  (entry) => entry.offered && (entry.to_node || entry.next_nodes?.length),
+                ) && (
+                  <section className="space-y-3 p-5">
+                    <h3 className="text-caption text-ink-muted">What happens next</h3>
+                    {decision.menu
+                      .filter(
+                        (entry) => entry.offered && (entry.to_node || entry.next_nodes?.length),
+                      )
+                      .map((entry) => (
+                        <p key={entry.option} className="text-label text-ink-primary">
+                          <strong>{entry.label || entry.option}</strong> →{" "}
+                          {entry.to_node || entry.next_nodes?.join(", ")}
+                        </p>
+                      ))}
+                  </section>
+                )}
+              {unsent.length > 0 && (
+                <div className="p-5 text-label text-ink-muted">
+                  {unsent.length} private {unsent.length === 1 ? "draft" : "drafts"} in this tab
+                </div>
+              )}
             </div>
-          </main>
-        )}
+          )}
+          <DecisionBar
+            stopped={run?.status === "stopped"}
+            decision={decision}
+            actorKey={actorId}
+            runRevision={
+              runQuery.isFetching || decisionQuery.isFetching ? undefined : run?.revision
+            }
+            signingIssue={signingIssue}
+            noteCount={decision.notes?.length ?? 0}
+            unsentCount={unsent.length}
+            places={places}
+            openedPlaces={mergedOpenedPlaces}
+            missingQuestions={missingReq}
+            answerText={draft.state.answerText}
+            canResolve={canApprove}
+            otherDecisions={remaining.length}
+            resolving={mutations.resolveDecision.isPending}
+            resolveError={
+              mutations.resolveDecision.variables?.decision_id === decision.id
+                ? mutations.resolveDecision.error
+                : null
+            }
+            onAnswerTextChange={draft.setAnswerText}
+            onJumpToQuestions={() => selectPlace("questions")}
+            onJumpToPlace={(id) => selectPlace(id)}
+            onConfirmOpenChange={handleConfirmOpenChange}
+            onReadAgain={() =>
+              decisionQuery.refetch().then((read) => (read.isError ? undefined : read.data))
+            }
+            onResolve={(option, text) => {
+              if (run?.revision === undefined) {
+                return;
+              }
+              const answersPayload =
+                questions.length > 0
+                  ? buildSubmitAnswers(questions, draft.state.questionAnswers)
+                  : undefined;
+              mutations.resolveDecision.mutate(
+                {
+                  run_id: runId,
+                  decision_id: decisionId,
+                  option,
+                  text,
+                  expected_revision: run.revision,
+                  ...(answersPayload ? { answers: answersPayload } : {}),
+                },
+                {
+                  onSuccess: () => {
+                    draft.resolve();
+                  },
+                },
+              );
+            }}
+            containerRef={decisionBarRef}
+          />
+        </aside>
       </div>
-
-      {/* Pinned bottom 2-step Decision Bar (always visible above the fold at 1440x900 & 728px) */}
-      <DecisionBar
-        decision={decision}
-        actorKey={actorId}
-        runRevision={run?.revision}
-        noteCount={decision.notes?.length ?? 0}
-        places={places}
-        openedPlaces={mergedOpenedPlaces}
-        missingQuestions={missingReq}
-        answerText={draft.state.answerText}
-        canResolve={canApprove}
-        otherDecisions={remaining.length}
-        resolving={mutations.resolveDecision.isPending}
-        resolveError={
-          mutations.resolveDecision.variables?.decision_id === decision.id
-            ? mutations.resolveDecision.error
-            : null
-        }
-        onAnswerTextChange={draft.setAnswerText}
-        onJumpToQuestions={() => selectPlace("questions")}
-        onJumpToPlace={(id) => selectPlace(id)}
-        onConfirmOpenChange={handleConfirmOpenChange}
-        onReadAgain={() =>
-          decisionQuery.refetch().then((read) => (read.isError ? undefined : read.data))
-        }
-        onResolve={(option, text) => {
-          if (run?.revision === undefined) {
-            return;
-          }
-          const answersPayload =
-            questions.length > 0
-              ? buildSubmitAnswers(questions, draft.state.questionAnswers)
-              : undefined;
-          mutations.resolveDecision.mutate(
-            {
-              run_id: runId,
-              decision_id: decisionId,
-              option,
-              text,
-              expected_revision: run.revision,
-              ...(answersPayload ? { answers: answersPayload } : {}),
-            },
-            {
-              onSuccess: () => {
-                draft.clear();
-              },
-            },
-          );
-        }}
-        containerRef={decisionBarRef}
-      />
 
       {/* Layer 3 On-Demand Proof File Drawer */}
       <EvidenceDrawer

@@ -173,8 +173,8 @@ test.describe("Live Workspace Stages E2E", () => {
       await expect(page.getByRole("heading", { name: orgName })).toBeVisible();
       await expect(page.getByText(`team:${teamId}`)).toBeVisible();
 
-      await page.getByRole("button", { name: "More destinations" }).click();
-      await page.getByRole("menuitem", { name: "Workspace" }).click();
+      await page.getByRole("button", { name: /^More( destinations)?$/ }).click();
+      await page.getByRole("menuitem", { name: "Workspace overview" }).click();
       await expect(page).toHaveURL(/\/workspace/);
       await page.getByRole("button", { name: "New workspace" }).first().click();
       const wsDialog = page.getByRole("dialog", { name: "New workspace" });
@@ -391,7 +391,19 @@ test.describe("Live Workspace Stages E2E", () => {
       await expect(drawerInputs.getByRole("textbox")).toHaveCount(0);
       await drawer.getByRole("button", { name: "Close drawer" }).click();
 
-      await row.getByRole("button", { name: "Review request" }).click();
+      await page.evaluate(
+        (scope) => {
+          window.localStorage.setItem("yunta.web.workspaceProject", JSON.stringify(scope));
+        },
+        { activeWorkspace: ownerWsId, activeProject: ownerProjId },
+      );
+      await page.goto(`${BASE_URL}/inbox`);
+      const requests = page.getByRole("region", { name: "Team requests" });
+      await expect(requests.getByText(requestText, { exact: true })).toBeVisible();
+      await expect
+        .poll(() => page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth))
+        .toBeLessThanOrEqual(1);
+      await requests.getByRole("button", { name: "Review request" }).click();
       const reviewDialog = page.getByRole("dialog", { name: "Review team request" });
       const reviewInputs = reviewDialog.getByRole("region", {
         name: "Submitted operation inputs",
@@ -406,7 +418,11 @@ test.describe("Live Workspace Stages E2E", () => {
       await acceptBtn.click();
       await expect(reviewDialog).toHaveCount(0, { timeout: 10_000 });
 
-      const runLink = row.getByRole("link", { name: /^Run / });
+      await expect(requests.getByText(requestText, { exact: true })).toHaveCount(0);
+      const runLink = page
+        .getByRole("status")
+        .filter({ hasText: "Request started" })
+        .getByRole("link", { name: /^Run / });
       await expect(runLink).toBeVisible({ timeout: 10_000 });
       const runHref = await runLink.getAttribute("href");
       const runMatch = runHref?.match(/\/runs\/([^/?#]+)/);
@@ -415,7 +431,9 @@ test.describe("Live Workspace Stages E2E", () => {
 
       await runLink.click();
       await expect(page).toHaveURL(/\/runs\//);
-      const openDecisionLink = page.getByRole("link", { name: "Open waiting decision" });
+      const openDecisionLink = page.getByRole("link", {
+        name: /Review changes|Review failure|Review decision|View decision/,
+      });
       await expect(openDecisionLink).toBeVisible({ timeout: 10_000 });
       await openDecisionLink.click();
       await expect(page).toHaveURL(/\/decisions\//);

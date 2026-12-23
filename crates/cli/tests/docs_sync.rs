@@ -99,6 +99,9 @@ fn substitute_placeholder(token: &str) -> String {
         if inner.contains("sha") {
             return "0123456789abcdef".to_string();
         }
+        if inner.ends_with("run-id") {
+            return yunta_domain::id::RunId::from_parts(1_700_000_000_000, 1).to_string();
+        }
         if inner.contains("path") || inner.contains("file") || inner.contains("dir") {
             return "demo.yaml".to_string();
         }

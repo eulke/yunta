@@ -1272,6 +1272,29 @@ runners:
 
     // 1. `Method::ConfigSave` requires Role::Admin; Runner is refused and remote Admin person is forbidden.
     assert_eq!(Method::ConfigSave.min_role(), Role::Admin);
+    let forbidden = call_rpc(
+        &disp,
+        &remote_admin(),
+        "config.edit",
+        json!({"scope":"person","source":"version: 1\n"}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(forbidden.code, ErrorCode::Forbidden);
+    let preview = call_rpc(
+        &disp,
+        &remote_viewer(),
+        "config.edit",
+        json!({"scope":"project","source":"version: 1\n","edits":[{"op":"set","path":["metrics","enabled"],"value":false}]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(preview["values"]["metrics"]["enabled"], false);
+    assert!(!preview.to_string().contains("private-argument"));
+    assert_eq!(
+        std::fs::read_to_string(repo.join(".yunta/config.yaml")).unwrap(),
+        project_yaml
+    );
     let runner_save_err = call_rpc(
         &disp,
         &remote_runner(),

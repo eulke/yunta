@@ -1,66 +1,62 @@
-import { Link, useNavigate } from "@tanstack/react-router";
-import {
-  AlertTriangle,
-  Archive,
-  Check,
-  CheckCircle2,
-  Copy,
-  Download,
-  OctagonX,
-  Play,
-  RefreshCw,
-  Send,
-  Square,
-} from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { Link, useLocation, useNavigate } from "@tanstack/react-router";
+import { AlertTriangle, ArrowLeft, ArrowRight } from "lucide-react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { ConfirmModal } from "../../components/ConfirmModal";
+import { RunAction, RunTabs, rowAction } from "../../components/RunAction";
 import { RunTarget } from "../../components/RunTarget";
-import {
-  EmptyState,
-  ErrorBanner,
-  LoadingSkeleton,
-  MaintenanceNotice,
-} from "../../components/StateNotice";
+import { ErrorBanner, LoadingSkeleton, MaintenanceNotice } from "../../components/StateNotice";
 import { Button, TonePill } from "../../components/ui";
-import { formatRelativeAge, formatStopReason, formatTokens, shortRunId } from "../../lib/format";
+import { formatStopReason, formatTokens, shortRunId } from "../../lib/format";
 import { runStatusTone } from "../../lib/ui-helpers";
 import { hasMinimumRole } from "../../protocol/client";
-import type { GraphNodeView } from "../../protocol/generated";
 import {
   useMaintenanceState,
+  useOptionalRealtimeConnectionState,
+  usePolicyStatus,
   useRun,
   useRunEvents,
   useRunMutations,
-  useRunReceipt,
+  useRuns,
   useRunTopicSubscription,
-  useRunVerify,
-  useVoiceMessages,
   useWorkflowGraph,
   useWorkflows,
+  useWorkspaceAccess,
 } from "../../protocol/queries";
+import { formatDurationMs } from "../health/healthData";
+import { baselineCents } from "../health/healthHistory";
+import { RunActivity } from "./RunActivity";
+import { RunConversation } from "./RunConversation";
+import { CopyValue, RunReceipt } from "./RunReceipt";
+import { RunTimeline } from "./RunTimeline";
+import { focusStep, runDecision, statusOf } from "./runView";
 
 export type RunDetailTab = "map" | "logs" | "receipt" | "events";
 
-function nodeStatusColor(status: string | null | undefined): string {
-  switch (status) {
-    case "done":
-    case "finished":
-      return "var(--s-tone-success-border)";
-    case "running":
-      return "var(--s-tone-info-border)";
-    case "waiting":
-      return "var(--s-tone-warning-border)";
-    case "stopped":
-    case "failed":
-      return "var(--s-tone-danger-border)";
-    default:
-      return "var(--s-border-default)";
-  }
-}
+const StartRunDialog = lazy(async () => ({
+  default: (await import("../work/StartRunDialog")).StartRunDialog,
+}));
 
-export function RunDetailPage({ runId, tab }: { runId: string; tab: RunDetailTab }) {
+const tabs = [
+  ["map", "Steps"],
+  ["logs", "Live"],
+  ["events", "Events"],
+  ["receipt", "Receipt"],
+] as const;
+export function RunDetailPage({
+  runId,
+  tab: requested,
+}: {
+  runId: string;
+  tab?: RunDetailTab | undefined;
+}) {
   const navigate = useNavigate();
+  const source = useLocation({ select: (l) => l.state.runList });
   const { initQuery, maintenanceReason, workspaceReady } = useMaintenanceState();
+  const policy = usePolicyStatus(workspaceReady);
+  const showCost =
+    policy.isSuccess &&
+    policy.data?.policy?.metrics_allowed !== false &&
+    !policy.data?.policy?.metrics_groups_deny?.includes("economics");
   const runQuery = useRun(runId, workspaceReady);
   const run = runQuery.data;
   const runProject = run?.project && run.project !== "default" ? run.project : null;
@@ -93,33 +89,44 @@ export function RunDetailPage({ runId, tab }: { runId: string; tab: RunDetailTab
     return { run: run.id };
   })();
 
+  const [initial, setInitial] = useState<RunDetailTab>();
+  const [eventStep, setEventStep] = useState<string>();
+  const hasDecision = run?.decisions.some((d) => d.open);
+  const landing =
+    run?.status === "running" && !hasDecision && run.sessions.some((s) => s.active && !s.parked)
+      ? "logs"
+      : "map";
+  const tab = requested ?? initial ?? landing;
+  useEffect(() => {
+    if (run && !initial) setInitial(landing);
+  }, [run, initial, landing]);
+  const connected = useOptionalRealtimeConnectionState() === "connected";
+  const [resuming, setResuming] = useState(false);
   useRunTopicSubscription(workspaceReady ? runId : undefined, tab === "logs", run?.revision);
-
-  const graphQuery = useWorkflowGraph(null, runId, workspaceReady);
-  const eventsQuery = useRunEvents(runId, workspaceReady && tab === "events");
-  const receiptQuery = useRunReceipt(runId, workspaceReady && tab === "receipt");
-  const verifyQuery = useRunVerify(runId, workspaceReady && tab === "receipt");
-  const voiceMessages = useVoiceMessages(runId);
+  const graphQuery = useWorkflowGraph(null, runId, workspaceReady && tab === "map");
+  const eventsQuery = useRunEvents(runId, workspaceReady && (tab === "map" || tab === "events"));
+  const events = eventsQuery.data?.items ?? [];
+  const corrections = useRuns(
+    true,
+    workspaceReady && run?.status === "stopped",
+    run?.target?.project_id ?? run?.project,
+    run?.target?.workspace,
+  );
   const mutations = useRunMutations();
 
-  const canRun = hasMinimumRole(initQuery.data?.role, "runner");
-  const [copiedId, setCopiedId] = useState(false);
+  const access = useWorkspaceAccess(workspaceReady, { run });
+  const canRun = access.canStart && hasMinimumRole(initQuery.data?.role, "runner");
+
+  const [correcting, setCorrecting] = useState(false);
+  const [stopping, setStopping] = useState(false);
   const [closeOpen, setCloseOpen] = useState(false);
-  const [autoTail, setAutoTail] = useState(true);
-  const [steerText, setSteerText] = useState("");
-  const logEndRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    if (tab === "logs" && autoTail && voiceMessages.length > 0) {
-      logEndRef.current?.scrollIntoView({ block: "end" });
-    }
-  }, [tab, autoTail, voiceMessages]);
-
-  const setTab = (next: RunDetailTab) => {
+  const setTab = (next: RunDetailTab, step?: string) => {
+    setEventStep(step);
     void navigate({
       to: "/runs/$runId",
       params: { runId },
       search: { tab: next },
+      state: (state) => state,
       replace: true,
     });
   };
@@ -149,7 +156,22 @@ export function RunDetailPage({ runId, tab }: { runId: string; tab: RunDetailTab
   }
 
   const pending = run.decisions.filter((d) => d.open);
-  const openDecision = pending[0];
+  const canApprove =
+    access.canApproveActiveProject && hasMinimumRole(initQuery.data?.role, "approver");
+  const openDecision = runDecision(run, canApprove);
+  const current = focusStep(run, openDecision);
+  const target = run.target?.project_id ?? run.project ?? "default";
+  const failure = run.failures?.findLast((f) => f.node === current);
+  const outcome = run.delivery.at(-1);
+  const final = run.status === "finished" || run.status === "closed";
+  const related = corrections.data?.items?.filter((r) => r.corrects === run.id) ?? [];
+  const started = events.find((e) => e.body.kind === "run_created");
+  const finished = events.find(
+    (e) => e.body.kind === "run_finished" || e.body.kind === "run_closed",
+  );
+  const resolution = run.decisions.findLast(
+    (d) => !d.open && d.kind === "failure",
+  )?.resolved_option;
   const measured = run.sessions.flatMap((s) =>
     s.accounting ? [{ session: s, totals: s.accounting }] : [],
   );
@@ -159,41 +181,40 @@ export function RunDetailPage({ runId, tab }: { runId: string; tab: RunDetailTab
     .flatMap((node) => Object.values(node.review_roles ?? {}));
   const reserved = measured.reduce((sum, s) => sum + (s.totals.reserved_weighted ?? 0), 0);
   const remaining = Math.max(0, run.usage.cap - run.usage.weighted_tokens - live - reserved);
-  const activeSession = run.sessions.find((s) => s.active);
   const stopReasonText = formatStopReason(run.stop_reason);
-
   return (
-    <main className="mx-auto w-full max-w-5xl px-4 py-7 md:px-9 md:py-9">
-      <div className="flex flex-wrap items-start justify-between gap-4">
-        <div className="min-w-0 space-y-1.5">
-          <div className="flex flex-wrap items-center gap-2">
-            <Link
-              to="/work"
-              className="text-caption text-ink-muted hover:text-ink-primary hover:underline"
-            >
-              Work
-            </Link>
-            <span className="text-caption text-ink-muted">/</span>
-            <TonePill tone={runStatusTone(run.status)}>
-              {run.status === "waiting" ? "needs you" : run.status}
-            </TonePill>
-            <button
-              type="button"
-              onClick={() => {
-                void navigator.clipboard?.writeText(run.id);
-                setCopiedId(true);
-                setTimeout(() => setCopiedId(false), 1500);
-              }}
-              title={`Copy full run ID: ${run.id}`}
-              className="inline-flex items-center gap-1 rounded-xs bg-surface-subtle px-1.5 py-0.5 font-mono text-code text-ink-primary hover:bg-ctrl-highlight cursor-pointer"
-            >
-              <span>{shortRunId(run.id)}</span>
-              {copiedId ? (
-                <Check className="h-3 w-3 text-tone-success-fg" />
-              ) : (
-                <Copy className="h-3 w-3 text-ink-muted" />
-              )}
-            </button>
+    <main className="mx-auto w-full min-w-0 max-w-5xl px-4 py-4 md:px-9 md:py-7 text-ink-primary [overflow-wrap:anywhere]">
+      <div className="flex items-center gap-x-2 flex-wrap text-label text-ink-muted">
+        <Link
+          className={rowAction}
+          to="/work"
+          search={source?.filters ?? {}}
+          state={{ returnRow: source?.id }}
+        >
+          <ArrowLeft className="size-4" />
+          Runs
+        </Link>
+        <span>/</span>
+        <CopyValue value={run.id} label={shortRunId(run.id)} />
+        <TonePill tone={runStatusTone(run.status)}>
+          {run.status === "waiting" ? statusOf(run, openDecision, canApprove) : run.status}
+        </TonePill>
+      </div>
+      <div className="mt-2 flex items-start justify-between flex-wrap gap-3">
+        <div className="min-w-0 flex-1 basis-80">
+          <h1 className="text-[1.4rem] md:text-[1.65rem] leading-tight font-semibold tracking-tight">
+            {run.request?.trim() || run.workflow}
+          </h1>
+          <div className="mt-2 flex items-center flex-wrap gap-x-2 text-label text-ink-muted">
+            <span>
+              {run.target?.workspace ? (
+                <>
+                  <span>{run.target.workspace}</span> /{" "}
+                </>
+              ) : null}
+              <span>{target}</span>
+            </span>{" "}
+            ·
             {editorLinkTarget ? (
               <Link
                 to="/editor/$workflow"
@@ -217,193 +238,188 @@ export function RunDetailPage({ runId, tab }: { runId: string; tab: RunDetailTab
                 {run.workflow}
               </span>
             )}
-          </div>
-
-          <h1 className="text-title1 text-ink-primary">
-            {run.request?.trim() || `Run ${shortRunId(run.id)}`}
-          </h1>
-
-          <RunTarget target={run.target} branch={run.branch} project={run.project} />
-
-          <div className="flex flex-wrap items-center gap-3 text-caption text-ink-muted tabular-nums">
-            <span className="font-mono">ID: {run.id}</span>
-            <span>·</span>
-            <span>rev {run.revision}</span>
-            <span>·</span>
-            <span>{formatTokens(run.usage.weighted_tokens)} weighted tokens</span>
-            <span>·</span>
-            {live > 0 && <span>{formatTokens(live)} in progress</span>}
-            {reserved > 0 && <span>{formatTokens(reserved)} reserved</span>}
-            {measured.some(({ totals }) => totals.uncertain) && <span>Usage uncertain</span>}
-            {run.usage.cap > 0 && <span>{formatTokens(remaining)} remaining</span>}
             <span>
-              {run.tasks.filter((t) => t.status === "passed").length}/{run.tasks.length} tasks
+              · {run.branch ?? "Base"}{" "}
+              <span className="font-mono">{run.base_sha.slice(0, 10)}</span>
             </span>
-            {roles.length > 0 && (
-              <span>
-                {roles.filter(Boolean).length}/{roles.length} review reports on this candidate
-              </span>
-            )}
           </div>
         </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          {openDecision ? (
-            <Link
-              to="/runs/$runId/decisions/$decisionId"
-              params={{ runId: run.id, decisionId: openDecision.id }}
-              className="inline-flex items-center gap-1.5 rounded-sm bg-ctrl-primary-bg px-3 py-1.5 text-label font-medium text-ctrl-primary-ink hover:bg-ctrl-primary-highlight"
-            >
-              {pending.length > 1
-                ? `Review ${pending.length} pending decisions`
-                : "Open waiting decision"}
-            </Link>
+        {openDecision ? (
+          <RunAction
+            run={run}
+            decision={openDecision}
+            canApprove={canApprove}
+            primary
+            actorId={initQuery.data?.actor_id}
+          />
+        ) : null}
+      </div>
+      {openDecision || run.status === "stopped" ? (
+        <section className="mt-4 rounded-lg bg-surface-subtle px-4 py-3 space-y-2">
+          <h2 className="font-semibold text-body">
+            {current}
+            {current ? " · " : ""}
+            {failure
+              ? `Attempt ${failure.visit} failed${failure.exit_code != null ? ` · Exit ${failure.exit_code}` : ""}`
+              : run.status === "stopped"
+                ? "Stopped"
+                : statusOf(run, openDecision, canApprove)}
+          </h2>
+          {stopReasonText ? (
+            <p className="text-tone-danger-fg text-label">{stopReasonText}</p>
           ) : null}
-          {canRun && (run.status === "running" || run.status === "waiting") ? (
-            <Button
-              variant="secondary"
-              size="sm"
-              disabled={mutations.stopRun.isPending}
-              onClick={() => mutations.stopRun.mutate({ run_id: run.id })}
-            >
-              <Square className="h-3.5 w-3.5" />
-              Stop
-            </Button>
+          {openDecision?.kind === "failure" && (
+            <p className="text-label">
+              Review the failed step and its attempts before choosing how to recover.
+            </p>
+          )}
+          {openDecision && (!canApprove || openDecision.can_resolve === false) ? (
+            <p className="text-label">
+              An authorized approver must decide. You can inspect the evidence.
+            </p>
           ) : null}
-          {canRun && run.status === "stopped" ? (
-            <Button
-              variant="primary"
-              size="sm"
-              disabled={mutations.resumeRun.isPending}
-              onClick={() => mutations.resumeRun.mutate({ run_id: run.id })}
-            >
-              <Play className="h-3.5 w-3.5" />
-              Resume
-            </Button>
+          {failure ? (
+            <details className="text-label">
+              <summary className="cursor-pointer text-tone-accent-fg py-2">How to recover</summary>
+              <p>
+                Check {failure.node} in {run.workflow} at commit {run.base_sha}. Retry runs the same
+                step on this commit. For a code change, stop, commit your fix and prepare a
+                correction.
+              </p>
+              <p className="mt-2">Practice locally without a provider in a separate project.</p>
+              <code>yunta practice --failure</code>
+              <CopyValue value="yunta practice --failure" label="Copy practice command" />
+            </details>
           ) : null}
-          {canRun &&
-          (run.status === "running" || run.status === "waiting" || run.status === "stopped") ? (
+          {pending.length > 1 ? (
+            <p className="text-label">
+              {pending.length} pending decisions · Open each step below to review.
+            </p>
+          ) : null}
+          {run.status === "stopped" && (
             <>
+              <p className="text-body">
+                {resolution === "retry"
+                  ? "Retry recorded. No new attempt starts until you resume. "
+                  : ""}
+                Resume keeps this run’s base. To test a new commit, prepare a correction.
+              </p>
+              {canRun ? (
+                <div className="flex flex-wrap gap-2">
+                  <Button
+                    variant={failure ? "primary" : "secondary"}
+                    onClick={() => setCorrecting(true)}
+                  >
+                    Prepare correction
+                  </Button>
+                  <Button
+                    variant={failure ? "secondary" : "primary"}
+                    onClick={() => setResuming(true)}
+                  >
+                    Resume
+                  </Button>
+                </div>
+              ) : null}
+            </>
+          )}
+        </section>
+      ) : null}
+      {final ? (
+        <section className="py-3 space-y-1">
+          <h2 className="font-semibold text-title2">
+            {run.outcome === "delivered"
+              ? "Delivered"
+              : run.outcome === "no_changes"
+                ? "Finished without changes"
+                : run.status === "closed"
+                  ? "Closed"
+                  : "Finished"}
+          </h2>
+          <p className="text-label">
+            Commit {outcome?.commit || run.head_commit}
+            {outcome
+              ? ` · ${outcome.passed_checks} checks passed · ${outcome.failed_checks} failed`
+              : ""}
+          </p>
+          {run.receipt ? (
+            <button className={rowAction} type="button" onClick={() => setTab("receipt")}>
+              View receipt <ArrowRight className="size-4" />
+            </button>
+          ) : (
+            <p className="text-label">No receipt recorded for this run.</p>
+          )}
+        </section>
+      ) : null}
+      {run.corrects ? (
+        <p className="text-label">
+          Correction for{" "}
+          <Link className={rowAction} to="/runs/$runId" params={{ runId: run.corrects }}>
+            {shortRunId(run.corrects)}
+          </Link>
+        </p>
+      ) : null}
+      {related.map((item) => (
+        <Link className={rowAction} key={item.id} to="/runs/$runId" params={{ runId: item.id }}>
+          Correction {shortRunId(item.id)} · {item.outcome ?? item.status}{" "}
+          <ArrowRight className="size-4" />
+        </Link>
+      ))}
+      {run.status === "stopped" && corrections.isError ? (
+        <ErrorBanner error={corrections.error} onRetry={() => void corrections.refetch()} />
+      ) : null}
+      <div className="flex items-center gap-x-3 justify-between flex-wrap my-1">
+        <details className="group min-w-0 open:basis-full">
+          <summary className="text-label text-ink-muted cursor-pointer py-2.5">
+            Repository and permissions
+          </summary>
+          <p className="text-label text-ink-body mb-1">
+            {canRun ? "You can control this run." : "Read-only run controls."}{" "}
+            {canApprove && openDecision?.can_resolve !== false
+              ? "You can review eligible decisions."
+              : "An authorized approver signs decisions."}
+          </p>
+          {run.target ? (
+            <RunTarget target={run.target} branch={run.branch} project={run.project} compact />
+          ) : (
+            <p className="text-caption text-ink-muted">
+              {target} · {run.workflow} · Base {run.base_sha}
+            </p>
+          )}
+        </details>
+        {!final && canRun ? (
+          <div className="flex items-center gap-x-2 flex-wrap">
+            {run.pull_request ? (
               <Button
-                variant="secondary"
-                size="sm"
+                variant="ghost"
                 disabled={mutations.syncRun.isPending}
                 onClick={() => mutations.syncRun.mutate(run.id)}
               >
-                <RefreshCw className="h-3.5 w-3.5" />
-                Sync
+                Refresh PR status
               </Button>
-              <Button
-                variant="ghost"
-                size="sm"
-                onClick={() => {
-                  mutations.closeRun.reset();
-                  setCloseOpen(true);
-                }}
-              >
-                <Archive className="h-3.5 w-3.5 text-tone-danger-fg" />
-                Close
+            ) : null}
+            {run.status !== "stopped" ? (
+              <Button variant="ghost" onClick={() => setStopping(true)}>
+                Stop
               </Button>
-            </>
-          ) : null}
-        </div>
-      </div>
-
-      {measured.length > 0 && (
-        <details className="mt-4 rounded-md border border-line-subtle px-4 py-3">
-          <summary className="cursor-pointer text-label text-ink-primary">
-            Token usage by session
-          </summary>
-          <p className="mt-2 text-caption text-ink-muted">
-            Completed turns include reasoning in output. A blank breakdown means the provider did
-            not report it. Live usage appears separately.
-          </p>
-          <div className="mt-3 overflow-x-auto">
-            <table className="w-full whitespace-nowrap text-right text-caption tabular-nums">
-              <thead className="text-ink-muted">
-                <tr>
-                  {[
-                    "Task or node",
-                    "Model",
-                    "Visit",
-                    "Turns",
-                    "Repairs",
-                    "Weighted",
-                    "Live",
-                    "Reserved",
-                    "New input",
-                    "Cache read",
-                    "Cache write",
-                    "Output",
-                    "Reasoning",
-                    "Prompt bytes",
-                    "Tools / errors",
-                  ].map((label) => (
-                    <th key={label} className="px-2 py-1.5 font-medium first:text-left">
-                      {label}
-                    </th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody>
-                {measured.map(({ session: s, totals: a }) => (
-                  <tr key={s.id} className="border-t border-line-subtle">
-                    <th className="px-2 py-2 text-left font-medium" title={s.id}>
-                      {a.task ?? a.review_role ?? s.node}
-                      {a.reviewed_commit === run.head_commit && a.reviewed_commit
-                        ? " · reviewed"
-                        : ""}
-                      {a.uncertain ? " · uncertain" : ""}
-                    </th>
-                    <td className="px-2">
-                      {s.model}
-                      {a.requested_effort ? ` · ${a.requested_effort}` : ""}
-                    </td>
-                    {Object.entries({
-                      visit: s.visit,
-                      turns: a.turns,
-                      repairs: a.repair_turns,
-                      weighted: a.tokens.weighted_tokens,
-                      live: a.in_flight_weighted,
-                      reserved: a.reserved_weighted,
-                      input: a.tokens.uncached_input,
-                      read: a.tokens.cache_read,
-                      write: a.tokens.cache_write,
-                      output: a.tokens.output,
-                      reasoning: a.reasoning,
-                      bytes: a.prompt_bytes,
-                    }).map(([key, n]) => (
-                      <td
-                        key={key}
-                        title={
-                          key === "bytes"
-                            ? Object.entries(a.prompt_parts ?? {})
-                                .map(([part, n]) => `${part} ${n} bytes`)
-                                .join(", ")
-                            : undefined
-                        }
-                        className="px-2"
-                      >
-                        {n?.toLocaleString() ?? "—"}
-                      </td>
-                    ))}
-                    <td className="px-2">
-                      {a.tool_calls} / {a.tool_errors}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+            ) : null}
+            <Button
+              variant="ghost"
+              onClick={() => {
+                mutations.closeRun.reset();
+                setCloseOpen(true);
+              }}
+            >
+              Close
+            </Button>
           </div>
-        </details>
-      )}
-
-      {mutations.stopRun.isError ? (
+        ) : null}
+      </div>
+      {mutations.stopRun.isError && !stopping ? (
         <div className="mt-4">
           <ErrorBanner error={mutations.stopRun.error} />
         </div>
       ) : null}
-      {mutations.resumeRun.isError ? (
+      {!resuming && mutations.resumeRun.isError ? (
         <div className="mt-4">
           <ErrorBanner error={mutations.resumeRun.error} />
         </div>
@@ -419,12 +435,6 @@ export function RunDetailPage({ runId, tab }: { runId: string; tab: RunDetailTab
         </div>
       ) : null}
 
-      {stopReasonText ? (
-        <div className="mt-4 rounded-md border border-tone-danger-border bg-tone-danger-bg px-4 py-2.5 text-label text-tone-danger-fg">
-          {stopReasonText}
-        </div>
-      ) : null}
-
       {run.worker_recovery ? (
         <div className="mt-4 flex items-center gap-2.5 rounded-md border border-tone-warning-border bg-tone-warning-bg px-4 py-2.5 text-label text-tone-warning-fg">
           <AlertTriangle className="h-4 w-4 shrink-0" />
@@ -437,122 +447,34 @@ export function RunDetailPage({ runId, tab }: { runId: string; tab: RunDetailTab
         </div>
       ) : null}
 
-      {/* Tabs */}
+      <RunTabs name="Run views" tabs={tabs} active={tab} select={(key) => setTab(key)} />
       <div
-        role="tablist"
-        aria-label="Run views"
-        className="mt-6 flex items-center gap-1 border-b border-border-subtle"
+        role="tabpanel"
+        id="run-panel"
+        aria-labelledby={`run-tab-${tab}`}
+        className="pt-4 min-w-0"
       >
-        {(
-          [
-            ["map", "Route & Tasks"],
-            ["logs", "Live Voice"],
-            ["receipt", "Receipt"],
-            ["events", "Event Log"],
-          ] as const
-        ).map(([key, label]) => (
-          <button
-            key={key}
-            role="tab"
-            type="button"
-            aria-selected={tab === key}
-            onClick={() => setTab(key)}
-            className={`border-b-2 px-3.5 py-2 text-label font-medium transition-colors cursor-pointer ${
-              tab === key
-                ? "border-tone-accent-solid text-ink-primary"
-                : "border-transparent text-ink-muted hover:text-ink-primary"
-            }`}
-          >
-            {label}
-          </button>
-        ))}
-      </div>
-
-      <div className="mt-5">
+        <div hidden={tab !== "logs"}>
+          <RunConversation
+            run={run}
+            connected={connected}
+            canRun={canRun}
+            shown={tab === "logs"}
+            showEvents={() => setTab("events")}
+          />
+        </div>
         {tab === "map" ? (
-          <div className="space-y-6">
+          <div className="space-y-4">
             {graphQuery.isError ? (
               <ErrorBanner error={graphQuery.error} onRetry={() => void graphQuery.refetch()} />
-            ) : graphQuery.data && graphQuery.data.nodes.length > 0 ? (
-              <section className="rounded-md border border-border-subtle bg-surface-base p-4">
-                <h2 className="text-label font-medium text-ink-muted">Workflow route</h2>
-                <RunDagSvg
-                  nodes={graphQuery.data.nodes.map((gn) => {
-                    const live = run.route.nodes.find((rn) => rn.path === gn.id);
-                    return live ? { ...gn, status: live.status } : gn;
-                  })}
-                  edges={graphQuery.data.edges}
-                  onSelectNode={(node) => {
-                    // On loop-back nodes, always pick the latest open decision round first,
-                    // falling back to the latest resolved round for that node.
-                    const dec =
-                      run.decisions.findLast((d) => d.open && d.node === node.id) ??
-                      run.decisions.findLast((d) => d.node === node.id);
-                    if (dec) {
-                      void navigate({
-                        to: "/runs/$runId/decisions/$decisionId",
-                        params: { runId: run.id, decisionId: dec.id },
-                      });
-                    }
-                  }}
-                />
-              </section>
             ) : null}
-
-            <section className="rounded-md border border-border-subtle bg-surface-base">
-              <div className="border-b border-border-subtle px-4 py-2.5">
-                <h2 className="text-label font-medium text-ink-primary">
-                  Nodes ({run.route.nodes.length})
-                </h2>
-              </div>
-              <ul className="divide-y divide-border-subtle">
-                {run.route.nodes.map((node) => {
-                  const matchingDec =
-                    pending.findLast((d) => d.node === node.path) ??
-                    run.decisions.findLast((d) => d.node === node.path);
-                  return (
-                    <li
-                      key={node.path}
-                      className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5"
-                    >
-                      <div className="flex items-center gap-2.5">
-                        <span className="font-mono text-code text-ink-primary">{node.path}</span>
-                        <TonePill
-                          tone={
-                            node.status === "done" || node.status === "finished"
-                              ? "success"
-                              : node.status === "waiting"
-                                ? "warning"
-                                : node.status === "running"
-                                  ? "info"
-                                  : node.status === "failed" || node.status === "stopped"
-                                    ? "danger"
-                                    : "neutral"
-                          }
-                        >
-                          {node.excluded_reason ?? node.status}
-                        </TonePill>
-                        {node.visits > 0 ? (
-                          <span className="text-caption text-ink-muted tabular-nums">
-                            {node.visits} {node.visits === 1 ? "visit" : "visits"}
-                          </span>
-                        ) : null}
-                      </div>
-                      {matchingDec ? (
-                        <Link
-                          to="/runs/$runId/decisions/$decisionId"
-                          params={{ runId: run.id, decisionId: matchingDec.id }}
-                          className="text-label text-tone-accent-fg hover:underline"
-                        >
-                          {matchingDec.open ? "Open decision →" : "View decision →"}
-                        </Link>
-                      ) : null}
-                    </li>
-                  );
-                })}
-              </ul>
-            </section>
-
+            <RunTimeline
+              run={run}
+              current={current}
+              events={events}
+              graph={graphQuery.data}
+              showEvents={(step) => setTab("events", step)}
+            />
             {run.tasks.length > 0 ? (
               <section className="rounded-md border border-border-subtle bg-surface-base">
                 <div className="border-b border-border-subtle px-4 py-2.5">
@@ -588,214 +510,202 @@ export function RunDetailPage({ runId, tab }: { runId: string; tab: RunDetailTab
                 </ul>
               </section>
             ) : null}
-          </div>
-        ) : tab === "logs" ? (
-          <div className="space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="text-label text-ink-muted">
-                {activeSession
-                  ? `Active session ${activeSession.id} on ${activeSession.node} (${activeSession.runner})`
-                  : "No live session currently open."}
-              </div>
-              <label className="flex items-center gap-2 text-caption text-ink-body cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={autoTail}
-                  onChange={(e) => setAutoTail(e.target.checked)}
-                  className="h-3.5 w-3.5 accent-ctrl-primary-bg"
-                />
-                <span>Auto-tail</span>
-              </label>
-            </div>
+            {run.failures?.length ? (
+              <details>
+                <summary className="text-body font-medium cursor-pointer py-2">
+                  Failed attempts ({run.failures.length})
+                </summary>
+                {run.failures.map((f) => (
+                  <p className="text-label" key={`${f.node}:${f.visit}:${f.at}`}>
+                    {new Date(f.at).toLocaleString()} · {f.node} · Attempt {f.visit} ·{" "}
+                    {f.kind.replaceAll("_", " ")}
+                    {f.exit_code != null ? ` · Exit ${f.exit_code}` : ""}
+                  </p>
+                ))}
+              </details>
+            ) : null}
+            <section className="space-y-2 border-t border-border-subtle pt-4">
+              <h2 className="font-semibold">Time and usage</h2>
+              <p className="text-label">
+                {started && finished
+                  ? `${formatDurationMs(finished.at - started.at)} · `
+                  : started
+                    ? `Started ${new Date(started.at).toLocaleString()} · `
+                    : ""}
+                {!showCost
+                  ? "Cost estimate unavailable"
+                  : run.usage.weighted_tokens > 0
+                    ? `Estimated $${(baselineCents(run.usage.weighted_tokens) / 100).toFixed(4)} at $3 per million weighted tokens`
+                    : "No weighted usage reported"}
+              </p>
+              <Link to="/health" className="text-tone-accent-fg underline text-label">
+                Compare in Health
+              </Link>
+              <div className="flex flex-wrap items-center gap-3 text-caption text-ink-muted tabular-nums">
+                <span>rev {run.revision}</span>
 
-            <div className="h-[460px] overflow-y-auto rounded-md border border-border-subtle bg-surface-base p-3.5 font-mono text-code space-y-1.5">
-              {voiceMessages.length === 0 ? (
-                <p className="text-ink-muted">
-                  Waiting for live voice stream frames on{" "}
-                  <span className="text-ink-primary">run:{shortRunId(run.id)}/voice</span>…
-                </p>
-              ) : (
-                voiceMessages.map((msg) => (
-                  <div key={`${msg.session_id}:${msg.seq}`} className="flex items-start gap-2.5">
-                    <span className="shrink-0 text-caption text-ink-muted tabular-nums">
-                      #{msg.seq}
-                    </span>
-                    <span className="shrink-0 text-caption text-tone-info-fg">[{msg.kind}]</span>
-                    <span className="min-w-0 whitespace-pre-wrap break-words text-ink-body">
-                      {msg.text}
-                    </span>
+                <span>{formatTokens(run.usage.weighted_tokens)} weighted tokens</span>
+
+                {live > 0 && <span>{formatTokens(live)} in progress</span>}
+                {reserved > 0 && <span>{formatTokens(reserved)} reserved</span>}
+                {measured.some(({ totals }) => totals.uncertain) && <span>Usage uncertain</span>}
+                {run.usage.cap > 0 && <span>{formatTokens(remaining)} remaining</span>}
+                {run.tasks.length > 0 && (
+                  <span>
+                    {run.tasks.filter((t) => t.status === "passed").length}/{run.tasks.length} tasks
+                  </span>
+                )}
+                {roles.length > 0 && (
+                  <span>
+                    {roles.filter(Boolean).length}/{roles.length} review reports on this candidate
+                  </span>
+                )}
+              </div>{" "}
+              {measured.length > 0 && (
+                <details className="mt-4 rounded-md border border-line-subtle px-4 py-3">
+                  <summary className="cursor-pointer text-label text-ink-primary">
+                    Token usage by session
+                  </summary>
+                  <p className="mt-2 text-caption text-ink-muted">
+                    Completed turns include reasoning in output. A blank breakdown means the
+                    provider did not report it. Live usage appears separately.
+                  </p>
+                  <div className="mt-3 overflow-x-auto">
+                    <table className="w-full whitespace-nowrap text-right text-caption tabular-nums">
+                      <thead className="text-ink-muted">
+                        <tr>
+                          {[
+                            "Task or node",
+                            "Model",
+                            "Visit",
+                            "Turns",
+                            "Repairs",
+                            "Weighted",
+                            "Live",
+                            "Reserved",
+                            "New input",
+                            "Cache read",
+                            "Cache write",
+                            "Output",
+                            "Reasoning",
+                            "Prompt bytes",
+                            "Tools / errors",
+                          ].map((label) => (
+                            <th key={label} className="px-2 py-1.5 font-medium first:text-left">
+                              {label}
+                            </th>
+                          ))}
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {measured.map(({ session: s, totals: a }) => (
+                          <tr key={s.id} className="border-t border-line-subtle">
+                            <th className="px-2 py-2 text-left font-medium" title={s.id}>
+                              {a.task ?? a.review_role ?? s.node}
+                              {a.reviewed_commit === run.head_commit && a.reviewed_commit
+                                ? " · reviewed"
+                                : ""}
+                              {a.uncertain ? " · uncertain" : ""}
+                            </th>
+                            <td className="px-2">
+                              {s.model}
+                              {a.requested_effort ? ` · ${a.requested_effort}` : ""}
+                            </td>
+                            {Object.entries({
+                              visit: s.visit,
+                              turns: a.turns,
+                              repairs: a.repair_turns,
+                              weighted: a.tokens.weighted_tokens,
+                              live: a.in_flight_weighted,
+                              reserved: a.reserved_weighted,
+                              input: a.tokens.uncached_input,
+                              read: a.tokens.cache_read,
+                              write: a.tokens.cache_write,
+                              output: a.tokens.output,
+                              reasoning: a.reasoning,
+                              bytes: a.prompt_bytes,
+                            }).map(([key, n]) => (
+                              <td
+                                key={key}
+                                title={
+                                  key === "bytes"
+                                    ? Object.entries(a.prompt_parts ?? {})
+                                        .map(([part, n]) => `${part} ${n} bytes`)
+                                        .join(", ")
+                                    : undefined
+                                }
+                                className="px-2"
+                              >
+                                {n?.toLocaleString() ?? "—"}
+                              </td>
+                            ))}
+                            <td className="px-2">
+                              {a.tool_calls} / {a.tool_errors}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
                   </div>
-                ))
+                </details>
               )}
-              <div ref={logEndRef} />
-            </div>
-
-            {canRun && activeSession ? (
-              <form
-                className="flex flex-wrap items-center gap-2"
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  if (!steerText.trim()) return;
-                  mutations.steerSession.mutate(
-                    {
-                      run_id: run.id,
-                      session_id: activeSession.id,
-                      message: steerText.trim(),
-                    },
-                    { onSuccess: () => setSteerText("") },
-                  );
-                }}
-              >
-                <input
-                  type="text"
-                  value={steerText}
-                  onChange={(e) => setSteerText(e.target.value)}
-                  placeholder="Send steering guidance to the active session…"
-                  aria-label="Steer active session"
-                  className="min-w-[220px] flex-1 rounded-sm border border-border-default bg-surface-base px-3 py-1.5 text-body text-ink-primary focus:border-border-focus focus:outline-none"
-                />
-                <Button
-                  type="submit"
-                  variant="primary"
-                  size="sm"
-                  disabled={!steerText.trim() || mutations.steerSession.isPending}
-                >
-                  <Send className="h-3.5 w-3.5" />
-                  Send message
-                </Button>
-                <Button
-                  variant="danger"
-                  size="sm"
-                  disabled={mutations.interruptSession.isPending}
-                  onClick={() =>
-                    mutations.interruptSession.mutate({
-                      run_id: run.id,
-                      session_id: activeSession.id,
-                    })
-                  }
-                >
-                  <OctagonX className="h-3.5 w-3.5" />
-                  Interrupt
-                </Button>
-              </form>
-            ) : null}
-            {mutations.steerSession.isError ? (
-              <ErrorBanner error={mutations.steerSession.error} />
-            ) : null}
-            {mutations.interruptSession.isError ? (
-              <ErrorBanner error={mutations.interruptSession.error} />
-            ) : null}
+            </section>
           </div>
         ) : tab === "receipt" ? (
-          <div className="space-y-4">
-            {receiptQuery.isLoading ? (
-              <LoadingSkeleton rows={3} label="Loading receipt" />
-            ) : receiptQuery.isError ? (
-              <EmptyState
-                title="No receipt yet"
-                description="Receipts are written once a run completes delivery or verification."
-              />
-            ) : receiptQuery.data ? (
-              <>
-                {verifyQuery.isError ? (
-                  <ErrorBanner
-                    error={verifyQuery.error}
-                    onRetry={() => void verifyQuery.refetch()}
-                  />
-                ) : null}
-                <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-border-subtle bg-surface-base p-4">
-                  <div className="flex items-center gap-2.5">
-                    <CheckCircle2
-                      className={`h-5 w-5 ${verifyQuery.data?.ok ? "text-tone-success-fg" : "text-tone-warning-fg"}`}
-                    />
-                    <div>
-                      <p className="text-label text-ink-primary">
-                        {verifyQuery.data?.ok ? "Verified receipt" : "Receipt recorded"}
-                      </p>
-                      <p className="font-mono text-caption text-ink-muted">
-                        log digest: {receiptQuery.data.log_digest}
-                      </p>
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      onClick={() => {
-                        void navigator.clipboard?.writeText(
-                          JSON.stringify(receiptQuery.data, null, 2),
-                        );
-                      }}
-                    >
-                      <Copy className="h-3.5 w-3.5" />
-                      Copy JSON
-                    </Button>
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      onClick={() => {
-                        const blob = new Blob([JSON.stringify(receiptQuery.data, null, 2)], {
-                          type: "application/json",
-                        });
-                        const url = URL.createObjectURL(blob);
-                        const a = document.createElement("a");
-                        a.href = url;
-                        a.download = `yunta-receipt-${shortRunId(run.id)}.json`;
-                        a.click();
-                        URL.revokeObjectURL(url);
-                      }}
-                    >
-                      <Download className="h-3.5 w-3.5" />
-                      Download
-                    </Button>
-                  </div>
-                </div>
-
-                <pre className="overflow-x-auto rounded-md border border-border-subtle bg-surface-base p-4 font-mono text-code text-ink-body">
-                  {JSON.stringify(receiptQuery.data, null, 2)}
-                </pre>
-              </>
-            ) : null}
-          </div>
-        ) : (
-          <div className="space-y-2">
-            {eventsQuery.isLoading ? (
-              <LoadingSkeleton rows={4} label="Loading events" />
-            ) : eventsQuery.isError ? (
-              <ErrorBanner error={eventsQuery.error} />
-            ) : (
-              <ul className="divide-y divide-border-subtle rounded-md border border-border-subtle bg-surface-base">
-                {(eventsQuery.data?.items ?? []).map((ev) => (
-                  <li key={ev.seq} className="px-4 py-2.5">
-                    <details>
-                      <summary className="flex flex-wrap items-center justify-between gap-2 cursor-pointer list-none">
-                        <div className="flex items-center gap-2.5">
-                          <span className="font-mono text-caption text-ink-muted tabular-nums">
-                            #{ev.seq}
-                          </span>
-                          <span className="font-mono text-code text-ink-primary">
-                            {ev.body.kind}
-                          </span>
-                          <span className="text-caption text-ink-muted">
-                            by {ev.actor.id} ({ev.actor.via})
-                          </span>
-                        </div>
-                        <span className="text-caption text-ink-muted">
-                          {formatRelativeAge(ev.at)}
-                        </span>
-                      </summary>
-                      <pre className="mt-2 overflow-x-auto rounded-sm bg-surface-subtle p-2.5 font-mono text-caption text-ink-body">
-                        {JSON.stringify(ev.body, null, 2)}
-                      </pre>
-                    </details>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </div>
-        )}
+          <RunReceipt run={run} />
+        ) : tab === "events" ? (
+          eventsQuery.isLoading ? (
+            <LoadingSkeleton rows={4} label="Loading events" />
+          ) : eventsQuery.isError ? (
+            <ErrorBanner error={eventsQuery.error} onRetry={() => void eventsQuery.refetch()} />
+          ) : (
+            <RunActivity events={events} run={run} initial={eventStep} />
+          )
+        ) : null}
       </div>
-
+      <ConfirmModal
+        open={resuming}
+        onOpenChange={setResuming}
+        title="Resume on this commit?"
+        description="This continues the same run and can spend more tokens. A correction uses a new run on the latest commit."
+        confirmLabel="Resume run"
+        busy={mutations.resumeRun.isPending}
+        disabled={!canRun || !connected || run.status !== "stopped"}
+        revisionKey={run.revision}
+        onConfirm={() =>
+          mutations.resumeRun.mutate({ run_id: run.id }, { onSuccess: () => setResuming(false) })
+        }
+      >
+        <p className="break-words">
+          {target} · {run.workflow} · {run.base_sha} · revision {run.revision}
+        </p>
+        {!connected ? <p role="status">Reconnect before resuming.</p> : null}
+        {mutations.resumeRun.isError ? <ErrorBanner error={mutations.resumeRun.error} /> : null}
+      </ConfirmModal>
+      {correcting ? (
+        <Suspense fallback={<p role="status">Loading setup…</p>}>
+          <StartRunDialog open correction={run} onOpenChange={setCorrecting} />
+        </Suspense>
+      ) : null}
+      <ConfirmModal
+        open={stopping}
+        onOpenChange={setStopping}
+        title="Stop this run?"
+        description="This interrupts active work. Any open decision stays pending."
+        confirmLabel="Stop run"
+        confirmTone="danger"
+        busy={mutations.stopRun.isPending}
+        disabled={!canRun || (run.status !== "running" && run.status !== "waiting")}
+        revisionKey={run.revision}
+        onConfirm={() =>
+          mutations.stopRun.mutate({ run_id: run.id }, { onSuccess: () => setStopping(false) })
+        }
+      >
+        <p className="text-body">
+          {run.project} · {run.workflow} · {shortRunId(run.id)}
+        </p>
+        {mutations.stopRun.isError ? <ErrorBanner error={mutations.stopRun.error} /> : null}
+      </ConfirmModal>
       <ConfirmModal
         open={closeOpen}
         onOpenChange={(open) => {
@@ -813,95 +723,12 @@ export function RunDetailPage({ runId, tab }: { runId: string; tab: RunDetailTab
         }}
       >
         {mutations.closeRun.isError ? <ErrorBanner error={mutations.closeRun.error} /> : null}
-        <p className="font-mono text-code text-ink-muted">{run.id}</p>
+        <p className="text-label [overflow-wrap:anywhere]">
+          {target} · {run.workflow} · {run.branch ?? "No branch"} · revision {run.revision} ·{" "}
+          {run.id}
+        </p>
+        <p>The recorded history stays available.</p>
       </ConfirmModal>
     </main>
-  );
-}
-
-function RunDagSvg({
-  nodes,
-  edges,
-  onSelectNode,
-}: {
-  nodes: readonly GraphNodeView[];
-  edges: ReadonlyArray<{ from: string; to: string; label?: string | null }>;
-  onSelectNode: (node: GraphNodeView) => void;
-}) {
-  const colWidth = 176;
-  const nodeWidth = 148;
-  const nodeHeight = 50;
-  const padding = 16;
-  const width = Math.max(360, padding * 2 + nodes.length * colWidth);
-  const height = nodeHeight + padding * 2 + 24;
-
-  const pos = new Map<string, { x: number; y: number }>();
-  nodes.forEach((n, idx) => {
-    pos.set(n.id, { x: padding + idx * colWidth, y: padding + 12 });
-  });
-
-  return (
-    <div className="mt-2 overflow-x-auto">
-      <div className="relative" style={{ width, height }}>
-        <svg
-          width={width}
-          height={height}
-          viewBox={`0 0 ${width} ${height}`}
-          aria-hidden="true"
-          className="pointer-events-none block"
-        >
-          {edges.map((edge) => {
-            const from = pos.get(edge.from);
-            const to = pos.get(edge.to);
-            if (!from || !to) return null;
-            const x1 = from.x + nodeWidth;
-            const y1 = from.y + nodeHeight / 2;
-            const x2 = to.x;
-            const y2 = to.y + nodeHeight / 2;
-            const isBack = x2 <= x1;
-            const path = isBack
-              ? `M ${from.x + nodeWidth / 2} ${from.y + nodeHeight} C ${from.x + nodeWidth / 2} ${height - 4}, ${to.x + nodeWidth / 2} ${height - 4}, ${to.x + nodeWidth / 2} ${to.y + nodeHeight}`
-              : `M ${x1} ${y1} C ${(x1 + x2) / 2} ${y1}, ${(x1 + x2) / 2} ${y2}, ${x2} ${y2}`;
-            return (
-              <path
-                key={`${edge.from}->${edge.to}:${edge.label ?? ""}`}
-                d={path}
-                fill="none"
-                stroke="var(--s-border-strong)"
-                strokeWidth={1.5}
-                strokeDasharray={isBack ? "4 3" : undefined}
-              />
-            );
-          })}
-        </svg>
-
-        {nodes.map((node) => {
-          const p = pos.get(node.id);
-          if (!p) return null;
-          return (
-            <button
-              key={node.id}
-              type="button"
-              onClick={() => onSelectNode(node)}
-              style={{
-                left: p.x,
-                top: p.y,
-                width: nodeWidth,
-                height: nodeHeight,
-                borderColor: nodeStatusColor(node.status),
-              }}
-              className="absolute flex flex-col justify-center rounded-md border-2 bg-surface-subtle px-2.5 text-left hover:bg-ctrl-highlight focus-visible:outline-2 focus-visible:outline-border-focus cursor-pointer"
-            >
-              <span className="truncate font-mono text-caption font-semibold text-ink-primary">
-                {node.id}
-              </span>
-              <span className="truncate text-caption text-ink-muted">
-                {node.status ?? node.kind}
-              </span>
-            </button>
-          );
-        })}
-      </div>
-    </div>
   );
 }

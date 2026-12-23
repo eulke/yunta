@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   createMemoryHistory,
@@ -29,6 +30,7 @@ import type {
   RunView,
 } from "../../protocol/generated";
 import { PROTOCOL_VERSION } from "../../protocol/generated";
+import * as queries from "../../protocol/queries";
 import { RealtimeProvider, watchWindowFocus } from "../../protocol/queries";
 import { DecisionDeskPage } from "./DecisionDeskPage";
 
@@ -109,6 +111,7 @@ function renderDesk(daemon: Daemon) {
   const reads: DecisionView[] = [];
   const resolves: DecisionResolveParams[] = [];
   let resolved: string | undefined;
+  vi.spyOn(queries, "useOptionalRealtimeConnectionState").mockReturnValue("connected");
   vi.spyOn(yuntaClient, "initialize").mockResolvedValue(init);
   vi.spyOn(yuntaClient, "getOpenedPlaces").mockResolvedValue([]);
   vi.spyOn(yuntaClient, "call").mockImplementation(async (method, params) => {

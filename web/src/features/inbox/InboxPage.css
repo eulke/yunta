@@ -1,0 +1,25 @@
+@reference "../../index.css";
+
+.inbox-row {
+  @apply flex w-full items-center gap-3 bg-surface-base px-4 py-3.5 text-label text-ink-muted hover:bg-ctrl-highlight;
+}
+
+.inbox-row > svg {
+  @apply size-4 shrink-0;
+}
+
+.inbox-row > span {
+  @apply min-w-0 flex-1 space-y-0.5 [overflow-wrap:anywhere];
+}
+
+.inbox-row strong {
+  @apply block font-medium text-ink-primary;
+}
+
+.inbox-row small {
+  @apply block text-caption;
+}
+
+.intro-heading {
+  @apply text-[1.75rem] sm:text-[2.125rem] font-semibold leading-tight tracking-[-0.045em] text-ink-primary;
+}

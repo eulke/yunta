@@ -91,9 +91,26 @@ pub struct HarnessHealthMetrics {
     pub engine_faults: u64,
 }
 
+/// Source of the aggregate cost estimate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CostBasis {
+    Recorded,
+    WeightedTokens,
+}
+
+/// Effective period after the organization applies retention.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct MetricsWindow {
+    pub since_ms: Option<i64>,
+    pub until_ms: Option<i64>,
+}
+
 /// Economics and token usage quadrant summary metrics.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct EconomicsMetrics {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_basis: Option<CostBasis>,
     pub total_weighted_tokens: u64,
     pub total_cache_read_tokens: u64,
     pub avg_weighted_tokens_per_run: u64,
@@ -103,6 +120,8 @@ pub struct EconomicsMetrics {
 /// Four-quadrant organization metrics snapshot honoring `policy.metrics.groups.deny`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct MetricsSummaryView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<MetricsWindow>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flow: Option<FlowMetrics>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

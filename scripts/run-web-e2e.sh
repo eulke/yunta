@@ -44,6 +44,39 @@ DATA_DIR="$TMP_ROOT/data"
 SOCK_PATH="$TMP_ROOT/yunta.sock"
 mkdir -p "$HOME_DIR" "$REPO_DIR/.yunta/workflows" "$DATA_DIR"
 
+# Keep both the unavailable default and the optional test session independent
+# of any provider logins on the machine running the browser.
+export YUNTA_E2E_TEST_PROVIDER=0
+mkdir -p "$TMP_ROOT/bin"
+if [ "${1:-}" = "--with-test-provider" ]; then
+  shift
+  DOUBLE="$ROOT/target/debug/fake-codex"
+  if [ ! -x "$DOUBLE" ]; then
+    echo "Build the provider double with cargo build --locked --bin fake-codex first." >&2
+    exit 1
+  fi
+  export YUNTA_E2E_TEST_PROVIDER=1
+  mkdir -p "$HOME_DIR/.codex"
+  cat > "$HOME_DIR/.codex/auth.json" <<'EOF'
+{"auth_mode":"chatgpt","tokens":{"id_token":"test.fixture.fake","access_token":"fixture-only","refresh_token":"fixture-only","account_id":"fixture"}}
+EOF
+  cat > "$TMP_ROOT/turn.json" <<'EOF'
+{
+  "session_id": "fixture-codex",
+  "resolved_model": "gpt-5.3-codex",
+  "available_models": ["gpt-5.3-codex"],
+  "turns": [[
+    {"action":"call_bridge_tool","tool":"submit","arg":"{\"output\":\"summary\",\"value\":\"Summary from the configured runner\"}"}
+  ]]
+}
+EOF
+  cat > "$TMP_ROOT/bin/codex" <<EOF
+#!/bin/sh
+exec "$DOUBLE" --script "$TMP_ROOT/turn.json" "\$@"
+EOF
+  chmod +x "$TMP_ROOT/bin/codex"
+fi
+
 # Seed a tiny clean git repository with a changed file and commented workflow.
 git -C "$REPO_DIR" init -q -b main
 git -C "$REPO_DIR" config user.email "e2e@yunta.local"
@@ -53,13 +86,29 @@ pub fn retry_delay_ms(attempt: u32) -> u64 {
     2u64.saturating_pow(attempt).min(30) * 1000
 }
 EOF
-# Three node visits a run: the review workflow makes one, and a person who retries the cap
+# Three visits allow the full review path. A person who retries the cap
 # workflow's failing node three times reaches the cap.
 cat > "$REPO_DIR/.yunta/config.yaml" <<'EOF'
 project:
   base: main
 limits:
   visits: 3
+runners:
+  builder: { provider: claude, model: sonnet }
+  alternate: { provider: codex }
+EOF
+cat > "$REPO_DIR/.yunta/workflows/e2e-provider.yaml" <<'EOF'
+version: 1
+description: Preview a provider choice
+defaults:
+  runner: builder
+  on_failure: { "*": ask }
+nodes:
+  write:
+    kind: agent
+    prompt: Summarize the repository
+    outputs:
+      summary: text
 EOF
 cat > "$REPO_DIR/.yunta/workflows/e2e-cap.yaml" <<'EOF'
 version: 1
@@ -113,9 +162,24 @@ nodes:
     options:
       - { id: ready, label: Ready }
 EOF
-# Studio saves a new independent gate. Keep the decision parity fixture immutable.
-cp "$REPO_DIR/.yunta/workflows/e2e-flow.yaml" "$REPO_DIR/.yunta/workflows/e2e-studio.yaml"
-git -C "$REPO_DIR" add -A
+# Leave one of the three visits available for the gate the Studio test inserts.
+cat > "$REPO_DIR/.yunta/workflows/e2e-studio.yaml" <<'EOF'
+# e2e-preserve-comment
+version: 1
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  prepare:
+    kind: command
+    script: echo ready
+  ship:
+    kind: gate
+    after: [prepare]
+    ask: always
+    message: Confirm release handoff.
+    options: [{ id: done, label: Done }]
+EOF
+git -C "$REPO_DIR" add .yunta app.rs
 git -C "$REPO_DIR" commit -q -m "initial commit"
 
 # Pick an ephemeral free loopback port cleanly via Python.
@@ -126,6 +190,7 @@ BASE_URL="http://127.0.0.1:$PORT"
 (
   cd "$REPO_DIR"
   exec env \
+    PATH="$TMP_ROOT/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
     HOME="$HOME_DIR" \
     YUNTA_SOCKET="$SOCK_PATH" \
     YUNTA_WEB_DIST="$WEB_DIST" \

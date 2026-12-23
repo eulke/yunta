@@ -11,13 +11,16 @@ import {
 } from "../../lib/format";
 import { CONFIRM_ARM_DELAY_MS } from "../../lib/ui-helpers";
 import type { DecisionMenuEntry, DecisionView, QuestionItem } from "../../protocol/generated";
+import { recoveryEffect } from "../inbox/inbox";
 import { type DecisionPlace, isReviewablePlace } from "./DecisionPlaces";
 
 /** What a confirmation is armed against: the drift the decision shows and the option's entry. */
 function offerOf(decision: DecisionView, option: string): string {
+  const entry = decision.menu.find((m) => m.option === option);
+  // A new note changes its destinations. Keep that confirmation visible and block signing below.
   return JSON.stringify([
     decision.config_drift ?? null,
-    decision.menu.find((m) => m.option === option) ?? null,
+    entry ? { ...entry, note_routing: undefined } : null,
   ]);
 }
 
@@ -25,7 +28,10 @@ export function DecisionBar({
   decision,
   actorKey,
   runRevision,
+  stopped = false,
+  signingIssue,
   noteCount,
+  unsentCount = 0,
   places,
   openedPlaces,
   missingQuestions,
@@ -45,7 +51,10 @@ export function DecisionBar({
   decision: DecisionView;
   actorKey?: string | undefined;
   runRevision: number | undefined;
+  stopped?: boolean;
+  signingIssue?: string | undefined;
   noteCount: number;
+  unsentCount?: number;
   places: readonly DecisionPlace[];
   openedPlaces: readonly string[];
   missingQuestions: readonly QuestionItem[];
@@ -68,6 +77,7 @@ export function DecisionBar({
   const [openedAt, setOpenedAt] = useState<{
     runRev: number | undefined;
     notes: number;
+    routing: string;
     inputsSig: string;
   } | null>(null);
   // The offer the open confirmation was armed against, taken from the first view that offers the
@@ -108,7 +118,12 @@ export function DecisionBar({
   const confirmOpen = Boolean(decision.open && canResolve && selectedEntry);
 
   const openConfirmFor = (entry: DecisionMenuEntry) => {
-    setOpenedAt({ runRev: runRevision, notes: noteCount, inputsSig });
+    setOpenedAt({
+      runRev: runRevision,
+      notes: noteCount,
+      inputsSig,
+      routing: JSON.stringify(entry.note_routing ?? []),
+    });
     setSelectedOption(entry.option);
     setArmedOffer(null);
     setGrantAmount(entry.grant?.amount ?? "");
@@ -147,7 +162,10 @@ export function DecisionBar({
     runRevision !== undefined &&
     openedAt.runRev !== undefined &&
     runRevision !== openedAt.runRev;
-  const notesChanged = openedAt !== null && noteCount !== openedAt.notes;
+  const notesChanged =
+    openedAt !== null &&
+    (noteCount !== openedAt.notes ||
+      JSON.stringify(selectedEntry?.note_routing ?? []) !== openedAt.routing);
   const inputsChanged = openedAt !== null && inputsSig !== openedAt.inputsSig;
   const staleConfirm = selectedOption !== null && (runRevChanged || notesChanged || inputsChanged);
 
@@ -235,15 +253,29 @@ export function DecisionBar({
   );
   const needsUnopenedAck = unopenedPlaces.length > 0 && !isAdjustLike;
   const blockedByQuestions = missingQuestions.length > 0;
+  const canPreview = canResolve && runRevision !== undefined && !signingIssue;
+  const canSign =
+    canPreview &&
+    selectedEntry?.offered &&
+    armed &&
+    !resolving &&
+    !staleConfirm &&
+    !blockedByQuestions &&
+    (!needsUnopenedAck || ackUnopened);
 
   return (
     <div
       ref={containerRef}
       tabIndex={-1}
-      className={`shrink-0 border-t border-border-default shadow-md focus:outline-none ${
+      className={`min-h-0 overflow-y-auto border-t border-border-default focus:outline-none ${
         confirmOpen ? "bg-surface-raised" : "bg-surface-base px-4 py-3 md:px-6"
       }`}
     >
+      {signingIssue && canResolve ? (
+        <p role="status" className="px-4 py-2 text-label text-tone-warning-fg">
+          {signingIssue}
+        </p>
+      ) : null}
       {resolveError && !confirmOpen ? (
         <div className="mb-3">
           <ErrorBanner error={resolveError} />
@@ -255,15 +287,15 @@ export function DecisionBar({
           {!canResolve ? (
             <div className="flex items-center gap-2 text-caption text-tone-info-fg">
               <Lock className="h-3.5 w-3.5" />
-              <span>Read-only session — approver role required to sign this decision.</span>
+              <span>Read-only review. An eligible project approver must sign this decision.</span>
             </div>
-          ) : runRevision === undefined ? (
+          ) : runRevision === undefined && !signingIssue ? (
             <div className="flex items-center gap-2 text-caption text-ink-muted">
               <span>Loading run revision before signing is enabled…</span>
             </div>
           ) : null}
 
-          <div className="flex flex-col gap-2 lg:flex-row lg:items-center lg:justify-between">
+          <div className="flex flex-col gap-3">
             <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-caption text-ink-muted tabular-nums min-w-0">
               <span className="whitespace-nowrap">
                 {reviewablePlaces.length - unopenedPlaces.length}/{reviewablePlaces.length} places
@@ -308,7 +340,11 @@ export function DecisionBar({
                 const isPrimary = entry.option === primaryOption;
                 const displayLabel = formatOptionLabel(entry);
                 const consequenceBits: string[] = [];
-                if (entry.to_node) {
+                if (decision.kind === "failure" && entry.option === "retry") {
+                  consequenceBits.push(stopped ? "resume required" : "same commit");
+                } else if (decision.kind === "failure" && entry.option === "stop") {
+                  consequenceBits.push("keep history");
+                } else if (entry.to_node) {
                   consequenceBits.push(`→ ${entry.to_node}`);
                 } else if (entry.next_nodes && entry.next_nodes.length > 0) {
                   consequenceBits.push(`→ ${entry.next_nodes.join(", ")}`);
@@ -317,15 +353,18 @@ export function DecisionBar({
                   consequenceBits.push(`round ${entry.next_round} of ${entry.max_rounds}`);
                 }
                 if (entry.note_routing && entry.note_routing.length > 0) {
-                  consequenceBits.push(`${entry.note_routing.length} notes`);
+                  const forwarded = entry.note_routing.filter(
+                    (r) => r.target_kind !== "no_session" && r.target_kind !== "none",
+                  ).length;
+                  consequenceBits.push(`${noteCount} saved · ${forwarded} forwarded`);
                 }
                 return (
                   <Button
                     key={entry.option}
                     variant={isPrimary ? "primary" : "secondary"}
-                    disabled={!canResolve || runRevision === undefined}
+                    disabled={!canPreview}
                     onClick={() => openConfirmFor(entry)}
-                    className="h-auto py-1.5"
+                    className="h-auto min-h-10 py-1.5 flex-1 flex-wrap whitespace-normal [overflow-wrap:anywhere]"
                   >
                     <span className="font-mono text-caption opacity-75">{idx + 1}</span>
                     <span>
@@ -378,21 +417,12 @@ export function DecisionBar({
               closeConfirm();
             } else if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
               e.preventDefault();
-              const canSign =
-                canResolve &&
-                armed &&
-                selectedEntry.offered &&
-                runRevision !== undefined &&
-                !resolving &&
-                !staleConfirm &&
-                !blockedByQuestions &&
-                (!needsUnopenedAck || ackUnopened);
               if (canSign) {
                 onResolve(selectedEntry.option, signedText);
               }
             }
           }}
-          className="max-h-[70dvh] overflow-y-auto space-y-3 px-4 py-4 md:px-6 focus:outline-none"
+          className="max-lg:max-h-[70dvh] overflow-y-auto space-y-3 px-4 py-4 md:px-6 focus:outline-none"
         >
           <div className="flex flex-wrap items-start justify-between gap-2">
             <div>
@@ -400,19 +430,28 @@ export function DecisionBar({
                 Confirm: {formatOptionLabel(selectedEntry)}
               </h2>
               <p className="text-caption text-ink-muted">
-                {otherDecisions > 0
-                  ? `This records your answer. The run still needs ${otherDecisions} more ${otherDecisions === 1 ? "decision" : "decisions"}.`
-                  : decision.kind === "scope" || decision.kind === "contest"
-                    ? "The agent receives your answer when the task resumes."
-                    : selectedEntry.to_node
-                      ? `Routes back to ${selectedEntry.to_node}${selectedEntry.next_round && selectedEntry.max_rounds ? ` (round ${selectedEntry.next_round} of ${selectedEntry.max_rounds})` : ""}.`
-                      : selectedEntry.next_nodes && selectedEntry.next_nodes.length > 0
-                        ? `Advances to ${selectedEntry.next_nodes.join(", ")}${selectedEntry.next_task_count ? ` (${selectedEntry.next_task_count} tasks)` : ""}.`
-                        : "Records your signed decision on this run."}
+                {decision.kind === "failure"
+                  ? recoveryEffect(selectedEntry.option, stopped)
+                  : otherDecisions > 0
+                    ? `This records your answer. The run still needs ${otherDecisions} more ${otherDecisions === 1 ? "decision" : "decisions"}.`
+                    : decision.kind === "scope" || decision.kind === "contest"
+                      ? "The agent receives your answer when the task resumes."
+                      : selectedEntry.to_node
+                        ? `Routes back to ${selectedEntry.to_node}${selectedEntry.next_round && selectedEntry.max_rounds ? ` (round ${selectedEntry.next_round} of ${selectedEntry.max_rounds})` : ""}.`
+                        : selectedEntry.next_nodes && selectedEntry.next_nodes.length > 0
+                          ? `Advances to ${selectedEntry.next_nodes.join(", ")}${selectedEntry.next_task_count ? ` (${selectedEntry.next_task_count} tasks)` : ""}.`
+                          : "Records your signed decision on this run."}
               </p>
             </div>
             <TonePill tone="neutral">Step 2 of 2</TonePill>
           </div>
+          {unsentCount > 0 ? (
+            <p role="status" className="text-label text-tone-warning-fg">
+              {unsentCount === 1 ? "One private note stays" : `${unsentCount} private notes stay`}{" "}
+              in this tab. Signing sends only your decision and answers. Choose Back to share a note
+              first.
+            </p>
+          ) : null}
 
           {decision.kind === "scope" || decision.kind === "contest" ? (
             <p className="whitespace-pre-wrap break-words text-body text-ink-primary">
@@ -469,7 +508,7 @@ export function DecisionBar({
             {selectedEntry.note_routing && selectedEntry.note_routing.length > 0 ? (
               <div>
                 <p className="font-medium text-ink-primary">
-                  Carried notes ({selectedEntry.note_routing.length}):
+                  Note destinations ({selectedEntry.note_routing.length})
                 </p>
                 <ul className="mt-1 space-y-0.5 pl-4 list-disc">
                   {selectedEntry.note_routing.map((dest) => (
@@ -589,16 +628,7 @@ export function DecisionBar({
               <Button
                 variant="primary"
                 size="sm"
-                disabled={
-                  !canResolve ||
-                  !armed ||
-                  !selectedEntry.offered ||
-                  runRevision === undefined ||
-                  resolving ||
-                  staleConfirm ||
-                  blockedByQuestions ||
-                  (needsUnopenedAck && !ackUnopened)
-                }
+                disabled={!canSign}
                 onClick={() => onResolve(selectedEntry.option, signedText)}
               >
                 <Send className="h-3.5 w-3.5" />

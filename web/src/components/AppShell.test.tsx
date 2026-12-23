@@ -11,6 +11,7 @@ import {
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DecisionDeskPage } from "../features/decision/DecisionDeskPage";
+import { InboxPage } from "../features/inbox/InboxPage";
 import { KnowledgePage } from "../features/knowledge/KnowledgePage";
 import { RunDetailPage } from "../features/runs/RunDetailPage";
 import { InitiativesTab } from "../features/work/InitiativesTab";
@@ -46,7 +47,7 @@ afterEach(() => {
   window.localStorage.clear();
 });
 
-function renderAppShell(queryClient: QueryClient, initialPath = "/today") {
+function renderAppShell(queryClient: QueryClient, initialPath = "/inbox", inbox = false) {
   (globalThis as unknown as { WebSocket: typeof IdleMockWebSocket }).WebSocket = IdleMockWebSocket;
 
   const rootRoute = createRootRoute({
@@ -56,10 +57,10 @@ function renderAppShell(queryClient: QueryClient, initialPath = "/today") {
       </AppShell>
     ),
   });
-  const todayRoute = createRoute({
+  const inboxRoute = createRoute({
     getParentRoute: () => rootRoute,
-    path: "/today",
-    component: () => <div>Today workspace body</div>,
+    path: "/inbox",
+    component: () => (inbox ? <InboxPage /> : <div>Inbox workspace body</div>),
   });
   const daemonRoute = createRoute({
     getParentRoute: () => rootRoute,
@@ -67,7 +68,7 @@ function renderAppShell(queryClient: QueryClient, initialPath = "/today") {
     component: () => <div>Daemon view</div>,
   });
   const router = createRouter({
-    routeTree: rootRoute.addChildren([todayRoute, daemonRoute]),
+    routeTree: rootRoute.addChildren([inboxRoute, daemonRoute]),
     history: createMemoryHistory({ initialEntries: [initialPath] }),
   });
 
@@ -155,7 +156,7 @@ describe("AppShell maintenance gating and auth retry", () => {
     allowAuth = true;
     fireEvent.click(screen.getByRole("button", { name: /retry session/i }));
     await waitFor(() => {
-      expect(screen.getByText("Today workspace body")).toBeTruthy();
+      expect(screen.getByText("Inbox workspace body")).toBeTruthy();
     });
     expect(callSpy).toHaveBeenCalledWith("daemon.status", {});
   });
@@ -336,7 +337,7 @@ describe("AppShell maintenance gating and auth retry", () => {
     }
   });
 
-  it("renders global project switcher, includes /knowledge in mobile nav, and treats worker/bridge_relay/deployer as read-only", async () => {
+  it("renders global project switcher, includes workflows in mobile nav, and treats worker/bridge_relay/deployer as read-only", async () => {
     window.localStorage.removeItem("yunta.web.activeProject");
     vi.spyOn(yuntaClient, "initialize").mockResolvedValue({
       ...ADMIN_INIT,
@@ -358,8 +359,19 @@ describe("AppShell maintenance gating and auth retry", () => {
       expect(screen.getByText(/read-only session \(bridge_relay\)/i)).toBeTruthy();
     });
 
+    const primary = screen.getByRole("navigation", { name: "Primary" });
+    expect(Array.from(primary.querySelectorAll("a"), (a) => a.textContent)).toEqual([
+      "Inbox",
+      "Runs",
+      "Workflows",
+      "Delivery",
+      "Health",
+    ]);
+    expect(primary.querySelector("button")).toBeNull();
     const mobileNav = screen.getByRole("navigation", { name: "Mobile navigation" });
-    expect(mobileNav.querySelector('a[href="/knowledge"]')).toBeTruthy();
+    expect(mobileNav.querySelector('a[href="/editor"]')).toBeTruthy();
+    expect(mobileNav.querySelector('a[href="/work?tab=queue"]')).toBeTruthy();
+    expect(mobileNav.querySelector("button")?.textContent).toBe("More");
 
     const switcher = await screen.findByLabelText("Active project");
     fireEvent.change(switcher, { target: { value: "payments-api" } });
@@ -368,6 +380,136 @@ describe("AppShell maintenance gating and auth retry", () => {
       expect(callSpy).toHaveBeenCalledWith("run.list", { all: false, project: "payments-api" });
     });
     window.localStorage.removeItem("yunta.web.activeProject");
+  });
+
+  it("keeps shared projects scoped, counts only actionable work and reacts to a grant change", async () => {
+    window.localStorage.setItem(
+      "yunta.web.workspaceProject",
+      JSON.stringify({ activeWorkspace: "shop", activeProject: "api" }),
+    );
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue({ ...ADMIN_INIT, role: "approver" });
+    let readOnly = false;
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "workspace.list")
+        return {
+          can_manage: false,
+          items: [
+            {
+              id: "shop",
+              name: "Shop",
+              projects: ["api"],
+              project_access: { api: readOnly ? "read" : "approve" },
+              members: [],
+            },
+          ],
+        } as never;
+      if (method === "project.list") return { items: [] } as never;
+      if (method === "run.list")
+        return {
+          items: ["shop", "other"].map((workspace) => ({
+            id: workspace,
+            project: "api",
+            target: { project_id: "api", workspace },
+            revision: 1,
+            workflow: "ship",
+            status: "waiting",
+            request: `Review ${workspace}`,
+            route: {
+              nodes: [
+                { path: "build", status: "done", in_walk: true },
+                { path: "release", status: "waiting", in_walk: true },
+              ],
+            },
+            decisions: [
+              { id: "gate", open: true, node: "release", kind: "gate", can_resolve: true },
+            ],
+            findings: [],
+          })),
+        } as never;
+      if (method === "decision.get")
+        return {
+          id: "gate",
+          run: "shop",
+          node: "release",
+          open: true,
+          kind: "gate",
+          question: "Ready to release?",
+          diff_files: { "src/api.ts": [[4, "line"]] },
+          findings: [
+            { id: "f1", severity: "major", summary: "Missing retry test", settled: false },
+          ],
+        } as never;
+      if (method === "work.list")
+        return {
+          items: [
+            {
+              id: "pending",
+              workspace: "shop",
+              project: "api",
+              actor: "bob",
+              request: "Ship this change",
+              status: "requested",
+              workflow: "ship",
+              can_respond: !readOnly,
+            },
+            {
+              id: "another",
+              workspace: "shop",
+              project: "api",
+              actor: "bob",
+              request: "Someone else's task",
+              status: "requested",
+              workflow: "ship",
+              can_respond: false,
+            },
+            {
+              id: "other-project",
+              workspace: "shop",
+              project: "docs",
+              actor: "bob",
+              request: "Unrelated request",
+              status: "ready",
+              workflow: "ship",
+              can_respond: true,
+            },
+          ],
+        } as never;
+      return { items: [] } as never;
+    });
+    renderAppShell(queryClient, "/inbox", true);
+    expect(await screen.findByText("Review shop")).toBeTruthy();
+    expect(screen.queryByText("Review other")).toBeNull();
+    expect(await screen.findByText("Ship this change")).toBeTruthy();
+    expect(screen.queryByText("Someone else's task")).toBeNull();
+    expect(screen.queryByText("Unrelated request")).toBeNull();
+    expect(screen.getByText("2 cases need your attention")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "New run" })).toBeTruthy();
+    expect(await screen.findByText("Ready to release?")).toBeTruthy();
+    expect(
+      screen.getByRole("list", { name: "Workflow progress" }).querySelector('[aria-current="step"]')
+        ?.textContent,
+    ).toContain("release");
+    expect(screen.getByRole("link", { name: /What changed/ }).getAttribute("href")).toMatch(
+      /place=file(%3A|:)src(%2F|\/)api.ts/i,
+    );
+    expect(screen.getByRole("link", { name: /Missing retry test/ }).getAttribute("href")).toContain(
+      "place=findings",
+    );
+    expect(screen.getByRole("link", { name: /Review changes/ }).getAttribute("href")).toContain(
+      "/runs/shop/decisions/gate",
+    );
+    readOnly = true;
+    await act(async () => {
+      await queryClient.invalidateQueries();
+    });
+    expect(await screen.findByText("Waiting for an operator", { exact: false })).toBeTruthy();
+    expect(screen.queryByText("Ship this change")).toBeNull();
+    expect(screen.queryByRole("link", { name: /Review changes/ })).toBeNull();
+    expect(screen.getByRole("link", { name: "Inspect" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "New run" })).toBeNull();
+    expect(screen.queryByText("Review other")).toBeNull();
   });
 
   it("keeps the workspace and project together across reloads and handles lost access without switching targets", async () => {

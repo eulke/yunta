@@ -10,9 +10,12 @@ use surco_tokens::Tone;
 
 use crate::geometry::{hard_wrap_tokens, truncate_to_width};
 use crate::intent::SettingsScope;
+use crate::settings::{display_value, field_choices, readable, rule_hints};
+use crate::state::settings::{local_value, value_text, Edit, Selection};
 use crate::state::TuiApp;
 use crate::theme::TuiTheme;
 use crate::views::{render_cockpit_header, render_status_bar};
+use yunta_domain::settings::{ConfigField, ConfigForm, ConfigQuantity};
 
 /// Renders the three-scope Settings editor screen with clamped viewport scrolling.
 pub(crate) fn render_settings(
@@ -50,6 +53,14 @@ pub(crate) fn render_settings(
         .cloned()
         .collect();
     let has_advisory = !advisory_items.is_empty();
+    let structured = scope != SettingsScope::Organization
+        && cfg.loaded
+        && !cfg.fields.advanced
+        && cfg
+            .fields
+            .form
+            .as_ref()
+            .is_some_and(|f| f.source == cfg.source);
     let is_uninit_project = scope == SettingsScope::Project && cfg.loaded && cfg.revision.is_none();
 
     let inner_w = usize::from(body_area.width.saturating_sub(2)).max(1);
@@ -86,142 +97,169 @@ pub(crate) fn render_settings(
         lines.push(Line::default());
     }
 
-    if is_uninit_project {
-        for chunk in hard_wrap_tokens(
-            "Project config (.yunta/config.yaml) is not initialized.",
-            inner_w,
-        ) {
-            lines.push(Line::from(Span::styled(chunk, theme.tone(Tone::Warning))));
+    if structured {
+        if is_uninit_project && is_admin {
+            lines.push(Line::styled(
+                "No project file · I initialize or edit fields",
+                theme.tone(Tone::Info),
+            ));
         }
-        if is_admin {
-            if let Some(preview) = &app.init_preview {
-                let providers = if preview.detected_providers.is_empty() {
-                    preview.primary_provider.clone()
-                } else {
-                    preview.detected_providers.join(", ")
-                };
-                for chunk in hard_wrap_tokens(
-                    &format!(
-                        "Starter preview: providers [{providers}] | test: {}",
-                        preview.test_command
-                    ),
-                    inner_w,
-                ) {
-                    lines.push(Line::from(Span::styled(chunk, theme.body())));
+        if has_advisory {
+            lines.push(Line::styled(
+                "Advisory migration · M review",
+                theme.tone(Tone::Warning),
+            ));
+        }
+        render_fields(&mut lines, app, inner_w, inner_h, theme);
+    } else {
+        if is_uninit_project {
+            for chunk in hard_wrap_tokens(
+                "Project config (.yunta/config.yaml) is not initialized.",
+                inner_w,
+            ) {
+                lines.push(Line::from(Span::styled(chunk, theme.tone(Tone::Warning))));
+            }
+            if is_admin {
+                if let Some(preview) = &app.init_preview {
+                    let providers = if preview.detected_providers.is_empty() {
+                        preview.primary_provider.clone()
+                    } else {
+                        preview.detected_providers.join(", ")
+                    };
+                    for chunk in hard_wrap_tokens(
+                        &format!(
+                            "Starter preview: providers [{providers}] | test: {}",
+                            preview.test_command
+                        ),
+                        inner_w,
+                    ) {
+                        lines.push(Line::from(Span::styled(chunk, theme.body())));
+                    }
+                } else if app.init_preview_loading {
+                    lines.push(Line::from(Span::styled(
+                        truncate_to_width(
+                            "Loading starter config preview...",
+                            inner_w,
+                            theme.ellipsis(),
+                        ),
+                        theme.muted(),
+                    )));
                 }
-            } else if app.init_preview_loading {
                 lines.push(Line::from(Span::styled(
                     truncate_to_width(
-                        "Loading starter config preview...",
+                        "[I] Initialize starter config (or use e / i to author YAML manually)",
                         inner_w,
                         theme.ellipsis(),
                     ),
-                    theme.muted(),
+                    theme.tone(Tone::Accent),
                 )));
-            }
-            lines.push(Line::from(Span::styled(
-                truncate_to_width(
-                    "[I] Initialize starter config (or use e / i to author YAML manually)",
-                    inner_w,
-                    theme.ellipsis(),
-                ),
-                theme.tone(Tone::Accent),
-            )));
-        } else {
-            for chunk in hard_wrap_tokens(
-                "Ask a project Admin to initialize .yunta/config.yaml.",
-                inner_w,
-            ) {
-                lines.push(Line::from(Span::styled(chunk, theme.muted())));
-            }
-        }
-        lines.push(Line::default());
-    }
-
-    if has_advisory {
-        for item in &advisory_items {
-            lines.push(Line::from(Span::styled(
-                truncate_to_width(
-                    &format!("Advisory migration: {} ({})", item.id, item.target),
-                    inner_w,
-                    theme.ellipsis(),
-                ),
-                theme.tone(Tone::Info),
-            )));
-            for chunk in hard_wrap_tokens(&item.summary, inner_w) {
-                lines.push(Line::from(Span::styled(chunk, theme.body())));
-            }
-            for diff_line in item.preview.lines() {
-                let style = if diff_line.starts_with("@@") {
-                    theme.tone(Tone::Accent)
-                } else if diff_line.starts_with('+') && !diff_line.starts_with("+++") {
-                    theme.tone(Tone::Success)
-                } else if diff_line.starts_with('-') && !diff_line.starts_with("---") {
-                    theme.tone(Tone::Danger)
-                } else {
-                    theme.muted()
-                };
-                lines.push(Line::from(Span::styled(
-                    truncate_to_width(&format!("  {diff_line}"), inner_w, theme.ellipsis()),
-                    style,
-                )));
-            }
-            let cta = if is_admin {
-                "[M] Open Migrations to review and apply (CAS-safe)"
             } else {
-                "[M] View Migrations (Admin role required to apply)"
-            };
-            lines.push(Line::from(Span::styled(
-                truncate_to_width(cta, inner_w, theme.ellipsis()),
-                theme.tone(Tone::Accent),
-            )));
+                for chunk in hard_wrap_tokens(
+                    "Ask a project Admin to initialize .yunta/config.yaml.",
+                    inner_w,
+                ) {
+                    lines.push(Line::from(Span::styled(chunk, theme.muted())));
+                }
+            }
             lines.push(Line::default());
         }
-    }
 
-    if !cfg.loaded {
-        lines.push(Line::from(Span::styled(
-            truncate_to_width("Loading configuration scope...", inner_w, theme.ellipsis()),
-            theme.muted(),
-        )));
-    } else if cfg.source.trim().is_empty() {
-        let empty_msg = if scope == SettingsScope::Organization || !is_admin {
-            "(empty layer)"
-        } else {
-            "(empty layer; press i to append a YAML line, w to save)"
-        };
-        lines.push(Line::from(Span::styled(
-            truncate_to_width(empty_msg, inner_w, theme.ellipsis()),
-            theme.muted(),
-        )));
-    } else {
-        for (i, raw_line) in cfg.source.lines().enumerate() {
-            let formatted = format!("{:>3} | {raw_line}", i + 1);
+        if has_advisory {
+            for item in &advisory_items {
+                lines.push(Line::from(Span::styled(
+                    truncate_to_width(
+                        &format!("Advisory migration: {} ({})", item.id, item.target),
+                        inner_w,
+                        theme.ellipsis(),
+                    ),
+                    theme.tone(Tone::Info),
+                )));
+                for chunk in hard_wrap_tokens(&item.summary, inner_w) {
+                    lines.push(Line::from(Span::styled(chunk, theme.body())));
+                }
+                for diff_line in item.preview.lines() {
+                    let style = if diff_line.starts_with("@@") {
+                        theme.tone(Tone::Accent)
+                    } else if diff_line.starts_with('+') && !diff_line.starts_with("+++") {
+                        theme.tone(Tone::Success)
+                    } else if diff_line.starts_with('-') && !diff_line.starts_with("---") {
+                        theme.tone(Tone::Danger)
+                    } else {
+                        theme.muted()
+                    };
+                    lines.push(Line::from(Span::styled(
+                        truncate_to_width(&format!("  {diff_line}"), inner_w, theme.ellipsis()),
+                        style,
+                    )));
+                }
+                let cta = if is_admin {
+                    "[M] Open Migrations to review and apply (CAS-safe)"
+                } else {
+                    "[M] View Migrations (Admin role required to apply)"
+                };
+                lines.push(Line::from(Span::styled(
+                    truncate_to_width(cta, inner_w, theme.ellipsis()),
+                    theme.tone(Tone::Accent),
+                )));
+                lines.push(Line::default());
+            }
+        }
+
+        if let Some(error) = &cfg.fields.error {
+            lines.push(Line::styled(
+                "Advanced YAML · e to repair",
+                theme.tone(Tone::Warning),
+            ));
+            for chunk in hard_wrap_tokens(error, inner_w) {
+                lines.push(Line::styled(chunk, theme.tone(Tone::Danger)));
+            }
+        }
+        if !cfg.loaded {
             lines.push(Line::from(Span::styled(
-                truncate_to_width(&formatted, inner_w, theme.ellipsis()),
-                theme.body(),
+                truncate_to_width("Loading configuration scope...", inner_w, theme.ellipsis()),
+                theme.muted(),
             )));
+        } else if cfg.source.trim().is_empty() {
+            let empty_msg = if scope == SettingsScope::Organization || !is_admin {
+                "(empty layer)"
+            } else {
+                "(empty layer; press i to append a YAML line, w to save)"
+            };
+            lines.push(Line::from(Span::styled(
+                truncate_to_width(empty_msg, inner_w, theme.ellipsis()),
+                theme.muted(),
+            )));
+        } else {
+            for (i, raw_line) in cfg.source.lines().enumerate() {
+                let formatted = format!("{:>3} | {raw_line}", i + 1);
+                lines.push(Line::from(Span::styled(
+                    truncate_to_width(&formatted, inner_w, theme.ellipsis()),
+                    theme.body(),
+                )));
+            }
+        }
+
+        if app.editing_settings {
+            lines.push(Line::default());
+            let (before, after) = app.settings_edit_line.split_at_cursor();
+            let prompt = format!("Append YAML > {before}|{after}");
+            for chunk in hard_wrap_tokens(&prompt, inner_w) {
+                lines.push(Line::from(Span::styled(chunk, theme.tone(Tone::Accent))));
+            }
         }
     }
-
-    if app.editing_settings {
-        lines.push(Line::default());
-        let (before, after) = app.settings_edit_line.split_at_cursor();
-        let prompt = format!("Append YAML > {before}|{after}");
-        for chunk in hard_wrap_tokens(&prompt, inner_w) {
-            lines.push(Line::from(Span::styled(chunk, theme.tone(Tone::Accent))));
-        }
-    }
-
     let total = lines.len();
     let max_scroll = total.saturating_sub(inner_h);
-    if app.editing_settings {
+    if structured {
+        app.settings_scroll = 0;
+    } else if app.editing_settings {
         app.settings_scroll = max_scroll;
     } else {
         app.settings_scroll = app.settings_scroll.min(max_scroll);
     }
 
-    let rev_label = cfg.revision.as_deref().unwrap_or("absent");
+    let revision = cfg.revision.as_deref().unwrap_or("absent");
+    let rev_label = revision.get(..12).unwrap_or(revision);
     let dirty_tag = if cfg.dirty { " [modified]" } else { "" };
     let scroll_tag = if total > inner_h {
         let first_row = app.settings_scroll + 1;
@@ -230,7 +268,16 @@ pub(crate) fn render_settings(
     } else {
         String::new()
     };
-    let title = if scope == SettingsScope::Organization {
+    let title = if structured {
+        let count = cfg.fields.form.as_ref().map_or(0, |f| f.fields.len());
+        let tag = if cfg.saving { " [saving]" } else { dirty_tag };
+        format!(
+            " Settings · {}{tag} · {}/{} ",
+            scope.as_str(),
+            cfg.fields.cursor + 1,
+            count
+        )
+    } else if scope == SettingsScope::Organization {
         format!(
             " Settings: {} (read-only policy){scroll_tag} ",
             scope.as_str()
@@ -270,7 +317,23 @@ pub(crate) fn render_settings(
     } else {
         "SETTINGS"
     };
-    let hints = if app.editing_settings {
+    let hints = if let Some(edit) = &app.editing_field {
+        match edit {
+            Edit::Search(_) => "↑↓ select  Enter focus  Esc cancel",
+            Edit::Pick { .. }
+            | Edit::Order {
+                adding: Some(_), ..
+            } => "Type to filter  ↑↓ choose  Enter use  Esc back",
+            Edit::Order { .. } | Edit::Switch { .. } | Edit::Remove { .. } => {
+                "Enter confirm  Esc cancel"
+            }
+            _ => "Enter keep · Esc cancel · Ctrl+U clear",
+        }
+    } else if structured && is_admin {
+        "Enter edit  x reset  w save  Tab scope  ? keys"
+    } else if cfg.fields.form.is_some() && cfg.fields.advanced && !app.editing_settings {
+        "y fields  e $EDITOR  w save  Tab scope  ? keys"
+    } else if app.editing_settings {
         "Enter append line | Esc cancel"
     } else if scope == SettingsScope::Organization {
         "Tab scope | j/k scroll | r reload policy | : palette | ? keys"
@@ -288,4 +351,344 @@ pub(crate) fn render_settings(
         "Tab scope | e $EDITOR | i line | w save CAS | j/k scroll | r reload | ? keys"
     };
     render_status_bar(frame, status_area, mode, scope.as_str(), hints, theme);
+}
+
+/// Six entries leave room for the current setting, input, help and error at 60×24.
+const MENU_ROWS: usize = 6;
+
+fn window_start(at: usize, count: usize) -> usize {
+    at.saturating_sub(MENU_ROWS / 2)
+        .min(count.saturating_sub(MENU_ROWS))
+}
+
+fn reference_warning(form: &ConfigForm, field: &ConfigField) -> Option<&'static str> {
+    form.catalog.as_ref()?;
+    let value = local_value(form, &field.path)?;
+    let reference = match field.path.as_slice() {
+        [g, _, k] if g == "runners" && (k == "provider" || k == "fallback") => true,
+        [g, _, k] if g == "commands" && k == "environment" => true,
+        _ => field.path == ["guards"],
+    };
+    if !reference {
+        return None;
+    }
+    let choices = field_choices(form, &field.path, &[])?;
+    let missing = |s: &str| !choices.values.iter().any(|v| v == s);
+    (value.as_str().is_some_and(missing)
+        || value.as_array().is_some_and(|items| {
+            items
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .any(missing)
+        }))
+    .then_some("Unresolved reference. Check before launch.")
+}
+
+fn render_fields(
+    lines: &mut Vec<Line<'static>>,
+    app: &TuiApp,
+    width: usize,
+    height: usize,
+    theme: &TuiTheme,
+) {
+    let fields = &app.config_state(app.settings_scope).fields;
+    let (Some(form), Some(field)) = (&fields.form, fields.selected()) else {
+        return;
+    };
+    let mut bottom = vec![Line::default()];
+    let detail = field.effective.as_ref().map_or_else(
+        || field.path.join("."),
+        |v| {
+            format!(
+                "{} · Effective: {}",
+                field.path.join("."),
+                readable(field, v)
+            )
+        },
+    );
+    for line in hard_wrap_tokens(&detail, width).into_iter().take(2) {
+        bottom.push(Line::styled(line, theme.primary()));
+    }
+    if field.rules.is_some() {
+        let hints = rule_hints(field);
+        if !hints.is_empty() {
+            for line in hard_wrap_tokens(&hints.join(" · "), width)
+                .into_iter()
+                .take(3)
+            {
+                bottom.push(Line::styled(line, theme.muted()));
+            }
+        }
+    }
+    if let Some(edit) = &app.editing_field {
+        let accent = theme.tone(Tone::Accent);
+        if let Edit::Order {
+            items,
+            at,
+            adding: None,
+            field,
+        } = edit
+        {
+            let choices =
+                field_choices(form, &field.path, &app.provider_models).unwrap_or_default();
+            bottom.push(Line::styled(
+                truncate_to_width(&choices.hint, width, theme.ellipsis()),
+                accent,
+            ));
+            if items.is_empty() {
+                bottom.push(Line::styled(
+                    "No entries. Press + to add one.",
+                    theme.muted(),
+                ));
+            }
+            let first = window_start(*at, items.len());
+            for (i, target) in items.iter().enumerate().skip(first).take(MENU_ROWS) {
+                let detail = choices
+                    .details
+                    .get(target)
+                    .map(String::as_str)
+                    .unwrap_or_else(|| {
+                        if form.catalog.is_some() && !choices.values.contains(target) {
+                            if field.path.last().is_some_and(|s| s == "secrets") {
+                                "Manual name"
+                            } else {
+                                "Unresolved"
+                            }
+                        } else {
+                            ""
+                        }
+                    });
+                let detail = if detail.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {detail}")
+                };
+                let prefix = if i == *at { "›" } else { " " };
+                let row = format!("{prefix} {}  {target}{detail}", i + 1);
+                bottom.push(Line::styled(
+                    truncate_to_width(&row, width, theme.ellipsis()),
+                    if i == *at {
+                        theme.selected()
+                    } else {
+                        theme.body()
+                    },
+                ));
+            }
+            bottom.push(Line::styled("↑↓ select  ←→ move  + add  x remove", accent));
+        } else if let Edit::Switch { name, .. } = edit {
+            let runner = form.values.get("runners").and_then(|r| r.get(name));
+            let current = |k: &str| {
+                runner
+                    .and_then(|r| r.get(k))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("default")
+            };
+            let review = format!(
+                "{} Review model {} and effort {}.",
+                edit.prompt(),
+                current("model"),
+                current("effort")
+            );
+            for chunk in hard_wrap_tokens(&review, width).into_iter().take(3) {
+                bottom.push(Line::styled(chunk, theme.tone(Tone::Warning)));
+            }
+            bottom.push(Line::styled(
+                "Enter keep both · x reset both · Esc cancel",
+                accent,
+            ));
+        } else if matches!(edit, Edit::Remove { .. }) {
+            bottom.push(Line::styled(
+                truncate_to_width(&edit.prompt(), width, theme.ellipsis()),
+                accent,
+            ));
+        } else {
+            let (before, after) = app.settings_edit_line.split_at_cursor();
+            let prompt = format!("{} › {before}|{after}", edit.prompt())
+                .replace('\t', "⇥")
+                .replace('\n', "↵\n");
+            let chunks = hard_wrap_tokens(&prompt, width);
+            let cursor = chunks
+                .iter()
+                .position(|line| line.contains('|'))
+                .unwrap_or_default();
+            let max = if edit.command() { 6 } else { 2 };
+            for chunk in chunks
+                .into_iter()
+                .skip(cursor.saturating_sub(max - 1))
+                .take(max)
+            {
+                bottom.push(Line::styled(chunk, accent));
+            }
+            if let (Some(at), Some(menu)) = (edit.menu_cursor(), app.settings_menu(edit)) {
+                bottom.push(Line::styled(
+                    truncate_to_width(&menu.hint, width, theme.ellipsis()),
+                    theme.muted(),
+                ));
+                if menu.rows.is_empty() {
+                    bottom.push(Line::styled(
+                        "No matches. Type a name or change the filter.",
+                        theme.muted(),
+                    ));
+                }
+                let first = window_start(at, menu.rows.len());
+                for (i, row) in menu.rows.iter().enumerate().skip(first).take(MENU_ROWS) {
+                    let prefix = if i == at { "›" } else { " " };
+                    let style = if i == at {
+                        theme.selected()
+                    } else if matches!(row.action, Selection::Blocked(_)) {
+                        theme.muted()
+                    } else {
+                        theme.body()
+                    };
+                    bottom.push(Line::styled(
+                        truncate_to_width(
+                            &format!("{prefix} {}", row.label),
+                            width,
+                            theme.ellipsis(),
+                        ),
+                        style,
+                    ));
+                }
+                if let Some(Selection::Blocked(reason)) = menu
+                    .rows
+                    .get(at)
+                    .map(|r| &r.action)
+                    .filter(|_| fields.error.is_none())
+                {
+                    for line in hard_wrap_tokens(reason, width).into_iter().take(3) {
+                        bottom.push(Line::styled(line, theme.tone(Tone::Warning)));
+                    }
+                }
+            } else if edit.command() {
+                bottom.push(Line::styled(
+                    "Ctrl+N new line · paste keeps whitespace",
+                    theme.muted(),
+                ));
+            } else if let Edit::Field(f) = edit {
+                let hint = match f.rules.as_ref().and_then(|r| r.quantity) {
+                    Some(ConfigQuantity::Bytes) => {
+                        "Tab cycles B, KiB, MiB, GiB. Bare numbers are bytes."
+                    }
+                    Some(ConfigQuantity::Duration) => {
+                        "Tab cycles s, m, h, d. Or type a value like 1h 30m."
+                    }
+                    None if f.kind == "list" => "Comma-separated values or JSON list",
+                    _ => &f.description,
+                };
+                if !hint.is_empty() {
+                    bottom.push(Line::styled(
+                        truncate_to_width(hint, width, theme.ellipsis()),
+                        theme.muted(),
+                    ));
+                }
+            }
+        }
+    } else {
+        let help = if field.description.is_empty() {
+            "Enter to edit this field."
+        } else {
+            &field.description
+        };
+        bottom.push(Line::styled(
+            truncate_to_width(help, width, theme.ellipsis()),
+            theme.muted(),
+        ));
+        if let Some(warning) = reference_warning(form, field) {
+            bottom.push(Line::styled(warning, theme.tone(Tone::Warning)));
+        }
+        if app.is_admin() {
+            bottom.push(Line::styled(
+                truncate_to_width(
+                    "/ find   + runner   c command   a field   y YAML",
+                    width,
+                    theme.ellipsis(),
+                ),
+                theme.tone(Tone::Accent),
+            ));
+        }
+    }
+    if let Some(error) = &fields.error {
+        for chunk in hard_wrap_tokens(error, width).into_iter().take(3) {
+            bottom.push(Line::styled(chunk, theme.tone(Tone::Danger)));
+        }
+    } else if fields.preview_error.is_some() {
+        bottom.push(Line::styled(
+            "Effective values unavailable · r reload",
+            theme.tone(Tone::Warning),
+        ));
+    }
+    let mut rows = Vec::new();
+    let mut section = "";
+    let mut selected = 0;
+    for (index, item) in form.fields.iter().enumerate() {
+        if item.section != section {
+            section = &item.section;
+            rows.push(Line::styled(
+                truncate_to_width(section, width, theme.ellipsis()),
+                theme.primary(),
+            ));
+        }
+        let active = index == fields.cursor;
+        if active {
+            selected = rows.len();
+        }
+        let local = local_value(form, &item.path);
+        let text = match local {
+            Some(value) if item.kind == "command" => value_text(value).replace('\n', " ↵ "),
+            Some(value)
+                if item.kind == "list" && value.as_array().is_some_and(|a| !a.is_empty()) =>
+            {
+                value
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(value_text)
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            }
+            Some(value) => readable(item, &value_text(&display_value(&item.path, value))),
+            None => match item.path.as_slice() {
+                [group, _, key] if group == "runners" && key == "model" => "Automatic".into(),
+                [group, _, key] if group == "runners" && key == "fallback" => "None".into(),
+                [group, _, _] if group == "runners" || group == "commands" => "Default".into(),
+                _ => item.effective.as_ref().map_or_else(
+                    || "Inherited".to_owned(),
+                    |v| format!("{} · inherited", readable(item, v)),
+                ),
+            },
+        };
+        let left = (width / 2).min(31);
+        let prefix = if active { "› " } else { "  " };
+        let label = truncate_to_width(
+            &format!("{prefix}{}", item.label),
+            left.saturating_sub(1),
+            theme.ellipsis(),
+        );
+        let label = crate::geometry::pad_to_width(&label, left, theme.ellipsis());
+        let value = truncate_to_width(&text, width.saturating_sub(left), theme.ellipsis());
+        let style = if active {
+            theme.selected()
+        } else {
+            theme.body()
+        };
+        let value_style = if !active && local.is_none() {
+            theme.muted()
+        } else {
+            style
+        };
+        rows.push(Line::from(vec![
+            Span::styled(label, style),
+            Span::styled(value, value_style),
+        ]));
+    }
+    let room = height.saturating_sub(lines.len() + 1);
+    if bottom.len() > room {
+        bottom.drain(..bottom.len() - room);
+    }
+    let visible = height.saturating_sub(lines.len() + bottom.len());
+    let first = selected
+        .saturating_sub(visible / 2)
+        .min(rows.len().saturating_sub(visible));
+    lines.extend(rows.into_iter().skip(first).take(visible));
+    lines.extend(bottom);
 }

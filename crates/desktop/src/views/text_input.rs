@@ -42,6 +42,7 @@ struct EditSnapshot {
 pub struct TextInput {
     focus: FocusHandle,
     placeholder: String,
+    form_label: Option<String>,
     multiline: bool,
     submit_on_enter: bool,
     leave_on_outside_press: bool,
@@ -79,6 +80,7 @@ impl TextInput {
         Self {
             focus: cx.focus_handle(),
             placeholder: placeholder.into(),
+            form_label: None,
             multiline,
             submit_on_enter: true,
             leave_on_outside_press: false,
@@ -94,6 +96,13 @@ impl TextInput {
             theme,
             blur_listener: None,
         }
+    }
+
+    #[must_use]
+    pub(crate) fn into_form_field(mut self, label: &str) -> Self {
+        self.focus = self.focus.tab_stop(true);
+        self.form_label = Some(label.to_string());
+        self
     }
 
     /// Configures whether plain `Enter` emits [`TextInputEvent::Submitted`] (`true`)
@@ -636,7 +645,7 @@ impl TextInput {
                 self.move_down(ks.modifiers.shift, cx);
                 cx.stop_propagation();
             }
-            "tab" if self.multiline && !self.disabled => {
+            "tab" if self.multiline && !self.disabled && self.form_label.is_none() => {
                 self.handle_tab(ks.modifiers.shift, cx);
                 cx.stop_propagation();
             }
@@ -1027,6 +1036,16 @@ impl Render for TextInput {
         div()
             .id("yunta-text-input")
             .track_focus(&self.focus)
+            .when_some(self.form_label.clone(), |input, label| {
+                input
+                    .role(if self.multiline {
+                        gpui::Role::MultilineTextInput
+                    } else {
+                        gpui::Role::TextInput
+                    })
+                    .aria_label(label)
+                    .aria_placeholder(self.placeholder.clone())
+            })
             .relative()
             .flex()
             .items_start()

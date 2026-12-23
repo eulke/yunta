@@ -109,8 +109,8 @@ fn decision_without_operation_inputs(decision: &DecisionView) -> Cow<'_, Decisio
 /// `review_link` URL button, and plain-text notification fallback.
 #[must_use]
 pub fn build_decision_card(decision: &DecisionView, gate_link: Option<&str>) -> SlackDecisionCard {
-    let decision_for_slack = decision_without_operation_inputs(decision);
-    let doc = yunta_render::plan::render_decision(decision_for_slack.as_ref());
+    let brief = yunta_render::plan::review_brief(decision);
+    let doc = brief.document(decision);
     let rendered: Vec<Message> = surco_markdown::chat(&doc, Limits::SLACK);
     let markdown_body = rendered
         .first()
@@ -138,10 +138,13 @@ pub fn build_decision_card(decision: &DecisionView, gate_link: Option<&str>) -> 
     let buttons: Vec<SlackButton> = decision
         .menu
         .iter()
-        .filter(|entry| entry.offered)
+        .filter(|entry| decision.open && entry.offered && !brief.needs_answers)
         .map(|entry| SlackButton {
             action_id: format!("yunta:decide:{}:{}", decision.id, entry.option),
-            label: truncate_slack_label(&entry.option.to_string(), SLACK_LABEL_MAX_CHARS),
+            label: truncate_slack_label(
+                yunta_render::plan::option_label(entry),
+                SLACK_LABEL_MAX_CHARS,
+            ),
             value: format!("{}:{}:{}", decision.run, decision.id, entry.option),
         })
         .collect();
@@ -641,6 +644,42 @@ mod tests {
             routing_text.contains("builder cannot edit proof files"),
             "proof warnings must remain visible in the note-routing block: {routing_text}"
         );
+    }
+
+    /// The review shows the outstanding risk, proof boundary and the route each choice takes.
+    /// Reached by: `crates/render/src/plan.rs`, `crates/protocol/src/views.rs`
+    #[test]
+    fn review_card_shows_the_consequences_without_sharing_private_content() {
+        let mut review = yunta_render::stories::sample_plan_review_decision();
+        review.questions = Some(yunta_domain::document::QuestionsDocument::example());
+        review.notes[0].text = "PRIVATE_NOTE".into();
+        let card = build_decision_card(&review, Some("https://review.example/case"));
+        assert!(card.buttons.is_empty());
+        let blocks = serde_json::to_string(&card.blocks).expect("blocks");
+        assert!(blocks.contains("https://review.example/case"));
+        assert!(!blocks.contains("PRIVATE_NOTE") && !blocks.contains("PRIVATE_INPUT"));
+        let body = card.plain_fallback;
+        for line in [
+            "Document fallback when HOME is unset",
+            "implement",
+            "round 2 of 3",
+            "Required answers: 1",
+            "proof",
+        ] {
+            assert!(body.contains(line), "{body}");
+        }
+        assert!(!body.contains("PRIVATE_NOTE"));
+        assert!(!body.contains("/yunta decide"));
+        review
+            .operation_inputs
+            .insert("id".into(), "PRIVATE_INPUT".into());
+        let restricted = build_decision_card(&review, None).plain_fallback;
+        assert!(!restricted.contains("PRIVATE_INPUT"));
+        assert!(!restricted.contains("Document fallback when HOME is unset"));
+        review.kind = yunta_domain::event::DecisionKind::Failure;
+        review.question = "PRIVATE_ERROR".into();
+        let failure = build_decision_card(&review, None).plain_fallback;
+        assert!(!failure.contains("PRIVATE_ERROR"));
     }
 
     #[test]

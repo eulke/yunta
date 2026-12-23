@@ -40,7 +40,7 @@ use crate::{
     MAX_GITHUB_CORRELATION_ENTRIES,
 };
 
-/// Maximum number of recent `X-GitHub-Delivery` identifiers cached for replay protection (`4096`).
+/// Retain 4096 recent webhook deliveries and outbound posts to bound replay state.
 const MAX_SEEN_GITHUB_DELIVERIES: usize = 4_096;
 
 /// Maximum pages scanned during terminal fallback `run.list(all: true)` recovery (`20` pages = `2000` runs).
@@ -50,7 +50,7 @@ const MAX_GITHUB_RECOVERY_PAGES: usize = 20;
 /// so active/stopped routing never suffers multi-page cursor drift under mutable `updated_at_ms`.
 const MAX_GITHUB_NONTERMINAL_SNAPSHOT: usize = 2_000;
 
-/// Bounded FIFO replay cache of processed `X-GitHub-Delivery` identifiers, optionally
+/// Bounded FIFO replay cache of processed deliveries and posted comments, optionally
 /// persisted to disk so duplicate deliveries stay rejected across bridge restarts.
 struct DeliveryReplayCache {
     order: VecDeque<String>,
@@ -204,7 +204,6 @@ struct BridgeState {
     /// Bounded bidirectional correlation between `(owner/repo, issue/PR number)` and Yunta runs.
     issue_to_run: Arc<Mutex<BTreeMap<(String, u64), RunId>>>,
     run_to_issue: Arc<Mutex<BTreeMap<RunId, u64>>>,
-    /// Processed `X-GitHub-Delivery` identifiers preventing duplicate webhook replays.
     seen_deliveries: Mutex<DeliveryReplayCache>,
     /// Serializes durable temp-file writes in `spawn_blocking` without holding `seen_deliveries`.
     replay_flush_lock: Mutex<()>,
@@ -244,6 +243,27 @@ impl BridgeState {
             .lock()
             .await
             .finish_commit(delivery.to_string());
+        Ok(())
+    }
+
+    async fn post_once(
+        &self,
+        identity: String,
+        number: u64,
+        comment: String,
+    ) -> Result<(), ProtocolError> {
+        let key = format!("comment/{identity}");
+        if !self.seen_deliveries.lock().await.try_begin(&key) {
+            return Ok(());
+        }
+        if let Err(error) = post_comment_async(&self.forge, number, comment).await {
+            self.seen_deliveries.lock().await.abort(&key);
+            return Err(error);
+        }
+        if let Err(error) = self.commit_delivery(&key).await {
+            self.seen_deliveries.lock().await.finish_commit(key);
+            return Err(error);
+        }
         Ok(())
     }
 
@@ -374,7 +394,7 @@ impl GitHubBridgeServer {
             .route("/webhook", post(handle_webhook))
             .route("/github/webhook", post(handle_webhook))
             .layer(DefaultBodyLimit::max(MAX_BRIDGE_WEBHOOK_BODY_BYTES))
-            .with_state(state);
+            .with_state(Arc::clone(&state));
 
         let (shutdown_tx, mut http_shutdown_rx) = watch::channel(false);
         let poll_shutdown_rx = shutdown_tx.subscribe();
@@ -392,37 +412,31 @@ impl GitHubBridgeServer {
             }
         });
 
-        let poll_client = Arc::clone(&client_arc);
-        let poll_forge = Arc::clone(&forge);
-        let poll_reader = config.reader_name.clone();
-        let poll_interval = config.poll_interval;
-        let poll_public_url = config.public_url.clone();
-        let poll_configured_repo = config.configured_repo.clone();
-
-        let poll_run_to_issue = Arc::clone(&run_to_issue);
         let poll_task = tokio::spawn(async move {
             run_event_poller(
-                Arc::clone(&poll_client),
-                poll_reader,
-                poll_interval,
+                client_arc,
+                config.reader_name,
+                config.poll_interval,
                 poll_shutdown_rx,
                 move |ev| {
-                    let c = Arc::clone(&poll_client);
-                    let f = Arc::clone(&poll_forge);
-                    let map = Arc::clone(&poll_run_to_issue);
-                    let pub_url = poll_public_url.clone();
-                    let cfg_repo = poll_configured_repo.clone();
+                    let state = Arc::clone(&state);
                     async move {
                         let prepared = prepare_github_public_event(
-                            &c,
+                            &state.client,
                             &ev,
-                            &map,
-                            pub_url.as_deref(),
-                            cfg_repo.as_deref(),
+                            &state.run_to_issue,
+                            state.config.public_url.as_deref(),
+                            state.config.configured_repo.as_deref(),
                         )
                         .await?;
                         if let Some((number, comment)) = prepared {
-                            post_comment_async(&f, number, comment).await?;
+                            state
+                                .post_once(
+                                    format!("{}/{}", ev.run_id, ev.position),
+                                    number,
+                                    comment,
+                                )
+                                .await?;
                         }
                         Ok(())
                     }
@@ -1032,6 +1046,12 @@ async fn dispatch_github_webhook(
     })?;
 
     let delivery = delivery_id.map(str::trim).filter(|s| !s.is_empty());
+    if delivery.is_some_and(|id| id.starts_with("comment/")) {
+        return Err(ProtocolError::invalid(
+            "invalid_delivery_id",
+            "Use the GitHub webhook delivery identifier.",
+        ));
+    }
     if matches!(event_type, "pull_request" | "pull_request_review") && delivery.is_none() {
         return Err(ProtocolError::invalid(
             "missing_delivery_id",
@@ -1309,6 +1329,24 @@ async fn dispatch_github_event_inner(
                         "GitHub comment webhook requires X-GitHub-Delivery header or comment.id",
                     )
                 })?;
+            if matches!(cmd, BridgeCommand::Note { .. })
+                && comment.body.trim().contains(['\r', '\n'])
+            {
+                let source = comment.id.map_or(event_id, |id| id.to_string());
+                let hint = crate::decorate_github_comment(
+                    "**Note not added.** Your full comment stays here. Copy the text into **Add note** in the linked review, or post a new comment with `/yunta note <anchor> <text>` on one line.",
+                    None,
+                    crate::GITHUB_COMMENT_LIMIT,
+                );
+                state
+                    .post_once(
+                        format!("note/{}/{source}", issue.number),
+                        issue.number,
+                        hint,
+                    )
+                    .await?;
+                return Ok(json!({ "ok": true, "relayed": false, "reason": "multiline_note" }));
+            }
             let delegated = DelegatedActor {
                 provider: "github".to_string(),
                 external_account_id: actor,
@@ -1382,6 +1420,126 @@ mod tests {
     use super::*;
     use yunta_forge::port::InMemoryForge;
 
+    /// The review shows the outstanding risk, proof boundary and the route each choice takes.
+    /// Reached by: `crates/render/src/plan.rs`, `crates/protocol/src/views.rs`, `crates/bridge-github/src/lib.rs`
+    #[test]
+    fn review_card_shows_the_consequences_without_sharing_private_content() {
+        let mut review = yunta_render::stories::sample_plan_review_decision();
+        review.questions = Some(yunta_domain::document::QuestionsDocument::example());
+        review.notes[0].text = "PRIVATE_NOTE".into();
+        let body =
+            crate::format_decision_comment_with_run(&review, None, crate::GITHUB_COMMENT_LIMIT);
+        for line in [
+            "Document fallback when HOME is unset",
+            "implement",
+            "round 2 of 3",
+            "Required answers: 1",
+            "proof",
+        ] {
+            assert!(body.contains(line), "{body}");
+        }
+        assert!(!body.contains("PRIVATE_NOTE"));
+        assert!(!body.contains("/yunta decide"));
+        review
+            .operation_inputs
+            .insert("id".into(), "PRIVATE_INPUT".into());
+        let restricted =
+            crate::format_decision_comment_with_run(&review, None, crate::GITHUB_COMMENT_LIMIT);
+        assert!(!restricted.contains("PRIVATE_INPUT"));
+        assert!(!restricted.contains("Document fallback when HOME is unset"));
+        review.kind = yunta_domain::event::DecisionKind::Failure;
+        review.question = "PRIVATE_ERROR".into();
+        let failure =
+            crate::format_decision_comment_with_run(&review, None, crate::GITHUB_COMMENT_LIMIT);
+        assert!(!failure.contains("PRIVATE_ERROR"));
+    }
+
+    /// Historical evidence or a human approval cannot verify a new candidate.
+    /// Reached by: `crates/bridge-github/src/lib.rs`, `crates/protocol/src/views.rs`
+    #[test]
+    fn review_distinguishes_unmet_checks_and_new_heads() {
+        let mut run = make_github_run_view(&RunId::example(), RunStatus::Waiting, 42);
+        let decision: yunta_protocol::views::DecisionView = serde_json::from_value(json!({
+            "id": yunta_domain::id::DecisionId::example(), "run": run.id,
+            "node": "check", "kind":"failure", "open":true,
+            "question":"private command output", "menu":[]
+        }))
+        .unwrap();
+        run.delivery.push(yunta_protocol::views::DeliveryView {
+            commit: run.head_commit.clone(),
+            passed: true,
+            passed_checks: 2,
+            failed_checks: 0,
+            clone_ms: 0,
+            command_ms: 0,
+        });
+        run.failures.push(
+            serde_json::from_value(json!({
+                "node":"check", "visit":2, "kind":"command", "at":0, "exit_code":7
+            }))
+            .unwrap(),
+        );
+        let render = |run: &RunView| {
+            crate::format_decision_comment_with_run(
+                &decision,
+                Some(run),
+                crate::GITHUB_COMMENT_LIMIT,
+            )
+        };
+        let same = render(&run);
+        assert!(
+            same.contains("def5678") && same.contains("2 passed"),
+            "{same}"
+        );
+        assert!(!same.contains("private command output"), "{same}");
+        assert!(
+            same.contains("7") && same.contains("command") && same.contains("reviewer"),
+            "{same}"
+        );
+        run.head_commit = "dec9876".into();
+        let updated = render(&run);
+        assert!(
+            updated.contains("dec9876")
+                && updated.contains("pending")
+                && !updated.contains("2 passed"),
+            "{updated}"
+        );
+        run.delivery.push(yunta_protocol::views::DeliveryView {
+            commit: run.head_commit.clone(),
+            passed: false,
+            passed_checks: 1,
+            failed_checks: 1,
+            clone_ms: 0,
+            command_ms: 0,
+        });
+        let failed = render(&run);
+        assert!(
+            failed.contains("1 failed") && failed.contains("dec9876"),
+            "{failed}"
+        );
+    }
+
+    #[test]
+    fn stopped_and_resumed_events_only_notify_the_current_state() {
+        use yunta_domain::event::StopReason;
+        let mut run = make_github_run_view(&RunId::example(), RunStatus::Stopped, 42);
+        run.stop_reason = Some(StopReason::EngineFault {
+            fault_id: "f1".into(),
+        });
+        run.request = Some("private request".into());
+        let text = crate::status_message(&run, "run_stopped").unwrap();
+        assert!(text.contains("engine fault") && !text.contains("private request"));
+        run.stop_reason = Some(StopReason::Person);
+        assert_eq!(crate::status_message(&run, "run_stopped"), None);
+        run.status = RunStatus::Running;
+        assert_eq!(crate::status_message(&run, "run_stopped"), None);
+        assert!(crate::status_message(&run, "run_resumed")
+            .unwrap()
+            .contains("resumed"));
+        run.status = RunStatus::Finished;
+        assert_eq!(crate::status_message(&run, "run_resumed"), None);
+    }
+
     fn make_github_run_view(id: &RunId, status: RunStatus, issue: u64) -> RunView {
         RunView {
             target: None,
@@ -1410,6 +1568,8 @@ mod tests {
             delivery: Vec::new(),
             pull_request: None,
             receipt: None,
+            failures: Vec::new(),
+            corrects: None,
             worker_recovery: None,
             work_item_fingerprint: Some(format!("github:acme/app#{issue}")),
             project: None,

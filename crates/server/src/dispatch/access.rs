@@ -66,17 +66,29 @@ impl Catalog {
             }
             _ => {}
         }
-        let requested = params
-            .get("project")
-            .or_else(|| params.get("project_id"))
-            .or_else(|| {
-                (method == "project.get")
-                    .then(|| params.get("name"))
-                    .flatten()
-            })
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let place = match rpc {
+            Method::WorkflowGet | Method::WorkflowSave => params
+                .get("place")
+                .filter(|p| !p.is_null())
+                .cloned()
+                .map(parse_params::<WorkflowPlace>)
+                .transpose()?,
+            _ => None,
+        };
+        let requested = match &place {
+            Some(WorkflowPlace::OtherProject { project }) => Some(project.as_str()),
+            _ => params
+                .get("project")
+                .or_else(|| params.get("project_id"))
+                .or_else(|| {
+                    (method == "project.get")
+                        .then(|| params.get("name"))
+                        .flatten()
+                })
+                .and_then(Value::as_str),
+        }
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
         let batch_run = params
             .get("batch")
             .and_then(Value::as_array)
@@ -159,10 +171,20 @@ impl Catalog {
 
 impl Dispatcher {
     pub(super) fn run_visible(&self, c: &Catalog, auth: &AuthContext, id: &RunId) -> bool {
+        self.run_accessible(c, auth, id, Access::Read)
+    }
+
+    pub(super) fn run_accessible(
+        &self,
+        c: &Catalog,
+        auth: &AuthContext,
+        id: &RunId,
+        level: Access,
+    ) -> bool {
         !c.restricted(auth)
             || self
                 .resolve_run_spend_project(id)
-                .is_some_and(|project| c.accessible(auth, &project, Access::Read))
+                .is_some_and(|project| c.accessible(auth, &project, level))
     }
 
     pub(super) fn initiative_visible(

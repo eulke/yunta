@@ -8,7 +8,7 @@ import {
   looksLikeUnifiedDiff,
   type UnifiedDiffRow,
 } from "../lib/diff";
-import { formatPassage, inferLanguageFromPath } from "../lib/format";
+import { formatPassage, inferLanguageFromPath, partKey } from "../lib/format";
 import { type HighlightedToken, highlightCodeLines } from "../lib/highlighter";
 import type { NoteView, Part, Passage } from "../protocol/generated";
 import { Button, TonePill } from "./ui";
@@ -164,6 +164,8 @@ export function CodeDiffViewer({
   onSubmitNote,
   onDeleteNote,
 }: CodeDiffViewerProps) {
+  const [anchor, setAnchor] = useState<{ path: string; line: number } | null>(null);
+  const extending = anchor?.path === path && anchor.line === selectedRange?.start;
   const canSplit = useIsWideForSplit();
   const isDiff = useMemo(
     () => !foldProofHelpers && looksLikeUnifiedDiff(lines),
@@ -282,7 +284,8 @@ export function CodeDiffViewer({
     if (trigger) {
       lastTriggerRef.current = trigger;
     }
-    if (selectedRange && shiftKey) {
+    setAnchor(null);
+    if (selectedRange && (shiftKey || extending)) {
       onSelectRange({
         start: Math.min(selectedRange.start, lineNo),
         end: Math.max(selectedRange.end, lineNo),
@@ -319,14 +322,29 @@ export function CodeDiffViewer({
           onSubmit={(e) => {
             e.preventDefault();
             const trimmed = draftText.trim();
-            if (!trimmed) {
+            if (!trimmed || extending || savingNote) {
               return;
             }
             onSubmitNote(part, selectedRange, trimmed);
           }}
         >
           <TonePill tone="neutral">{formatPassage(selectedRange)}</TonePill>
+          <Button
+            type="button"
+            size="sm"
+            variant="secondary"
+            aria-pressed={extending}
+            onClick={() => setAnchor(extending ? null : { path, line: selectedRange.start })}
+          >
+            {extending ? "Cancel range" : "Extend selection"}
+          </Button>
+          {extending ? (
+            <span role="status" className="text-label text-ink-muted">
+              Select the other line number.
+            </span>
+          ) : null}
           <input
+            data-note-part={partKey(part)}
             ref={composerInputRef}
             type="text"
             value={draftText}
@@ -334,6 +352,7 @@ export function CodeDiffViewer({
             onKeyDown={(e) => {
               if (e.key === "Escape") {
                 e.stopPropagation();
+                setAnchor(null);
                 onSelectRange(null);
               }
             }}
@@ -346,11 +365,19 @@ export function CodeDiffViewer({
               type="submit"
               variant="primary"
               size="sm"
-              disabled={savingNote || !draftText.trim()}
+              disabled={savingNote || extending || !draftText.trim()}
             >
               {savingNote ? "Saving…" : "Keep note"}
             </Button>
-            <Button variant="ghost" size="sm" onClick={() => onSelectRange(null)}>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              onClick={() => {
+                setAnchor(null);
+                onSelectRange(null);
+              }}
+            >
               Cancel
             </Button>
           </div>
@@ -497,7 +524,7 @@ export function CodeDiffViewer({
                       disabled={!canComment}
                       onClick={(e) => handleLineClick(entry.lineNo, e.shiftKey, e.currentTarget)}
                       aria-label={`Line ${entry.lineNo}`}
-                      className="w-12 shrink-0 select-none px-2 text-right text-caption text-ink-muted hover:text-ink-primary disabled:cursor-default cursor-pointer"
+                      className="w-12 min-h-8 md:min-h-6 pointer-coarse:min-h-11 shrink-0 select-none px-2 text-right text-caption text-ink-muted hover:text-ink-primary disabled:cursor-default cursor-pointer"
                     >
                       {entry.lineNo}
                     </button>
@@ -584,7 +611,7 @@ export function CodeDiffViewer({
                       disabled={!canComment || row.kind === "hunk"}
                       onClick={(e) => handleLineClick(row.lineNo, e.shiftKey, e.currentTarget)}
                       aria-label={`Line ${row.lineNo}`}
-                      className="relative w-12 shrink-0 select-none px-2 text-right text-caption text-ink-muted hover:text-ink-primary disabled:cursor-default cursor-pointer"
+                      className="relative w-12 min-h-8 md:min-h-6 pointer-coarse:min-h-11 shrink-0 select-none px-2 text-right text-caption text-ink-muted hover:text-ink-primary disabled:cursor-default cursor-pointer"
                     >
                       {canComment && row.kind !== "hunk" ? (
                         <span
@@ -654,7 +681,7 @@ function SplitCell({
         disabled={!canComment || row.kind === "hunk"}
         onClick={(e) => onLineClick(row.lineNo, e.shiftKey, e.currentTarget)}
         aria-label={`Line ${row.lineNo}`}
-        className="w-11 shrink-0 select-none px-1.5 text-right text-caption text-ink-muted hover:text-ink-primary disabled:cursor-default cursor-pointer"
+        className="w-11 min-h-8 md:min-h-6 pointer-coarse:min-h-11 shrink-0 select-none px-1.5 text-right text-caption text-ink-muted hover:text-ink-primary disabled:cursor-default cursor-pointer"
       >
         {row.kind === "hunk" ? "…" : row.lineNo}
       </button>

@@ -460,7 +460,7 @@ async fn open_claude(mut spec: SessionSpec) -> Result<Session, ProviderError> {
                                     let call_id = item
                                         .get("id")
                                         .and_then(Value::as_str)
-                                        .unwrap_or("tool")
+                                        .unwrap_or_default()
                                         .to_string();
                                     let name = item
                                         .get("name")
@@ -472,13 +472,18 @@ async fn open_claude(mut spec: SessionSpec) -> Result<Session, ProviderError> {
                                             pending_writes.insert(call_id.clone(), path);
                                         }
                                     }
+                                    crate::activity::end_prose(&tx, voice_redactor.finish()).await;
                                     // best-effort: deliver redacted tool activity.
                                     let _ = tx
                                         .send(SessionEvent::ToolActivity {
                                             call_id,
-                                            tool: redactor.redact(&name),
+                                            tool: crate::activity::preview(&name, &redactor)
+                                                .unwrap_or_default(),
                                             phase: ToolPhase::Started,
-                                            detail: None,
+                                            details: Box::new(crate::activity::input(
+                                                item.get("input"),
+                                                &redactor,
+                                            )),
                                         })
                                         .await;
                                 }
@@ -551,11 +556,12 @@ async fn open_claude(mut spec: SessionSpec) -> Result<Session, ProviderError> {
                                         call_id,
                                         tool: "tool_result".to_string(),
                                         phase: ToolPhase::Finished { is_error },
-                                        detail: if is_error {
-                                            tool_error_detail(item, &redactor)
-                                        } else {
-                                            None
-                                        },
+                                        details: Box::new(crate::port::ToolDetails {
+                                            result: item.get("content").and_then(|v| {
+                                                crate::activity::content(v, &redactor)
+                                            }),
+                                            ..Default::default()
+                                        }),
                                     })
                                     .await;
                             }
@@ -895,26 +901,6 @@ fn extract_write_path(input: Option<&Value>) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// Keep tool diagnostics small enough for a single live activity entry.
-const MAX_TOOL_DETAIL_BYTES: usize = 512;
-
-fn tool_error_detail(item: &Value, redactor: &SecretRedactor) -> Option<String> {
-    let text = match item.get("content")? {
-        Value::String(text) => text.clone(),
-        Value::Array(parts) => parts
-            .iter()
-            .filter(|part| part.get("type").and_then(Value::as_str) == Some("text"))
-            .filter_map(|part| part.get("text").and_then(Value::as_str))
-            .collect::<String>(),
-        _ => return None,
-    };
-    // Redact across block boundaries before folding whitespace or truncating a secret.
-    let clean = redactor.redact(&text).replace(char::is_control, " ");
-    let mut detail = redactor.redact(&clean.split_whitespace().collect::<Vec<_>>().join(" "));
-    detail.truncate(detail.floor_char_boundary(MAX_TOOL_DETAIL_BYTES));
-    (!detail.is_empty()).then_some(detail)
-}
-
 /// Claude repeats a message snapshot on each content block. Unidentified blocks
 /// share the current message until a stream start or tool result separates them.
 /// The turn total supplies any usage that lacks a distinguishable message boundary.
@@ -1141,20 +1127,6 @@ mod tests {
         let mut next = TurnUsage::default();
         next.assistant(&block);
         assert_eq!(next.finish(None).1.unwrap().uncached_input, 100);
-    }
-
-    #[test]
-    fn tool_diagnostics_redact_before_utf8_truncation_and_ignore_nontext() {
-        let redactor = SecretRedactor::new(["hidden-value".to_string()]);
-        let item = json!({"content":[{"type":"text","text":"EPERM\n\u{1b}hidden-"},{"type":"text","text":"value"},{"type":"image","text":"private"}]});
-        assert_eq!(
-            tool_error_detail(&item, &redactor).as_deref(),
-            Some("EPERM [REDACTED]")
-        );
-        let long = json!({"content":format!("{}hidden-value", "é".repeat(254))});
-        let detail = tool_error_detail(&long, &redactor).unwrap();
-        assert!(detail.len() <= MAX_TOOL_DETAIL_BYTES && !detail.contains("hidd"));
-        assert!(tool_error_detail(&json!({"content":"\t"}), &redactor).is_none());
     }
 
     #[test]

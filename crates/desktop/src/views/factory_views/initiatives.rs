@@ -1,4 +1,4 @@
-//! Native GPUI multi-repository Initiatives view inside `Work -> Initiatives`.
+//! Native GPUI multi-repository Initiatives view inside `Delivery -> Initiatives`.
 //!
 //! Supports defining and validating initiatives with published-operation and
 //! local-workflow stages (both structured form and Advanced JSON), referencing

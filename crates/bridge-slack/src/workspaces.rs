@@ -18,7 +18,7 @@ use yunta_domain::workspaces::{
     SlackOrigin, WorkAction, WorkItem, WorkListParams, WorkRespondParams, WorkStatus,
     WorkSubmitParams,
 };
-use yunta_protocol::error::ProtocolError;
+use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::views::Page;
 use yunta_render::views::run_scope_label;
 
@@ -185,6 +185,15 @@ fn unavailable() -> Response {
     private(unavailable_text())
 }
 
+pub(super) fn action_error_text(error: &ProtocolError) -> &'static str {
+    match error.code {
+        ErrorCode::Unavailable | ErrorCode::Internal => {
+            "Yunta cannot confirm the result. Check Work items in Yunta before you retry. If you have a work ID, use /yunta status <work-id>."
+        }
+        _ => unavailable_text(),
+    }
+}
+
 pub(super) fn receipt_text(item: &WorkItem) -> String {
     let id = &item.id;
     if matches!(item.status, WorkStatus::NeedsSelection | WorkStatus::Ready) && !item.can_respond {
@@ -238,8 +247,18 @@ pub(super) fn receipt_text(item: &WorkItem) -> String {
         .run_id
         .as_ref()
         .map_or_else(String::new, |run| format!(" Run {run}."));
+    let guidance = match item.status {
+        WorkStatus::Stopped if item.run_id.is_some() => {
+            "\nOpen Inbox in Yunta to review the stopped run and your options."
+        }
+        WorkStatus::Stopped => "\nOpen Work items in Yunta to check the request history.",
+        WorkStatus::Finished if item.run_id.is_some() => {
+            "\nOpen the run in Yunta to verify its receipt."
+        }
+        _ => "",
+    };
     clamp_private_text(&format!(
-        "Workspace {}{project}{operation}\n{summary}{initiative}{run}\n/yunta status {id}",
+        "Workspace {}{project}{operation}\n{summary}{initiative}{run}{guidance}\n/yunta status {id}",
         item.workspace
     ))
 }
@@ -465,7 +484,7 @@ pub(super) async fn handle_command(
                 "Check the operation inputs in Yunta and pass each required --input KEY=VALUE.",
             ));
         }
-        Err(_) => return Some(unavailable()),
+        Err(error) => return Some(private(action_error_text(&error))),
     };
     Some(receipt(&item))
 }
@@ -592,6 +611,26 @@ mod tests {
         let non_op_guidance = OperationInputError::UnexpectedForNonOperation.guidance();
         assert!(non_op_guidance.contains("--operation"));
         assert!(!non_op_guidance.contains("SECRET"));
+    }
+
+    /// Both private entry points let the sender check before repeating an uncertain start.
+    /// Reached by: `crates/bridge-slack/src/mentions.rs`.
+    #[test]
+    fn private_recovery_points_to_visible_work_and_never_echoes_error_details() {
+        let failure = ProtocolError::new(ErrorCode::Unavailable, None, "SECRET");
+        let reply = action_error_text(&failure);
+        assert!(reply.contains("before you retry") && reply.contains("/yunta status"));
+        assert!(!reply.contains("SECRET"));
+        let denied = ProtocolError::new(ErrorCode::Forbidden, None, "SECRET");
+        assert_eq!(action_error_text(&denied), unavailable_text());
+
+        let mut item = sample_work_item();
+        item.status = WorkStatus::Stopped;
+        assert!(receipt_text(&item).contains("Work items"));
+        item.run_id = Some(yunta_domain::id::RunId::example());
+        assert!(receipt_text(&item).contains("Inbox"));
+        item.status = WorkStatus::Finished;
+        assert!(receipt_text(&item).contains("verify its receipt"));
     }
 
     #[test]

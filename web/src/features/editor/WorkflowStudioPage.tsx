@@ -1,24 +1,27 @@
+import { focusStep } from "../runs/runView";
+import { encodeSavePlace, workflowId, workflowScope } from "./workflowCatalog";
+import "./studio.css";
 import { useQueryClient } from "@tanstack/react-query";
-import { Link, useNavigate } from "@tanstack/react-router";
+import { Link, useBlocker, useNavigate } from "@tanstack/react-router";
 import {
   AlertTriangle,
   ArrowLeft,
   Check,
   CheckCircle2,
-  Plus,
+  Maximize,
+  Minimize,
   Redo2,
   RefreshCw,
   Save,
   Undo2,
 } from "lucide-react";
-import { Popover } from "radix-ui";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Popover, Tabs } from "radix-ui";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ConfirmModal } from "../../components/ConfirmModal";
 import { ErrorBanner, LoadingSkeleton, MaintenanceNotice } from "../../components/StateNotice";
-import { Button, TonePill } from "../../components/ui";
+import { Button } from "../../components/ui";
 import {
   type DomainWasmEngine,
-  defaultDetailForNodeKind,
   loadDomainWasm,
   type WasmDiagnostic,
   type WasmWorkflowCheckResult,
@@ -46,9 +49,18 @@ import {
   useRuns,
   useWorkflowMutations,
   useWorkflowSource,
+  useWorkspaceAccess,
 } from "../../protocol/queries";
-import { NodeInspector } from "./NodeInspector";
-import { buildStudioFlowElements } from "./studioLayout";
+import { type InspectorDraft, NodeInspector, pendingName } from "./NodeInspector";
+import {
+  connectionsFor,
+  RelatedNodes,
+  StudioConnections,
+  type StudioMode,
+} from "./StudioConnections";
+import { StudioChanges } from "./StudioEffects";
+import { AddNode, DownloadSource } from "./StudioToolbar";
+import { dependencyCycle } from "./studioLayout";
 import { type CanvasFocusRequest, WorkflowCanvas } from "./WorkflowCanvas";
 import { YamlCodeEditor, type YamlScrollRequest } from "./YamlCodeEditor";
 
@@ -66,16 +78,8 @@ function isConfigSourceView(val: unknown): val is ConfigSourceView {
   return typeof val === "object" && val !== null && "source" in val && "scope" in val;
 }
 
-type InspectorTab = "properties" | "yaml" | "run";
-
-const NODE_KINDS = [
-  { kind: "agent", label: "Agent", desc: "Confined AI session with criteria" },
-  { kind: "tasks", label: "Tasks", desc: "Parallel task execution from a plan" },
-  { kind: "gate", label: "Gate", desc: "Human review or approval checkpoint" },
-  { kind: "command", label: "Command", desc: "Deterministic check or build step" },
-  { kind: "pull_request", label: "Pull Request", desc: "Open or update a forge PR" },
-  { kind: "call", label: "Call", desc: "Invoke a reusable sub-workflow" },
-] as const;
+type Snapshot = { yaml: string; selected: string | null };
+type InspectorTab = "properties" | "yaml" | "changes" | "run";
 
 const NEW_WORKFLOW_TEMPLATE = `# Workflow definition
 version: 1
@@ -111,11 +115,6 @@ function isNewWorkflowNotFound(err: unknown): boolean {
   return true;
 }
 
-function encodeSavePlace(place: WorkflowPlace): string {
-  if (place.kind === "other_project") return `other:${place.project}`;
-  return place.kind;
-}
-
 function decodeSavePlace(raw: string): WorkflowPlace {
   if (raw === "person") return { kind: "person" };
   if (raw.startsWith("other:")) {
@@ -143,16 +142,44 @@ export function WorkflowStudioPage({
   const { initQuery, maintenanceReason, workspaceReady } = useMaintenanceState();
   const sourceQuery = useWorkflowSource(workflowName, requestedPlace, workspaceReady);
   const projectsQuery = useProjects(workspaceReady);
-  const runsQuery = useRuns(true, workspaceReady, project, activeWorkspace);
-  const overlayRunQuery = useRun(search.run ?? "", workspaceReady);
+  const actor = initQuery.data?.actor_id;
+  const openedPlace = sourceQuery.data?.place;
+  useEffect(() => {
+    if (!actor || !openedPlace || !sourceQuery.isSuccess || !workspaceReady) return;
+    const id = workflowId(workflowName, requestedPlace ?? openedPlace);
+    qc.setQueryData<string[]>(
+      ["recentWorkflows", ...workflowScope(actor, activeWorkspace, activeProject)],
+      (old = []) => [id, ...old.filter((key) => key !== id)].slice(0, 8),
+    );
+  }, [
+    actor,
+    activeProject,
+    activeWorkspace,
+    openedPlace,
+    requestedPlace,
+    qc,
+    sourceQuery.isSuccess,
+    workflowName,
+    workspaceReady,
+  ]);
+  const traceProject =
+    requestedPlace?.kind === "other_project"
+      ? requestedPlace.project
+      : requestedPlace?.kind === "project"
+        ? "default"
+        : project;
+  const runsQuery = useRuns(true, workspaceReady, traceProject, activeWorkspace);
+  const matchingRuns = (runsQuery.data?.items ?? []).filter((run) => run.workflow === workflowName);
+  const traceVisible = matchingRuns.some((run) => run.id === search.run);
+  const overlayRunQuery = useRun(search.run ?? "", workspaceReady && traceVisible);
   const mutations = useWorkflowMutations();
 
-  const canEdit = hasMinimumRole(initQuery.data?.role, "runner") && !isPackWorkflow;
+  const access = useWorkspaceAccess(workspaceReady);
 
   const [wasmEngine, setWasmEngine] = useState<DomainWasmEngine | null>(null);
   const [wasmError, setWasmError] = useState<string | null>(null);
   const [wasmRetryNonce, setWasmRetryNonce] = useState(0);
-  const [history, setHistory] = useState<{ yaml: string; undo: string[]; redo: string[] }>({
+  const [history, setHistory] = useState<{ yaml: string; undo: Snapshot[]; redo: Snapshot[] }>({
     yaml: "",
     undo: [],
     redo: [],
@@ -180,6 +207,10 @@ export function WorkflowStudioPage({
       : savePlace.kind === "project"
         ? null
         : activeProject;
+  const destination = savePlace.kind === "other_project" ? savePlace.project : "default";
+  const writable =
+    !activeWorkspace || (savePlace.kind !== "person" && access.canRunProject(destination));
+  const canEdit = hasMinimumRole(initQuery.data?.role, "runner") && !isPackWorkflow && writable;
   const effectiveConfigQuery = useConfig(undefined, workspaceReady, checkProject);
   const effectiveConfig: Config | null =
     effectiveConfigQuery.data && !isConfigSourceView(effectiveConfigQuery.data)
@@ -205,14 +236,18 @@ export function WorkflowStudioPage({
   }, []);
   const [focusRequest, setFocusRequest] = useState<CanvasFocusRequest | null>(null);
   const focusNonceRef = useRef(0);
-  const requestFocus = useCallback((id: string) => {
+  const requestFocus = useCallback((...ids: string[]) => {
     focusNonceRef.current += 1;
-    setFocusRequest({ id, nonce: focusNonceRef.current });
+    setFocusRequest({ ids, nonce: focusNonceRef.current });
   }, []);
+  const [focusEnabled, setFocusEnabled] = useState(false);
+  const [draft, setDraft] = useState<InspectorDraft>({ rename: null, edit: null });
+  const pending = pendingName(draft);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("properties");
   const [addPopoverOpen, setAddPopoverOpen] = useState(false);
-  const [newNodeId, setNewNodeId] = useState("");
-  const [newNodeKind, setNewNodeKind] = useState<string>("agent");
+  const [mode, setMode] = useState<StudioMode>("split");
+  const [expanded, setExpanded] = useState(false);
+  const inspector = useRef<HTMLDivElement>(null);
   const [editError, setEditError] = useState<string | null>(null);
   const [saveNotice, setSaveNotice] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<unknown>(null);
@@ -300,6 +335,7 @@ export function WorkflowStudioPage({
       .catch((err: unknown) => {
         if (!cancelled) {
           setWasmEngine(null);
+          setInspectorTab("yaml");
           setWasmError(err instanceof Error ? err.message : String(err));
         }
       });
@@ -403,7 +439,8 @@ export function WorkflowStudioPage({
         if (loadedKey === null || switchedToMissingPlace || loadedDisappeared) {
           const routeSwitched = externalPlaceSwitchRef.current;
           externalPlaceSwitchRef.current = false;
-          const hasLocalEdits = loadedKey !== null && history.yaml !== loadedSource;
+          const hasLocalEdits =
+            loadedKey !== null && (history.yaml !== loadedSource || pending !== null);
           if (hasLocalEdits) {
             setConflictActive(true);
             setConflictSha(null);
@@ -444,7 +481,8 @@ export function WorkflowStudioPage({
         externalPlaceSwitchRef.current = false;
         return;
       }
-      const hasLocalEdits = loadedKey !== null && history.yaml !== loadedSource;
+      const hasLocalEdits =
+        loadedKey !== null && (history.yaml !== loadedSource || pending !== null);
       if (hasLocalEdits) {
         externalPlaceSwitchRef.current = false;
         setConflictActive(true);
@@ -497,6 +535,7 @@ export function WorkflowStudioPage({
     loadedSource,
     originPlace,
     history.yaml,
+    pending,
     conflictActive,
     conflictPlace,
     clearInactiveWorkflowCaches,
@@ -621,17 +660,6 @@ export function WorkflowStudioPage({
     validationUnavailableReason === null &&
     !validationConfirmedValid;
 
-  const flow = useMemo(
-    () =>
-      buildStudioFlowElements({
-        graph: checkResult?.graph,
-        diagnostics,
-        selectedNodeId,
-        overlayRun: search.run ? overlayRunQuery.data : undefined,
-      }),
-    [checkResult?.graph, diagnostics, selectedNodeId, search.run, overlayRunQuery.data],
-  );
-
   const selectedNode = useMemo(
     () => checkResult?.graph?.nodes.find((n) => n.id === selectedNodeId) ?? null,
     [checkResult?.graph, selectedNodeId],
@@ -643,40 +671,152 @@ export function WorkflowStudioPage({
   }, [selectedNode]);
 
   const editingLocked = !canEdit || reloadingConflict;
-
-  const applyEditOp = useCallback(
-    (op: WorkflowEditOp) => {
-      if (!wasmEngine || editingLocked) return;
-      setEditError(null);
-      setSaveNotice(null);
-      const res = wasmEngine.applyWorkflowEdit(yamlText, op);
-      if (res.ok && typeof res.source === "string") {
-        const nextSource = res.source;
-        editEpochRef.current += 1;
-        lastEditSourceRef.current = "structural";
-        setHistory((prev) => ({
-          yaml: nextSource,
-          undo: [...prev.undo.slice(-49), prev.yaml],
-          redo: [],
-        }));
-        if (op.op === "add_node") {
-          setSelectedNodeId(op.id);
-          requestFocus(op.id);
-        } else if (op.op === "rename_node") {
-          setSelectedNodeId(op.to);
-        } else if (op.op === "remove_node" && selectedNodeId === op.id) {
-          setSelectedNodeId(null);
-        }
-      } else {
-        setEditError(res.error ?? "Unable to apply workflow edit.");
-      }
-    },
-    [wasmEngine, editingLocked, yamlText, selectedNodeId, requestFocus],
+  const graph = checkResult?.graph;
+  const links = connectionsFor(graph?.edges ?? [], selectedNode?.id ?? "");
+  const initialSelectionDone = useRef(false);
+  const trace = traceVisible ? overlayRunQuery.data : undefined;
+  const traceStep = trace
+    ? focusStep(
+        trace,
+        trace.decisions.find((d) => d.open),
+      )
+    : undefined;
+  const tracePending = Boolean(
+    search.run && (runsQuery.isLoading || (traceVisible && overlayRunQuery.isLoading)),
   );
+  // Resolve the default before the node menu becomes interactive.
+  useLayoutEffect(() => {
+    if (initialSelectionDone.current || !graph?.nodes.length) return;
+    if (selectedNodeId || pending) {
+      initialSelectionDone.current = true;
+      return;
+    }
+    if (tracePending) return;
+    initialSelectionDone.current = true;
+    const match = graph.nodes.find((n) => n.id === traceStep);
+    const node =
+      match ??
+      graph.nodes.find((n) => n.kind === "gate" && n.options.some((o) => o.to)) ??
+      graph.nodes[0];
+    if (node) setSelectedNodeId(node.id);
+    if (match) requestFocus(match.id, ...connectionsFor(graph.edges, match.id).neighbors);
+  }, [graph, traceStep, tracePending, pending, selectedNodeId, requestFocus]);
+  const showTab = (tab: InspectorTab) => {
+    if (mode === "canvas") setMode("split");
+    setInspectorTab(tab);
+  };
+  const showYaml = (line: number) => {
+    showTab("yaml");
+    requestYamlScroll(line);
+  };
+  const fitRelated = (id: string) => {
+    const related = connectionsFor(graph?.edges ?? [], id);
+    requestFocus(id, ...related.neighbors);
+  };
+
+  const blocked = () => {
+    showTab("properties");
+    setEditError(`Apply or cancel ${pending} before continuing.`);
+    requestAnimationFrame(() =>
+      document
+        .querySelector<HTMLElement>(
+          draft.edit
+            ? ".studio-inspector [data-pending=true] :is(input,textarea,select):enabled"
+            : "#inspector-rename",
+        )
+        ?.focus(),
+    );
+  };
+  const selectNode = (id: string | null, focus = true) => {
+    if (pending && id !== selectedNodeId) return blocked();
+    // An explicit choice, including the workflow overview, takes precedence over a late trace.
+    initialSelectionDone.current = true;
+    setSelectedNodeId(id);
+    if (id !== selectedNodeId) {
+      setExpanded(false);
+      if (inspector.current) inspector.current.scrollTop = 0;
+    }
+    const hit = checkResult?.graph?.nodes.find((n) => n.id === id);
+    if (hit) {
+      if (focusEnabled) fitRelated(hit.id);
+      else if (focus) requestFocus(hit.id);
+      requestYamlScroll(hit.start_line);
+    } else if (!id) {
+      setFocusEnabled(false);
+      requestFocus(...(graph?.nodes.map((n) => n.id) ?? []));
+    }
+  };
+
+  const applyEditOp = (op: WorkflowEditOp, then?: WorkflowEditOp): boolean => {
+    if (!wasmEngine || editingLocked) return false;
+    if (op.op === "connect") {
+      const cycle = dependencyCycle(checkResult?.graph?.edges ?? [], op.from, op.to);
+      if (cycle) {
+        setEditError(`Dependency cycle. ${cycle.join(" → ")}. Choose a node outside this path.`);
+        return false;
+      }
+    }
+    const res = wasmEngine.applyWorkflowEdit(yamlText, then ? [op, then] : op);
+    if (!res.ok || res.source === undefined) {
+      setEditError(res.error ?? "Unable to apply workflow edit.");
+      return false;
+    }
+    const nextSource = res.source;
+    const preview = wasmEngine.parseAndCheckWorkflow(nextSource, effectiveConfig);
+    const invalid = preview.diagnostics.find(
+      (d) =>
+        !preview.graph ||
+        (d.rule === "forward-acyclic" &&
+          !checkResult?.diagnostics.some((current) => current.rule === d.rule)),
+    );
+    if (invalid) {
+      setEditError(invalid.message);
+      return false;
+    }
+    setEditError(null);
+    if (nextSource === yamlText) return true;
+    setSaveNotice(null);
+    editEpochRef.current += 1;
+    lastEditSourceRef.current = "structural";
+    setHistory((prev) => ({
+      yaml: nextSource,
+      undo: [...prev.undo.slice(-49), { yaml: prev.yaml, selected: selectedNodeId }],
+      redo: [],
+    }));
+    switch (op.op) {
+      case "add_node":
+        showTab("properties");
+        setSelectedNodeId(op.id);
+        requestFocus(op.id);
+        break;
+      case "rename_node":
+        setSelectedNodeId(op.to);
+        requestFocus(op.to);
+        break;
+      case "remove_node":
+        setFocusEnabled(false);
+        setSelectedNodeId(null);
+        break;
+      case "connect":
+      case "disconnect":
+        requestFocus(op.from, op.to);
+        break;
+      case "set_route":
+        requestFocus(op.node, op.to);
+        break;
+      case "update_option":
+        if (op.to) requestFocus(op.gate, op.to);
+        break;
+      case "edit_failure_route":
+        if (op.route?.action === "to") requestFocus(op.node, op.route.target);
+        break;
+    }
+    return true;
+  };
 
   const handleYamlChange = useCallback(
     (next: string) => {
-      if (editingLocked) return;
+      if (editingLocked || pending) return;
       const now = Date.now();
       const shouldPushSnapshot =
         lastEditSourceRef.current !== "yaml" ||
@@ -690,44 +830,38 @@ export function WorkflowStudioPage({
         editEpochRef.current += 1;
         return {
           yaml: next,
-          undo: shouldPushSnapshot ? [...prev.undo.slice(-49), prev.yaml] : prev.undo,
+          undo: shouldPushSnapshot
+            ? [...prev.undo.slice(-49), { yaml: prev.yaml, selected: selectedNodeId }]
+            : prev.undo,
           redo: [],
         };
       });
       setSaveNotice(null);
     },
-    [editingLocked],
+    [editingLocked, pending, selectedNodeId],
   );
 
-  const handleUndo = useCallback(() => {
-    if (editingLocked) return;
-    lastEditSourceRef.current = null;
-    setHistory((prev) => {
-      const last = prev.undo.at(-1);
-      if (last === undefined) return prev;
+  const restore = useCallback(
+    (direction: "undo" | "redo") => {
+      const last = history[direction].at(-1);
+      if (editingLocked || pending || !last) return;
+      lastEditSourceRef.current = null;
       editEpochRef.current += 1;
-      return {
-        yaml: last,
-        undo: prev.undo.slice(0, -1),
-        redo: [...prev.redo, prev.yaml],
-      };
-    });
-  }, [editingLocked]);
-
-  const handleRedo = useCallback(() => {
-    if (editingLocked) return;
-    lastEditSourceRef.current = null;
-    setHistory((prev) => {
-      const last = prev.redo.at(-1);
-      if (last === undefined) return prev;
-      editEpochRef.current += 1;
-      return {
-        yaml: last,
-        undo: [...prev.undo, prev.yaml],
-        redo: prev.redo.slice(0, -1),
-      };
-    });
-  }, [editingLocked]);
+      const current = { yaml: history.yaml, selected: selectedNodeId };
+      setHistory({
+        yaml: last.yaml,
+        undo: direction === "undo" ? history.undo.slice(0, -1) : [...history.undo, current],
+        redo: direction === "redo" ? history.redo.slice(0, -1) : [...history.redo, current],
+      });
+      setSelectedNodeId(last.selected);
+      if (last.selected) requestFocus(last.selected);
+      setSaveNotice(null);
+      setEditError(null);
+    },
+    [history, selectedNodeId, editingLocked, pending, requestFocus],
+  );
+  const handleUndo = useCallback(() => restore("undo"), [restore]);
+  const handleRedo = useCallback(() => restore("redo"), [restore]);
 
   // Keyboard shortcuts: Cmd/Ctrl+Z undo, Cmd/Ctrl+Shift+Z or Ctrl+Y redo.
   useEffect(() => {
@@ -754,16 +888,31 @@ export function WorkflowStudioPage({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [handleUndo, handleRedo]);
 
-  const isDirty = yamlText !== loadedSource;
+  const isDirty = yamlText !== loadedSource || pending !== null;
+  const leave = useBlocker({
+    disabled: !isDirty,
+    enableBeforeUnload: true,
+    withResolver: true,
+    shouldBlockFn: ({ current, next }) => current.pathname !== next.pathname,
+  });
+  useEffect(() => {
+    if (!isDirty && leave.status === "blocked") leave.proceed();
+  }, [isDirty, leave]);
   useProjectSwitchGuard(
     isDirty,
     "You have unsaved workflow edits. Switching projects may affect validation and save defaults.",
   );
 
+  const saveBlocked =
+    editingLocked ||
+    !!pending ||
+    !yamlText.trim() ||
+    mutations.saveWorkflow.isPending ||
+    !checkResult?.graph ||
+    diagnostics.length > 0;
+
   const performSave = (expectedOverride?: ExpectedRevision) => {
-    if (isPackWorkflow) {
-      return;
-    }
+    if (saveBlocked) return;
     setSaveNotice(null);
     setSaveError(null);
     setReloadError(null);
@@ -937,6 +1086,9 @@ export function WorkflowStudioPage({
         return;
       }
       if (fetchError) {
+        if (sameAsRoute && isWorkflowNotFoundError(fetchError, workflowName)) {
+          setConflictSha(null);
+        }
         setReloadError(fetchError);
         return;
       }
@@ -1038,29 +1190,38 @@ export function WorkflowStudioPage({
       : null;
 
   const allNodeIds = (checkResult?.graph?.nodes ?? []).map((n) => n.id);
-  const matchingRuns = (runsQuery.data?.items ?? []).filter(
-    (r) => r.workflow === workflowName || r.workflow.endsWith(`/${workflowName}`),
-  );
-  const otherProjects = (projectsQuery.data?.items ?? [])
-    .map((entry) => parseProjectEntry(entry).id)
-    .filter((id) => id.length > 0);
+  const overlay = traceVisible ? overlayRunQuery.data : undefined;
+  const otherProjects = activeWorkspace
+    ? access.runnableProjects.filter((id) => id !== "default")
+    : (projectsQuery.data?.items ?? [])
+        .map((entry) => parseProjectEntry(entry).id)
+        .filter((id) => id.length > 0);
 
   return (
-    <div className="flex h-[calc(100dvh-52px)] flex-col overflow-hidden bg-surface-canvas">
-      {/* Studio Header Bar */}
-      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border-subtle bg-surface-base px-4 py-2">
-        <div className="flex flex-wrap items-center gap-2.5 min-w-0">
+    <main className="studio-page" data-mode={mode} data-dense={allNodeIds.length > 30}>
+      <header className="studio-toolbar">
+        <div className="studio-identity">
           <Link
             to="/editor"
-            className="inline-flex items-center gap-1 text-caption text-ink-muted hover:text-ink-primary"
+            className="studio-back"
+            aria-label="Back to workflows"
+            title="Back to workflows"
           >
-            <ArrowLeft className="h-3.5 w-3.5" />
-            <span>Workflows</span>
+            <ArrowLeft size={15} />
+            Workflows
           </Link>
-          <span className="text-caption text-ink-muted">/</span>
-          <h1 className="font-mono text-title3 text-ink-primary truncate">{workflowName}</h1>
-          {isDirty ? <TonePill tone="warning">unsaved</TonePill> : null}
-
+          <span aria-hidden="true">/</span>
+          <h1 title={workflowName}>{workflowName}</h1>
+          {isDirty && (
+            <button
+              type="button"
+              className="studio-dirty"
+              aria-label="Review edited YAML"
+              onClick={() => showTab("changes")}
+            >
+              Edited
+            </button>
+          )}
           {/* Config-aware domain-wasm + daemon workflow.check validation status */}
           {diagnostics.length > 0 ? (
             <Popover.Root>
@@ -1079,7 +1240,7 @@ export function WorkflowStudioPage({
                 <Popover.Content
                   align="start"
                   sideOffset={6}
-                  className="z-50 max-w-[26rem] rounded-md border border-border-default bg-surface-overlay p-3 shadow-md space-y-2"
+                  className="z-50 w-[min(26rem,92vw)] rounded-md border border-border-default bg-surface-overlay p-3 shadow-md space-y-2"
                 >
                   <p className="text-caption font-medium text-ink-primary">Static check issues</p>
                   <ul className="max-h-60 overflow-y-auto divide-y divide-border-subtle text-caption">
@@ -1089,12 +1250,10 @@ export function WorkflowStudioPage({
                           type="button"
                           onClick={() => {
                             if (d.node) {
-                              setSelectedNodeId(d.node);
-                              requestFocus(d.node);
-                              requestYamlScroll(d.start_line);
+                              showTab("properties");
+                              selectNode(d.node);
                             } else {
-                              setInspectorTab("yaml");
-                              requestYamlScroll(d.start_line);
+                              showYaml(d.start_line);
                             }
                           }}
                           className="w-full text-left hover:text-tone-accent-fg cursor-pointer"
@@ -1102,7 +1261,7 @@ export function WorkflowStudioPage({
                           <span className="font-mono text-tone-danger-fg">
                             L{d.start_line} [{d.rule}]
                           </span>{" "}
-                          {d.message}
+                          {d.message} {d.fix}
                         </button>
                       </li>
                     ))}
@@ -1126,7 +1285,13 @@ export function WorkflowStudioPage({
             >
               <CheckCircle2 className="h-3.5 w-3.5" />
               <span>
-                {hasUncheckedFileRefs ? "Syntax valid (file references unchecked)" : "Valid"}
+                {hasUncheckedFileRefs ? (
+                  <span className="studio-check">
+                    Syntax valid<small>File references unchecked</small>
+                  </span>
+                ) : (
+                  "Valid"
+                )}
               </span>
             </span>
           ) : validationPending ? (
@@ -1136,86 +1301,28 @@ export function WorkflowStudioPage({
           ) : null}
         </div>
 
-        {/* Right Controls: Add Node, Undo/Redo, Live Run Overlay, Save Place, Save */}
-        <div className="flex flex-wrap items-center gap-2">
+        <select
+          aria-label="Select node"
+          value={selectedNode?.id ?? ""}
+          onChange={(e) => selectNode(e.target.value || null)}
+          className="min-w-0 grow max-w-[18rem] rounded-sm border border-border-default bg-surface-base p-1.5 font-mono text-code text-ink-primary"
+        >
+          <option value="">Workflow · {allNodeIds.length} nodes</option>
+          {allNodeIds.map((id) => (
+            <option key={id} value={id}>
+              {id}
+            </option>
+          ))}
+        </select>
+
+        <div className="studio-actions">
           {canEdit ? (
             <>
-              <Popover.Root open={addPopoverOpen} onOpenChange={setAddPopoverOpen}>
-                <Popover.Trigger asChild>
-                  <Button variant="secondary" size="sm" disabled={reloadingConflict}>
-                    <Plus className="h-3.5 w-3.5" />
-                    <span>Add node</span>
-                  </Button>
-                </Popover.Trigger>
-                <Popover.Portal>
-                  <Popover.Content
-                    align="end"
-                    sideOffset={6}
-                    className="z-50 w-[20rem] rounded-md border border-border-default bg-surface-overlay p-3.5 shadow-md space-y-3"
-                  >
-                    <p className="text-label font-medium text-ink-primary">Add workflow node</p>
-                    <form
-                      className="space-y-2.5"
-                      onSubmit={(e) => {
-                        e.preventDefault();
-                        const trimmed = newNodeId.trim();
-                        if (!trimmed) return;
-                        applyEditOp({
-                          op: "add_node",
-                          id: trimmed,
-                          kind: newNodeKind,
-                          detail: defaultDetailForNodeKind(newNodeKind),
-                        });
-                        setNewNodeId("");
-                        setAddPopoverOpen(false);
-                      }}
-                    >
-                      <input
-                        type="text"
-                        value={newNodeId}
-                        onChange={(e) => setNewNodeId(e.target.value)}
-                        placeholder="node-id (e.g. verify)"
-                        aria-label="New node id"
-                        className="w-full rounded-sm border border-border-default bg-surface-base px-2.5 py-1.5 font-mono text-code text-ink-primary"
-                      />
-                      <div className="grid grid-cols-2 gap-1.5">
-                        {NODE_KINDS.map((item) => (
-                          <button
-                            key={item.kind}
-                            type="button"
-                            onClick={() => setNewNodeKind(item.kind)}
-                            className={`rounded-sm border p-2 text-left cursor-pointer ${
-                              newNodeKind === item.kind
-                                ? "border-ctrl-selected-border bg-ctrl-selected text-ink-primary"
-                                : "border-border-subtle bg-surface-base text-ink-body hover:bg-ctrl-highlight"
-                            }`}
-                          >
-                            <div className="text-caption font-medium">{item.label}</div>
-                            <div className="text-caption text-ink-muted line-clamp-1">
-                              {item.desc}
-                            </div>
-                          </button>
-                        ))}
-                      </div>
-                      <Button
-                        type="submit"
-                        variant="primary"
-                        size="sm"
-                        disabled={!newNodeId.trim()}
-                        className="w-full justify-center"
-                      >
-                        Insert {newNodeKind} node
-                      </Button>
-                    </form>
-                  </Popover.Content>
-                </Popover.Portal>
-              </Popover.Root>
-
               <Button
                 variant="ghost"
                 size="sm"
                 aria-label="Undo"
-                disabled={reloadingConflict || history.undo.length === 0}
+                disabled={reloadingConflict || !!pending || history.undo.length === 0}
                 onClick={handleUndo}
               >
                 <Undo2 className="h-3.5 w-3.5" />
@@ -1224,43 +1331,22 @@ export function WorkflowStudioPage({
                 variant="ghost"
                 size="sm"
                 aria-label="Redo"
-                disabled={reloadingConflict || history.redo.length === 0}
+                disabled={reloadingConflict || !!pending || history.redo.length === 0}
                 onClick={handleRedo}
               >
                 <Redo2 className="h-3.5 w-3.5" />
               </Button>
-            </>
-          ) : null}
-
-          {matchingRuns.length > 0 ? (
-            <select
-              aria-label="Overlay live run"
-              value={search.run ?? ""}
-              onChange={(e) => {
-                const nextRun = e.target.value;
-                void navigate({
-                  to: "/editor/$workflow",
-                  params: { workflow: workflowName },
-                  search: {
-                    ...(search.place ? { place: search.place } : {}),
-                    ...(nextRun ? { run: nextRun } : {}),
-                  },
-                  replace: true,
-                });
-              }}
-              className="hidden md:inline-block rounded-sm border border-border-default bg-surface-base px-2 py-1 text-caption text-ink-primary"
-            >
-              <option value="">Overlay run…</option>
-              {matchingRuns.slice(0, 15).map((r) => (
-                <option key={r.id} value={r.id}>
-                  {shortRunId(r.id)} ({r.status})
-                </option>
-              ))}
-            </select>
-          ) : null}
-
-          {canEdit ? (
-            <>
+              <AddNode
+                open={addPopoverOpen}
+                onOpenChange={(open) => {
+                  setAddPopoverOpen(open);
+                  setEditError(null);
+                }}
+                ids={allNodeIds}
+                apply={applyEditOp}
+                error={editError}
+                disabled={reloadingConflict || !!pending || !graph}
+              />
               <select
                 aria-label="Save destination"
                 value={encodeSavePlace(savePlace)}
@@ -1270,10 +1356,14 @@ export function WorkflowStudioPage({
                   externalPlaceSwitchRef.current = false;
                   setSavePlace(decodeSavePlace(e.target.value));
                 }}
-                className="hidden sm:inline-block rounded-sm border border-border-default bg-surface-base px-2 py-1 text-caption text-ink-primary disabled:opacity-60"
+                className="max-w-[12rem] rounded-sm border border-border-default bg-surface-base px-2 py-1 text-caption text-ink-primary disabled:opacity-60"
               >
-                <option value="project">This project</option>
-                <option value="person">Personal layer</option>
+                {!activeWorkspace || access.canRunProject("default") ? (
+                  <option value="project">
+                    {activeWorkspace ? "Project: default" : "This project"}
+                  </option>
+                ) : null}
+                {!activeWorkspace ? <option value="person">Personal layer</option> : null}
                 {otherProjects.map((proj) => (
                   <option key={proj} value={`other:${proj}`}>
                     Project: {proj}
@@ -1285,10 +1375,9 @@ export function WorkflowStudioPage({
                 variant="primary"
                 size="sm"
                 disabled={
-                  mutations.saveWorkflow.isPending ||
+                  saveBlocked ||
                   conflictActive ||
                   inlineSourceFetchError !== null ||
-                  !yamlText.trim() ||
                   (requestedPlace !== undefined &&
                     loadedKey !== null &&
                     !loadedKey.startsWith(`${workflowName}:${encodeSavePlace(requestedPlace)}:`))
@@ -1300,9 +1389,56 @@ export function WorkflowStudioPage({
               </Button>
             </>
           ) : null}
+          <DownloadSource name={workflowName} source={yamlText} />
         </div>
-      </div>
-
+      </header>
+      <StudioConnections
+        links={links}
+        nodes={allNodeIds.length}
+        edges={graph?.edges.length ?? 0}
+        select={(id) => {
+          showTab("properties");
+          selectNode(id);
+        }}
+        focus={focusEnabled}
+        mode={mode}
+        onMode={setMode}
+        toggleFocus={() => {
+          setFocusEnabled(!focusEnabled);
+          setExpanded(false);
+          if (focusEnabled) requestFocus(...allNodeIds);
+          else if (selectedNode) fitRelated(selectedNode.id);
+        }}
+        fit={() => {
+          if (mode === "inspector") setMode("split");
+          if (selectedNode) fitRelated(selectedNode.id);
+          setExpanded(true);
+          if (inspector.current) inspector.current.scrollTop = 0;
+        }}
+        onJump={() => {
+          showTab("properties");
+          document.querySelector<HTMLElement>('[data-inspector="properties"]')?.focus();
+        }}
+      />
+      {isDirty && (
+        <div className="studio-storage">
+          <span>
+            {pending
+              ? `Pending edit · ${pending}. Downloads include only applied edits.`
+              : "Reload clears unsaved changes. Download YAML to keep a copy."}
+          </span>
+          {mode === "canvas" && pending && (
+            <button type="button" onClick={blocked}>
+              Return to properties
+            </button>
+          )}
+        </div>
+      )}
+      {!canEdit && !isPackWorkflow && !activeWorkspace && (
+        <div className="studio-storage" role="status">
+          Read-only access. You can inspect this workflow and download its YAML.
+        </div>
+      )}
       {isPackWorkflow ? (
         <div
           role="status"
@@ -1314,6 +1450,18 @@ export function WorkflowStudioPage({
         </div>
       ) : null}
 
+      {activeWorkspace && !isPackWorkflow && !canEdit && !access.isLoading ? (
+        <div
+          role="status"
+          className="shrink-0 border-b border-border-subtle bg-surface-subtle px-4 py-1.5 text-caption text-ink-muted"
+        >
+          Read-only access to {activeWorkspace} / {destination}.{" "}
+          {isDirty ? "Your unsaved changes stay in this tab. " : ""}
+          <Link className="underline" to="/workspace">
+            Check project access
+          </Link>
+        </div>
+      ) : null}
       {effectiveConfigQuery.isError || daemonCheckError ? (
         <div
           role="alert"
@@ -1358,7 +1506,7 @@ export function WorkflowStudioPage({
         </div>
       ) : null}
 
-      {editError ? (
+      {editError && !addPopoverOpen ? (
         <div
           role="alert"
           className="shrink-0 border-b border-tone-danger-border bg-tone-danger-bg/50 px-4 py-2 text-caption text-tone-danger-fg"
@@ -1391,7 +1539,7 @@ export function WorkflowStudioPage({
               <Button
                 variant="secondary"
                 size="sm"
-                disabled={reloadingConflict || mutations.saveWorkflow.isPending}
+                disabled={editingLocked || !!pending || mutations.saveWorkflow.isPending}
                 onClick={() => void handleConflictReload()}
               >
                 <RefreshCw className="h-3.5 w-3.5" />
@@ -1400,7 +1548,7 @@ export function WorkflowStudioPage({
               <Button
                 variant="primary"
                 size="sm"
-                disabled={reloadingConflict || mutations.saveWorkflow.isPending}
+                disabled={saveBlocked}
                 onClick={() => setOverwriteConfirmOpen(true)}
               >
                 Overwrite with my YAML…
@@ -1428,90 +1576,140 @@ export function WorkflowStudioPage({
         </div>
       ) : null}
 
-      {/* Main Split: XYFlow Canvas + Right Inspector/YAML Panel */}
-      <div className="flex flex-1 min-h-0 flex-col lg:flex-row overflow-hidden">
-        <div className="relative flex-1 min-h-[300px] min-w-0">
-          <WorkflowCanvas
-            nodes={flow.nodes}
-            edges={flow.edges}
-            focusRequest={focusRequest}
-            readOnly={editingLocked}
-            onSelectNode={(id) => {
-              setSelectedNodeId(id);
-              const hit = checkResult?.graph?.nodes.find((n) => n.id === id);
-              if (hit) {
-                requestYamlScroll(hit.start_line);
-              }
-            }}
-            onConnectNodes={(from, to, sourceHandle) => {
-              if (sourceHandle?.startsWith("opt:")) {
-                const optionId = sourceHandle.slice(4);
-                applyEditOp({
-                  op: "set_route",
-                  node: from,
-                  option_or_failure: optionId,
-                  to,
-                });
-              } else {
-                applyEditOp({ op: "connect", from, to });
-              }
-            }}
-          />
-          <p className="sm:hidden border-t border-border-subtle bg-surface-base px-4 py-2 text-caption text-ink-muted">
-            Open Workflow Studio on a wider screen for full side-by-side editing.
-          </p>
-        </div>
-
-        {/* Right Inspector Panel (Properties · YAML · Run) */}
-        <aside
-          aria-label="Workflow inspector"
-          className="flex h-[42vh] lg:h-full w-full lg:w-[400px] shrink-0 flex-col border-t lg:border-t-0 lg:border-l border-border-subtle bg-surface-base"
-        >
-          <div
-            role="tablist"
-            aria-label="Inspector views"
-            className="flex shrink-0 items-center border-b border-border-subtle px-2"
-          >
-            {(
-              [
-                ["properties", "Properties"],
-                ["yaml", "YAML"],
-                ["run", "Run"],
-              ] as const
-            ).map(([tab, label]) => (
-              <button
-                key={tab}
-                role="tab"
-                type="button"
-                aria-selected={inspectorTab === tab}
-                onClick={() => setInspectorTab(tab)}
-                className={`border-b-2 px-3 py-2 text-label font-medium cursor-pointer ${
-                  inspectorTab === tab
-                    ? "border-tone-accent-solid text-ink-primary"
-                    : "border-transparent text-ink-muted hover:text-ink-primary"
-                }`}
-              >
-                {label}
-              </button>
-            ))}
+      <div className="studio-split">
+        <div className="studio-graph">
+          <div className="relative flex-1 min-h-0">
+            {checkResult?.graph?.nodes.length ? (
+              <WorkflowCanvas
+                graph={checkResult.graph}
+                diagnostics={diagnostics}
+                selectedNodeId={selectedNodeId}
+                overlayRun={overlay}
+                focusEnabled={focusEnabled}
+                onShowYaml={() => showTab("yaml")}
+                focusRequest={focusRequest}
+                readOnly={editingLocked || !!pending}
+                onSelectNode={(id) => selectNode(id, false)}
+                onConnectNodes={(from, to, handle) => {
+                  if (handle?.startsWith("opt:"))
+                    applyEditOp({
+                      op: "set_route",
+                      node: from,
+                      option_or_failure: handle.slice(4),
+                      to,
+                    });
+                  else applyEditOp({ op: "connect", from, to });
+                }}
+              />
+            ) : (
+              <div className="p-5 space-y-3 text-body">
+                <p>
+                  {wasmError
+                    ? "The workflow source is available while the canvas is offline."
+                    : !wasmEngine
+                      ? "Loading workflow editor…"
+                      : (diagnostics[0]?.message ?? "Add a node to start building the workflow.")}
+                </p>
+                <Button size="sm" onClick={() => showTab("yaml")}>
+                  Show YAML
+                </Button>
+              </div>
+            )}
           </div>
-
-          <div className="flex-1 min-h-0 overflow-y-auto">
-            {inspectorTab === "properties" ? (
+        </div>
+        <aside aria-label="Workflow inspector" className="studio-aside">
+          <Tabs.Root
+            value={inspectorTab}
+            onValueChange={(tab) => setInspectorTab(tab as InspectorTab)}
+            className="flex h-full flex-col"
+          >
+            <div className="studio-tabs">
+              <Tabs.List aria-label="Inspector views" className="flex items-center">
+                {(
+                  [
+                    ["properties", "Properties"],
+                    ["yaml", "YAML"],
+                    ["changes", "Changes"],
+                    ["run", "Trace"],
+                  ] as const
+                ).map(([tab, label]) => (
+                  <Tabs.Trigger
+                    value={tab}
+                    key={tab}
+                    data-inspector={tab}
+                    onClick={() => setInspectorTab(tab)}
+                    className="border-b-2 border-transparent px-3 py-2 text-label font-medium cursor-pointer text-ink-muted data-[state=active]:border-tone-accent-solid data-[state=active]:text-ink-primary"
+                  >
+                    {label}
+                    {tab === "run" && overlay && (
+                      <span className="studio-live" title="Overlay active" />
+                    )}
+                  </Tabs.Trigger>
+                ))}
+              </Tabs.List>
+              <Button
+                size="sm"
+                variant="ghost"
+                aria-label={mode === "inspector" ? "Show canvas" : "Expand inspector"}
+                title={mode === "inspector" ? "Show canvas" : "Expand inspector"}
+                onClick={() => setMode(mode === "inspector" ? "split" : "inspector")}
+              >
+                {mode === "inspector" ? <Minimize size={15} /> : <Maximize size={15} />}
+              </Button>
+            </div>
+            {pending && inspectorTab !== "properties" && (
+              <div
+                role="status"
+                className="p-2 bg-tone-warning-bg text-tone-warning-fg text-caption"
+              >
+                Apply or cancel {pending} before editing YAML.{" "}
+                <Button size="sm" onClick={() => setInspectorTab("properties")}>
+                  Return to properties
+                </Button>
+              </div>
+            )}
+            <Tabs.Content
+              value="properties"
+              ref={inspector}
+              forceMount
+              className="flex-1 min-h-0 overflow-y-auto data-[state=inactive]:hidden"
+            >
+              {selectedNode && (
+                <RelatedNodes
+                  links={links}
+                  select={selectNode}
+                  expanded={expanded}
+                  onExpand={setExpanded}
+                />
+              )}
               <NodeInspector
+                key={selectedNode?.id ?? ""}
                 node={selectedNode}
                 allNodeIds={allNodeIds}
+                edges={checkResult?.graph?.edges ?? []}
+                rootProperties={checkResult?.graph?.properties ?? []}
                 faults={diagnostics.filter((d) => d.node === selectedNode?.id)}
-                readOnly={editingLocked}
+                readOnly={editingLocked || !checkResult?.graph}
+                draft={draft}
+                onDraft={(next) => {
+                  setDraft(next);
+                  setEditError(null);
+                  setSaveNotice(null);
+                }}
                 onApplyEdit={applyEditOp}
+                onSelect={selectNode}
+                onBlocked={blocked}
               />
-            ) : null}
-
-            <div className={inspectorTab === "yaml" ? "h-full" : "hidden"}>
+            </Tabs.Content>
+            <Tabs.Content
+              forceMount
+              value="yaml"
+              className="flex-1 min-h-0 overflow-auto data-[state=inactive]:hidden"
+            >
               <YamlCodeEditor
                 value={yamlText}
-                readOnly={editingLocked}
-                visible={inspectorTab === "yaml"}
+                readOnly={editingLocked || !!pending}
+                visible={inspectorTab === "yaml" && mode !== "canvas"}
                 selectedRange={selectedNodeRange}
                 scrollRequest={yamlScrollRequest}
                 onChange={handleYamlChange}
@@ -1521,56 +1719,145 @@ export function WorkflowStudioPage({
                   const hit = checkResult?.graph?.nodes.find(
                     (n) => lineNo >= n.start_line && lineNo <= n.end_line,
                   );
-                  if (hit && hit.id !== selectedNodeId) {
+                  if (!pending && hit && hit.id !== selectedNodeId) {
                     setSelectedNodeId(hit.id);
                   }
                 }}
               />
-            </div>
-
-            {inspectorTab === "run" ? (
-              <div className="space-y-3 p-4 text-body">
-                {!search.run ? (
-                  <p className="text-caption text-ink-muted">
-                    Choose a run in the header overlay menu to inspect per-node visits and states.
+            </Tabs.Content>
+            <Tabs.Content value="changes" className="flex-1 min-h-0 overflow-auto">
+              <StudioChanges
+                baseline={loadedSource}
+                source={yamlText}
+                pending={pending}
+                readOnly={editingLocked || mutations.saveWorkflow.isPending}
+                showSource={showYaml}
+                discard={() => {
+                  lastEditSourceRef.current = null;
+                  handleYamlChange(loadedSource);
+                  lastEditSourceRef.current = null;
+                  setEditError(null);
+                }}
+              />
+            </Tabs.Content>
+            <Tabs.Content value="run" className="flex-1 min-h-0 overflow-auto">
+              <div className="studio-trace space-y-3 p-4">
+                <h2>Run trace</h2>
+                {traceStep && graph && !graph.nodes.some((n) => n.id === traceStep) ? (
+                  <p role="status">
+                    The recorded step {traceStep} is missing from this definition. Check the run
+                    events before editing.
                   </p>
-                ) : overlayRunQuery.isLoading ? (
-                  <LoadingSkeleton rows={3} label="Loading run overlay" />
-                ) : overlayRunQuery.data ? (
-                  <ul className="divide-y divide-border-subtle border-y border-border-subtle">
-                    {overlayRunQuery.data.route.nodes.map((rn) => (
-                      <li
-                        key={rn.path}
-                        className="flex items-center justify-between gap-2 py-2 font-mono text-code"
-                      >
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setSelectedNodeId(rn.path);
-                            requestFocus(rn.path);
-                            const hit = checkResult?.graph?.nodes.find((n) => n.id === rn.path);
-                            if (hit) {
-                              requestYamlScroll(hit.start_line);
-                            }
-                          }}
-                          className="text-left text-ink-primary hover:text-tone-accent-fg cursor-pointer"
-                        >
-                          {rn.path}
-                        </button>
-                        <div className="flex items-center gap-2 text-caption text-ink-muted">
-                          <span>{rn.status}</span>
-                          <span>×{rn.visits}</span>
-                        </div>
-                      </li>
-                    ))}
-                  </ul>
                 ) : null}
+                {runsQuery.isError ? (
+                  <ErrorBanner error={runsQuery.error} onRetry={() => void runsQuery.refetch()} />
+                ) : runsQuery.isLoading ? (
+                  <LoadingSkeleton rows={2} label="Loading runs" />
+                ) : matchingRuns.length > 0 || search.run ? (
+                  <select
+                    aria-label="Overlay live run"
+                    value={search.run ?? ""}
+                    onChange={(e) => {
+                      const nextRun = e.target.value;
+                      void navigate({
+                        to: "/editor/$workflow",
+                        params: { workflow: workflowName },
+                        search: {
+                          ...(search.place ? { place: search.place } : {}),
+                          ...(nextRun ? { run: nextRun } : {}),
+                        },
+                        replace: true,
+                      });
+                    }}
+                    className="w-full rounded-sm border border-border-default bg-surface-base px-2 py-1 text-caption text-ink-primary"
+                  >
+                    <option value="">Overlay run…</option>
+                    {matchingRuns.map((r) => (
+                      <option key={r.id} value={r.id}>
+                        {shortRunId(r.id)} ({r.status})
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <p className="text-ink-muted">No runs for this workflow in the current scope.</p>
+                )}
+                {!search.run ? (
+                  matchingRuns.length > 0 && (
+                    <p className="text-ink-muted">
+                      Overlay a run to inspect visits and states on the graph.
+                    </p>
+                  )
+                ) : overlayRunQuery.isLoading || runsQuery.isLoading ? (
+                  <LoadingSkeleton rows={3} label="Loading run overlay" />
+                ) : traceVisible && overlayRunQuery.isError ? (
+                  <ErrorBanner
+                    error={overlayRunQuery.error}
+                    onRetry={() => void overlayRunQuery.refetch()}
+                  />
+                ) : overlay ? (
+                  <>
+                    <Link
+                      to="/runs/$runId"
+                      params={{ runId: overlay.id }}
+                      className="text-tone-accent-fg"
+                    >
+                      Open run {shortRunId(overlay.id)} →
+                    </Link>
+                    <ul className="divide-y divide-border-subtle border-y border-border-subtle">
+                      {overlay.route.nodes.map((rn) => (
+                        <li
+                          key={rn.path}
+                          className="flex items-center justify-between gap-2 py-2 font-mono text-code"
+                        >
+                          <button
+                            type="button"
+                            onClick={() => {
+                              selectNode(rn.path);
+                            }}
+                            disabled={!allNodeIds.includes(rn.path)}
+                            className="text-left text-ink-primary hover:text-tone-accent-fg cursor-pointer disabled:cursor-default disabled:text-ink-muted"
+                          >
+                            {rn.path}
+                          </button>
+                          <div className="flex items-center gap-2 text-caption text-ink-muted">
+                            <span>{rn.status}</span>
+                            <span>×{rn.visits}</span>
+                          </div>
+                        </li>
+                      ))}
+                    </ul>
+                  </>
+                ) : (
+                  <p role="status">
+                    This run is unavailable for the selected workflow and project.
+                  </p>
+                )}
               </div>
-            ) : null}
-          </div>
+            </Tabs.Content>
+          </Tabs.Root>
         </aside>
       </div>
 
+      {leave.status === "blocked" && (
+        <ConfirmModal
+          open
+          title="Leave Studio and discard edits?"
+          description={
+            pending
+              ? `Return to Properties to apply ${pending}. Download YAML includes only applied changes.`
+              : "Download your YAML to keep a copy before leaving."
+          }
+          onOpenChange={(open) => {
+            if (!open) leave.reset();
+          }}
+          onConfirm={leave.proceed}
+          confirmLabel="Discard and leave"
+          confirmTone="danger"
+          revisionKey={yamlText}
+        >
+          <DownloadSource name={workflowName} source={yamlText} />
+        </ConfirmModal>
+      )}
       <ConfirmModal
         open={overwriteConfirmOpen}
         onOpenChange={(open) => {
@@ -1585,6 +1872,7 @@ export function WorkflowStudioPage({
         confirmLabel="Overwrite file"
         confirmTone="danger"
         busy={mutations.saveWorkflow.isPending}
+        disabled={saveBlocked}
         revisionKey={`${encodeSavePlace(savePlace)}:${
           conflictPlace && encodeSavePlace(conflictPlace) === encodeSavePlace(savePlace)
             ? (conflictSha ?? "absent")
@@ -1618,6 +1906,6 @@ export function WorkflowStudioPage({
               : "absent"}
         </p>
       </ConfirmModal>
-    </div>
+    </main>
   );
 }

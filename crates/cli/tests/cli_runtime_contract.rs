@@ -213,7 +213,7 @@ nodes:
     /// finishes on the new runner, its log holds the person's `runner_rebound`, and a replay of
     /// that log gives the engine's state with the configuration file changed again.
     ///
-    /// Reached by: `crates/engine/src/engine.rs`, `crates/engine/src/exec_loop/session.rs`, `crates/domain/src/drift.rs`, `crates/domain/src/fold.rs`, `crates/domain/src/resolution.rs`, `crates/domain/src/scheduler.rs`, `crates/server/src/dispatch.rs`, `crates/render/src/plan.rs`, `crates/render/src/method_views/core.rs`, `crates/cli/src/commands/runs.rs`
+    /// Reached by: `crates/engine/src/engine.rs`, `crates/engine/src/execution.rs`, `crates/engine/src/exec_loop/session.rs`, `crates/domain/src/drift.rs`, `crates/domain/src/fold.rs`, `crates/domain/src/resolution.rs`, `crates/domain/src/scheduler.rs`, `crates/server/src/dispatch.rs`, `crates/render/src/plan.rs`, `crates/render/src/method_views/core.rs`, `crates/cli/src/commands/runs.rs`
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn rebind_applies_the_configured_runner_after_an_account_refusal() {
         use yunta_domain::event::{ActorKind, EventBody, RunStatus, SessionFailureCause};
@@ -299,6 +299,18 @@ nodes:
                 } if *failed == cause
             )));
 
+            let next_run = RunRequest {
+                workflow: "rebind".into(),
+                request: Some("Draft again".into()),
+                ..Default::default()
+            };
+            let plan = engine.preflight(&next_run).unwrap().execution;
+            let builder = plan.choices.iter().find(|r| r.name == "builder").unwrap();
+            assert_eq!(
+                builder.warning.is_some(),
+                cause == SessionFailureCause::QuotaExhausted
+            );
+
             let refusal = |out: std::process::Output| -> String {
                 assert_ne!(out.status.code(), Some(0));
                 let err: Value = serde_json::from_slice(&out.stderr).unwrap_or_else(|_| {
@@ -324,6 +336,10 @@ nodes:
                 .check_provider_and_model("codex", Some("gpt-5.3-codex"))
                 .unwrap_err();
             engine.set_active_policy(Some(policy));
+            let plan = engine.preflight(&next_run).unwrap().execution;
+            let builder = plan.choices.iter().find(|r| r.name == "builder").unwrap();
+            assert_eq!(builder.blocked.as_deref(), Some(policy_words.as_str()));
+            assert!(builder.warning.is_none());
             let forbidden = refusal(
                 run_bin_async(&sock, &proj, &["--json", "decide", &run, "rebind"], &envs).await,
             );

@@ -408,6 +408,16 @@ impl PostgresStore {
         project_id: Option<&str>,
         since_ms: Option<i64>,
     ) -> Result<MetricsSummaryView, StoreError> {
+        self.compute_metrics_summary_for_project_window(project_id, since_ms, None)
+    }
+
+    /// Includes the start of the period and excludes its end.
+    pub fn compute_metrics_summary_for_project_window(
+        &self,
+        project_id: Option<&str>,
+        since_ms: Option<i64>,
+        until_ms: Option<i64>,
+    ) -> Result<MetricsSummaryView, StoreError> {
         /// Reference baseline price in cents per 1M weighted tokens when per-run cost is unset.
         const BASELINE_CENTS_PER_MILLION_TOKENS: u64 = 300;
         /// One million tokens scaling divisor for cost estimation.
@@ -416,6 +426,7 @@ impl PostgresStore {
         let pool = self.pool();
         let project_owned = project_id.map(str::to_string);
         let since_floor = since_ms.unwrap_or(i64::MIN);
+        let end = until_ms.unwrap_or(i64::MAX);
         self.block_on(async move {
             let client = get_client(&pool).await?;
             let row = if let Some(ref proj) = project_owned {
@@ -439,8 +450,8 @@ impl PostgresStore {
                          FROM runs r
                          LEFT JOIN run_starters rs ON rs.run_id = r.run_id
                          WHERE COALESCE(NULLIF(rs.project_id, ''), NULLIF(NULLIF(r.project_id, ''), '01J00000000000000000000000'), 'default') = $1
-                           AND r.created_at_ms >= $2",
-                        &[proj, &since_floor],
+                           AND r.created_at_ms >= $2 AND r.created_at_ms < $3",
+                        &[proj, &since_floor, &end],
                     )
                     .await
                     .map_err(pg_err)?
@@ -463,8 +474,8 @@ impl PostgresStore {
                             COALESCE(SUM(cache_read_tokens), 0)::BIGINT,
                             COALESCE(SUM(estimated_cost_cents), 0)::BIGINT
                          FROM runs
-                         WHERE created_at_ms >= $1",
-                        &[&since_floor],
+                         WHERE created_at_ms >= $1 AND created_at_ms < $2",
+                        &[&since_floor, &end],
                     )
                     .await
                     .map_err(pg_err)?
@@ -488,8 +499,8 @@ impl PostgresStore {
                 client
                     .query_one(
                         "SELECT COALESCE(SUM(CASE WHEN quarantined THEN 1 ELSE 0 END), 0)::BIGINT
-                         FROM flaky_tests WHERE project_id = $1 AND last_seen_ms >= $2",
-                        &[proj, &since_floor],
+                         FROM flaky_tests WHERE project_id = $1 AND last_seen_ms >= $2 AND last_seen_ms < $3",
+                        &[proj, &since_floor, &end],
                     )
                     .await
                     .map_err(pg_err)?
@@ -497,8 +508,8 @@ impl PostgresStore {
                 client
                     .query_one(
                         "SELECT COALESCE(SUM(CASE WHEN quarantined THEN 1 ELSE 0 END), 0)::BIGINT
-                         FROM flaky_tests WHERE last_seen_ms >= $1",
-                        &[&since_floor],
+                         FROM flaky_tests WHERE last_seen_ms >= $1 AND last_seen_ms < $2",
+                        &[&since_floor, &end],
                     )
                     .await
                     .map_err(pg_err)?
@@ -510,8 +521,8 @@ impl PostgresStore {
             } else {
                 let audit_row = client
                     .query_one(
-                        "SELECT COUNT(*)::BIGINT FROM audit WHERE NOT allowed AND at_ms >= $1",
-                        &[&since_floor],
+                        "SELECT COUNT(*)::BIGINT FROM audit WHERE NOT allowed AND at_ms >= $1 AND at_ms < $2",
+                        &[&since_floor, &end],
                     )
                     .await
                     .map_err(pg_err)?;
@@ -539,6 +550,7 @@ impl PostgresStore {
                 .unwrap_or(u32::try_from(BASIS_POINTS_WHOLE).unwrap_or(10_000));
 
             Ok(MetricsSummaryView {
+            window: Some(yunta_domain::metrics::MetricsWindow {since_ms, until_ms}),
                 flow: Some(FlowMetrics {
                     total_runs: total_u,
                     running_runs: u64::try_from(running_runs).unwrap_or(0),
@@ -560,6 +572,11 @@ impl PostgresStore {
                     engine_faults: u64::try_from(engine_faults).unwrap_or(0),
                 }),
                 economics: Some(EconomicsMetrics {
+                cost_basis: Some(if recorded_cost_u>0 {
+                    yunta_domain::metrics::CostBasis::Recorded
+                } else {
+                    yunta_domain::metrics::CostBasis::WeightedTokens
+                }),
                     total_weighted_tokens: weighted_u,
                     total_cache_read_tokens: cache_u,
                     avg_weighted_tokens_per_run: avg_tokens,

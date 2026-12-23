@@ -1,0 +1,344 @@
+//! Field commands preview a single layer and save against exactly the revision read.
+//! A resolved value is display-only. It never becomes the source for a write.
+
+use serde_json::{json, Value};
+use yunta_domain::config::ConfigScope;
+use yunta_domain::settings::{form as local_form, ConfigEdit, ConfigForm};
+use yunta_protocol::error::ProtocolError;
+use yunta_protocol::methods::{ConfigEditParams, ConfigGetParams, ConfigSaveParams, Method};
+use yunta_protocol::views::{ConfigSourceView, ExpectedRevision};
+use yunta_tui::settings::{display_value, field_choices, local_value, readable, rule_hints};
+
+use super::{tsv_line, CliOutput, CommandCtx};
+use crate::cli::{ConfigKey, ConfigScopeArg};
+
+pub(super) enum FieldAction {
+    Get,
+    Options,
+    Set { value: Value, dry_run: bool },
+    Unset { dry_run: bool },
+}
+
+enum Change {
+    File(String),
+    Fields(Vec<ConfigEdit>),
+}
+
+struct Preview {
+    form: ConfigForm,
+    revision: Option<String>,
+    changed: bool,
+    warnings: Vec<&'static str>,
+}
+
+async fn preview(
+    ctx: &CommandCtx<'_>,
+    scope: ConfigScopeArg,
+    project: Option<&str>,
+    change: Change,
+) -> Result<Preview, CliOutput> {
+    let request = ConfigGetParams {
+        scope: Some(scope.as_str().into()),
+        project: project.map(str::to_owned),
+    };
+    let value = ctx
+        .invoke(Method::ConfigGet, json!(request))
+        .await
+        .map_err(|e| ctx.render_error(&e))?;
+    let layer = serde_json::from_value::<ConfigSourceView>(value)
+        .ok()
+        .filter(|layer| layer.scope == scope.as_str())
+        .ok_or_else(|| {
+            ctx.render_error(&ProtocolError::internal(
+                "Cannot identify the requested settings layer.",
+            ))
+        })?;
+    let (source, edits) = match change {
+        Change::File(source) => (source, Vec::new()),
+        Change::Fields(edits) => (layer.source.clone(), edits),
+    };
+    let params = ConfigEditParams {
+        scope: scope.as_str().into(),
+        project: request.project,
+        source,
+        edits,
+    };
+    let response = ctx
+        .invoke(Method::ConfigEdit, json!(params))
+        .await
+        .map_err(|e| ctx.render_error(&e))?;
+    let form = serde_json::from_value::<ConfigForm>(response)
+        .ok()
+        .filter(|form| !params.edits.is_empty() || form.source == params.source)
+        .ok_or_else(|| {
+            ctx.render_error(&ProtocolError::internal(
+                "Cannot verify the settings preview. Nothing saved.",
+            ))
+        })?;
+    let changed = form.source != layer.source;
+    let warnings = if changed {
+        let layer_scope = match scope {
+            ConfigScopeArg::Person => ConfigScope::Person,
+            ConfigScopeArg::Project => ConfigScope::Project,
+        };
+        let original = local_form(&layer.source, layer_scope, &[], None).ok();
+        yunta_mcp::review_settings(&form, original.as_ref().map_or(&Value::Null, |f| &f.values))
+            .map_err(|reason| {
+                ctx.render_usage_error("config_choice", &format!("{}\n", reason.escape_debug()), 2)
+            })?
+    } else {
+        Vec::new()
+    };
+    Ok(Preview {
+        form,
+        revision: layer.revision,
+        changed,
+        warnings,
+    })
+}
+
+async fn save(
+    ctx: &CommandCtx<'_>,
+    scope: ConfigScopeArg,
+    project: Option<String>,
+    preview: Preview,
+    revision: Option<String>,
+) -> CliOutput {
+    let expected = match revision {
+        Some(sha256) => ExpectedRevision::Revision { sha256 },
+        None => ExpectedRevision::Absent,
+    };
+    let request = ConfigSaveParams {
+        scope: scope.as_str().into(),
+        project,
+        source: preview.form.source,
+        expected,
+    };
+    let mut output = ctx.exec(Method::ConfigSave, json!(request)).await;
+    if output.exit_code == 0 && !preview.warnings.is_empty() {
+        output
+            .stderr
+            .push_str(&format!("{}\n", preview.warnings.join("\n")));
+    }
+    output
+}
+
+pub(super) async fn save_file(
+    ctx: &CommandCtx<'_>,
+    scope: ConfigScopeArg,
+    source: String,
+    expected: Option<String>,
+    force: bool,
+) -> CliOutput {
+    let draft = match preview(ctx, scope, None, Change::File(source)).await {
+        Ok(draft) => draft,
+        Err(output) => return output,
+    };
+    let revision = if force {
+        draft.revision.clone()
+    } else {
+        expected
+    };
+    save(ctx, scope, None, draft, revision).await
+}
+
+pub(super) async fn handle_field(
+    ctx: &CommandCtx<'_>,
+    field: ConfigKey,
+    action: FieldAction,
+) -> CliOutput {
+    let scope = field.scope.as_str();
+    let path: Vec<_> = field.key.split('.').map(str::to_owned).collect();
+    if path
+        .iter()
+        .any(|s| s.trim().is_empty() || s.chars().any(char::is_control))
+    {
+        return ctx.render_usage_error(
+            "config_key",
+            "Use a dotted key such as runners.builder.model.\n",
+            2,
+        );
+    }
+    if let Some(name) = &field.project {
+        if matches!(field.scope, ConfigScopeArg::Person) || name.trim().is_empty() {
+            return ctx.render_usage_error(
+                "config_scope",
+                "Use --project NAME with --scope project.\n",
+                2,
+            );
+        }
+    }
+    let discover = matches!(action, FieldAction::Options);
+    let (edits, dry_run) = match action {
+        FieldAction::Get | FieldAction::Options => (Vec::new(), false),
+        FieldAction::Set { value, dry_run } => (
+            vec![ConfigEdit::Set {
+                path: path.clone(),
+                value,
+            }],
+            dry_run,
+        ),
+        FieldAction::Unset { dry_run } => (vec![ConfigEdit::Unset { path: path.clone() }], dry_run),
+    };
+    let changing = !edits.is_empty();
+    let draft = match preview(
+        ctx,
+        field.scope,
+        field.project.as_deref(),
+        Change::Fields(edits),
+    )
+    .await
+    {
+        Ok(draft) => draft,
+        Err(output) => return output,
+    };
+    if discover {
+        return options(ctx, &field, &path, &draft.form).await;
+    }
+    if changing && !dry_run && draft.changed {
+        let revision = draft.revision.clone();
+        return save(ctx, field.scope, field.project, draft, revision).await;
+    }
+    let Preview { form, warnings, .. } = draft;
+    let value = local_value(&form, &path).map(|v| display_value(&path, v));
+    let metadata = form.fields.iter().find(|f| f.path == path);
+    let effective = metadata.and_then(|f| f.effective.as_deref());
+    let status = if !changing {
+        "current"
+    } else if dry_run {
+        "preview"
+    } else {
+        "unchanged"
+    };
+    if ctx.flags.json {
+        let mut out = json!({"scope":scope, "key":field.key, "value":value, "inherited":value.is_none(), "effective":effective, "status":status});
+        if !warnings.is_empty() {
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert("warnings".into(), json!(warnings));
+            }
+        }
+        return CliOutput::ok(format!("{out}\n"));
+    }
+    let local = value
+        .as_ref()
+        .map(Value::to_string)
+        .unwrap_or_else(|| "inherited".into());
+    if ctx.flags.tsv {
+        return CliOutput::ok(tsv_line(&[
+            scope.into(),
+            field.key,
+            local,
+            effective.unwrap_or_default().into(),
+            status.into(),
+        ]));
+    }
+    let mut out = format!("{scope} · {} = {local}\n", field.key);
+    if let Some(meta) = metadata {
+        if let Some(value) = effective {
+            out.push_str(&format!(
+                "Effective: {}\n",
+                readable(meta, value).escape_debug()
+            ));
+        }
+        for hint in rule_hints(meta) {
+            out.push_str(&format!("{}\n", hint.escape_debug()));
+        }
+    }
+    for warning in warnings {
+        out.push_str(&format!("{warning}\n"));
+    }
+    if dry_run {
+        out.push_str("Preview only. Repeat without --dry-run to save.\n");
+    } else if changing {
+        out.push_str("Already set that way. Nothing written.\n");
+    }
+    CliOutput::ok(out)
+}
+
+async fn options(
+    ctx: &CommandCtx<'_>,
+    field: &ConfigKey,
+    path: &[String],
+    form: &ConfigForm,
+) -> CliOutput {
+    let models = if matches!(path, [group,_,key] if group=="runners" && key=="model") {
+        ctx.invoke(Method::ProviderModels, json!({}))
+            .await
+            .ok()
+            .and_then(|v| serde_json::from_value::<Vec<_>>(v).ok())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let Some(mut choices) = field_choices(form, path, &models) else {
+        return ctx.render_usage_error(
+            "config_options",
+            "No choices for this path. Check the key and scope.\n",
+            2,
+        );
+    };
+    let metadata = form.fields.iter().find(|f| f.path == path);
+    let rules = metadata.and_then(|f| f.rules.as_ref());
+    if let Some(rules) = rules {
+        choices.values.retain(|v| !rules.blocked.contains_key(v));
+    }
+    if ctx.flags.json {
+        let out = json!({
+            "scope":field.scope.as_str(),"key":field.key,"kind":metadata.map(|m|&m.kind),
+            "options":choices.values,"details":choices.details,"closed":choices.closed,
+            "description":choices.hint,"rules":rules,"catalog_available":form.catalog.is_some()
+        });
+        return CliOutput::ok(format!("{out}\n"));
+    }
+    if ctx.flags.tsv {
+        return CliOutput::ok(
+            choices
+                .values
+                .iter()
+                .map(|v| tsv_line(std::slice::from_ref(v)))
+                .collect(),
+        );
+    }
+    let mut out = format!(
+        "{} · {}\n{}\n",
+        field.scope.as_str(),
+        field.key,
+        choices.hint.escape_debug()
+    );
+    for value in &choices.values {
+        let detail = choices
+            .details
+            .get(value)
+            .map(|s| format!(" · {s}"))
+            .unwrap_or_default();
+        let label = metadata
+            .map(|f| readable(f, value))
+            .filter(|label| label != value)
+            .map(|s| format!(" · {s}"))
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "  {}{}{}\n",
+            value.escape_debug(),
+            label.escape_debug(),
+            detail.escape_debug()
+        ));
+    }
+    if let Some(rules) = rules {
+        for (value, reason) in &rules.blocked {
+            out.push_str(&format!(
+                "  {} · Blocked · {}\n",
+                value.escape_debug(),
+                reason.escape_debug()
+            ));
+        }
+    }
+    if let Some(meta) = metadata {
+        for hint in rule_hints(meta) {
+            out.push_str(&format!("{}\n", hint.escape_debug()));
+        }
+    }
+    if form.catalog.is_none() && metadata.is_none() {
+        out.push_str("Reference catalog unavailable.\n");
+    }
+    CliOutput::ok(out)
+}

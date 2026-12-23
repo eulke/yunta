@@ -77,8 +77,11 @@ pub const OVERVIEW_SESSION_ID: &str = "workspace";
 /// On-demand control-plane sections reachable instantaneously via `Cmd+K`, `Cmd+N`, or `Cmd+,`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum FactorySection {
+    Inbox,
+    Workflows,
     StartRun,
-    Work,
+    Runs,
+    Delivery,
     Workspaces,
     Health,
     Knowledge,
@@ -89,10 +92,13 @@ pub enum FactorySection {
 }
 
 impl FactorySection {
-    /// Ordered list of all nine on-demand control-plane sections.
-    pub const ALL: [Self; 9] = [
+    /// Ordered list of all on-demand control-plane sections.
+    pub const ALL: [Self; 12] = [
+        Self::Inbox,
+        Self::Runs,
+        Self::Workflows,
+        Self::Delivery,
         Self::StartRun,
-        Self::Work,
         Self::Workspaces,
         Self::Health,
         Self::Knowledge,
@@ -106,8 +112,11 @@ impl FactorySection {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::StartRun => "Start Run",
-            Self::Work => "Work",
+            Self::Inbox => "Inbox",
+            Self::Workflows => "Workflows",
+            Self::StartRun => "New run",
+            Self::Runs => "Runs",
+            Self::Delivery => "Delivery",
             Self::Workspaces => "Workspaces",
             Self::Health => "Health",
             Self::Knowledge => "Knowledge",
@@ -122,8 +131,11 @@ impl FactorySection {
     #[must_use]
     pub const fn subtitle(self) -> &'static str {
         match self {
+            Self::Inbox => "Decisions, stopped checks and delivery receipts",
+            Self::Workflows => "Inspect workflow routes and open YAML in Workflow Studio",
             Self::StartRun => "Preflight readiness check, project setup, and workflow launch",
-            Self::Work => "Work items inbox, runs, merge queue, and multi-repository initiatives",
+            Self::Runs => "Inspect active runs, history and receipts",
+            Self::Delivery => "Merge queue, work items and multi-repository initiatives",
             Self::Workspaces => {
                 "Organizations, teams, workspaces, project access, channels, operations, and automations"
             }
@@ -140,8 +152,11 @@ impl FactorySection {
     #[must_use]
     pub const fn glyph(self) -> &'static str {
         match self {
+            Self::Inbox => "◆",
+            Self::Workflows => "◇",
             Self::StartRun => "▶",
-            Self::Work => "▤",
+            Self::Runs => "▤",
+            Self::Delivery => "⇢",
             Self::Workspaces => "◫",
             Self::Health => "◈",
             Self::Knowledge => "✦",
@@ -153,11 +168,10 @@ impl FactorySection {
     }
 }
 
-/// Active subtab inside the on-demand `Work` factory view.
+/// Delivery keeps its active tab while a run is open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkSubtab {
     WorkItems,
-    Runs,
     MergeQueue,
     Initiatives,
 }
@@ -306,6 +320,7 @@ pub struct WorkflowEditorState {
     pub server_checked_source: Option<String>,
     pub last_server_check: Option<WorkflowCheckView>,
     pub selected_node: Option<String>,
+    pub focus_connections: bool,
     pub connect_from_node: Option<String>,
     pub zoom: f32,
     pub pan_x: f32,
@@ -321,17 +336,26 @@ impl WorkflowEditorState {
     /// Initializes an editor from a loaded [`WorkflowSourceView`].
     #[must_use]
     pub fn from_source_view(view: WorkflowSourceView) -> Self {
+        Self::open(view.name, view.place, view.source, Some(view.revision))
+    }
+
+    fn open(name: String, place: WorkflowPlace, source: String, revision: Option<String>) -> Self {
         let mut st = Self {
-            name: view.name,
-            place: view.place,
-            saved_source: view.source.clone(),
-            draft_source: view.source,
-            revision: Some(view.revision),
+            name,
+            place,
+            saved_source: if revision.is_some() {
+                source.clone()
+            } else {
+                String::new()
+            },
+            draft_source: source,
+            revision,
             check_view: None,
             check_is_server: false,
             server_checked_source: None,
             last_server_check: None,
             selected_node: None,
+            focus_connections: false,
             connect_from_node: None,
             zoom: 1.0,
             pan_x: 24.0,
@@ -372,14 +396,54 @@ impl WorkflowEditorState {
     /// Applies one comment-preserving [`WorkflowEdit`] to `draft_source`, pushing undo history
     /// and refreshing local diagnostics immediately.
     pub fn apply_workflow_edit(&mut self, edit: &WorkflowEdit) -> Result<(), String> {
-        let updated = apply_edit(&self.draft_source, edit).map_err(|err| err.to_string())?;
-        if updated != self.draft_source {
-            self.push_undo(self.draft_source.clone());
-            self.draft_source = updated;
-            self.redo_stack.clear();
-            self.clear_conflict();
-            self.run_local_check();
+        self.apply_workflow_edits(std::slice::from_ref(edit))
+    }
+
+    pub(crate) fn apply_workflow_edits(&mut self, edits: &[WorkflowEdit]) -> Result<(), String> {
+        let mut updated = self.draft_source.clone();
+        for edit in edits {
+            if let WorkflowEdit::Connect { from, to } = edit {
+                if let Ok(wf) = yunta_domain::workflow::parse_workflow(&updated) {
+                    let parents: BTreeMap<_, _> = wf
+                        .nodes
+                        .iter()
+                        .map(|(id, n)| (id.as_str(), &n.common.after))
+                        .collect();
+                    if !parents.contains_key(from.as_str()) {
+                        return Err(format!("No upstream node named {from}."));
+                    }
+                    let mut stack = vec![from.as_str()];
+                    let mut child = BTreeMap::from([(from.as_str(), to.as_str())]);
+                    while let Some(id) = stack.pop() {
+                        if id == to {
+                            let mut path = vec![from.as_str(), to.as_str()];
+                            let mut current = to.as_str();
+                            while current != from {
+                                let Some(next) = child.get(current) else {
+                                    break;
+                                };
+                                current = next;
+                                path.push(current);
+                            }
+                            return Err(format!(
+                                "This dependency creates a cycle · {}",
+                                path.join(" → ")
+                            ));
+                        }
+                        if let Some(dependencies) = parents.get(id) {
+                            for (_, dep) in *dependencies {
+                                if !child.contains_key(dep.as_str()) {
+                                    child.insert(dep.as_str(), id);
+                                    stack.push(dep.as_str());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            updated = apply_edit(&updated, edit).map_err(|error| error.to_string())?;
         }
+        self.set_draft_source(updated);
         Ok(())
     }
 
@@ -493,6 +557,34 @@ pub struct ConfigScopeEditorState {
     pub conflict_notice: Option<String>,
     pub conflict_found_revision: Option<Option<String>>,
     pub show_diff_preview: bool,
+    pub(crate) saving: bool,
+    pub(crate) fields: Result<yunta_domain::settings::ConfigForm, String>,
+    pub(crate) preview_error: Option<String>,
+}
+
+impl ConfigScope {
+    pub(crate) fn form(
+        self,
+        source: &str,
+        edits: &[yunta_domain::settings::ConfigEdit],
+    ) -> Result<yunta_domain::settings::ConfigForm, String> {
+        use yunta_domain::config::ConfigScope as Scope;
+        let layer = match self {
+            Self::Project => Scope::Project,
+            Self::Person => Scope::Person,
+            Self::Organization => {
+                return serde_json::from_str(source)
+                    .map(|values| yunta_domain::settings::ConfigForm {
+                        source: source.into(),
+                        values,
+                        fields: Vec::new(),
+                        catalog: None,
+                    })
+                    .map_err(|e| e.to_string());
+            }
+        };
+        yunta_domain::settings::form(source, layer, edits, None)
+    }
 }
 
 impl ConfigScopeEditorState {
@@ -501,6 +593,9 @@ impl ConfigScopeEditorState {
     pub fn from_source_view(scope: ConfigScope, view: ConfigSourceView) -> Self {
         Self {
             scope,
+            saving: false,
+            fields: scope.form(&view.source, &[]),
+            preview_error: None,
             saved_source: view.source.clone(),
             draft_source: view.source,
             revision: view.revision,
@@ -751,7 +846,17 @@ impl EditorTab {
         let short = run.id.short_id();
         Self {
             id: format!("session:{}", run.id),
-            title: format!("Session r/{short}"),
+            title: format!(
+                "{} · r/{short}",
+                run.target
+                    .as_ref()
+                    .and_then(|t| t.work_item.as_deref())
+                    .or(run.request.as_deref())
+                    .unwrap_or(&run.workflow)
+                    .chars()
+                    .take(38)
+                    .collect::<String>()
+            ),
             kind: TabKind::Session {
                 run_id: run.id.clone(),
             },
@@ -867,6 +972,7 @@ pub enum VoiceEntryKind {
         tool: String,
         argument: String,
         status: String,
+        duration: Option<String>,
         output: String,
     },
     SystemNotice,
@@ -879,7 +985,9 @@ pub struct VoiceEntry {
     pub kind: VoiceEntryKind,
     pub text: String,
     pub expanded: bool,
-    cursor: Option<VoiceCursor>,
+    pub source: Option<yunta_domain::id::SessionId>,
+    pub(crate) cursor: Option<VoiceCursor>,
+    pub(crate) group_open: Option<bool>,
 }
 
 impl VoiceEntry {
@@ -891,7 +999,9 @@ impl VoiceEntry {
             kind: VoiceEntryKind::AgentProse,
             text: text.into(),
             expanded: false,
+            source: None,
             cursor: None,
+            group_open: None,
         }
     }
 
@@ -903,7 +1013,9 @@ impl VoiceEntry {
             kind: VoiceEntryKind::OperatorSteer,
             text: text.into(),
             expanded: false,
+            source: None,
             cursor: None,
+            group_open: None,
         }
     }
 
@@ -925,11 +1037,14 @@ impl VoiceEntry {
                 tool: t,
                 argument: a,
                 status: status.into(),
+                duration: None,
                 output: output.into(),
             },
             text,
             expanded: false,
+            source: None,
             cursor: None,
+            group_open: None,
         }
     }
 
@@ -937,23 +1052,58 @@ impl VoiceEntry {
     #[must_use]
     pub fn from_protocol(msg: VoiceMessage) -> Self {
         let cursor = msg.cursor();
-        let mut entry = match msg.kind.as_str() {
-            "steer" | "human" => Self::steer(msg.seq, msg.text),
-            "tool" | "tool_call" | "tool_result" => {
-                let mut parts = msg.text.splitn(2, ' ');
-                let tool = parts.next().unwrap_or("Tool").to_string();
-                let rest = parts.next().unwrap_or("").to_string();
-                Self::tool(msg.seq, tool, rest.clone(), "ok", rest)
+        let mut entry = if let Some(tool) = msg.tool_call.as_deref() {
+            use yunta_render::voice::{details, duration, preview, status};
+            let state = status(&msg.kind);
+            let mut entry = Self::tool(
+                msg.seq,
+                &tool.name,
+                preview(tool),
+                state,
+                details(tool, state),
+            );
+            if let VoiceEntryKind::ToolCall {
+                duration: elapsed, ..
+            } = &mut entry.kind
+            {
+                *elapsed = tool.duration_ms.map(duration);
             }
-            "system" | "status" => Self {
-                seq: msg.seq,
-                kind: VoiceEntryKind::SystemNotice,
-                text: msg.text,
-                expanded: false,
-                cursor: None,
-            },
-            _ => Self::agent(msg.seq, msg.text),
+            entry
+        } else {
+            match msg.kind.as_str() {
+                "steer" | "human" => Self::steer(msg.seq, msg.text),
+                "tool" | "tool_call" | "tool_result" | "tool_error" | "tool_finished"
+                | "tool_started" => {
+                    let (tool, rest) = msg.text.split_once(" (").unwrap_or((&msg.text, ""));
+                    let marker = rest.split_once(')').map(|(phase, _)| phase);
+                    let phase = match msg.kind.as_str() {
+                        "tool_error" => "failed",
+                        "tool_started" => "running",
+                        "tool_finished" => "finished",
+                        "tool_call" => "called",
+                        _ => match marker {
+                            Some("error") => "failed",
+                            Some("started") => "running",
+                            Some("finished") => "finished",
+                            _ => "unknown",
+                        },
+                    };
+                    let arg = rest.split_once("): ").map_or("", |(_, arg)| arg);
+                    Self::tool(msg.seq, tool, arg, phase, msg.text.clone())
+                }
+                "system" | "status" => Self {
+                    seq: msg.seq,
+                    kind: VoiceEntryKind::SystemNotice,
+                    text: msg.text,
+                    expanded: false,
+                    source: None,
+                    cursor: None,
+                    group_open: None,
+                },
+                _ => Self::agent(msg.seq, msg.text),
+            }
         };
+        entry.source = Some(msg.session_id);
         entry.cursor = Some(cursor);
         entry
     }
@@ -971,8 +1121,10 @@ pub struct SessionContinuity {
     pub cursor_line: usize,
     pub cursor_col: usize,
     pub steer_draft: String,
+    pub live_target: Option<(yunta_domain::id::SessionId, u32)>,
     pub note_drafts: BTreeMap<String, String>,
     pub question_answers: BTreeMap<String, String>,
+    pub adjustments: BTreeMap<(DecisionId, OptionId), String>,
     pub opened_places: BTreeMap<DecisionId, BTreeSet<String>>,
     pub worktree_path: Option<PathBuf>,
 }
@@ -1144,14 +1296,22 @@ pub const fn is_read_only_role(role: Option<Role>) -> bool {
 /// Returns a calm workstation read-only notice for any non-writer [`Role`].
 #[must_use]
 pub fn read_only_role_notice(role: Role) -> Option<String> {
-    let label = match role {
-        Role::Viewer => "viewer",
-        Role::Worker => "worker",
-        Role::BridgeRelay => "bridge relay",
-        Role::Deployer => "deployer",
-        Role::Runner | Role::Approver | Role::Admin => return None,
-    };
-    Some(format!("Read-only role ({label}): mutations are disabled."))
+    is_read_only_role(Some(role)).then(|| {
+        let label = role_label(role).to_lowercase();
+        format!("Read-only role ({label}): mutations are disabled.")
+    })
+}
+
+pub(crate) fn role_label(role: Role) -> &'static str {
+    match role {
+        Role::Viewer => "Viewer",
+        Role::Worker => "Worker",
+        Role::BridgeRelay => "Bridge relay",
+        Role::Deployer => "Deployer",
+        Role::Runner => "Runner",
+        Role::Approver => "Approver",
+        Role::Admin => "Admin",
+    }
 }
 
 /// Exact reason why a Layer 2 confirmation submission was refused.
@@ -1209,9 +1369,18 @@ pub enum StartField {
     Input(String),
 }
 
-/// What the Start Run form holds on one daemon while the app runs: closing the form,
-/// switching workflow, or switching daemon and back shows it again. Not the form's report,
-/// which answers the active daemon's draft only.
+/// A project can appear in several workspaces on the same daemon. Each has its own
+/// Start Run form, including the unscoped destination of a single-project daemon.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct StartDestination {
+    pub(crate) daemon: String,
+    pub(crate) workspace: Option<String>,
+    pub(crate) project: Option<String>,
+    pub(crate) corrects: Option<RunId>,
+}
+
+/// What the Start Run form holds at one destination while the app runs. The report
+/// belongs to the visible form only and a return to a draft always checks it again.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StartDraft {
     /// The workflow name as the person typed or picked it; empty means the first workflow.
@@ -1223,13 +1392,15 @@ pub struct StartDraft {
     /// field, and once they leave it what [`WorkflowInputView::held`] makes of it, so an input
     /// emptied or set to its default holds nothing and shows its default.
     pub inputs: BTreeMap<String, BTreeMap<String, String>>,
+    /// Only explicit step bindings, isolated by workflow within this destination.
+    pub runners: BTreeMap<String, BTreeMap<String, yunta_domain::id::RunnerName>>,
 }
 
-/// The draft of a daemon the form has held nothing for.
 static EMPTY_START_DRAFT: StartDraft = StartDraft {
     workflow: String::new(),
     request: String::new(),
     inputs: BTreeMap::new(),
+    runners: BTreeMap::new(),
 };
 
 /// Subtle transient banner shown inside the status strip without stealing focus.
@@ -1359,9 +1530,9 @@ pub struct DesktopStore {
     pub migration_plan_error: Option<String>,
     /// The Start Run form's last report: a preflight's, or the one a refused start carried.
     pub start_preflight: Option<PreflightReport>,
-    /// What the Start Run form holds, by daemon id; [`Self::start_draft`] reads the active
-    /// daemon's.
-    pub start_drafts: BTreeMap<String, StartDraft>,
+    start_drafts: BTreeMap<StartDestination, StartDraft>,
+    /// The original run pins a correction to its own destination without moving the picker.
+    pub(crate) start_correction: Option<RunId>,
     /// What the last `run.preflight` carried, which [`Self::start_preflight`] answers.
     pub start_run_asked: Option<RunRequest>,
     /// The field the focus goes to, with a count that grows each time one is asked for, so a
@@ -1387,6 +1558,8 @@ pub struct DesktopStore {
     pub workspace_admin: WorkspaceAdminState,
     pub work_inbox: WorkInboxState,
     pub runs: Vec<RunView>,
+    pub resume_review: Option<(RunId, u64, std::time::Instant)>,
+    pub receipt_details: Option<RunId>,
     pub workflows: Vec<WorkflowSummaryView>,
     pub open_decisions: BTreeMap<RunId, Vec<DecisionSummaryView>>,
     pub loaded_decisions: BTreeMap<DecisionId, DecisionView>,
@@ -1413,7 +1586,7 @@ pub struct DesktopStore {
     pub palette_selected_index: usize,
     pub palette_actions_open: bool,
     pub daemon_popover_open: bool,
-    pub pending_popover_open: bool,
+    pub inbox: crate::inbox::Inbox,
     pub context_menu_run: Option<RunId>,
 
     pub next_tear_off_id: u64,
@@ -1425,7 +1598,7 @@ pub struct DesktopStore {
     pub armed_migration_confirmation: Option<ArmedMigrationConfirmation>,
 
     pub plan_review_ui: PlanReviewUiState,
-    pub pending_plan_jump: Option<(WindowOrigin, PlanPlace, Option<String>)>,
+    pub pending_plan_jump: Option<(WindowOrigin, DecisionId, PlanPlace, Option<String>)>,
     pub stale_decisions: BTreeSet<DecisionId>,
     pub decision_invalidation_seq: BTreeMap<DecisionId, u64>,
     pub run_mutation_seq: u64,
@@ -1433,7 +1606,12 @@ pub struct DesktopStore {
     created_run_seqs: BTreeMap<RunId, u64>,
     pub health_policy_off: Option<String>,
     pub workflow_editors: BTreeMap<String, WorkflowEditorState>,
+    /// Recent names only affect ordering inside this daemon's current catalog.
+    pub(crate) recent_workflows: Vec<String>,
     pub config_editors: BTreeMap<ConfigScope, ConfigScopeEditorState>,
+    /// The active project layer and drafts kept when the launch target changes.
+    pub(crate) config_project: Option<String>,
+    project_drafts: BTreeMap<Option<String>, ConfigScopeEditorState>,
     pub config_scope_seq: BTreeMap<ConfigScope, u64>,
     pub active_settings_scope: ConfigScope,
     pub metrics_summary: Option<MetricsSummaryView>,
@@ -1452,6 +1630,8 @@ pub struct DesktopStore {
     pub provider_models: Vec<ProviderModelCatalogView>,
     /// The last probe asked for each provider, painted on its card in the Providers view.
     pub provider_probes: BTreeMap<String, ProviderProbe>,
+    /// A probe of the chosen run project disappears with its readiness report.
+    pub(crate) start_probe: Option<(String, ProviderProbe)>,
     pub work_subtab: WorkSubtab,
     pub work_status_filter: Option<RunStatus>,
 }
@@ -1509,6 +1689,7 @@ impl DesktopStore {
             migration_plan_error: None,
             start_preflight: None,
             start_drafts: BTreeMap::new(),
+            start_correction: None,
             start_run_asked: None,
             start_run_focus: None,
             start_run_optional_inputs_expanded: false,
@@ -1531,6 +1712,8 @@ impl DesktopStore {
             workspace_admin: WorkspaceAdminState::default(),
             work_inbox: WorkInboxState::default(),
             runs: Vec::new(),
+            resume_review: None,
+            receipt_details: None,
             workflows: Vec::new(),
             open_decisions: BTreeMap::new(),
             loaded_decisions: BTreeMap::new(),
@@ -1554,7 +1737,7 @@ impl DesktopStore {
             palette_selected_index: 0,
             palette_actions_open: false,
             daemon_popover_open: false,
-            pending_popover_open: false,
+            inbox: Default::default(),
             context_menu_run: None,
             next_tear_off_id: 1,
             torn_off_tabs: BTreeMap::new(),
@@ -1572,7 +1755,10 @@ impl DesktopStore {
             created_run_seqs: BTreeMap::new(),
             health_policy_off: None,
             workflow_editors: BTreeMap::new(),
+            recent_workflows: Vec::new(),
             config_editors: BTreeMap::new(),
+            config_project: None,
+            project_drafts: BTreeMap::new(),
             config_scope_seq: BTreeMap::new(),
             active_settings_scope: ConfigScope::Project,
             metrics_summary: None,
@@ -1590,7 +1776,8 @@ impl DesktopStore {
             providers: Vec::new(),
             provider_models: Vec::new(),
             provider_probes: BTreeMap::new(),
-            work_subtab: WorkSubtab::Runs,
+            start_probe: None,
+            work_subtab: WorkSubtab::MergeQueue,
             work_status_filter: None,
         };
 
@@ -1716,14 +1903,52 @@ impl DesktopStore {
         self.config_scope_seq.get(&scope).copied().unwrap_or(0)
     }
 
+    /// Project settings follow the current launch target. Personal settings are host-wide.
+    pub(crate) fn config_target(&self, scope: ConfigScope) -> Option<String> {
+        (scope == ConfigScope::Project)
+            .then(|| self.config_project.clone())
+            .flatten()
+    }
+
+    pub(crate) fn sync_config_project(&mut self) {
+        let project = self.start_destination().project;
+        if project == self.config_project || self.active_daemon.is_preview {
+            return;
+        }
+        self.bump_config_scope_seq(ConfigScope::Project);
+        if let Some(editor) = self.config_editors.remove(&ConfigScope::Project) {
+            if editor.is_dirty() || editor.saving || editor.conflict_notice.is_some() {
+                self.project_drafts
+                    .insert(self.config_project.take(), editor);
+            }
+        }
+        if let Some(editor) = self.project_drafts.remove(&project) {
+            self.config_editors.insert(ConfigScope::Project, editor);
+        }
+        self.config_project = project;
+    }
+
+    /// A completed save still belongs to its own project after a workspace switch.
+    pub(crate) fn saving_editor(
+        &mut self,
+        scope: ConfigScope,
+        project: &Option<String>,
+    ) -> Option<&mut ConfigScopeEditorState> {
+        if scope == ConfigScope::Project && &self.config_project != project {
+            self.project_drafts.get_mut(project)
+        } else {
+            self.config_editors.get_mut(&scope)
+        }
+    }
+
     /// Applies an interactive draft edit to `scope`, advancing its per-scope sequence so
     /// any in-flight `config.get` refresh cannot overwrite edits started after dispatch.
     pub fn edit_config_draft(&mut self, scope: ConfigScope, text: String) -> bool {
         let updated = if let Some(ed) = self.config_editors.get_mut(&scope) {
             if !ed.read_only {
+                ed.fields = scope.form(&text, &[]);
+                ed.preview_error = None;
                 ed.draft_source = text;
-                ed.conflict_notice = None;
-                ed.conflict_found_revision = None;
                 true
             } else {
                 false
@@ -1750,30 +1975,92 @@ impl DesktopStore {
         !self.is_read_only() && matches!(self.connected_role, Some(Role::Admin))
     }
 
-    /// Returns `true` when the active session can invoke `run.preflight` and `run.start`.
-    #[must_use]
-    pub fn can_start_run(&self) -> bool {
-        self.workspace_picker.allows_run()
-            && self.workspace_picker.draft.is_none()
-            && !self.is_read_only()
+    /// Existing runs use grants for their recorded project across all workspaces.
+    /// A picker change only affects new launches. An unscoped daemon administrator
+    /// can also act on projects outside the catalog.
+    pub(crate) fn project_allows(&self, id: &RunId, required: Access) -> bool {
+        let picker = &self.workspace_picker;
+        if picker.access_checks_enabled != Some(true) || (self.is_admin() && picker.can_manage) {
+            return true;
+        }
+        let Some(run) = self.runs.iter().find(|r| &r.id == id) else {
+            return false;
+        };
+        let project = run
+            .target
+            .as_ref()
+            .map(|target| &target.project_id)
+            .or(run.project.as_ref());
+        project.is_some_and(|project| {
+            picker.items.iter().any(|workspace| {
+                effective_project_access(workspace, project)
+                    .is_some_and(|access| access >= required)
+            })
+        })
+    }
+
+    /// The session and run controls share the same role and project grants.
+    pub fn can_control_run(&self, id: &RunId) -> bool {
+        !self.is_read_only()
+            && self
+                .connected_role
+                .is_some_and(|role| role.can_invoke(Method::RunResume))
+            && self.project_allows(id, Access::Run)
+    }
+
+    /// Deleting a run also requires administrative access.
+    pub fn can_delete_run(&self, id: &RunId) -> bool {
+        self.is_admin() && self.project_allows(id, Access::Approve)
+    }
+
+    /// New run opens the picker even when the selected workspace needs a project
+    /// or a different destination is the only one with run access.
+    pub fn can_open_start_form(&self) -> bool {
+        !self.is_read_only()
             && self.maintenance_reason.is_none()
             && self
                 .connected_role
-                .is_some_and(|r| r.can_invoke(Method::RunStart))
+                .is_some_and(|role| role.can_invoke(Method::RunStart))
+            && (self.workspace_picker.access_checks_enabled != Some(true)
+                || (self.is_admin() && self.workspace_picker.can_manage)
+                || self.workspace_picker.items.iter().any(|workspace| {
+                    crate::workspaces_model::max_effective_project_access(workspace)
+                        .is_some_and(|grant| grant >= Access::Run)
+                }))
+    }
+
+    /// Returns `true` when the active session can invoke `run.preflight` and `run.start`.
+    #[must_use]
+    pub fn can_start_run(&self) -> bool {
+        self.can_open_start_form()
+            && self.start_target_allows_run()
+            && self.workspace_picker.draft.is_none()
     }
 
     /// Returns `true` when the active actor can edit and save `scope` via `config.save`.
     #[must_use]
     pub fn can_edit_config(&self, scope: ConfigScope) -> bool {
         scope != ConfigScope::Organization
+            && (scope != ConfigScope::Project
+                || self.active_daemon.is_preview
+                || self.config_project_available())
             && !(scope == ConfigScope::Person && self.active_daemon.is_remote)
             && self.maintenance_reason.is_none()
             && self.is_admin()
     }
 
+    pub(crate) fn config_project_available(&self) -> bool {
+        let target = self.start_destination();
+        target.project == self.config_project
+            && (target.workspace.is_none() || target.project.is_some())
+            && (self.start_correction.is_none() || self.correction_source().is_some())
+    }
+
     /// A project-specific launch does not change the source open in the workflow editor.
     pub fn start_workflows(&self) -> &[WorkflowSummaryView] {
-        if self.workspace_picker.selected.is_some() && !self.active_daemon.is_preview {
+        if self.start_correction.is_some() {
+            &[]
+        } else if self.workspace_picker.selected.is_some() && !self.active_daemon.is_preview {
             &self.workspace_picker.workflows
         } else {
             &self.workflows
@@ -1783,6 +2070,9 @@ impl DesktopStore {
     /// Resolves the workflow name targeted by the Start Run preflight and launch form.
     #[must_use]
     pub fn effective_start_workflow(&self) -> String {
+        if let Some(source) = self.correction_source() {
+            return source.workflow.clone();
+        }
         let trimmed = self.start_draft().workflow.trim();
         if !trimmed.is_empty() {
             return trimmed.to_string();
@@ -1802,17 +2092,96 @@ impl DesktopStore {
             .map_or(&[], |report| report.inputs.as_slice())
     }
 
-    /// What the Start Run form holds on the active daemon.
+    pub(crate) fn correction_source(&self) -> Option<&RunView> {
+        let id = self.start_correction.as_ref()?;
+        self.runs.iter().find(|run| run.id == *id)
+    }
+
+    /// A new run needs launch access in the recorded workspace itself, even when
+    /// another workspace grants control over an existing run of the same project.
+    pub fn can_prepare_correction(&self, source: &RunView) -> bool {
+        if source.status != RunStatus::Stopped
+            || !self.can_control_run(&source.id)
+            || self.active_daemon.is_preview
+            || self.workspace_picker.draft.is_some()
+        {
+            return false;
+        }
+        match &source.target {
+            Some(target) => target.workspace.as_ref().is_none_or(|workspace| {
+                self.workspace_picker
+                    .items
+                    .iter()
+                    .find(|w| w.id == *workspace)
+                    .and_then(|w| effective_project_access(w, &target.project_id))
+                    .is_some_and(|grant| grant >= Access::Run)
+            }),
+            None => source.project.is_some(),
+        }
+    }
+
+    pub(crate) fn start_target_allows_run(&self) -> bool {
+        if self.start_correction.is_some() {
+            self.correction_source()
+                .is_some_and(|source| self.can_prepare_correction(source))
+        } else if self.workspace_picker.selected.is_none()
+            && self.workspace_picker.access_checks_enabled == Some(true)
+            && !(self.is_admin() && self.workspace_picker.can_manage)
+        {
+            // The daemon can infer a destination only for one runnable project
+            // in one workspace. A shared project still needs a workspace choice.
+            self.workspace_picker
+                .items
+                .iter()
+                .flat_map(|workspace| {
+                    workspace.projects.iter().filter(move |project| {
+                        effective_project_access(workspace, project)
+                            .is_some_and(|grant| grant >= Access::Run)
+                    })
+                })
+                .take(2)
+                .count()
+                == 1
+        } else {
+            self.workspace_picker.allows_run()
+        }
+    }
+
+    pub(crate) fn start_destination(&self) -> StartDestination {
+        let (workspace, project) = if self.start_correction.is_some() {
+            let source = self.correction_source();
+            let target = source.and_then(|run| run.target.as_ref());
+            (
+                target.and_then(|target| target.workspace.clone()),
+                target
+                    .map(|target| target.project_id.clone())
+                    .or_else(|| source.and_then(|run| run.project.clone())),
+            )
+        } else {
+            (
+                self.workspace_picker.selected.clone(),
+                self.workspace_picker.project.clone(),
+            )
+        };
+        StartDestination {
+            daemon: self.active_daemon.id.clone(),
+            workspace,
+            project,
+            corrects: self.start_correction.clone(),
+        }
+    }
+
+    /// What the Start Run form holds for the current workspace and project.
     #[must_use]
     pub fn start_draft(&self) -> &StartDraft {
         self.start_drafts
-            .get(&self.active_daemon.id)
+            .get(&self.start_destination())
             .unwrap_or(&EMPTY_START_DRAFT)
     }
 
     pub fn start_draft_mut(&mut self) -> &mut StartDraft {
         self.start_drafts
-            .entry(self.active_daemon.id.clone())
+            .entry(self.start_destination())
             .or_default()
     }
 
@@ -1919,6 +2288,7 @@ impl DesktopStore {
                 };
                 if texts.is_empty() {
                     draft.inputs.remove(workflow);
+                    draft.runners.remove(workflow);
                 }
             }
         }
@@ -1949,10 +2319,14 @@ impl DesktopStore {
         self.leave_start_field(workflow, &field);
     }
 
-    /// A run of `workflow` started on `daemon`: the request and the inputs of that workflow on
-    /// that daemon are cleared, wherever the person is now; every other draft stays.
-    pub fn clear_started_start_draft(&mut self, daemon: &str, workflow: &str) {
-        if let Some(draft) = self.start_drafts.get_mut(daemon) {
+    /// A successful start clears only the request and workflow inputs that it used,
+    /// even if the person switches destinations before the answer arrives.
+    pub(crate) fn clear_started_start_draft(
+        &mut self,
+        destination: &StartDestination,
+        workflow: &str,
+    ) {
+        if let Some(draft) = self.start_drafts.get_mut(destination) {
             draft.request.clear();
             draft.inputs.remove(workflow);
         }
@@ -1966,13 +2340,15 @@ impl DesktopStore {
     #[must_use]
     pub fn start_run_request_for(&self, workflow: &str) -> RunRequest {
         let draft = self.start_draft();
+        let destination = self.start_destination();
         RunRequest {
-            workspace: self.workspace_picker.selected.clone(),
-            project: self.workspace_picker.project.clone(),
+            workspace: destination.workspace,
+            project: destination.project,
             workflow: workflow.to_string(),
             request: self
                 .start_held_text(workflow, &StartField::Request, &draft.request)
                 .map(str::to_string),
+            runners: draft.runners.get(workflow).cloned().unwrap_or_default(),
             inputs: draft
                 .inputs
                 .get(workflow)
@@ -1986,6 +2362,70 @@ impl DesktopStore {
                 .collect(),
             ..RunRequest::default()
         }
+    }
+
+    /// A checked choice applies only to the eligible paths visible in that plan.
+    /// Reset still works when the workflow loses a step or a provider.
+    pub(crate) fn choose_start_runner(
+        &mut self,
+        asked: &RunRequest,
+        path: Option<&str>,
+        runner: Option<&str>,
+    ) -> bool {
+        if !self.start_form_takes_edits()
+            || self.start_run_preflight_loading
+            || self.effective_start_workflow() != asked.workflow
+            || self.start_run_request_for(&asked.workflow) != *asked
+        {
+            return false;
+        }
+        let mut next = asked.runners.clone();
+        if let Some(name) = runner {
+            let Some(report) = self
+                .start_settled_report()
+                .filter(|r| self.start_target_matches(r))
+            else {
+                return false;
+            };
+            if self.start_run_asked.as_ref() != Some(asked)
+                || !report
+                    .execution
+                    .choices
+                    .iter()
+                    .any(|r| r.name == name && r.blocked.is_none())
+                || (path.is_none() && report.execution.truncated)
+            {
+                return false;
+            }
+            let Ok(name) = yunta_domain::id::RunnerName::parse(name) else {
+                return false;
+            };
+            for step in &report.execution.steps {
+                if step.locked.is_none()
+                    && step.path != "*"
+                    && step.path != "default"
+                    && !step.path.is_empty()
+                    && path.is_none_or(|p| p == step.path)
+                {
+                    next.insert(step.path.clone(), name.clone());
+                }
+            }
+        } else if let Some(path) = path {
+            next.remove(path);
+        } else {
+            next.clear();
+        }
+        if next == asked.runners {
+            return false;
+        }
+        let overrides = &mut self.start_draft_mut().runners;
+        if next.is_empty() {
+            overrides.remove(&asked.workflow);
+        } else {
+            overrides.insert(asked.workflow.clone(), next);
+        }
+        self.start_run_asked = None;
+        true
     }
 
     /// The report the form paints: its last one, while no `run.preflight` is in flight, for the
@@ -2018,6 +2458,22 @@ impl DesktopStore {
         }
     }
 
+    /// A registration can point to a different repository between a stopped run
+    /// and a correction. Compare the fresh identity before offering a launch.
+    pub(crate) fn start_target_matches(&self, report: &PreflightReport) -> bool {
+        let original = self.correction_source().and_then(|run| run.target.as_ref());
+        let Some(target) = &report.target else {
+            return original.is_none();
+        };
+        let destination = self.start_destination();
+        destination
+            .project
+            .as_ref()
+            .is_none_or(|id| id == &target.project_id)
+            && (destination.workspace.is_none() || destination.workspace == target.workspace)
+            && original.is_none_or(|source| source.repository_id == target.repository_id)
+    }
+
     /// Whether Start is offered: the form may start a run, nothing is in flight, and the last
     /// report, which answers what the form holds now, has no issue.
     #[must_use]
@@ -2026,7 +2482,9 @@ impl DesktopStore {
         self.can_start_run()
             && !workflow.is_empty()
             && !self.start_in_flight()
-            && self.start_settled_report().is_some_and(PreflightReport::ok)
+            && self
+                .start_settled_report()
+                .is_some_and(|report| report.ok() && self.start_target_matches(report))
             && self.start_run_asked.as_ref() == Some(&self.start_run_request_for(&workflow))
     }
 
@@ -2150,10 +2608,10 @@ impl DesktopStore {
         }
     }
 
-    /// Total count of open pending decisions across all runs on the active daemon.
+    /// Decisions this actor can resolve and distinct stops they can resume.
     #[must_use]
     pub fn pending_decision_count(&self) -> usize {
-        self.open_decisions.values().map(Vec::len).sum()
+        self.attention().len()
     }
 
     /// Lists all currently open `(RunId, DecisionSummaryView)` pairs in deterministic order.
@@ -2167,6 +2625,14 @@ impl DesktopStore {
                 }
             }
         }
+        out.sort_by(|(_, a), (_, b)| {
+            (a.expires_at.is_none(), a.expires_at, &a.id).cmp(&(
+                b.expires_at.is_none(),
+                b.expires_at,
+                &b.id,
+            ))
+        });
+        out.dedup_by(|a, b| a.0 == b.0 && a.1.id == b.1.id);
         out
     }
 
@@ -2285,9 +2751,38 @@ impl DesktopStore {
         if !self.session_tabs.iter().any(|s| s == session_id) {
             self.session_tabs.push(session_id.to_string());
         }
+        if self.active_session_id != session_id {
+            self.resume_review = None;
+            self.receipt_details = None;
+        }
         self.active_session_id = session_id.to_string();
         self.context_menu_run = None;
         self.persist_geometry();
+    }
+
+    /// A run link restores the editor unless a global view covers it.
+    pub(crate) fn show_run(&mut self, session_id: &str) {
+        self.switch_session(session_id);
+        if self
+            .active_session()
+            .and_then(|s| s.active_tab())
+            .is_none_or(|tab| {
+                matches!(
+                    tab.kind,
+                    TabKind::FactoryView { .. } | TabKind::Workflow { .. }
+                )
+            })
+        {
+            if let Some(id) = self.active_run().map(|r| r.id.clone()) {
+                let target = self
+                    .open_decisions
+                    .get(&id)
+                    .and_then(|list| list.iter().find(|d| d.open))
+                    .map(|d| crate::inbox::InboxTarget::Decision(id.clone(), d.id.clone()))
+                    .unwrap_or(crate::inbox::InboxTarget::Run(id));
+                self.open_case(&target);
+            }
+        }
     }
 
     /// Closes a top-level session tab without deleting the run on the daemon.
@@ -2380,23 +2875,105 @@ impl DesktopStore {
         let label = self
             .loaded_decisions
             .get(decision_id)
-            .map(|d| format!("Plan - {}", d.node))
-            .unwrap_or_else(|| format!("Plan - {}", short_decision_id(decision_id)));
+            .map(|d| format!("Review · {}", d.node))
+            .unwrap_or_else(|| format!("Review · {}", short_decision_id(decision_id)));
         let tab = EditorTab::plan_review(run_id.clone(), decision_id.clone(), label);
         let session = self.active_session_mut();
         session.open_or_focus_tab(tab);
-        self.pending_popover_open = false;
+    }
+
+    pub(crate) fn can_create_workflow(&self) -> bool {
+        !self.is_read_only()
+            && self.maintenance_reason.is_none()
+            && self
+                .connected_role
+                .is_some_and(|role| role.can_invoke(Method::WorkflowSave))
+            && (self.workspace_picker.access_checks_enabled != Some(true)
+                || (self.is_admin() && self.workspace_picker.can_manage)
+                || self
+                    .workspace_picker
+                    .items
+                    .iter()
+                    .flat_map(|w| {
+                        w.projects.iter().filter(|p| {
+                            effective_project_access(w, p).is_some_and(|grant| grant >= Access::Run)
+                        })
+                    })
+                    .collect::<BTreeSet<_>>()
+                    .len()
+                    == 1)
+    }
+
+    pub(crate) fn workflow_name_error(&self, name: &str) -> Option<&'static str> {
+        if !name.starts_with(|c: char| c.is_ascii_lowercase())
+            || name.len() > 48
+            || !name
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+        {
+            Some("Use up to 48 lowercase letters, digits or hyphens. Start with a letter.")
+        } else if self.workflows.iter().any(|wf| wf.name == name)
+            || self.workflow_editors.contains_key(name)
+        {
+            Some("This name is already in the catalog or open in Studio.")
+        } else {
+            None
+        }
+    }
+
+    /// Only Save publishes the draft. An absent revision makes a concurrent creation a conflict.
+    pub(crate) fn create_workflow_draft(&mut self, name: &str) -> bool {
+        if !self.can_create_workflow() || self.workflow_name_error(name).is_some() {
+            return false;
+        }
+        let source = yunta_domain::workflow::workflow_skeleton(name, "one-node");
+        self.workflow_editors.insert(
+            name.to_owned(),
+            WorkflowEditorState::open(name.to_owned(), WorkflowPlace::Project, source, None),
+        );
+        self.open_workflow_tab(name.to_owned());
+        true
+    }
+
+    /// Include unsaved editors for navigation only. A draft cannot be launched.
+    pub(crate) fn workflow_catalog(&self) -> Vec<WorkflowSummaryView> {
+        let mut items = self.workflows.clone();
+        for (name, ed) in &self.workflow_editors {
+            if !ed.saved_source.is_empty() || self.workflows.iter().any(|wf| &wf.name == name) {
+                continue;
+            }
+            let parsed = yunta_domain::workflow::parse_workflow(&ed.draft_source).ok();
+            items.push(WorkflowSummaryView {
+                name: name.clone(),
+                place: ed.place.clone(),
+                description: "Unsaved draft in Studio".into(),
+                node_count: parsed.map_or(0, |wf| wf.nodes.len()),
+            });
+        }
+        items.sort_by_key(|item| {
+            self.recent_workflows
+                .iter()
+                .position(|name| name == &item.name)
+                .unwrap_or(usize::MAX)
+        });
+        items
     }
 
     /// Opens a workflow YAML + GPU DAG canvas tab inside the active session.
     pub fn open_workflow_tab(&mut self, name: String) {
+        self.recent_workflows.retain(|n| n != &name);
+        self.recent_workflows.insert(0, name.clone());
+        self.recent_workflows.truncate(8);
         let session = self.active_session_mut();
         session.open_or_focus_tab(EditorTab::workflow(name));
     }
 
-    /// Opens an on-demand factory control-plane view tab (`Work`, `Health`, `Knowledge`,
-    /// `Settings`, `Packs`, `Providers`) inside the active session.
+    /// Opens a control-plane tab inside the active session.
     pub fn open_factory_tab(&mut self, section: FactorySection) {
+        if section == FactorySection::Inbox {
+            self.open_inbox();
+            return;
+        }
         let session = self.active_session_mut();
         session.open_or_focus_tab(EditorTab::factory_view(section));
     }
@@ -2522,8 +3099,13 @@ impl DesktopStore {
         decision_id: &DecisionId,
         option: &OptionId,
     ) -> Result<(), String> {
-        if self.is_read_only() {
-            return Err("Read-only role: signing decisions is disabled.".to_string());
+        if !self.online() {
+            return Err("Reconnect and review the current decision before confirming.".to_string());
+        }
+        if !self.can_answer_decision(decision_id) {
+            return Err(
+                "Your role can inspect this decision. An approver can answer it.".to_string(),
+            );
         }
         if self.stale_decisions.contains(decision_id) {
             return Err(
@@ -2642,6 +3224,41 @@ impl DesktopStore {
         self.invalidate_review_arm();
     }
 
+    /// An old draft stays bound to its visit even if a replacement agent starts.
+    #[must_use]
+    pub fn live_agent<'a>(
+        &self,
+        run: &'a RunView,
+    ) -> Option<&'a yunta_protocol::views::SessionView> {
+        let mut live = run
+            .sessions
+            .iter()
+            .filter(|a| a.active && !a.parked && run.status == RunStatus::Running);
+        let state = self.sessions.get(run.id.as_str());
+        if let Some((id, visit)) = state.and_then(|s| s.live_target.as_ref()) {
+            return live.find(|a| &a.id == id && a.visit == *visit);
+        }
+        let first = live.next()?;
+        live.next().is_none().then_some(first)
+    }
+
+    /// Selecting a different visit never transfers a draft to another agent.
+    pub fn select_agent(&mut self, id: &RunId, target: (yunta_domain::id::SessionId, u32)) {
+        let Some(state) = self.sessions.get_mut(id.as_str()) else {
+            return;
+        };
+        if !state.steer_draft.is_empty() && state.live_target.as_ref() != Some(&target) {
+            self.status_notice = Some(StatusNotice {
+                message: "Copy or clear your draft before changing agents.".into(),
+                is_error: true,
+            });
+            return;
+        }
+        state.live_target = Some(target);
+        self.right_dock_open = true;
+        self.focused_pane = FocusedPane::Agent;
+    }
+
     /// Updates the unsent steer composer draft for a specific `run_id`.
     pub fn set_steer_draft_for_run(&mut self, run_id: &RunId, text: String) {
         let run_key = run_id.as_str().to_string();
@@ -2653,28 +3270,55 @@ impl DesktopStore {
 
     /// Updates the unsent steer composer draft for the active session.
     pub fn set_steer_draft(&mut self, text: String) {
-        self.active_session_mut().steer_draft = text;
+        let target = self
+            .active_run()
+            .and_then(|run| self.live_agent(run))
+            .map(|a| (a.id.clone(), a.visit));
+        let state = self.active_session_mut();
+        if state.steer_draft.is_empty() && !text.is_empty() && target.is_some() {
+            state.live_target = target;
+        }
+        state.steer_draft = text;
     }
 
-    /// Rolls back an optimistic steer voice entry when `session.steer` fails and restores
-    /// the unsent draft text if the run still exists and the operator has not typed a replacement.
-    pub fn rollback_optimistic_steer(&mut self, run_id: &RunId, seq: u64, message: &str) {
-        if let Some(stream) = self.voice_streams.get_mut(run_id) {
-            if let Some(pos) = stream.iter().rposition(|entry| {
-                entry.seq == seq
-                    && matches!(entry.kind, VoiceEntryKind::OperatorSteer)
-                    && entry.text == message
-            }) {
-                stream.remove(pos);
-            }
-        }
+    /// Returns a rejected message to its own empty composer. When the operator has
+    /// moved on, the original turn remains readable without changing the new draft.
+    pub fn rollback_optimistic_steer(
+        &mut self,
+        run_id: &RunId,
+        target: &(yunta_domain::id::SessionId, u32),
+        seq: u64,
+        message: &str,
+    ) {
         if !self.runs.iter().any(|r| r.id == *run_id) {
             return;
         }
-        if let Some(sess) = self.sessions.get_mut(run_id.as_str()) {
-            if sess.steer_draft.trim().is_empty() {
-                sess.steer_draft = message.to_string();
-            }
+        let restore = self
+            .sessions
+            .get_mut(run_id.as_str())
+            .is_some_and(|session| {
+                if session.live_target.as_ref() != Some(target) || !session.steer_draft.is_empty() {
+                    return false;
+                }
+                session.steer_draft = message.to_string();
+                true
+            });
+        let Some(stream) = self.voice_streams.get_mut(run_id) else {
+            return;
+        };
+        let Some(pos) = stream.iter().rposition(|entry| {
+            entry.seq == seq
+                && entry.source.as_ref() == Some(&target.0)
+                && matches!(entry.kind, VoiceEntryKind::OperatorSteer)
+                && entry.text == message
+        }) else {
+            return;
+        };
+        if restore {
+            stream.remove(pos);
+        } else if let Some(entry) = stream.get_mut(pos) {
+            entry.kind = VoiceEntryKind::SystemNotice;
+            entry.text = format!("Send failed · {} · visit {}\n{message}", target.0, target.1);
         }
     }
 
@@ -2731,9 +3375,13 @@ impl DesktopStore {
         *seq = seq.saturating_add(1);
     }
 
-    fn mark_decision_stale(&mut self, decision_id: DecisionId) {
+    pub(crate) fn mark_decision_stale(&mut self, decision_id: DecisionId) {
         self.owe_decision_read(&decision_id);
-        self.stale_decisions.insert(decision_id);
+        if self.stale_decisions.insert(decision_id.clone()) {
+            for session in self.sessions.values_mut() {
+                session.opened_places.remove(&decision_id);
+            }
+        }
     }
 
     /// Applies a full `run.list` snapshot while preserving surviving sessions' continuity state,
@@ -3065,12 +3713,13 @@ impl DesktopStore {
         for id in stale_ids {
             self.mark_decision_stale(id);
         }
-        if decisions_changed
-            && self
-                .armed_confirmation
-                .as_ref()
-                .is_some_and(|arm| arm.run_id == run.id)
-        {
+        if self.armed_confirmation.as_ref().is_some_and(|arm| {
+            arm.run_id == run.id
+                && (decisions_changed
+                    || arm
+                        .expected_run_revision
+                        .is_some_and(|rev| rev != run.revision))
+        }) {
             self.invalidate_review_arm();
         }
 
@@ -3168,6 +3817,7 @@ impl DesktopStore {
     /// can close those native windows cleanly.
     pub fn apply_run_deleted(&mut self, run_id: &RunId) -> Vec<AnyWindowHandle> {
         let id_str = run_id.as_str().to_string();
+        self.inbox.forget_run(run_id);
         self.run_mutation_seq = self.run_mutation_seq.saturating_add(1);
         self.created_run_seqs.remove(run_id);
         self.deleted_run_seqs
@@ -3254,10 +3904,26 @@ impl DesktopStore {
         closed_handles
     }
 
+    fn retain_decision_access(&self, run: &RunId, summaries: &mut [DecisionSummaryView]) {
+        let Some(previous) = self.open_decisions.get(run) else {
+            return;
+        };
+        for current in summaries
+            .iter_mut()
+            .filter(|d| d.open && d.can_resolve.is_none())
+        {
+            current.can_resolve = previous
+                .iter()
+                .find(|d| d.id == current.id)
+                .and_then(|known| known.can_resolve);
+        }
+    }
+
     /// Applies one decoded server-pushed [`SubscriptionEvent`].
     pub fn apply_subscription_event(&mut self, event: SubscriptionEvent) {
         match event {
-            SubscriptionEvent::RunChanged { change, .. } => {
+            SubscriptionEvent::RunChanged { mut change, .. } => {
+                self.retain_decision_access(&change.run_id, &mut change.snapshot.decisions);
                 self.apply_run_update(change.snapshot);
             }
             SubscriptionEvent::RunVoice {
@@ -3268,9 +3934,10 @@ impl DesktopStore {
             SubscriptionEvent::DecisionsChanged {
                 run_id,
                 revision,
-                decisions,
+                mut decisions,
                 ..
             } => {
+                self.retain_decision_access(&run_id, &mut decisions);
                 if self
                     .runs
                     .iter()
@@ -3334,6 +4001,22 @@ impl DesktopStore {
     pub fn append_voice_entry(&mut self, run_id: RunId, entry: VoiceEntry) {
         let stream = self.voice_streams.entry(run_id).or_default();
         if let Some(cursor) = &entry.cursor {
+            if let Some(current) = stream
+                .iter_mut()
+                .rev()
+                .find(|row| row.cursor.as_ref().is_some_and(|c| c.same_call(cursor)))
+            {
+                if current
+                    .cursor
+                    .as_ref()
+                    .is_some_and(|c| c.sequence() < cursor.sequence())
+                {
+                    current.kind = entry.kind;
+                    current.text = entry.text;
+                    current.cursor = entry.cursor;
+                }
+                return;
+            }
             if stream.iter().rev().any(|row| {
                 row.cursor
                     .as_ref()
@@ -3384,6 +4067,9 @@ impl DesktopStore {
         self.invalidate_review_arm();
         self.armed_migration_confirmation = None;
         self.active_daemon = daemon.clone();
+        self.inbox = Default::default();
+        self.resume_review = None;
+        self.receipt_details = None;
         self.latency_ms = None;
         self.daemon_status = None;
         self.connected_role = None;
@@ -3406,12 +4092,12 @@ impl DesktopStore {
         self.palette_query.clear();
         self.palette_selected_index = 0;
         self.daemon_popover_open = false;
-        self.pending_popover_open = false;
         self.context_menu_run = None;
         self.runs.clear();
         self.workflows.clear();
         self.projects.clear();
         self.workspace_picker = WorkspacePicker::default();
+        self.start_correction = None;
         self.workspace_admin = WorkspaceAdminState::default();
         self.work_inbox = WorkInboxState::default();
         self.open_decisions.clear();
@@ -3420,7 +4106,10 @@ impl DesktopStore {
         self.file_trees.clear();
         self.cached_file_contents.clear();
         self.workflow_editors.clear();
+        self.recent_workflows.clear();
         self.config_editors.clear();
+        self.config_project = None;
+        self.project_drafts.clear();
         self.config_scope_seq.clear();
         self.stale_decisions.clear();
         self.decision_invalidation_seq.clear();
@@ -3443,6 +4132,7 @@ impl DesktopStore {
         self.providers.clear();
         self.provider_models.clear();
         self.provider_probes.clear();
+        self.start_probe = None;
         self.work_status_filter = None;
         self.needs_project_picker = false;
         self.focused_pane = FocusedPane::Center;
@@ -3461,13 +4151,27 @@ impl DesktopStore {
                 ConnectionState::Disconnected("No remote server configured".to_string());
             self.operational_state = OperationalState::Normal;
         } else {
+            self.open_inbox();
             self.connection_state = ConnectionState::Connecting;
             self.operational_state = OperationalState::Loading;
         }
         closed_handles
     }
 
-    /// Clears project-specific inputs and readiness when the destination changes.
+    pub(crate) fn reset_start_readiness(&mut self) {
+        self.sync_config_project();
+        self.start_probe = None;
+        self.start_preflight = None;
+        self.start_run_asked = None;
+        self.start_run_error = None;
+        self.start_run_preflight_loading = false;
+        self.start_run_optional_inputs_expanded = false;
+        self.init_preview = None;
+        self.init_preview_loading = false;
+        self.init_show_yaml = false;
+    }
+
+    /// Switches drafts and discards readiness for the previous destination.
     pub fn select_workspace(&mut self, id: Option<String>, project: Option<String>) -> bool {
         if self.start_in_flight() || self.init_submitting || self.workspace_picker.saving {
             return false;
@@ -3490,17 +4194,9 @@ impl DesktopStore {
         self.workspace_picker.project = project;
         self.workspace_picker.error = None;
         self.workspace_picker.draft = None;
-        self.start_preflight = None;
-        self.start_run_asked = None;
-        self.start_run_error = None;
-        self.start_run_preflight_loading = false;
-        self.start_draft_mut().inputs.clear();
-        self.start_run_optional_inputs_expanded = false;
-        self.init_preview = None;
-        self.init_preview_loading = false;
-        self.init_show_yaml = false;
+        self.start_correction = None;
+        self.reset_start_readiness();
         if !self.active_daemon.is_preview {
-            self.start_draft_mut().workflow.clear();
             self.workspace_picker.workflows.clear();
         }
         true
@@ -3545,7 +4241,7 @@ impl DesktopStore {
         if !catalog.can_manage {
             self.workspace_picker.draft = None;
         }
-        if !self.workspace_picker.allows_run() {
+        if !self.start_target_allows_run() {
             self.start_preflight = None;
             self.start_run_asked = None;
             self.init_preview = None;
@@ -3855,7 +4551,7 @@ impl DesktopStore {
             (
                 unopened,
                 dec.notes.len(),
-                entry_desc,
+                crate::inbox::consequence(dec, option.as_str()).unwrap_or(entry_desc),
                 to_node,
                 next_round,
                 max_rounds,
@@ -3893,9 +4589,16 @@ impl DesktopStore {
             .find(|r| r.id == run_id)
             .map(|r| r.revision);
         let consequence = label.clone().unwrap_or(consequence);
-        let adjustment_text = grant
-            .as_ref()
-            .map(|proposal| proposal.amount.clone())
+        let adjustment_text = self
+            .sessions
+            .get(run_id.as_str())
+            .and_then(|session| {
+                session
+                    .adjustments
+                    .get(&(decision_id.clone(), option.clone()))
+            })
+            .cloned()
+            .or_else(|| grant.as_ref().map(|proposal| proposal.amount.clone()))
             .unwrap_or_default();
         self.armed_migration_confirmation = None;
         self.armed_confirmation = Some(ArmedConfirmation {
@@ -4033,6 +4736,13 @@ impl DesktopStore {
     /// Updates optional adjustment instructions attached to an armed confirmation.
     pub fn set_confirmation_adjustment_text(&mut self, text: String) {
         if let Some(ref mut arm) = self.armed_confirmation {
+            // Keep a refused grant on the open form. A fresh grant starts at its own proposal.
+            if let (None, Some(session)) = (&arm.grant, self.sessions.get_mut(arm.run_id.as_str()))
+            {
+                session
+                    .adjustments
+                    .insert((arm.decision_id.clone(), arm.option.clone()), text.clone());
+            }
             arm.adjustment_text = text;
         }
     }
@@ -4204,7 +4914,7 @@ impl DesktopStore {
         let Some(ref arm) = self.armed_confirmation else {
             return Err(ConfirmationBlockReason::NotArmed);
         };
-        if self.is_read_only() {
+        if !self.online() || !self.can_answer_decision(&arm.decision_id) {
             return Err(ConfirmationBlockReason::ReadOnlyAccess);
         }
         if arm.submitting || self.migration_applying {
@@ -4376,7 +5086,7 @@ impl DesktopStore {
                 subtitle: format!("r/{short} - {}", run.workflow),
                 accessory: state_text.to_string(),
                 match_indices: Vec::new(),
-                preview_title: format!("Session r/{short}"),
+                preview_title: format!("Run r/{short}"),
                 preview_lines,
                 target: PaletteTarget::SwitchSession(run.id.as_str().to_string()),
             });
@@ -4412,7 +5122,11 @@ impl DesktopStore {
         }
 
         for section in FactorySection::ALL {
+            if section == FactorySection::StartRun && !self.can_open_start_form() {
+                continue;
+            }
             let shortcut = match section {
+                FactorySection::Inbox => format!("{PRIMARY_MOD_LABEL}+I"),
                 FactorySection::Settings => format!("{PRIMARY_MOD_LABEL}+,"),
                 FactorySection::StartRun => format!("{PRIMARY_MOD_LABEL}+N"),
                 FactorySection::Migrations if self.maintenance_reason.is_some() => {
@@ -4487,7 +5201,7 @@ impl DesktopStore {
             }
         }
 
-        for wf in &self.workflows {
+        for wf in self.workflow_catalog() {
             candidates.push(PaletteItem {
                 id: format!("workflow:{}", wf.name),
                 group: PaletteGroup::Workflows,
@@ -4701,7 +5415,7 @@ fn populate_default_session_tabs(session: &mut SessionContinuity, run: &RunView)
         session.open_or_focus_tab(EditorTab::plan_review(
             run.id.clone(),
             open_dec.id.clone(),
-            format!("Plan - {}", open_dec.node),
+            format!("Review · {}", open_dec.node),
         ));
     }
     session.open_or_focus_tab(EditorTab::session(run));
@@ -4812,6 +5526,71 @@ pub fn format_migration_risk(risk: MigrationRisk) -> &'static str {
 mod tests {
     use super::*;
 
+    /// Reached by: `crates/render/src/voice.rs`, `crates/protocol/src/views.rs`
+    #[test]
+    fn simultaneous_tool_results_keep_the_open_row_and_do_not_consume_intervening_frames() {
+        let mut store = preview_store();
+        let run_id = RunId::example();
+        let frame = |seq, id, kind: &str| {
+            VoiceEntry::from_protocol(VoiceMessage {
+                run_id: run_id.clone(),
+                session_id: yunta_domain::id::SessionId::example(),
+                seq,
+                turn: Some(1),
+                kind: kind.into(),
+                text: "check".into(),
+                tool_call: Some(Box::new(yunta_protocol::views::ToolCallView {
+                    id,
+                    name: "Bash".into(),
+                    command: Some(format!("test {id}")),
+                    result: Some(format!("output {id}")),
+                    duration_ms: Some(860),
+                    ..Default::default()
+                })),
+            })
+        };
+        store.append_voice_entry(run_id.clone(), frame(1, 1, "tool_started"));
+        store.toggle_voice_tool_expanded(&run_id, 0);
+        for (seq, id, kind) in [
+            (2, 2, "tool_started"),
+            (4, 1, "tool_finished"),
+            (3, 2, "tool_error"),
+            (1, 1, "tool_started"),
+        ] {
+            store.append_voice_entry(run_id.clone(), frame(seq, id, kind));
+        }
+        let entries = store
+            .voice_streams
+            .get(&run_id)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        assert!(matches!(entries,[first,second] if first.expanded
+            && matches!(&first.kind,VoiceEntryKind::ToolCall{status,duration,output,..} if status=="finished" && duration.as_deref()==Some("860 ms") && output.contains("output 1"))
+            && matches!(&second.kind,VoiceEntryKind::ToolCall{status,output,..} if status=="failed" && output.contains("output 2"))));
+    }
+
+    #[test]
+    fn tool_activity_preserves_phase_and_never_assumes_success() {
+        for (kind, text, expected) in [
+            ("tool", "build (error): broken", "failed"),
+            ("tool", "build (started)", "running"),
+            ("tool", "build", "unknown"),
+            ("tool_error", "build (finished)", "failed"),
+            ("tool_finished", "build", "finished"),
+        ] {
+            let row = VoiceEntry::from_protocol(VoiceMessage {
+                run_id: RunId::example(),
+                session_id: yunta_domain::id::SessionId::example(),
+                seq: 1,
+                tool_call: None,
+                turn: Some(1),
+                kind: kind.into(),
+                text: text.into(),
+            });
+            assert!(matches!(row.kind,VoiceEntryKind::ToolCall{status,..} if status==expected));
+        }
+    }
+
     fn preview_store() -> DesktopStore {
         let opt = DaemonOption {
             id: "preview".to_string(),
@@ -4825,6 +5604,27 @@ mod tests {
             PersistedWorkspaceGeometry::default(),
             None,
         )
+    }
+
+    #[test]
+    fn failed_steer_stays_with_the_original_visit_after_an_agent_switch() {
+        let mut store = preview_store();
+        let run = store.runs[0].id.clone();
+        store.switch_session(run.as_str());
+        let sender = (yunta_domain::id::SessionId::example(), 1);
+        let other = (sender.0.clone(), 2);
+        store.select_agent(&run, sender.clone());
+        let mut sent = VoiceEntry::steer(1, "Check the cap");
+        sent.source = Some(sender.0.clone());
+        store.append_voice_entry(run.clone(), sent);
+        store.select_agent(&run, other.clone());
+        store.rollback_optimistic_steer(&run, &sender, 1, "Check the cap");
+        let active = store.active_session().unwrap();
+        assert_eq!(active.live_target, Some(other));
+        assert!(active.steer_draft.is_empty());
+        let notice = store.voice_streams[&run].last().expect("rejected message");
+        assert!(matches!(notice.kind, VoiceEntryKind::SystemNotice));
+        assert!(notice.text.contains("Check the cap"));
     }
 
     #[test]

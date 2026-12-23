@@ -1575,11 +1575,13 @@ impl Dispatcher {
             .unwrap_or_default();
         let mut pr_url = run_view.pull_request.as_ref().map(|pr| pr.url.clone());
         let mut pr_number = run_view.pull_request.as_ref().map(|pr| pr.number);
-        let mut verified = if !run_view.delivery.is_empty() {
-            Some(run_view.delivery.iter().any(|d| d.passed))
-        } else {
-            None
-        };
+        let verified = run_view.current_delivery().and_then(|check| {
+            if !check.passed || check.failed_checks > 0 {
+                Some(false)
+            } else {
+                (check.passed_checks > 0).then_some(true)
+            }
+        });
         let mut milestones = Vec::new();
         for ev in &events {
             let at_ms = Some(ev.at.as_millis());
@@ -1619,29 +1621,51 @@ impl Dispatcher {
                         catalog_revision: None,
                     });
                 }
-                EventBody::DeliveryJudged { results, .. } => {
-                    let passed = results.iter().all(|r| {
+                EventBody::RunCorrectionLinked { original }
+                    if run_view.corrects.as_ref() == Some(original)
+                        && self.run_belongs_to_project(original, &link.project) =>
+                {
+                    milestones.push(WorkHistoryEntry {
+                        revision: record_revision,
+                        status: WorkStatus::Running,
+                        kind: "run_correction_linked".to_string(),
+                        at_ms,
+                        actor: Some(ev.actor.id.clone()),
+                        summary: Some(format!("Corrects stopped run {}.", original.short_id())),
+                        project: Some(link.project.clone()),
+                        workflow: Some(link.workflow.clone()),
+                        operation: None,
+                        stage_id: link.stage_id.clone(),
+                        run_id: Some(original.clone()),
+                        initiative_id: None,
+                        catalog_revision: None,
+                    });
+                }
+                EventBody::DeliveryJudged {
+                    commit, results, ..
+                } => {
+                    let summary = if results.iter().any(|r| {
                         matches!(
                             r.verdict,
-                            CriterionVerdict::Green | CriterionVerdict::Skipped { .. }
+                            CriterionVerdict::Red { .. } | CriterionVerdict::NoResult { .. }
                         )
-                    });
-                    if passed {
-                        verified = Some(true);
-                    } else if verified.is_none() {
-                        verified = Some(false);
-                    }
+                    }) {
+                        format!("Delivery verification failed for {commit}.")
+                    } else if results
+                        .iter()
+                        .any(|r| matches!(r.verdict, CriterionVerdict::Green))
+                    {
+                        format!("Delivery verification passed for {commit}.")
+                    } else {
+                        format!("No checks ran for {commit}.")
+                    };
                     milestones.push(WorkHistoryEntry {
                         revision: record_revision,
                         status: WorkStatus::Running,
                         kind: "delivery_verified".to_string(),
                         at_ms,
                         actor: None,
-                        summary: Some(if passed {
-                            "Delivery verification passed.".to_string()
-                        } else {
-                            "Delivery verification failed.".to_string()
-                        }),
+                        summary: Some(summary),
                         project: Some(link.project.clone()),
                         workflow: Some(link.workflow.clone()),
                         operation: None,

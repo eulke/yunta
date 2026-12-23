@@ -628,8 +628,13 @@ async fn jira_bridge_http_server_validates_jwt_qsh_delivers_adf_and_transitions_
                     let store = Arc::clone(&transitions_srv);
                     async move {
                         let tid = body["transition"]["id"].as_str().unwrap_or("").to_string();
+                        let denied = tid == "21";
                         store.lock().await.push((key, tid));
-                        axum::http::StatusCode::NO_CONTENT
+                        if denied {
+                            axum::http::StatusCode::FORBIDDEN
+                        } else {
+                            axum::http::StatusCode::NO_CONTENT
+                        }
                     }
                 },
             ),
@@ -679,6 +684,7 @@ async fn jira_bridge_http_server_validates_jwt_qsh_delivers_adf_and_transitions_
         JiraBridgeConfig {
             listen: "127.0.0.1:0".parse().unwrap(),
             reader_name: "bridge-jira-wire".into(),
+            public_url: Some("https://review.example/?t=temporary".into()),
             site_id: "acme".into(),
             bot_account_id: "yunta-bot".into(),
             webhook_secret: secret.into(),
@@ -798,6 +804,15 @@ async fn jira_bridge_http_server_validates_jwt_qsh_delivers_adf_and_transitions_
         JIRA_BRIDGE_PROPERTY_KEY
     );
 
+    let review = posted_body["body"].to_string();
+    assert!(
+        review.contains("https://review.example/runs/")
+            && review.contains("/decisions/")
+            && !review.contains("temporary"),
+        "{review}"
+    );
+    assert_eq!(comments.lock().await.len(), 1);
+
     // 3. Echoed comment with `yunta.bridge` property is ignored as anti-loop.
     let loop_body = serde_json::to_vec(&serde_json::json!({
         "webhookEvent": "comment_created",
@@ -881,6 +896,19 @@ async fn jira_bridge_http_server_validates_jwt_qsh_delivers_adf_and_transitions_
             "timed out waiting for Jira done transition (41) after approval; transitions={recorded_transitions:?}, comments_len={recorded_comments}, runs={runs:?}, pub_evs={pub_evs:?}"
         );
     }
+
+    let receipts = comments
+        .lock()
+        .await
+        .iter()
+        .filter(|(issue, body)| {
+            issue == "PAY-77" && body["body"].to_string().contains("?tab=receipt")
+        })
+        .count();
+    assert_eq!(
+        receipts, 1,
+        "the next successful transition has one linked receipt"
+    );
 
     // 5. Internal Atlassian employee labeling an externally reported (`customer`) issue must remain gated_untrusted!
     let mixed_trust_jwt = sign_jira_jwt(

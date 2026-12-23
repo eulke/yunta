@@ -111,6 +111,9 @@ pub enum Effect {
     GetRun {
         run_id: RunId,
     },
+    VerifyRun {
+        run_id: RunId,
+    },
     GetRunReceipt {
         run_id: RunId,
     },
@@ -142,6 +145,7 @@ pub enum Effect {
     /// asking for the answer as soon as the run exists: the form holds still until it lands, and
     /// the run then goes on live.
     StartRun {
+        corrects: Option<RunId>,
         run: RunRequest,
     },
     StopRun {
@@ -198,10 +202,12 @@ pub enum Effect {
     },
     SteerSession {
         run_id: RunId,
+        session_id: yunta_domain::id::SessionId,
         text: String,
     },
     InterruptSession {
         run_id: RunId,
+        session_id: yunta_domain::id::SessionId,
     },
     GetDaemonStatus,
     GetProviderStatus,
@@ -225,6 +231,11 @@ pub enum Effect {
     GetConfig {
         scope: Option<String>,
         req_id: u64,
+    },
+    PreviewSettings {
+        scope: SettingsScope,
+        source: String,
+        generation: u64,
     },
     GetPolicyStatus,
     CheckConfig {
@@ -277,6 +288,7 @@ impl Effect {
             Self::GetWorkflow { .. } => Method::WorkflowGet,
             Self::GetWorkflowGraph { .. } => Method::WorkflowGraph,
             Self::GetRun { .. } => Method::RunGet,
+            Self::VerifyRun { .. } => Method::RunVerify,
             Self::GetRunReceipt { .. } => Method::RunReceipt,
             Self::GetRunEvents { .. } => Method::RunEvents,
             Self::RunPreflight { .. } => Method::RunPreflight,
@@ -309,6 +321,7 @@ impl Effect {
             Self::InitiativePause { .. } => Method::InitiativePause,
             Self::InitiativeResume { .. } => Method::InitiativeResume,
             Self::GetConfig { .. } => Method::ConfigGet,
+            Self::PreviewSettings { .. } => Method::ConfigEdit,
             Self::GetPolicyStatus => Method::PolicyStatus,
             Self::CheckConfig { .. } => Method::ConfigCheck,
             Self::SaveConfig { .. } => Method::ConfigSave,
@@ -330,6 +343,7 @@ impl Effect {
     pub fn target_run_id(&self) -> Option<&RunId> {
         match self {
             Self::GetRun { run_id }
+            | Self::VerifyRun { run_id }
             | Self::GetRunReceipt { run_id }
             | Self::GetRunEvents { run_id }
             | Self::StopRun { run_id }
@@ -342,7 +356,7 @@ impl Effect {
             | Self::AddNote { run_id, .. }
             | Self::ResolveDecision { run_id, .. }
             | Self::SteerSession { run_id, .. }
-            | Self::InterruptSession { run_id } => Some(run_id),
+            | Self::InterruptSession { run_id, .. } => Some(run_id),
             Self::GetWorkflowGraph { run_id, .. } => run_id.as_ref(),
             _ => None,
         }
@@ -369,14 +383,15 @@ impl Effect {
                 project: None,
             }),
             Self::GetRun { run_id }
+            | Self::VerifyRun { run_id }
             | Self::GetRunReceipt { run_id }
             | Self::GetRunEvents { run_id }
             | Self::StopRun { run_id }
             | Self::CloseRun { run_id }
             | Self::SyncRun { run_id } => json!({ "run_id": run_id.as_str() }),
-            Self::InterruptSession { run_id } => to_json(SessionMessageParams {
+            Self::InterruptSession { run_id, session_id } => to_json(SessionMessageParams {
                 run_id: run_id.clone(),
-                session_id: None,
+                session_id: Some(session_id.clone()),
                 message: None,
                 delegated_actor: None,
             }),
@@ -411,8 +426,9 @@ impl Effect {
                 loads: None,
                 turn: false,
             }),
-            Self::StartRun { run } => to_json(RunStartParams {
+            Self::StartRun { run, corrects } => to_json(RunStartParams {
                 run: run.clone(),
+                corrects: corrects.clone(),
                 return_after_commit: true,
             }),
             Self::ResumeRun { run_id, runner } => to_json(RunResumeParams {
@@ -497,9 +513,13 @@ impl Effect {
                     expected_revision: *expected_revision,
                 },
             }),
-            Self::SteerSession { run_id, text } => to_json(SessionMessageParams {
+            Self::SteerSession {
+                run_id,
+                session_id,
+                text,
+            } => to_json(SessionMessageParams {
                 run_id: run_id.clone(),
-                session_id: None,
+                session_id: Some(session_id.clone()),
                 message: Some(text.clone()),
                 delegated_actor: None,
             }),
@@ -544,6 +564,9 @@ impl Effect {
                 to_json(InitiativeIdParams { id: id.clone() })
             }
             Self::GetConfig { scope, .. } => json!({ "scope": scope }),
+            Self::PreviewSettings { scope, source, .. } => {
+                json!({"scope":scope.as_str(),"source":source,"edits":[]})
+            }
             Self::CheckConfig { scope, source, .. } => to_json(ConfigCheckParams {
                 path: None,
                 source: Some(source.clone()),
@@ -612,6 +635,7 @@ impl Effect {
                 })
             }
             Self::GetRun { .. } => decode_or_err::<RunView>(val, News::RunLoaded),
+            Self::VerifyRun { .. } => decode_or_err(val, News::RunVerified),
             Self::GetRunReceipt { run_id } => {
                 let rid = run_id.clone();
                 decode_or_err::<Receipt>(val, |receipt| News::RunReceiptLoaded {
@@ -718,7 +742,7 @@ impl Effect {
                 })
             }
             Self::SteerSession { run_id, .. } => News::SessionSteered(run_id.clone()),
-            Self::InterruptSession { run_id } => News::SessionInterrupted(run_id.clone()),
+            Self::InterruptSession { run_id, .. } => News::SessionInterrupted(run_id.clone()),
             Self::GetDaemonStatus => decode_or_err::<DaemonStatusView>(val, News::DaemonStatus),
             Self::GetProviderStatus => {
                 decode_or_err::<Vec<ProviderStatusView>>(val, News::ProvidersLoaded)
@@ -736,33 +760,35 @@ impl Effect {
                 decode_or_err::<InitiativeView>(val, News::InitiativeUpdated)
             }
             Self::GetConfig { scope, req_id } => {
-                let req_id = *req_id;
-                if let Ok(src) = serde_json::from_value::<ConfigSourceView>(val.clone()) {
-                    let parsed_scope = match src.scope.as_str() {
-                        "project" => Some(SettingsScope::Project),
-                        "organization" | "org" => Some(SettingsScope::Organization),
-                        _ => Some(SettingsScope::Person),
-                    };
-                    News::ConfigLoaded {
-                        scope: parsed_scope,
-                        source: src.source,
-                        revision: src.revision,
-                        req_id,
+                match serde_json::from_value::<ConfigSourceView>(val) {
+                    Ok(src)
+                        if scope.as_deref() == Some(&src.scope)
+                            && matches!(src.scope.as_str(), "project" | "person") =>
+                    {
+                        News::ConfigLoaded {
+                            scope: Some(if src.scope == "project" {
+                                SettingsScope::Project
+                            } else {
+                                SettingsScope::Person
+                            }),
+                            source: src.source,
+                            revision: src.revision,
+                            req_id: *req_id,
+                        }
                     }
-                } else {
-                    let fallback_scope = scope.as_deref().map(|s| match s {
-                        "project" => SettingsScope::Project,
-                        "organization" | "org" => SettingsScope::Organization,
-                        _ => SettingsScope::Person,
-                    });
-                    News::ConfigLoaded {
-                        scope: fallback_scope,
-                        source: serde_json::to_string_pretty(&val).unwrap_or_default(),
-                        revision: None,
-                        req_id,
-                    }
+                    _ => News::Error(ProtocolError::internal(
+                        "Cannot identify this settings layer. Reload before editing.",
+                    )),
                 }
             }
+            Self::PreviewSettings {
+                scope, generation, ..
+            } => News::SettingsPreviewed {
+                scope: *scope,
+                generation: *generation,
+                result: serde_json::from_value(val)
+                    .map_err(|_| ProtocolError::internal("Cannot read effective settings.")),
+            },
             Self::GetPolicyStatus => {
                 decode_or_err::<PolicyStatusView>(val, |p| News::PolicyStatusLoaded(Box::new(p)))
             }
@@ -898,6 +924,11 @@ fn decode_or_map<T: serde::de::DeserializeOwned>(
 /// Typed daemon responses and live push notifications delivered into [`crate::state::TuiApp`].
 #[derive(Debug, Clone)]
 pub enum News {
+    PracticeCompleted {
+        root: std::path::PathBuf,
+        result: Result<RunView, ProtocolError>,
+        next_root: Option<std::path::PathBuf>,
+    },
     ConnectedRole(Option<Role>),
     PreflightLoaded {
         request_id: u64,
@@ -942,6 +973,7 @@ pub enum News {
     RunGranted(RunGrantResult),
     RunDeleted(RunId),
     PruneCompleted(RunPruneResult),
+    RunVerified(yunta_protocol::views::VerifyReport),
     RunReceiptLoaded {
         run_id: RunId,
         receipt: Receipt,
@@ -1009,6 +1041,11 @@ pub enum News {
         source: String,
         revision: Option<String>,
         req_id: u64,
+    },
+    SettingsPreviewed {
+        scope: SettingsScope,
+        generation: u64,
+        result: Result<yunta_domain::settings::ConfigForm, ProtocolError>,
     },
     PolicyStatusLoaded(Box<PolicyStatusView>),
     ConfigChecked {
@@ -1222,6 +1259,22 @@ impl TextEditBuffer {
         self.cursor = pos + clean.len();
     }
 
+    /// Keep literal command whitespace. Reject unsafe controls as a unit so
+    /// removing them cannot join tokens or change what the shell executes.
+    pub(crate) fn insert_command(&mut self, raw: &str) -> bool {
+        let text = raw.replace("\r\n", "\n").replace('\r', "\n");
+        if text
+            .split(['\t', '\n'])
+            .any(|s| crate::geometry::sanitize_terminal_text(s) != s)
+        {
+            return false;
+        }
+        let pos = self.cursor.min(self.text.len());
+        self.text.insert_str(pos, &text);
+        self.cursor = pos + text.len();
+        true
+    }
+
     /// Deletes one extended UAX #29 grapheme cluster before the cursor.
     pub fn backspace(&mut self) {
         if self.cursor == 0 || self.text.is_empty() {
@@ -1273,6 +1326,16 @@ thread_local! {
 /// preserving original order when `query` is empty and breaking ties by index.
 #[must_use]
 pub fn fuzzy_rank<T>(query: &str, items: &[T], text_of: impl Fn(&T) -> String) -> Vec<usize> {
+    fuzzy_rank_fields(query, items, |item| [text_of(item)])
+}
+
+/// Each word matches within one field. A query can combine a workspace and a step,
+/// but a workflow name cannot pick up stray letters from a repository digest.
+pub(crate) fn fuzzy_rank_fields<'a, T, S: AsRef<str>, const N: usize>(
+    query: &str,
+    items: &'a [T],
+    fields_of: impl Fn(&'a T) -> [S; N],
+) -> Vec<usize> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
         return (0..items.len()).collect();
@@ -1283,10 +1346,21 @@ pub fn fuzzy_rank<T>(query: &str, items: &[T], text_of: impl Fn(&T) -> String) -
         let mut matcher = cell.borrow_mut();
         let mut buf = Vec::new();
         for (idx, item) in items.iter().enumerate() {
-            buf.clear();
-            let hay = text_of(item);
-            let utf32 = Utf32Str::new(&hay, &mut buf);
-            if let Some(score) = pattern.score(utf32, &mut matcher) {
+            let fields = fields_of(item);
+            let score = pattern.atoms.iter().try_fold(0_u32, |sum, atom| {
+                let mut best = None;
+                for field in &fields {
+                    buf.clear();
+                    let text = Utf32Str::new(field.as_ref(), &mut buf);
+                    let score = atom.score(text, &mut matcher);
+                    if atom.negative && score.is_none() {
+                        return None;
+                    }
+                    best = best.max(score);
+                }
+                best.map(|value| sum + u32::from(value))
+            });
+            if let Some(score) = score {
                 scored.push((score, idx));
             }
         }
@@ -1333,6 +1407,9 @@ mod tests {
             Effect::GetRun {
                 run_id: run_id.clone(),
             },
+            Effect::VerifyRun {
+                run_id: RunId::example(),
+            },
             Effect::GetRunReceipt {
                 run_id: run_id.clone(),
             },
@@ -1359,6 +1436,7 @@ mod tests {
                 provider: "codex".into(),
             },
             Effect::StartRun {
+                corrects: None,
                 run: RunRequest {
                     workflow: "w".into(),
                     ..RunRequest::default()
@@ -1413,8 +1491,12 @@ mod tests {
             Effect::SteerSession {
                 run_id: run_id.clone(),
                 text: "steer".into(),
+                session_id: yunta_domain::id::SessionId::example(),
             },
-            Effect::InterruptSession { run_id },
+            Effect::InterruptSession {
+                run_id,
+                session_id: yunta_domain::id::SessionId::example(),
+            },
             Effect::GetDaemonStatus,
             Effect::GetProviderStatus,
             Effect::GetMergeQueueStatus,
@@ -1433,6 +1515,11 @@ mod tests {
             Effect::GetConfig {
                 scope: None,
                 req_id: 0,
+            },
+            Effect::PreviewSettings {
+                scope: SettingsScope::Person,
+                source: "version: 1\n".into(),
+                generation: 1,
             },
             Effect::GetPolicyStatus,
             Effect::CheckConfig {
@@ -1509,9 +1596,14 @@ mod tests {
             .expect("RunPreflight params must parse as RunPreflightParams");
         assert_eq!(parsed.mode, PreflightMode::Readiness);
         assert_eq!(parsed.run, run);
-        let started: RunStartParams =
-            serde_json::from_value(Effect::StartRun { run: run.clone() }.to_rpc_params())
-                .expect("StartRun params must parse as RunStartParams");
+        let started: RunStartParams = serde_json::from_value(
+            Effect::StartRun {
+                run: run.clone(),
+                corrects: None,
+            }
+            .to_rpc_params(),
+        )
+        .expect("StartRun params must parse as RunStartParams");
         assert_eq!(started.run, run);
         assert!(
             started.return_after_commit,

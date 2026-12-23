@@ -1190,7 +1190,7 @@ impl Dispatcher {
     /// `run:<id>/voice` subscribers, and forwards it across PostgreSQL pods via `NOTIFY`.
     pub fn publish_voice(&self, mut msg: VoiceMessage) {
         let redactor = self.redactor();
-        msg.text = redactor.redact(&msg.text);
+        redact_voice(&mut msg, &redactor);
         if let Some(pg) = self.engine.store_arc().as_postgres() {
             if let Some(payload) = serialize_bounded_voice_notify(&self.instance_id, msg.clone()) {
                 // best-effort: fan out ephemeral voice frames across stateless API pods.
@@ -2632,7 +2632,13 @@ impl Dispatcher {
                 )?;
                 catalog.check_launch(auth, &project_id, &mut p.run)?;
                 p.run.project = Some(project_id.clone());
-                let reserved = self.reserve_workspace_run(&catalog, &actor.id, &mut p.run)?;
+                if let Some(original) = &p.corrects {
+                    // A mismatched source must reveal neither its project nor its existence.
+                    if !self.run_belongs_to_project(original, &project_id) {
+                        return Err(ProtocolError::not_found("run", original.as_str()));
+                    }
+                }
+                let reserved = self.reserve_workspace_run(&catalog, &actor.id, &mut p)?;
                 let launch_report = async {
                     let report = self
                         .preflight_report(
@@ -2647,7 +2653,7 @@ impl Dispatcher {
                 };
                 let admission = target_engine
                     .admit_run_for_project_scoped(
-                        &p.run,
+                        &p,
                         Some(&project_id),
                         actor.clone(),
                         !auth.remote,
@@ -2688,7 +2694,9 @@ impl Dispatcher {
                 let p: RunIdParams = parse_params(params)?;
                 let eng =
                     self.engine_for_run_store_backed_authorized(auth, &p.run_id, "read run")?;
-                to_val(eng.get_run(&p.run_id)?)
+                let mut run = eng.get_run(&p.run_id)?;
+                self.show_decision_permissions(&catalog, auth, &mut run);
+                to_val(run)
             }
             "run.list" => {
                 let mut p: RunListParams = parse_params(params)?;
@@ -2722,6 +2730,9 @@ impl Dispatcher {
                 } else {
                     None
                 };
+                for run in &mut runs {
+                    self.show_decision_permissions(&catalog, auth, run);
+                }
                 to_val(Page {
                     items: runs,
                     next_cursor,
@@ -3016,7 +3027,8 @@ impl Dispatcher {
                     all_runs
                 };
                 let mut items = Vec::new();
-                for r in runs {
+                for mut r in runs {
+                    self.show_decision_permissions(&catalog, auth, &mut r);
                     for d in r.decisions {
                         if !p.open_only || d.open {
                             items.push(d);
@@ -3245,13 +3257,12 @@ impl Dispatcher {
                     eng.validate_steer_session(&p)?;
                     self.commit_delegated_approval_replay(replay.as_ref())?;
                 }
-                let lease = eng
-                    .store_arc()
-                    .get_worker_lease(p.run_id.as_str())
-                    .map_err(|e| {
-                        ProtocolError::new(ErrorCode::Internal, Some("store"), e.to_string())
-                    })?;
-                eng.steer_session(&p, false, effective_actor).await?;
+                let lease = eng.steer_session(&p, false, effective_actor).await?;
+                let detail = if lease.is_some() {
+                    "Yunta records the message and requests worker delivery. Agent receipt is unconfirmed."
+                } else {
+                    "Yunta queues the message for this session. Agent receipt is unconfirmed."
+                };
                 self.broadcast_worker_control(
                     &p.run_id,
                     lease,
@@ -3261,7 +3272,7 @@ impl Dispatcher {
                 );
                 to_val(AckResult {
                     ok: true,
-                    detail: None,
+                    detail: Some(detail.into()),
                 })
             }
             "session.interrupt" => {
@@ -3274,17 +3285,14 @@ impl Dispatcher {
                     eng.validate_steer_session(&p)?;
                     self.commit_delegated_approval_replay(replay.as_ref())?;
                 }
-                let lease = eng
-                    .store_arc()
-                    .get_worker_lease(p.run_id.as_str())
-                    .map_err(|e| {
-                        ProtocolError::new(ErrorCode::Internal, Some("store"), e.to_string())
-                    })?;
-                eng.steer_session(&p, true, effective_actor).await?;
+                let lease = eng.steer_session(&p, true, effective_actor).await?;
                 self.broadcast_worker_control(&p.run_id, lease, WorkerControlSignal::Interrupt);
                 to_val(AckResult {
                     ok: true,
-                    detail: None,
+                    detail: Some(
+                        "Yunta accepts the interrupt request. Check the session for its outcome."
+                            .into(),
+                    ),
                 })
             }
             "pack.list" => {
@@ -3980,6 +3988,53 @@ impl Dispatcher {
                     };
                     to_val(redacted)
                 }
+            }
+            "config.edit" => {
+                use yunta_domain::config::ConfigScope;
+                let p: yunta_protocol::methods::ConfigEditParams = parse_params(params)?;
+                let (scope, (_, engine)) = match p.scope.as_str() {
+                    "person" if auth.remote => {
+                        return Err(ProtocolError::new(
+                            ErrorCode::Forbidden,
+                            Some("remote_person_config_forbidden"),
+                            "remote servers do not expose personal host configuration",
+                        ));
+                    }
+                    "person" => (
+                        ConfigScope::Person,
+                        self.resolve_request_project_or_default_engine(auth, local_ctx)?,
+                    ),
+                    "project" => (
+                        ConfigScope::Project,
+                        self.resolve_project_override_engine(
+                            auth,
+                            local_ctx,
+                            p.project.as_deref(),
+                            false,
+                            "preview configuration for project",
+                        )?,
+                    ),
+                    _ => {
+                        return Err(ProtocolError::invalid(
+                            "config_scope",
+                            "choose project or person",
+                        ))
+                    }
+                };
+                let allow_person = !auth.remote;
+                let draft = tokio::task::spawn_blocking(move || {
+                    engine.preview_config(scope, &p.source, &p.edits, allow_person)
+                })
+                .await
+                .map_err(|_| {
+                    ProtocolError::new(
+                        ErrorCode::Internal,
+                        Some("config_edit"),
+                        "cannot preview configuration",
+                    )
+                })?
+                .map_err(|e| ProtocolError::invalid("config_edit", e))?;
+                to_val(draft)
             }
             "config.check" => {
                 let p: ConfigCheckParams = parse_params(params)?;
@@ -5038,16 +5093,15 @@ impl Dispatcher {
             }
             "events.since" => {
                 let p: EventsSinceParams = parse_params(params)?;
-                if let Some(scoped) = auth.project.as_deref() {
-                    to_val(
-                        self.outbox
-                            .since_for_project_filtered(&p, Some(scoped), |rid| {
-                                self.run_belongs_to_project(rid, scoped)
-                            })?,
-                    )
-                } else {
-                    to_val(self.outbox.since(&p)?)
-                }
+                // Workspace relays act on behalf of a verified caller. Their background
+                // reader has no such caller, so it may advance without seeing run events.
+                let private_relay = auth.role == yunta_protocol::methods::Role::BridgeRelay
+                    && catalog.restricted(auth);
+                let scope = auth.project.as_deref();
+                to_val(self.outbox.since_for_project_filtered(&p, scope, |rid| {
+                    !private_relay
+                        && scope.is_none_or(|project| self.run_belongs_to_project(rid, project))
+                })?)
             }
             "events.ack" => {
                 let p: EventsAckParams = parse_params(params)?;
@@ -5385,10 +5439,11 @@ impl Dispatcher {
                 };
                 let active_policy = self.policy.active_policy();
                 let project_filter = explicit_proj.as_deref().or(auth.project.as_deref());
-                to_val(target_engine.metrics_summary_for_project_since(
+                to_val(target_engine.metrics_summary_for_project_window(
                     active_policy.as_ref(),
                     project_filter,
                     p.since_ms,
+                    p.until_ms,
                 )?)
             }
             "metrics.flaky" => {
@@ -8693,6 +8748,50 @@ self.engine.person_root(),
         self.resolve_run_spend_project(run_id).as_deref() == Some(scoped)
     }
 
+    fn show_decision_permissions(
+        &self,
+        catalog: &workspaces::Catalog,
+        auth: &AuthContext,
+        run: &mut yunta_protocol::views::RunView,
+    ) {
+        use yunta_protocol::methods::Role;
+        if !run.decisions.iter().any(|decision| decision.open) {
+            return;
+        }
+        let eligible = matches!(auth.role, Role::Admin | Role::Approver)
+            && self.run_accessible(
+                catalog,
+                auth,
+                &run.id,
+                yunta_domain::workspaces::Access::Approve,
+            )
+            && self
+                .resolve_run_starter(&run.id)
+                .and_then(|starter| {
+                    self.policy
+                        .check_decision_approver(starter.as_deref(), &auth.actor_id)
+                })
+                .is_ok();
+        for decision in run.decisions.iter_mut().filter(|decision| decision.open) {
+            decision.can_resolve = Some(
+                eligible
+                    && match decision.kind {
+                        yunta_domain::event::DecisionKind::Gate
+                        | yunta_domain::event::DecisionKind::Reopen => self
+                            .engine
+                            .check_decision_gate_approvers(
+                                &run.id,
+                                &decision.id,
+                                &auth.actor_id,
+                                &auth.groups,
+                            )
+                            .is_ok(),
+                        _ => true,
+                    },
+            );
+        }
+    }
+
     fn require_run_project_access(
         &self,
         auth: &AuthContext,
@@ -9130,13 +9229,27 @@ pub(crate) fn voice_resync() -> RpcNotification {
     .into_notification()
 }
 
+// The ring, socket broadcast and cross-pod envelope all carry the same policy-filtered fields.
+fn redact_voice(msg: &mut VoiceMessage, redactor: &SecretRedactor) {
+    msg.text = redactor.redact(&msg.text);
+    if let Some(tool) = &mut msg.tool_call {
+        tool.name = redactor.redact(&tool.name);
+        for value in [&mut tool.command, &mut tool.arguments, &mut tool.result]
+            .into_iter()
+            .flatten()
+        {
+            *value = redactor.redact(value);
+        }
+    }
+}
+
 fn publish_voice_frame(
     voice: &VoiceRing,
     events_tx: &broadcast::Sender<RpcNotification>,
     redactor: &SecretRedactor,
     mut msg: VoiceMessage,
 ) {
-    msg.text = redactor.redact(&msg.text);
+    redact_voice(&mut msg, redactor);
     push_and_broadcast_voice_frame(voice, events_tx, msg);
 }
 
@@ -10202,6 +10315,7 @@ mod run_change_tests {
             kind: DecisionKind::Gate,
             node: NodePath::parse("approve").expect("a node path"),
             open: true,
+            can_resolve: None,
             note_count: 0,
             resolved_option: None,
             expires_at: None,
@@ -10220,6 +10334,8 @@ mod run_change_tests {
             route: RouteView::default(),
             tasks: Vec::new(),
             decisions: if gate_open { vec![gate] } else { Vec::new() },
+            failures: Vec::new(),
+            corrects: None,
             findings: Vec::new(),
             sessions: Vec::new(),
             usage: UsageView::default(),
@@ -10286,5 +10402,42 @@ mod run_change_tests {
 
         broadcast_run_change(&tx, &tracker, &run_at(2, true), true);
         assert_eq!(told(&mut rx), Vec::<String>::new());
+    }
+}
+
+#[cfg(test)]
+mod voice_preview_tests {
+    use super::*;
+
+    /// Reached by: `crates/server/src/cluster_runtime.rs`
+    #[test]
+    fn activity_is_redacted_before_broadcast_and_survives_the_notify_limit(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut message = VoiceMessage {
+            run_id: RunId::example(),
+            session_id: yunta_domain::id::SessionId::example(),
+            seq: 2,
+            turn: Some(1),
+            kind: "tool_error".into(),
+            text: "hidden".into(),
+            tool_call: Some(Box::new(yunta_protocol::views::ToolCallView {
+                id: 1,
+                name: "hidden".into(),
+                command: Some("run hidden".into()),
+                arguments: Some("hidden".into()),
+                result: Some("hidden💡\n".repeat(3000)),
+                ..Default::default()
+            })),
+        };
+        redact_voice(&mut message, &SecretRedactor::new(["hidden".into()]));
+        assert!(!format!("{message:?}").contains("hidden"));
+        let json = serialize_bounded_voice_notify("one", message).ok_or("activity lost")?;
+        assert!(json.len() <= yunta_store::postgres::pubsub::MAX_PG_NOTIFY_BYTES);
+        let envelope: crate::cluster_runtime::VoiceNotifyEnvelope = serde_json::from_str(&json)?;
+        let view = envelope.message.tool_call.ok_or("preview lost")?;
+        assert_eq!(view.id, 1);
+        assert_eq!(view.command.as_deref(), Some("run [REDACTED]"));
+        assert!(view.result.is_some_and(|s| s.ends_with('…')));
+        Ok(())
     }
 }

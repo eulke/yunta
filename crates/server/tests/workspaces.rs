@@ -270,7 +270,7 @@ async fn selection_survives_restart_and_rechecks_project_grants() {
 }
 
 /// Each owner approves its own stage. The requester sees only the public contract.
-/// Reached by: `crates/server/src/dispatch/work.rs`, `crates/engine/src/engine.rs`.
+/// Reached by: `crates/server/src/dispatch/work.rs`, `crates/server/src/dispatch/initiative_ops.rs`, `crates/engine/src/engine.rs`.
 #[tokio::test]
 async fn private_handoff_waits_for_success_and_a_separate_confirmation() {
     let (_tmp, d, _) = fixture().await;
@@ -376,7 +376,7 @@ async fn initiatives_recheck_grants_before_downstream_runs() {
 }
 
 /// Direct launch reserves one run across retries and keeps referenced project keys stable.
-/// Reached by: `crates/server/src/dispatch/work.rs`, `crates/engine/src/engine.rs`.
+/// Reached by: `crates/server/src/dispatch/work.rs`, `crates/server/src/dispatch/initiative_ops.rs`, `crates/engine/src/engine.rs`.
 #[tokio::test]
 async fn direct_retry_after_restart_keeps_one_run_and_one_request() {
     let (tmp, d, w) = fixture().await;
@@ -414,6 +414,222 @@ async fn direct_retry_after_restart_keeps_one_run_and_one_request() {
     assert!(rpc(&d, &alice, "run.get", json!({"run_id":first["id"]}))
         .await
         .is_err());
+}
+
+/// Studio uses the workflow's place to authorize a named project. The selected
+/// project cannot override a token restriction or a revoked grant.
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/server/src/dispatch/access.rs`.
+#[tokio::test]
+async fn studio_reads_and_saves_the_selected_project_for_multi_project_members() {
+    let (_tmp, d, mut workspace) = fixture().await;
+    let mut alice = user("alice", Role::Runner);
+    alice.groups.push("web".into());
+    let get =
+        |project: &str| json!({"name":"review","place":{"kind":"other_project","project":project}});
+    let selected = get("mobile");
+    let original = rpc_ok(&d, &alice, "workflow.get", selected.clone()).await;
+    assert_eq!(original["place"], selected["place"]);
+    let edited = original["source"]
+        .as_str()
+        .unwrap()
+        .replace("label: Approve", "label: Ship mobile");
+    assert_ne!(edited, original["source"]);
+    let save = json!({"name":"review","place":selected["place"], "source":edited,
+      "expected":{"kind":"revision","sha256":original["revision"]}});
+    let draft = rpc_ok(&d, &alice, "workflow.save", save.clone()).await;
+    assert_eq!(draft["place"], selected["place"]);
+    let reopened = rpc_ok(&d, &alice, "workflow.get", selected.clone()).await;
+    assert_eq!(reopened["source"], edited);
+    assert_eq!(reopened["revision"], draft["revision"]);
+    let shop = rpc_ok(&d, &alice, "workflow.get", get("shop")).await;
+    assert_eq!(shop["source"], original["source"]);
+    let mut scoped = alice.clone();
+    scoped.project = Some("shop".into());
+    for (method, request) in [("workflow.get", &selected), ("workflow.save", &save)] {
+        assert_eq!(
+            rpc(&d, &scoped, method, request.clone()).await,
+            Err(ErrorCode::Forbidden)
+        );
+    }
+    workspace["members"].as_array_mut().unwrap().remove(1);
+    admin(&d, "workspace.save", json!({"workspace":workspace})).await;
+    assert_eq!(
+        rpc(&d, &alice, "workflow.get", selected).await,
+        Err(ErrorCode::Forbidden)
+    );
+    assert_eq!(
+        rpc(&d, &alice, "workflow.save", save).await,
+        Err(ErrorCode::Forbidden)
+    );
+}
+
+/// A correction starts fresh work at the original destination. Retrying a key cannot
+/// swap or drop its source, even after restart.
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/server/src/dispatch/work.rs`, `crates/server/src/dispatch/initiative_ops.rs`, `crates/engine/src/engine.rs`.
+#[tokio::test]
+async fn workspace_correction_preserves_route_and_request_identity() {
+    let (tmp, d, _) = fixture().await;
+    let alice = user("alice", Role::Runner);
+    let original = rpc_ok(
+        &d, &alice, "run.start",
+        json!({"project":"shop", "workspace":"checkout", "workflow":"review", "inputs":{"review":"true"}}),
+    ).await;
+    assert_eq!(original["status"], "waiting");
+    let correction = json!({
+        "project":"shop", "workspace":"checkout", "workflow":"review", "corrects":original["id"],
+        "request":"Recheck the totals", "idempotency_key":"correct-totals"
+    });
+    assert_eq!(
+        rpc(&d, &alice, "run.start", correction.clone()).await,
+        Err(ErrorCode::Invalid)
+    );
+    let stopped = rpc_ok(&d, &alice, "run.stop", json!({"run_id":original["id"]})).await;
+    assert_eq!(stopped["status"], "stopped");
+    let corrected = rpc_ok(&d, &alice, "run.start", correction.clone()).await;
+    assert_ne!(corrected["id"], original["id"]);
+    assert_eq!(corrected["corrects"], original["id"]);
+    assert_eq!(corrected["project"], "shop");
+    assert_eq!(corrected["target"]["workspace"], "checkout");
+    assert_ne!(
+        corrected["target"]["work_item"],
+        original["target"]["work_item"]
+    );
+    drop(d);
+    let d = open(&tmp);
+    let replay = rpc_ok(&d, &alice, "run.start", correction.clone()).await;
+    assert_eq!(replay["id"], corrected["id"]);
+    assert_eq!(replay["corrects"], original["id"]);
+    let detail = rpc_ok(&d, &alice, "work.list", json!({"target":corrected["id"]})).await;
+    let history = detail["items"][0]["history"].as_array().unwrap();
+    assert!(
+        history
+            .iter()
+            .any(|event| event["kind"] == "run_correction_linked"
+                && event["run_id"] == original["id"])
+    );
+    let mut unlinked = correction.clone();
+    unlinked.as_object_mut().unwrap().remove("corrects");
+    assert_eq!(
+        rpc(&d, &alice, "run.start", unlinked).await,
+        Err(ErrorCode::Conflict)
+    );
+    let mut rerouted = correction.clone();
+    rerouted["project"] = json!("mobile");
+    let mut alice_web = alice.clone();
+    alice_web.groups.push("web".into());
+    assert_eq!(
+        rpc(&d, &alice_web, "run.start", rerouted).await,
+        Err(ErrorCode::NotFound)
+    );
+    admin(
+        &d,
+        "workspace.save",
+        json!({"workspace":{
+            "id":"returns", "name":"Returns", "projects":["shop"],
+            "members":[{"subject":"alice","project":"shop","access":"run"}]
+        }}),
+    )
+    .await;
+    let mut other = correction.clone();
+    other["workspace"] = json!("returns");
+    assert_eq!(
+        rpc(&d, &alice, "run.start", other).await,
+        Err(ErrorCode::Invalid)
+    );
+    let root = tmp.path().join("shop");
+    d.engine()
+        .workspace()
+        .git()
+        .run(
+            &root,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://example.test/acme/different.git",
+            ],
+        )
+        .unwrap();
+    let mut moved = correction;
+    moved["idempotency_key"] = json!("changed-origin");
+    let refusal = d
+        .handle_with_auth(
+            RpcRequest::new(RpcId::Number(1), "run.start", moved),
+            Surface::Web,
+            &alice,
+        )
+        .await
+        .error
+        .unwrap();
+    assert_eq!(refusal.data.rule.as_deref(), Some("correction_source"));
+    let items = rpc_ok(&d, &alice, "work.list", json!({})).await;
+    assert_eq!(items["items"].as_array().unwrap().len(), 2);
+    let original = rpc_ok(&d, &alice, "run.get", json!({"run_id":original["id"]})).await;
+    assert_eq!(original["status"], "stopped");
+}
+
+/// The same actor can approve only after receiving the project's grant. Every
+/// caller-specific decision summary reflects the live grant.
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/server/src/dispatch/access.rs`.
+#[tokio::test]
+async fn workspace_decision_permissions_follow_live_project_grants() {
+    let (_tmp, d, mut workspace) = fixture().await;
+    let alice = user("alice", Role::Approver);
+    let run = admin(&d, "run.start", json!({
+        "project":"shop", "workspace":"checkout", "workflow":"review", "inputs":{"review":"true"}
+    })).await;
+    let action =
+        json!({"run_id":run["id"],"decision_id":run["decisions"][0]["id"],"option":"approve"});
+    for allowed in [false, true] {
+        if allowed {
+            workspace["members"][0]["access"] = json!("approve");
+            admin(&d, "workspace.save", json!({"workspace":workspace})).await;
+        }
+        let get = rpc_ok(&d, &alice, "run.get", json!({"run_id":run["id"]})).await;
+        let runs = rpc_ok(&d, &alice, "run.list", json!({})).await;
+        let decisions = rpc_ok(&d, &alice, "decision.list", json!({"open_only":true})).await;
+        assert_eq!(get["decisions"][0]["can_resolve"], allowed);
+        assert_eq!(runs["items"][0]["decisions"][0]["can_resolve"], allowed);
+        assert_eq!(decisions["items"][0]["can_resolve"], allowed);
+        let result = rpc(&d, &alice, "decision.resolve", action.clone()).await;
+        if allowed {
+            assert!(result.is_ok());
+        } else {
+            assert_eq!(result, Err(ErrorCode::Forbidden));
+        }
+    }
+}
+
+/// Workspace relays keep their polling cursor without reading private run events.
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/server/src/outbox.rs`, `crates/client/src/bridge.rs`.
+#[tokio::test]
+async fn workspace_relay_acknowledges_private_updates_without_receiving_their_contents() {
+    let (_tmp, d, _) = fixture().await;
+    let run = admin(&d, "run.start", json!({
+        "project":"shop", "workspace":"checkout", "workflow":"review", "inputs":{"review":"true"}
+    })).await;
+    let events = admin(&d, "events.since", json!({"since":0})).await;
+    assert!(events["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["run_id"] == run["id"]));
+    for project in [None, Some("shop".to_string())] {
+        let mut relay = user("issues", Role::BridgeRelay);
+        relay.project = project;
+        let page = rpc_ok(&d, &relay, "events.since", json!({"reader":"issues"})).await;
+        assert_eq!(page["events"], json!([]));
+        assert_eq!(page["next_cursor"], events["next_cursor"]);
+        rpc_ok(
+            &d,
+            &relay,
+            "events.ack",
+            json!({"reader":"issues","cursor":page["next_cursor"]}),
+        )
+        .await;
+        let after = rpc_ok(&d, &relay, "events.since", json!({"reader":"issues"})).await;
+        assert_eq!(after, page);
+    }
 }
 
 /// Issue bridges resolve their registered actor before exposing an incident.
@@ -856,7 +1072,7 @@ async fn enterprise_workspace_journey_from_team_grants_through_operation_initiat
 /// Detached workspace launches preserve authorization before launch checks, workspace
 /// normalization, target identity, launch-report refusals, and idempotent retries while the
 /// admitted run occupies the only `limits.parallel_runs` slot.
-/// Reached by: `crates/server/src/dispatch.rs`, `crates/server/src/dispatch/work.rs`, `crates/engine/src/engine.rs`.
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/server/src/dispatch/work.rs`, `crates/server/src/dispatch/initiative_ops.rs`, `crates/engine/src/engine.rs`.
 #[tokio::test]
 async fn workspace_detached_start_preserves_target_idempotency_and_launch_refusals() {
     use futures_util::future::BoxFuture;

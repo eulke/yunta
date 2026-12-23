@@ -420,11 +420,7 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
                     "item/started" => {
                         let item = params.get("item").unwrap_or(&params);
                         let raw_id = item.get("id").and_then(Value::as_str).unwrap_or("");
-                        let id = if raw_id.is_empty() {
-                            "item".to_string()
-                        } else {
-                            raw_id.to_string()
-                        };
+                        let id = raw_id.to_string();
                         let kind = item
                             .get("type")
                             .and_then(Value::as_str)
@@ -436,22 +432,18 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
                                 started_file_items.insert(id.clone(), started_paths);
                             }
                         }
-                        // best-effort: emit redacted tool start.
-                        let _ = tx_bg
-                            .send(SessionEvent::ToolActivity {
-                                call_id: id,
-                                tool: redactor.redact(&kind),
-                                phase: ToolPhase::Started,
-                                detail: None,
-                            })
-                            .await;
+                        if let Some(event) = tool_event(item, &redactor, false) {
+                            crate::activity::end_prose(&tx_bg, voice_redactor.finish()).await;
+                            // best-effort: tool previews do not affect approval handling.
+                            let _ = tx_bg.send(event).await;
+                        }
                     }
                     "item/completed" => {
                         let item = params.get("item").unwrap_or(&params);
                         let id = item
                             .get("id")
                             .and_then(Value::as_str)
-                            .unwrap_or("item")
+                            .unwrap_or_default()
                             .to_string();
                         let kind = item
                             .get("type")
@@ -474,15 +466,10 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
                         } else {
                             pending_file_items.remove(&id);
                         }
-                        // best-effort: emit redacted tool completion.
-                        let _ = tx_bg
-                            .send(SessionEvent::ToolActivity {
-                                call_id: id,
-                                tool: redactor.redact(&kind),
-                                phase: ToolPhase::Finished { is_error },
-                                detail: None,
-                            })
-                            .await;
+                        if let Some(event) = tool_event(item, &redactor, true) {
+                            // best-effort: publish the outcome even if the start is missing.
+                            let _ = tx_bg.send(event).await;
+                        }
                     }
                     "thread/tokenUsage/updated" => {
                         if let Some(delta_usage) = parse_codex_usage_delta(&params, &mut prev_usage)
@@ -1028,6 +1015,71 @@ fn is_escalation_field_present(params: &Value, key: &str) -> bool {
         Some(Value::String(s)) => !s.trim().is_empty(),
         Some(_) => true,
     }
+}
+
+fn tool_event(item: &Value, redactor: &SecretRedactor, finished: bool) -> Option<SessionEvent> {
+    use crate::activity::{content, input, preview};
+    let kind = item.get("type")?.as_str()?;
+    // Codex also sends these lifecycle events for prose, reasoning and plans.
+    let label = match kind {
+        "commandExecution" => "Run command",
+        "fileChange" => "Edit files",
+        "mcpToolCall" | "dynamicToolCall" => item
+            .get("tool")
+            .and_then(Value::as_str)
+            .unwrap_or("Call tool"),
+        "webSearch" => "Search the web",
+        "imageView" => "View image",
+        "imageGeneration" => "Generate image",
+        "collabAgentToolCall" => "Call agent",
+        _ => return None,
+    };
+    let mut details = match kind {
+        "commandExecution" => {
+            let mut details = input(item.get("arguments"), redactor);
+            if let Some(command) = item.get("command") {
+                details.command = content(command, redactor);
+            }
+            details
+        }
+        "fileChange" => {
+            let paths = extract_codex_paths(item);
+            input((!paths.is_empty()).then(|| json!(paths)).as_ref(), redactor)
+        }
+        "webSearch" => input(item.get("query"), redactor),
+        "imageView" => input(item.get("path"), redactor),
+        _ => input(item.get("arguments"), redactor),
+    };
+    let phase = if finished {
+        details.exit_code = item
+            .get("exitCode")
+            .and_then(Value::as_i64)
+            .and_then(|v| i32::try_from(v).ok());
+        details.duration_ms = item.get("durationMs").and_then(Value::as_u64);
+        details.result = ["aggregatedOutput", "error", "result", "contentItems"]
+            .into_iter()
+            .filter_map(|key| item.get(key))
+            .find_map(|value| content(value.get("message").unwrap_or(value), redactor));
+        let is_error = matches!(
+            item.get("status").and_then(Value::as_str),
+            Some("failed" | "declined" | "cancelled" | "canceled")
+        ) || details.exit_code.is_some_and(|code| code != 0)
+            || item.get("success") == Some(&Value::Bool(false))
+            || item.get("error").is_some_and(|v| !v.is_null());
+        ToolPhase::Finished { is_error }
+    } else {
+        ToolPhase::Started
+    };
+    Some(SessionEvent::ToolActivity {
+        call_id: item
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .into(),
+        tool: preview(label, redactor).unwrap_or_else(|| "Call tool".into()),
+        phase,
+        details: Box::new(details),
+    })
 }
 
 /// Extracts target file paths across Codex `item/started`, `item/fileChange/requestApproval`,
@@ -2073,5 +2125,37 @@ for line in sys.stdin:
             .err()
             .expect("nested mismatch must fail");
         assert!(err_nested.to_string().contains("modelProvider"));
+    }
+}
+
+#[cfg(test)]
+mod tool_event_tests {
+    use super::*;
+
+    #[test]
+    fn only_tool_items_reach_live_and_nonzero_exit_is_a_failure() {
+        let redactor = SecretRedactor::new(["private-value".to_owned()]);
+        for kind in ["agentMessage", "reasoning", "userMessage", "plan"] {
+            assert!(tool_event(&json!({"type":kind}), &redactor, false).is_none());
+        }
+        let item = json!({"type":"commandExecution","id":"x","command":"echo private-value",
+            "status":"completed","exitCode":2,"durationMs":63,"aggregatedOutput":"private-value\nfailed"});
+        let event = tool_event(&item, &redactor, true);
+        assert!(matches!(event, Some(SessionEvent::ToolActivity { .. })));
+        let Some(SessionEvent::ToolActivity {
+            call_id,
+            phase,
+            details,
+            ..
+        }) = event
+        else {
+            return;
+        };
+        assert_eq!(call_id, "x");
+        assert_eq!(details.command.as_deref(), Some("echo [REDACTED]"));
+        assert_eq!(details.result.as_deref(), Some("[REDACTED]\nfailed"));
+        assert_eq!(details.exit_code, Some(2));
+        assert_eq!(details.duration_ms, Some(63));
+        assert_eq!(phase, ToolPhase::Finished { is_error: true });
     }
 }

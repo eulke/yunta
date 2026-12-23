@@ -58,7 +58,7 @@ function renderWorkspaceHub(initialPath = "/workspace") {
       );
     },
   });
-  const stubPaths = ["/work", "/knowledge", "/today", "/settings/$scope", "/editor/$workflow"];
+  const stubPaths = ["/work", "/knowledge", "/inbox", "/settings/$scope", "/editor/$workflow"];
   const stubs = stubPaths.map((path) =>
     createRoute({
       getParentRoute: () => rootRoute,

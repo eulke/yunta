@@ -265,20 +265,19 @@ async fn github_bridge_note_matches_cli_event_and_syncs_pull_request() {
     )
     .await
     .unwrap();
-    let bridge_srv = GitHubBridgeServer::bind(
-        GitHubBridgeConfig {
-            listen: "127.0.0.1:0".parse().unwrap(),
-            webhook_secret: secret.into(),
-            reader_name: "github-bridge".into(),
-            default_workflow: "ship".into(),
-            poll_interval: std::time::Duration::from_millis(40),
-            ..Default::default()
-        },
-        bridge_client,
-        forge_b.clone(),
-    )
-    .await
-    .unwrap();
+    let mut config = GitHubBridgeConfig {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        webhook_secret: secret.into(),
+        reader_name: "github-bridge".into(),
+        replay_store_path: Some(_tmp_b.path().join("posted.log")),
+        public_url: Some("https://review.example/?t=temporary".into()),
+        default_workflow: "ship".into(),
+        poll_interval: std::time::Duration::from_millis(40),
+        ..Default::default()
+    };
+    let bridge_srv = GitHubBridgeServer::bind(config.clone(), bridge_client, forge_b.clone())
+        .await
+        .unwrap();
     let bridge_url = format!("http://{}", bridge_srv.local_addr());
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
 
@@ -498,7 +497,64 @@ async fn github_bridge_note_matches_cli_event_and_syncs_pull_request() {
     let finished = disp_b.engine().get_run(&run_b.id).unwrap();
     assert_eq!(finished.status, yunta_domain::event::RunStatus::Finished);
 
+    let receipt_link = format!("https://review.example/runs/{run_b_id}?tab=receipt");
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let mut tick = tokio::time::interval(std::time::Duration::from_millis(25));
+        loop {
+            tick.tick().await;
+            let comments = forge_b.comments_for(1);
+            if comments.iter().any(|c| c.contains(&receipt_link)) {
+                assert_eq!(
+                    comments
+                        .iter()
+                        .filter(|c| c.contains(&receipt_link))
+                        .count(),
+                    1
+                );
+                assert!(comments.iter().all(|c| !c.contains("temporary")));
+                break;
+            }
+        }
+    })
+    .await
+    .expect("one linked receipt on the pull request");
     bridge_srv.stop().await;
+    let before = forge_b.comments_for(1);
+    config.reader_name = "github-replay".into();
+    let next_page = || {
+        disp_b
+            .outbox()
+            .since(&yunta_protocol::methods::EventsSinceParams {
+                since: None,
+                reader: Some("github-replay".into()),
+                limit: Some(50),
+            })
+            .unwrap()
+            .events
+    };
+    assert!(next_page().iter().any(|event| event.kind == "run_finished"));
+    let client = HttpClient::connect(
+        &srv_b.local_addr().to_string(),
+        &relay_tok_b,
+        "github-bridge",
+        "0.1.0",
+        Surface::Bridge,
+    )
+    .await
+    .unwrap();
+    let restarted = GitHubBridgeServer::bind(config, client, forge_b.clone())
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let mut tick = tokio::time::interval(std::time::Duration::from_millis(25));
+        while !next_page().is_empty() {
+            tick.tick().await;
+        }
+    })
+    .await
+    .expect("replaying a recorded post advances the cursor");
+    restarted.stop().await;
+    assert_eq!(forge_b.comments_for(1), before);
     srv_a.stop().await;
     srv_b.stop().await;
 }
@@ -875,6 +931,60 @@ async fn github_bridge_http_server_verifies_hmac_relays_delegated_commands_and_p
         .unwrap();
     assert_eq!(loop_resp["ignored"], "bridge_marker");
 
+    let multiline = serde_json::to_vec(&serde_json::json!({
+        "action": "created",
+        "repository": { "full_name": "acme/app" },
+        "sender": { "id": 99, "login": "octocat", "type": "User" },
+        "issue": { "number": 42, "title": "Fix bug", "author_association": "MEMBER" },
+        "comment": {
+            "id": 509,
+            "body": "/yunta note plan Check header\r\nand timeout",
+            "author_association": "MEMBER",
+            "user": { "id": 99, "login": "octocat", "type": "User" }
+        }
+    }))
+    .unwrap();
+    for delivery in ["del-long-note", "del-long-note-again"] {
+        let result: serde_json::Value = http
+            .post(format!("{bridge_url}/webhook"))
+            .header("x-github-event", "issue_comment")
+            .header("x-github-delivery", delivery)
+            .header(
+                "x-hub-signature-256",
+                sign_github_webhook(secret, &multiline),
+            )
+            .body(multiline.clone())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(result["relayed"], false, "{result}");
+        assert_eq!(result["reason"], "multiline_note");
+    }
+    let report = comments.lock().await;
+    let prompts = report
+        .iter()
+        .filter(|(n, text)| *n == 42 && text.contains("Note not added"))
+        .collect::<Vec<_>>();
+    assert_eq!(prompts.len(), 1);
+    let prompt = &prompts[0].1;
+    assert!(
+        prompt.contains("one line")
+            && prompt.contains("Add note")
+            && prompt.contains(GITHUB_BRIDGE_MARKER)
+    );
+    assert!(!prompt.contains("Check header") && !prompt.contains("timeout"));
+    drop(report);
+    let history = disp
+        .engine()
+        .events_for_run(&yunta_domain::id::RunId::parse(&run_id_str).unwrap())
+        .unwrap();
+    assert!(!history
+        .iter()
+        .any(|event| matches!(event.body, EventBody::DecisionNoted { .. })));
+
     // 4. Mapped GitHub user resolves untrusted gate via `/yunta decide approve-run` with delegated_actor;
     //    duplicate delivery is rejected 409 Conflict.
     let cmd_payload = serde_json::to_vec(&serde_json::json!({
@@ -890,6 +1000,31 @@ async fn github_bridge_http_server_verifies_hmac_relays_delegated_commands_and_p
         }
     }))
     .unwrap();
+    let mut unmapped: serde_json::Value = serde_json::from_slice(&cmd_payload).unwrap();
+    let actor = serde_json::json!({"id":101,"login":"unmapped-reviewer","type":"User"});
+    unmapped["sender"] = actor.clone();
+    unmapped["comment"]["user"] = actor;
+    unmapped["comment"]["id"] = serde_json::json!(502);
+    let unmapped = serde_json::to_vec(&unmapped).unwrap();
+    let denied = http
+        .post(format!("{bridge_url}/webhook"))
+        .header("x-github-event", "issue_comment")
+        .header("x-github-delivery", "del-unmapped-1")
+        .header(
+            "x-hub-signature-256",
+            sign_github_webhook(secret, &unmapped),
+        )
+        .body(unmapped)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status().as_u16(), 403);
+    let unchanged = disp
+        .engine()
+        .get_run(&yunta_domain::id::RunId::parse(&run_id_str).unwrap())
+        .unwrap();
+    assert!(unchanged.decisions.iter().any(|d| d.open));
+
     let cmd_sig = sign_github_webhook(secret, &cmd_payload);
     let cmd_resp = http
         .post(format!("{bridge_url}/webhook"))

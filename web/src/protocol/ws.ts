@@ -1,3 +1,4 @@
+import { version as clientVersion } from "../../package.json";
 import { PROTOCOL_VERSION, SUBSCRIPTION_EVENT_METHOD, type SubscriptionEvent } from "./generated";
 
 export type WsConnectionState =
@@ -161,7 +162,7 @@ export class YuntaWsStream {
       const reqId = this.sendRpc("initialize", {
         protocol_version: PROTOCOL_VERSION,
         client_name: "yunta-web",
-        client_version: "0.1.1",
+        client_version: clientVersion,
         surface: "web",
       });
       this.initRequestId = reqId;

@@ -120,7 +120,7 @@ impl<'a> Driver<'a> {
                         .expect("run.preflight parameters parse");
                     self.sent.push_back(Sent::Preflight(params));
                 }
-                Effect::StartRun { run } => {
+                Effect::StartRun { run, .. } => {
                     self.starting = Some(run.workflow.clone());
                     let params: RunStartParams = serde_json::from_value(effect.to_rpc_params())
                         .expect("run.start parameters parse");

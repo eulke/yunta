@@ -359,7 +359,7 @@ function WorkspaceHubContent({
             description={
               canManageCatalog
                 ? "Create a workspace to organize projects around a product, or keep using Yunta directly in your local repository."
-                : "No workspaces are assigned to your account. You can continue working on open decisions in Today."
+                : "No workspaces are assigned to your account. You can continue working on open decisions in Inbox."
             }
             action={
               <div className="flex flex-wrap items-center gap-2">
@@ -370,10 +370,10 @@ function WorkspaceHubContent({
                   </Button>
                 ) : null}
                 <Link
-                  to="/today"
+                  to="/inbox"
                   className="inline-flex items-center gap-1 rounded-sm border border-border-default bg-surface-base px-2.5 py-1 text-label text-ink-primary hover:bg-ctrl-highlight"
                 >
-                  Open Today
+                  Open Inbox
                   <ArrowRight className="h-3.5 w-3.5" />
                 </Link>
               </div>

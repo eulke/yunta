@@ -6,6 +6,7 @@
 //! - `discovery`: Confined Codex model catalog discovery, passive ACP/Claude model caches, and provider binary canonicalization.
 //! - `launch`: [`launch::resolve_provider`] and [`launch::derive_launch`], the one way a provider CLI's launch is decided and derived.
 //! - `machine`: [`machine::read_machine_settings`], what this machine's managed settings impose on a CLI, and the issue an undeclared base URL among them raises.
+//! - `activity`: Redaction, text boundaries and bounded input and result previews for live tools.
 //! - `port`: [`port::ProviderRuntime`], [`port::Session`], [`port::SessionEvent`], [`port::PolicyBroker`], and error classification.
 //! - `skills`: Session-scoped skill materialization (`loads: run`) and symlink-safe write-target checks.
 //! - `claude`: Persistent Claude Code `stream-json` control protocol driver.
@@ -16,6 +17,7 @@
 //! - `transport`: Shared bounded stdio NDJSON transport, typed JSON-RPC 2.0 client, stderr tail capture, and watchdog wiring.
 
 pub mod acp;
+mod activity;
 pub mod claude;
 pub mod codex;
 pub mod codex_config;

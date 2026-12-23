@@ -20,7 +20,7 @@ pub use self::args::{
     ScheduleOverlapArg, TokenPurposeArg, WorkflowShape,
 };
 pub use self::ops::{
-    AuditAction, ConfigAction, DaemonAction, PackAction, PolicyAction, ProjectAction,
+    AuditAction, ConfigAction, ConfigKey, DaemonAction, PackAction, PolicyAction, ProjectAction,
     ProviderAction, ScheduleAction, TokenAction, WebhookAction,
 };
 #[cfg(unix)]
@@ -30,6 +30,8 @@ pub use self::platform::{
     AdoptionAction, DeploymentAction, IngestAction, InitiativeAction, KnowledgeAction,
     LearningAction, MergeQueueAction, MetricsAction, WorkAction, WorkspaceAction,
 };
+#[cfg(unix)]
+pub use self::runs::PracticeArgs;
 pub use self::runs::{CheckArgs, DecideArgs, EventsAction, EventsArgs, RunArgs};
 
 /// Yunta: a workflow engine for software teams working with coding agents.
@@ -106,6 +108,10 @@ pub struct GlobalFlags {
 /// All top-level commands of the `yunta` CLI.
 #[derive(Debug, Clone, Subcommand)]
 pub enum Command {
+    /// Try a local Git project without an AI provider.
+    #[cfg(unix)]
+    Practice(PracticeArgs),
+
     /// Prepare the repository for Yunta.
     Init {
         /// Overwrite existing config and starter pack.
@@ -533,6 +539,9 @@ pub enum Command {
     Tui,
 
     /// Run the control MCP server over stdio.
+    #[command(
+        after_help = "Connect from the repository and start a new client session.\n\n  codex mcp add yunta -- yunta mcp\n  claude mcp add --transport stdio yunta -- yunta mcp\n\nInspect workflow_list, check the target with run_preflight, then use run_start.\nUse run_get and decision_get to review. Show the user the decision_resolve preview before confirming. Use run_verify to check the receipt."
+    )]
     Mcp,
 
     /// Authenticate with a remote Yunta server.

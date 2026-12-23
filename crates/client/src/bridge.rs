@@ -824,6 +824,41 @@ pub fn primary_decision_anchor(decision: &DecisionView) -> (Option<String>, Opti
     (None, None)
 }
 
+fn public_run_url(public_url: &str, run_id: &RunId) -> Result<Url, ProtocolError> {
+    let mut url = Url::parse(public_url.trim()).map_err(|_| {
+        ProtocolError::invalid(
+            "invalid_public_url",
+            "Set an HTTP or HTTPS public URL for the bridge.",
+        )
+    })?;
+    if !matches!(url.scheme(), "https" | "http")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err(ProtocolError::invalid(
+            "invalid_public_url",
+            "Use an HTTP or HTTPS public URL without credentials.",
+        ));
+    }
+    url.set_path(&format!("/runs/{run_id}"));
+    url.set_query(None);
+    url.set_fragment(None);
+    Ok(url)
+}
+
+/// Opens the live run or its receipt without forwarding bootstrap state.
+pub fn build_run_link(
+    public_url: &str,
+    run_id: &RunId,
+    receipt: bool,
+) -> Result<String, ProtocolError> {
+    let mut url = public_run_url(public_url, run_id)?;
+    if receipt {
+        url.set_query(Some("tab=receipt"));
+    }
+    Ok(url.to_string())
+}
+
 /// Builds a bookmarkable, OIDC-authenticated decision deep-link URL targeting
 /// `run_id` and `decision_id` on `public_url` with optional `place` and `lines`
 /// query anchors (omitting single-use query tokens).
@@ -834,27 +869,10 @@ pub fn build_decision_link(
     place: Option<&str>,
     lines: Option<&str>,
 ) -> Result<String, ProtocolError> {
-    let mut url = Url::parse(public_url.trim()).map_err(|e| {
-        ProtocolError::invalid(
-            "invalid_public_url",
-            format!("invalid bridge public_url `{public_url}`: {e}"),
-        )
-    })?;
-    if !matches!(url.scheme(), "http" | "https") {
-        return Err(ProtocolError::invalid(
-            "invalid_public_url",
-            "bridge public_url must use http:// or https://",
-        ));
-    }
-    let next_path = format!(
-        "/runs/{}/decisions/{}",
-        run_id.as_str(),
-        decision_id.as_str()
-    );
-    url.set_path(&next_path);
+    let mut url = public_run_url(public_url, run_id)?;
+    url.set_path(&format!("{}/decisions/{decision_id}", url.path()));
     {
         let mut qp = url.query_pairs_mut();
-        qp.clear();
         if let Some(p) = place.map(str::trim).filter(|s| !s.is_empty()) {
             qp.append_pair("place", p);
         }
@@ -1100,6 +1118,34 @@ pub async fn run_event_poller<F, Fut, E>(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// Shared messages carry no credentials or inherited query or fragment.
+    /// Reached by: `crates/bridge-github/src/lib.rs`, `crates/bridge-jira/src/lib.rs`, `crates/bridge-slack/src/lib.rs`
+    #[test]
+    fn public_review_links_discard_bootstrap_state() {
+        let run = RunId::example();
+        let decision = DecisionId::example();
+        let base = "https://review.example/entry?t=temporary#temporary";
+        let prefix = format!("https://review.example/runs/{run}");
+        assert_eq!(
+            build_decision_link(base, &run, &decision, Some("plan"), None).unwrap(),
+            format!("{prefix}/decisions/{decision}?place=plan")
+        );
+        assert_eq!(build_run_link(base, &run, false).unwrap(), prefix);
+        assert_eq!(
+            build_run_link(base, &run, true).unwrap(),
+            format!("{prefix}?tab=receipt")
+        );
+        assert!(build_run_link("file:///home/reviewer", &run, false).is_err());
+        assert!(build_decision_link(
+            "https://user:key@review.example",
+            &run,
+            &decision,
+            None,
+            None
+        )
+        .is_err());
+    }
 
     #[test]
     fn parse_bridge_command_supports_all_commands_quotes_and_flags() {

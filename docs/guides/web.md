@@ -9,36 +9,78 @@ yunta open <run-id>
 
 ## Navigate the workspace
 
-Use the header to [create a workspace](workspace-and-knowledge.md), change its projects, or switch to another product. Choose **Workspace** in the navigation bar (or **Overview** inside the workspace picker) to open the workspace hub for the active product:
+The first visit to an empty local Inbox offers three starting points. **Try an example** previews the file check and shows the commands to run it in a terminal. **My repository** opens the workflow picker and checks setup. **Join a team** helps you check the connected identity and project. Reopen the guide with **Getting started**.
+
+**Inbox** puts the current review first. Its progress strip follows the workflow. Choose **What changed** to inspect the patch or select an open finding. In a narrow window, the shortcuts and recent receipts follow the work.
+
+The bottom bar opens **Inbox**, **Runs**, **Workflows**, **Delivery** and **More**. Choose **More → Health** for trends. When a decision or Studio fills the screen, **More** in the header holds the main destinations. On a wide screen, the header keeps all five sections visible, including **Health**.
+
+Use **Workflows** to browse installed packs and local definitions, create a workflow or open a definition in Studio. Use **Runs** to follow executions and **Delivery** to manage the merge queue, requests and initiatives.
+
+In **More → Settings**, expand **Connection and access** to check the account or **Appearance & preferences** to change the theme. Configuration stays separate by scope. **Knowledge** shows sources in the selected project and highlights the most recent open learning draft for a listed source.
+
+Use the header to [create a workspace](workspace-and-knowledge.md), change its projects, or switch to another product. Choose **More → Workspace overview** (or **Overview** inside the workspace picker) to open the workspace hub for the active product:
 
 - **Overview & Projects:** Inspect the linked organization, delegated workspace administrators, team project ownership (for visibility only; effective access comes from workspace grants), your effective project access (`read`, `run`, or `approve`), and installed workflows per project with links to Workflow Studio.
 - **Knowledge & Members:** Review attached knowledge sources (with a link to **Knowledge** for search and learning proposals), delegated workspace administrators, and project grants for users, teams (`team:<id>`), and identity groups (`group:<name>`). Delegated workspace administrators update only members and Slack channels; they cannot elevate their own access, view or edit automations, or remove the workspace.
 - **Operations & Automations:** View published operations with declared input/output contracts and operations shared by other workspaces. Unscoped server administrators and owners of the workspace's organization view and edit Slack, GitHub, and Jira [workspace automations](bridges.md#route-work-with-workspace-automations); automations stay hidden from delegated workspace administrators and regular members.
 - **Organizations & Teams:** Open **Settings → Organization** (or **Organizations & teams** in the workspace picker) to manage [organizations and teams](organizations.md). Solo and local use does not require them. Unscoped server administrators create or remove organizations and assign registered projects. Saving the first organization or workspace activates workspace project grants server-wide while the server-wide signed policy stays in effect. Organization owners update their organization's name and owners and manage its teams and workspaces.
-- **Today:** Lists every open decision waiting on a human. Choose **Start run** to [start a run](#start-a-run) from a form.
+- **Inbox** counts decisions, unexpected stops and team requests that need your action in the selected workspace and project. Choose **Review request** to inspect the exact inputs and destination before accepting. Use **History** to check an earlier answer. Cases that need someone else's approval stay under **Waiting for an operator**. Choose **Getting started** for [local practice](../tutorial.md#practice-in-a-new-folder), an existing repository or a team connection. **Start run** checks prerequisites and keeps input drafts separate for each actor, workspace, project and workflow.
 - **Project switcher:** On multi-repository daemons, use the header selector to scope runs, workflows, settings, packs, merge queue, knowledge, and Health metrics to one project.
-- **Work → Runs & Work items:** Inspect active and past runs, submit standalone or local-continuation requests (including declared operation inputs), open any work item's **History** drawer for revisions, linked runs, and delivery receipts, continue an existing request into a defined initiative, or run read-only **Diagnose request** before confirming any destination (diagnosis never starts a run automatically). Owning teams inspect requester-submitted operation inputs read-only in the **History** drawer and in the review dialog before choosing **Accept and run**.
-- **Work → Initiatives:** Define and validate multi-repository [initiatives](cluster-and-initiatives.md#published-operations-as-initiative-dag-stages) combining workflow and published operation stages, wire declared `${stages.<id>.outputs.<name>}` values into downstream inputs, start standalone or from an existing work item, and inspect stage deliveries and outputs.
+- **Delivery → Work items** Submit standalone or local-continuation requests (including declared operation inputs), open any work item's **History** drawer for revisions, linked runs, and delivery receipts, continue an existing request into a defined initiative, or run read-only **Diagnose request** before confirming any destination (diagnosis never starts a run automatically). Owning teams inspect requester-submitted operation inputs read-only in the **History** drawer and in the review dialog before choosing **Accept and run**.
+- **Delivery → Initiatives** Define and validate multi-repository [initiatives](cluster-and-initiatives.md#published-operations-as-initiative-dag-stages) combining workflow and published operation stages, wire declared `${stages.<id>.outputs.<name>}` values into downstream inputs, start standalone or from an existing work item, and inspect stage deliveries and outputs.
+
+## Edit settings
+
+In **More → Settings**, choose **Project** for the repository, **Person** for your local machine, or **Organization** for policy ceilings. Use the arrow keys to move between scopes and Enter or Space to open one. Personal configuration is available through `yunta open` on the host. Saving requires administrator access. Changes under **Appearance & preferences** take effect immediately in this browser.
+
+In **Fields**, pick a category or search for a setting, runner name, or model ID. **Inherited** means this scope uses another layer or the default. Choose **Inherit** or **Reset to inherited** to remove an override. Check **Effective** to see what the draft permits. A disabled option explains which restriction applies.
+
+- In **Runners**, open a runner or choose **Add runner**. Choose the provider before the model and reasoning effort. Use automatic selection, **Discover models**, or a manual model ID. Order fallbacks by which runner or provider to try first. Check unresolved references before starting a run.
+- In **Commands**, enter the command on one or more lines. Select available environment and secret names when the daemon lists them. Keep secret values out of the draft. For **Guards**, choose the names of configured commands.
+- In **Limits**, check what zero means for each limit. Enter a whole number for a count. For timeouts and sizes, choose an amount and unit. Use **Advanced value** for a compound duration such as `1h 30m`.
+- In **Workspace**, edit the branch and worktree templates. Sample values show how the names resolve. Only the templates go into the configuration.
+- **Advanced YAML** and **Fields** share a draft. If the form cannot read your configuration, repair the source in **Advanced YAML**. If a field fails validation, use **Fix** to return to it or **Undo pending edits** to return to the last valid draft. Clearing a count keeps the field unfinished until you enter a value or reset it.
+
+Choose **Validate** to check the draft. Open **Preview diff** to compare it with the file on disk, then choose **Save** or **Back to settings**. Nothing in the draft takes effect until you save. If the file changes on disk, compare your draft with the current file before reloading or confirming an overwrite.
+
+In **Organization**, choose the highest adoption level projects can use. Enter whole numbers for weighted tokens and daily spending in cents. A daily ceiling of zero blocks new runs. Choose **Remove daily spend ceiling** to lift it. Review the policy before you choose **Save signed policy** and confirm activation.
 
 ## Start a run
 
-Choose **Start run** and pick a workflow. The form holds the request and a text for each input you set to something other than its default. Leaving a field trims its text, and a text left empty or equal to the default holds nothing: the field shows the default again and the workflow applies it. Leaving a field whose text changed, or picking a choice, runs the readiness check again with what the form holds; typing alone does not.
+Choose **New run** in the header or in Runs. Pick a workflow and review its steps, the destination and the writable paths. **Check readiness** repeats the checks without starting a run.
 
-- The status reads `Status: ready for inputs` when nothing blocks filling the form in, `Status: blocked` when something stops the run, and `Checking workflow readiness…` while the check runs. The readiness check leaves required inputs to the start: a required input left empty makes the daemon refuse the start, and the form names the field.
-- Inputs that need a value are marked required and come first; the rest stay grouped under **Workflow inputs**. A missing or invalid input shows under its field in the engine's words, such as ``input `count` expects an integer``. Other blockers show under **Resolve preflight blockers before starting this run** with their fix, and with an action where one helps, such as **Open Providers**, **Open Workflow Studio**, or **Initialize project config**.
-- **Start run** is offered only when the last report found nothing to fix in what the form holds. Otherwise it stays in the Tab order, marked unavailable, and the line beside it says why; a screen reader announces that line each time it changes. When the daemon refuses a start, its report replaces the form's and focus moves to the first field it names, or stays on **Start run** when it names none.
-- While a start is in flight the form holds still until the daemon answers: its fields, choices, workflow and **Pause at every human gate** take nothing, it sends no check, and it stays open. A start form opened from another page meanwhile holds still the same way. The daemon answers once the run exists or the start is refused, not when the run ends: a started run opens its page while it runs, and the page follows it.
-- A `bool` input shows `true` and `false` side by side. With a default, that one starts chosen; with none, neither is, and one click answers either.
-- What you set stays while the app runs, apart for each workspace and project: closing the form, with **Escape** too, or switching workflow and back shows it again, a field you were still typing in included. The request is one text across workflows, and each workflow keeps its own inputs. A started run clears the request and the inputs of the workflow it started. When workspace run access is unavailable, the form withholds **Start run** and hides drafts until access is available.
-- A launch the organization's policy refuses shows the policy's fix and offers no provider check.
+For an agent workflow, **Providers & models** shows which runner each step uses. A runner pairs a provider with a model. Keep the workflow defaults, switch all editable steps to another runner, or use **Choose by step**. A partial preview allows individual changes only. Locked steps retain their assignments. **Reset choices** restores the workflow defaults.
+
+A recent quota warning describes a past refusal. Readiness cannot confirm the current balance. Administrators can open **Check provider access** to inspect setup without sending a turn. **Test with one turn** requires confirmation and can spend tokens. The organization can restrict these checks.
+
+Choose **Configure runners** or **View providers** to pause setup. After saving or discarding edits in Settings, choose **Recheck and continue**. Yunta checks the same destination, request, inputs and runner choices again. Changing a runner in **New run** affects only that launch. Cancelling a new setup or changing workflows clears the runner choices.
+
+Fill in the required fields first. Expand **Workflow inputs** for optional values. Leaving a text field trims it and checks any change. A blank input uses its workflow default. A Boolean input with no default needs an explicit choice.
+
+- **Start run** stays in the Tab order while unavailable. A screen reader announces the reason beside it. Select the issue there to reach the field or the explanation and suggested fix. A readiness check can succeed with a missing required input. If launch fails, the form focuses the first field the daemon names.
+- While Yunta starts a run, the form stays open and holds its values. The run page opens as soon as the daemon accepts the request.
+- Within the app, closing the form retains your request per workspace and project, and your inputs per workflow. A successful start clears the request and the inputs for that workflow. Yunta hides drafts if you lose run access.
+
+## Follow a run
+
+In **Runs**, choose **Running** for work in progress or **History** for completed and closed runs. Filter by workflow, step, run ID or work item. Open a run and choose **Runs** to return to the same filters and row. Expand **Repository and permissions** to inspect the target.
+
+A run with an active agent opens in **Live**. A pending review takes priority. **Steps** focuses the current visit, including the attempt and exit code for a failure. **Show map** reveals the alternatives. Open **Events** on a step for the recorded history. Use the arrow keys, Home and End to move between views.
+
+In **Live**, check the agent, step and visit before sending. Each conversation keeps its own draft while you switch recipients. You can write the next message while the first waits for a response. **Accepted by Yunta** confirms that Yunta accepts your request. Check the conversation for the agent’s reply. Scroll up to pause automatic following. **Interrupt turn** asks the agent to end its turn and keeps the run open.
+
+Open a tool in **Live** to inspect the command, arguments, exit code and result the provider shares. The row updates in place and shows elapsed time when available. **Incomplete** means the final status is unknown. Select a group to expand consecutive calls or collapse them while keeping the error count visible. Three or more successful calls fold automatically unless you open a tool. Previews are redacted, length-limited and available only in recent activity. A tool error can be recoverable. Follow the agent’s reply and check **Steps** for the run outcome.
+
+A finished run can have an unverified receipt. Choose **Receipt** to check the recorded evidence and download it. A mismatch can also indicate a difference in event formats. Keep the original and copy the diagnostic for the project owner. If the check is unavailable, reconnect and try again.
 
 ## Review changes in Decision Desk
 
-Decision Desk places changed files and proof artifacts under **Places** on the left, the selected diff in the center, and available workflow options pinned along the bottom bar.
+Decision Desk keeps the workflow stage above the review. Use the section buttons to switch between the plan, changed files, proof, findings, questions and notes as they become available. **Places** opens the full index. On wide screens the right panel keeps the question, open findings and consequences beside the evidence. In a narrow window the decision controls stay at the bottom.
 
 ![Decision Desk displays changed files, inline line-anchored review notes, and the pinned Approve and Adjust decision bar.](../assets/decision.png)
 
-1. Select a file under **Places** and click a line (or **Shift+click** for a range).
+1. Open **Changes** or select a file under **Places** and tap a line number. To select a range, choose **Extend selection** and tap the other line. A keyboard also supports **Shift+click**.
 2. Write concrete revision feedback—for example, *“Cap backoff at 30 seconds and cover attempt 64 overflow.”*—and choose **Keep note**. Saving a note keeps the decision open.
 3. Inspect each option's destination before clicking (here, **Adjust** routes to `revise` while **Approve** continues to `ship`).
 4. Review the confirmation sheet and confirm. If another actor resolves or updates the decision while you read, reload to inspect the live revision.
@@ -46,6 +88,32 @@ Decision Desk places changed files and proof artifacts under **Places** on the l
 When a decision asks an owning team to authorize a published operation, **The change** and the confirmation sheet display the requester-submitted operation inputs read-only with control characters escaped.
 
 Use **Copy link** to share a deep link preserving `?place=` and `?lines=` (recipients still authenticate with their own permissions).
+
+Signing pauses if the browser loses its connection. After you reconnect, review any changes before confirming. If another person replies first, the decision shows their recorded choice.
+
+Inbox offers **Resume private note** when you leave a draft on a passage. It restores the passage and selection in the same tab. Signing sends your answers. Any unsent notes stay private under **Private notes** in the closed decision. You can copy the text or discard each note.
+
+If you leave the start dialog to fix a prerequisite, choose **Recheck and continue** to check the same inputs again. In **Runs**, confirm the run and revision before you stop or resume it. If the connection drops, wait for the run list to refresh. If another client changes the run, close the dialog and review the new state before you try again. A budget grant increases the chosen limit. Resume a stopped run separately.
+
+## Handle a failure during a review
+
+1. Choose **Review failures** when a different run needs help. The alert leaves your current editor open.
+2. Check the project, workflow, step, attempts and exit code. If details are missing, refresh them before you confirm.
+3. **Retry step** uses the same base. **Stop run** ends this attempt. To check a new commit, stop the run, commit the fix and choose **Prepare correction**.
+4. Review the inputs and start the correction. The original workspace, project and workflow stay fixed even when you open the run from another project. A correction gets a new work item. If the repository or workspace changes, start a separate run. When the correction finishes, choose **Verify receipt**. **Delivery → Work items → History** links the correction to its source and shows delivery checks by commit.
+5. Choose **Back to my work** to return to the open review and its text selection.
+
+If the correction still points to the original commit, commit your fix and check readiness again. Choose **Repeat on the same commit** only when you intend to test the same base.
+
+[Practice with a missing file](../tutorial.md#recover-from-a-failed-command)
+
+## Compare periods in Health
+
+Choose a project and period. Open a contributing run and use the browser Back button to return to the report, workflow and selected row. Health compares runs that start in adjacent periods of equal length. Each boundary belongs to the later period. Dates label the ends of rolling 24-hour intervals in UTC. Project metrics cover all accessible workspaces. Opening a project in **Runs** keeps it filtered to the selected workspace.
+
+Choose a workflow and select a metric to chart it. In **Volume**, switch between daily and weekly counts for longer periods. Use the arrow keys on the chart or choose **Table**, then open a date to inspect the runs behind the value. **Previous period** toggles the comparison. **Needs intervention** narrows the list to waiting and stopped runs.
+
+Delivery rate and median duration use finished runs. The daemon reports median duration for a whole project period. Rework counts runs that visit a step more than once. Cost trends use $3 per million weighted tokens and include every start in the cost per delivery. **System snapshot** shows the daemon’s totals and pricing for all workflows, along with safety and flaky test data. Retention, permissions and missing run details can limit trends. A change in pricing basis can prevent a comparison of the daemon’s cost figures.
 
 ## Failure and cap decisions
 
@@ -65,17 +133,23 @@ Each option's button carries the engine's label, such as **apply the new runner 
 - When the engine refuses your answer, such as an amount it cannot read or a runner the organization forbids, its words show under the field, your text stays in the field and the decision stays open.
 - After `rebind`, the page says what the engine applied, which is what your configuration gave when you signed: `applied runners.builder  claude / opus -> codex / gpt-5.3-codex`. After `grant`, it says what the engine granted: `granted node sort 7m 30s more of wall time`.
 
-To raise a stopped run's cap without a decision, choose **Grant cap…** on its row under **Work → Runs**. Pick any cap, and for a cap a node holds pick a node of the run or leave **the whole run**; the token budget is the run's alone, so it asks for no node. Type the amount in the cap's notation, such as `10m` or `20,000`. The engine's refusal shows under the field, and after a grant the page shows the engine's answer beside the run's short id, such as `granted node sort 10m more of wall time`, until you open the dialog again or leave the page.
+To raise a stopped run's cap without a decision, choose **Grant cap…** on its row under **Runs**. Pick any cap, and for a cap a node holds pick a node of the run or leave **the whole run**; the token budget is the run's alone, so it asks for no node. Type the amount in the cap's notation, such as `10m` or `20,000`. The engine's refusal shows under the field, and after a grant the page shows the engine's answer beside the run's short id, such as `granted node sort 10m more of wall time`, until you open the dialog again or leave the page.
 
 ## Edit a workflow in Studio
 
-Choose **Studio** and open a workflow. Gray edges represent `after` ordering; royal-blue branches show revision routes to standby steps.
+Open the workflow from a run to inspect its trace. Studio selects the step that needs attention when the current definition contains it. If you choose a step or the workflow overview while the trace loads, Studio keeps your choice. Subsequent updates leave your selection in place.
 
-![Workflow Studio shows the workflow graph, standby revision branch, and live Properties, YAML, and Run inspector.](../assets/studio.png)
+In **Workflows**, search by name or description and filter by source. Select a workflow to preview its map or YAML, then choose **Open in Studio**. Choose **← Workflows** to return to the catalog with your search and selection. **Recent** shows up to eight definitions you open in the current workspace and project while they remain in the local cache. Press **Cmd+K** or **Ctrl+K** and search for a workflow name to open it directly. Check the source beside the name when a personal and a project copy coexist.
 
-- Select any node to inspect **Properties**, switch to **YAML** to edit text directly, or use **Overlay run** to compare a live execution against the graph.
-- Studio checks the workflow instantly in the browser via `yunta-domain-wasm` and confirms with the daemon before showing **Valid**.
-- Canvas edits and YAML text edits share one undo/redo stack and preserve YAML comments and key ordering. Pack-provided workflows open read-only; project saves enforce compare-and-swap revisions so concurrent edits never overwrite silently.
+**Workspace → Projects** opens the selected project's copy. Pack workflows and projects with read access open read-only. Within a workspace the save menu offers projects where you have run access. If access changes during editing, your unsaved work stays in the tab.
+
+![Workflow Studio shows the workflow graph, standby revision branch and inspector.](../assets/studio.png)
+
+- Select a step on the canvas or in the node menu. Gray edges show `after` ordering. Blue branches show revision routes to standby steps. Turn on **Focus connections** and choose **Fit related** to frame the step and its neighbors. Open the link count to follow a connection. **Canvas only** and **Expand inspector** give either pane more space.
+- Use **Add node** to insert a step. In **Properties**, choose **Runs after** or **Runs before**, select another step and choose **Connect**. Edit gate options and failure routes on the same panel.
+- **Apply** writes a pending field to the draft. **Cancel** drops that edit. Switch to **YAML** for direct edits. Both views share undo and redo. Canvas edits preserve comments and key ordering.
+- **Changes** compares the draft with the last load or save. **Download YAML** keeps a local copy of the applied draft. When you leave with unsaved edits, choose **Cancel** to stay in Studio or **Discard and leave** to drop them. If the saved revision changes, download your work before reloading and reconciling the two copies.
+- Studio checks the workflow in the browser using `yunta-domain-wasm` and confirms with the daemon before showing **Valid**. **Trace** overlays a matching run on the graph and links to its details.
 
 [Write a workflow from scratch](writing-workflows.md) · [Share a workflow pack](writing-packs.md)
 
@@ -86,8 +160,8 @@ Choose **Studio** and open a workflow. Gray edges represent `after` ordering; ro
 | Check rework, waiting runs, and spend | [Health](metrics-rag-and-learning.md) |
 | Inspect sources or review learning proposals | [Knowledge](knowledge-sources.md) or [Learning](learning.md) |
 | Edit project settings or apply migrations | [Settings](configure.md) or [Daemon](recovery.md) |
-| Inspect providers, gateway status, or installed packs | Command palette (`Cmd+K` / `Ctrl+K`) → **Providers** (shows gateway origin, access class, and policy state; unreachable gateways link directly from readiness checks) |
-| Follow queued PRs or multi-repo rollouts | **Work → Merge Queue** or **Work → Initiatives** |
+| Inspect providers, gateway status, or installed packs | **More → Providers** for gateway origin, access class and policy state, or **More → Packs** for installed packs |
+| Follow queued PRs or multi-repo rollouts | **Delivery → Merge Queue** or **Delivery → Initiatives** |
 
 ## Local loopback access and troubleshooting
 

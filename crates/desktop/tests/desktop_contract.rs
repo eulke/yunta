@@ -511,6 +511,7 @@ async fn target_transport_streams_live_unix_push_and_epoch_fences_daemon_switche
                                     run_id: run_id.clone(),
                                     revision: 1,
                                     decisions: vec![DecisionSummaryView {
+                                        can_resolve: None,
                                         id: dec_id.clone(),
                                         node: NodePath::parse("plan-gate").unwrap(),
                                         kind: yunta_domain::event::DecisionKind::Gate,
@@ -846,7 +847,7 @@ async fn gpui_plan_review_canvas_and_all_six_factory_views_render_and_enforce_co
 
     // Exercise Work subtabs, Health Table toggle + PolicyOff, and Cmd+, Settings 3-scope diff preview.
     store.update(&mut main_cx, |s, cx| {
-        s.open_factory_tab(FactorySection::Work);
+        s.open_factory_tab(FactorySection::Delivery);
         s.work_subtab = WorkSubtab::MergeQueue;
         cx.notify();
     });
@@ -902,7 +903,7 @@ async fn gpui_plan_review_canvas_and_all_six_factory_views_render_and_enforce_co
 
     // 4. Verify NoopNotificationService succeeds cleanly without side effects.
     assert!(yunta_desktop::NoopNotificationService
-        .notify_decision_waiting("69G5FAV", "plan-gate", "Approve?")
+        .notify_case(&yunta_desktop::inbox::InboxTarget::Run(run_id.clone()))
         .is_ok());
 }
 
@@ -1055,6 +1056,8 @@ async fn audit_regressions_questions_menu_readonly_guard_live_staleness_and_inpu
             }],
         }),
     };
+    live_store.connection_state = yunta_desktop::workspace::ConnectionState::Connected;
+    live_store.connected_role = Some(yunta_protocol::methods::Role::Approver);
     live_store.apply_decision_loaded(q_view);
     assert_eq!(
         live_store.preferred_arm_option(&dec_q, false),
@@ -1112,6 +1115,7 @@ async fn audit_regressions_questions_menu_readonly_guard_live_staleness_and_inpu
         run_id: run_id.clone(),
         revision: 2,
         decisions: vec![DecisionSummaryView {
+            can_resolve: None,
             id: dec_q.clone(),
             node: NodePath::parse("clarify").unwrap(),
             kind: DecisionKind::Questions,
@@ -3776,6 +3780,7 @@ async fn gpui_project_not_initialized_preflight_init_transition_and_overview_non
                         let wf = params["workflow"].as_str().unwrap_or("").to_string();
                         if !is_init {
                             Ok(serde_json::to_value(PreflightReport {
+                                execution: Default::default(),
                                 mode: yunta_protocol::methods::PreflightMode::Readiness,
                                 target: None,
                                 workflow: wf,
@@ -3805,6 +3810,7 @@ async fn gpui_project_not_initialized_preflight_init_transition_and_overview_non
                             .unwrap())
                         } else {
                             Ok(serde_json::to_value(PreflightReport {
+                                execution: Default::default(),
                                 mode: yunta_protocol::methods::PreflightMode::Readiness,
                                 target: None,
                                 workflow: wf,
@@ -4221,6 +4227,7 @@ async fn gpui_start_run_live_typing_preflight_invalidation_double_click_guard_an
                         }
                         if fail_not_init.load(Ordering::Acquire) {
                             return Ok(serde_json::to_value(PreflightReport {
+                                execution: Default::default(),
                                 mode: yunta_protocol::methods::PreflightMode::Readiness,
                                 target: None,
                                 workflow: wf,
@@ -4238,6 +4245,7 @@ async fn gpui_start_run_live_typing_preflight_invalidation_double_click_guard_an
                             .unwrap());
                         }
                         Ok(serde_json::to_value(PreflightReport {
+                            execution: Default::default(),
                             mode: yunta_protocol::methods::PreflightMode::Readiness,
                             target: None,
                             workflow: wf,
@@ -5077,6 +5085,7 @@ async fn gpui_live_push_preserves_dirty_settings_draft_and_avoids_preflight_spam
                     })
                     .unwrap()),
                     Method::RunPreflight => Ok(serde_json::to_value(PreflightReport {
+                        execution: Default::default(),
                         mode: yunta_protocol::methods::PreflightMode::Readiness,
                         target: None,
                         workflow: params["workflow"]
@@ -5208,6 +5217,7 @@ async fn gpui_live_push_preserves_dirty_settings_draft_and_avoids_preflight_spam
                 session_id: yunta_domain::id::SessionId::parse("01ARZ3NDEKTSV4RRFFQ69G5FC3")
                     .unwrap(),
                 seq,
+                tool_call: None,
                 turn: Some(1),
                 kind: "voice".to_string(),
                 text: text.to_string(),
@@ -5302,6 +5312,7 @@ async fn gpui_live_push_preserves_dirty_settings_draft_and_avoids_preflight_spam
             run_id: sample_run_id.clone(),
             session_id: yunta_domain::id::SessionId::parse("01ARZ3NDEKTSV4RRFFQ69G5FC3").unwrap(),
             seq: 3,
+            tool_call: None,
             turn: Some(2),
             kind: "voice".to_string(),
             text: "Still streaming...".to_string(),
@@ -5453,6 +5464,7 @@ async fn gpui_maintenance_recovery_checks_start_run_again_and_hydrates_backgroun
                         "next_cursor": null
                     })),
                     Method::RunPreflight => Ok(serde_json::to_value(PreflightReport {
+                        execution: Default::default(),
                         mode: yunta_protocol::methods::PreflightMode::Readiness,
                         target: None,
                         workflow: params["workflow"]
@@ -6156,6 +6168,10 @@ fn gpui_steer_rollback_run_delete_resync_and_decision_mark_opened_hold(cx: &mut 
     }
 
     impl DesktopTransport for HardeningTransport {
+        fn connected_role(&self) -> Option<yunta_protocol::methods::Role> {
+            Some(yunta_protocol::methods::Role::Admin)
+        }
+
         fn invoke<'a>(
             &'a self,
             method: Method,
@@ -6304,6 +6320,14 @@ fn gpui_steer_rollback_run_delete_resync_and_decision_mark_opened_hold(cx: &mut 
                         trust: Default::default(),
                         notices: Vec::new(),
                     })),
+                    Method::RunGet => {
+                        let rows = self.runs.lock().unwrap();
+                        let run = rows
+                            .iter()
+                            .find(|run| params["run_id"] == run.id.as_str())
+                            .unwrap();
+                        Ok(json!(run))
+                    }
                     Method::RunList => {
                         self.resync_run_list_calls.fetch_add(1, Ordering::SeqCst);
                         let items = self.runs.lock().unwrap().clone();
@@ -6348,6 +6372,18 @@ fn gpui_steer_rollback_run_delete_resync_and_decision_mark_opened_hold(cx: &mut 
     stopped_seed.revision = 3;
     let mut live_seed = make_test_run(run_live_id.clone(), RunStatus::Running, "ship");
     live_seed.revision = 4;
+    live_seed.sessions.push(yunta_protocol::views::SessionView {
+        id: yunta_domain::id::SessionId::example(),
+        node: yunta_domain::id::NodePath::parse("ship").unwrap(),
+        visit: 1,
+        runner: "test".into(),
+        provider: "test".into(),
+        model: "test".into(),
+        active: true,
+        parked: false,
+        accounting: None,
+        backend: yunta_domain::launch::SandboxBackend::External,
+    });
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -6413,6 +6449,7 @@ fn gpui_steer_rollback_run_delete_resync_and_decision_mark_opened_hold(cx: &mut 
         }
     };
 
+    wait_until(cx, &|s| s.is_admin());
     // 1. Failing steer rolls back optimistic turn and restores steer_draft cleanly.
     conn.update(cx, |c, cx| {
         c.steer_session(run_live_id.clone(), "Check edge cases".to_string(), cx);
@@ -6607,6 +6644,42 @@ fn gpui_steer_rollback_run_delete_resync_and_decision_mark_opened_hold(cx: &mut 
     store.read_with(cx, |s, _| {
         assert_eq!(s.packs[0].name, "proj-pack");
         assert_eq!(s.global_packs[0].name, "global-pack");
+    });
+
+    let (decision_id, revision, mut decisions) = {
+        let mut rows = tx.runs.lock().unwrap();
+        let run = rows.iter_mut().find(|run| run.id == run_live_id).unwrap();
+        run.revision += 1;
+        run.decisions[0].can_resolve = Some(false);
+        (
+            run.decisions[0].id.clone(),
+            run.revision,
+            run.decisions.clone(),
+        )
+    };
+    decisions[0].can_resolve = None;
+    assert!(store.read_with(cx, |s, _| s.can_answer_decision(&decision_id)));
+    notify_tx
+        .send(EpochNotification {
+            generation: 0,
+            notification: SubscriptionEvent::DecisionsChanged {
+                topic: "decisions".into(),
+                run_id: run_live_id.clone(),
+                revision,
+                decisions,
+            }
+            .into_notification(),
+        })
+        .unwrap();
+    wait_until(cx, &|s| !s.can_answer_decision(&decision_id));
+    store.read_with(cx, |s, _| {
+        assert!(s.open_decisions[&run_live_id]
+            .iter()
+            .any(|d| d.id == decision_id));
+        assert!(s
+            .runs
+            .iter()
+            .any(|r| r.id == run_live_id && r.revision == revision));
     });
 
     // 7. SubscriptionEvent::RunDeleted removes the run; ResyncRequired triggers full refresh.
@@ -7036,7 +7109,12 @@ fn resync_reconciles_deleted_runs_and_file_cache_isolates_worktrees() {
     );
 
     // Late failed steer rollback and late existing-run update for deleted run_a must NOT resurrect it.
-    store.rollback_optimistic_steer(&run_a, 1, "queued steer");
+    store.rollback_optimistic_steer(
+        &run_a,
+        &(yunta_domain::id::SessionId::example(), 1),
+        1,
+        "queued steer",
+    );
     let late_deleted = make_test_run(run_a.clone(), RunStatus::Stopped, "ship");
     store.apply_existing_run_update(late_deleted);
     assert!(
@@ -7266,6 +7344,7 @@ fn a_refusal_after_a_daemon_switch_asks_for_the_focus_again() {
     let refused = |store: &mut DesktopStore| {
         store.start_draft_mut().workflow = "ship".to_string();
         store.take_start_report(PreflightReport {
+            execution: Default::default(),
             mode: yunta_protocol::methods::PreflightMode::Launch,
             target: None,
             workflow: "ship".to_string(),
@@ -7400,6 +7479,7 @@ fn providers_view_renders_gateway_metadata_and_gateway_unavailable_preflight(
                         Ok(serde_json::to_value(Vec::<ProviderModelCatalogView>::new()).unwrap())
                     }
                     Method::RunPreflight => Ok(serde_json::to_value(PreflightReport {
+                        execution: Default::default(),
                         mode: yunta_protocol::methods::PreflightMode::Readiness,
                         target: None,
                         workflow: "ship".to_string(),
@@ -7519,6 +7599,858 @@ fn providers_view_renders_gateway_metadata_and_gateway_unavailable_preflight(
             |i| matches!(&i.kind, PreflightIssueKind::GatewayUnavailable { provider } if provider == "claude-corp")
         )));
     });
+}
+
+/// A repeat snapshot, changing access and a planned stop leave the count tied to actions.
+/// Reached by: `crates/protocol/src/methods.rs`, `crates/protocol/src/views.rs`
+#[test]
+fn inbox_counts_actionable_cases_and_orders_real_deadlines() {
+    use yunta_domain::event::{RunStatus, StopReason};
+    use yunta_domain::id::{DecisionId, RunId, Timestamp};
+    use yunta_protocol::methods::Role;
+    let live = DaemonOption {
+        id: "local:test".into(),
+        label: "local".into(),
+        is_remote: false,
+        is_preview: false,
+    };
+    let mut store = DesktopStore::new(live.clone(), vec![live], Default::default(), None);
+    store.connected_role = Some(Role::Approver);
+    store.connection_state = yunta_desktop::workspace::ConnectionState::Connected;
+    let mut waiting = make_test_run(RunId::example(), RunStatus::Waiting, "review");
+    let mut second = waiting.decisions[0].clone();
+    second.id = DecisionId::parse("01ARZ3NDEKTSV4RRFFQ69G5FDY").unwrap();
+    second.expires_at = Some(Timestamp(4567));
+    waiting.decisions.push(second.clone());
+    let mut stopped = make_test_run(
+        RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FBW").unwrap(),
+        RunStatus::Stopped,
+        "check",
+    );
+    stopped.decisions.clear();
+    stopped.stop_reason = Some(StopReason::Person);
+    store.apply_runs_snapshot(vec![waiting.clone(), stopped.clone()]);
+    assert_eq!(store.pending_decision_count(), 2);
+    assert_eq!(store.all_open_decisions()[0].1.id, second.id);
+    stopped.stop_reason = Some(StopReason::EngineFault {
+        fault_id: "f1".into(),
+    });
+    store.apply_run_update(stopped.clone());
+    store.apply_run_update(stopped.clone());
+    assert_eq!(store.pending_decision_count(), 3);
+    store.connected_role = Some(Role::Runner);
+    assert_eq!(store.pending_decision_count(), 1);
+    store.connected_role = Some(Role::Viewer);
+    assert_eq!(store.pending_decision_count(), 0);
+    assert_eq!(store.all_open_decisions().len(), 2);
+    store.connected_role = Some(Role::Approver);
+    stopped.status = RunStatus::Running;
+    stopped.stop_reason = None;
+    store.apply_run_update(stopped);
+    assert_eq!(store.pending_decision_count(), 2);
+    second.can_resolve = Some(false);
+    waiting.decisions = vec![second.clone()];
+    waiting.revision += 1;
+    store.apply_run_update(waiting);
+    assert_eq!(store.pending_decision_count(), 0);
+    assert_eq!(store.all_open_decisions().len(), 1);
+    assert!(!store.can_answer_decision(&second.id));
+    assert!(store
+        .can_arm_confirmation(&second.id, &OptionId::parse("accept").unwrap())
+        .is_err());
+}
+
+/// The Inbox spans the daemon. Existing runs use grants on their own project,
+/// including grants from another workspace, independent of the launch picker.
+/// Reached by: `crates/desktop/src/inbox.rs`, `crates/desktop/src/workspace.rs`
+#[test]
+fn inbox_counts_only_project_actions_even_when_the_picker_targets_another_project() {
+    use yunta_domain::event::{RunStatus, StopReason};
+    use yunta_domain::id::RunId;
+    use yunta_domain::workspaces::{Access, Workspace, WorkspaceListResult};
+    use yunta_protocol::methods::Role;
+
+    let live = DaemonOption {
+        id: "local:scoped".into(),
+        label: "local".into(),
+        is_remote: false,
+        is_preview: false,
+    };
+    let mut store = DesktopStore::new(live.clone(), vec![live], Default::default(), None);
+    store.connected_role = Some(Role::Approver);
+    let mut review = make_test_run(RunId::example(), RunStatus::Waiting, "review");
+    review.project = Some("api".into());
+    review.target = None;
+    review.decisions[0].can_resolve = None;
+    let decision = review.decisions[0].id.clone();
+    let mut stopped = make_test_run(
+        RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FBW").unwrap(),
+        RunStatus::Stopped,
+        "check",
+    );
+    stopped.project = review.project.clone();
+    stopped.target = None;
+    stopped.decisions.clear();
+    stopped.stop_reason = Some(StopReason::EngineFault {
+        fault_id: "f1".into(),
+    });
+    store.apply_runs_snapshot(vec![review, stopped]);
+    let grant = |id: &str, project: &str, access| Workspace {
+        id: id.into(),
+        projects: vec![project.into()],
+        project_access: Some(std::collections::BTreeMap::from([(project.into(), access)])),
+        ..Default::default()
+    };
+    let catalog = |api| WorkspaceListResult {
+        items: vec![
+            grant("docs-team", "docs", Access::Approve),
+            grant("auditors", "api", Access::Read),
+            grant("api-team", "api", api),
+        ],
+        can_manage: false,
+    };
+    store.apply_workspace_catalog(catalog(Access::Read), Some(true));
+    assert!(store.select_workspace(Some("docs-team".into()), None));
+    assert!(store.can_start_run());
+    assert_eq!(store.inbox_targets().len(), 2);
+    assert_eq!(store.pending_decision_count(), 0);
+    assert!(!store.can_answer_decision(&decision));
+    store.apply_workspace_catalog(catalog(Access::Run), Some(true));
+    assert_eq!(store.pending_decision_count(), 1);
+    assert!(!store.can_answer_decision(&decision));
+    store.apply_workspace_catalog(catalog(Access::Approve), Some(true));
+    assert_eq!(store.pending_decision_count(), 2);
+    assert!(store.can_answer_decision(&decision));
+    assert!(store.select_workspace(None, None));
+    assert!(store.can_open_start_form());
+    assert!(
+        !store.can_start_run(),
+        "multiple destinations need a choice"
+    );
+    store.apply_workspace_catalog(catalog(Access::Read), Some(true));
+    assert_eq!(store.pending_decision_count(), 0);
+}
+
+/// A private note and a last-known badge survive a disconnect. A confirmation does not.
+#[test]
+fn inbox_interruption_keeps_private_text_and_blocks_stale_confirmation() {
+    use yunta_desktop::workspace::ConnectionState;
+    use yunta_protocol::methods::Role;
+    let option = DaemonOption {
+        id: "preview".into(),
+        label: "preview".into(),
+        is_remote: false,
+        is_preview: true,
+    };
+    let mut store = DesktopStore::new(option.clone(), vec![option], Default::default(), None);
+    let (run, decision) = store.all_open_decisions().remove(0);
+    let approve = OptionId::parse("approve").unwrap();
+    store.open_decision_tab(&run, &decision.id);
+    store.set_note_draft("line".into(), "private".into());
+    store.connection_state = ConnectionState::Disconnected("offline".into());
+    assert_eq!(store.pending_decision_count(), 1);
+    assert!(store.can_arm_confirmation(&decision.id, &approve).is_err());
+    store.connection_state = ConnectionState::Connected;
+    store.connected_role = Some(Role::Runner);
+    assert!(store.can_arm_confirmation(&decision.id, &approve).is_err());
+    store.connected_role = Some(Role::Approver);
+    let mut update = store.active_run().unwrap().clone();
+    store.mark_place_opened_for_decision(&run, &decision.id, "summary");
+    update.decisions[0].note_count += 1;
+    update.revision += 1;
+    store.apply_run_update(update);
+    assert!(store
+        .opened_places_for_decision(&run, &decision.id)
+        .is_empty());
+    assert_eq!(
+        store.active_session().unwrap().note_drafts["line"],
+        "private"
+    );
+}
+
+/// A request that never returns a verdict stays retryable without reporting a bad receipt.
+/// Reached by: `crates/desktop/src/inbox.rs`
+#[test]
+fn receipt_verification_distinguishes_no_response_from_a_rejected_receipt() {
+    use yunta_desktop::inbox::{Inbox, ReceiptCheck};
+    use yunta_domain::event::RunStatus;
+    use yunta_domain::id::{Digest, RunId};
+    use yunta_protocol::views::VerifyReport;
+
+    let mut run = make_test_run(RunId::example(), RunStatus::Finished, "check");
+    let digest = Digest::of_bytes(b"receipt");
+    run.receipt = Some(digest.clone());
+    let mut inbox = Inbox::default();
+    inbox.begin_check(run.id.clone(), digest.clone());
+    inbox.finish_check(&run.id, &digest, Err("Disconnected".into()));
+    assert_eq!(
+        inbox.check(&run),
+        Some(&ReceiptCheck::Unavailable("Disconnected".into()))
+    );
+
+    inbox.begin_check(run.id.clone(), digest.clone());
+    let report = VerifyReport {
+        run_id: run.id.clone(),
+        ok: false,
+        receipt_digest: Some(digest.clone()),
+        reasons: vec!["Log digest mismatch".into()],
+        receipt: None,
+    };
+    inbox.finish_check(&run.id, &digest, Ok(report));
+    assert_eq!(
+        inbox.check(&run),
+        Some(&ReceiptCheck::Failed("Log digest mismatch".into()))
+    );
+}
+
+#[test]
+fn receipt_verification_cannot_move_to_another_delivery() {
+    use yunta_desktop::inbox::{Inbox, ReceiptCheck};
+    use yunta_domain::event::RunStatus;
+    use yunta_domain::id::{Digest, RunId};
+    use yunta_protocol::views::VerifyReport;
+    let mut run = make_test_run(RunId::example(), RunStatus::Finished, "check");
+    let original = Digest::of_bytes(b"one");
+    let next = Digest::of_bytes(b"two");
+    run.receipt = Some(original.clone());
+    let mut inbox = Inbox::default();
+    let report = VerifyReport {
+        run_id: run.id.clone(),
+        ok: true,
+        receipt_digest: Some(original.clone()),
+        reasons: vec![],
+        receipt: None,
+    };
+    inbox.begin_check(run.id.clone(), original.clone());
+    assert_eq!(inbox.check(&run), Some(&ReceiptCheck::Checking));
+    inbox.finish_check(&run.id, &original, Ok(report.clone()));
+    assert_eq!(inbox.check(&run), Some(&ReceiptCheck::Verified));
+    run.receipt = Some(next.clone());
+    assert_eq!(inbox.check(&run), None);
+    inbox.begin_check(run.id.clone(), next.clone());
+    inbox.finish_check(&run.id, &original, Ok(report.clone()));
+    assert_eq!(inbox.check(&run), Some(&ReceiptCheck::Checking));
+    inbox.finish_check(&run.id, &next, Ok(report));
+    assert!(matches!(
+        inbox.check(&run),
+        Some(ReceiptCheck::Unavailable(_))
+    ));
+}
+
+/// A new workflow appears among runnable definitions on save. A trip to Runs keeps the active delivery tab.
+/// Reached by: `crates/desktop/src/windows/main_window.rs`, `crates/desktop/src/windows/main_window/navigation.rs`, `crates/desktop/src/workspace.rs`, `crates/desktop/src/views/factory_views.rs`, `crates/desktop/src/views/canvas.rs`, `crates/desktop/src/connection.rs`
+#[gpui::test]
+fn navigation_keeps_workflows_and_delivery_distinct(cx: &mut TestAppContext) {
+    use yunta_desktop::workspace::{FactorySection, TabKind, WorkSubtab};
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (store, connection) = cx.update(|cx| {
+        cx.bind_keys(build_keybindings());
+        let preview = DaemonTarget::OfflinePreview.to_option();
+        let mut state = DesktopStore::new(preview.clone(), vec![preview], Default::default(), None);
+        state.open_inbox();
+        state.inbox.return_to = None;
+        let store = cx.new(|_| state);
+        let connection = cx.new(|cx| {
+            DaemonConnection::new(
+                Arc::new(StubTransport),
+                rt.handle().clone(),
+                store.clone(),
+                cx,
+            )
+        });
+        (store, connection)
+    });
+    let main = cx.add_window(|window, cx| {
+        let view = MainWindow::new(store.clone(), connection.clone(), window, cx);
+        window.focus(&gpui::Focusable::focus_handle(&view, cx), cx);
+        view
+    });
+    let mut ui = VisualTestContext::from_window(main.into(), cx);
+    ui.run_until_parked();
+    let click = |ui: &mut VisualTestContext, selector: &'static str| {
+        let bounds = ui
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("Missing {selector}"));
+        ui.simulate_click(bounds.center(), gpui::Modifiers::none());
+        ui.run_until_parked();
+    };
+    assert!(ui.debug_bounds("nav-workflow-studio").is_none());
+    click(&mut ui, "nav-workflows");
+    click(&mut ui, "workflow-catalog-fragua");
+    store.read_with(&ui, |s, _| {
+        assert!(
+            matches!(&s.active_session().unwrap().active_tab().unwrap().kind,
+            TabKind::Workflow {name} if name=="fragua")
+        );
+    });
+    click(&mut ui, "workflow-back");
+    store.read_with(&ui, |s, _| {
+        assert!(matches!(
+            s.active_session().unwrap().active_tab().unwrap().kind,
+            TabKind::FactoryView {
+                section: FactorySection::Workflows
+            }
+        ));
+    });
+    click(&mut ui, "new-workflow");
+    ui.simulate_input("release-check");
+    ui.run_until_parked();
+    click(&mut ui, "create-workflow");
+    store.read_with(&ui, |s, _| {
+        let draft = &s.workflow_editors["release-check"];
+        assert!(draft.is_dirty() && draft.revision.is_none());
+        assert!(draft.check_view.as_ref().is_some_and(|check| check.ok));
+        assert!(!s.workflows.iter().any(|wf| wf.name == "release-check"));
+    });
+    click(&mut ui, "workflow-back");
+    click(&mut ui, "workflow-search");
+    ui.simulate_input("release");
+    ui.run_until_parked();
+    assert!(ui.debug_bounds("workflow-catalog-fragua").is_none());
+    click(&mut ui, "workflow-catalog-release-check");
+    click(&mut ui, "wf-save-btn");
+    store.read_with(&ui, |s, _| {
+        assert!(!s.workflow_editors["release-check"].is_dirty());
+        assert!(s.workflows.iter().any(|wf| wf.name == "release-check"));
+    });
+    click(&mut ui, "workflow-back");
+    store.update(&mut ui, |s, cx| {
+        s.connected_role = Some(yunta_protocol::methods::Role::Viewer);
+        cx.notify();
+    });
+    ui.run_until_parked();
+    assert!(ui.debug_bounds("new-workflow").is_none());
+    click(&mut ui, "nav-delivery");
+    click(&mut ui, "work-subtab-initiatives");
+    assert!(ui.debug_bounds("work-subtab-runs").is_none());
+    click(&mut ui, "nav-runs");
+    assert!(ui.debug_bounds("work-subtab-initiatives").is_none());
+    assert!(ui.debug_bounds("work-open-start-run-btn").is_none());
+    store.update(&mut ui, |s, cx| {
+        s.connected_role = Some(yunta_protocol::methods::Role::Admin);
+        cx.notify();
+    });
+    ui.run_until_parked();
+    assert!(ui.debug_bounds("nav-new-run").is_some());
+    assert!(ui.debug_bounds("nav-settings").is_some());
+    assert!(ui.debug_bounds("titlebar-new").is_none());
+    assert!(ui.debug_bounds("titlebar-settings").is_none());
+    assert!(ui.debug_bounds("work-open-start-run-btn").is_none());
+    store.update(&mut ui, |s, cx| {
+        s.left_dock_open = false;
+        cx.notify();
+    });
+    ui.run_until_parked();
+    assert!(ui.debug_bounds("nav-new-run").is_none());
+    assert!(ui.debug_bounds("titlebar-new").is_some());
+    assert!(ui.debug_bounds("titlebar-settings").is_some());
+    assert!(ui.debug_bounds("work-open-start-run-btn").is_none());
+    store.update(&mut ui, |s, cx| {
+        s.left_dock_open = true;
+        cx.notify();
+    });
+    ui.run_until_parked();
+    click(&mut ui, "nav-delivery");
+    store.read_with(&ui, |s, _| {
+        assert_eq!(s.work_subtab, WorkSubtab::Initiatives);
+        let session = s.active_session().unwrap();
+        assert_eq!(session.active_tab().unwrap().title, "Delivery");
+        assert!(session.open_tabs.iter().any(|t| t.title == "Runs"));
+        assert!(session.open_tabs.iter().any(|t| t.title == "fragua.yaml"));
+    });
+}
+
+/// Native fields and Advanced YAML share one draft. A pending edit cannot be saved,
+/// and reset removes the override while preserving surrounding comments and keys.
+/// Reached by: `crates/desktop/src/workspace.rs`, `crates/desktop/src/connection.rs`, `crates/desktop/src/views/factory_views/settings.rs`, `crates/desktop/src/views/factory_views.rs`
+#[gpui::test]
+fn native_settings_patch_the_selected_layer_and_keep_pending_text(cx: &mut TestAppContext) {
+    use yunta_desktop::workspace::ConfigScope;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (store, connection) = cx.update(|cx| {
+        cx.bind_keys(build_keybindings());
+        let preview = DaemonTarget::OfflinePreview.to_option();
+        let mut s = DesktopStore::new(preview.clone(), vec![preview], Default::default(), None);
+        s.open_inbox();
+        let store = cx.new(|_| s);
+        let connection = cx.new(|cx| {
+            DaemonConnection::new(
+                Arc::new(StubTransport),
+                rt.handle().clone(),
+                store.clone(),
+                cx,
+            )
+        });
+        (store, connection)
+    });
+    let main =
+        cx.add_window(|window, cx| MainWindow::new(store.clone(), connection.clone(), window, cx));
+    let mut ui = VisualTestContext::from_window(main.into(), cx);
+    ui.run_until_parked();
+    let click = |ui: &mut VisualTestContext, selector: &'static str| {
+        let bounds = ui
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("Missing {selector}"));
+        ui.simulate_click(bounds.center(), gpui::Modifiers::none());
+        ui.run_until_parked();
+    };
+    let layer = ConfigScope::Project;
+    let editor =
+        |ui: &VisualTestContext| store.read_with(ui, |s, _| s.config_editors[&layer].clone());
+    click(&mut ui, "nav-settings");
+    let original = editor(&ui);
+    click(&mut ui, "settings-set-defaults.ask-always");
+    let changed = editor(&ui);
+    assert!(changed.is_dirty());
+    assert!(changed.draft_source.contains("always"));
+    assert_eq!(original.saved_source, changed.saved_source);
+    click(&mut ui, "settings-reset-defaults.ask");
+    assert!(!editor(&ui).draft_source.contains("always"));
+    click(&mut ui, "settings-section-Limits");
+    click(&mut ui, "settings-edit-limits.weighted_tokens_per_run");
+    ui.simulate_input("invalid");
+    ui.run_until_parked();
+    click(&mut ui, "settings-apply");
+    assert!(ui.debug_bounds("settings-cancel").is_some());
+    assert!(ui.debug_bounds("settings-save-btn").is_none());
+    assert_eq!(editor(&ui).saved_source, original.saved_source);
+    click(&mut ui, "settings-cancel");
+    click(&mut ui, "settings-section-Runners");
+    click(&mut ui, "settings-add-runners");
+    ui.simulate_input("backup");
+    ui.run_until_parked();
+    click(&mut ui, "settings-field-provider");
+    ui.simulate_input("codex");
+    ui.run_until_parked();
+    click(&mut ui, "settings-field-model");
+    ui.simulate_input("local-model");
+    ui.run_until_parked();
+    click(&mut ui, "settings-apply");
+    let draft = editor(&ui).draft_source;
+    assert!(draft.contains("local-model"), "{draft}");
+    assert!(draft.contains("# Project repository policy") && draft.contains("cargo test"));
+    assert!(ui.debug_bounds("settings-edit-runners-backup").is_some());
+    click(&mut ui, "settings-mode");
+    assert!(ui.debug_bounds("settings-search").is_none());
+    click(&mut ui, "settings-mode");
+    assert_eq!(editor(&ui).draft_source, draft);
+    click(&mut ui, "settings-save-btn");
+    assert_eq!(editor(&ui).saved_source, draft);
+    assert!(!editor(&ui).is_dirty());
+}
+
+/// Reading the Inbox never acknowledges evidence. A link opens only its own review,
+/// and a private draft stays scoped when another decision or a global tab takes focus.
+/// Reached by: `crates/desktop/src/views/inbox.rs`, `crates/desktop/src/views/diff_and_plan.rs`, `crates/desktop/src/windows/main_window.rs`, `crates/desktop/src/windows/main_window/navigation.rs`, `crates/desktop/src/workspace.rs`
+#[gpui::test]
+fn inbox_links_and_open_runs_restore_the_right_review_and_unsent_passage(cx: &mut TestAppContext) {
+    use yunta_desktop::workspace::{FactorySection, TabKind};
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (store, connection, run, decision) = cx.update(|cx| {
+        cx.bind_keys(build_keybindings());
+        let preview = DaemonTarget::OfflinePreview.to_option();
+        let mut state = DesktopStore::new(preview.clone(), vec![preview], Default::default(), None);
+        let (run, summary) = state.all_open_decisions().remove(0);
+        state.open_inbox();
+        state.inbox.return_to = None;
+        let store = cx.new(|_| state);
+        let connection = cx.new(|cx| {
+            DaemonConnection::new(
+                Arc::new(StubTransport),
+                rt.handle().clone(),
+                store.clone(),
+                cx,
+            )
+        });
+        (store, connection, run, summary.id)
+    });
+    let main = cx.add_window(|window, cx| {
+        let view = MainWindow::new(store.clone(), connection.clone(), window, cx);
+        window.focus(&gpui::Focusable::focus_handle(&view, cx), cx);
+        view
+    });
+    let mut ui = VisualTestContext::from_window(main.into(), cx);
+    ui.run_until_parked();
+    let click = |ui: &mut VisualTestContext, selector: &'static str| {
+        let bounds = ui
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("Missing {selector}"));
+        ui.simulate_click(bounds.center(), gpui::Modifiers::none());
+        ui.run_until_parked();
+    };
+    store.read_with(&ui, |s, _| {
+        assert!(!s
+            .opened_places_for_decision(&run, &decision)
+            .contains("diff"));
+    });
+    click(&mut ui, "inbox-review");
+    store.read_with(&ui, |s, _| {
+        assert_eq!(s.active_run().unwrap().id, run);
+        assert!(s
+            .opened_places_for_decision(&run, &decision)
+            .contains("diff"));
+        assert!(s.armed_confirmation.is_none());
+    });
+    ui.simulate_keystrokes("n");
+    ui.simulate_input("Follow up");
+    ui.run_until_parked();
+    let key = store.read_with(&ui, |s, _| {
+        s.active_session()
+            .unwrap()
+            .note_drafts
+            .keys()
+            .next()
+            .cloned()
+            .unwrap()
+    });
+    click(&mut ui, "nav-runs");
+    store.read_with(&ui, |s, _| {
+        assert!(matches!(
+            s.active_session().unwrap().active_tab().unwrap().kind,
+            TabKind::FactoryView {
+                section: FactorySection::Runs
+            }
+        ));
+    });
+    click(
+        &mut ui,
+        Box::leak(format!("sidebar-run-{run}").into_boxed_str()),
+    );
+    store.read_with(&ui, |s, _| {
+        assert!(matches!(&s.active_session().unwrap().active_tab().unwrap().kind, TabKind::PlanReview { decision_id, .. } if *decision_id == decision));
+    });
+    click(&mut ui, "nav-inbox");
+    click(&mut ui, "inbox-unsent");
+    click(&mut ui, "resume-draft-0");
+    ui.simulate_input(" here");
+    ui.run_until_parked();
+    store.read_with(&ui, |s, _| {
+        assert_eq!(
+            s.active_session().unwrap().note_drafts[&key],
+            "Follow up here"
+        );
+        assert!(s.armed_confirmation.is_none());
+        assert_eq!(s.pending_decision_count(), 1);
+    });
+    store.update(&mut ui, |s, cx| {
+        s.connected_role = Some(yunta_protocol::methods::Role::Viewer);
+        cx.notify();
+    });
+    ui.run_until_parked();
+    assert!(ui.debug_bounds("diff-note-attach").is_none());
+    ui.simulate_input(" blocked");
+    ui.run_until_parked();
+    store.read_with(&ui, |s, _| {
+        assert_eq!(s.pending_decision_count(), 0);
+        assert_eq!(
+            s.active_session().unwrap().note_drafts[&key],
+            "Follow up here"
+        );
+    });
+}
+
+/// Actionable failures come before reviews. A viewer sees the same records without a badge.
+/// Reached by: `crates/desktop/src/inbox.rs`, `crates/desktop/src/workspace.rs`
+#[test]
+fn inbox_uses_one_order_for_open_decisions_progress_and_history() {
+    use yunta_desktop::inbox::InboxTarget;
+    use yunta_domain::event::{DecisionKind, RunStatus};
+    use yunta_domain::id::{DecisionId, RunId};
+    let preview = DaemonTarget::OfflinePreview.to_option();
+    let mut s = DesktopStore::new(preview.clone(), vec![preview], Default::default(), None);
+    let mut waiting = make_test_run(RunId::example(), RunStatus::Waiting, "review");
+    let review = waiting.decisions[0].id.clone();
+    let mut failure = waiting.decisions[0].clone();
+    failure.kind = DecisionKind::Failure;
+    failure.id = DecisionId::parse("01ARZ3NDEKTSV4RRFFQ69G5FDY").unwrap();
+    waiting.decisions.push(failure.clone());
+    let mut running = make_test_run(
+        RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FBW").unwrap(),
+        RunStatus::Running,
+        "build",
+    );
+    running.decisions.clear();
+    let mut finished = make_test_run(
+        RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FCW").unwrap(),
+        RunStatus::Finished,
+        "done",
+    );
+    finished.decisions.clear();
+    s.apply_runs_snapshot(vec![finished.clone(), running.clone(), waiting.clone()]);
+    assert_eq!(
+        s.inbox_targets(),
+        vec![
+            InboxTarget::Decision(waiting.id.clone(), failure.id),
+            InboxTarget::Decision(waiting.id, review),
+            InboxTarget::Run(running.id),
+            InboxTarget::Run(finished.id),
+        ]
+    );
+    assert_eq!(s.pending_decision_count(), 2);
+    s.connected_role = Some(yunta_protocol::methods::Role::Viewer);
+    assert_eq!(s.inbox_targets().len(), 4);
+    assert_eq!(s.pending_decision_count(), 0);
+}
+
+#[gpui::test]
+fn inbox_keyboard_handoff_returns_to_selected_private_text(cx: &mut TestAppContext) {
+    use yunta_domain::id::DecisionId;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (store, connection) = cx.update(|cx| {
+        cx.bind_keys(build_keybindings());
+        let preview = DaemonOption {
+            id: "preview".into(),
+            label: "Preview".into(),
+            is_remote: false,
+            is_preview: true,
+        };
+        let store =
+            cx.new(|_| DesktopStore::new(preview.clone(), vec![preview], Default::default(), None));
+        let connection = cx.new(|cx| {
+            DaemonConnection::new(
+                Arc::new(StubTransport),
+                rt.handle().clone(),
+                store.clone(),
+                cx,
+            )
+        });
+        (store, connection)
+    });
+    let main = cx.add_window(|window, cx| {
+        let view = MainWindow::new(store.clone(), connection.clone(), window, cx);
+        window.focus(&gpui::Focusable::focus_handle(&view, cx), cx);
+        view
+    });
+    let mut ui = VisualTestContext::from_window(main.into(), cx);
+    ui.run_until_parked();
+    ui.simulate_keystrokes("d n");
+    ui.simulate_input("keep this");
+    ui.simulate_keystrokes("shift-left shift-left shift-left shift-left");
+    let added = DecisionId::parse("01ARZ3NDEKTSV4RRFFQ69G5FDY").unwrap();
+    store.update(&mut ui, |s, cx| {
+        let mut run = s.active_run().unwrap().clone();
+        let mut summary = run.decisions[0].clone();
+        let mut new = s.loaded_decisions[&summary.id].clone();
+        assert_eq!(
+            s.active_session()
+                .unwrap()
+                .note_drafts
+                .values()
+                .next()
+                .map(String::as_str),
+            Some("keep this")
+        );
+        summary.id = added.clone();
+        new.id = added.clone();
+        run.decisions.push(summary);
+        run.revision += 1;
+        s.apply_run_update(run);
+        s.apply_decision_loaded(new);
+        cx.notify();
+    });
+    ui.run_until_parked();
+    ui.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-i down enter"
+    } else {
+        "ctrl-i down enter"
+    });
+    ui.run_until_parked();
+    store.read_with(&ui,|s,_| {
+        assert!(matches!(&s.active_session().unwrap().active_tab().unwrap().kind,yunta_desktop::TabKind::PlanReview{decision_id,..} if *decision_id==added));
+        assert_eq!(s.pending_decision_count(),2);
+    });
+    ui.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-shift-i"
+    } else {
+        "ctrl-shift-i"
+    });
+    ui.run_until_parked();
+    ui.simulate_input("selection");
+    ui.run_until_parked();
+    store.read_with(&ui, |s, _| {
+        let notes = &s.active_session().unwrap().note_drafts;
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes.values().next().unwrap(), "keep selection");
+    });
+}
+
+/// Reached by: `crates/domain/src/graph.rs`, `crates/domain/src/edit.rs`
+#[test]
+fn native_studio_projects_option_labels_and_rejects_cyclic_links_before_editing() {
+    use yunta_desktop::views::canvas::build_workflow_graph;
+    use yunta_desktop::workspace::WorkflowEditorState;
+    use yunta_domain::edit::WorkflowEdit;
+    use yunta_protocol::views::{WorkflowPlace, WorkflowSourceView};
+    let source = "version: 1\nnodes:\n  first: {kind: command, script: echo}\n  review:\n    kind: gate\n    after: [first]\n    options:\n      - { id: accept, label: Accept }\n      - { id: repeat, label: Again, to: first, max: 2 }\n";
+    let mut ed = WorkflowEditorState::from_source_view(WorkflowSourceView {
+        name: "flow".into(),
+        place: WorkflowPlace::Project,
+        source: source.into(),
+        revision: "expected".into(),
+        inputs: vec![],
+        gates: Default::default(),
+    });
+    let graph = build_workflow_graph(&ed.draft_source);
+    assert!(graph.edges.iter().any(|edge| edge.from == "review"
+        && edge.to == "first"
+        && edge.label.as_deref() == Some("repeat")));
+    let error = ed
+        .apply_workflow_edit(&WorkflowEdit::Connect {
+            from: "review".into(),
+            to: "first".into(),
+        })
+        .unwrap_err();
+    assert!(error.contains("first") && error.contains("review"));
+    assert_eq!(ed.draft_source, source);
+    assert!(!ed.is_dirty());
+}
+
+#[gpui::test]
+fn native_studio_toggles_focus_by_keyboard_without_disturbing_draft_or_camera(
+    cx: &mut TestAppContext,
+) {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (store, connection) = cx.update(|cx| {
+        cx.bind_keys(build_keybindings());
+        let preview = DaemonOption {
+            id: "preview".into(),
+            label: "Preview".into(),
+            is_remote: false,
+            is_preview: true,
+        };
+        let store =
+            cx.new(|_| DesktopStore::new(preview.clone(), vec![preview], Default::default(), None));
+        let connection = cx.new(|cx| {
+            DaemonConnection::new(
+                Arc::new(StubTransport),
+                rt.handle().clone(),
+                store.clone(),
+                cx,
+            )
+        });
+        (store, connection)
+    });
+    let (name,before) = store.update(cx,|s,cx| {
+        let(name,editor)=s.workflow_editors.iter_mut().next().unwrap();
+        editor.set_draft_source("version: 1\nnodes:\n  check:\n    kind: command\n    script: echo\n  review:\n    kind: gate\n    after: [check]\n    options:\n      - { id: accept, label: Accept }\n      - { id: repeat, label: Repeat, to: check, max: 2 }\n".to_owned());
+        editor.undo_stack.clear();
+        let snapshot=(name.clone(),editor.clone());
+        s.open_workflow_tab(snapshot.0.clone());
+        cx.notify();
+        snapshot
+    });
+    let main = cx.add_window(|window, cx| {
+        let view = MainWindow::new(store.clone(), connection.clone(), window, cx);
+        window.focus(&gpui::Focusable::focus_handle(&view, cx), cx);
+        view
+    });
+    let mut ui = VisualTestContext::from_window(main.into(), cx);
+    ui.run_until_parked();
+    ui.simulate_keystrokes("right f");
+    ui.run_until_parked();
+    store.read_with(&ui, |s, _| {
+        let editor = &s.workflow_editors[&name];
+        assert!(editor.focus_connections);
+        assert!(editor.selected_node.is_some());
+        assert_eq!(editor.draft_source, before.draft_source);
+    });
+    ui.simulate_keystrokes("f");
+    ui.run_until_parked();
+    store.read_with(&ui, |s, _| {
+        let editor = &s.workflow_editors[&name];
+        assert!(!editor.focus_connections);
+        assert_eq!(
+            (editor.pan_x, editor.pan_y, editor.zoom),
+            (before.pan_x, before.pan_y, before.zoom)
+        );
+        assert_eq!(editor.draft_source, before.draft_source);
+        assert!(editor.undo_stack.is_empty());
+    });
+    ui.simulate_keystrokes("right 2");
+    ui.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-a"
+    } else {
+        "ctrl-a"
+    });
+    ui.simulate_input("Run again");
+    ui.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-enter"
+    } else {
+        "ctrl-enter"
+    });
+    ui.run_until_parked();
+    store.read_with(&ui, |s, _| {
+        let editor = &s.workflow_editors[&name];
+        assert!(editor.draft_source.contains("Run again"));
+        assert_eq!(editor.undo_stack.len(), 1);
+    });
+    ui.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-z"
+    } else {
+        "ctrl-z"
+    });
+    ui.run_until_parked();
+    store.read_with(&ui, |s, _| {
+        assert_eq!(s.workflow_editors[&name].draft_source, before.draft_source)
+    });
+}
+
+/// Reached by: `crates/domain/src/graph.rs`, `crates/domain/src/edit.rs`
+#[test]
+fn native_studio_preserves_properties_and_treats_an_option_as_one_edit() {
+    use yunta_desktop::views::canvas::build_workflow_graph;
+    use yunta_desktop::workspace::WorkflowEditorState;
+    use yunta_domain::edit::WorkflowEdit;
+    use yunta_protocol::views::{WorkflowPlace, WorkflowSourceView};
+    let source = "# keep this comment\nversion: 1\nnodes:\n  first: {kind: command, script: echo}\n  review:\n    kind: gate\n    after: [first]\n    options:\n      - { id: accept, label: Accept }\n      - { id: repeat, label: Again, to: first, max: 2 }\n";
+    let mut editor = WorkflowEditorState::from_source_view(WorkflowSourceView {
+        name: "flow".into(),
+        place: WorkflowPlace::Project,
+        source: source.into(),
+        revision: "expected".into(),
+        inputs: vec![],
+        gates: Default::default(),
+    });
+    let edit = WorkflowEdit::UpdateOption {
+        gate: "review".into(),
+        from: "repeat".into(),
+        id: "check".into(),
+        label: "Run again".into(),
+        to: Some("first".into()),
+        max: Some(3),
+        requires: None,
+        fits: None,
+    };
+    editor.apply_workflow_edit(&edit).unwrap();
+    let graph = build_workflow_graph(&editor.draft_source);
+    assert!(graph.nodes[0]
+        .properties
+        .contains(&("script".into(), Some("echo".into()))));
+    assert_eq!(graph.nodes[1].options[1].label, "Run again");
+    assert_eq!(graph.nodes[1].options[1].max, Some(3));
+    assert_eq!(graph.nodes[1].options[1].id, "check");
+    assert!(editor.draft_source.contains("# keep this comment"));
+    editor.undo();
+    assert_eq!(editor.draft_source, source);
+    editor.redo();
+    assert_eq!(graph, build_workflow_graph(&editor.draft_source));
 }
 
 #[gpui::test]
@@ -8044,6 +8976,10 @@ impl LiveChangeDaemon {
 }
 
 impl DesktopTransport for LiveChangeDaemon {
+    fn connected_role(&self) -> Option<yunta_protocol::methods::Role> {
+        Some(yunta_protocol::methods::Role::Admin)
+    }
+
     fn invoke<'a>(
         &'a self,
         method: Method,
@@ -8107,6 +9043,7 @@ impl LiveChangeDesk {
             "live-change",
         );
         run.decisions = vec![yunta_protocol::views::DecisionSummaryView {
+            can_resolve: Some(true),
             id: view.id.clone(),
             kind: view.kind,
             node: view.node.clone(),
@@ -9127,6 +10064,7 @@ mod start_form_script {
     struct ScriptDaemon {
         script: StartFormScript,
         sent: Mutex<VecDeque<Sent>>,
+        probes: Mutex<Vec<yunta_protocol::methods::ProviderProbeParams>>,
         preflights: Mutex<Asked>,
         starts: Mutex<Asked>,
         /// What the daemon tells its subscribers.
@@ -9290,6 +10228,16 @@ mod start_form_script {
                     }
                     Method::DaemonStatus => Ok(json!(Self::status())),
                     Method::MigrationPlan => Ok(json!(Self::plan())),
+                    Method::ProviderProbe => {
+                        self.probes
+                            .lock()
+                            .unwrap()
+                            .push(serde_json::from_value(params).unwrap());
+                        Err(ProtocolError::invalid(
+                            "fixture",
+                            "No providers in this test.",
+                        ))
+                    }
                     Method::WorkflowList => Ok(json!({
                         "items": self.script.summaries(),
                         "next_cursor": null
@@ -9329,6 +10277,7 @@ mod start_form_script {
             let daemon = Arc::new(ScriptDaemon {
                 script: script.clone(),
                 sent: Mutex::new(VecDeque::new()),
+                probes: Mutex::default(),
                 preflights: Mutex::new(Asked::default()),
                 starts: Mutex::new(Asked::default()),
                 pushes: tokio::sync::broadcast::channel(8).0,
@@ -9980,6 +10929,93 @@ mod start_form_script {
             "request": request,
             "inputs": inputs
         })
+    }
+
+    /// The launch picker cannot bypass a fresh check or change every role through
+    /// a wildcard. The last checked request is exactly what Start sends.
+    ///
+    /// Reached by: `crates/desktop/src/connection.rs`, `crates/desktop/src/workspace.rs`, `crates/desktop/src/views/factory_views.rs`, `crates/desktop/src/views/factory_views/execution.rs`
+    #[gpui::test]
+    fn choosing_a_runner_rechecks_only_eligible_steps_before_launch(cx: &mut TestAppContext) {
+        let script = StartFormScript::load().unwrap();
+        let mut desk = Desk::open(cx, &script);
+        let answer = |desk: &mut Desk| {
+            let daemon = Arc::clone(&desk.daemon);
+            daemon.answer(&daemon.preflights,0,"run.preflight",|workflow|{
+                let mut report=daemon.script.report(workflow,PreflightMode::Readiness,Vec::new());
+                report.execution=serde_json::from_value(json!({
+                    "steps":[{"path":"check","runners":["builder"]},{"path":"review","runners":["builder"],"locked":"Review uses multiple roles."}],
+                    "choices":[{"name":"alternative","provider":"claude","model":"sonnet","fallback":[]},
+                        {"name":"builder","provider":"codex","fallback":["alternative"]},
+                        {"name":"restricted","provider":"codex","fallback":[],"blocked":"Disabled by policy."},
+                        {"name":"writer","provider":"claude","model":"opus","fallback":[]},
+                        {"name":"checker","provider":"claude","model":"haiku","fallback":[]},
+                        {"name":"reviewer","provider":"codex","fallback":[]}],
+                    "truncated":false
+                })).unwrap();
+                Ok(json!(report))
+            });
+            desk.settle();
+        };
+        desk.steps(&steps(json!([
+            {"step":"open","workflow":"ship"},
+            ship_asked(json!(null),json!({}))
+        ])));
+        answer(&mut desk);
+        desk.click("start-test-codex");
+        desk.click("start-cancel-turn");
+        assert!(desk.daemon.probes.lock().unwrap().is_empty());
+        desk.click("start-check-codex");
+        assert!(!desk.daemon.probes.lock().unwrap()[0].turn);
+        desk.click("start-test-codex");
+        assert_eq!(desk.daemon.probes.lock().unwrap().len(), 1);
+        desk.click("start-confirm-turn");
+        assert!(desk.daemon.probes.lock().unwrap()[1].turn);
+        desk.click("start-choose-*");
+        desk.click("start-runner-*-restricted");
+        assert!(desk.store.read_with(&desk.cx, |s, _| s
+            .start_run_request_for("ship")
+            .runners
+            .is_empty()));
+        desk.done();
+        desk.click("start-runner-search");
+        desk.cx.simulate_input("sonnet");
+        desk.settle();
+        assert!(desk.painted("start-runner-*-builder").is_none());
+        assert!(desk.painted("start-runner-*-writer").is_none());
+        desk.click("start-runner-*-alternative");
+        let Some(Sent::Preflight(first)) = desk.daemon.sent.lock().unwrap().pop_front() else {
+            panic!("missing edited check")
+        };
+        assert_eq!(json!(first.run.runners), json!({"check":"alternative"}));
+        assert!(!desk.store.read_with(&desk.cx, |s, _| s.start_offered()));
+        answer(&mut desk);
+        desk.click("start-runner-*-*");
+        let Some(Sent::Preflight(reset)) = desk.daemon.sent.lock().unwrap().pop_front() else {
+            panic!("missing default check")
+        };
+        assert!(reset.run.runners.is_empty());
+        answer(&mut desk);
+        desk.click("start-steps");
+        assert!(desk.painted("start-choose-review").is_none());
+        desk.click("start-choose-check");
+        desk.click("start-runner-check-alternative");
+        let Some(Sent::Preflight(last)) = desk.daemon.sent.lock().unwrap().pop_front() else {
+            panic!("missing per-step check")
+        };
+        assert_eq!(first.run, last.run);
+        answer(&mut desk);
+        desk.click("start-steps");
+        desk.click("start-run-submit-btn");
+        let Some(Sent::Start(start)) = desk.daemon.sent.lock().unwrap().pop_front() else {
+            panic!("missing launch")
+        };
+        assert_eq!(last.run, start.run);
+        desk.fail_start(ProtocolError::invalid(
+            "fixture",
+            "Stop after checking the request",
+        ));
+        desk.done();
     }
 
     /// A draft is kept per daemon, as each daemon is a project of its own: what the person typed
@@ -10640,6 +11676,7 @@ fn workspace_creation_view_syncs_server_enabled_state_and_renders_all_notice_mod
                         Ok(ws)
                     }
                     Method::RunPreflight => Ok(serde_json::to_value(PreflightReport {
+                        execution: Default::default(),
                         mode: yunta_protocol::methods::PreflightMode::Readiness,
                         target: None,
                         workflow: "yunta/fix".into(),
@@ -10793,6 +11830,25 @@ fn start_run_workspace_selection_targets_preflight_launch_and_daemon_switch(
     let notify = Arc::new(tokio::sync::Notify::new());
     let run_counter = Arc::new(AtomicUsize::new(0));
 
+    fn docs_target(work_item: Option<String>) -> yunta_protocol::views::RunTargetView {
+        yunta_protocol::views::RunTargetView {
+            project_id: "docs".into(),
+            repository_id: yunta_domain::id::ProjectId::example(),
+            repository: Some("docs".into()),
+            workspace: Some("payments-team".into()),
+            work_item,
+            read_mode: None,
+            read_paths: Vec::new(),
+            knowledge_sources: Vec::new(),
+            writable_paths: Vec::new(),
+            dynamic_scope: false,
+            protected_paths: Vec::new(),
+            delivery_conditions: Vec::new(),
+            changed_paths: Vec::new(),
+            rejected_paths: Vec::new(),
+        }
+    }
+
     struct WorkspaceTargetTransport {
         recorded: Arc<Mutex<Vec<(Method, Value)>>>,
         notify: Arc<tokio::sync::Notify>,
@@ -10863,8 +11919,10 @@ fn start_run_workspace_selection_targets_preflight_launch_and_daemon_switch(
                             "Desktop run.preflight must send mode=readiness"
                         );
                         Ok(serde_json::to_value(PreflightReport {
+                            execution: Default::default(),
                             mode: PreflightMode::Readiness,
-                            target: None,
+                            target: (parsed.run.project.as_deref() == Some("docs"))
+                                .then(|| docs_target(None)),
                             workflow: parsed.run.workflow,
                             base_sha: "abc1234".into(),
                             warnings: Vec::new(),
@@ -11044,6 +12102,82 @@ fn start_run_workspace_selection_targets_preflight_launch_and_daemon_switch(
             let params = &calls.iter().rev().find(|(m, _)| *m == method).unwrap().1;
             assert_eq!(params["workspace"], "payments-team");
             assert_eq!(params["project"], "api");
+        }
+    }
+
+    let original = yunta_domain::id::RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FBW").unwrap();
+    store.update(&mut main_cx, |s, cx| {
+        let mut stopped = make_test_run(
+            original.clone(),
+            yunta_domain::event::RunStatus::Stopped,
+            "docs/check",
+        );
+        stopped.decisions.clear();
+        stopped.project = Some("docs".into());
+        stopped.target = Some(docs_target(Some("first-item".into())));
+        s.apply_run_update(stopped);
+        s.start_draft_mut().request = "Unfinished API request".into();
+        cx.notify();
+    });
+    let open_correction = |main_cx: &mut VisualTestContext| {
+        connection.update(main_cx, |c, cx| {
+            c.prepare_correction(Some(original.clone()), cx)
+        });
+        wait_until(
+            main_cx,
+            &|s| s.start_offered() && s.effective_start_workflow() == "docs/check",
+            "correction readiness",
+        );
+    };
+    open_correction(&mut main_cx);
+    store.update(&mut main_cx, |s, cx| {
+        assert!(s.start_draft().request.is_empty());
+        assert_eq!(s.workspace_picker.project.as_deref(), Some("api"));
+        let mut changed = docs_target(None);
+        changed.workspace = Some("other-team".into());
+        s.start_preflight.as_mut().unwrap().target = Some(changed);
+        assert!(
+            !s.start_offered(),
+            "a stale preflight cannot retarget the correction"
+        );
+        s.start_preflight.as_mut().unwrap().target = Some(docs_target(None));
+        assert!(s.start_offered());
+        s.start_draft_mut().request = "Recheck docs".into();
+        cx.notify();
+    });
+    connection.update(&mut main_cx, |c, cx| c.prepare_correction(None, cx));
+    wait_until(
+        &mut main_cx,
+        &|s| s.start_offered() && s.effective_start_workflow() == "yunta/fix",
+        "restored API readiness",
+    );
+    store.read_with(&main_cx, |s, _| {
+        assert_eq!(s.start_draft().request, "Unfinished API request");
+    });
+    open_correction(&mut main_cx);
+    let before = run_counter.load(Ordering::SeqCst);
+    factory_view.update(&mut main_cx, |fv, cx| fv.trigger_start_run(cx));
+    wait_until(
+        &mut main_cx,
+        &|s| !s.start_in_flight() && run_counter.load(Ordering::SeqCst) > before,
+        "correction launch",
+    );
+    store.read_with(&main_cx, |s, _| {
+        assert_eq!(s.start_draft().request, "Unfinished API request");
+        assert_eq!(s.effective_start_workflow(), "yunta/fix");
+    });
+    {
+        let calls = recorded.lock().unwrap();
+        for method in [Method::RunPreflight, Method::RunStart] {
+            let params = &calls.iter().rev().find(|(m, _)| *m == method).unwrap().1;
+            assert_eq!(params["workspace"], "payments-team");
+            assert_eq!(params["project"], "docs");
+            assert_eq!(params["workflow"], "docs/check");
+            assert_eq!(params["request"], "Recheck docs");
+            assert!(params["work_item"].is_null());
+            if method == Method::RunStart {
+                assert_eq!(params["corrects"], original.as_str());
+            }
         }
     }
 

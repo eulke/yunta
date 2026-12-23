@@ -42,7 +42,7 @@ Use `yunta workspace list --json` to read the saved object and include its curre
 
 ## Resolve and confirm a request
 
-Choose **Work → Work Items** on Desktop or web, or submit from the CLI. The following example assumes the projects offer a workflow named `review`.
+Choose **Delivery → Work items** on Desktop or web, or submit from the CLI. The following example assumes the projects offer a workflow named `review`.
 
 ```sh
 yunta work submit checkout "Review mobile totals" --workflow review --key order-42
@@ -51,13 +51,13 @@ yunta work respond <work-id> select --project mobile
 yunta work respond <work-id> start
 ```
 
-On Desktop, open **Work → Work Items** to handle requests:
+On Desktop, open **Delivery → Work items** to handle requests:
 
 1. Filter by workspace or choose **New work item** to submit a local workflow or a published team operation with any declared inputs.
 2. Choose **Diagnose target** to preview matching projects and workflows without starting a run.
 3. Select an item to inspect its history and linked runs, select a project, confirm preflight before starting or accepting/declining a handoff, or continue it into a defined initiative. When an owning team receives a published operation request, Desktop shows the server-supplied operation inputs read-only in the work item detail, before **Accept and run**, and in decision review before approving a pending external data gate.
 
-Open **Work → Initiatives** to define and check initiatives with local or published-operation stages, reference public `${stages.<id>.outputs.<key>}` values, start an initiative standalone or from a work item, and track stage status and exported outputs.
+Open **Delivery → Initiatives** to define and check initiatives with local or published-operation stages, reference public `${stages.<id>.outputs.<key>}` values, start an initiative standalone or from a work item, and track stage status and exported outputs.
 
 Use the same key and request to retry a submission. A request can wait for a project before any run exists. Select only when Yunta offers choices. A project name in the request can suggest one visible choice. You still confirm the target. An explicit project outside your grants stops the request.
 

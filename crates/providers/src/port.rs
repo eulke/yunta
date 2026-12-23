@@ -170,11 +170,22 @@ impl Usage {
     }
 }
 
+/// Displayable input and outcome from the provider, separate from permission requests.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolDetails {
+    pub command: Option<String>,
+    pub arguments: Option<String>,
+    pub result: Option<String>,
+    pub duration_ms: Option<u64>,
+    pub exit_code: Option<i32>,
+}
+
 /// Lifecycle phase of an agent tool invocation observed on the protocol stream.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum ToolPhase {
     Started,
+    Updated,
     Finished { is_error: bool },
 }
 
@@ -245,7 +256,8 @@ pub enum SessionEvent {
         call_id: String,
         tool: String,
         phase: ToolPhase,
-        detail: Option<String>,
+        #[serde(default)]
+        details: Box<ToolDetails>,
     },
     Permission {
         tool: String,

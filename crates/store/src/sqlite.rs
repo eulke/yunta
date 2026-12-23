@@ -1374,9 +1374,8 @@ impl SqliteStore {
         Ok(out)
     }
 
-    /// Computes a fast SQL-backed four-quadrant [`yunta_domain::metrics::MetricsSummaryView`]
-    /// over `runs`, `flaky_tests`, and `audit` with a true SQL median duration
-    /// (completes well under 200 ms even over 10,000 runs).
+    /// Summarizes projected runs, flaky tests and audit decisions across projects.
+    /// SQLite counts matching rows. Rust selects the median duration of finished runs.
     pub fn compute_metrics_summary(
         &self,
     ) -> Result<yunta_domain::metrics::MetricsSummaryView, StoreError> {
@@ -1398,6 +1397,16 @@ impl SqliteStore {
         &self,
         project_id: Option<&str>,
         since_ms: Option<i64>,
+    ) -> Result<yunta_domain::metrics::MetricsSummaryView, StoreError> {
+        self.compute_metrics_summary_for_project_window(project_id, since_ms, None)
+    }
+
+    /// Includes the start of the period and excludes its end.
+    pub fn compute_metrics_summary_for_project_window(
+        &self,
+        project_id: Option<&str>,
+        since_ms: Option<i64>,
+        until_ms: Option<i64>,
     ) -> Result<yunta_domain::metrics::MetricsSummaryView, StoreError> {
         /// Reference baseline price in cents per 1M weighted tokens when per-run cost is unset.
         const BASELINE_CENTS_PER_MILLION_TOKENS: u64 = 300;
@@ -1422,6 +1431,7 @@ impl SqliteStore {
 
         let conn = self.lock_reader()?;
         let since_floor = since_ms.unwrap_or(i64::MIN);
+        let end = until_ms.unwrap_or(i64::MAX);
         let map_agg = |r: &rusqlite::Row<'_>| -> rusqlite::Result<RunMetricsAgg> {
             Ok(RunMetricsAgg {
                 total_runs: r.get(0)?,
@@ -1457,14 +1467,14 @@ impl SqliteStore {
             conn.prepare_cached(
                 "SELECT
                 COUNT(*),
-                COALESCE(SUM(CASE WHEN r.status = 'running' THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN r.status = 'waiting' THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN r.status = 'finished' THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN r.outcome = 'delivered' THEN 1 ELSE 0 END), 0),
+                COUNT(*) FILTER (WHERE r.status = 'running'),
+                COUNT(*) FILTER (WHERE r.status = 'waiting'),
+                COUNT(*) FILTER (WHERE r.status = 'finished'),
+                COUNT(*) FILTER (WHERE r.outcome = 'delivered'),
                 COALESCE(SUM(r.reroutes), 0),
                 COALESCE(SUM(r.open_findings), 0),
-                COALESCE(SUM(CASE WHEN r.confined != 0 THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN r.untrusted_gated != 0 THEN 1 ELSE 0 END), 0),
+                COUNT(*) FILTER (WHERE r.confined != 0),
+                COUNT(*) FILTER (WHERE r.untrusted_gated != 0),
                 COALESCE(SUM(r.engine_faults), 0),
                 COALESCE(SUM(r.weighted_tokens), 0),
                 COALESCE(SUM(r.cache_read_tokens), 0),
@@ -1472,29 +1482,29 @@ impl SqliteStore {
              FROM runs r
              LEFT JOIN run_starters rs ON rs.run_id = r.run_id
              WHERE COALESCE(NULLIF(rs.project_id, ''), NULLIF(NULLIF(r.project_id, ''), '01J00000000000000000000000'), 'default') = ?1
-               AND r.created_at_ms >= ?2",
+               AND r.created_at_ms >= ?2 AND r.created_at_ms < ?3",
             )?
-            .query_row(params![proj, since_floor], map_agg)?
+            .query_row(params![proj, since_floor, end], map_agg)?
         } else {
             conn.prepare_cached(
                 "SELECT
                 COUNT(*),
-                COALESCE(SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN status = 'waiting' THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN status = 'finished' THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN outcome = 'delivered' THEN 1 ELSE 0 END), 0),
+                COUNT(*) FILTER (WHERE status = 'running'),
+                COUNT(*) FILTER (WHERE status = 'waiting'),
+                COUNT(*) FILTER (WHERE status = 'finished'),
+                COUNT(*) FILTER (WHERE outcome = 'delivered'),
                 COALESCE(SUM(reroutes), 0),
                 COALESCE(SUM(open_findings), 0),
-                COALESCE(SUM(CASE WHEN confined != 0 THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN untrusted_gated != 0 THEN 1 ELSE 0 END), 0),
+                COUNT(*) FILTER (WHERE confined != 0),
+                COUNT(*) FILTER (WHERE untrusted_gated != 0),
                 COALESCE(SUM(engine_faults), 0),
                 COALESCE(SUM(weighted_tokens), 0),
                 COALESCE(SUM(cache_read_tokens), 0),
                 COALESCE(SUM(estimated_cost_cents), 0)
              FROM runs
-             WHERE created_at_ms >= ?1",
+             WHERE created_at_ms >= ?1 AND created_at_ms < ?2",
             )?
-            .query_row([since_floor], map_agg)?
+            .query_row([since_floor, end], map_agg)?
         };
 
         // True statistical median duration over finished runs using linear-time O(N) selection
@@ -1511,18 +1521,18 @@ impl SqliteStore {
                      LEFT JOIN run_starters rs ON rs.run_id = r.run_id
                      WHERE r.status = 'finished'
                        AND COALESCE(NULLIF(rs.project_id, ''), NULLIF(NULLIF(r.project_id, ''), '01J00000000000000000000000'), 'default') = ?1
-                       AND r.created_at_ms >= ?2",
+                       AND r.created_at_ms >= ?2 AND r.created_at_ms < ?3",
                 )?;
-                let mut rows = stmt.query(params![proj, since_floor])?;
+                let mut rows = stmt.query(params![proj, since_floor, end])?;
                 while let Some(row) = rows.next()? {
                     durs.push(row.get::<_, i64>(0)?);
                 }
             } else {
                 let mut stmt = conn.prepare_cached(
                     "SELECT CASE WHEN updated_at_ms >= created_at_ms THEN updated_at_ms - created_at_ms ELSE 0 END
-                     FROM runs WHERE status = 'finished' AND created_at_ms >= ?1",
+                     FROM runs WHERE status = 'finished' AND created_at_ms >= ?1 AND created_at_ms < ?2",
                 )?;
-                let mut rows = stmt.query([since_floor])?;
+                let mut rows = stmt.query([since_floor, end])?;
                 while let Some(row) = rows.next()? {
                     durs.push(row.get::<_, i64>(0)?);
                 }
@@ -1544,24 +1554,26 @@ impl SqliteStore {
 
         let quarantined_flaky: i64 = if let Some(proj) = project_id {
             conn.prepare_cached(
-                "SELECT COALESCE(SUM(CASE WHEN quarantined != 0 THEN 1 ELSE 0 END), 0)
-                 FROM flaky_tests WHERE project_id = ?1 AND last_seen_ms >= ?2",
+                "SELECT COUNT(*) FILTER (WHERE quarantined != 0)
+                 FROM flaky_tests WHERE project_id = ?1 AND last_seen_ms >= ?2 AND last_seen_ms < ?3",
             )?
-            .query_row(params![proj, since_floor], |r| r.get(0))?
+            .query_row(params![proj, since_floor, end], |r| r.get(0))?
         } else {
             conn.prepare_cached(
-                "SELECT COALESCE(SUM(CASE WHEN quarantined != 0 THEN 1 ELSE 0 END), 0)
-                 FROM flaky_tests WHERE last_seen_ms >= ?1",
+                "SELECT COUNT(*) FILTER (WHERE quarantined != 0)
+                 FROM flaky_tests WHERE last_seen_ms >= ?1 AND last_seen_ms < ?2",
             )?
-            .query_row([since_floor], |r| r.get(0))?
+            .query_row([since_floor, end], |r| r.get(0))?
         };
 
         // Audit rows are organization-wide; omit cross-tenant totals when filtered to one project.
         let policy_refusals: i64 = if project_id.is_some() {
             0
         } else {
-            conn.prepare_cached("SELECT COUNT(*) FROM audit WHERE allowed = 0 AND at_ms >= ?1")?
-                .query_row([since_floor], |r| r.get(0))?
+            conn.prepare_cached(
+                "SELECT COUNT(*) FROM audit WHERE allowed = 0 AND at_ms >= ?1 AND at_ms < ?2",
+            )?
+            .query_row([since_floor, end], |r| r.get(0))?
         };
 
         let total_u = u64::try_from(total_runs).unwrap_or(0);
@@ -1583,6 +1595,7 @@ impl SqliteStore {
             .unwrap_or(10_000);
 
         Ok(yunta_domain::metrics::MetricsSummaryView {
+            window: Some(yunta_domain::metrics::MetricsWindow { since_ms, until_ms }),
             flow: Some(yunta_domain::metrics::FlowMetrics {
                 total_runs: total_u,
                 running_runs: u64::try_from(running_runs).unwrap_or(0),
@@ -1604,6 +1617,11 @@ impl SqliteStore {
                 engine_faults: u64::try_from(engine_faults).unwrap_or(0),
             }),
             economics: Some(yunta_domain::metrics::EconomicsMetrics {
+                cost_basis: Some(if recorded_cost_u > 0 {
+                    yunta_domain::metrics::CostBasis::Recorded
+                } else {
+                    yunta_domain::metrics::CostBasis::WeightedTokens
+                }),
                 total_weighted_tokens: weighted_u,
                 total_cache_read_tokens: cache_u,
                 avg_weighted_tokens_per_run: avg_tokens,
@@ -4890,6 +4908,7 @@ pub(crate) fn event_digests(body: &EventBody) -> Vec<&Digest> {
             }
         }
         EventBody::RunStopped { .. }
+        | EventBody::RunCorrectionLinked { .. }
         | EventBody::RunResumed { .. }
         | EventBody::RunClosed
         | EventBody::GrantRecorded { .. }
@@ -4978,6 +4997,72 @@ mod tests {
     use yunta_domain::document::DocumentKind;
     use yunta_domain::event::{DecisionOption, DecisionResolutionHow};
     use yunta_domain::id::{OptionId, OutputName};
+
+    #[test]
+    fn metrics_count_matching_rows_in_each_scope_and_return_zero_for_empty_windows() {
+        use yunta_domain::metrics::{FlowMetrics, HarnessHealthMetrics};
+
+        let store = SqliteStore::open_in_memory().unwrap();
+        store
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO runs (run_id, project_id, workflow, status, outcome, last_seq,
+                               created_at_ms, updated_at_ms, confined, untrusted_gated) VALUES
+                ('a', 'shop', 'build', 'running', NULL, 1, 10, 10, 0, 0),
+                ('b', 'shop', 'build', 'waiting', NULL, 2, 11, 11, 1, 1),
+                ('c', 'shop', 'build', 'finished', 'delivered', 3, 12, 18, 1, 0),
+                ('d', 'shop', 'build', 'finished', NULL, 3, 13, 15, 1, 0),
+                ('e', 'docs', 'build', 'running', NULL, 1, 20, 20, 0, 0);",
+            )
+            .unwrap();
+        store.upsert_flaky_test("shop", "held", 11, true).unwrap();
+        store
+            .upsert_flaky_test("shop", "observed", 12, false)
+            .unwrap();
+
+        for project in [None, Some("shop")] {
+            let report = store
+                .compute_metrics_summary_for_project_window(project, Some(10), Some(20))
+                .unwrap();
+            assert_eq!(
+                report.flow.unwrap(),
+                FlowMetrics {
+                    total_runs: 4,
+                    running_runs: 1,
+                    waiting_runs: 1,
+                    finished_runs: 2,
+                    delivered_runs: 1,
+                    median_duration_ms: 4,
+                }
+            );
+            let health = report.harness_health.unwrap();
+            assert_eq!((health.confined_runs, health.untrusted_gated_runs), (3, 1));
+            assert_eq!(report.quality_rework.unwrap().quarantined_flaky_tests, 1);
+            let empty = store
+                .compute_metrics_summary_for_project_window(project, Some(0), Some(10))
+                .unwrap();
+            assert_eq!(empty.flow.unwrap(), FlowMetrics::default());
+            assert_eq!(
+                empty.harness_health.unwrap(),
+                HarnessHealthMetrics::default()
+            );
+            assert_eq!(empty.quality_rework.unwrap().quarantined_flaky_tests, 0);
+        }
+        let shop = store
+            .compute_metrics_summary_for_project(Some("shop"))
+            .unwrap();
+        assert_eq!(shop.flow.unwrap().running_runs, 1);
+        assert_eq!(
+            store
+                .compute_metrics_summary()
+                .unwrap()
+                .flow
+                .unwrap()
+                .running_runs,
+            2
+        );
+    }
 
     #[test]
     fn rebuild_matches_live_tables_and_preserves_non_run_object_refs() {

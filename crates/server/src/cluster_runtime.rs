@@ -359,26 +359,39 @@ pub fn normalize_advertised_internal_url(raw: &str) -> String {
 }
 
 /// Serializes a [`VoiceNotifyEnvelope`] guaranteed to fit within PostgreSQL's
-/// `NOTIFY` byte ceiling (`MAX_PG_NOTIFY_BYTES`) by truncating `message.text` along
+/// `NOTIFY` byte ceiling (`MAX_PG_NOTIFY_BYTES`) by truncating text and tool previews along
 /// valid UTF-8 character boundaries before encoding JSON.
 #[must_use]
-pub fn serialize_bounded_voice_notify(
-    origin_id: &str,
-    mut message: VoiceMessage,
-) -> Option<String> {
+pub fn serialize_bounded_voice_notify(origin_id: &str, message: VoiceMessage) -> Option<String> {
     let mut env = VoiceNotifyEnvelope {
         origin_id: origin_id.to_string(),
-        message: message.clone(),
+        message,
     };
     if let Ok(json) = serde_json::to_string(&env) {
         if json.len() <= MAX_PG_NOTIFY_BYTES {
             return Some(json);
         }
     }
+    // Preserve the outcome and identifier when a preview needs to shrink.
     let mut max_bytes = MAX_PG_NOTIFY_BYTES / 2;
     while max_bytes > 0 {
-        let cut = floor_utf8_boundary(&message.text, max_bytes.min(message.text.len()));
-        env.message.text = message.text.get(..cut).unwrap_or("").to_string();
+        let shorten = |text: &mut String| {
+            if text.len() > max_bytes {
+                let cut = floor_utf8_boundary(text, max_bytes.saturating_sub('…'.len_utf8()));
+                text.truncate(cut);
+                text.push('…');
+            }
+        };
+        shorten(&mut env.message.text);
+        if let Some(tool) = &mut env.message.tool_call {
+            shorten(&mut tool.name);
+            for part in [&mut tool.command, &mut tool.arguments, &mut tool.result]
+                .into_iter()
+                .flatten()
+            {
+                shorten(part);
+            }
+        }
         if let Ok(json) = serde_json::to_string(&env) {
             if json.len() <= MAX_PG_NOTIFY_BYTES {
                 return Some(json);
@@ -386,11 +399,7 @@ pub fn serialize_bounded_voice_notify(
         }
         max_bytes /= 2;
     }
-    message.text.clear();
-    env.message = message;
-    serde_json::to_string(&env)
-        .ok()
-        .filter(|s| s.len() <= MAX_PG_NOTIFY_BYTES)
+    None
 }
 
 /// Serializes a [`WorkerControlNotify`] guaranteed to fit within PostgreSQL's

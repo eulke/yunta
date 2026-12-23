@@ -226,6 +226,10 @@ pub(super) async fn handle_check(ctx: &CommandCtx<'_>, args: CheckArgs) -> CliOu
             let mut out = ctx.render_error(&err);
             if err.code == yunta_protocol::error::ErrorCode::NotFound {
                 out.exit_code = 2;
+                if ctx.human_terminal() && !is_file {
+                    out.stderr
+                        .push_str("Use yunta list to find workflows in this project.\n");
+                }
             }
             return out;
         }
@@ -262,6 +266,34 @@ pub(super) async fn handle_check(ctx: &CommandCtx<'_>, args: CheckArgs) -> CliOu
                 return CliOutput::err(rendered, 2);
             }
         }
+    }
+    if ctx.human_terminal()
+        && val.get("ok").and_then(|v| v.as_bool()) == Some(true)
+        && val
+            .get("diagnostics")
+            .and_then(|v| v.as_array())
+            .is_some_and(Vec::is_empty)
+    {
+        let name = yunta_tui::geometry::sanitize_terminal_text(&target);
+        let paint = ctx.stream.stream_paints(ctx.flags.color).0;
+        let mut out = paint.word(
+            surco_tokens::Tone::Success,
+            &format!("Passed  {name}  0 diagnostics"),
+        );
+        out.push('\n');
+        if !is_file
+            && !target.starts_with('-')
+            && target
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_/.".contains(&b))
+        {
+            out.push_str(&paint.word(
+                surco_tokens::Tone::Accent,
+                &format!("  yunta run {target} --preflight"),
+            ));
+            out.push('\n');
+        }
+        return CliOutput::ok(out);
     }
     ctx.format_output(Method::WorkflowCheck, &val, None)
 }

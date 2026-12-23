@@ -19,17 +19,19 @@ use std::time::Duration;
 
 use tokio::sync::Mutex;
 use yunta_client::bridge::{
-    build_decision_link, compute_hmac_sha256_hex, primary_decision_anchor,
+    build_decision_link, build_run_link, compute_hmac_sha256_hex, primary_decision_anchor,
     verify_prefixed_hmac_sha256,
 };
 use yunta_client::http::HttpClient;
 use yunta_domain::document::Receipt;
+use yunta_domain::event::{DecisionKind, RunStatus, StopReason};
 use yunta_domain::id::{DecisionId, RunId};
 use yunta_domain::ingestion::WorkItemEnvelope;
 use yunta_forge::port::ForgePort;
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::{DecisionGetParams, PublicEventRecord, RunIdParams};
 use yunta_protocol::views::{DecisionView, RunView};
+use yunta_render::views::{failure_summary, stop_reason_label};
 
 pub use server::{run_github_bridge_server, GitHubBridgeServer};
 
@@ -57,7 +59,7 @@ pub struct GitHubBridgeConfig {
     pub default_workflow: String,
     pub public_url: Option<String>,
     pub poll_interval: Duration,
-    /// Optional durable file path persisting processed `X-GitHub-Delivery` IDs across restarts.
+    /// Optional durable replay store for inbound delivery IDs and outbound comment positions.
     pub replay_store_path: Option<std::path::PathBuf>,
     /// Optional `owner/repo` constraint rejecting webhooks targeting a different repository.
     pub configured_repo: Option<String>,
@@ -219,6 +221,57 @@ fn resolve_github_run_target(
         .or(fp.map(|(_, num)| num))
 }
 
+fn verification(run: &RunView) -> String {
+    let head = &run.head_commit;
+    if head.is_empty() {
+        return "No candidate commit recorded.".into();
+    }
+    match run.current_delivery() {
+        Some(d) if d.failed_checks > 0 || !d.passed => format!(
+            "failed on `{head}` ({} passed, {} failed)",
+            d.passed_checks, d.failed_checks
+        ),
+        Some(d) if d.passed_checks > 0 => {
+            format!("passed on `{head}` ({} passed)", d.passed_checks)
+        }
+        Some(_) => format!("no checks recorded for `{head}`"),
+        None => format!("pending for `{head}`"),
+    }
+}
+
+fn status_message(run: &RunView, event: &str) -> Option<String> {
+    match event {
+        "run_stopped"
+            if run.status == RunStatus::Stopped && !run.decisions.iter().any(|d| d.open) =>
+        {
+            let reason = run.stop_reason.as_ref()?;
+            if matches!(reason, StopReason::Person) {
+                return None;
+            }
+            let mut message = format!(
+                "### Yunta run stopped\n\nRun `{}` stopped because of {}.",
+                run.id.short_id(),
+                stop_reason_label(reason)
+            );
+            if let Some(failure) = failure_summary(run, None) {
+                message.push_str(&format!("\n\nLast failed step · {failure}"));
+            }
+            message.push_str("\n\nA reviewer with access can inspect this run and check the available recovery actions.");
+            Some(message)
+        }
+        "run_resumed" if run.status == RunStatus::Running => Some(format!(
+            "Yunta run `{}` resumed. Verification is still in progress.",
+            run.id.short_id()
+        )),
+        "run_finished" if run.status == RunStatus::Finished => Some(format!(
+            "### Yunta run finished\n\nRun `{}` · {}",
+            run.id.short_id(),
+            verification(run)
+        )),
+        _ => None,
+    }
+}
+
 /// Formats a [`DecisionView`] alongside optional live [`RunView`] PR and check status
 /// as a compact, host-native GitHub Markdown comment within `limit_chars`.
 #[must_use]
@@ -227,57 +280,61 @@ pub fn format_decision_comment_with_run(
     run: Option<&RunView>,
     limit_chars: usize,
 ) -> String {
-    let mut md = format!("### Yunta gate waiting: `{}`\n\n", decision.node);
-    if let Some(r) = run {
-        if let Some(ref pr) = r.pull_request {
+    let failure = decision.kind == DecisionKind::Failure;
+    let mut md = if failure {
+        format!("### Yunta check failed at `{}`\n\n", decision.node)
+    } else {
+        format!("### Yunta gate waiting: `{}`\n\n", decision.node)
+    };
+    if let Some(run) = run {
+        if let Some(ref pr) = run.pull_request {
             let pr_url = pr.url.trim_end_matches('/');
             md.push_str(&format!(
                 "- **Pull request:** [#{}]({pr_url}) ({}) (`{}` -> `{}`) · [Review changes]({pr_url}/files)\n",
                 pr.number, pr.state, pr.head_branch, pr.base_branch
             ));
         }
-        let checks_summary = match r.delivery.last() {
-            Some(d) if d.passed => format!(
-                "passed ({} passed, {} failed)",
-                d.passed_checks, d.failed_checks
-            ),
-            Some(d) => format!(
-                "failed ({} passed, {} failed)",
-                d.passed_checks, d.failed_checks
-            ),
-            None => "pending".to_string(),
-        };
-        md.push_str(&format!("- **Yunta verification:** {checks_summary}\n"));
-    }
-    let open_findings = decision.findings.iter().filter(|f| !f.settled).count();
-    if open_findings > 0 {
-        md.push_str(&format!("- **Open findings:** {open_findings}\n"));
-    }
-    if !decision.notes.is_empty() {
-        md.push_str(&format!("- **Notes recorded:** {}\n", decision.notes.len()));
-    }
-    if !decision.question.trim().is_empty() {
-        md.push_str(&format!("\n{}\n", decision.question.trim()));
-    }
-    md.push_str("\n**Options:**\n");
-    for entry in decision.menu.iter().filter(|e| e.offered) {
-        let route = match (&entry.to_node, entry.next_round, entry.max_rounds) {
-            (Some(node), Some(round), Some(max)) => {
-                format!(" (loops to `{node}`, round {round}/{max})")
+        md.push_str(&format!(
+            "- **Run revision:** r{}\n- **Yunta verification:** {}\n",
+            run.revision,
+            verification(run)
+        ));
+        if failure {
+            if let Some(summary) = failure_summary(run, Some(&decision.node)) {
+                md.push_str(&format!("- {summary}\n"));
             }
-            (Some(node), _, _) => format!(" (routes to `{node}`)"),
-            (None, _, _) => " (advances run)".to_string(),
-        };
-        let rec = if entry.recommended {
-            " [recommended]"
-        } else {
-            ""
-        };
-        md.push_str(&format!("- `{}`{route}{rec}\n", entry.option));
+        }
     }
-    md.push_str(
-        "\nReply with `/yunta note <anchor> <text>` to attach an anchored note or `/yunta decide <option>` to resolve.",
-    );
+    md.push_str(&format!("- **Run** `{}`\n", decision.run.short_id()));
+    let brief = yunta_render::plan::review_brief(decision);
+    md.push_str(&format!(
+        "\n**Review** `{}`\n\n",
+        brief.question.replace('`', "'")
+    ));
+    for line in &brief.attention {
+        md.push_str(&format!("- `{}`\n", line.replace('`', "'")));
+    }
+    if !brief.choices.is_empty() {
+        md.push_str("\n**What happens next**\n\n");
+        for choice in &brief.choices {
+            md.push_str(&format!("- `{}`\n", choice.replace('`', "'")));
+        }
+    }
+    if brief.needs_answers || brief.choices.is_empty() {
+        md.push_str("\nA mapped reviewer can check the current choices and answer in Yunta.\n");
+    } else {
+        md.push_str("\nA mapped reviewer can reply here or in Yunta.\n");
+        md.push_str(&format!(
+            "\n`/yunta decide --decision {} <option>`\n",
+            decision.id
+        ));
+    }
+    if decision.open {
+        md.push_str(&format!(
+            "\nAdd a note with `/yunta note --decision {} <anchor> <text>`.",
+            decision.id
+        ));
+    }
 
     truncate_markdown_preserving_fences(&md, limit_chars)
 }
@@ -298,12 +355,17 @@ pub fn decorate_github_comment(
     review_link: Option<&str>,
     limit_chars: usize,
 ) -> String {
-    let mut suffix = String::new();
-    if let Some(link) = review_link {
-        suffix.push_str("\n\n[Review and decide in Yunta](");
-        suffix.push_str(link);
-        suffix.push(')');
-    }
+    link_comment(
+        body,
+        review_link.map(|link| ("Review and decide in Yunta", link)),
+        limit_chars,
+    )
+}
+
+fn link_comment(body: &str, link: Option<(&str, &str)>, limit_chars: usize) -> String {
+    let mut suffix = link
+        .map(|(label, url)| format!("\n\n[{label}]({url})"))
+        .unwrap_or_default();
     suffix.push('\n');
     suffix.push('\n');
     suffix.push_str(GITHUB_BRIDGE_MARKER);
@@ -358,18 +420,7 @@ pub(crate) async fn prepare_github_public_event(
     configured_repo: Option<&str>,
 ) -> Result<Option<(u64, String)>, ProtocolError> {
     match ev.kind.as_str() {
-        "decision_opened" => {
-            let Some(dec_str) = ev
-                .payload
-                .get("decision")
-                .or_else(|| ev.payload.get("decision_id"))
-                .and_then(serde_json::Value::as_str)
-            else {
-                return Ok(None);
-            };
-            let Ok(dec_id) = DecisionId::parse(dec_str) else {
-                return Ok(None);
-            };
+        "decision_opened" | "run_finished" | "run_stopped" | "run_resumed" => {
             let run: RunView = client
                 .call(
                     "run.get",
@@ -399,6 +450,59 @@ pub(crate) async fn prepare_github_public_event(
                     );
                 }
             }
+            if ev.kind != "decision_opened" {
+                let Some(mut message) = status_message(&run, &ev.kind) else {
+                    return Ok(None);
+                };
+                let finished = ev.kind == "run_finished";
+                if finished {
+                    match client
+                        .call::<_, Receipt>(
+                            "run.receipt",
+                            &RunIdParams {
+                                run_id: ev.run_id.clone(),
+                            },
+                        )
+                        .await
+                    {
+                        Ok(receipt) => {
+                            message.push_str("\n\n");
+                            message
+                                .push_str(&format_receipt_comment(&receipt, GITHUB_COMMENT_LIMIT));
+                        }
+                        Err(_) => message.push_str("\n\nThe bridge cannot read the receipt."),
+                    }
+                }
+                let url =
+                    public_url.and_then(|base| build_run_link(base, &ev.run_id, finished).ok());
+                let label = if finished {
+                    "Open receipt in Yunta"
+                } else {
+                    "Inspect run in Yunta"
+                };
+                return Ok(Some((
+                    number,
+                    link_comment(
+                        &message,
+                        url.as_deref().map(|u| (label, u)),
+                        GITHUB_COMMENT_LIMIT,
+                    ),
+                )));
+            }
+            if run.status.is_final() || run.status == RunStatus::Stopped {
+                return Ok(None);
+            }
+            let Some(dec_str) = ev
+                .payload
+                .get("decision")
+                .or_else(|| ev.payload.get("decision_id"))
+                .and_then(serde_json::Value::as_str)
+            else {
+                return Ok(None);
+            };
+            let Ok(dec_id) = DecisionId::parse(dec_str) else {
+                return Ok(None);
+            };
             let dec: DecisionView = client
                 .call(
                     "decision.get",
@@ -408,6 +512,9 @@ pub(crate) async fn prepare_github_public_event(
                     },
                 )
                 .await?;
+            if !dec.open {
+                return Ok(None);
+            }
             let (anchor_place, anchor_lines) = primary_decision_anchor(&dec);
             let review_link = match public_url {
                 Some(base) if !base.trim().is_empty() => build_decision_link(
@@ -423,54 +530,6 @@ pub(crate) async fn prepare_github_public_event(
             let raw = format_decision_comment_with_run(&dec, Some(&run), GITHUB_COMMENT_LIMIT);
             let comment =
                 decorate_github_comment(&raw, review_link.as_deref(), GITHUB_COMMENT_LIMIT);
-            Ok(Some((number, comment)))
-        }
-        "run_finished" => {
-            let run: RunView = client
-                .call(
-                    "run.get",
-                    &RunIdParams {
-                        run_id: ev.run_id.clone(),
-                    },
-                )
-                .await?;
-            let cached_issue = run_to_issue.lock().await.get(&ev.run_id).copied();
-            let Some(number) = resolve_github_run_target(&run, cached_issue, configured_repo)
-            else {
-                return Ok(None);
-            };
-            // Only cache the originating issue from `work_item_fingerprint` in `run_to_issue`,
-            // never a PR number, so `pull_request_opened` still notifies the source issue.
-            if cached_issue.is_none() {
-                if let Some((_, fp_issue)) = run
-                    .work_item_fingerprint
-                    .as_deref()
-                    .and_then(parse_github_fingerprint)
-                {
-                    insert_bounded(
-                        &mut *run_to_issue.lock().await,
-                        ev.run_id.clone(),
-                        fp_issue,
-                        MAX_GITHUB_CORRELATION_ENTRIES,
-                    );
-                }
-            }
-            let raw = match client
-                .call::<_, Receipt>(
-                    "run.receipt",
-                    &RunIdParams {
-                        run_id: ev.run_id.clone(),
-                    },
-                )
-                .await
-            {
-                Ok(receipt) => format_receipt_comment(&receipt, GITHUB_COMMENT_LIMIT),
-                Err(_) => {
-                    let doc = yunta_render::views::render_run_status(&run);
-                    surco_markdown::description(&doc, GITHUB_COMMENT_LIMIT)
-                }
-            };
-            let comment = decorate_github_comment(&raw, None, GITHUB_COMMENT_LIMIT);
             Ok(Some((number, comment)))
         }
         "pull_request_opened" => {

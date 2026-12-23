@@ -167,7 +167,7 @@ pub(crate) fn render_keymap_overlay(
 
 fn screen_label(screen: ScreenId) -> &'static str {
     match screen {
-        ScreenId::Today => "Today",
+        ScreenId::Inbox => "Inbox",
         ScreenId::Runs => "Runs",
         ScreenId::StartForm => "Start Form",
         ScreenId::RunMap => "Run Map",
@@ -193,7 +193,7 @@ fn contextual_keymap_entries(screen: ScreenId) -> Vec<(&'static str, Cow<'static
             "1..8",
             "Runs, Queue, Packs, Health, Knowledge, Init, Providers, Daemon",
         ),
-        ("t / S / M", "Today overview / Settings / Migrations"),
+        ("t / S / M", "Inbox overview / Settings / Migrations"),
         ("Ctrl+Z", "Suspend to parent shell (SIGTSTP)"),
         ("Ctrl+C", "Close overlay or exit (code 130)"),
         ("j/k, gg/G", "Move cursor / jump top or bottom"),
@@ -202,7 +202,19 @@ fn contextual_keymap_entries(screen: ScreenId) -> Vec<(&'static str, Cow<'static
     ];
 
     match screen {
-        ScreenId::Runs | ScreenId::Today => {
+        ScreenId::Inbox => {
+            rows.extend([
+                ("/", "Filter by project, run, decision, or step"),
+                ("Enter / d", "Inspect the selected case"),
+                ("m / l", "Open the run map / live session"),
+                ("x / u", "Stop / Resume the highlighted run"),
+                ("g", "Preview a local practice run when available"),
+                ("Esc", "Undo an edit or clear an applied filter"),
+                ("v", "Verify the selected receipt"),
+                ("s / r", "Start a run / refresh Inbox"),
+            ]);
+        }
+        ScreenId::Runs => {
             rows.extend([
                 ("/", "Live fuzzy filter runs"),
                 ("a", "Toggle Active / All runs"),
@@ -222,16 +234,22 @@ fn contextual_keymap_entries(screen: ScreenId) -> Vec<(&'static str, Cow<'static
                 ("e", "Edit workflow YAML in $EDITOR"),
                 ("o / u", "Cycle runner / Resume"),
                 ("y / x / c / D", "Sync / Stop / Close / Delete run"),
-                ("q / Esc", "Back to Runs"),
+                ("C", "Start a correction for a stopped run"),
+                ("v on Receipt", "Verify the run receipt"),
+                ("q / Esc", "Return to the list"),
             ]);
         }
         ScreenId::PlanReview => {
             rows.extend([
                 ("[ / ] / Tab", "Previous / Next review place"),
                 ("b / f", "Jump to The Change / Findings"),
-                ("p", "Fold / unfold task proof"),
+                ("p / w", "Switch changes and proof / Next file"),
+                ("Q", "Jump to questions"),
+                ("a / x", "Arm approve or accept / adjust when offered"),
+                ("i", "Return to Inbox"),
                 ("h / l / 0", "Pan long code lines left / right / reset"),
                 ("v / n", "Visual passage range / Compose note"),
+                ("Ctrl+E", "Edit the active note in $EDITOR"),
                 ("y / n / 1-9", "Answer questions or arm decision option"),
                 ("d", "Toggle digits between choices and decisions"),
                 ("Enter / Esc", "Commit armed CONFIRM / Disarm or back"),
@@ -241,6 +259,11 @@ fn contextual_keymap_entries(screen: ScreenId) -> Vec<(&'static str, Cow<'static
             rows.extend([
                 ("Tab / S-Tab", "Cycle workflow, request, gates, inputs"),
                 ("i", "Type request or input value"),
+                ("p / X", "Select runners for this run / reset all"),
+                (
+                    "↑ ↓ / ← →",
+                    "Pick step / runner, Enter applies and rechecks",
+                ),
                 ("I / v", "Initialize project config (Admin) / Toggle YAML"),
                 ("C / M / P", "Open Settings / Migrations / Providers"),
                 ("J / K / PgUp/Dn", "Scroll preflight and form viewport"),
@@ -267,8 +290,18 @@ fn contextual_keymap_entries(screen: ScreenId) -> Vec<(&'static str, Cow<'static
         }
         ScreenId::Settings => {
             rows.extend([
-                ("Tab", "Cycle Person / Project / Organization"),
-                ("j / k / PgUp/Dn", "Scroll configuration and diff preview"),
+                ("Tab / ← →", "Cycle Person / Project / Organization"),
+                ("/", "Search settings and runner values"),
+                ("+ / x / ← →", "Add, remove or move a reference in a list"),
+                (
+                    "Ctrl+N / Tab",
+                    "New command line / change a time or size unit",
+                ),
+                ("j / k / PgUp/Dn", "Move between fields or scroll YAML"),
+                ("Enter / x", "Edit a setting / remove the local override"),
+                ("← → / Enter", "Choose a value / keep it in this draft"),
+                ("+ / c", "Add a runner / add a command"),
+                ("y / e", "Toggle Advanced YAML / open $EDITOR"),
                 ("I", "Initialize starter project config (Admin)"),
                 ("M", "Open Migrations for advisory config diffs"),
                 ("e", "Edit config YAML in $EDITOR (Admin, CAS save)"),
@@ -299,7 +332,9 @@ fn contextual_keymap_entries(screen: ScreenId) -> Vec<(&'static str, Cow<'static
                 ("J / K / PgUp/Dn", "Scroll the provider's detail"),
                 ("p", "Probe how the provider would launch; sends no turn"),
                 ("r", "Refresh provider status and model catalogs"),
-                ("q / Esc", "Back to Runs"),
+                ("C", "Start a correction for a stopped run"),
+                ("v on Receipt", "Verify the run receipt"),
+                ("q / Esc", "Return to the list"),
             ]);
         }
         ScreenId::Packs | ScreenId::Daemon => {
@@ -307,7 +342,9 @@ fn contextual_keymap_entries(screen: ScreenId) -> Vec<(&'static str, Cow<'static
                 ("j / k", "Select entry"),
                 ("M", "Open Migrations view"),
                 ("r", "Refresh from daemon"),
-                ("q / Esc", "Back to Runs"),
+                ("C", "Start a correction for a stopped run"),
+                ("v on Receipt", "Verify the run receipt"),
+                ("q / Esc", "Return to the list"),
             ]);
         }
     }

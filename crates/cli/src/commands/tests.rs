@@ -113,6 +113,8 @@ fn sample_run_view(status: RunStatus) -> RunView {
         delivery: Vec::new(),
         pull_request: None,
         receipt: None,
+        failures: Vec::new(),
+        corrects: None,
         worker_recovery: None,
         work_item_fingerprint: None,
     }
@@ -348,7 +350,10 @@ async fn grant_resume_config_save_and_project_send_exact_protocol_payloads() {
     )
     .await;
 
-    // `yunta config save` sends `{ scope, source, expected }`.
+    tx.responses.lock().unwrap().extend([
+        Ok(json!({"scope":"person","source":"","revision":"abc123"})),
+        Ok(json!({"source":"version: 1\n","fields":[],"values":{"version":1}})),
+    ]);
     let tmp = tempfile::TempDir::new().unwrap();
     let cfg_file = tmp.path().join("cfg.yaml");
     std::fs::write(&cfg_file, "version: 1\n").unwrap();
@@ -400,9 +405,17 @@ async fn grant_resume_config_save_and_project_send_exact_protocol_payloads() {
     assert_eq!(calls[4].1, json!({ "name": "demo" }));
     assert_eq!(calls[5].0, Method::ProjectRemove);
     assert_eq!(calls[5].1, json!({ "name": "demo" }));
-    assert_eq!(calls[6].0, Method::ConfigSave);
+    assert_eq!(calls[6], (Method::ConfigGet, json!({"scope":"person"})));
     assert_eq!(
-        calls[6].1,
+        calls[7],
+        (
+            Method::ConfigEdit,
+            json!({"scope":"person","source":"version: 1\n","edits":[]})
+        )
+    );
+    assert_eq!(calls[8].0, Method::ConfigSave);
+    assert_eq!(
+        calls[8].1,
         json!({
             "scope": "person",
             "source": "version: 1\n",
@@ -881,6 +894,135 @@ async fn status_node_filters_node_and_follow_waits_for_settlement() {
     assert!(missing.stderr.contains("nope"));
 }
 
+fn payments_target() -> yunta_protocol::views::RunTargetView {
+    serde_json::from_value(json!({
+        "project_id": "ledger",
+        "repository_id": yunta_domain::id::ProjectId::example(),
+        "repository": "acme/payments",
+        "workspace": "payments",
+        "work_item": "order-42",
+        "writable_paths": ["src/**"],
+        "dynamic_scope": false,
+        "changed_paths": [],
+    }))
+    .expect("recorded workspace target")
+}
+
+/// A correction checks and starts the original workflow in the same workspace. The daemon
+/// assigns the new work item only at launch.
+/// Reached by: `crates/cli/src/commands/runs.rs`, `crates/cli/src/cli/runs.rs`
+#[tokio::test]
+async fn correcting_a_run_keeps_its_route_through_preflight_and_launch() {
+    let mut original = sample_run_view(RunStatus::Stopped);
+    original.project = Some("ledger".into());
+    original.target = Some(payments_target());
+    for explicit in [false, true] {
+        let mut arguments = vec![
+            "run",
+            "yunta/fix",
+            "--detach",
+            "--corrects",
+            original.id.as_str(),
+        ];
+        let mut responses = Vec::new();
+        if explicit {
+            arguments.extend(["--workspace", "payments", "--project", "ledger"]);
+        } else {
+            responses.push(Ok(json!(original)));
+        }
+        responses.extend([
+            Ok(json!({})),
+            Ok(json!(sample_run_view(RunStatus::Running))),
+        ]);
+        let tx = RecordingTransport::with_responses(responses);
+        let result = run_cli_with_context(&argv(&arguments), &tx, StreamContext::non_tty()).await;
+        assert_eq!(result.exit_code, 0, "{}", result.stderr);
+        let calls = tx.recorded();
+        let launches: Vec<_> = calls
+            .iter()
+            .filter(|(method, _)| matches!(method, Method::RunPreflight | Method::RunStart))
+            .collect();
+        assert_eq!(launches.len(), 2);
+        for (method, params) in launches {
+            assert_eq!(params["project"], "ledger", "{method:?}: {params}");
+            assert_eq!(params["workspace"], "payments", "{method:?}: {params}");
+            assert!(params.get("work_item").is_none());
+            if *method == Method::RunStart {
+                assert_eq!(params["corrects"], original.id.as_str());
+            } else {
+                assert!(params.get("corrects").is_none());
+            }
+        }
+    }
+}
+
+/// Preflight checks the launch request without starting work or decorating JSON.
+/// Reached by: `crates/cli/src/cli/runs.rs`, `crates/cli/src/commands/runs.rs`
+#[tokio::test]
+async fn preflight_alone_checks_the_same_request_as_launch() {
+    let report =
+        json!({"workflow":"yunta/fix","base_sha":"abc123","ok":true,"warnings":[],"errors":[]});
+    let mut args = vec![
+        "run",
+        "yunta/fix",
+        "--project",
+        "ledger",
+        "--workspace",
+        "payments",
+        "--input",
+        "region=west",
+        "--preflight",
+        "--json",
+    ];
+    let tx = RecordingTransport::new(report.clone());
+    let out = run_cli_with_context(&argv(&args), &tx, StreamContext::non_tty()).await;
+    assert_eq!(out.exit_code, 0, "{}", out.stderr);
+    assert_eq!(serde_json::from_str::<Value>(&out.stdout).unwrap(), report);
+    let calls = tx.recorded();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, Method::RunPreflight);
+    assert_eq!(calls[0].1["inputs"]["region"], "west");
+    assert_eq!(calls[0].1["workspace"], "payments");
+    args.truncate(args.len() - 2);
+    args.push("--detach");
+    let tx = RecordingTransport::with_responses(vec![
+        Ok(report),
+        Ok(json!(sample_run_view(RunStatus::Running))),
+    ]);
+    let out = run_cli_with_context(&argv(&args), &tx, StreamContext::non_tty()).await;
+    assert_eq!(out.exit_code, 0, "{}", out.stderr);
+    assert_eq!(tx.recorded()[0], calls[0]);
+}
+
+/// A live gate can report its step as running until the person chooses.
+/// Reached by: `crates/cli/src/commands/runs.rs`, `crates/cli/src/commands/mod.rs`
+#[tokio::test]
+async fn terminal_status_explains_waiting_access_while_pipes_keep_the_run_view() {
+    let mut run = sample_run_view(RunStatus::Waiting);
+    run.request = Some("Fix test\x1b[31m".into());
+    let id = run.id.clone();
+    let mut val = json!(run);
+    val["decisions"] = json!([{"id":yunta_domain::id::DecisionId::example(),"node":"verify","kind":"gate","open":true,"note_count":0,"can_resolve":false}]);
+    let args = argv(&["status", id.as_str(), "--no-tui", "--color", "never"]);
+    let tx = RecordingTransport::new(val.clone());
+    let mut tty = StreamContext::non_tty();
+    tty.stdout_tty = true;
+    let out = run_cli_with_context(&args, &tx, tty).await;
+    assert_eq!(out.exit_code, 0, "{}", out.stderr);
+    assert!(
+        out.stdout.contains("Read only") && out.stdout.contains("yunta decide"),
+        "{}",
+        out.stdout
+    );
+    assert!(!out.stdout.contains("running") && !out.stdout.contains('\x1b'));
+    let pipe = run_cli_with_context(&args, &tx, StreamContext::non_tty()).await;
+    assert!(
+        pipe.stdout.contains("Route") && pipe.stdout.contains("running"),
+        "{}",
+        pipe.stdout
+    );
+}
+
 #[tokio::test]
 async fn run_detach_returns_immediately_while_non_detach_follows_until_settled() {
     let preflight = json!({
@@ -1225,6 +1367,19 @@ async fn open_prints_token_query_param_matching_server() {
     )
     .await;
     assert_ne!(out_remote.exit_code, 0);
+    let inbox = run_cli_with_context(
+        &argv(&["--server", "https://yunta.example.com/team/", "open"]),
+        &tx_remote,
+        StreamContext::non_tty(),
+    )
+    .await;
+    assert!(
+        inbox
+            .stderr
+            .contains("https://yunta.example.com/team/inbox"),
+        "{}",
+        inbox.stderr
+    );
     assert!(
         tx_remote.recorded().is_empty(),
         "remote `yunta open --server` must not mint a local web token"
@@ -1878,7 +2033,7 @@ fn determine_auto_open_tui_respects_tty_env_and_non_interactive_flags() {
     // Interactive TTY auto-opens Runs, Run, and Decide.
     assert_eq!(
         determine_auto_open_tui(&parse(&[]), true, true, clean_env),
-        AutoOpenTarget::Runs
+        AutoOpenTarget::Inbox
     );
     assert_eq!(
         determine_auto_open_tui(&parse(&["status", "VWXY01"]), true, true, clean_env),
@@ -2214,6 +2369,7 @@ async fn a_blocked_preflight_and_a_refused_start_exit_with_whose_fix_it_is() {
             })
             .collect();
         PreflightReport {
+            execution: Default::default(),
             target: None,
             mode: PreflightMode::Launch,
             workflow: "yunta/fix".into(),
@@ -2808,16 +2964,22 @@ async fn cli_work_show_and_decide_render_quoted_operation_inputs_when_present_an
 
     let run_id = RunId::from_parts(100, 9);
     let dec_id = DecisionId::from_parts(100, 10);
+    let mut run = sample_run_view(RunStatus::Waiting);
+    run.id = run_id.clone();
+    run.project = Some("ledger".into());
+    run.target = Some(payments_target());
+    run.decisions.push(DecisionSummaryView {
+        id: dec_id.clone(),
+        kind: DecisionKind::Gate,
+        node: NodePath::parse("untrusted-entry").unwrap(),
+        open: true,
+        can_resolve: Some(true),
+        note_count: 0,
+        resolved_option: None,
+        expires_at: None,
+    });
     let dec_list = serde_json::to_value(Page {
-        items: vec![DecisionSummaryView {
-            id: dec_id.clone(),
-            kind: DecisionKind::Gate,
-            node: NodePath::parse("untrusted-entry").unwrap(),
-            open: true,
-            note_count: 0,
-            resolved_option: None,
-            expires_at: None,
-        }],
+        items: run.decisions.clone(),
         next_cursor: None,
     })
     .unwrap();
@@ -2863,13 +3025,28 @@ async fn cli_work_show_and_decide_render_quoted_operation_inputs_when_present_an
         .unwrap()
     };
 
+    let mut read_only = run.clone();
+    read_only.decisions[0].can_resolve = Some(false);
+    let list = surco_markdown::page(&yunta_render::views::render_run_list(std::slice::from_ref(
+        &read_only,
+    )));
+    assert!(
+        list.contains("read only") && !list.contains("needs you"),
+        "{list}"
+    );
+    let decisions = surco_markdown::page(&yunta_render::method_views::render_decision_list(
+        &read_only.decisions,
+    ));
+    assert!(decisions.contains("open (read only)"), "{decisions}");
     let tx = RecordingTransport::with_responses(vec![
         Ok(make_work_show(inputs.clone())),
         Ok(make_work_show(BTreeMap::new())),
         Ok(dec_list.clone()),
         Ok(make_dec_view(inputs)),
+        Ok(json!(run)),
         Ok(dec_list),
         Ok(make_dec_view(BTreeMap::new())),
+        Ok(json!(read_only)),
     ]);
 
     let show_present = run_cli_with_context(
@@ -2922,6 +3099,13 @@ async fn cli_work_show_and_decide_render_quoted_operation_inputs_when_present_an
     )
     .await;
     assert_eq!(dec_present.exit_code, 0);
+    assert!(
+        dec_present
+            .stdout
+            .contains("payments / ledger (acme/payments) [order-42]"),
+        "{}",
+        dec_present.stdout
+    );
     let dec_joined: String = dec_present.stdout.lines().map(str::trim).collect();
     assert!(
         dec_present.stdout.contains("Operation inputs"),
@@ -2952,6 +3136,11 @@ async fn cli_work_show_and_decide_render_quoted_operation_inputs_when_present_an
     )
     .await;
     assert_eq!(dec_absent.exit_code, 0);
+    assert!(
+        dec_absent.stdout.contains("Read only") && !dec_absent.stdout.contains("yunta decide"),
+        "{}",
+        dec_absent.stdout
+    );
     assert!(
         !dec_absent.stdout.contains("Operation inputs"),
         "{}",
@@ -3738,5 +3927,356 @@ Configuration check passed with zero diagnostics.
         // refuses every client it builds.
         assert_eq!(two.exit_code, 0);
         assert_eq!(no_store.exit_code, 1);
+    }
+}
+
+/// A field command reads one layer and never writes a merged document or
+/// retries a conflict with the other writer's revision.
+/// Reached by: `crates/domain/src/settings.rs`, `crates/protocol/src/methods.rs`
+#[tokio::test]
+async fn config_fields_preview_and_cas_only_the_selected_layer() {
+    use yunta_domain::config::ConfigScope;
+    use yunta_domain::settings::{form, ConfigEdit};
+
+    let source = "# local\nversion: 1\nlimits:\n  visits: 8\n";
+    let read = json!({"scope":"project","source":source,"revision":"prev"});
+    let set = ConfigEdit::Set {
+        path: vec!["limits".into(), "visits".into()],
+        value: json!(12),
+    };
+    let draft = form(
+        source,
+        ConfigScope::Project,
+        std::slice::from_ref(&set),
+        None,
+    )
+    .unwrap();
+    for preview in [true, false] {
+        let mut args = argv(&[
+            "--json",
+            "config",
+            "set",
+            "limits.visits",
+            "12",
+            "--project",
+            "tools",
+        ]);
+        if preview {
+            args.push("--dry-run".into());
+        }
+        let tx = RecordingTransport::with_responses(vec![
+            Ok(read.clone()),
+            Ok(json!(draft)),
+            Ok(json!({"ok":true})),
+        ]);
+        let output = run_cli_with_context(&args, &tx, StreamContext::non_tty()).await;
+        assert_eq!(output.exit_code, 0, "{output:?}");
+        let calls = tx.recorded();
+        assert_eq!(
+            calls[0],
+            (
+                Method::ConfigGet,
+                json!({"scope":"project","project":"tools"})
+            )
+        );
+        assert_eq!(
+            calls[1],
+            (
+                Method::ConfigEdit,
+                json!({"scope":"project","project":"tools","source":source,"edits":[set]})
+            )
+        );
+        if preview {
+            assert_eq!(calls.len(), 2);
+            let out: Value = serde_json::from_str(&output.stdout).unwrap();
+            assert_eq!(out["value"], 12);
+            assert_eq!(out["status"], "preview");
+            assert!(!output.stdout.contains("# local"));
+        } else {
+            assert_eq!(
+                calls[2],
+                (
+                    Method::ConfigSave,
+                    json!({"scope":"project","project":"tools","source":draft.source,"expected":{"kind":"revision","sha256":"prev"}})
+                )
+            );
+        }
+    }
+    let reset = ConfigEdit::Unset {
+        path: vec!["limits".into(), "visits".into()],
+    };
+    let draft = form(
+        source,
+        ConfigScope::Project,
+        std::slice::from_ref(&reset),
+        None,
+    )
+    .unwrap();
+    let tx = RecordingTransport::with_responses(vec![
+        Ok(read),
+        Ok(json!(draft)),
+        Err(ProtocolError::new(
+            yunta_protocol::error::ErrorCode::Conflict,
+            Some("conflict"),
+            "changed",
+        )),
+    ]);
+    let output = run_cli_with_context(
+        &argv(&["config", "unset", "limits.visits"]),
+        &tx,
+        StreamContext::non_tty(),
+    )
+    .await;
+    assert_eq!(output.exit_code, 2);
+    assert_eq!(tx.recorded().len(), 3);
+    assert_eq!(tx.recorded()[1].1["edits"], json!([reset]));
+}
+
+#[tokio::test]
+async fn config_get_reads_personal_overrides_and_refuses_a_project_mismatch() {
+    let read = json!({"scope":"person","source":""});
+    let draft = json!({"source":"","values":{},"fields":[{
+        "path":["limits","visits"],"effective":"20","kind":"number","label":"Visits",
+        "section":"Limits","options":[],"description":"Step visits"
+    }]});
+    let tx = RecordingTransport::with_responses(vec![Ok(read), Ok(draft)]);
+    let args = argv(&[
+        "--tsv",
+        "config",
+        "get",
+        "limits.visits",
+        "--scope",
+        "person",
+    ]);
+    let output = run_cli_with_context(&args, &tx, StreamContext::non_tty()).await;
+    assert_eq!(
+        output.stdout,
+        "person\tlimits.visits\tinherited\t20\tcurrent\n"
+    );
+    let bad = argv(&[
+        "config",
+        "set",
+        "limits.visits",
+        "15",
+        "--scope",
+        "person",
+        "--project",
+        "bad",
+    ]);
+    assert_eq!(
+        run_cli_with_context(&bad, &tx, StreamContext::non_tty())
+            .await
+            .exit_code,
+        2
+    );
+    assert_eq!(tx.recorded().len(), 2);
+}
+
+#[tokio::test]
+async fn run_preview_shows_one_run_bindings_and_no_balance_promise() {
+    let report = json!({
+        "ok":true,"mode":"launch","workflow":"ticket","base_sha":"abcd","warnings":[],"issues":[],"inputs":[],"project_initialized":true,
+        "execution":{"steps":[{"path":"fix/work","runners":["cheap"]},{"path":"review","runners":["dual"],"locked":"Fixed review"}],
+        "choices":[{"name":"cheap","provider":"codex","model":"fast","effort":"medium","fallback":["spare"],"warning":"quota failure"},
+            {"name":"dual","provider":"claude","fallback":[],"blocked":"policy"}],"truncated":false}
+    });
+    let tx = RecordingTransport::new(report);
+    let args = argv(&[
+        "run",
+        "ticket",
+        "--runner",
+        "default=dual",
+        "--runner",
+        "fix/work=cheap",
+        "--preflight",
+    ]);
+    let output = run_cli_with_context(&args, &tx, StreamContext::non_tty()).await;
+    assert_eq!(output.exit_code, 0, "{output:?}");
+    for text in [
+        "fix/work",
+        "codex",
+        "fast",
+        "spare",
+        "quota failure",
+        "Fixed review",
+        "credits are unknown",
+        "--runner",
+    ] {
+        assert!(
+            output
+                .stdout
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .contains(text),
+            "{text} missing from {}",
+            output.stdout
+        );
+    }
+    let calls = tx.recorded();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, Method::RunPreflight);
+    assert_eq!(
+        calls[0].1["runners"],
+        json!({"default":"dual","fix/work":"cheap"})
+    );
+}
+
+/// Discovery exposes only the requested key and takes effort from the resolved binding.
+/// Reached by: `crates/domain/src/settings.rs`, `crates/cli/src/cli/ops.rs`
+#[tokio::test]
+async fn config_options_use_the_draft_catalog_and_preserve_pipe_output() {
+    let read = json!({"scope":"project","source":"# sensitive\nversion: 1\n","revision":"rev"});
+    let preview = json!({
+        "source":read["source"], "values":{"commands":{"private":"secret-value"}},
+        "fields":[{"path":["defaults","loads"],"kind":"select","options":["run","person"],
+                   "section":"General","label":"Session settings","description":"Where to load settings.",
+                   "rules":{"blocked":{"person":"Project requires isolation."}}}],
+        "catalog":{
+            "providers":[{"id":"team","cli":"claude","efforts":["low","medium","adaptive"]},
+                         {"id":"custom","cli":null,"efforts":[]}],
+            "runners":[{"name":"build","provider":"team","model":null,"effort":null,"fallback":[]},
+                       {"name":"team","provider":"custom","model":null,"effort":null,"fallback":[]}],
+            "environments":["testing"],"commands":["check"],"secrets":["ONLY_NAMES"]
+        }
+    });
+    for (key, choices) in [
+        ("runners.build.effort", json!(["low", "medium", "adaptive"])),
+        ("runners.build.fallback", json!(["team", "custom"])),
+        ("defaults.loads", json!(["run"])),
+        ("commands.check.environment", json!(["testing"])),
+        ("commands.check.secrets", json!(["ONLY_NAMES"])),
+        ("guards", json!(["check"])),
+    ] {
+        let tx = RecordingTransport::with_responses(vec![Ok(read.clone()), Ok(preview.clone())]);
+        let output = run_cli_with_context(
+            &argv(&["--json", "config", "options", key]),
+            &tx,
+            StreamContext::non_tty(),
+        )
+        .await;
+        assert_eq!(output.exit_code, 0, "{output:?}");
+        let out: Value = serde_json::from_str(&output.stdout).unwrap();
+        assert_eq!(out["options"], choices, "{out}");
+        assert!(!output.stdout.contains("sensitive") && !output.stdout.contains("secret-value"));
+        assert_eq!(
+            output.stdout.contains("ONLY_NAMES"),
+            key.ends_with("secrets")
+        );
+        if key == "defaults.loads" {
+            assert_eq!(
+                out["rules"]["blocked"]["person"],
+                "Project requires isolation."
+            );
+        }
+        assert_eq!(tx.recorded().len(), 2);
+        assert_eq!(tx.recorded()[1].1["edits"], json!([]));
+    }
+    let tx = RecordingTransport::with_responses(vec![Ok(read), Ok(preview)]);
+    let output = run_cli_with_context(
+        &argv(&["--tsv", "config", "options", "defaults.loads"]),
+        &tx,
+        StreamContext::non_tty(),
+    )
+    .await;
+    assert_eq!(output.stdout, "run\n");
+}
+
+/// An accepted YAML edit can still select a value blocked by the resolved policy.
+/// Reached by: `crates/domain/src/settings.rs`, `crates/cli/src/commands/config.rs`
+#[tokio::test]
+async fn config_set_rejects_a_blocked_choice_before_writing() {
+    let preview = json!({
+        "source":"# sensitive\nversion: 1\ndefaults: {loads: person}\n", "values":{"defaults":{"loads":"person"}},
+        "fields":[{"path":["defaults","loads"],"kind":"select","options":["run","person"],
+                   "section":"General","label":"Session settings","description":"","effective":"run",
+                   "rules":{"blocked":{"person":"Project requires isolation."}}}]
+    });
+    let tx = RecordingTransport::with_responses(vec![
+        Ok(json!({"scope":"project","source":"version: 1\n","revision":"rev"})),
+        Ok(preview),
+    ]);
+    let output = run_cli_with_context(
+        &argv(&["--json", "config", "set", "defaults.loads", "person"]),
+        &tx,
+        StreamContext::non_tty(),
+    )
+    .await;
+    assert_ne!(output.exit_code, 0);
+    assert_eq!(tx.recorded().len(), 2);
+    let printed = format!("{}{}", output.stdout, output.stderr);
+    assert!(
+        printed.contains("Project requires isolation.") && !printed.contains("sensitive"),
+        "{printed}"
+    );
+}
+
+#[tokio::test]
+async fn config_set_checks_runner_overrides_before_sending_a_save() {
+    for (key, value, message) in [
+        ("effort", json!("ultra"), "supported effort"),
+        ("fallback", json!(["build"]), "self references"),
+        ("fallback", json!(["team", "team"]), "duplicate fallbacks"),
+    ] {
+        let preview = json!({
+            "source":"# private-comment\nversion: 1\n", "fields":[],
+            "values":{"runners":{"build":{"provider":"team",(key):value}}},
+            "catalog":{"providers":[{"id":"team","cli":"claude","efforts":["high","adaptive"]}],
+                       "runners":[],"environments":[],"commands":[],"secrets":[]}
+        });
+        let tx = RecordingTransport::with_responses(vec![
+            Ok(json!({"scope":"project","source":"version: 1\n","revision":"rev"})),
+            Ok(preview),
+        ]);
+        let output = run_cli_with_context(
+            &argv(&[
+                "--json",
+                "config",
+                "set",
+                &format!("runners.build.{key}"),
+                &value.to_string(),
+            ]),
+            &tx,
+            StreamContext::non_tty(),
+        )
+        .await;
+        assert_ne!(output.exit_code, 0);
+        assert_eq!(tx.recorded().len(), 2);
+        let printed = format!("{}{}", output.stdout, output.stderr);
+        assert!(
+            printed.contains(message) && !printed.contains("private-comment"),
+            "{printed}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn config_queries_and_previews_do_not_repeat_nested_credentials() {
+    for key in [
+        "network",
+        "network.upstream_proxy",
+        "providers",
+        "providers.team.env.X",
+    ] {
+        let source = "version: 1\n";
+        let read = json!({"scope":"person","source":source});
+        let response = json!({"source":source,"fields":[], "values":{
+            "network":{"upstream_proxy":"https://user:private-value@proxy.invalid"},
+            "providers":{"team":{"env":{"X":"private-value"},"cli":"codex"}}
+        }});
+        let tx = RecordingTransport::with_responses(vec![Ok(read), Ok(response)]);
+        let result = run_cli_with_context(
+            &argv(&["--json", "config", "get", key, "--scope", "person"]),
+            &tx,
+            StreamContext::non_tty(),
+        )
+        .await;
+        assert_eq!(result.exit_code, 0);
+        let value: Value = serde_json::from_str(&result.stdout).unwrap();
+        assert!(value["value"].to_string().contains("<redacted>"));
+        assert!(!result.stdout.contains("private-value"));
+        if key == "providers" {
+            assert_eq!(value["value"]["team"]["cli"], "codex");
+        }
     }
 }

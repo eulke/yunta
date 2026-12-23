@@ -171,6 +171,7 @@ export function YamlCodeEditor({
     const state = EditorState.create({
       doc: initialValueRef.current,
       extensions: [
+        EditorView.contentAttributes.of({ "aria-label": "Workflow YAML" }),
         lineNumbers(),
         keymap.of([...unifiedHistoryKeymap, ...defaultKeymap]),
         yaml(),
@@ -192,6 +193,7 @@ export function YamlCodeEditor({
     });
 
     const view = new EditorView({ state, parent: host });
+    view.scrollDOM.tabIndex = 0;
     viewRef.current = view;
 
     return () => {
@@ -260,7 +262,7 @@ export function YamlCodeEditor({
     <section
       ref={hostRef}
       aria-label="Workflow YAML editor"
-      className="h-full min-h-[320px] w-full overflow-hidden bg-surface-base"
+      className="h-full min-h-[200px] w-full overflow-hidden bg-surface-base"
     />
   );
 }

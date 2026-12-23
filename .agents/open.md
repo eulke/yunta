@@ -74,3 +74,8 @@ The box ignores the entries in that mode and no check reports them. `yunta check
 Paths: `crates/providers/src/launch/resolve.rs`, `crates/engine/src/exec_loop/confinement.rs`
 
 `upstream_proxy_invalid` refuses a provider's launch, while a command box takes the raw `network.upstream_proxy` string. A command's launch refuses it too.
+
+### A receipt can fail verification when the stored event format changes
+Paths: `crates/domain/src/event.rs`, `crates/engine/src/projection.rs`
+
+`verify_run_receipt` computes the log digest by serializing typed events again. A stored `RunCreated` with the full project configuration can read back with a narrower `RunConfig`. A practice log reproduces the mismatch even though its original event prefix matches the receipt. Verification needs to preserve the recorded representation and still reject modified events.

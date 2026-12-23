@@ -2286,6 +2286,103 @@
             ],
             "type": "string"
           },
+          "ExecutionPlan": {
+            "description": "Roles reachable with this request. Paths distinguish calls to the same workflow.",
+            "properties": {
+              "choices": {
+                "items": {
+                  "$ref": "#/$defs/ExecutionRunner"
+                },
+                "type": "array"
+              },
+              "steps": {
+                "items": {
+                  "$ref": "#/$defs/ExecutionStep"
+                },
+                "type": "array"
+              },
+              "truncated": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "steps",
+              "choices",
+              "truncated"
+            ],
+            "type": "object"
+          },
+          "ExecutionRunner": {
+            "description": "One configured binding. An omitted model leaves selection to the provider.",
+            "properties": {
+              "blocked": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "effort": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "fallback": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "model": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "name": {
+                "type": "string"
+              },
+              "provider": {
+                "type": "string"
+              },
+              "warning": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "name",
+              "provider",
+              "fallback"
+            ],
+            "type": "object"
+          },
+          "ExecutionStep": {
+            "properties": {
+              "locked": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "path": {
+                "type": "string"
+              },
+              "runners": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "path",
+              "runners"
+            ],
+            "type": "object"
+          },
           "PreflightIssue": {
             "description": "One structured preflight blocker surfaced by `run.preflight`.",
             "properties": {
@@ -2902,6 +2999,9 @@
           "base_sha": {
             "type": "string"
           },
+          "execution": {
+            "$ref": "#/$defs/ExecutionPlan"
+          },
           "inputs": {
             "items": {
               "$ref": "#/$defs/WorkflowInputView"
@@ -2977,6 +3077,10 @@
         "$defs": {
           "OptionId": {
             "description": "Identifier of a gate option (`[a-z][a-z0-9_-]*`, including `changes_requested` for external PR gates).",
+            "type": "string"
+          },
+          "RunId": {
+            "description": "Unique ULID identifier of a workflow run.",
             "type": "string"
           },
           "RunRequest": {
@@ -3077,6 +3181,17 @@
               "string",
               "null"
             ]
+          },
+          "corrects": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RunId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Stopped run of this workflow that the new run corrects from a fresh base."
           },
           "gates": {
             "additionalProperties": {
@@ -3212,6 +3327,13 @@
           "DecisionSummaryView": {
             "description": "Lightweight decision metadata embedded in [`RunView`] (full documents load via `decision.get`).",
             "properties": {
+              "can_resolve": {
+                "description": "The caller may resolve this decision. Shared notifications omit caller permissions.",
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
               "expires_at": {
                 "anyOf": [
                   {
@@ -3303,6 +3425,30 @@
             "description": "Content-addressed SHA-256 object digest (`sha256:<64 hex>`).",
             "type": "string"
           },
+          "FailureKind": {
+            "description": "Closed set of failure discriminants matching `on_failure` keys.",
+            "enum": [
+              "criteria",
+              "guards",
+              "scope",
+              "protected",
+              "silenced",
+              "document",
+              "findings",
+              "notes",
+              "command",
+              "merge",
+              "forge",
+              "session",
+              "contested",
+              "cap",
+              "checkout",
+              "interrupted",
+              "infra",
+              "launch_refused"
+            ],
+            "type": "string"
+          },
           "FindingId": {
             "description": "Unique ULID identifier of a review finding.",
             "type": "string"
@@ -3356,6 +3502,49 @@
               "severity",
               "summary",
               "settled"
+            ],
+            "type": "object"
+          },
+          "NodeFailureView": {
+            "description": "One recorded attempt. Only the command status is public, never its log or rule.",
+            "properties": {
+              "at": {
+                "$ref": "#/$defs/Timestamp"
+              },
+              "exit_code": {
+                "format": "int32",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "kind": {
+                "$ref": "#/$defs/FailureKind"
+              },
+              "node": {
+                "$ref": "#/$defs/NodePath"
+              },
+              "retry_at": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Timestamp"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "visit": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "node",
+              "visit",
+              "at",
+              "kind"
             ],
             "type": "object"
           },
@@ -4425,6 +4614,17 @@
               "null"
             ]
           },
+          "corrects": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RunId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A stopped run explicitly selected when starting this correction."
+          },
           "decisions": {
             "items": {
               "$ref": "#/$defs/DecisionSummaryView"
@@ -4434,6 +4634,13 @@
           "delivery": {
             "items": {
               "$ref": "#/$defs/DeliveryView"
+            },
+            "type": "array"
+          },
+          "failures": {
+            "description": "Attempts in event order, including steps that recover on retry.",
+            "items": {
+              "$ref": "#/$defs/NodeFailureView"
             },
             "type": "array"
           },
@@ -4683,6 +4890,13 @@
           "DecisionSummaryView": {
             "description": "Lightweight decision metadata embedded in [`RunView`] (full documents load via `decision.get`).",
             "properties": {
+              "can_resolve": {
+                "description": "The caller may resolve this decision. Shared notifications omit caller permissions.",
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
               "expires_at": {
                 "anyOf": [
                   {
@@ -4774,6 +4988,30 @@
             "description": "Content-addressed SHA-256 object digest (`sha256:<64 hex>`).",
             "type": "string"
           },
+          "FailureKind": {
+            "description": "Closed set of failure discriminants matching `on_failure` keys.",
+            "enum": [
+              "criteria",
+              "guards",
+              "scope",
+              "protected",
+              "silenced",
+              "document",
+              "findings",
+              "notes",
+              "command",
+              "merge",
+              "forge",
+              "session",
+              "contested",
+              "cap",
+              "checkout",
+              "interrupted",
+              "infra",
+              "launch_refused"
+            ],
+            "type": "string"
+          },
           "FindingId": {
             "description": "Unique ULID identifier of a review finding.",
             "type": "string"
@@ -4827,6 +5065,49 @@
               "severity",
               "summary",
               "settled"
+            ],
+            "type": "object"
+          },
+          "NodeFailureView": {
+            "description": "One recorded attempt. Only the command status is public, never its log or rule.",
+            "properties": {
+              "at": {
+                "$ref": "#/$defs/Timestamp"
+              },
+              "exit_code": {
+                "format": "int32",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "kind": {
+                "$ref": "#/$defs/FailureKind"
+              },
+              "node": {
+                "$ref": "#/$defs/NodePath"
+              },
+              "retry_at": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Timestamp"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "visit": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "node",
+              "visit",
+              "at",
+              "kind"
             ],
             "type": "object"
           },
@@ -5896,6 +6177,17 @@
               "null"
             ]
           },
+          "corrects": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RunId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A stopped run explicitly selected when starting this correction."
+          },
           "decisions": {
             "items": {
               "$ref": "#/$defs/DecisionSummaryView"
@@ -5905,6 +6197,13 @@
           "delivery": {
             "items": {
               "$ref": "#/$defs/DeliveryView"
+            },
+            "type": "array"
+          },
+          "failures": {
+            "description": "Attempts in event order, including steps that recover on retry.",
+            "items": {
+              "$ref": "#/$defs/NodeFailureView"
             },
             "type": "array"
           },
@@ -6168,6 +6467,13 @@
           "DecisionSummaryView": {
             "description": "Lightweight decision metadata embedded in [`RunView`] (full documents load via `decision.get`).",
             "properties": {
+              "can_resolve": {
+                "description": "The caller may resolve this decision. Shared notifications omit caller permissions.",
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
               "expires_at": {
                 "anyOf": [
                   {
@@ -6259,6 +6565,30 @@
             "description": "Content-addressed SHA-256 object digest (`sha256:<64 hex>`).",
             "type": "string"
           },
+          "FailureKind": {
+            "description": "Closed set of failure discriminants matching `on_failure` keys.",
+            "enum": [
+              "criteria",
+              "guards",
+              "scope",
+              "protected",
+              "silenced",
+              "document",
+              "findings",
+              "notes",
+              "command",
+              "merge",
+              "forge",
+              "session",
+              "contested",
+              "cap",
+              "checkout",
+              "interrupted",
+              "infra",
+              "launch_refused"
+            ],
+            "type": "string"
+          },
           "FindingId": {
             "description": "Unique ULID identifier of a review finding.",
             "type": "string"
@@ -6312,6 +6642,49 @@
               "severity",
               "summary",
               "settled"
+            ],
+            "type": "object"
+          },
+          "NodeFailureView": {
+            "description": "One recorded attempt. Only the command status is public, never its log or rule.",
+            "properties": {
+              "at": {
+                "$ref": "#/$defs/Timestamp"
+              },
+              "exit_code": {
+                "format": "int32",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "kind": {
+                "$ref": "#/$defs/FailureKind"
+              },
+              "node": {
+                "$ref": "#/$defs/NodePath"
+              },
+              "retry_at": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Timestamp"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "visit": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "node",
+              "visit",
+              "at",
+              "kind"
             ],
             "type": "object"
           },
@@ -6975,6 +7348,17 @@
                   "null"
                 ]
               },
+              "corrects": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "A stopped run explicitly selected when starting this correction."
+              },
               "decisions": {
                 "items": {
                   "$ref": "#/$defs/DecisionSummaryView"
@@ -6984,6 +7368,13 @@
               "delivery": {
                 "items": {
                   "$ref": "#/$defs/DeliveryView"
+                },
+                "type": "array"
+              },
+              "failures": {
+                "description": "Attempts in event order, including steps that recover on retry.",
+                "items": {
+                  "$ref": "#/$defs/NodeFailureView"
                 },
                 "type": "array"
               },
@@ -7690,6 +8081,13 @@
           "DecisionSummaryView": {
             "description": "Lightweight decision metadata embedded in [`RunView`] (full documents load via `decision.get`).",
             "properties": {
+              "can_resolve": {
+                "description": "The caller may resolve this decision. Shared notifications omit caller permissions.",
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
               "expires_at": {
                 "anyOf": [
                   {
@@ -7781,6 +8179,30 @@
             "description": "Content-addressed SHA-256 object digest (`sha256:<64 hex>`).",
             "type": "string"
           },
+          "FailureKind": {
+            "description": "Closed set of failure discriminants matching `on_failure` keys.",
+            "enum": [
+              "criteria",
+              "guards",
+              "scope",
+              "protected",
+              "silenced",
+              "document",
+              "findings",
+              "notes",
+              "command",
+              "merge",
+              "forge",
+              "session",
+              "contested",
+              "cap",
+              "checkout",
+              "interrupted",
+              "infra",
+              "launch_refused"
+            ],
+            "type": "string"
+          },
           "FindingId": {
             "description": "Unique ULID identifier of a review finding.",
             "type": "string"
@@ -7834,6 +8256,49 @@
               "severity",
               "summary",
               "settled"
+            ],
+            "type": "object"
+          },
+          "NodeFailureView": {
+            "description": "One recorded attempt. Only the command status is public, never its log or rule.",
+            "properties": {
+              "at": {
+                "$ref": "#/$defs/Timestamp"
+              },
+              "exit_code": {
+                "format": "int32",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "kind": {
+                "$ref": "#/$defs/FailureKind"
+              },
+              "node": {
+                "$ref": "#/$defs/NodePath"
+              },
+              "retry_at": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Timestamp"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "visit": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "node",
+              "visit",
+              "at",
+              "kind"
             ],
             "type": "object"
           },
@@ -8903,6 +9368,17 @@
               "null"
             ]
           },
+          "corrects": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RunId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A stopped run explicitly selected when starting this correction."
+          },
           "decisions": {
             "items": {
               "$ref": "#/$defs/DecisionSummaryView"
@@ -8912,6 +9388,13 @@
           "delivery": {
             "items": {
               "$ref": "#/$defs/DeliveryView"
+            },
+            "type": "array"
+          },
+          "failures": {
+            "description": "Attempts in event order, including steps that recover on retry.",
+            "items": {
+              "$ref": "#/$defs/NodeFailureView"
             },
             "type": "array"
           },
@@ -9215,6 +9698,13 @@
           "DecisionSummaryView": {
             "description": "Lightweight decision metadata embedded in [`RunView`] (full documents load via `decision.get`).",
             "properties": {
+              "can_resolve": {
+                "description": "The caller may resolve this decision. Shared notifications omit caller permissions.",
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
               "expires_at": {
                 "anyOf": [
                   {
@@ -9306,6 +9796,30 @@
             "description": "Content-addressed SHA-256 object digest (`sha256:<64 hex>`).",
             "type": "string"
           },
+          "FailureKind": {
+            "description": "Closed set of failure discriminants matching `on_failure` keys.",
+            "enum": [
+              "criteria",
+              "guards",
+              "scope",
+              "protected",
+              "silenced",
+              "document",
+              "findings",
+              "notes",
+              "command",
+              "merge",
+              "forge",
+              "session",
+              "contested",
+              "cap",
+              "checkout",
+              "interrupted",
+              "infra",
+              "launch_refused"
+            ],
+            "type": "string"
+          },
           "FindingId": {
             "description": "Unique ULID identifier of a review finding.",
             "type": "string"
@@ -9359,6 +9873,49 @@
               "severity",
               "summary",
               "settled"
+            ],
+            "type": "object"
+          },
+          "NodeFailureView": {
+            "description": "One recorded attempt. Only the command status is public, never its log or rule.",
+            "properties": {
+              "at": {
+                "$ref": "#/$defs/Timestamp"
+              },
+              "exit_code": {
+                "format": "int32",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "kind": {
+                "$ref": "#/$defs/FailureKind"
+              },
+              "node": {
+                "$ref": "#/$defs/NodePath"
+              },
+              "retry_at": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Timestamp"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "visit": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "node",
+              "visit",
+              "at",
+              "kind"
             ],
             "type": "object"
           },
@@ -10428,6 +10985,17 @@
               "null"
             ]
           },
+          "corrects": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RunId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A stopped run explicitly selected when starting this correction."
+          },
           "decisions": {
             "items": {
               "$ref": "#/$defs/DecisionSummaryView"
@@ -10437,6 +11005,13 @@
           "delivery": {
             "items": {
               "$ref": "#/$defs/DeliveryView"
+            },
+            "type": "array"
+          },
+          "failures": {
+            "description": "Attempts in event order, including steps that recover on retry.",
+            "items": {
+              "$ref": "#/$defs/NodeFailureView"
             },
             "type": "array"
           },
@@ -10716,6 +11291,13 @@
           "DecisionSummaryView": {
             "description": "Lightweight decision metadata embedded in [`RunView`] (full documents load via `decision.get`).",
             "properties": {
+              "can_resolve": {
+                "description": "The caller may resolve this decision. Shared notifications omit caller permissions.",
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
               "expires_at": {
                 "anyOf": [
                   {
@@ -10807,6 +11389,30 @@
             "description": "Content-addressed SHA-256 object digest (`sha256:<64 hex>`).",
             "type": "string"
           },
+          "FailureKind": {
+            "description": "Closed set of failure discriminants matching `on_failure` keys.",
+            "enum": [
+              "criteria",
+              "guards",
+              "scope",
+              "protected",
+              "silenced",
+              "document",
+              "findings",
+              "notes",
+              "command",
+              "merge",
+              "forge",
+              "session",
+              "contested",
+              "cap",
+              "checkout",
+              "interrupted",
+              "infra",
+              "launch_refused"
+            ],
+            "type": "string"
+          },
           "FindingId": {
             "description": "Unique ULID identifier of a review finding.",
             "type": "string"
@@ -10860,6 +11466,49 @@
               "severity",
               "summary",
               "settled"
+            ],
+            "type": "object"
+          },
+          "NodeFailureView": {
+            "description": "One recorded attempt. Only the command status is public, never its log or rule.",
+            "properties": {
+              "at": {
+                "$ref": "#/$defs/Timestamp"
+              },
+              "exit_code": {
+                "format": "int32",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "kind": {
+                "$ref": "#/$defs/FailureKind"
+              },
+              "node": {
+                "$ref": "#/$defs/NodePath"
+              },
+              "retry_at": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Timestamp"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "visit": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "node",
+              "visit",
+              "at",
+              "kind"
             ],
             "type": "object"
           },
@@ -11929,6 +12578,17 @@
               "null"
             ]
           },
+          "corrects": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RunId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A stopped run explicitly selected when starting this correction."
+          },
           "decisions": {
             "items": {
               "$ref": "#/$defs/DecisionSummaryView"
@@ -11938,6 +12598,13 @@
           "delivery": {
             "items": {
               "$ref": "#/$defs/DeliveryView"
+            },
+            "type": "array"
+          },
+          "failures": {
+            "description": "Attempts in event order, including steps that recover on retry.",
+            "items": {
+              "$ref": "#/$defs/NodeFailureView"
             },
             "type": "array"
           },
@@ -12460,6 +13127,13 @@
           "DecisionSummaryView": {
             "description": "Lightweight decision metadata embedded in [`RunView`] (full documents load via `decision.get`).",
             "properties": {
+              "can_resolve": {
+                "description": "The caller may resolve this decision. Shared notifications omit caller permissions.",
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
               "expires_at": {
                 "anyOf": [
                   {
@@ -12551,6 +13225,30 @@
             "description": "Content-addressed SHA-256 object digest (`sha256:<64 hex>`).",
             "type": "string"
           },
+          "FailureKind": {
+            "description": "Closed set of failure discriminants matching `on_failure` keys.",
+            "enum": [
+              "criteria",
+              "guards",
+              "scope",
+              "protected",
+              "silenced",
+              "document",
+              "findings",
+              "notes",
+              "command",
+              "merge",
+              "forge",
+              "session",
+              "contested",
+              "cap",
+              "checkout",
+              "interrupted",
+              "infra",
+              "launch_refused"
+            ],
+            "type": "string"
+          },
           "FindingId": {
             "description": "Unique ULID identifier of a review finding.",
             "type": "string"
@@ -12604,6 +13302,49 @@
               "severity",
               "summary",
               "settled"
+            ],
+            "type": "object"
+          },
+          "NodeFailureView": {
+            "description": "One recorded attempt. Only the command status is public, never its log or rule.",
+            "properties": {
+              "at": {
+                "$ref": "#/$defs/Timestamp"
+              },
+              "exit_code": {
+                "format": "int32",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "kind": {
+                "$ref": "#/$defs/FailureKind"
+              },
+              "node": {
+                "$ref": "#/$defs/NodePath"
+              },
+              "retry_at": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Timestamp"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "visit": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "node",
+              "visit",
+              "at",
+              "kind"
             ],
             "type": "object"
           },
@@ -13267,6 +14008,17 @@
                   "null"
                 ]
               },
+              "corrects": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "A stopped run explicitly selected when starting this correction."
+              },
               "decisions": {
                 "items": {
                   "$ref": "#/$defs/DecisionSummaryView"
@@ -13276,6 +14028,13 @@
               "delivery": {
                 "items": {
                   "$ref": "#/$defs/DeliveryView"
+                },
+                "type": "array"
+              },
+              "failures": {
+                "description": "Attempts in event order, including steps that recover on retry.",
+                "items": {
+                  "$ref": "#/$defs/NodeFailureView"
                 },
                 "type": "array"
               },
@@ -13948,6 +14707,13 @@
           "DecisionSummaryView": {
             "description": "Lightweight decision metadata embedded in [`RunView`] (full documents load via `decision.get`).",
             "properties": {
+              "can_resolve": {
+                "description": "The caller may resolve this decision. Shared notifications omit caller permissions.",
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
               "expires_at": {
                 "anyOf": [
                   {
@@ -14039,6 +14805,30 @@
             "description": "Content-addressed SHA-256 object digest (`sha256:<64 hex>`).",
             "type": "string"
           },
+          "FailureKind": {
+            "description": "Closed set of failure discriminants matching `on_failure` keys.",
+            "enum": [
+              "criteria",
+              "guards",
+              "scope",
+              "protected",
+              "silenced",
+              "document",
+              "findings",
+              "notes",
+              "command",
+              "merge",
+              "forge",
+              "session",
+              "contested",
+              "cap",
+              "checkout",
+              "interrupted",
+              "infra",
+              "launch_refused"
+            ],
+            "type": "string"
+          },
           "FindingId": {
             "description": "Unique ULID identifier of a review finding.",
             "type": "string"
@@ -14092,6 +14882,49 @@
               "severity",
               "summary",
               "settled"
+            ],
+            "type": "object"
+          },
+          "NodeFailureView": {
+            "description": "One recorded attempt. Only the command status is public, never its log or rule.",
+            "properties": {
+              "at": {
+                "$ref": "#/$defs/Timestamp"
+              },
+              "exit_code": {
+                "format": "int32",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "kind": {
+                "$ref": "#/$defs/FailureKind"
+              },
+              "node": {
+                "$ref": "#/$defs/NodePath"
+              },
+              "retry_at": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Timestamp"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "visit": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "node",
+              "visit",
+              "at",
+              "kind"
             ],
             "type": "object"
           },
@@ -15161,6 +15994,17 @@
               "null"
             ]
           },
+          "corrects": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RunId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A stopped run explicitly selected when starting this correction."
+          },
           "decisions": {
             "items": {
               "$ref": "#/$defs/DecisionSummaryView"
@@ -15170,6 +16014,13 @@
           "delivery": {
             "items": {
               "$ref": "#/$defs/DeliveryView"
+            },
+            "type": "array"
+          },
+          "failures": {
+            "description": "Attempts in event order, including steps that recover on retry.",
+            "items": {
+              "$ref": "#/$defs/NodeFailureView"
             },
             "type": "array"
           },
@@ -16121,6 +16972,23 @@
                   "workflow_digest",
                   "config",
                   "base_sha"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "The new run checks a correction to a stopped run in this project.",
+                "properties": {
+                  "kind": {
+                    "const": "run_correction_linked",
+                    "type": "string"
+                  },
+                  "original": {
+                    "$ref": "#/$defs/RunId"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "original"
                 ],
                 "type": "object"
               },
@@ -23415,6 +24283,13 @@
           "DecisionSummaryView": {
             "description": "Lightweight decision metadata embedded in [`RunView`] (full documents load via `decision.get`).",
             "properties": {
+              "can_resolve": {
+                "description": "The caller may resolve this decision. Shared notifications omit caller permissions.",
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
               "expires_at": {
                 "anyOf": [
                   {
@@ -27060,6 +27935,13 @@
           "DecisionSummaryView": {
             "description": "Lightweight decision metadata embedded in [`RunView`] (full documents load via `decision.get`).",
             "properties": {
+              "can_resolve": {
+                "description": "The caller may resolve this decision. Shared notifications omit caller permissions.",
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
               "expires_at": {
                 "anyOf": [
                   {
@@ -27151,6 +28033,30 @@
             "description": "Content-addressed SHA-256 object digest (`sha256:<64 hex>`).",
             "type": "string"
           },
+          "FailureKind": {
+            "description": "Closed set of failure discriminants matching `on_failure` keys.",
+            "enum": [
+              "criteria",
+              "guards",
+              "scope",
+              "protected",
+              "silenced",
+              "document",
+              "findings",
+              "notes",
+              "command",
+              "merge",
+              "forge",
+              "session",
+              "contested",
+              "cap",
+              "checkout",
+              "interrupted",
+              "infra",
+              "launch_refused"
+            ],
+            "type": "string"
+          },
           "FindingId": {
             "description": "Unique ULID identifier of a review finding.",
             "type": "string"
@@ -27204,6 +28110,49 @@
               "severity",
               "summary",
               "settled"
+            ],
+            "type": "object"
+          },
+          "NodeFailureView": {
+            "description": "One recorded attempt. Only the command status is public, never its log or rule.",
+            "properties": {
+              "at": {
+                "$ref": "#/$defs/Timestamp"
+              },
+              "exit_code": {
+                "format": "int32",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "kind": {
+                "$ref": "#/$defs/FailureKind"
+              },
+              "node": {
+                "$ref": "#/$defs/NodePath"
+              },
+              "retry_at": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Timestamp"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "visit": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "node",
+              "visit",
+              "at",
+              "kind"
             ],
             "type": "object"
           },
@@ -27867,6 +28816,17 @@
                   "null"
                 ]
               },
+              "corrects": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "A stopped run explicitly selected when starting this correction."
+              },
               "decisions": {
                 "items": {
                   "$ref": "#/$defs/DecisionSummaryView"
@@ -27876,6 +28836,13 @@
               "delivery": {
                 "items": {
                   "$ref": "#/$defs/DeliveryView"
+                },
+                "type": "array"
+              },
+              "failures": {
+                "description": "Attempts in event order, including steps that recover on retry.",
+                "items": {
+                  "$ref": "#/$defs/NodeFailureView"
                 },
                 "type": "array"
               },
@@ -31955,6 +32922,359 @@
         ],
         "description": "Typed result of `config.get`: raw layer source when `scope` is passed, or the\nmerged resolved [`yunta_domain::config::Config`] when unscoped.",
         "title": "ConfigGetResult"
+      }
+    },
+    {
+      "method": "config.edit",
+      "mcp_tool": "config_edit",
+      "internal": false,
+      "min_role": "viewer",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
+      ],
+      "params_schema": {
+        "$defs": {
+          "ConfigEdit": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "op": {
+                    "const": "set",
+                    "type": "string"
+                  },
+                  "path": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "value": true
+                },
+                "required": [
+                  "op",
+                  "path",
+                  "value"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "op": {
+                    "const": "unset",
+                    "type": "string"
+                  },
+                  "path": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "op",
+                  "path"
+                ],
+                "type": "object"
+              }
+            ]
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Preview changes against the supplied draft. Persistence requires a separate checked save.",
+        "properties": {
+          "edits": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/ConfigEdit"
+            },
+            "type": "array"
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scope": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "scope",
+          "source"
+        ],
+        "title": "ConfigEditParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "ConfigCatalog": {
+            "description": "References resolved against this draft. An absent catalog means resolution is unavailable.",
+            "properties": {
+              "commands": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "environments": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "providers": {
+                "items": {
+                  "$ref": "#/$defs/ConfigProviderChoice"
+                },
+                "type": "array"
+              },
+              "runners": {
+                "items": {
+                  "$ref": "#/$defs/ConfigRunnerChoice"
+                },
+                "type": "array"
+              },
+              "secrets": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "providers",
+              "runners",
+              "commands",
+              "environments",
+              "secrets"
+            ],
+            "type": "object"
+          },
+          "ConfigField": {
+            "properties": {
+              "description": {
+                "type": "string"
+              },
+              "effective": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "kind": {
+                "type": "string"
+              },
+              "label": {
+                "type": "string"
+              },
+              "options": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "path": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "rules": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/FieldRules"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "section": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path",
+              "label",
+              "section",
+              "description",
+              "kind",
+              "options"
+            ],
+            "type": "object"
+          },
+          "ConfigProviderChoice": {
+            "properties": {
+              "cli": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "efforts": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "efforts"
+            ],
+            "type": "object"
+          },
+          "ConfigQuantity": {
+            "enum": [
+              "duration",
+              "bytes"
+            ],
+            "type": "string"
+          },
+          "ConfigRunnerChoice": {
+            "properties": {
+              "effort": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "fallback": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "model": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "name": {
+                "type": "string"
+              },
+              "provider": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "provider",
+              "fallback"
+            ],
+            "type": "object"
+          },
+          "FieldRules": {
+            "properties": {
+              "blocked": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "impact": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "inherited": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "max": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "min": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "origin": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "quantity": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ConfigQuantity"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "zero": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Only keys present in the edited layer occur in `values`. The client can remove\nany override without copying values inherited from another layer.",
+        "properties": {
+          "catalog": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ConfigCatalog"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "fields": {
+            "items": {
+              "$ref": "#/$defs/ConfigField"
+            },
+            "type": "array"
+          },
+          "source": {
+            "type": "string"
+          },
+          "values": true
+        },
+        "required": [
+          "source",
+          "values",
+          "fields"
+        ],
+        "title": "ConfigForm",
+        "type": "object"
       }
     },
     {
@@ -40368,6 +41688,14 @@
               "integer",
               "null"
             ]
+          },
+          "until_ms": {
+            "description": "Exclusive upper bound for adjacent time windows in Unix milliseconds.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
           }
         },
         "title": "MetricsSummaryParams",
@@ -40375,6 +41703,14 @@
       },
       "result_schema": {
         "$defs": {
+          "CostBasis": {
+            "description": "Source of the aggregate cost estimate.",
+            "enum": [
+              "recorded",
+              "weighted_tokens"
+            ],
+            "type": "string"
+          },
           "EconomicsMetrics": {
             "description": "Economics and token usage quadrant summary metrics.",
             "properties": {
@@ -40382,6 +41718,16 @@
                 "format": "uint64",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "cost_basis": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/CostBasis"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "estimated_cost_cents": {
                 "format": "uint64",
@@ -40483,6 +41829,26 @@
             ],
             "type": "object"
           },
+          "MetricsWindow": {
+            "description": "Effective period after the organization applies retention.",
+            "properties": {
+              "since_ms": {
+                "format": "int64",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "until_ms": {
+                "format": "int64",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "type": "object"
+          },
           "QualityReworkMetrics": {
             "description": "Quality and rework quadrant summary metrics.",
             "properties": {
@@ -40553,6 +41919,16 @@
             "anyOf": [
               {
                 "$ref": "#/$defs/QualityReworkMetrics"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "window": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/MetricsWindow"
               },
               {
                 "type": "null"
@@ -40673,6 +42049,14 @@
       },
       "result_schema": {
         "$defs": {
+          "CostBasis": {
+            "description": "Source of the aggregate cost estimate.",
+            "enum": [
+              "recorded",
+              "weighted_tokens"
+            ],
+            "type": "string"
+          },
           "EconomicsMetrics": {
             "description": "Economics and token usage quadrant summary metrics.",
             "properties": {
@@ -40680,6 +42064,16 @@
                 "format": "uint64",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "cost_basis": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/CostBasis"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "estimated_cost_cents": {
                 "format": "uint64",
@@ -40822,6 +42216,36 @@
                   {
                     "type": "null"
                   }
+                ]
+              },
+              "window": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/MetricsWindow"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "type": "object"
+          },
+          "MetricsWindow": {
+            "description": "Effective period after the organization applies retention.",
+            "properties": {
+              "since_ms": {
+                "format": "int64",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "until_ms": {
+                "format": "int64",
+                "type": [
+                  "integer",
+                  "null"
                 ]
               }
             },
@@ -45765,6 +47189,23 @@
                   "workflow_digest",
                   "config",
                   "base_sha"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "The new run checks a correction to a stopped run in this project.",
+                "properties": {
+                  "kind": {
+                    "const": "run_correction_linked",
+                    "type": "string"
+                  },
+                  "original": {
+                    "$ref": "#/$defs/RunId"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "original"
                 ],
                 "type": "object"
               },
@@ -51619,6 +53060,59 @@
             "description": "Unique ULID identifier of an agent session.",
             "type": "string"
           },
+          "ToolCallView": {
+            "description": "A self-contained update for one tool in a live turn. A late subscriber can\nreceive the outcome after the start falls out of the ephemeral buffer.",
+            "properties": {
+              "arguments": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "command": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "duration_ms": {
+                "description": "Reported by the provider or measured between start and outcome by the engine.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "exit_code": {
+                "format": "int32",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "id": {
+                "description": "First observed voice sequence in this session. Provider identifiers stay private.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "name": {
+                "type": "string"
+              },
+              "result": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "name"
+            ],
+            "type": "object"
+          },
           "VoiceMessage": {
             "description": "Ephemeral voice or tool-activity frame emitted on `run:<id>/voice`.",
             "properties": {
@@ -51638,6 +53132,17 @@
               },
               "text": {
                 "type": "string"
+              },
+              "tool_call": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ToolCallView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Present on correlated activity frames. The kind carries the current state."
               },
               "turn": {
                 "description": "Session-local turn boundary for contiguous assistant text.",
@@ -52175,6 +53680,13 @@
           "DecisionSummaryView": {
             "description": "Lightweight decision metadata embedded in [`RunView`] (full documents load via `decision.get`).",
             "properties": {
+              "can_resolve": {
+                "description": "The caller may resolve this decision. Shared notifications omit caller permissions.",
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
               "expires_at": {
                 "anyOf": [
                   {
@@ -52264,6 +53776,30 @@
           },
           "Digest": {
             "description": "Content-addressed SHA-256 object digest (`sha256:<64 hex>`).",
+            "type": "string"
+          },
+          "FailureKind": {
+            "description": "Closed set of failure discriminants matching `on_failure` keys.",
+            "enum": [
+              "criteria",
+              "guards",
+              "scope",
+              "protected",
+              "silenced",
+              "document",
+              "findings",
+              "notes",
+              "command",
+              "merge",
+              "forge",
+              "session",
+              "contested",
+              "cap",
+              "checkout",
+              "interrupted",
+              "infra",
+              "launch_refused"
+            ],
             "type": "string"
           },
           "FindingId": {
@@ -52496,6 +54032,49 @@
               "mode",
               "paused",
               "items"
+            ],
+            "type": "object"
+          },
+          "NodeFailureView": {
+            "description": "One recorded attempt. Only the command status is public, never its log or rule.",
+            "properties": {
+              "at": {
+                "$ref": "#/$defs/Timestamp"
+              },
+              "exit_code": {
+                "format": "int32",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "kind": {
+                "$ref": "#/$defs/FailureKind"
+              },
+              "node": {
+                "$ref": "#/$defs/NodePath"
+              },
+              "retry_at": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Timestamp"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "visit": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "node",
+              "visit",
+              "at",
+              "kind"
             ],
             "type": "object"
           },
@@ -53181,6 +54760,17 @@
                   "null"
                 ]
               },
+              "corrects": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "A stopped run explicitly selected when starting this correction."
+              },
               "decisions": {
                 "items": {
                   "$ref": "#/$defs/DecisionSummaryView"
@@ -53190,6 +54780,13 @@
               "delivery": {
                 "items": {
                   "$ref": "#/$defs/DeliveryView"
+                },
+                "type": "array"
+              },
+              "failures": {
+                "description": "Attempts in event order, including steps that recover on retry.",
+                "items": {
+                  "$ref": "#/$defs/NodeFailureView"
                 },
                 "type": "array"
               },
@@ -53670,6 +55267,59 @@
             ],
             "type": "object"
           },
+          "ToolCallView": {
+            "description": "A self-contained update for one tool in a live turn. A late subscriber can\nreceive the outcome after the start falls out of the ephemeral buffer.",
+            "properties": {
+              "arguments": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "command": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "duration_ms": {
+                "description": "Reported by the provider or measured between start and outcome by the engine.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "exit_code": {
+                "format": "int32",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "id": {
+                "description": "First observed voice sequence in this session. Provider identifiers stay private.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "name": {
+                "type": "string"
+              },
+              "result": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "name"
+            ],
+            "type": "object"
+          },
           "TreeView": {
             "description": "Active worktree lease summary.",
             "properties": {
@@ -53738,6 +55388,17 @@
               },
               "text": {
                 "type": "string"
+              },
+              "tool_call": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ToolCallView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Present on correlated activity frames. The kind carries the current state."
               },
               "turn": {
                 "description": "Session-local turn boundary for contiguous assistant text.",

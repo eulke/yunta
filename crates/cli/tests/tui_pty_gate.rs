@@ -484,7 +484,12 @@ nodes:
             let proj_c = proj.clone();
             tokio::task::spawn_blocking(move || {
                 let mut pty = LivePtyHarness::spawn(&sock_c, &proj_c, cols, rows, &[], &[]);
-                pty.wait_for("initial Runs cockpit with both seeded runs", |scr| {
+                pty.wait_for("Inbox opens with a decision", |scr| {
+                    let text = scr.contents();
+                    text.contains("Inbox") && text.contains("gated") && text.contains("Needs you")
+                });
+                pty.send(b"1");
+                pty.wait_for("Runs cockpit with both seeded runs", |scr| {
                     let txt = scr.contents();
                     scr.alternate_screen()
                         && txt.contains("Runs")
@@ -637,8 +642,27 @@ nodes:
         let sock = daemon.socket_path().to_path_buf();
         let run_id_c = run_id.clone();
 
+        let editor = tmp.path().join("note-editor.sh");
+        std::fs::write(
+            &editor,
+            r#"#!/bin/sh
+set -eu
+echo NOTE_EDITOR_READY
+IFS= read -r TEXT
+printf '%s' "$TEXT" >> "$1"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o755)).unwrap();
         tokio::task::spawn_blocking(move || {
-            let mut pty = LivePtyHarness::spawn(&sock, &proj, 120, 35, &["decide", &run_id_c], &[]);
+            let mut pty = LivePtyHarness::spawn(
+                &sock,
+                &proj,
+                120,
+                35,
+                &["decide", &run_id_c],
+                &[("VISUAL", editor.to_str().unwrap())],
+            );
             pty.wait_for("Plan Review Desk auto-opened", |scr| {
                 scr.contents().contains("Plan review") && scr.contents().contains("plan-gate")
             });
@@ -651,7 +675,23 @@ nodes:
                 txt.contains("Apply requested change") && txt.contains("File: README.md")
             });
             pty.send(b"jj");
-            pty.send(b"nLive PTY line note\r");
+            pty.send(b"nLive PTY \x05");
+            pty.wait_for("foreground editor receives cooked stdin", |scr| {
+                !scr.alternate_screen() && scr.contents().contains("NOTE_EDITOR_READY")
+            });
+            pty.send(b"line note\r");
+            pty.wait_for("note stays private on the same line", |scr| {
+                let txt = scr.contents();
+                scr.alternate_screen()
+                    && txt.contains("Live PTY line note")
+                    && txt.contains("4 notes")
+            });
+            pty.send(b"\x1b");
+            pty.wait_for("cancel retains the draft without sending", |scr| {
+                let txt = scr.contents();
+                !txt.contains("Live PTY line note") && txt.contains("4 notes")
+            });
+            pty.send(b"n\r");
             pty.wait_for("line-addressed note saved confirmation", |scr| {
                 let txt = scr.contents();
                 txt.contains("Live PTY line note") && txt.contains("5 notes")
@@ -758,6 +798,61 @@ nodes:
             )),
             "focused post-scroll Enter must resolve the gate with `adjust`"
         );
+        daemon.stop().await;
+    }
+
+    /// The ordered list keeps the selected entry while it moves. Only a checked save writes it.
+    /// Reached by: `crates/tui/src/state/settings.rs`, `crates/tui/src/views/settings.rs`, `crates/server/src/dispatch.rs`
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pty_settings_reorders_fallbacks_and_saves_the_selected_layer() {
+        let tmp = TempDir::new().unwrap();
+        let (daemon, _engine, proj, _) = setup_seeded_daemon(tmp.path()).await;
+        let sock = daemon.socket_path().to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let path = proj.join(".yunta/config.yaml");
+            let source = format!(
+                "{CFG_YAML}    fallback: [review, backup]\n  backup: {{provider: codex}}\n  review: {{provider: claude}}\n"
+            );
+            std::fs::write(&path, &source).unwrap();
+            let mut pty = LivePtyHarness::spawn(&sock, &proj, 60, 24, &[], &[]);
+            pty.wait_for("Inbox", |s| s.contents().contains("Inbox"));
+            pty.send(b"S");
+            pty.wait_for("project fields", |s| s.contents().contains("Base branch"));
+            pty.send(b"/runners.builder.fallback\r");
+            pty.wait_for("selected chain", |s| {
+                s.contents().contains("runners.builder.fallback")
+            });
+            pty.send(b"\r");
+            pty.wait_for("ordered targets", |s| s.contents().contains("1  review"));
+            pty.send(b"\x1b[C");
+            pty.wait_for("review moves down", |s| s.contents().contains("2  review"));
+            pty.send(b"\r");
+            pty.wait_for("unsaved draft", |s| s.contents().contains("[modified]"));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+            pty.send(b"w");
+            pty.wait_for("checked save", |s| {
+                let text = s.contents();
+                text.contains("runners.builder.fallback")
+                    && !text.contains("[modified]")
+                    && !text.contains("[saving]")
+            });
+            let saved = std::fs::read_to_string(&path).unwrap();
+            let layer = yunta_domain::settings::form(
+                &saved,
+                yunta_domain::config::ConfigScope::Project,
+                &[],
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                layer.values["runners"]["builder"]["fallback"],
+                serde_json::json!(["backup", "review"])
+            );
+            pty.send(b"qq");
+            pty.wait_exit_ok();
+        })
+        .await
+        .unwrap();
         daemon.stop().await;
     }
 
@@ -1253,6 +1348,11 @@ fi
                 let txt = scr.contents();
                 txt.contains("CONFIRM") && txt.contains("Answered 3 of 3 questions.")
             });
+            pty.send(b"\x1b[B");
+            pty.wait_for("final answer visible before commit", |scr| {
+                let txt = scr.contents();
+                txt.contains("= Ready for canary") && !txt.contains("Read remaining consequences")
+            });
             pty.send(b"\r");
             pty.wait_for("decision resolved and exited Plan Review", |scr| {
                 let txt = scr.contents();
@@ -1449,8 +1549,14 @@ fi
                 let txt = scr.contents();
                 scr.alternate_screen() && txt.contains("Runs") && txt.contains("gated")
             });
-            // Press Enter to open RunMap on the active run.
+            // An active session opens directly from Inbox. The map remains one key away.
             pty.send(b"\r");
+            pty.wait_for("live session opened from Inbox", |scr| {
+                scr.contents().contains("LiveSession")
+            });
+            pty.send(b"\x1b");
+            pty.wait_for("back to Inbox", |scr| scr.contents().contains("Inbox"));
+            pty.send(b"m");
             pty.wait_for("RunMap opened for active run", |scr| {
                 let txt = scr.contents();
                 txt.contains("RunMap") && txt.contains("rev ")

@@ -1022,6 +1022,7 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
     drop(server);
 }
 
+/// Reached by: `crates/providers/src/claude.rs`, `crates/engine/src/exec_loop/session.rs`
 #[tokio::test]
 async fn real_confined_provider_executes_closing_and_delivery_judgment_and_tamper_detects_receipt()
 {
@@ -1058,6 +1059,8 @@ while IFS= read -r line; do
       printf 'fixed\n' > src/value.txt
       # Protected path write must not corrupt .yunta/config.yaml inside real confinement.
       (printf 'corrupted\n' > .yunta/config.yaml) 2>/dev/null || true
+      printf '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"private-provider-id","name":"Bash","input":{"command":"check-fixed","timeout":60}}]}}\n'
+      printf '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"private-provider-id","content":"checked file"}]}}\n'
       printf '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Applied fix to src/value.txt\\n"}}}\n'
       printf '{"type":"assistant","message":{"content":[{"type":"text","text":"Applied fix to src/value.txt\\n"}],"usage":{"input_tokens":100,"cache_creation_input_tokens":20,"cache_read_input_tokens":50,"output_tokens":30}}}\n'
       printf '{"type":"result","subtype":"success","session_id":"claude-real-1","is_error":false,"result":"done","usage":{"input_tokens":100,"cache_creation_input_tokens":20,"cache_read_input_tokens":50,"output_tokens":30}}\n'
@@ -1124,10 +1127,11 @@ nodes:
         )
         .unwrap();
 
-    let voice_seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let voice_seen: Arc<Mutex<Vec<yunta_protocol::views::VoiceMessage>>> =
+        Arc::new(Mutex::new(Vec::new()));
     let voice_cap = Arc::clone(&voice_seen);
     engine.set_voice_sink(Arc::new(move |msg| {
-        voice_cap.lock().unwrap().push(msg.text);
+        voice_cap.lock().unwrap().push(msg);
     }));
 
     let run = engine
@@ -1154,9 +1158,23 @@ nodes:
             .lock()
             .unwrap()
             .iter()
-            .any(|v| v.contains("Applied fix")),
+            .any(|v| v.text.contains("Applied fix")),
         "expected live voice streamed from real ClaudeControlDriver"
     );
+
+    {
+        let frames = voice_seen.lock().unwrap();
+        let calls: Vec<_> = frames.iter().filter_map(|m| m.tool_call.as_ref()).collect();
+        assert!(calls.len() >= 2, "{frames:?}");
+        assert_eq!(calls[0].id, calls[1].id);
+        assert_eq!(calls[1].name, "Bash");
+        assert_eq!(calls[1].command.as_deref(), Some("check-fixed"));
+        assert_eq!(calls[1].arguments.as_deref(), Some(r#"{"timeout":60}"#));
+        assert_eq!(calls[1].result.as_deref(), Some("checked file"));
+        assert!(calls[1].duration_ms.is_some());
+        assert!(!format!("{frames:?}").contains("private-provider-id"));
+        assert!(!format!("{events:?}").contains("checked file"));
+    }
 
     // Assert real OS confinement prevented the agent script from corrupting `.yunta/config.yaml`.
     assert_eq!(
@@ -3089,6 +3107,10 @@ nodes:
     script: "exit 2"
     on_failure:
       command: { retry: 1 }
+  publish:
+    kind: command
+    after: [flaky]
+    script: "exit 0"
 "#;
     engine
         .workflows()
@@ -3117,6 +3139,40 @@ nodes:
         .count();
     assert_eq!(starts, 2, "expected initial attempt + 1 automatic retry");
     let dec1 = run1.decisions.iter().find(|d| d.open).unwrap().id.clone();
+    let menu = engine.get_decision(&run1.id, &dec1).unwrap().menu;
+    let retry = menu
+        .iter()
+        .find(|opt| opt.option.as_str() == "retry")
+        .unwrap();
+    assert_eq!(
+        retry
+            .next_nodes
+            .iter()
+            .map(|n| n.as_str())
+            .collect::<Vec<_>>(),
+        ["flaky"]
+    );
+    assert!(menu
+        .iter()
+        .find(|opt| opt.option.as_str() == "stop")
+        .unwrap()
+        .next_nodes
+        .is_empty());
+    let no_agent = engine
+        .steer_session(
+            &SessionMessageParams {
+                run_id: run1.id.clone(),
+                session_id: None,
+                message: Some("Check this".into()),
+                delegated_actor: None,
+            },
+            false,
+            Actor::person("alice", Surface::Cli),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(no_agent.rule.as_deref(), Some("session_unavailable"));
+    assert_eq!(ev1.len(), engine.events_for_run(&run1.id).unwrap().len());
     let stopped = engine
         .resolve_decision(
             &DecisionResolveParams {

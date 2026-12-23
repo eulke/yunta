@@ -316,6 +316,43 @@ impl ConfirmationSheet {
             cx.stop_propagation();
             return;
         }
+        if self.dialog_focus.is_focused(window)
+            && !ks.modifiers.modified()
+            && !event.is_held
+            && self
+                .store
+                .read(cx)
+                .armed_confirmation
+                .as_ref()
+                .is_some_and(|arm| arm.source_window == self.origin)
+        {
+            match ks.key.as_str() {
+                "space" => {
+                    self.store.update(cx, |s, cx| {
+                        s.toggle_unopened_acknowledged();
+                        cx.notify();
+                    });
+                    cx.stop_propagation();
+                    return;
+                }
+                "tab"
+                    if self
+                        .store
+                        .read(cx)
+                        .armed_confirmation
+                        .as_ref()
+                        .is_some_and(|arm| {
+                            matches!(arm.option.as_str(), "grant" | "adjust")
+                                || arm.next_round.is_some()
+                        }) =>
+                {
+                    window.focus(&self.adjustment_input.read(cx).focus_handle(cx), cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
+        }
         let primary = if cfg!(target_os = "macos") {
             ks.modifiers.platform
         } else {
@@ -626,12 +663,10 @@ impl ConfirmationSheet {
                                     .text_color(theme.ink_muted())
                                     .child(if !lock_remaining.is_zero() {
                                         SharedString::from(format!(
-                                            "Safety lock active ({CONFIRMATION_ARM_LOCK_MS}ms)..."
+                                            "Locked for {CONFIRMATION_ARM_LOCK_MS}ms"
                                         ))
                                     } else {
-                                        SharedString::from(format!(
-                                            "Enter never submits; use Confirm or {PRIMARY_MOD_LABEL}+Enter"
-                                        ))
+                                        SharedString::from("Enter alone won’t submit")
                                     }),
                             )
                             .child(
@@ -744,7 +779,10 @@ impl Render for ConfirmationSheet {
                 arm,
                 mig_arm,
                 s.active_daemon.label.clone(),
-                s.is_read_only(),
+                !s.online()
+                    || s.armed_confirmation
+                        .as_ref()
+                        .is_some_and(|arm| !s.can_answer_decision(&arm.decision_id)),
                 s.is_admin(),
                 dec_open,
                 unanswered,
@@ -937,6 +975,7 @@ impl Render for ConfirmationSheet {
         });
 
         let unanswered_row = (!unanswered_req.is_empty()).then(|| {
+            let decision = arm.decision_id.clone();
             let req_list = unanswered_req.join(", ");
             div()
                 .flex()
@@ -963,8 +1002,12 @@ impl Render for ConfirmationSheet {
                         .on_click(move |_, _, cx| {
                             store_q_jump.update(cx, |s, cx| {
                                 s.disarm_confirmation();
-                                s.pending_plan_jump =
-                                    Some((origin_for_jump, PlanPlace::Questions, None));
+                                s.pending_plan_jump = Some((
+                                    origin_for_jump,
+                                    decision.clone(),
+                                    PlanPlace::Questions,
+                                    None,
+                                ));
                                 cx.notify();
                             });
                         }),
@@ -1027,8 +1070,12 @@ impl Render for ConfirmationSheet {
                                         };
                                         // Navigate the originating window directly to the unopened place;
                                         // PlanReviewView marks it opened only once actually displayed.
-                                        s.pending_plan_jump =
-                                            Some((origin_for_jump, target_place, target_file));
+                                        s.pending_plan_jump = Some((
+                                            origin_for_jump,
+                                            dec_for_jump.clone(),
+                                            target_place,
+                                            target_file,
+                                        ));
                                         cx.notify();
                                     });
                                 }),
@@ -1055,7 +1102,7 @@ impl Render for ConfirmationSheet {
                         } else {
                             "[ ]"
                         })
-                        .child("Acknowledge signing with unopened places"),
+                        .child("Continue without opening these items (Space)"),
                 )
         });
 
@@ -1068,9 +1115,20 @@ impl Render for ConfirmationSheet {
             &theme,
         );
 
+        let destination = self
+            .store
+            .read(cx)
+            .runs
+            .iter()
+            .find(|run| run.id == arm.run_id)
+            .and_then(crate::views::factory_views::run_destination)
+            .map(|destination| div().text_color(theme.ink_muted()).child(destination));
         let signature_line = format!(
-            "Signed via desktop | {} | rev {}",
-            daemon_label, arm.review_rev
+            "Desktop · {} · Run revision {}",
+            daemon_label,
+            arm.expected_run_revision
+                .map(|rev| rev.to_string())
+                .unwrap_or_else(|| "unavailable".into())
         );
         let takes_text =
             arm.grant.is_some() || arm.option.as_str() == "adjust" || arm.next_round.is_some();
@@ -1104,6 +1162,8 @@ impl Render for ConfirmationSheet {
             .child(
                 div()
                     .id("confirmation-dialog")
+                    .max_h_full()
+                    .overflow_y_scroll()
                     .track_focus(&self.dialog_focus)
                     .w(theme.scaled(SHEET_WIDTH_PX))
                     .flex()
@@ -1160,6 +1220,7 @@ impl Render for ConfirmationSheet {
                             .flex()
                             .flex_col()
                             .gap(theme.space(Space::Xs))
+                            .children(destination)
                             .children(round_badge)
                             .children(to_node_row)
                             .child(
@@ -1229,12 +1290,10 @@ impl Render for ConfirmationSheet {
                                     .text_color(theme.ink_muted())
                                     .child(if !lock_remaining.is_zero() {
                                         SharedString::from(format!(
-                                            "Safety lock active ({CONFIRMATION_ARM_LOCK_MS}ms)..."
+                                            "Locked for {CONFIRMATION_ARM_LOCK_MS}ms"
                                         ))
                                     } else {
-                                        SharedString::from(format!(
-                                            "Enter never submits; use Confirm or {PRIMARY_MOD_LABEL}+Enter"
-                                        ))
+                                        SharedString::from("Enter alone won’t submit")
                                     }),
                             )
                             .child(
@@ -1287,7 +1346,7 @@ impl Render for ConfirmationSheet {
                                                 SharedString::from("Submitting...")
                                             } else {
                                                 SharedString::from(format!(
-                                                    "Confirm & Sign ({PRIMARY_MOD_LABEL}+Enter)"
+                                                    "Confirm · {PRIMARY_MOD_LABEL}+Enter"
                                                 ))
                                             })
                                             .on_click(cx.listener(|this, _, window, cx| {

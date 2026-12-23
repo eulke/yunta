@@ -289,6 +289,8 @@ pub enum Method {
     ProviderProbe,
     #[serde(rename = "config.get")]
     ConfigGet,
+    #[serde(rename = "config.edit")]
+    ConfigEdit,
     #[serde(rename = "config.check")]
     ConfigCheck,
     #[serde(rename = "config.save")]
@@ -527,6 +529,7 @@ impl Method {
         Self::ProviderStatus,
         Self::ProviderProbe,
         Self::ConfigGet,
+        Self::ConfigEdit,
         Self::ConfigCheck,
         Self::ConfigSave,
         Self::DaemonStatus,
@@ -669,6 +672,7 @@ impl Method {
             Self::ProviderStatus => "provider.status",
             Self::ProviderProbe => "provider.probe",
             Self::ConfigGet => "config.get",
+            Self::ConfigEdit => "config.edit",
             Self::ConfigCheck => "config.check",
             Self::ConfigSave => "config.save",
             Self::DaemonStatus => "daemon.status",
@@ -809,6 +813,7 @@ impl Method {
             | Self::ProviderModels
             | Self::ProviderStatus
             | Self::ConfigGet
+            | Self::ConfigEdit
             | Self::ConfigCheck
             | Self::DaemonStatus
             | Self::MigrationPlan
@@ -992,6 +997,7 @@ impl Method {
             | Self::ProviderModels
             | Self::ProviderStatus
             | Self::ConfigGet
+            | Self::ConfigEdit
             | Self::ConfigCheck
             | Self::ConfigSave
             | Self::DaemonStatus
@@ -1184,6 +1190,9 @@ pub struct RunPreflightParams {
 /// Parameter struct for `run.start`: the [`RunRequest`] to start, and when the call answers.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RunStartParams {
+    /// Stopped run of this workflow that the new run corrects from a fresh base.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corrects: Option<RunId>,
     #[serde(flatten)]
     pub run: RunRequest,
     /// `true` answers as soon as the run exists, while the daemon drives it on, with the run as
@@ -1381,6 +1390,9 @@ pub struct WorkflowListParams {
 /// Parameters for `metrics.summary`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct MetricsSummaryParams {
+    /// Exclusive upper bound for adjacent time windows in Unix milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_ms: Option<i64>,
     /// Optional inclusive lower-bound timestamp in Unix milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since_ms: Option<i64>,
@@ -1570,6 +1582,17 @@ pub struct PackParams {
 pub struct ConfigGetParams {
     #[serde(default)]
     pub scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+}
+
+/// Preview changes against the supplied draft. Persistence requires a separate checked save.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ConfigEditParams {
+    pub scope: String,
+    pub source: String,
+    #[serde(default)]
+    pub edits: Vec<yunta_domain::settings::ConfigEdit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
 }
@@ -2191,6 +2214,10 @@ fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
         Method::ConfigGet => (
             schema_val::<ConfigGetParams>(),
             schema_val::<ConfigGetResult>(),
+        ),
+        Method::ConfigEdit => (
+            schema_val::<ConfigEditParams>(),
+            schema_val::<yunta_domain::settings::ConfigForm>(),
         ),
         Method::ConfigCheck => (
             schema_val::<ConfigCheckParams>(),
@@ -3350,6 +3377,7 @@ mod tests {
                 ..RunRequest::default()
             },
             return_after_commit: true,
+            corrects: None,
         };
         let encoded = serde_json::to_value(&detached).unwrap();
         assert_eq!(encoded["return_after_commit"], true);

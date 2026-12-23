@@ -1,6 +1,7 @@
 import {
   focusManager,
   keepPreviousData,
+  onlineManager,
   useMutation,
   useQueries,
   useQuery,
@@ -58,6 +59,7 @@ import type {
   RunPruneParams,
   RunRequest,
   RunResumeParams,
+  RunStartParams,
   RunView,
   SessionMessageParams,
   SubscriptionEvent,
@@ -135,10 +137,14 @@ export const queryKeys = {
       : (["adoptionStatus", packRef ?? null] as const),
   metricsSummary: ["metricsSummary"] as const,
   metricsSummaryFor: (params?: MetricsSummaryParams) =>
-    params && (params.since_ms != null || params.project)
+    params && (params.since_ms != null || params.until_ms != null || params.project)
       ? ([
           "metricsSummary",
-          { since_ms: params.since_ms ?? null, project: params.project ?? null },
+          {
+            since_ms: params.since_ms ?? null,
+            until_ms: params.until_ms ?? null,
+            project: params.project ?? null,
+          },
         ] as const)
       : (["metricsSummary"] as const),
   metricsFlaky: ["metricsFlaky"] as const,
@@ -231,6 +237,7 @@ function upsertRunInList(
     return old;
   }
   const idx = old.items.findIndex((item) => item.id === run.id);
+  if (idx >= 0 && (old.items[idx]?.revision ?? 0) > run.revision) return old;
   const matchesProject = !projectFilter || (run.project ?? "default") === projectFilter;
   const isActive = run.status === "waiting" || run.status === "running" || run.status === "stopped";
   if (!matchesProject || (!includeAll && !isActive)) {
@@ -322,6 +329,7 @@ export function RealtimeProvider({
   wsFactory?: (url: string) => WebSocket;
 }) {
   const queryClient = useQueryClient();
+  const online = useSyncExternalStore(onlineManager.subscribe, () => onlineManager.isOnline());
   const [connectionState, setConnectionState] = useState<WsConnectionState>("disconnected");
   const [authError, setAuthError] = useState<YuntaRpcError | null>(null);
   const [wsEnabled, setWsEnabled] = useState(false);
@@ -344,6 +352,8 @@ export function RealtimeProvider({
       switch (event.kind) {
         case "run_changed": {
           const { run_id, snapshot } = event.change;
+          const prior = queryClient.getQueryData<RunView>(queryKeys.run(run_id));
+          if (prior && prior.revision > snapshot.revision) break;
           queryClient.setQueryData(queryKeys.run(run_id), snapshot);
           for (const query of queryClient.getQueryCache().findAll({ queryKey: ["runs"] })) {
             const keyParams = query.queryKey[1] as
@@ -368,6 +378,10 @@ export function RealtimeProvider({
           void queryClient.invalidateQueries({ queryKey: queryKeys.daemonStatus });
           void queryClient.invalidateQueries({ queryKey: ["packs"] });
           void queryClient.invalidateQueries({ queryKey: ["config"] });
+          if (snapshot.decisions.some((d) => d.open && d.can_resolve == null)) {
+            void queryClient.invalidateQueries({ queryKey: ["runs"] });
+            void queryClient.invalidateQueries({ queryKey: queryKeys.run(run_id) });
+          }
           if (revisionGap) {
             void queryClient.invalidateQueries({ queryKey: queryKeys.run(run_id) });
             void queryClient.invalidateQueries({ queryKey: ["decision", run_id] });
@@ -531,7 +545,13 @@ export function RealtimeProvider({
 
   return (
     <RealtimeContext.Provider
-      value={{ connectionState, authError, clearAuthError, subscribeTopic, recordRunRevision }}
+      value={{
+        connectionState: online ? connectionState : "disconnected",
+        authError,
+        clearAuthError,
+        subscribeTopic,
+        recordRunRevision,
+      }}
     >
       {children}
     </RealtimeContext.Provider>
@@ -655,6 +675,7 @@ export function useRuns(
   return useQuery({
     queryKey: queryKeys.runs(all, project),
     queryFn: () => yuntaClient.call("run.list", project ? { all, project } : { all }),
+    refetchOnReconnect: "always",
     select: (page) =>
       workspace
         ? { ...page, items: page.items.filter((run) => run.target?.workspace === workspace) }
@@ -1097,8 +1118,25 @@ export function useWorkspaceWorkflows(workspace: string | null, enabled = true) 
   });
 }
 
-export function useWorkspaceAccess(enabled: boolean, workflows?: readonly WorkspaceWorkflowItem[]) {
-  const { activeProject, activeWorkspace } = useActiveProject();
+export function runDestination(run: Pick<RunView, "project" | "target">) {
+  return {
+    activeProject: run.target?.project_id ?? run.project ?? null,
+    activeWorkspace: run.target?.workspace ?? null,
+  };
+}
+
+export function useWorkspaceAccess(
+  enabled: boolean,
+  {
+    workflows,
+    run,
+  }: {
+    workflows?: readonly WorkspaceWorkflowItem[] | undefined;
+    run?: Pick<RunView, "project" | "target"> | undefined;
+  } = {},
+) {
+  const selected = useActiveProject();
+  const { activeProject, activeWorkspace } = run ? runDestination(run) : selected;
   const initQuery = useInitialize(enabled);
   const catalog = useWorkspaces(enabled && Boolean(activeWorkspace));
   const workspace = catalog.data?.items?.find((item) => item.id === activeWorkspace);
@@ -1133,6 +1171,8 @@ export function useWorkspaceAccess(enabled: boolean, workflows?: readonly Worksp
     : (workspace?.projects.filter((project) => canRunProject(project)) ?? []);
   const activeProjectAccess = projectAccess(activeProject);
   return {
+    activeProject,
+    activeWorkspace,
     init: initQuery,
     role: initQuery.data?.role,
     isLoading:
@@ -1155,8 +1195,9 @@ export function useWorkspaceAccess(enabled: boolean, workflows?: readonly Worksp
   };
 }
 
-export function useWorkItems(workspace: string | null) {
+export function useWorkItems(workspace: string | null, enabled = true) {
   return useQuery({
+    enabled,
     queryKey: [...queryKeys.workItems, workspace],
     queryFn: () => yuntaClient.call("work.list", workspace ? { workspace } : {}),
     refetchInterval: 5_000,
@@ -1372,6 +1413,8 @@ export function useSettingsMutations() {
       onSuccess: () => {
         void qc.invalidateQueries({ queryKey: ["config"] });
         void qc.invalidateQueries({ queryKey: queryKeys.metricsSummary });
+        void qc.invalidateQueries({ queryKey: queryKeys.providers });
+        void qc.invalidateQueries({ queryKey: queryKeys.providerModels });
         void qc.invalidateQueries({ queryKey: ["migrationPlan"] });
         void qc.invalidateQueries({ queryKey: ["preflight"] });
       },
@@ -1454,7 +1497,7 @@ export function useRunMutations() {
   return {
     startRun: useMutation({
       mutationKey: mutationKeys.startRun,
-      mutationFn: (params: RunRequest) =>
+      mutationFn: (params: RunStartParams) =>
         yuntaClient.call("run.start", { ...params, return_after_commit: true }),
       onSuccess: (run) => invalidateRuns(run.id),
     }),

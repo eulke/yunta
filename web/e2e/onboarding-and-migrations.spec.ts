@@ -1,198 +1,22 @@
-import { type ChildProcess, execFileSync, spawn } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { expect, test } from "@playwright/test";
-
-const YUNTA_BIN =
-  process.env.YUNTA_BIN ??
-  process.env.YUNTA_E2E_BIN ??
-  path.resolve(process.cwd(), "../target/debug/yunta");
-const WEB_DIST = process.env.YUNTA_WEB_DIST ?? path.resolve(process.cwd(), "../target/web-dist");
-
-interface DaemonHandle {
-  child: ChildProcess;
-  logPath: string;
-  repoDir: string;
-  homeDir: string;
-  sockPath: string;
-  extraPathDir?: string;
-}
-
-function makeShortTmpDir(prefix: string): string {
-  // Prefer `/tmp` when present so Unix domain socket paths stay well below macOS's 104-byte limit.
-  const base = fs.existsSync("/tmp") ? "/tmp" : os.tmpdir();
-  return fs.mkdtempSync(path.join(base, prefix));
-}
-
-function buildIsolatedEnv(opts: {
-  homeDir: string;
-  sockPath: string;
-  extraPathDir?: string;
-  noBrowser?: boolean;
-}): NodeJS.ProcessEnv {
-  const cleanEnv: NodeJS.ProcessEnv = {};
-  for (const [key, value] of Object.entries(process.env)) {
-    if (!key.startsWith("YUNTA_")) {
-      cleanEnv[key] = value;
-    }
-  }
-  const pathVal = opts.extraPathDir
-    ? `${opts.extraPathDir}${path.delimiter}${cleanEnv.PATH ?? ""}`
-    : cleanEnv.PATH;
-  return {
-    ...cleanEnv,
-    HOME: opts.homeDir,
-    YUNTA_SOCKET: opts.sockPath,
-    YUNTA_WEB_DIST: WEB_DIST,
-    ...(pathVal ? { PATH: pathVal } : {}),
-    ...(opts.noBrowser ? { YUNTA_NO_BROWSER: "1" } : {}),
-  };
-}
-
-function initGitRepo(repoDir: string): void {
-  fs.mkdirSync(repoDir, { recursive: true });
-  execFileSync("git", ["init", "-q", "-b", "main"], { cwd: repoDir, stdio: "pipe" });
-  execFileSync("git", ["config", "user.email", "e2e@yunta.local"], {
-    cwd: repoDir,
-    stdio: "pipe",
-  });
-  execFileSync("git", ["config", "user.name", "Yunta E2E"], {
-    cwd: repoDir,
-    stdio: "pipe",
-  });
-}
+import {
+  buildIsolatedEnv,
+  type DaemonHandle,
+  initGitRepo,
+  makeShortTmpDir,
+  mintLocalOpenUrl,
+  startLocalDaemon,
+  stopLocalDaemon,
+  WEB_DIST,
+  YUNTA_BIN,
+} from "./daemon";
 
 function commitAll(repoDir: string, message: string): void {
   execFileSync("git", ["add", "-A"], { cwd: repoDir, stdio: "pipe" });
   execFileSync("git", ["commit", "-q", "-m", message], { cwd: repoDir, stdio: "pipe" });
-}
-
-async function startLocalDaemon(opts: {
-  repoDir: string;
-  homeDir: string;
-  sockPath: string;
-  logPath: string;
-  extraPathDir?: string;
-}): Promise<{ handle: DaemonHandle; status: Record<string, unknown> }> {
-  fs.mkdirSync(opts.homeDir, { recursive: true });
-  const logFd = fs.openSync(opts.logPath, "w");
-  const child = spawn(YUNTA_BIN, ["daemon", "start", "--socket", opts.sockPath], {
-    cwd: opts.repoDir,
-    env: buildIsolatedEnv(opts),
-    stdio: ["ignore", logFd, logFd],
-  });
-  fs.closeSync(logFd);
-
-  let exitedCode: number | null = null;
-  let exitedSignal: NodeJS.Signals | null = null;
-  child.once("exit", (code, signal) => {
-    exitedCode = code;
-    exitedSignal = signal;
-  });
-
-  const handle: DaemonHandle = {
-    child,
-    logPath: opts.logPath,
-    repoDir: opts.repoDir,
-    homeDir: opts.homeDir,
-    sockPath: opts.sockPath,
-    ...(opts.extraPathDir ? { extraPathDir: opts.extraPathDir } : {}),
-  };
-
-  const deadline = Date.now() + 20_000;
-  while (Date.now() < deadline) {
-    if (exitedCode !== null || exitedSignal !== null) {
-      const log = fs.existsSync(opts.logPath) ? fs.readFileSync(opts.logPath, "utf8") : "";
-      throw new Error(
-        `yunta daemon exited early (code=${exitedCode}, signal=${exitedSignal}):\n${log}`,
-      );
-    }
-    if (fs.existsSync(opts.sockPath)) {
-      try {
-        const out = execFileSync(
-          YUNTA_BIN,
-          ["--socket", opts.sockPath, "--json", "daemon", "status"],
-          {
-            cwd: opts.repoDir,
-            env: buildIsolatedEnv(opts),
-            stdio: "pipe",
-            encoding: "utf8",
-          },
-        );
-        const status = JSON.parse(out) as Record<string, unknown>;
-        return { handle, status };
-      } catch {
-        // Socket exists but daemon is still finishing bind/startup.
-      }
-    }
-    await new Promise((r) => setTimeout(r, 100));
-  }
-
-  await stopLocalDaemon(handle);
-  const log = fs.existsSync(opts.logPath) ? fs.readFileSync(opts.logPath, "utf8") : "";
-  throw new Error(`Timed out waiting for yunta daemon on ${opts.sockPath}:\n${log}`);
-}
-
-async function waitForExit(child: ChildProcess, timeoutMs: number): Promise<boolean> {
-  if (child.exitCode !== null || child.signalCode !== null) {
-    return true;
-  }
-  return new Promise((resolve) => {
-    const timer = setTimeout(() => {
-      child.off("exit", onExit);
-      resolve(false);
-    }, timeoutMs);
-    const onExit = () => {
-      clearTimeout(timer);
-      resolve(true);
-    };
-    child.once("exit", onExit);
-  });
-}
-
-async function stopLocalDaemon(handle: DaemonHandle | null): Promise<void> {
-  if (!handle) return;
-  if (handle.child.exitCode === null && handle.child.signalCode === null) {
-    try {
-      execFileSync(YUNTA_BIN, ["--socket", handle.sockPath, "daemon", "stop"], {
-        cwd: handle.repoDir,
-        env: buildIsolatedEnv(handle),
-        stdio: "pipe",
-        timeout: 5_000,
-      });
-    } catch {
-      // Fall through to signal termination.
-    }
-    const stoppedCleanly = await waitForExit(handle.child, 5_000);
-    if (!stoppedCleanly) {
-      handle.child.kill("SIGTERM");
-      const stoppedTerm = await waitForExit(handle.child, 3_000);
-      if (!stoppedTerm) {
-        handle.child.kill("SIGKILL");
-        await waitForExit(handle.child, 2_000);
-      }
-    }
-  }
-}
-
-function mintLocalOpenUrl(handle: DaemonHandle): string {
-  const out = execFileSync(YUNTA_BIN, ["--socket", handle.sockPath, "--json", "open"], {
-    cwd: handle.repoDir,
-    env: buildIsolatedEnv({
-      homeDir: handle.homeDir,
-      sockPath: handle.sockPath,
-      ...(handle.extraPathDir ? { extraPathDir: handle.extraPathDir } : {}),
-      noBrowser: true,
-    }),
-    stdio: "pipe",
-    encoding: "utf8",
-  });
-  const parsed = JSON.parse(out) as { web_url?: string };
-  if (!parsed.web_url) {
-    throw new Error(`yunta --json open did not return web_url: ${out}`);
-  }
-  return parsed.web_url;
 }
 
 test.describe("Guided Onboarding & Maintenance Migrations", () => {
@@ -266,7 +90,7 @@ test.describe("Guided Onboarding & Maintenance Migrations", () => {
       await page.reload();
       await expect(page.getByRole("button", { name: "Workspaces, active Shop" })).toBeVisible();
       await expect(project).toHaveValue("frontend");
-      await page.getByRole("link", { name: "Work", exact: true }).click();
+      await page.getByRole("link", { name: "Delivery", exact: true }).click();
       await page.getByRole("tab", { name: "Work items" }).click();
       await page.getByRole("button", { name: "New work item" }).click();
       const request = page.getByRole("dialog", { name: "New work item" });
@@ -280,16 +104,25 @@ test.describe("Guided Onboarding & Maintenance Migrations", () => {
       const itemReview = page.getByRole("dialog", { name: "Review work item" });
       await expect(itemReview.getByText("frontend", { exact: true })).toBeVisible();
       await itemReview.getByRole("button", { name: "Cancel" }).click();
-      await page.getByRole("tab", { name: "Runs", exact: true }).click();
-      await page.getByRole("button", { name: "Start run" }).click();
+      await page.getByRole("link", { name: "Runs", exact: true }).click();
+      await page.getByRole("button", { name: "New run" }).click();
       const review = page.getByRole("dialog", { name: "Start a run" });
       await expect(review.getByText("frontend", { exact: true })).toBeVisible();
       await expect(review.getByText("shop", { exact: true })).toBeVisible();
       await expect(review.getByText(/Writable paths/)).toBeVisible();
+      const preview = review.getByRole("region", { name: "Workflow steps" });
+      await expect(preview.getByText("review", { exact: true })).toBeVisible();
+      await expect(preview.getByText("gate", { exact: true })).toBeVisible();
+      await review.getByRole("button", { name: "Check readiness" }).click();
+      await expect(review.getByText(/Writable paths/)).toBeVisible();
       await review.getByRole("button", { name: "Start run" }).click();
       await expect(page).toHaveURL(/\/runs\/[0-9A-Z]+/, { timeout: 15_000 });
-      await expect(page.getByRole("main").getByText("frontend", { exact: true })).toBeVisible();
-      await expect(page.getByRole("main").getByText("shop", { exact: true })).toBeVisible();
+      await expect(
+        page.getByRole("main").getByText("frontend", { exact: true }).filter({ visible: true }),
+      ).toBeVisible();
+      await expect(
+        page.getByRole("main").getByText("shop", { exact: true }).filter({ visible: true }),
+      ).toBeVisible();
       expect(
         await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth),
       ).toBeLessThanOrEqual(1);
@@ -375,7 +208,10 @@ test.describe("Guided Onboarding & Maintenance Migrations", () => {
       expect(new URL(page.url()).searchParams.has("t")).toBe(false);
 
       await expect(page.getByRole("heading", { level: 1 })).toBeVisible({ timeout: 10_000 });
-      await page.getByRole("button", { name: "Start run" }).first().click();
+      await page.getByRole("button", { name: "Show terminal commands" }).click();
+      await expect(page.getByText("yunta practice --dry-run", { exact: true })).toBeVisible();
+      await page.getByRole("button", { name: /My repository/ }).click();
+      await page.getByRole("button", { name: "Choose a workflow" }).click();
 
       const dialog = page.getByRole("dialog", { name: "Start a run" });
       await expect(dialog).toBeVisible();
@@ -413,7 +249,11 @@ test.describe("Guided Onboarding & Maintenance Migrations", () => {
       await submitBtn.click();
       await expect(page).toHaveURL(/\/runs\/[0-9A-Z]+/, { timeout: 15_000 });
       await expect(page.getByText("onboarding-flow").first()).toBeVisible({ timeout: 10_000 });
-      await expect(page.getByRole("link", { name: "Open waiting decision" })).toBeVisible({
+      await expect(
+        page.getByRole("link", {
+          name: /Review changes|Review failure|Review decision|View decision/,
+        }),
+      ).toBeVisible({
         timeout: 10_000,
       });
 
@@ -546,19 +386,22 @@ test.describe("Guided Onboarding & Maintenance Migrations", () => {
         timeout: 10_000,
       });
 
-      // Navigate back to Today via in-app client routing (no full page reload) to prove
+      // Navigate back to Inbox via in-app client routing (no full page reload) to prove
       // workspace invalidation cleared Maintenance Mode and restored live queries cleanly.
       await page.getByRole("link", { name: "Yunta" }).click();
-      await expect(page).toHaveURL(/\/today/, { timeout: 10_000 });
-      await expect(page.getByRole("heading", { level: 1, name: /all caught up/i })).toBeVisible({
+      await expect(page).toHaveURL(/\/inbox/, { timeout: 10_000 });
+      const inbox = page.getByRole("main");
+      await expect(inbox.getByRole("heading", { level: 1, name: "Inbox" })).toBeVisible();
+      await expect(inbox.getByRole("status")).toHaveText("Nothing needs your action", {
         timeout: 10_000,
       });
+      await expect(inbox.getByRole("region", { name: "Getting started" })).toBeVisible();
       await expect(page.getByRole("heading", { name: "Sign in to continue" })).toHaveCount(0);
 
-      const overflowToday = await page.evaluate(
+      const overflowInbox = await page.evaluate(
         () => document.documentElement.scrollWidth - window.innerWidth,
       );
-      expect(overflowToday).toBeLessThanOrEqual(1);
+      expect(overflowInbox).toBeLessThanOrEqual(1);
 
       expect(unauthorizedResponses).toEqual([]);
       expect(consoleErrors).toEqual([]);

@@ -12,14 +12,14 @@ import { EmptyState, LoadingSkeleton } from "../components/StateNotice";
 import type { DecisionSearchParams } from "../features/decision/DecisionDeskPage";
 import type { EditorSearchParams } from "../features/editor/WorkflowStudioPage";
 import type { HealthSearchParams } from "../features/health/HealthPage";
+import { InboxPage } from "../features/inbox/InboxPage";
 import type { KnowledgeSearchParams, KnowledgeTab } from "../features/knowledge/KnowledgePage";
 import type { RunDetailTab } from "../features/runs/RunDetailPage";
 import type { SettingsScope } from "../features/settings/SettingsPage";
-import { TodayPage } from "../features/today/TodayPage";
 import type { RunStatusFilter, WorkSearchParams, WorkTab } from "../features/work/WorkPage";
 import type { WorkspaceSearchParams, WorkspaceTab } from "../features/workspace/WorkspacePage";
 
-// Route-level code splitting keeps the initial /today bundle lean (<= 250 KiB gz)
+// Route-level code splitting keeps the initial /inbox bundle lean (<= 250 KiB gz)
 // and defers @shikijs/core, echarts, @xyflow/react, CodeMirror, and domain-wasm
 // until their respective routes are opened.
 const LazyWorkPage = lazy(async () => {
@@ -103,10 +103,10 @@ const rootRoute = createRootRoute({
         description="The workspace route you opened does not exist."
         action={
           <Link
-            to="/today"
+            to="/inbox"
             className="inline-flex items-center rounded-sm bg-ctrl-primary-bg px-3 py-1.5 text-label font-medium text-ctrl-primary-ink hover:bg-ctrl-primary-highlight"
           >
-            Back to Today
+            Back to Inbox
           </Link>
         }
       />
@@ -118,14 +118,24 @@ const indexRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/",
   beforeLoad: () => {
-    throw redirect({ to: "/today", replace: true });
+    throw redirect({ to: "/inbox", replace: true });
   },
 });
 
-const todayRoute = createRoute({
+const legacyInboxRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/today",
-  component: TodayPage,
+  beforeLoad: ({ location }) => {
+    throw redirect({ to: "/inbox", search: location.search, replace: true });
+  },
+});
+
+const inboxRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/inbox",
+  validateSearch: (search): { guide?: string } =>
+    search.guide === "start" ? { guide: "start" } : {},
+  component: InboxPage,
 });
 
 function coerceStringParam(value: unknown): string | undefined {
@@ -175,6 +185,8 @@ const workRoute = createRoute({
     if (
       search.status === "active" ||
       search.status === "waiting" ||
+      search.status === "running" ||
+      search.status === "finished" ||
       search.status === "stopped" ||
       search.status === "all"
     ) {
@@ -235,7 +247,7 @@ const runDetailRoute = createRoute({
           </main>
         }
       >
-        <LazyRunDetailPage key={runId} runId={runId} tab={tab ?? "map"} />
+        <LazyRunDetailPage key={runId} runId={runId} tab={tab} />
       </Suspense>
     );
   },
@@ -460,7 +472,8 @@ const initiativesRedirectRoute = createRoute({
 
 const routeTree = rootRoute.addChildren([
   indexRoute,
-  todayRoute,
+  legacyInboxRoute,
+  inboxRoute,
   workRoute,
   runsIndexRoute,
   runDetailRoute,

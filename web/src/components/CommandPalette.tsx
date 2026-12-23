@@ -1,47 +1,36 @@
 import { useNavigate } from "@tanstack/react-router";
 import { Command } from "cmdk";
-import {
-  Activity,
-  BookOpen,
-  Boxes,
-  Building2,
-  Cpu,
-  FileCode2,
-  GitBranch,
-  Inbox,
-  Layers,
-  Play,
-  Search,
-  Server,
-  Settings,
-  SunMoon,
-} from "lucide-react";
+import { Building2, FileCode2, GitBranch, Inbox, Play, Search, SunMoon } from "lucide-react";
 import { Dialog as RadixDialog } from "radix-ui";
+import { useWorkflowCatalog } from "../features/editor/workflowCatalog";
 import { shortRunId } from "../lib/format";
 import { useActiveProject } from "../lib/project";
 import { useTheme } from "../lib/theme";
-import { useMaintenanceState, useRuns } from "../protocol/queries";
+import { useRuns } from "../protocol/queries";
+import { deliveryTabs, preferences, primary, systemLinks, workspaceLinks } from "./Navigation";
 
 export function CommandPalette({
   open,
   onOpenChange,
   onOpenStartRun,
+  available,
 }: {
   open: boolean;
+  available: boolean;
   onOpenChange: (open: boolean) => void;
   onOpenStartRun?: () => void;
 }) {
   const navigate = useNavigate();
   const { activeProject, activeWorkspace } = useActiveProject();
-  const { workspaceReady } = useMaintenanceState();
-  const { data: runsData } = useRuns(false, open && workspaceReady, activeProject, activeWorkspace);
+  const enabled = open && available;
+  const { data: runsData } = useRuns(false, enabled, activeProject, activeWorkspace);
+  const { items, recentItems } = useWorkflowCatalog(enabled);
+  const workflows = [
+    ...recentItems,
+    ...items.filter((wf) => !wf.unavailable && !recentItems.includes(wf)),
+  ];
   const { cycleTheme, theme } = useTheme();
-  const runs = runsData?.items ?? [];
-
-  const go = (to: string) => {
-    onOpenChange(false);
-    void navigate({ to });
-  };
+  const runs = enabled ? (runsData?.items ?? []) : [];
 
   return (
     <RadixDialog.Root open={open} onOpenChange={onOpenChange}>
@@ -60,7 +49,7 @@ export function CommandPalette({
               <Search className="h-4 w-4 text-ink-muted shrink-0" />
               <Command.Input
                 autoFocus
-                placeholder="Jump to view, run ID, decision, or command…"
+                placeholder="Search workflows, runs, decisions or commands…"
                 className="w-full bg-transparent text-body text-ink-primary placeholder:text-ink-muted focus:outline-none"
               />
               <kbd className="rounded-xs border border-border-subtle bg-surface-subtle px-1.5 py-0.5 font-mono text-caption text-ink-muted">
@@ -70,68 +59,92 @@ export function CommandPalette({
 
             <Command.List className="max-h-[60dvh] overflow-y-auto p-2">
               <Command.Empty className="py-6 text-center text-body text-ink-muted">
-                No matching destinations or runs.
+                No matches.
               </Command.Empty>
 
               <Command.Group
                 heading="Navigate"
                 className="[&_[cmdk-group-heading]]:px-2 [&_[cmdk-group-heading]]:py-1.5 [&_[cmdk-group-heading]]:text-caption [&_[cmdk-group-heading]]:font-medium [&_[cmdk-group-heading]]:text-ink-muted"
               >
-                <PaletteItem onSelect={() => go("/today")} icon={<Inbox className="h-4 w-4" />}>
-                  Today
-                </PaletteItem>
-                <PaletteItem onSelect={() => go("/work")} icon={<GitBranch className="h-4 w-4" />}>
-                  Work — Runs, Merge Queue, Initiatives
-                </PaletteItem>
+                {[
+                  ...primary.filter((d) => d.label !== "Delivery"),
+                  ...workspaceLinks,
+                  ...systemLinks,
+                  preferences,
+                ].map(({ label, icon: Icon, link }) => (
+                  <PaletteItem
+                    key={label}
+                    icon={<Icon className="size-4" />}
+                    value={
+                      label === "Workflows"
+                        ? "Workflows Studio"
+                        : label === "Daemon"
+                          ? "Daemon migrations diagnostics"
+                          : label
+                    }
+                    onSelect={() => {
+                      onOpenChange(false);
+                      void navigate(link);
+                    }}
+                  >
+                    {label}
+                  </PaletteItem>
+                ))}
+                {deliveryTabs.map(([tab, label]) => (
+                  <PaletteItem
+                    key={tab}
+                    icon={<GitBranch className="size-4" />}
+                    onSelect={() => {
+                      onOpenChange(false);
+                      void navigate({ to: "/work", search: { tab } });
+                    }}
+                  >
+                    Delivery / {label}
+                  </PaletteItem>
+                ))}
                 <PaletteItem
-                  onSelect={() => go("/workspace")}
-                  icon={<Layers className="h-4 w-4" />}
+                  icon={<Building2 className="size-4" />}
+                  onSelect={() => {
+                    onOpenChange(false);
+                    void navigate({ to: "/settings/$scope", params: { scope: "organization" } });
+                  }}
                 >
-                  Workspace — Overview, projects, operations, automations
-                </PaletteItem>
-                <PaletteItem
-                  onSelect={() => go("/settings/organization")}
-                  icon={<Building2 className="h-4 w-4" />}
-                >
-                  Organizations &amp; teams
-                </PaletteItem>
-                <PaletteItem onSelect={() => go("/health")} icon={<Activity className="h-4 w-4" />}>
-                  Health
-                </PaletteItem>
-                <PaletteItem
-                  onSelect={() => go("/knowledge")}
-                  icon={<BookOpen className="h-4 w-4" />}
-                >
-                  Knowledge
-                </PaletteItem>
-                <PaletteItem
-                  onSelect={() => go("/editor")}
-                  icon={<FileCode2 className="h-4 w-4" />}
-                >
-                  Workflows
-                </PaletteItem>
-                <PaletteItem
-                  onSelect={() => go("/settings/person")}
-                  icon={<Settings className="h-4 w-4" />}
-                >
-                  Settings
+                  Settings / Organizations &amp; teams
                 </PaletteItem>
               </Command.Group>
-
+              {workflows.length > 0 && (
+                <Command.Group
+                  heading="Open in Studio"
+                  className="[&_[cmdk-group-heading]]:px-2 [&_[cmdk-group-heading]]:py-1.5 [&_[cmdk-group-heading]]:text-caption [&_[cmdk-group-heading]]:font-medium [&_[cmdk-group-heading]]:text-ink-muted"
+                >
+                  {workflows.map((wf) => (
+                    <PaletteItem
+                      key={wf.id}
+                      value={`studio ${wf.id} ${wf.group}`}
+                      onSelect={() => {
+                        onOpenChange(false);
+                        void navigate({
+                          to: "/editor/$workflow",
+                          params: { workflow: wf.name },
+                          search: wf.search,
+                        });
+                      }}
+                      icon={<FileCode2 className="size-4" />}
+                    >
+                      <span className="truncate">{wf.name}</span>
+                      <span className="shrink-0 text-caption text-ink-muted">
+                        {wf.group}
+                        {wf.place?.kind === "other_project" && ` · ${wf.place.project}`}
+                      </span>
+                    </PaletteItem>
+                  ))}
+                </Command.Group>
+              )}
               <Command.Group
-                heading="Operations"
+                heading="Actions"
                 className="[&_[cmdk-group-heading]]:px-2 [&_[cmdk-group-heading]]:py-1.5 [&_[cmdk-group-heading]]:text-caption [&_[cmdk-group-heading]]:font-medium [&_[cmdk-group-heading]]:text-ink-muted"
               >
-                <PaletteItem onSelect={() => go("/packs")} icon={<Boxes className="h-4 w-4" />}>
-                  Packs
-                </PaletteItem>
-                <PaletteItem onSelect={() => go("/providers")} icon={<Cpu className="h-4 w-4" />}>
-                  Providers
-                </PaletteItem>
-                <PaletteItem onSelect={() => go("/daemon")} icon={<Server className="h-4 w-4" />}>
-                  Daemon status, migrations &amp; diagnostics
-                </PaletteItem>
-                {onOpenStartRun && workspaceReady ? (
+                {onOpenStartRun && available ? (
                   <PaletteItem
                     onSelect={() => {
                       onOpenChange(false);
@@ -139,7 +152,7 @@ export function CommandPalette({
                     }}
                     icon={<Play className="h-4 w-4" />}
                   >
-                    Start a new run…
+                    New run
                   </PaletteItem>
                 ) : null}
                 <PaletteItem

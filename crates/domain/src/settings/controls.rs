@@ -1,0 +1,201 @@
+//! Control metadata for the layer editor. Choices come from the resolved draft,
+//! including its parents. Credentials and executable arguments stay out of suggestions.
+
+use std::collections::BTreeSet;
+
+use super::{
+    ConfigCatalog, ConfigField, ConfigProviderChoice, ConfigQuantity, ConfigRunnerChoice,
+    FieldRules,
+};
+use crate::config::{
+    effort_choices, AskPolicy, Config, ConfigLayer, ConfigScope, KnownCli, ReadMode,
+    ScopeRequestMode,
+};
+use crate::id::ProviderId;
+use crate::ingestion::MAX_ADOPTION_LEVEL;
+
+pub(super) fn explain_limit(
+    path: &[String],
+    origin: Option<&str>,
+    effective: Option<&str>,
+) -> String {
+    let value = effective.filter(|s| !s.is_empty()).unwrap_or("none");
+    match path.join(".").as_str() {
+        "defaults.loads" => {
+            "A project cannot enable personal settings. Check the trusted layer.".into()
+        }
+        "env.pass" if value == "none" => {
+            "No variables pass through. A trusted layer must authorize them first.".into()
+        }
+        "permissions.read.mode" | "permissions.scope_requests.mode" => {
+            "A project can only restrict access. Check the parent policy.".into()
+        }
+        _ if path.first().is_some_and(|s| s == "limits") => match origin {
+            Some(name) => format!("{name} limits this setting to {value}."),
+            None => format!("The inherited limit is {value}. This layer cannot raise it."),
+        },
+        _ => "The effective value includes constraints from other layers.".into(),
+    }
+}
+
+impl ConfigCatalog {
+    pub(super) fn resolved(config: &Config) -> Self {
+        let host = &config.host;
+        let run = &config.run;
+        let mut ids: BTreeSet<_> = host.providers.keys().cloned().collect();
+        for cli in KnownCli::ALL {
+            let profile = cli.profile();
+            let names = [profile.id, profile.binary];
+            if let Some(id) = names
+                .into_iter()
+                .filter_map(|name| ProviderId::parse(name).ok())
+                .find(|id| !host.providers.contains_key(id))
+            {
+                ids.insert(id);
+            }
+        }
+        let providers = ids
+            .into_iter()
+            .filter_map(|id| {
+                let cli = match host.resolve_provider_config(&id).ok()? {
+                    Some((_, profile)) => profile.cli,
+                    None => KnownCli::lookup(id.as_str()),
+                };
+                Some(ConfigProviderChoice {
+                    id: id.to_string(),
+                    cli: cli.map(|c| c.profile().id.to_string()),
+                    efforts: cli
+                        .into_iter()
+                        .flat_map(effort_choices)
+                        .map(String::from)
+                        .collect(),
+                })
+            })
+            .collect();
+        let runners = run
+            .runners
+            .iter()
+            .map(|(name, runner)| ConfigRunnerChoice {
+                name: name.to_string(),
+                provider: runner.provider.to_string(),
+                model: runner.model.clone(),
+                effort: runner.effort.clone(),
+                fallback: runner.fallback.iter().map(ToString::to_string).collect(),
+            })
+            .collect();
+        Self {
+            providers,
+            runners,
+            commands: run.commands.keys().map(ToString::to_string).collect(),
+            environments: run
+                .workspace
+                .environments
+                .keys()
+                .map(ToString::to_string)
+                .collect(),
+            secrets: host.secrets.keys().map(ToString::to_string).collect(),
+        }
+    }
+}
+
+impl FieldRules {
+    pub(super) fn for_control(
+        key: &str,
+        kind: &str,
+        quantity: Option<ConfigQuantity>,
+    ) -> Option<Self> {
+        if kind != "number" && quantity.is_none() {
+            return None;
+        }
+        let max = match key {
+            "adoption.level" => Some(u64::from(MAX_ADOPTION_LEVEL)),
+            "limits.weighted_tokens_per_run"
+            | "limits.weighted_tokens_per_session"
+            | "limits.downstream_tokens" => None,
+            _ if quantity.is_some() => None,
+            _ => Some(u64::from(u32::MAX)),
+        };
+        let zero = match key {
+            "limits.weighted_tokens_per_run"
+            | "limits.weighted_tokens_per_session"
+            | "limits.disk"
+            | "limits.object_size"
+            | "limits.artifact_size"
+            | "limits.checkpoint_size" => {
+                Some("Zero requests no limit. An inherited ceiling still applies.")
+            }
+            "limits.visits" => Some("Zero prevents any visits to a step."),
+            "limits.parallel_runs" => Some("Zero blocks new runs."),
+            "limits.parallel_environments" => Some("Zero still allows one environment."),
+            "limits.parallel_sessions" => Some("Zero still allows one task session."),
+            "limits.max_concurrent_runs_per_repo" => {
+                Some("Zero still allows one worker lease per repository.")
+            }
+            "limits.tool_output_inline" => {
+                Some("Zero uses the engine default unless a parent sets a limit.")
+            }
+            "limits.inline_context" => Some("Zero requests no inline context."),
+            "limits.contest_rounds" => Some("Zero prevents contest rounds."),
+            "limits.session_idle" | "limits.session_wall" => {
+                Some("Zero requests a zero-second timeout. Reset to use the inherited timeout.")
+            }
+            "limits.session_processes" | "limits.session_memory" => {
+                Some("Zero requests a zero resource allowance. Reset to inherit the session limit.")
+            }
+            "limits.downstream_tokens" => Some("Zero reserves no tokens."),
+            "limits.call_depth" => Some("Zero prevents nested workflow calls."),
+            "limits.knowledge_calls_per_session" => Some("Zero prevents knowledge lookups."),
+            "merge_queue.max_repairs" => Some("Zero disables repair attempts."),
+            _ => None,
+        };
+        Some(Self {
+            min: Some(u64::from(key == "limits.judgment_timeout")),
+            max,
+            quantity,
+            zero: zero.map(String::from),
+            ..Self::default()
+        })
+    }
+}
+
+pub(super) fn restrict_choices(
+    field: &mut ConfigField,
+    scope: ConfigScope,
+    parents: &[ConfigLayer],
+    base: &Config,
+) {
+    let project = scope == ConfigScope::Project;
+    let mut block = |choice: &str, reason: &str| {
+        field
+            .rules
+            .get_or_insert_default()
+            .blocked
+            .insert(choice.into(), reason.into());
+    };
+    match field.path.join(".").as_str() {
+        "defaults.loads" if project => block("person", "Only a trusted layer can load personal settings. Inherit its choice or isolate this run."),
+        "defaults.ask" if base.run.default_ask == AskPolicy::Always =>
+            block("when_needed", "The inherited policy requires a decision every time."),
+        "limits.strict_token_budget" if base.run.limits.strict_token_budget =>
+            block("false", "A parent layer requires enforceable token budgets."),
+        "permissions.read.mode" if project || parents.iter().any(|p| p.explicit_read_mode) => {
+            let mode = base.host.read.mode;
+            if mode > ReadMode::Open {
+                block("open", "This layer cannot expand the inherited home access.");
+            }
+            if mode > ReadMode::PrivateHome {
+                block("private-home", "A parent layer permits only listed paths.");
+            }
+        }
+        "permissions.scope_requests.mode" if project || parents.iter().any(|p| p.explicit_scope_requests_mode) => {
+            let mode = base.run.permissions.scope_requests_mode;
+            if mode > ScopeRequestMode::Rules {
+                block("rules", "This layer cannot loosen the inherited scope policy.");
+            }
+            if mode > ScopeRequestMode::Ask {
+                block("ask", "A parent layer denies requests for more files.");
+            }
+        }
+        _ => {}
+    }
+}

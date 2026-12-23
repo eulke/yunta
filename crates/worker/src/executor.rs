@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 use yunta_domain::cluster::{CheckpointArtifact, WorkerWorkSpec};
 use yunta_domain::config::{parse_config, ConfigScope};
 use yunta_domain::event::EventBody;
-use yunta_domain::id::{ByteSize, Digest, DurationSpec, RunId, SessionId};
+use yunta_domain::id::{ByteSize, Digest, DurationSpec, RunId};
 use yunta_exec::command::{
     run_confined_command, CommandOutcome, ExecError, DEFAULT_COMMAND_TIMEOUT_SECS,
 };
@@ -360,7 +360,7 @@ pub async fn execute_claimed_run_with_steering(
             &distilled,
             WORKER_VOICE_INLINE_BYTES,
         ));
-        let session_id = derive_worker_session_id(&run_id, lease_epoch);
+        let session_id = yunta_domain::cluster::worker_session_id(&run_id, lease_epoch);
         // best-effort: stream distilled step output to subscribed clients across pods.
         let _ = runner
             .stream_voice(
@@ -370,6 +370,7 @@ pub async fn execute_claimed_run_with_steering(
                     run_id: run_id.clone(),
                     session_id,
                     seq: lease_epoch,
+                    tool_call: None,
                     turn: None,
                     kind: "worker".to_string(),
                     text: preview,
@@ -481,24 +482,6 @@ async fn upload_and_record_checkpoint(
         .await?;
 
     Ok(built.artifact_digest)
-}
-
-fn derive_worker_session_id(run_id: &RunId, lease_epoch: u64) -> SessionId {
-    let digest =
-        Digest::of_bytes(format!("worker-session:{}:{lease_epoch}", run_id.as_str()).as_bytes());
-    let hex = digest
-        .as_str()
-        .strip_prefix("sha256:")
-        .unwrap_or(digest.as_str());
-    let ts_ms = hex
-        .get(..12)
-        .and_then(|s| u64::from_str_radix(s, 16).ok())
-        .unwrap_or(1_700_000_000_000);
-    let entropy = hex
-        .get(12..32)
-        .and_then(|s| u128::from_str_radix(s, 16).ok())
-        .unwrap_or(u128::from(lease_epoch));
-    SessionId::from_parts(ts_ms, entropy)
 }
 
 #[allow(clippy::too_many_arguments)]

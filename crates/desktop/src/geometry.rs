@@ -41,8 +41,8 @@ pub const MAX_WINDOW_DIMENSION_PX: f32 = 16_384.0;
 /// Maximum valid persisted absolute window coordinate (`32768px`, allowing multi-monitor spans).
 pub const MAX_WINDOW_COORD_PX: f32 = 32_768.0;
 
-/// Default left dock width in logical points (`256px`).
-pub const DEFAULT_LEFT_DOCK_PX: f32 = 256.0;
+/// Leaves room for the workflow label and two Inbox columns on a laptop.
+pub const DEFAULT_LEFT_DOCK_PX: f32 = 224.0;
 
 /// Minimum left dock width in logical points (`200px`).
 pub const MIN_LEFT_DOCK_PX: f32 = 200.0;
@@ -246,7 +246,7 @@ pub struct PersistedWorkspaceGeometry {
     pub left_dock_open: bool,
     #[serde(default = "default_left_dock")]
     pub left_dock_px: f32,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub right_dock_open: bool,
     #[serde(default = "default_right_dock")]
     pub right_dock_px: f32,
@@ -293,7 +293,7 @@ impl Default for PersistedWorkspaceGeometry {
             tearoff_window: WindowGeometry::default_tearoff(),
             left_dock_open: true,
             left_dock_px: DEFAULT_LEFT_DOCK_PX,
-            right_dock_open: true,
+            right_dock_open: false,
             right_dock_px: DEFAULT_RIGHT_DOCK_PX,
             bottom_dock_open: false,
             bottom_dock_px: DEFAULT_BOTTOM_DOCK_PX,

@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use gpui::{AppContext as _, Focusable as _, TestAppContext, VisualTestContext};
 use serde_json::{json, Value};
 use tokio::sync::Notify;
-use yunta_desktop::workspace::WorkspaceCreationNotice;
+use yunta_desktop::workspace::{StartField, WorkspaceCreationNotice};
 use yunta_desktop::workspaces_model::{
     effective_project_access, format_operation_inputs_for_display, runnable_projects,
     AdminEditorMode, AutomationRule, InitiativeEditorDraft, Operation, OperationContract,
@@ -43,6 +43,113 @@ use yunta_protocol::views::{
     DaemonStatusView, DecisionMenuEntry, DecisionSummaryView, DecisionView, MigrationPlanView,
     Page, PreflightReport, RouteView, RunTargetView, RunView, UsageView,
 };
+
+/// Switching projects or workspaces must never send another destination's request or inputs.
+/// Reached by: `crates/desktop/src/workspace.rs`, `crates/desktop/src/connection.rs`
+#[test]
+fn start_drafts_follow_the_workspace_and_project_even_for_the_same_workflow() {
+    let daemon = DaemonOption {
+        id: "local:/tmp/yunta-drafts.sock".into(),
+        label: "local".into(),
+        is_remote: false,
+        is_preview: false,
+    };
+    let mut store = DesktopStore::new(
+        daemon.clone(),
+        vec![daemon],
+        PersistedWorkspaceGeometry::default(),
+        None,
+    );
+    for id in ["payments", "support"] {
+        store.workspace_picker.items.push(Workspace {
+            id: id.into(),
+            projects: vec!["api".into(), "docs".into()],
+            project_access: Some(BTreeMap::from([
+                ("api".into(), Access::Run),
+                ("docs".into(), Access::Run),
+            ])),
+            ..Default::default()
+        });
+    }
+    for (workspace, project, ticket) in [
+        ("payments", "api", "PAY-1"),
+        ("payments", "docs", "PAY-2"),
+        ("support", "api", "SUP-1"),
+    ] {
+        assert!(store.select_workspace(Some(workspace.into()), Some(project.into())));
+        assert!(store.start_draft().request.is_empty());
+        assert!(store.start_draft().inputs.is_empty());
+        assert!(store.start_draft().runners.is_empty());
+        store
+            .start_draft_mut()
+            .runners
+            .entry("ship".into())
+            .or_default()
+            .insert(
+                "review".into(),
+                yunta_domain::id::RunnerName::parse("backup").unwrap(),
+            );
+        store.start_draft_mut().workflow = "ship".into();
+        store.type_start_text("ship", &StartField::Request, format!("Ship {ticket}"));
+        store.type_start_text("ship", &StartField::Input("ticket".into()), ticket.into());
+    }
+    assert!(store.select_workspace(Some("payments".into()), Some("api".into())));
+    assert!(store.start_preflight.is_none());
+    assert_eq!(store.effective_start_workflow(), "ship");
+    let run = store.start_run_request_for("ship");
+    assert_eq!(run.workspace.as_deref(), Some("payments"));
+    assert_eq!(run.project.as_deref(), Some("api"));
+    assert_eq!(run.request.as_deref(), Some("Ship PAY-1"));
+    assert_eq!(run.inputs["ticket"], "PAY-1");
+    assert_eq!(run.runners["review"].as_str(), "backup");
+    assert!(store.start_run_request_for("another").runners.is_empty());
+}
+
+/// Changing project preserves a dirty layer and prevents an old read from
+/// overwriting the editor, even if the user returns to the same project.
+/// Reached by: `crates/desktop/src/workspace.rs`, `crates/desktop/src/connection.rs`
+#[test]
+fn settings_follow_the_selected_project_and_keep_its_unsaved_source() {
+    use yunta_desktop::workspace::{ConfigScope, ConfigScopeEditorState};
+    use yunta_protocol::views::ConfigSourceView;
+    let daemon = DaemonOption {
+        id: "local:settings".into(),
+        label: "settings".into(),
+        is_remote: false,
+        is_preview: false,
+    };
+    let mut s = DesktopStore::new(daemon.clone(), vec![daemon], Default::default(), None);
+    s.workspace_picker.items.push(Workspace {
+        id: "team".into(),
+        projects: vec!["api".into(), "docs".into()],
+        ..Default::default()
+    });
+    let scope = ConfigScope::Project;
+    assert!(s.select_workspace(Some("team".into()), Some("api".into())));
+    s.config_editors.insert(
+        scope,
+        ConfigScopeEditorState::from_source_view(
+            scope,
+            ConfigSourceView {
+                scope: "project".into(),
+                source: "version: 1\n".into(),
+                revision: Some("revision".into()),
+            },
+        ),
+    );
+    let text = "version: 1\n# api draft\n".to_owned();
+    assert!(s.edit_config_draft(scope, text.clone()));
+    let seq = s.config_scope_seq(scope);
+    assert!(s.select_workspace(Some("team".into()), Some("docs".into())));
+    assert!(!s.config_editors.contains_key(&scope));
+    assert!(s.select_workspace(Some("team".into()), Some("api".into())));
+    assert!(s.config_scope_seq(scope) > seq);
+    assert_eq!(s.config_editors[&scope].draft_source, text);
+    assert_eq!(
+        s.config_editors[&scope].revision.as_deref(),
+        Some("revision")
+    );
+}
 
 fn test_daemon_status() -> Value {
     serde_json::to_value(DaemonStatusView {
@@ -1103,6 +1210,8 @@ fn operation_inputs_work_item_detail_and_initiative_operation_lifecycle_hold(
         RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FB9").unwrap_or_else(|_| RunId::example());
     let linked_run = RunView {
         id: linked_run_id.clone(),
+        corrects: None,
+        failures: Vec::new(),
         target: None,
         revision: 1,
         workflow: "review".into(),
@@ -1469,6 +1578,7 @@ fn operation_inputs_work_item_detail_and_initiative_operation_lifecycle_hold(
                         Ok(serde_json::to_value(item).unwrap())
                     }
                     Method::RunPreflight => Ok(serde_json::to_value(PreflightReport {
+                        execution: Default::default(),
                         mode: yunta_protocol::methods::PreflightMode::Readiness,
                         target: Some(RunTargetView {
                             project_id: params["run"]["project"]
@@ -1644,11 +1754,11 @@ fn operation_inputs_work_item_detail_and_initiative_operation_lifecycle_hold(
 
     store.update(&mut main_cx, |s, cx| {
         s.work_subtab = WorkSubtab::WorkItems;
-        s.open_factory_tab(FactorySection::Work);
+        s.open_factory_tab(FactorySection::Delivery);
         cx.notify();
     });
     connection.update(&mut main_cx, |c, cx| {
-        c.hydrate_factory_section(FactorySection::Work, cx);
+        c.hydrate_factory_section(FactorySection::Delivery, cx);
     });
     wait_until(
         &rt,
@@ -2046,7 +2156,7 @@ fn preview_mode_exercises_workspace_admin_work_inbox_and_initiatives(cx: &mut Te
 
     store.update(&mut main_cx, |s, cx| {
         s.work_subtab = WorkSubtab::Initiatives;
-        s.open_factory_tab(FactorySection::Work);
+        s.open_factory_tab(FactorySection::Delivery);
         cx.notify();
     });
     main_cx.run_until_parked();
@@ -2350,11 +2460,11 @@ fn work_item_detail_matches_page_by_exact_id_clears_stale_and_enforces_freshness
 
     store.update(&mut main_cx, |s, cx| {
         s.work_subtab = WorkSubtab::WorkItems;
-        s.open_factory_tab(FactorySection::Work);
+        s.open_factory_tab(FactorySection::Delivery);
         cx.notify();
     });
     connection.update(&mut main_cx, |c, cx| {
-        c.hydrate_factory_section(FactorySection::Work, cx);
+        c.hydrate_factory_section(FactorySection::Delivery, cx);
     });
 
     // 1. Multi-row Page<WorkItem> selects by exact id (never the unrelated first row).
@@ -2792,6 +2902,8 @@ fn owner_approval_operation_inputs_work_review_and_decision_contract_holds(
                 };
                 let owner_run_view = RunView {
                     id: owner_run_id.clone(),
+                    corrects: None,
+                    failures: Vec::new(),
                     target: None,
                     revision: 4,
                     workflow: "vault-rotate".into(),
@@ -2806,6 +2918,7 @@ fn owner_approval_operation_inputs_work_review_and_decision_contract_holds(
                     tasks: Vec::new(),
                     decisions: vec![DecisionSummaryView {
                         id: ext_dec_id.clone(),
+                        can_resolve: Some(true),
                         kind: DecisionKind::Gate,
                         node: NodePath::parse("external-data-gate").unwrap(),
                         open: true,
@@ -2879,6 +2992,7 @@ fn owner_approval_operation_inputs_work_review_and_decision_contract_holds(
                         }
                     }
                     Method::RunPreflight => Ok(serde_json::to_value(PreflightReport {
+                        execution: Default::default(),
                         mode: yunta_protocol::methods::PreflightMode::Readiness,
                         target: Some(RunTargetView {
                             project_id: "vault".into(),
@@ -3034,11 +3148,11 @@ fn owner_approval_operation_inputs_work_review_and_decision_contract_holds(
 
     store.update(&mut main_cx, |s, cx| {
         s.work_subtab = WorkSubtab::WorkItems;
-        s.open_factory_tab(FactorySection::Work);
+        s.open_factory_tab(FactorySection::Delivery);
         cx.notify();
     });
     connection.update(&mut main_cx, |c, cx| {
-        c.hydrate_factory_section(FactorySection::Work, cx);
+        c.hydrate_factory_section(FactorySection::Delivery, cx);
     });
     wait_until(
         &rt,

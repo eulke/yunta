@@ -1,4 +1,4 @@
-//! True multi-window tear-off manager (`Cmd+Shift+O` and titlebar button).
+//! True multi-window tear-off manager (`Cmd+Shift+O` and status bar button).
 //!
 //! Opens any active Plan Review, Live Session, File Inspector, Workflow Canvas,
 //! or Control-Plane tab into its own native OS window (`980x720`, zero docks)
@@ -679,23 +679,6 @@ pub fn render_tab_body(
                 })),
             );
         }
-        OperationalState::Error(ref msg)
-            if !matches!(
-                tab.kind,
-                TabKind::File { .. } | TabKind::Workflow { .. } | TabKind::FactoryView { .. }
-            ) =>
-        {
-            let conn = connection.clone();
-            return render_state_panel(
-                &theme,
-                "Daemon connection interrupted",
-                msg,
-                Some("Retry now"),
-                Some(std::rc::Rc::new(move |cx: &mut App| {
-                    conn.update(cx, |c, cx| c.refresh_all(cx));
-                })),
-            );
-        }
         _ => {}
     }
 
@@ -740,7 +723,7 @@ pub fn render_tab_body(
             });
             hosts.plan_review.clone().into_any_element()
         }
-        TabKind::Session { run_id } => render_session_pane(run_id, store, &theme, cx),
+        TabKind::Session { run_id } => render_session_pane(run_id, store, connection, &theme, cx),
         TabKind::File { path, line } => {
             hosts.file_inspector.update(cx, |view, _| {
                 view.bind(hosts.session_id.to_string(), path.clone(), *line);
@@ -833,121 +816,363 @@ fn render_state_panel(
 fn render_session_pane(
     run_id: &yunta_domain::id::RunId,
     store: &Entity<DesktopStore>,
+    connection: &Entity<DaemonConnection>,
     theme: &DesktopTheme,
     cx: &App,
 ) -> gpui::AnyElement {
+    use crate::views::components::{badge, heading, plural, run_identity, Icon};
+    use crate::workspace::{format_run_progress, format_run_status, short_decision_id};
+    use yunta_domain::event::RunStatus;
+
     let s = store.read(cx);
-    let Some(run) = s.runs.iter().find(|r| &r.id == run_id).cloned() else {
+    let Some(run) = s.runs.iter().find(|r| &r.id == run_id) else {
         return render_state_panel(
             theme,
             "Session not found",
-            "Select a run in the left dock.",
+            "Choose another run from Runs.",
             None,
             None,
         );
     };
-
+    let (key, title) = run_identity(run);
+    let (_, fg, bg) = crate::views::components::run_status(run.status, theme);
+    let block = || {
+        div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .rounded(theme.scaled(9.))
+            .border_1()
+            .border_color(theme.border_subtle())
+            .gap(theme.scaled(9.))
+            .p(theme.scaled(16.))
+    };
     let mut col = div()
-        .id("session-overview-scroll")
-        .flex_1()
+        .w_full()
+        .max_w(theme.scaled(1030.))
+        .flex_shrink_0()
         .flex()
         .flex_col()
-        .overflow_y_scroll()
-        .p(theme.space(surco_tokens::Space::Lg))
-        .gap(theme.space(surco_tokens::Space::Md))
+        .p(theme.scaled(24.))
+        .gap(theme.scaled(15.))
+        .text_size(theme.scaled(13.))
+        .line_height(theme.scaled(19.))
+        .text_color(theme.ink_primary())
         .child(
             div()
                 .flex()
-                .flex_col()
-                .gap(theme.space(surco_tokens::Space::Xs))
-                .child(
-                    div()
-                        .font_family(mono_font_family())
-                        .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
-                        .text_color(theme.ink_muted())
-                        .child(SharedString::from(format!(
-                            "r/{} | workflow {} | rev {} | base {}",
-                            run.id.short_id(),
-                            run.workflow,
-                            run.revision,
-                            run.base_sha
-                        ))),
-                )
-                .child(
-                    div()
-                        .text_size(theme.scaled(14.0))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme.ink_primary())
-                        .child(SharedString::from(
-                            run.request
-                                .clone()
-                                .unwrap_or_else(|| format!("Run {}", run.id.short_id())),
-                        )),
-                ),
-        );
-
-    let mut route_col = div()
-        .border_t_1()
-        .border_color(theme.border_subtle())
-        .pt(theme.space(surco_tokens::Space::Md))
-        .flex()
-        .flex_col()
-        .gap(theme.space(surco_tokens::Space::Xs))
-        .child(
-            div()
-                .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(theme.ink_muted())
-                .child("ROUTE"),
-        );
-    for node in &run.route.nodes {
-        let color = match node.status.as_str() {
-            "done" => theme.tone_success_fg(),
-            "running" => theme.tone_info_fg(),
-            "waiting" => theme.tone_warning_fg(),
-            "failed" => theme.tone_danger_fg(),
-            _ => theme.ink_muted(),
-        };
-        route_col = route_col.child(
-            div()
-                .flex()
-                .flex_row()
                 .items_center()
-                .justify_between()
-                .h(theme.scaled(24.0))
+                .gap(theme.scaled(8.))
+                .text_color(theme.ink_muted())
+                .child(Icon::Folder.draw(theme, 16., theme.ink_muted()))
+                .when_some(
+                    crate::views::factory_views::run_destination(run),
+                    |row, name| {
+                        row.child(div().min_w_0().truncate().child(name))
+                            .child(Icon::Next.draw(theme, 14., theme.ink_muted()))
+                    },
+                )
+                .child(key)
+                .child(Icon::Next.draw(theme, 14., theme.ink_muted()))
+                .child(div().min_w_0().truncate().child(run.workflow.clone()))
+                .child(div().flex_1())
+                .child(badge(format_run_status(run.status), fg, bg, theme)),
+        )
+        .child(heading(title, 24., theme));
+    if let Some(list) = s.open_decisions.get(&run.id) {
+        for decision in list.iter().filter(|d| d.open) {
+            let target = crate::inbox::InboxTarget::Decision(run.id.clone(), decision.id.clone());
+            let store = store.clone();
+            let conn = connection.clone();
+            let question = s
+                .loaded_decisions
+                .get(&decision.id)
+                .filter(|d| d.open && !s.stale_decisions.contains(&d.id))
+                .map_or_else(
+                    || format!("Decision at {}", decision.node),
+                    |d| d.question.clone(),
+                );
+            let action = if s.can_answer_decision(&decision.id) && s.online() {
+                "Review"
+            } else {
+                "View"
+            };
+            col = col.child(
+                div()
+                    .id(SharedString::from(format!("run-review-{}", decision.id)))
+                    .role(gpui::Role::Button)
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(theme.scaled(10.))
+                    .p(theme.scaled(14.))
+                    .rounded(theme.scaled(8.))
+                    .bg(theme.tone_warning_bg())
+                    .hover(|st| st.bg(theme.control_highlight()))
+                    .child(Icon::Waiting.draw(theme, 17., theme.tone_warning_fg()))
+                    .child(div().flex_1().min_w_0().child(question))
+                    .child(heading(
+                        format!("{action} d/{}", short_decision_id(&decision.id)),
+                        13.,
+                        theme,
+                    ))
+                    .child(Icon::Arrow.draw(theme, 15., theme.ink_body()))
+                    .on_click(move |_, _, cx| {
+                        store.update(cx, |s, cx| {
+                            s.open_case(&target);
+                            cx.notify();
+                        });
+                        conn.update(cx, |c, cx| c.sync_active_session_data(cx));
+                    }),
+            );
+        }
+    }
+    if run.receipt.is_some() {
+        col = col.child(block().child(crate::views::inbox::receipt(run, s, store, connection)));
+    }
+    if run.status == RunStatus::Stopped {
+        col = col.child(
+            div()
+                .text_color(theme.tone_warning_fg())
+                .child(crate::inbox::stop_summary(run.stop_reason.as_ref())),
+        );
+        if s.can_control_run(&run.id) && s.online() {
+            col = col.child(crate::views::factory_views::resume_controls(
+                run, store, connection, cx,
+            ));
+        }
+        if s.online() && s.can_prepare_correction(run) {
+            let conn = connection.clone();
+            let id = run.id.clone();
+            col = col
+                .child(div().text_color(theme.ink_muted()).child(
+                    "Resume keeps this run’s base. Commit the fix before checking a new base.",
+                ))
+                .child(crate::views::factory_views::small_btn(
+                    "session-prepare-correction",
+                    "Prepare correction",
+                    !s.start_in_flight() && !s.init_submitting,
+                    theme,
+                    move |_, _, cx| {
+                        conn.update(cx, |c, cx| c.prepare_correction(Some(id.clone()), cx));
+                    },
+                ));
+        }
+    }
+    if !run.failures.is_empty() {
+        col = col.child(
+            block()
+                .child(heading("Failed attempts", 15., theme))
+                .children(run.failures.iter().rev().map(|failure| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(theme.scaled(8.))
+                        .child(Icon::Alert.draw(theme, 15., theme.tone_danger_fg()))
+                        .child(crate::inbox::attempt_summary(failure))
+                })),
+        );
+    }
+    for other in &s.runs {
+        let relation = if run.corrects.as_ref() == Some(&other.id) {
+            "Original run"
+        } else if other.corrects.as_ref() == Some(run_id) {
+            "Corrective run"
+        } else {
+            continue;
+        };
+        let target = crate::inbox::InboxTarget::Run(other.id.clone());
+        let store = store.clone();
+        let conn = connection.clone();
+        col = col.child(
+            div()
+                .id(SharedString::from(format!("linked-{}", other.id)))
+                .cursor_pointer()
+                .text_color(theme.tone_info_fg())
+                .child(format!("{relation} · r/{}  ›", other.id.short_id()))
+                .on_click(move |_, _, cx| {
+                    store.update(cx, |s, cx| {
+                        s.open_case(&target);
+                        cx.notify();
+                    });
+                    conn.update(cx, |c, cx| c.sync_active_session_data(cx));
+                }),
+        );
+    }
+    let mut route = block().child(heading("Run map", 16., theme));
+    let mut linked_tasks = std::collections::BTreeSet::new();
+    let mut nodes: Vec<_> = run.route.nodes.iter().collect();
+    nodes.sort_by_key(|n| {
+        !(n.parked_by.is_some() || matches!(n.status.as_str(), "failed" | "running" | "waiting"))
+    });
+    for node in nodes {
+        let parked =
+            node.parked_by.is_some() || run.decisions.iter().any(|d| d.open && d.node == node.path);
+        let state = if parked && node.status != "failed" {
+            "Awaiting review".into()
+        } else {
+            node.status.clone()
+        };
+        let mut details = Vec::new();
+        for session in run.sessions.iter().filter(|a| a.node == node.path).rev() {
+            if let Some(task) = session
+                .accounting
+                .as_ref()
+                .and_then(|a| a.task.as_ref())
+                .and_then(|id| run.tasks.iter().find(|t| &t.id == id))
+            {
+                if linked_tasks.insert(task.id.clone()) {
+                    details.push(format!("{} · {}", task.title, task.status));
+                }
+            }
+        }
+        if let Some(failure) = run.failures.iter().rev().find(|f| f.node == node.path) {
+            details.push(crate::inbox::attempt_summary(failure));
+        }
+        let agents = run
+            .sessions
+            .iter()
+            .filter(|a| a.node == node.path && a.active && !a.parked)
+            .map(|a| {
+                let st = store.clone();
+                let id = run.id.clone();
+                let target = (a.id.clone(), a.visit);
+                crate::views::factory_views::small_btn(
+                    &format!("open-agent-{}", a.id),
+                    &format!("Live · visit {}", a.visit),
+                    true,
+                    theme,
+                    move |_, _, cx| {
+                        st.update(cx, |s, cx| {
+                            s.switch_session(id.as_str());
+                            s.select_agent(&id, target.clone());
+                            cx.notify();
+                        });
+                    },
+                )
+            });
+        let (icon, color) = match node.status.as_str() {
+            "done" | "finished" => (Icon::Done, theme.tone_success_fg()),
+            "running" if !parked => (Icon::Active, theme.tone_accent_fg()),
+            "running" | "waiting" => (Icon::Waiting, theme.tone_warning_fg()),
+            "failed" => (Icon::Alert, theme.tone_danger_fg()),
+            _ => (Icon::Pending, theme.ink_muted()),
+        };
+        route = route.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(theme.scaled(10.))
+                .py(theme.scaled(5.))
+                .border_t_1()
+                .border_color(theme.border_subtle())
+                .child(icon.draw(theme, 16., color))
                 .child(
                     div()
-                        .font_family(mono_font_family())
-                        .text_size(theme.scaled(12.5))
-                        .text_color(theme.ink_primary())
-                        .child(SharedString::from(format!("{} ({})", node.path, node.kind))),
+                        .flex_1()
+                        .min_w_0()
+                        .child(heading(node.path.to_string(), 13., theme))
+                        .children(details.into_iter().map(|text| {
+                            div()
+                                .text_size(theme.scaled(12.))
+                                .text_color(theme.ink_body())
+                                .child(text)
+                        }))
+                        .child(
+                            div()
+                                .text_color(theme.ink_muted())
+                                .text_size(theme.scaled(12.))
+                                .child(node.excluded_reason.as_ref().map_or_else(
+                                    || node.kind.clone(),
+                                    |why| format!("{} · {why}", node.kind),
+                                )),
+                        ),
                 )
                 .child(
                     div()
-                        .font_family(mono_font_family())
-                        .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
-                        .text_color(color)
-                        .child(SharedString::from(format!(
-                            "{} x{}",
-                            node.status, node.visits
-                        ))),
+                        .text_color(theme.ink_muted())
+                        .child(plural(node.visits as usize, "visit")),
+                )
+                .children(agents)
+                .child(div().text_color(color).child(state)),
+        );
+    }
+    if !run.route.nodes.is_empty() {
+        col = col.child(route);
+    }
+    if run
+        .tasks
+        .iter()
+        .any(|task| !linked_tasks.contains(&task.id))
+    {
+        col = col.child(
+            block().child(heading("Tasks", 16., theme)).children(
+                run.tasks
+                    .iter()
+                    .filter(|task| !linked_tasks.contains(&task.id))
+                    .map(|task| {
+                        div()
+                            .flex()
+                            .gap(theme.scaled(10.))
+                            .child(div().flex_1().min_w_0().child(task.title.clone()))
+                            .child(
+                                div()
+                                    .text_color(theme.ink_muted())
+                                    .child(task.status.clone()),
+                            )
+                    }),
+            ),
+        );
+    }
+    let mut progress = block()
+        .child(heading("Usage", 15., theme))
+        .child(format_run_progress(run));
+    if let Some(available) = run.available_tokens() {
+        let fraction = 1. - available as f32 / run.usage.cap as f32;
+        progress = progress.child(
+            div()
+                .rounded_full()
+                .h(theme.scaled(5.))
+                .bg(theme.surface_subtle())
+                .child(
+                    div()
+                        .rounded_full()
+                        .h_full()
+                        .w(gpui::relative(fraction))
+                        .bg(theme.tone_accent_fg()),
                 ),
         );
     }
-    col = col.child(route_col);
-
-    col = col.child(
+    col = col.child(progress).child(
         div()
-            .border_t_1()
-            .border_color(theme.border_subtle())
-            .pt(theme.space(surco_tokens::Space::Md))
-            .font_family(mono_font_family())
-            .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
+            .flex()
+            .flex_col()
+            .gap(theme.scaled(4.))
+            .text_size(theme.scaled(12.))
             .text_color(theme.ink_muted())
-            .child(SharedString::from(crate::workspace::format_run_progress(
-                &run,
-            ))),
+            .child(format!(
+                "r/{} · Revision {} · {}",
+                run.id.short_id(),
+                run.revision,
+                run.workflow
+            ))
+            .when_some(run.branch.clone(), |col, branch| {
+                col.child(format!("Branch · {branch}"))
+            })
+            .child(format!("Base · {}", run.base_sha))
+            .when(
+                !run.head_commit.is_empty() && run.head_commit != run.base_sha,
+                |col| col.child(format!("Head · {}", run.head_commit)),
+            ),
     );
-
-    col.into_any_element()
+    div()
+        .id("session-overview-scroll")
+        .flex_1()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .items_center()
+        .overflow_y_scroll()
+        .child(col)
+        .into_any_element()
 }

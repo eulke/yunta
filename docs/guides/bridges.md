@@ -10,8 +10,17 @@ Assume the team connects the project, installs the starter pack, and authorizes 
 
 1. Comment `/yunta run yunta/fix` on the issue—you do not need to repeat the description.
 2. The bridge submits the title, body, labels, issue identity, and reply destination. Yunta verifies source, actor, and project policy (untrusted external reports can pause for human approval before any agent starts).
-3. When a decision arrives, open the review link to inspect the diff. If delegated actions are enabled, you can resolve offered options directly from the issue—for example, `/yunta decide revise Cap delay at 30 seconds and test attempt 64`.
-4. The linked run preserves one unified history, returning updates and receipts to the issue even when a teammate reviews in the [browser](web.md).
+3. If the server manages workspaces, open **Inbox** in [Yunta](web.md) to review decisions or stopped runs. The relay keeps run details and receipts out of public comments.
+4. On a server without workspaces, open the review link in the issue. If delegated actions are enabled, you can reply with `/yunta decide revise Cap delay at 30 seconds and test attempt 64`.
+5. Open the run to verify its receipt. Check that the verdict covers the commit you intend to ship.
+
+## Check an unconfirmed request
+
+If the channel gives no confirmation, check **Delivery → Work items → History** before repeating a workspace request. The history links the request to its runs and receipts. You can also use `yunta work show <work-id>`. If a correction starts a separate run, its history identifies the stopped run it corrects.
+
+In Slack, use `/yunta status <work-id>` in the original channel. The private reply points you to **Inbox** for a stopped run or to the request history if you cannot inspect the run. A timeout can leave the result unknown. Check whether Yunta already lists the request before you send it again.
+
+On a server without workspaces, check **Runs**. If a comment or transition fails, open the run to see which action Yunta records.
 
 ## What travels with a request?
 
@@ -106,6 +115,8 @@ On a server without workspace configuration, the bridge starts runs directly. A 
 
 ## Continue a run
 
+Check the run revision on a decision notification and open the linked review for the latest evidence. Review open findings before choosing an option. When a step fails, retry repeats that step on the same base. Stop preserves the run history.
+
 - Add a live instruction with `/yunta say Keep the existing currency rounding`. If several sessions are active, identify one with `--session`.
 - Use `/yunta note <address> <text>` for a review note. A note stays attached to the selected passage. If several decisions are open, use `--decision` with the ID the bridge lists.
 - Read the available options before using `/yunta decide <option>`. The same workflow checks apply to every client. A bridge cannot accept a change while the engine offers only retry and stop. A bridge's answer to a decision, the Slack modal's included, does not say what a `rebind` or a `grant` applied; read it in the run's events (`yunta events <run-id>`) or on a screen.
@@ -131,9 +142,16 @@ The relay identifies the service. Human actions also need a verified mapping to 
 
 Send issue and issue-comment webhooks to `POST /webhook`. The listener verifies `X-Hub-Signature-256`, tracks delivery IDs and ignores bot or marked replies. Enable the issue label trigger if you want to start from a label. Pull request reviews can request a forge sync.
 
+Post `/yunta note <anchor> <text>` on one line in its own comment. If the comment spans multiple lines, the bridge leaves the original text in GitHub and replies **Note not added**. To keep the line breaks, copy the note into **Add note** in the linked review. To try again in GitHub, post a new single-line comment. Edits to an existing comment do not trigger another attempt.
+
+For direct runs, each review summarizes the open findings, the note count and the effect of each available option. Check the required answers in Yunta. A comment can name a choice but cannot supply structured answers. Use the decision ID in the note command so your feedback reaches the intended review.
+
+If the bridge posts a pull request update, compare the commit in **Yunta verification** with the head you intend to review. A pending result means the run has no current verdict for that commit. A reviewer’s approval does not count as a check. If a command fails, inspect the step, attempt and available exit code. Open the decision to see the evidence and current choices. A mapped reviewer with permission can also use the decision ID in the suggested reply. Open the receipt link after the run finishes to check what it delivers.
+
 ```bash
 yunta --server https://yunta.example --token "$YUNTA_TOKEN" bridge github \
   --workflow yunta/fix \
+  --public-url https://yunta.example \
   --listen 127.0.0.1:8781 \
   --webhook-secret "$YUNTA_GITHUB_WEBHOOK_SECRET" \
   --repo owner/repo \
@@ -144,9 +162,14 @@ yunta --server https://yunta.example --token "$YUNTA_TOKEN" bridge github \
 
 Send Jira issue and comment events to `POST /webhook`. Use a shared webhook secret or the supported Connect JWT verification. Configure the organization groups that can supply trusted content. The bridge can post formatted comments, PR links and configured issue transitions.
 
+For a direct run, the ticket shows the review separately from the transition. Read **What happens next** to distinguish another planning round from implementation. If the review requires answers, open the linked decision in Yunta. The issue comment omits note text and submitted operation inputs.
+
+If Jira receives a run update, follow the issue comment to the open decision, stopped run, or final receipt. If Jira denies a transition, the comment stays on the issue. Check the bridge log for the issue key and transition ID, confirm which transitions the service account can perform from the current status and move the issue manually if needed. Replaying a recorded comment leaves the issue status alone.
+
 ```bash
 yunta --server https://yunta.example --token "$YUNTA_TOKEN" bridge jira \
   --workflow yunta/fix \
+  --public-url https://yunta.example \
   --listen 127.0.0.1:8782 \
   --webhook-secret "$YUNTA_JIRA_WEBHOOK_SECRET" \
   --jira-url https://acme.atlassian.net \
@@ -170,6 +193,10 @@ yunta --server https://yunta.example --token "$YUNTA_TOKEN" bridge slack \
   --allowed-user U0123456789 \
   --channel C0123456789
 ```
+
+In a linked thread, the review card summarizes the most serious open finding and where the available choices lead. Required answers move confirmation to Yunta. Use **Open in Yunta** when the public URL is configured, or find the run in **Inbox**. Compare the requested behavior with the proof before approving. A reply or approval alone does not verify an untested condition.
+
+On a server without workspaces, a failure card shows the step and its last available attempt. Open the review to check the current choices. If another person acts first, the thread shows the recorded decision. Check the receipt separately to see what the run verifies. If Slack cannot acknowledge a post, check the thread before sending it again.
 
 ## Check the round trip
 

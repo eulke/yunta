@@ -1066,6 +1066,37 @@ fn collect_acp_write_paths(req: &acp_schema::RequestPermissionRequest) -> Vec<Pa
     paths
 }
 
+fn tool_phase(status: Option<acp_schema::ToolCallStatus>, fallback: ToolPhase) -> ToolPhase {
+    match status {
+        Some(acp_schema::ToolCallStatus::Completed) => ToolPhase::Finished { is_error: false },
+        Some(acp_schema::ToolCallStatus::Failed) => ToolPhase::Finished { is_error: true },
+        _ => fallback,
+    }
+}
+
+fn tool_activity(
+    params: &Value,
+    call_id: String,
+    title: Option<&str>,
+    phase: ToolPhase,
+    redactor: &SecretRedactor,
+) -> SessionEvent {
+    let update = params.get("update").unwrap_or(params);
+    let mut details = crate::activity::input(update.get("rawInput"), redactor);
+    details.result = ["content", "rawOutput"]
+        .into_iter()
+        .filter_map(|key| update.get(key))
+        .find_map(|v| crate::activity::content(v, redactor));
+    SessionEvent::ToolActivity {
+        call_id,
+        tool: title
+            .and_then(|s| crate::activity::preview(s, redactor))
+            .unwrap_or_default(),
+        phase,
+        details: Box::new(details),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_acp_update(
     params: &Value,
@@ -1095,46 +1126,39 @@ async fn handle_acp_update(
                 }
             }
             acp_schema::SessionUpdate::ToolCall(tc) => {
-                // best-effort: emit redacted tool call start.
-                let _ = tx
-                    .send(SessionEvent::ToolActivity {
-                        call_id: tc.tool_call_id.0.to_string(),
-                        tool: redactor.redact(&tc.title),
-                        phase: ToolPhase::Started,
-                        detail: None,
-                    })
-                    .await;
+                let phase = tool_phase(Some(tc.status), ToolPhase::Started);
+                let event = tool_activity(
+                    params,
+                    tc.tool_call_id.0.to_string(),
+                    Some(&tc.title),
+                    phase,
+                    redactor,
+                );
+                let tail = voice_redactor
+                    .lock()
+                    .map(|mut vr| vr.finish())
+                    .unwrap_or_default();
+                crate::activity::end_prose(tx, tail).await;
+                // best-effort: publish the initial preview.
+                let _ = tx.send(event).await;
             }
             acp_schema::SessionUpdate::ToolCallUpdate(tcu) => {
                 let id = tcu.tool_call_id.0.to_string();
-                if matches!(
-                    tcu.fields.status,
-                    Some(
-                        acp_schema::ToolCallStatus::Completed | acp_schema::ToolCallStatus::Failed
-                    )
-                ) {
-                    let is_error = tcu.fields.status == Some(acp_schema::ToolCallStatus::Failed);
+                let phase = tool_phase(tcu.fields.status, ToolPhase::Updated);
+                if let ToolPhase::Finished { is_error } = phase {
                     let written = pending_writes
                         .lock()
                         .ok()
                         .and_then(|mut map| map.remove(&id));
-                    if let Some(paths) = written {
-                        if !is_error {
-                            for path in paths {
-                                policy.on_file_written(&path);
-                            }
+                    if let Some(paths) = written.filter(|_| !is_error) {
+                        for path in paths {
+                            policy.on_file_written(&path);
                         }
                     }
-                    // best-effort: emit tool completion.
-                    let _ = tx
-                        .send(SessionEvent::ToolActivity {
-                            call_id: id,
-                            tool: "tool_call".to_string(),
-                            phase: ToolPhase::Finished { is_error },
-                            detail: None,
-                        })
-                        .await;
                 }
+                let event = tool_activity(params, id, tcu.fields.title.as_deref(), phase, redactor);
+                // best-effort: enrich the same call when input and output arrive separately.
+                let _ = tx.send(event).await;
             }
             acp_schema::SessionUpdate::UsageUpdate(uu) => {
                 let update_json = params.get("update").unwrap_or(params);

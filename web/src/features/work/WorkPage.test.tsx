@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   createMemoryHistory,
@@ -21,6 +22,7 @@ import {
   type RunGrantResult,
   type RunView,
 } from "../../protocol/generated";
+import * as queries from "../../protocol/queries";
 import { WorkPage } from "./WorkPage";
 
 const STOPPED_RUN: RunView = {
@@ -87,6 +89,7 @@ function renderWork(
     socket_path: "/tmp/yunta.sock",
   };
   const grants: RunGrantParams[] = [];
+  vi.spyOn(queries, "useOptionalRealtimeConnectionState").mockReturnValue("connected");
   vi.spyOn(yuntaClient, "initialize").mockResolvedValue(init);
   vi.spyOn(yuntaClient, "call").mockImplementation(async (method, params) => {
     if (method === "daemon.status") return status as never;
@@ -141,6 +144,34 @@ const options = (select: HTMLElement) =>
     .getAllByRole("option")
     .map((option) => (option as HTMLOptionElement).value);
 
+describe("Work decisions", () => {
+  const restricted = {
+    id: "private",
+    node: "review",
+    open: true,
+    note_count: 0,
+    kind: "gate" as const,
+    can_resolve: false,
+  };
+  const renderPending = (decisions: RunView["decisions"]) =>
+    renderWork(() => {
+      throw new Error("Unexpected grant");
+    }, [{ ...STOPPED_RUN, status: "waiting", decisions }]);
+  it("links to a read-only review without asking the reader to act", async () => {
+    renderPending([restricted]);
+    expect(await screen.findByRole("link", { name: "View decision" })).toBeTruthy();
+    expect(screen.queryByText("Needs you")).toBeNull();
+    expect(screen.queryByText("Decide")).toBeNull();
+  });
+
+  it("links directly to the first decision the operator can resolve", async () => {
+    renderPending([restricted, { ...restricted, id: "allowed", can_resolve: true }]);
+    const link = await screen.findByRole("link", { name: /Review changes|Review decision/ });
+    expect(link.getAttribute("href")).toContain("/decisions/allowed");
+    expect(screen.getByText("Needs you")).toBeTruthy();
+  });
+});
+
 describe("the grant dialog on the work page", () => {
   it("offers every cap, a node of the run where a node's cap can rise, and sends the amount as text", async () => {
     const { grants } = renderWork((asked) => ({
@@ -179,7 +210,7 @@ describe("the grant dialog on the work page", () => {
     let dialog = await openGrant();
     fireEvent.change(within(dialog).getByLabelText("Cap"), { target: { value: "visits" } });
     fireEvent.change(within(dialog).getByLabelText("Amount to add"), { target: { value: "5" } });
-    fireEvent.click(within(dialog).getByRole("button", { name: "Grant cap" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Add 5 visits" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
 
     dialog = await openGrant();
@@ -189,7 +220,7 @@ describe("the grant dialog on the work page", () => {
     fireEvent.change(within(dialog).getByLabelText("Amount to add"), {
       target: { value: "20,000" },
     });
-    fireEvent.click(within(dialog).getByRole("button", { name: "Grant cap" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Add 20,000 weighted tokens" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
 
     expect(grants).toEqual([
@@ -214,7 +245,7 @@ describe("the grant dialog on the work page", () => {
     const dialog = await openGrant("merging");
     fireEvent.change(within(dialog).getByLabelText("Cap"), { target: { value: "visits" } });
     fireEvent.change(within(dialog).getByLabelText("Amount to add"), { target: { value: "5" } });
-    fireEvent.click(within(dialog).getByRole("button", { name: "Grant cap" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Add 5 visits" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
 
     const status = screen.getByRole("status");
@@ -236,7 +267,7 @@ describe("the grant dialog on the work page", () => {
     fireEvent.change(within(dialog).getByLabelText("Cap"), { target: { value: "wall_time" } });
     const amount = within(dialog).getByLabelText("Amount to add") as HTMLInputElement;
     fireEvent.change(amount, { target: { value: "lots" } });
-    fireEvent.click(within(dialog).getByRole("button", { name: "Grant cap" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Add lots" }));
 
     const refusal = await within(dialog).findByText(words);
     expect(amount.compareDocumentPosition(refusal) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();

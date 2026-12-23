@@ -320,6 +320,14 @@ fn main() -> ExitCode {
                         TurnAction::RequestCommand {
                             call_id, command, ..
                         } => {
+                            emit(
+                                &mut stdout,
+                                &json!({
+                                    "jsonrpc":"2.0","method":"session/update","params":{"sessionId":session_id,
+                                      "update":{"sessionUpdate":"tool_call","toolCallId":call_id,"title":"Run command",
+                                          "kind":"execute","rawInput":{"command":command}}}
+                                }),
+                            );
                             let pid = server_req_id;
                             server_req_id += 1;
                             emit(
@@ -354,6 +362,7 @@ fn main() -> ExitCode {
                                         "update": {
                                             "sessionUpdate": "tool_call_update",
                                             "toolCallId": call_id,
+                                            "rawOutput": if allowed {"ran"} else {"denied"},
                                             "status": if allowed { "completed" } else { "failed" }
                                         }
                                     }

@@ -1331,6 +1331,7 @@ impl OpenTaskSession {
             let mut cost_reported = false;
             let mut received_total = false;
             let mut turn_stop: Option<ProviderStopReason> = None;
+            let mut tools = super::tool_calls::LiveTools::default();
 
             loop {
                 let ev = if let Some(left) = buffered.as_mut() {
@@ -1386,44 +1387,35 @@ impl OpenTaskSession {
                             run_id: self.inv.run_id.clone(),
                             session_id: self.session_id.clone(),
                             seq: self.voice_seq,
+                            tool_call: None,
                             turn: Some(self.turn_ordinal),
                             kind: "voice".to_string(),
                             text: self.redactor.redact(&delta),
                         });
                     }
                     SessionEvent::ToolActivity {
+                        call_id,
                         tool,
                         phase,
-                        detail,
-                        ..
+                        details,
                     } => {
                         self.voice_seq = self.voice_seq.saturating_add(1);
-                        let phase_label = match phase {
-                            yunta_providers::port::ToolPhase::Started => {
-                                metrics.tool_calls = metrics.tool_calls.saturating_add(1);
-                                "started"
-                            }
-                            yunta_providers::port::ToolPhase::Finished { is_error: true } => {
-                                metrics.tool_errors = metrics.tool_errors.saturating_add(1);
-                                "error"
-                            }
-                            yunta_providers::port::ToolPhase::Finished { is_error: false } => {
-                                "finished"
-                            }
-                        };
-                        let clean_tool = self.redactor.redact(&tool);
-                        let clean_detail = detail
-                            .map(|d| format!(": {}", self.redactor.redact(&d)))
-                            .unwrap_or_default();
-                        let txt = format!("{clean_tool} ({phase_label}){clean_detail}");
-                        engine.emit_voice(VoiceMessage {
-                            run_id: self.inv.run_id.clone(),
-                            session_id: self.session_id.clone(),
-                            seq: self.voice_seq,
-                            turn: Some(self.turn_ordinal),
-                            kind: "tool".to_string(),
-                            text: txt,
-                        });
+                        let update = tools.observe(
+                            self.voice_seq,
+                            call_id,
+                            &tool,
+                            phase,
+                            *details,
+                            &self.redactor,
+                            &mut metrics,
+                            tokio::time::Instant::now(),
+                        );
+                        engine.emit_voice(update.frame(
+                            &self.inv.run_id,
+                            &self.session_id,
+                            self.turn_ordinal,
+                            self.voice_seq,
+                        ));
                     }
                     SessionEvent::Usage(u) => {
                         cost_reported |= u.cost_usd.is_some_and(|cost| cost > 0.0);
@@ -1534,6 +1526,16 @@ impl OpenTaskSession {
                 }
             }
 
+            for update in tools.unfinished() {
+                self.voice_seq = self.voice_seq.saturating_add(1);
+                engine.emit_voice(update.frame(
+                    &self.inv.run_id,
+                    &self.session_id,
+                    self.turn_ordinal,
+                    self.voice_seq,
+                ));
+            }
+
             // A provider can report a refusal as a turn error before the session
             // ends. Resolve its cause before persisting the reservation outcome.
             if terminal_fail.is_none() {
@@ -1553,6 +1555,22 @@ impl OpenTaskSession {
                         stderr_tail: "provider session ended before completing turn".to_string(),
                     });
                 }
+            }
+
+            match (&terminal_fail, &turn_stop) {
+                (Some(SessionFailureCause::QuotaExhausted { .. }), _) => {
+                    engine.quota_notices.exhausted(
+                        engine.project_root(),
+                        &self.provider_id,
+                        engine.now(),
+                    );
+                }
+                (None, Some(ProviderStopReason::EndTurn)) => {
+                    engine
+                        .quota_notices
+                        .succeeded(engine.project_root(), &self.provider_id);
+                }
+                _ => {}
             }
 
             let refused = matches!(

@@ -10,7 +10,7 @@ use surco_cli::{LiveRegion, TerminalEnv};
 use surco_core::{Block, Document, RichText};
 use surco_tokens::Tone;
 use yunta_domain::document::{split_lines, Part, Passage, QuestionType};
-use yunta_domain::event::{RunStatus, StopReason};
+use yunta_domain::event::{DecisionKind, RunStatus, StopReason};
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::Method;
 use yunta_protocol::views::{DecisionSummaryView, DecisionView, Page, PreflightReport, RunView};
@@ -41,6 +41,281 @@ const DEFAULT_LIVE_REGION_WIDTH: u16 = 80;
 enum FollowResult {
     Settled(Value),
     Interrupted,
+}
+
+/// Run mutations that also report what the engine applied wrap the run in a result.
+pub(super) fn run_from_result(method: Method, val: &Value) -> Option<RunView> {
+    use yunta_protocol::methods::{DecisionResolveResult, RunGrantResult};
+
+    match method {
+        Method::RunGrant => serde_json::from_value::<RunGrantResult>(val.clone())
+            .ok()
+            .map(|result| result.run),
+        Method::DecisionResolve => serde_json::from_value::<DecisionResolveResult>(val.clone())
+            .ok()
+            .map(|result| result.run),
+        _ => serde_json::from_value(val.clone()).ok(),
+    }
+}
+
+/// On a terminal, put the evidence and the next action together. The full
+/// protocol rendering remains available in redirected output and JSON.
+pub(super) fn terminal_summary(
+    ctx: &CommandCtx<'_>,
+    method: Method,
+    value: &Value,
+) -> Option<String> {
+    use yunta_render::views::{
+        node_status_tone, run_outcome_label, run_scope_label, run_status_tone, run_target_label,
+        stop_reason_label,
+    };
+    use yunta_tui::geometry::sanitize_terminal_text as clean;
+
+    let paint = ctx.stream.stream_paints(ctx.flags.color).0;
+    let mut theme =
+        yunta_tui::TuiTheme::from_lookup(|key| ctx.stream.env_var(key), ctx.flags.color);
+    if let Some(glyphs) = ctx.flags.glyphs {
+        theme.glyphs = glyphs;
+    }
+    let sep = theme.sep();
+    let mut out = String::new();
+    let mut line = |tone, text: String| {
+        out.push_str(&paint.word(tone, &clean(&text)));
+        out.push('\n');
+    };
+    if method == Method::RunVerify {
+        let report: yunta_protocol::views::VerifyReport =
+            serde_json::from_value(value.clone()).ok()?;
+        if !report.ok || !report.reasons.is_empty() {
+            return None;
+        }
+        let receipt = report.receipt?;
+        let digest = report.receipt_digest?;
+        line(
+            Tone::Success,
+            format!(
+                "{}  Receipt verified {sep} through event {}",
+                theme.node_glyph("done"),
+                receipt.through
+            ),
+        );
+        if let Some(target) = &receipt.target {
+            line(Tone::Default, run_target_label(target));
+        }
+        line(Tone::Muted, format!("Run     {}", report.run_id));
+        line(Tone::Muted, format!("Digest  {digest}"));
+        return Some(out);
+    }
+    if !matches!(
+        method,
+        Method::RunStart
+            | Method::RunGet
+            | Method::RunResume
+            | Method::RunStop
+            | Method::DecisionResolve
+    ) {
+        return None;
+    }
+    let run = run_from_result(method, value)?;
+    let id = &run.id;
+    line(
+        run_status_tone(run.status),
+        format!(
+            "{}  {id}  {} {sep} rev {}",
+            run.workflow,
+            run.status.as_str(),
+            run.revision
+        ),
+    );
+    if method == Method::DecisionResolve {
+        let resolution = serde_json::from_value(value.clone()).ok()?;
+        for applied in yunta_render::plan::applied_lines(&resolution) {
+            line(Tone::Success, applied);
+        }
+    }
+    if let Some(target) = &run.target {
+        line(Tone::Muted, format!("Target  {}", run_target_label(target)));
+        line(Tone::Muted, format!("Writes  {}", run_scope_label(target)));
+        if target.workspace.is_some()
+            || !target.writable_paths.is_empty()
+            || !target.rejected_paths.is_empty()
+            || target.dynamic_scope
+        {
+            if let Some(protected) = yunta_render::views::run_protected_label(target) {
+                line(Tone::Muted, format!("Protected  {protected}"));
+            }
+            if !target.rejected_paths.is_empty() {
+                line(
+                    Tone::Warning,
+                    format!("Rejected  {}", target.rejected_paths.join(", ")),
+                );
+            }
+        }
+    } else if let Some(project) = &run.project {
+        line(Tone::Muted, format!("Project  {project}"));
+    }
+    if let Some(original) = run.corrects.as_ref() {
+        line(Tone::Muted, format!("Corrects  {original}"));
+    }
+    if let Some(req) = &run.request {
+        line(Tone::Default, req.clone());
+    }
+    for node in run.route.nodes.iter().filter(|n| {
+        n.in_walk && (n.visits > 0 || matches!(n.status.as_str(), "waiting" | "running" | "failed"))
+    }) {
+        let visit = if node.visits > 1 {
+            format!(" {sep} visit {}", node.visits)
+        } else {
+            String::new()
+        };
+        let waiting =
+            node.status != "failed" && run.decisions.iter().any(|d| d.open && d.node == node.path);
+        let state = if waiting {
+            "waiting"
+        } else {
+            node.status.as_str()
+        };
+        let glyph = if waiting {
+            "?"
+        } else {
+            theme.node_glyph(state)
+        };
+        line(
+            node_status_tone(state),
+            format!("  {glyph}  {:<14}  {state}{visit}", node.path.as_str()),
+        );
+    }
+    if let Some(reason) = &run.stop_reason {
+        line(
+            Tone::Warning,
+            format!(
+                "Stopped by {} {sep} base {}",
+                stop_reason_label(reason),
+                run.base_sha
+            ),
+        );
+    }
+    if let Some(summary) = yunta_render::views::failure_summary(&run, None) {
+        line(Tone::Danger, format!("Last failure  {summary}"));
+    }
+    if let Some(outcome) = run.outcome {
+        line(
+            Tone::Default,
+            format!("Outcome  {}", run_outcome_label(outcome)),
+        );
+    }
+    if let Some(pr) = &run.pull_request {
+        line(
+            Tone::Default,
+            format!("PR #{}  {}  {}", pr.number, pr.state, pr.url),
+        );
+    }
+    if run.usage.weighted_tokens > 0 {
+        line(
+            Tone::Muted,
+            format!("{} weighted tokens", run.usage.weighted_tokens),
+        );
+    }
+    let open: Vec<_> = run.decisions.iter().filter(|d| d.open).collect();
+    let can = |method| {
+        ctx.transport
+            .connected_role()
+            .is_none_or(|r| r.can_invoke(method))
+    };
+    if !open.is_empty() {
+        if open.iter().all(|d| d.can_resolve == Some(false)) || !can(Method::DecisionResolve) {
+            line(
+                Tone::Warning,
+                "Read only. Ask an authorized approver to review.".into(),
+            );
+        } else if open.iter().any(|d| d.kind == DecisionKind::Failure) {
+            line(
+                Tone::Warning,
+                "Review the failed attempt before retrying on the same commit.".into(),
+            );
+        } else {
+            line(
+                Tone::Warning,
+                "Waiting for a decision. Inspect the options before choosing.".into(),
+            );
+        }
+        for d in &open {
+            let suffix = if open.len() > 1 {
+                format!(" --decision {}", d.id)
+            } else {
+                String::new()
+            };
+            line(Tone::Accent, format!("  yunta decide {id}{suffix}"));
+        }
+    } else if run.status == RunStatus::Stopped {
+        line(Tone::Accent, format!("  yunta events {id}"));
+        if can(Method::RunResume) {
+            line(
+                Tone::Default,
+                format!("Resume on the same base with yunta resume {id}"),
+            );
+        }
+        if can(Method::RunStart) {
+            line(
+                Tone::Default,
+                format!("For a committed fix, use --corrects {id} on a new run."),
+            );
+        }
+    } else if run.receipt.is_some() && can(Method::RunVerify) {
+        line(Tone::Accent, format!("  yunta verify {id}"));
+    } else if run.status == RunStatus::Running {
+        line(Tone::Accent, format!("  yunta status {id} --follow"));
+    }
+    Some(out)
+}
+
+pub(super) fn append_next_command(
+    ctx: &CommandCtx<'_>,
+    method: Method,
+    val: &Value,
+    out: &mut String,
+) {
+    let can = |m| {
+        ctx.transport
+            .connected_role()
+            .is_none_or(|role| role.can_invoke(m))
+    };
+    match method {
+        Method::RunStart
+        | Method::RunGet
+        | Method::RunResume
+        | Method::RunStop
+        | Method::DecisionResolve => {
+            let Some(run) = run_from_result(method, val) else {
+                return;
+            };
+            let id = run.id;
+            let open = run.decisions.iter().filter(|d| d.open).collect::<Vec<_>>();
+            if !open.is_empty() {
+                out.push_str("Inspect the waiting decision.\n");
+                for decision in &open {
+                    out.push_str(&format!("  yunta decide {id}"));
+                    if open.len() > 1 {
+                        out.push_str(&format!(" --decision {}", decision.id));
+                    }
+                    out.push('\n');
+                }
+            } else if run.receipt.is_some() && can(Method::RunVerify) {
+                out.push_str(&format!("Verify the run receipt with yunta verify {id}\n"));
+            } else if run.status == RunStatus::Running {
+                out.push_str(&format!(
+                    "Follow progress with yunta status {id} --follow\n"
+                ));
+            } else if run.status == RunStatus::Stopped {
+                out.push_str(&format!("Inspect the stop with yunta events {id}\n"));
+            }
+        }
+        Method::ProjectInit if val.get("dry_run").and_then(Value::as_bool) == Some(true) => {
+            out.push_str("Apply this setup with yunta init\n")
+        }
+        Method::ProjectInit => out.push_str("Choose a workflow with yunta list\n"),
+        _ => {}
+    }
 }
 
 pub(super) async fn handle_run(ctx: &CommandCtx<'_>, args: RunArgs) -> CliOutput {
@@ -75,9 +350,30 @@ pub(super) async fn handle_run(ctx: &CommandCtx<'_>, args: RunArgs) -> CliOutput
         .collect();
     let ask_always = matches!(args.ask, Some(AskArg::Always));
 
-    let req = json!({
-        "workspace": args.workspace,
-        "project":args.project,
+    let mut project = args.project;
+    let mut workspace = args.workspace;
+    if let Some(original) = args.corrects.as_ref().filter(|_| workspace.is_none()) {
+        let value = match ctx
+            .invoke(Method::RunGet, json!({"run_id": original}))
+            .await
+        {
+            Ok(value) => value,
+            Err(err) => return ctx.render_error(&err),
+        };
+        let Some(source) =
+            run_from_result(Method::RunGet, &value).filter(|run| &run.id == original)
+        else {
+            return ctx.render_error(&ProtocolError::internal(
+                "Cannot identify the stopped run. Inspect it with yunta status before correcting it.",
+            ));
+        };
+        project = project.or(source.project);
+        workspace = source.target.and_then(|target| target.workspace);
+    }
+
+    let mut req = json!({
+        "workspace": workspace,
+        "project": project,
         "workflow": args.workflow,
         "request": args.request,
         "inputs": inputs,
@@ -89,19 +385,48 @@ pub(super) async fn handle_run(ctx: &CommandCtx<'_>, args: RunArgs) -> CliOutput
         "idempotency_key": args.idempotency_key,
     });
 
+    if args.preflight {
+        let result = match ctx.invoke(Method::RunPreflight, req).await {
+            Ok(value) => value,
+            Err(err) => return ctx.render_error(&err),
+        };
+        let mut out = ctx.format_output(Method::RunPreflight, &result, None);
+        if !ctx.flags.json && !ctx.flags.tsv {
+            if result
+                .pointer("/execution/steps")
+                .and_then(Value::as_array)
+                .is_some_and(|steps| !steps.is_empty())
+            {
+                out.stdout.push_str("For this run only, repeat --runner PATH=RUNNER per editable step or use --runner default=RUNNER for inherited steps. Recheck with --preflight. Configure runners with yunta config set.\n");
+            }
+            if out.exit_code == 0 {
+                out.stdout.push_str("No run started. Review the target and warnings, then repeat without --preflight to launch.\n");
+            }
+        }
+        return out;
+    }
     if !ctx.flags.json && !ctx.flags.tsv {
         match ctx.invoke(Method::RunPreflight, req.clone()).await {
             Err(err) if yunta_client::reached_no_daemon(&err) => return ctx.render_error(&err),
             Err(_) => {}
             Ok(val) => {
-                if let Some(preflight) = serde_json::from_value::<PreflightReport>(val)
-                    .ok()
-                    .filter(|preflight| preflight.ok() && !preflight.warnings.is_empty())
+                if let Some(preflight) =
+                    serde_json::from_value::<PreflightReport>(val)
+                        .ok()
+                        .filter(|p| {
+                            p.ok()
+                                && (!p.warnings.is_empty()
+                                    || (ctx.human_terminal()
+                                        && (!p.execution.steps.is_empty()
+                                            || p.execution.truncated)))
+                        })
                 {
-                    let report = ctx.draw(
-                        &yunta_render::views::render_preflight_warnings(&preflight),
-                        true,
-                    );
+                    let doc = if ctx.human_terminal() {
+                        yunta_render::views::render_launch_plan(&preflight)
+                    } else {
+                        yunta_render::views::render_preflight_warnings(&preflight)
+                    };
+                    let report = ctx.draw(&doc, true);
                     // best-effort: a closed diagnostics stream does not prevent startup.
                     let _ = io::stderr().write_all(report.as_bytes());
                 }
@@ -112,11 +437,13 @@ pub(super) async fn handle_run(ctx: &CommandCtx<'_>, args: RunArgs) -> CliOutput
     // The start answers as soon as the run exists, so the command follows the run while its
     // nodes run: a start held for the whole first leg shows nothing until then, and over HTTP
     // outlives the client's request timeout.
-    let mut start = req;
-    if let Some(params) = start.as_object_mut() {
+    if let Some(params) = req.as_object_mut() {
+        if let Some(original) = args.corrects {
+            params.insert("corrects".into(), json!(original));
+        }
         params.insert("return_after_commit".into(), Value::Bool(true));
     }
-    let start_val = match ctx.invoke(Method::RunStart, start).await {
+    let start_val = match ctx.invoke(Method::RunStart, req).await {
         Ok(v) => v,
         Err(err) => return start_refused(ctx, &err),
     };
@@ -543,6 +870,20 @@ pub(super) async fn handle_resume(
 }
 
 pub(super) async fn handle_decide(ctx: &CommandCtx<'_>, args: DecideArgs) -> CliOutput {
+    if let Some((id, option)) = args.run.split_at_checked(26) {
+        if !option.is_empty()
+            && yunta_domain::id::RunId::parse(id).is_ok()
+            && yunta_domain::id::OptionId::parse(option).is_ok()
+        {
+            return ctx.render_usage_error(
+                "joined_decision_option",
+                &format!(
+                    "Separate the run ID and option with a space. Try yunta decide {id} {option}\n"
+                ),
+                2,
+            );
+        }
+    }
     // 1. Validate EVERY `--note` address/body and `--answers` file atomically BEFORE any mutation.
     let (note_pairs, _) = args.notes.as_chunks::<2>();
     let mut parsed_notes: Vec<(Part, Option<Passage>, String)> =
@@ -782,9 +1123,9 @@ pub(super) async fn handle_decide(ctx: &CommandCtx<'_>, args: DecideArgs) -> Cli
             )
             .await;
         if interactive && output.exit_code == 0 {
-            output.stdout.insert_str(0, &format!(
-                "Decision {target_decision} recorded. Follow with yunta status {canonical_run} --follow.\n"
-            ));
+            output
+                .stdout
+                .insert_str(0, &format!("Decision {target_decision} recorded.\n"));
         }
         output
     } else if let Some(val) = last_decision_val {
@@ -807,17 +1148,163 @@ pub(super) async fn handle_decide(ctx: &CommandCtx<'_>, args: DecideArgs) -> Cli
                 return CliOutput::ok(out);
             }
         }
-        ctx.format_output(Method::DecisionNote, &val, None)
+        describe_decision(ctx, Method::DecisionNote, val).await
     } else {
-        ctx.exec(
-            Method::DecisionGet,
-            json!({
-                "run_id": args.run,
-                "decision_id": target_decision,
-            }),
-        )
-        .await
+        match ctx
+            .invoke(
+                Method::DecisionGet,
+                json!({
+                    "run_id": args.run,
+                    "decision_id": target_decision,
+                }),
+            )
+            .await
+        {
+            Ok(val) => describe_decision(ctx, Method::DecisionGet, val).await,
+            Err(error) => ctx.render_error(&error),
+        }
     }
+}
+
+async fn describe_decision(ctx: &CommandCtx<'_>, method: Method, value: Value) -> CliOutput {
+    let mut out = ctx.format_output(method, &value, None);
+    if ctx.flags.json || ctx.flags.tsv || out.exit_code != 0 {
+        return out;
+    }
+    let Ok(decision) = serde_json::from_value::<DecisionView>(value) else {
+        return out;
+    };
+    let id = &decision.run;
+    let snapshot = ctx
+        .invoke(Method::RunGet, json!({"run_id": id}))
+        .await
+        .ok()
+        .and_then(|v| serde_json::from_value::<RunView>(v).ok());
+    if ctx.human_terminal()
+        && method == Method::DecisionGet
+        && decision.open
+        && decision.plan.is_none()
+        && decision.questions.is_none()
+        && decision.document_deliverers.is_empty()
+        && decision.notes.is_empty()
+        && decision.findings.is_empty()
+        && decision.operation_inputs.is_empty()
+        && decision.proof_files.is_empty()
+        && decision.diff_files.is_empty()
+        && decision.base_criteria.is_empty()
+        && decision.config_drift.is_none()
+        && decision.previous_round.is_none()
+        && decision.recommendation.is_none()
+        && decision.launch_issues.is_empty()
+    {
+        use yunta_render::plan::{format_menu_entry, ChosenBy};
+        let visit = snapshot
+            .as_ref()
+            .and_then(|r| r.route.nodes.iter().find(|n| n.path == decision.node))
+            .map_or_else(String::new, |n| format!("  visit {}", n.visits));
+        let paint = ctx.stream.stream_paints(ctx.flags.color).0;
+        let heading = format!("{}{visit}  {}", decision.node, decision.id);
+        out.stdout = format!(
+            "{}\n{}\n",
+            paint.word(Tone::Strong, &heading),
+            yunta_tui::geometry::sanitize_terminal_text(&decision.question)
+        );
+        for (i, entry) in decision.menu.iter().enumerate() {
+            let label = format_menu_entry(i + 1, entry, &decision, ChosenBy::Id);
+            out.stdout.push_str(&format!(
+                "  {}\n",
+                paint.word(
+                    if entry.offered {
+                        Tone::Default
+                    } else {
+                        Tone::Muted
+                    },
+                    &yunta_tui::geometry::sanitize_terminal_text(&label)
+                )
+            ));
+        }
+    }
+    if let Some(target) = snapshot.as_ref().and_then(|run| {
+        run.target
+            .as_ref()
+            .map(yunta_render::views::run_target_label)
+            .or_else(|| run.project.clone())
+    }) {
+        out.stdout
+            .insert_str(0, &format!("Target {}\n", target.escape_debug()));
+    }
+    let summary = snapshot
+        .as_ref()
+        .and_then(|run| run.decisions.iter().find(|d| d.id == decision.id));
+    let offered = |option: &str| {
+        decision
+            .menu
+            .iter()
+            .any(|item| item.offered && item.option.as_str() == option)
+    };
+    let may_answer = decision.open
+        && summary.is_some_and(|d| d.open && d.can_resolve != Some(false))
+        && ctx
+            .transport
+            .connected_role()
+            .is_none_or(|role| role.can_invoke(Method::DecisionResolve));
+    if decision.kind == DecisionKind::Failure {
+        if let Some(attempt) = snapshot
+            .as_ref()
+            .and_then(|run| run.failures.iter().rev().find(|f| f.node == decision.node))
+        {
+            let exit = attempt
+                .exit_code
+                .map_or_else(String::new, |code| format!(", exit {code}"));
+            out.stdout.push_str(&format!(
+                "Attempt {} failed in {} ({}{exit}).\n",
+                attempt.visit,
+                attempt.node,
+                attempt.kind.as_str()
+            ));
+        } else {
+            out.stdout
+                .push_str("Details unavailable. Inspect the step before choosing.\n");
+        }
+        if may_answer && offered("retry") {
+            out.stdout.push_str("Retry repeats the step on the same commit. To use a fix, commit it and start a new run.\n");
+        }
+        if may_answer && offered("stop") {
+            out.stdout
+                .push_str("Stop ends this attempt and keeps its history.\n");
+            if ctx
+                .transport
+                .connected_role()
+                .is_none_or(|role| role.can_invoke(Method::RunStart))
+            {
+                if let Some(run) = snapshot.as_ref().filter(|r| {
+                    !r.workflow.starts_with('-')
+                        && !r.workflow.is_empty()
+                        && r.workflow
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"-_./".contains(&b))
+                }) {
+                    out.stdout.push_str(&format!("After stopping and committing the fix, check the destination and new base with\n  yunta run {} --corrects {id} --preflight\n",run.workflow));
+                }
+            }
+        }
+    }
+    if may_answer {
+        for entry in decision.menu.iter().filter(|entry| entry.offered) {
+            out.stdout.push_str(&format!(
+                "  yunta decide {id} {} --decision {}\n",
+                entry.option, decision.id
+            ));
+        }
+    } else {
+        if decision.open && summary.is_some_and(|d| d.open) {
+            out.stdout
+                .push_str("Read only. Ask an authorized approver to review this decision.\n");
+        }
+        out.stdout
+            .push_str(&format!("Inspect the run with yunta status {id}\n"));
+    }
+    out
 }
 
 fn validate_decide_batch_against_view(
@@ -1154,7 +1641,7 @@ pub(super) async fn handle_open(ctx: &CommandCtx<'_>, run: Option<&str>) -> CliO
                         segs.push("runs").push(id);
                     }
                     None => {
-                        segs.push("today");
+                        segs.push("inbox");
                     }
                 }
             }
@@ -1163,14 +1650,12 @@ pub(super) async fn handle_open(ctx: &CommandCtx<'_>, run: Option<&str>) -> CliO
             let base = candidate.trim_end_matches('/');
             match run {
                 Some(id) => format!("{base}/runs/{id}"),
-                None => format!("{base}/today"),
+                None => format!("{base}/inbox"),
             }
         };
         let proto = ProtocolError::refused(
             "remote_web_uses_oidc",
-            format!(
-                "remote servers use browser OIDC login instead of local one-time web tokens; open {target} directly"
-            ),
+            format!("Open {target} in your browser and sign in with OIDC."),
         );
         return ctx.render_error(&proto);
     }

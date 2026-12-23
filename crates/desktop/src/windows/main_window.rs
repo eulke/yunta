@@ -1,28 +1,18 @@
-//! Focus-first 5-dock native GPUI main workstation window.
-//!
-//! Layout silhouette:
-//! - Unified `38px` custom transparent titlebar holding session tabs, quiet
-//!   pending-decision pill, multi-daemon switcher popover, and tear-off toggle.
-//! - Left dock (`256px`, `Cmd+B`): repo/session tree with right-click context
-//!   menu, worktree Files tree, and native `ExternalPaths` folder drag-and-drop.
-//! - Center pane group (`surface_base`): `32px` tab strip, `24px` breadcrumb
-//!   with local `$EDITOR` handoff, active buffer + optional `Cmd+\` right split,
-//!   and bottom embedded PTY dock (`Ctrl+\``).
-//! - Right dock (`384px`, `Alt+Cmd+B`): virtualized Agent voice stream and
-//!   persistent Steer Composer.
-//! - Status bar (`24px`): daemon connection health, latency, branch, pending
-//!   count, cursor location, zoom %, and theme mode toggle.
-//!
-//! Auto-adapts cleanly at narrow widths (`< 1024px`, such as `728px` Focus Frame)
-//! by keeping the center pane legible while docks remain one chord away.
+//! The main window keeps navigation and open runs in the left rail. Sessions
+//! and files share an explorer, with the project picker and native folder drop.
+//! Narrow windows use dismissible drawers so the editor keeps its full width.
+//! Main and split panes keep independent review, file and workflow views.
+
+mod navigation;
+use crate::views::components::{run_identity, Icon};
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use gpui::{
     div, prelude::*, px, uniform_list, Context, Entity, ExternalPaths, FocusHandle, Focusable,
-    MouseButton, MouseMoveEvent, MouseUpEvent, Render, SharedString, UniformListScrollHandle,
-    Window, WindowControlArea,
+    KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent, Render, SharedString,
+    UniformListScrollHandle, Window,
 };
 use surco_tokens::{RadiusStep, Space, TypeRole};
 use yunta_domain::event::RunStatus;
@@ -32,9 +22,9 @@ use yunta_protocol::views::RunView;
 use crate::actions::{
     ArmAdjust, ArmApprove, CloseTab, CycleTheme, DismissOverlay, FocusAgent, FocusComposer,
     FocusFiles, FocusSessions, InterruptSession, MaximizeTerminal, NewSession, NextTab,
-    OpenInEditor, OpenPalette, OpenSettings, PrevTab, QuitApp, RefreshDaemon, SplitRight,
-    ToggleDiffMode, ToggleLeftDock, ToggleProofFold, ToggleRightDock, ToggleTearOff,
-    ToggleTerminal, ZoomIn, ZoomOut, ZoomReset, PRIMARY_MOD_LABEL,
+    OpenInEditor, OpenInbox, OpenPalette, OpenSettings, PrevTab, QuitApp, RefreshDaemon,
+    ReturnToWork, SplitRight, ToggleDiffMode, ToggleLeftDock, ToggleProofFold, ToggleRightDock,
+    ToggleTearOff, ToggleTerminal, VerifyReceipt, ZoomIn, ZoomOut, ZoomReset, PRIMARY_MOD_LABEL,
 };
 use crate::connection::DaemonConnection;
 use crate::geometry::{
@@ -52,16 +42,12 @@ use crate::views::session_view::AgentDockView;
 use crate::views::text_input::{TextInput, TextInputEvent};
 use crate::windows::tearoff::{execute_canonical_tear_off, render_tab_body, TabViewHosts};
 use crate::workspace::{
-    run_status_glyph, DesktopStore, FactorySection, FocusedPane, ProjectEntry, TabKind,
-    WindowOrigin, WorktreeFileStatus, CONFIRMATION_ARM_LOCK_MS,
+    DesktopStore, FactorySection, FocusedPane, ProjectEntry, TabKind, WindowOrigin,
+    WorktreeFileStatus, CONFIRMATION_ARM_LOCK_MS,
 };
 
-/// Unified custom titlebar height in logical pixels (`38px`).
-const TITLEBAR_HEIGHT_PX: f32 = 38.0;
-
-/// Left inset reserved on macOS for native window traffic lights (`76px`).
-#[cfg(target_os = "macos")]
-const MACOS_TRAFFIC_LIGHT_INSET_PX: f32 = 76.0;
+/// The title bar fits a 28px search control between two 8px margins.
+const TITLEBAR_HEIGHT_PX: f32 = 44.0;
 
 /// Center pane tab strip height in logical pixels (`32px`).
 const PANE_TAB_STRIP_PX: f32 = 32.0;
@@ -69,8 +55,8 @@ const PANE_TAB_STRIP_PX: f32 = 32.0;
 /// Breadcrumb row height in logical pixels (`24px`).
 const BREADCRUMB_HEIGHT_PX: f32 = 24.0;
 
-/// Status bar height in logical pixels (`24px`).
-const STATUS_BAR_HEIGHT_PX: f32 = 24.0;
+/// Leave room around the 18px line for connection and refresh controls.
+const STATUS_BAR_HEIGHT_PX: f32 = 26.0;
 
 /// Maximum number of frame durations retained in the ring buffer (`1,000`).
 const FRAME_RING_CAP: usize = 1000;
@@ -177,6 +163,10 @@ pub struct MainWindow {
     split_workflow_canvas: Entity<WorkflowCanvasView>,
     split_factory_view: Entity<FactoryWorkspaceView>,
     files_scroll: UniformListScrollHandle,
+    tab_scroll: gpui::ScrollHandle,
+    revealed_tab: Option<(String, usize, gpui::Pixels)>,
+    interrupted_focus: Option<FocusHandle>,
+    reviews: std::collections::BTreeMap<String, Entity<PlanReviewView>>,
     focus: FocusHandle,
     sessions_focus: FocusHandle,
     files_focus: FocusHandle,
@@ -185,6 +175,8 @@ pub struct MainWindow {
     project_path_input: Entity<TextInput>,
     frame_times: Vec<Duration>,
     was_compact: bool,
+    explorer: bool,
+    focus_mode: bool,
     active_drag: Option<DockResizeDrag>,
     tab_overflow_open: bool,
     armed_delete_run: Option<(yunta_domain::id::RunId, String, Instant)>,
@@ -433,6 +425,10 @@ impl MainWindow {
             split_workflow_canvas,
             split_factory_view,
             files_scroll: UniformListScrollHandle::new(),
+            tab_scroll: gpui::ScrollHandle::new(),
+            revealed_tab: None,
+            interrupted_focus: None,
+            reviews: Default::default(),
             focus: cx.focus_handle(),
             sessions_focus: cx.focus_handle(),
             files_focus: cx.focus_handle(),
@@ -441,6 +437,8 @@ impl MainWindow {
             project_path_input,
             frame_times: Vec::with_capacity(64),
             was_compact: initial_compact,
+            explorer: false,
+            focus_mode: false,
             active_drag: None,
             tab_overflow_open: false,
             armed_delete_run: None,
@@ -486,7 +484,7 @@ impl MainWindow {
         let target_still_deletable = {
             let s = self.store.read(cx);
             s.active_daemon.id == *armed_daemon
-                && !s.is_read_only()
+                && s.can_delete_run(expected)
                 && s.runs.iter().any(|r| {
                     &r.id == expected
                         && matches!(
@@ -568,6 +566,132 @@ impl MainWindow {
             .update(cx, |p, cx| p.open_and_focus(window, cx));
     }
 
+    pub fn show_inbox(
+        &mut self,
+        target: Option<crate::inbox::InboxTarget>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.store.read(cx).inbox.return_to.is_none() {
+            self.interrupted_focus = window.focused(cx);
+        }
+        self.store.update(cx, |s, cx| {
+            s.open_inbox();
+            if self.was_compact {
+                s.left_dock_open = false;
+                s.right_dock_open = false;
+            }
+            s.needs_project_picker = false;
+            s.bottom_dock_maximized = false;
+            s.close_palette();
+            if let Some(target) = target {
+                s.open_case(&target);
+            }
+            cx.notify();
+        });
+        window.focus(&self.focus, cx);
+        self.connection
+            .update(cx, |c, cx| c.sync_active_session_data(cx));
+    }
+
+    fn return_to_work(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.store.update(cx, |s, cx| {
+            let restored = s.return_from_inbox();
+            cx.notify();
+            restored
+        }) {
+            let focus = self
+                .interrupted_focus
+                .take()
+                .unwrap_or_else(|| self.focus.clone());
+            window.focus(&focus, cx);
+            self.connection
+                .update(cx, |c, cx| c.sync_active_session_data(cx));
+        }
+    }
+
+    fn handle_workspace_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let s = self.store.read(cx);
+        let key = &event.keystroke;
+        if self.focus.is_focused(window)
+            && !s.palette_open
+            && s.armed_confirmation.is_none()
+            && matches!(
+                s.active_session()
+                    .and_then(|session| session.active_tab())
+                    .map(|tab| &tab.kind),
+                Some(TabKind::Workflow { .. })
+            )
+        {
+            self.workflow_canvas
+                .update(cx, |view, cx| view.handle_key_down(event, window, cx));
+            return;
+        }
+        if self.focus.is_focused(window)
+            && !s.palette_open
+            && s.armed_confirmation.is_none()
+            && matches!(
+                s.active_session()
+                    .and_then(|session| session.active_tab())
+                    .map(|tab| &tab.kind),
+                Some(TabKind::PlanReview { .. })
+            )
+        {
+            self.plan_review
+                .update(cx, |view, cx| view.handle_key_down(event, window, cx));
+            return;
+        }
+        if !self.focus.is_focused(window)
+            || key.modifiers.modified()
+            || s.palette_open
+            || s.armed_confirmation.is_some()
+            || s.armed_migration_confirmation.is_some()
+            || !matches!(
+                s.active_session()
+                    .and_then(|session| session.active_tab())
+                    .map(|tab| &tab.kind),
+                Some(TabKind::FactoryView {
+                    section: FactorySection::Inbox
+                })
+            )
+        {
+            return;
+        }
+        let cases = s.inbox_targets();
+        let ix = s
+            .inbox
+            .selection
+            .as_ref()
+            .and_then(|selected| cases.iter().position(|target| target == selected))
+            .unwrap_or(0);
+        let next = match key.key.as_str() {
+            "up" | "k" => ix.saturating_sub(1),
+            "down" | "j" => (ix + 1).min(cases.len().saturating_sub(1)),
+            "enter" if !event.is_held => {
+                if let Some(target) = cases.get(ix) {
+                    self.show_inbox(Some(target.clone()), window, cx);
+                }
+                cx.stop_propagation();
+                return;
+            }
+            _ => return,
+        };
+        self.store.update(cx, |s, cx| {
+            s.inbox.selection = cases.get(next).cloned();
+            cx.notify();
+        });
+        if let Some(target) = cases.get(next) {
+            self.factory_view
+                .update(cx, |view, cx| view.inbox_scroll.reveal(target, window, cx));
+        }
+        cx.stop_propagation();
+    }
+
     fn toggle_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let is_open = self.store.read(cx).is_palette_open_in(WindowOrigin::Main);
         if is_open {
@@ -582,8 +706,9 @@ impl MainWindow {
     }
 
     fn toggle_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let was_hidden = std::mem::take(&mut self.focus_mode);
         let now_open = self.store.update(cx, |s, cx| {
-            s.bottom_dock_open = !s.bottom_dock_open;
+            s.bottom_dock_open = was_hidden || !s.bottom_dock_open;
             if !s.bottom_dock_open {
                 s.bottom_dock_maximized = false;
             }
@@ -666,259 +791,41 @@ impl MainWindow {
         }
     }
 
-    fn render_titlebar(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let s = self.store.read(cx);
-        let theme = s.theme;
-        let pending_count = s.pending_decision_count();
-        let active_daemon = s.active_daemon.clone();
-        let active_session_id = s.active_session_id.clone();
-        let session_tabs = s.session_tabs.clone();
-        let runs = s.runs.clone();
-
-        let mut tabs_row = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .h_full()
-            .gap(theme.space(surco_tokens::Space::Xxs))
-            .overflow_hidden();
-
-        for sid in &session_tabs {
-            let is_active = sid == &active_session_id;
-            let run_opt = runs.iter().find(|r| r.id.as_str() == sid.as_str());
-            let glyph = run_opt.map_or("●", |r| run_status_glyph(r.status));
-            let glyph_col = match run_opt.map(|r| r.status) {
-                Some(RunStatus::Waiting) => theme.tone_warning_fg(),
-                Some(RunStatus::Running) => theme.tone_info_fg(),
-                Some(RunStatus::Finished) => theme.tone_success_fg(),
-                _ => theme.ink_muted(),
-            };
-            let label = run_opt
-                .map(|r| format!("{} r/{}", r.workflow, r.id.short_id()))
-                .unwrap_or_else(|| sid.clone());
-            let sid_click = sid.clone();
-            let sid_close = sid.clone();
-
-            tabs_row = tabs_row.child(
-                div()
-                    .id(SharedString::from(format!("title-session-tab-{sid}")))
-                    .cursor_pointer()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(theme.space(surco_tokens::Space::Sm))
-                    .h(theme.scaled(28.0))
-                    .px(theme.space(surco_tokens::Space::Md))
-                    .bg(if is_active {
-                        theme.surface_base()
-                    } else {
-                        gpui::transparent_black()
-                    })
-                    .border_t_1()
-                    .border_color(if is_active {
-                        theme.control_selected_border()
-                    } else {
-                        gpui::transparent_black()
-                    })
-                    .hover(|st| st.bg(theme.control_highlight()))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.store.update(cx, |st, cx| {
-                            st.switch_session(&sid_click);
-                            cx.notify();
-                        });
-                        this.connection
-                            .update(cx, |c, cx| c.sync_active_session_data(cx));
-                    }))
-                    .child(
-                        div()
-                            .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
-                            .text_color(glyph_col)
-                            .child(glyph),
-                    )
-                    .child(
-                        div()
-                            .font_family(mono_font_family())
-                            .text_size(theme.scaled(12.0))
-                            .text_color(if is_active {
-                                theme.ink_primary()
-                            } else {
-                                theme.ink_muted()
-                            })
-                            .child(SharedString::from(label)),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("title-session-close-{sid}")))
-                            .cursor_pointer()
-                            .pl(theme.space(surco_tokens::Space::Xs))
-                            .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
-                            .text_color(theme.ink_disabled())
-                            .hover(|st| st.text_color(theme.ink_primary()))
-                            .child("×")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.store.update(cx, |st, cx| {
-                                    st.close_session_tab(&sid_close);
-                                    cx.notify();
-                                });
-                                this.connection
-                                    .update(cx, |c, cx| c.sync_active_session_data(cx));
-                            })),
-                    ),
-            );
-        }
-
-        tabs_row = tabs_row.child(
-            div()
-                .id("titlebar-open-palette-btn")
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .justify_center()
-                .w(theme.scaled(24.0))
-                .h(theme.scaled(24.0))
-                .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
-                .hover(|st| st.bg(theme.control_highlight()))
-                .text_size(theme.scaled(13.0))
-                .text_color(theme.ink_muted())
-                .child("+")
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.toggle_palette(window, cx);
-                })),
-        );
-
-        let right_controls = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(theme.space(surco_tokens::Space::Sm))
-            .when(pending_count > 0, |row| {
-                row.child(
-                    div()
-                        .id("titlebar-pending-pill")
-                        .cursor_pointer()
-                        .px(theme.space(surco_tokens::Space::Sm))
-                        .py(theme.space(surco_tokens::Space::Xs))
-                        .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
-                        .hover(|st| st.bg(theme.control_highlight()))
-                        .font_family(mono_font_family())
-                        .text_size(theme.scaled(12.0))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme.tone_warning_fg())
-                        .child(SharedString::from(format!("◆ {pending_count}")))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.store.update(cx, |st, cx| {
-                                st.pending_popover_open = !st.pending_popover_open;
-                                st.daemon_popover_open = false;
-                                cx.notify();
-                            });
-                        })),
-                )
-            })
-            .child(
-                div()
-                    .id("titlebar-daemon-chip")
-                    .cursor_pointer()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(theme.space(surco_tokens::Space::Xs))
-                    .px(theme.space(surco_tokens::Space::Sm))
-                    .py(theme.space(surco_tokens::Space::Xs))
-                    .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
-                    .hover(|st| st.bg(theme.control_highlight()))
-                    .text_size(theme.scaled(12.0))
-                    .text_color(theme.ink_body())
-                    .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(
-                        if active_daemon.is_unconfigured() {
-                            theme.ink_disabled()
-                        } else if active_daemon.is_remote {
-                            theme.tone_info_fg()
-                        } else {
-                            theme.tone_success_fg()
-                        },
-                    ))
-                    .child(SharedString::from(format!("{} ▾", active_daemon.label)))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.store.update(cx, |st, cx| {
-                            st.daemon_popover_open = !st.daemon_popover_open;
-                            st.pending_popover_open = false;
-                            cx.notify();
-                        });
-                    })),
-            )
-            .child(
-                div()
-                    .id("titlebar-tearoff-btn")
-                    .cursor_pointer()
-                    .px(theme.space(surco_tokens::Space::Sm))
-                    .py(theme.space(surco_tokens::Space::Xs))
-                    .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
-                    .hover(|st| st.bg(theme.control_highlight()))
-                    .text_size(theme.scaled(12.5))
-                    .text_color(theme.ink_muted())
-                    .child("⧉")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        execute_canonical_tear_off(
-                            None,
-                            WindowOrigin::Main,
-                            &this.store,
-                            &this.connection,
-                            cx,
-                        );
-                    })),
-            );
-
-        let left_inset = {
-            #[cfg(target_os = "macos")]
-            {
-                px(MACOS_TRAFFIC_LIGHT_INSET_PX)
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                px(10.0)
-            }
-        };
-
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .h(theme.scaled(TITLEBAR_HEIGHT_PX))
-            .pl(left_inset)
-            .pr(theme.space(surco_tokens::Space::Md))
-            .bg(theme.surface_subtle())
-            .border_b_1()
-            .border_color(theme.border_subtle())
-            .window_control_area(WindowControlArea::Drag)
-            .child(tabs_row)
-            .child(right_controls)
-            .into_any_element()
-    }
-
     fn render_left_dock(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let s = self.store.read(cx);
         let theme = s.theme;
         let width = s.left_dock_px;
+        let explorer = self.explorer;
         let active = s.workspace_picker.active();
-        let mut runs = s.runs.clone();
-        let mut projects = s.projects.clone();
+        let mut projects = std::borrow::Cow::Borrowed(s.projects.as_slice());
+        let mut runs = std::borrow::Cow::Borrowed(s.runs.as_slice());
         if let Some(workspace) = active {
-            projects.retain(|p| workspace.projects.contains(&p.name));
-            runs.retain(|run| {
-                if let Some(id) = run
-                    .target
-                    .as_ref()
-                    .and_then(|target| target.workspace.as_ref())
-                {
-                    id == &workspace.id
-                } else {
-                    run.project
-                        .as_ref()
-                        .is_some_and(|p| workspace.projects.contains(p))
-                }
-            });
+            projects = std::borrow::Cow::Owned(
+                s.projects
+                    .iter()
+                    .filter(|p| workspace.projects.contains(&p.name))
+                    .cloned()
+                    .collect(),
+            );
+            runs = std::borrow::Cow::Owned(
+                s.runs
+                    .iter()
+                    .filter(|run| {
+                        if let Some(id) = run
+                            .target
+                            .as_ref()
+                            .and_then(|target| target.workspace.as_ref())
+                        {
+                            id == &workspace.id
+                        } else {
+                            run.project
+                                .as_ref()
+                                .is_some_and(|p| workspace.projects.contains(p))
+                        }
+                    })
+                    .cloned()
+                    .collect(),
+            );
         }
         let picker_label = active
             .map(|w| w.name.clone())
@@ -932,61 +839,66 @@ impl MainWindow {
         let files = s
             .file_trees
             .get(&active_session_id)
+            .filter(|_| explorer)
             .cloned()
             .unwrap_or_default();
         let active_file = s.active_session().and_then(|sess| sess.open_file.clone());
         let ctx_menu_run = s.context_menu_run.clone();
-        let is_readonly = s.is_read_only();
-
         let render_run_row = |run: &RunView,
                               sessions_list: gpui::Div,
                               active_session_id: &str,
                               ctx_menu_run: &Option<yunta_domain::id::RunId>,
-                              is_readonly: bool,
-                              cx: &mut Context<Self>|
+                              cx: &Context<Self>|
          -> gpui::Div {
             let rid = run.id.clone();
             let rid_str = rid.as_str().to_string();
-            let is_sel = active_session_id == rid_str;
-            let glyph = run_status_glyph(run.status);
-            let glyph_col = match run.status {
-                RunStatus::Waiting => theme.tone_warning_fg(),
-                RunStatus::Running => theme.tone_info_fg(),
-                RunStatus::Finished => theme.tone_success_fg(),
-                _ => theme.ink_muted(),
-            };
-            let rid_click = rid.clone();
+            let is_sel = active_session_id == rid_str
+                && (explorer
+                    || s.active_session()
+                        .and_then(|session| session.active_tab())
+                        .is_some_and(|tab| {
+                            !matches!(
+                                tab.kind,
+                                TabKind::FactoryView { .. } | TabKind::Workflow { .. }
+                            )
+                        }));
+            let (key, title) = run_identity(run);
+            let (icon, color, _) = crate::views::components::run_status(run.status, &theme);
+            let rid_click = rid_str.clone();
+            let rid_close = rid_str.clone();
             let rid_ctx = rid.clone();
             let show_ctx = ctx_menu_run.as_ref() == Some(&rid);
             let is_deletable = matches!(
                 run.status,
                 RunStatus::Stopped | RunStatus::Finished | RunStatus::Closed
             );
-
             let mut list = sessions_list.child(
                 div()
                     .id(SharedString::from(format!("left-run-row-{rid_str}")))
+                    .role(gpui::Role::Button)
+                    .debug_selector(|| format!("sidebar-run-{rid_str}"))
                     .cursor_pointer()
                     .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .h(theme.scaled(24.0))
-                    .pl(theme.space(surco_tokens::Space::Lg))
-                    .pr(theme.space(surco_tokens::Space::Sm))
-                    .bg(if is_sel {
-                        theme.control_selected()
-                    } else {
-                        gpui::transparent_black()
-                    })
+                    .items_start()
+                    .gap(theme.scaled(10.))
+                    .flex_shrink_0()
+                    .px(theme.scaled(10.))
+                    .py(theme.scaled(if explorer { 5. } else { 9. }))
+                    .rounded(theme.scaled(6.))
+                    .when(is_sel, |row| row.bg(theme.control_selected()))
                     .hover(|st| st.bg(theme.control_highlight()))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let id_str = rid_click.as_str().to_string();
+                    .on_click(cx.listener(move |this, _, w, cx| {
                         this.store.update(cx, |st, cx| {
-                            st.switch_session(&id_str);
+                            st.show_run(&rid_click);
+                            st.needs_project_picker = false;
+                            st.bottom_dock_maximized = false;
+                            if this.was_compact {
+                                st.left_dock_open = false;
+                            }
                             st.focused_pane = FocusedPane::Sessions;
                             cx.notify();
                         });
+                        w.focus(&this.focus, cx);
                         this.connection
                             .update(cx, |c, cx| c.sync_active_session_data(cx));
                     }))
@@ -996,38 +908,58 @@ impl MainWindow {
                             this.store.update(cx, |st, cx| {
                                 st.context_menu_run = Some(rid_ctx.clone());
                                 cx.notify();
-                            });
+                            })
                         }),
                     )
+                    .child(icon.draw(&theme, 15., color).mt(theme.scaled(2.)))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(theme.space(surco_tokens::Space::Sm))
+                            .flex_col()
+                            .gap(theme.scaled(2.))
                             .child(
                                 div()
-                                    .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
-                                    .text_color(glyph_col)
-                                    .child(glyph),
+                                    .truncate()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_size(theme.scaled(13.))
+                                    .line_height(theme.scaled(18.))
+                                    .text_color(theme.ink_primary())
+                                    .child(key),
                             )
                             .child(
                                 div()
-                                    .font_family(mono_font_family())
-                                    .text_size(theme.mono_compact_px())
-                                    .text_color(theme.ink_primary())
-                                    .child(SharedString::from(format!("r/{}", run.id.short_id()))),
+                                    .truncate()
+                                    .text_size(theme.scaled(12.))
+                                    .line_height(theme.scaled(17.))
+                                    .text_color(theme.ink_body())
+                                    .child(title),
                             ),
                     )
-                    .child(
-                        div()
-                            .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
-                            .text_color(theme.ink_muted())
-                            .child(SharedString::from(run.workflow.clone())),
-                    ),
+                    .when(s.session_tabs.contains(&rid_str), |row| {
+                        row.group("run").child(
+                            div()
+                                .id(SharedString::from(format!("title-session-close-{rid_str}")))
+                                .aria_label("Close session tab")
+                                .invisible()
+                                .group_hover("run", |st| st.visible())
+                                .child(Icon::Close.draw(&theme, 14., theme.ink_muted()))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.store.update(cx, |st, cx| {
+                                        st.close_session_tab(&rid_close);
+                                        cx.notify();
+                                    });
+                                    this.connection
+                                        .update(cx, |c, cx| c.sync_active_session_data(cx));
+                                })),
+                        )
+                    }),
             );
-
             if show_ctx {
+                let is_readonly = !self.store.read(cx).can_control_run(&run.id);
+                let can_delete = self.store.read(cx).can_delete_run(&run.id);
                 let rid_tear = rid.clone();
                 let rid_stop = rid.clone();
                 let rid_resume = rid.clone();
@@ -1219,7 +1151,7 @@ impl MainWindow {
                                                 .id(SharedString::from(format!(
                                                     "ctx-delete-confirm-{rid_str}"
                                                 )))
-                                                .when(!is_readonly && unlocked, |el| {
+                                                .when(can_delete && unlocked, |el| {
                                                     el.cursor_pointer().hover(|st| {
                                                         st.bg(theme.control_highlight())
                                                     })
@@ -1232,7 +1164,7 @@ impl MainWindow {
                                                 .text_size(
                                                     theme.type_px(surco_tokens::TypeRole::Caption),
                                                 )
-                                                .text_color(if !is_readonly && unlocked {
+                                                .text_color(if can_delete && unlocked {
                                                     theme.tone_danger_fg()
                                                 } else {
                                                     theme.ink_disabled()
@@ -1242,7 +1174,7 @@ impl MainWindow {
                                                 } else {
                                                     "Wait 0.4s..."
                                                 })
-                                                .when(!is_readonly && unlocked, |el| {
+                                                .when(can_delete && unlocked, |el| {
                                                     el.on_click(cx.listener(
                                                         move |this, _, _, cx| {
                                                             this.try_confirm_delete_run(
@@ -1259,20 +1191,20 @@ impl MainWindow {
                                 menu.child(
                                     div()
                                         .id(SharedString::from(format!("ctx-delete-{rid_str}")))
-                                        .when(!is_readonly, |el| {
+                                        .when(can_delete, |el| {
                                             el.cursor_pointer()
                                                 .hover(|st| st.bg(theme.control_highlight()))
                                         })
                                         .px(theme.space(surco_tokens::Space::Sm))
                                         .py(theme.space(surco_tokens::Space::Xs))
                                         .text_size(theme.scaled(12.0))
-                                        .text_color(if is_readonly {
+                                        .text_color(if !can_delete {
                                             theme.ink_disabled()
                                         } else {
                                             theme.tone_danger_fg()
                                         })
                                         .child("Delete Run...")
-                                        .when(!is_readonly, |el| {
+                                        .when(can_delete, |el| {
                                             el.on_click(cx.listener(move |this, _, _, cx| {
                                                 this.arm_delete_run(rid_delete.clone(), cx);
                                             }))
@@ -1289,7 +1221,22 @@ impl MainWindow {
             .flex()
             .flex_col()
             .py(theme.space(surco_tokens::Space::Xs));
-        if projects.is_empty() && runs.is_empty() {
+        let mut has_open_runs = false;
+        if !explorer {
+            let open = s
+                .session_tabs
+                .iter()
+                .map(String::as_str)
+                .collect::<std::collections::BTreeSet<_>>();
+            for run in runs.iter().filter(|r| {
+                (!r.status.is_final() || r.id.as_str() == active_session_id)
+                    && open.contains(r.id.as_str())
+            }) {
+                has_open_runs = true;
+                sessions_list =
+                    render_run_row(run, sessions_list, &active_session_id, &ctx_menu_run, cx);
+            }
+        } else if projects.is_empty() && runs.is_empty() {
             sessions_list = sessions_list.child(
                 div()
                     .px(theme.space(surco_tokens::Space::Md))
@@ -1313,14 +1260,8 @@ impl MainWindow {
                         .child(SharedString::from(format!("▾ {}", proj.name))),
                 );
                 for run in proj_runs {
-                    sessions_list = render_run_row(
-                        run,
-                        sessions_list,
-                        &active_session_id,
-                        &ctx_menu_run,
-                        is_readonly,
-                        cx,
-                    );
+                    sessions_list =
+                        render_run_row(run, sessions_list, &active_session_id, &ctx_menu_run, cx);
                 }
             }
             if !unmatched.is_empty() {
@@ -1338,14 +1279,8 @@ impl MainWindow {
                     );
                 }
                 for run in unmatched {
-                    sessions_list = render_run_row(
-                        run,
-                        sessions_list,
-                        &active_session_id,
-                        &ctx_menu_run,
-                        is_readonly,
-                        cx,
-                    );
+                    sessions_list =
+                        render_run_row(run, sessions_list, &active_session_id, &ctx_menu_run, cx);
                 }
             }
         }
@@ -1484,7 +1419,7 @@ impl MainWindow {
             .into_any_element()
         };
 
-        div()
+        let dock = div()
             .id("left-dock-root")
             .w(px(width))
             .h_full()
@@ -1504,141 +1439,194 @@ impl MainWindow {
                     }
                 }
             }))
-            .when(show_picker, |dock| {
-                dock.child(
+            .flex_shrink_0();
+        if explorer {
+            return dock
+                .child(
                     div()
-                        .id("workspace-switcher")
-                        .flex()
-                        .flex_row()
-                        .justify_between()
-                        .items_center()
-                        .px(theme.space(Space::Md))
-                        .h(theme.scaled(30.0))
-                        .text_size(theme.type_px(TypeRole::Caption))
-                        .text_color(theme.ink_primary())
+                        .id("back-to-navigation")
                         .cursor_pointer()
-                        .hover(|st| st.bg(theme.control_highlight()))
-                        .child(SharedString::from(picker_label))
-                        .child("⌄")
+                        .p(theme.scaled(12.))
+                        .text_size(theme.scaled(13.))
+                        .text_color(theme.tone_accent_fg())
+                        .child("‹  Main navigation")
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.store.update(cx, |s, cx| {
-                                s.open_factory_tab(FactorySection::Workspaces);
-                                cx.notify();
-                            });
-                            this.connection.update(cx, |c, cx| {
-                                c.hydrate_factory_section(FactorySection::Workspaces, cx)
-                            });
+                            this.explorer = false;
+                            cx.notify();
                         })),
                 )
-            })
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .h(theme.scaled(28.0))
-                    .px(theme.space(surco_tokens::Space::Md))
-                    .border_b_1()
-                    .border_color(theme.border_subtle())
-                    .child(
+                .when(show_picker, |dock| {
+                    dock.child(
                         div()
-                            .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(theme.ink_muted())
-                            .child("SESSIONS"),
-                    )
-                    .child(
-                        div()
-                            .font_family(mono_font_family())
-                            .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
-                            .text_color(theme.ink_disabled())
-                            .child(SharedString::from(format!("{PRIMARY_MOD_LABEL}+1"))),
-                    ),
-            )
-            .child(
-                div()
-                    .id("left-sessions-scroll")
-                    .track_focus(&self.sessions_focus)
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .child(sessions_list),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .h(theme.scaled(28.0))
-                    .px(theme.space(surco_tokens::Space::Md))
-                    .border_t_1()
-                    .border_b_1()
-                    .border_color(theme.border_subtle())
-                    .child(
-                        div()
-                            .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(theme.ink_muted())
-                            .child("FILES"),
-                    )
-                    .child(
-                        div()
-                            .font_family(mono_font_family())
-                            .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
-                            .text_color(theme.ink_disabled())
-                            .child(SharedString::from(format!("{PRIMARY_MOD_LABEL}+2"))),
-                    ),
-            )
-            .child(
-                div()
-                    .id("left-files-scroll")
-                    .track_focus(&self.files_focus)
-                    .flex_1()
-                    .flex()
-                    .flex_col()
-                    .overflow_hidden()
-                    .child(files_list),
-            )
-            .child(
-                div()
-                    .border_t_1()
-                    .border_color(theme.border_subtle())
-                    .px(theme.space(surco_tokens::Space::Sm))
-                    .py(theme.space(surco_tokens::Space::Sm))
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .gap(theme.space(surco_tokens::Space::Xs))
-                    .children(FactorySection::ALL.into_iter().map(|sec| {
-                        let slug = sec.label().to_ascii_lowercase().replace(' ', "-");
-                        div()
-                            .id(SharedString::from(format!("left-dock-sec-{slug}")))
+                            .id("workspace-switcher")
+                            .flex()
+                            .flex_row()
+                            .justify_between()
+                            .items_center()
+                            .px(theme.space(Space::Md))
+                            .h(theme.scaled(30.0))
+                            .text_size(theme.type_px(TypeRole::Caption))
+                            .text_color(theme.ink_primary())
                             .cursor_pointer()
-                            .px(theme.space(surco_tokens::Space::Sm))
-                            .py(theme.space(surco_tokens::Space::Xxs))
-                            .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
-                            .bg(theme.surface_base())
-                            .border_1()
-                            .border_color(theme.border_subtle())
                             .hover(|st| st.bg(theme.control_highlight()))
-                            .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
-                            .text_color(theme.ink_muted())
-                            .child(SharedString::from(sec.label()))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.store.update(cx, |st, cx| {
-                                    st.open_factory_tab(sec);
+                            .child(SharedString::from(picker_label))
+                            .child("⌄")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.store.update(cx, |s, cx| {
+                                    s.open_factory_tab(FactorySection::Workspaces);
                                     cx.notify();
                                 });
-                                this.connection
-                                    .update(cx, |c, cx| c.hydrate_factory_section(sec, cx));
-                            }))
+                                this.connection.update(cx, |c, cx| {
+                                    c.hydrate_factory_section(FactorySection::Workspaces, cx)
+                                });
+                            })),
+                    )
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .h(theme.scaled(28.0))
+                        .px(theme.space(surco_tokens::Space::Md))
+                        .border_b_1()
+                        .border_color(theme.border_subtle())
+                        .child(
+                            div()
+                                .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.ink_muted())
+                                .child("SESSIONS"),
+                        )
+                        .child(
+                            div()
+                                .font_family(mono_font_family())
+                                .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
+                                .text_color(theme.ink_disabled())
+                                .child(SharedString::from(format!("{PRIMARY_MOD_LABEL}+1"))),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("left-sessions-scroll")
+                        .track_focus(&self.sessions_focus)
+                        .flex_1()
+                        .overflow_y_scroll()
+                        .child(sessions_list),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .h(theme.scaled(28.0))
+                        .px(theme.space(surco_tokens::Space::Md))
+                        .border_t_1()
+                        .border_b_1()
+                        .border_color(theme.border_subtle())
+                        .child(
+                            div()
+                                .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.ink_muted())
+                                .child("FILES"),
+                        )
+                        .child(
+                            div()
+                                .font_family(mono_font_family())
+                                .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
+                                .text_color(theme.ink_disabled())
+                                .child(SharedString::from(format!("{PRIMARY_MOD_LABEL}+2"))),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("left-files-scroll")
+                        .track_focus(&self.files_focus)
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .child(files_list),
+                )
+                .into_any_element();
+        }
+        let mut nav = div()
+            .id("left-sessions-scroll")
+            .track_focus(&self.sessions_focus)
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(theme.scaled(2.))
+            .px(theme.scaled(10.))
+            .py(theme.scaled(12.));
+        if s.can_open_start_form() {
+            nav = nav.child(self.nav_button(FactorySection::StartRun, Icon::Plus, "New run", cx));
+        }
+        nav = nav
+            .child(self.nav_button(FactorySection::Inbox, Icon::Inbox, "Inbox", cx))
+            .child(self.nav_button(FactorySection::Runs, Icon::Layers, "Runs", cx))
+            .child(self.nav_button(FactorySection::Workflows, Icon::Workflow, "Workflows", cx))
+            .child(self.nav_button(FactorySection::Delivery, Icon::Delivery, "Delivery", cx))
+            .child(self.nav_button(FactorySection::Knowledge, Icon::Book, "Knowledge", cx))
+            .when(show_picker, |nav| {
+                nav.child(
+                    self.nav_button(FactorySection::Workspaces, Icon::Folder, "Workspaces", cx)
+                        .when(active.is_some(), |btn| {
+                            btn.child(
+                                div()
+                                    .truncate()
+                                    .text_size(theme.scaled(11.))
+                                    .child(picker_label),
+                            )
+                        }),
+                )
+            })
+            .when(has_open_runs, |nav| {
+                nav.child(
+                    div()
+                        .mt(theme.scaled(18.))
+                        .px(theme.scaled(10.))
+                        .text_size(theme.scaled(11.))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme.ink_muted())
+                        .child("OPEN RUNS"),
+                )
+                .child(sessions_list.flex_shrink_0())
+            })
+            .child(div().flex_1().min_h(theme.scaled(15.)))
+            .child(
+                div()
+                    .id("explorer")
+                    .role(gpui::Role::Button)
+                    .cursor_pointer()
+                    .px(theme.scaled(10.))
+                    .flex()
+                    .items_center()
+                    .gap(theme.scaled(10.))
+                    .min_h(theme.scaled(34.))
+                    .rounded(theme.scaled(6.))
+                    .hover(|st| st.bg(theme.control_highlight()))
+                    .text_size(theme.scaled(13.))
+                    .text_color(theme.ink_primary())
+                    .child(Icon::Files.draw(&theme, 16., theme.ink_body()))
+                    .child("Sessions and files")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.explorer = true;
+                        cx.notify();
                     })),
             )
-            .into_any_element()
+            .child(self.nav_button(FactorySection::Health, Icon::Health, "Health", cx))
+            .child(self.nav_button(FactorySection::Providers, Icon::System, "System", cx))
+            .child(self.nav_button(FactorySection::Settings, Icon::Settings, "Settings", cx));
+        dock.child(nav).into_any_element()
     }
 
-    fn render_center_workspace(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn render_center_workspace(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let (
             theme,
             tabs,
@@ -1684,18 +1672,38 @@ impl MainWindow {
             .border_b_1()
             .border_color(theme.border_subtle());
 
+        // Reveal the selected tab on navigation or resize. Background updates
+        // leave a reader free to scroll through the other open tabs.
+        let reveal = tabs.get(active_tab_idx).map(|tab| {
+            (
+                tab.id.clone(),
+                active_tab_idx,
+                self.tab_scroll.bounds().size.width,
+            )
+        });
+        if self.revealed_tab != reveal {
+            self.tab_scroll.scroll_to_item(active_tab_idx);
+            self.revealed_tab = reveal;
+        }
         let mut left_tabs = div()
+            .id("center-tabs")
             .flex()
+            .flex_1()
+            .min_w_0()
             .flex_row()
             .items_center()
             .h_full()
-            .overflow_hidden();
+            .overflow_x_scroll()
+            .track_scroll(&self.tab_scroll);
         for (idx, tab) in tabs.iter().enumerate() {
             let is_active = idx == active_tab_idx;
             let tab_id_select = tab.id.clone();
             left_tabs = left_tabs.child(
                 div()
                     .id(SharedString::from(format!("center-tab-{}", tab.id)))
+                    .debug_selector(|| format!("center-tab-{}", tab.id))
+                    .flex_shrink_0()
+                    .max_w(theme.scaled(240.))
                     .relative()
                     .cursor_pointer()
                     .flex()
@@ -1739,6 +1747,8 @@ impl MainWindow {
                     )
                     .child(
                         div()
+                            .min_w_0()
+                            .truncate()
                             .text_size(theme.scaled(12.5))
                             .text_color(if is_active && is_focused_pane {
                                 theme.ink_primary()
@@ -1770,6 +1780,7 @@ impl MainWindow {
 
         let torn_off_count = self.store.read(cx).torn_off_tabs.len();
         let pane_controls = div()
+            .flex_shrink_0()
             .flex()
             .flex_row()
             .items_center()
@@ -1798,7 +1809,6 @@ impl MainWindow {
                             this.tab_overflow_open = !this.tab_overflow_open;
                             this.store.update(cx, |st, cx| {
                                 st.daemon_popover_open = false;
-                                st.pending_popover_open = false;
                                 cx.notify();
                             });
                             cx.notify();
@@ -1852,6 +1862,10 @@ impl MainWindow {
         tab_strip = tab_strip.child(left_tabs).child(pane_controls);
 
         let active_tab = tabs.get(active_tab_idx).cloned();
+        let workflow = matches!(
+            active_tab.as_ref().map(|tab| &tab.kind),
+            Some(TabKind::Workflow { .. })
+        );
         let breadcrumb_text = active_tab
             .as_ref()
             .map(|t| match &t.kind {
@@ -1860,7 +1874,7 @@ impl MainWindow {
                     format!("r/{} > {}", run_id.short_id(), t.title)
                 }
                 TabKind::Session { run_id } => format!("r/{} > Session", run_id.short_id()),
-                TabKind::Workflow { name } => format!("workflows > {name}.yaml"),
+                TabKind::Workflow { .. } => "/ Workflow Studio".to_string(),
                 TabKind::FactoryView { section } => {
                     format!("workstation > {}", section.label())
                 }
@@ -1879,12 +1893,41 @@ impl MainWindow {
             .border_color(theme.border_subtle())
             .child(
                 div()
-                    .font_family(mono_font_family())
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap(theme.scaled(6.))
                     .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                     .text_color(theme.ink_muted())
-                    .child(SharedString::from(breadcrumb_text)),
+                    .when(workflow, |row| {
+                        row.child(
+                            div()
+                                .id("workflow-back")
+                                .role(gpui::Role::Button)
+                                .aria_label("Back to workflows")
+                                .debug_selector(|| "workflow-back".to_string())
+                                .flex_shrink_0()
+                                .cursor_pointer()
+                                .text_color(theme.tone_accent_fg())
+                                .hover(|s| s.underline())
+                                .child("← Workflows")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.navigate(FactorySection::Workflows, window, cx)
+                                })),
+                        )
+                    })
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(mono_font_family())
+                            .child(SharedString::from(breadcrumb_text)),
+                    ),
             )
-            .child(if is_remote {
+            .child(if workflow {
+                div().into_any_element()
+            } else if is_remote {
                 div()
                     .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                     .text_color(theme.ink_muted())
@@ -1905,6 +1948,32 @@ impl MainWindow {
             });
 
         let active_session_id = self.store.read(cx).active_session_id.clone();
+        let s = self.store.read(cx);
+        self.reviews.retain(|id, _| {
+            s.sessions
+                .values()
+                .any(|session| session.open_tabs.iter().any(|tab| &tab.id == id))
+        });
+        if let Some(tab) = active_tab
+            .as_ref()
+            .filter(|tab| matches!(tab.kind, TabKind::PlanReview { .. }))
+        {
+            self.plan_review = self
+                .reviews
+                .entry(tab.id.clone())
+                .or_insert_with(|| {
+                    cx.new(|cx| {
+                        PlanReviewView::new(
+                            self.store.clone(),
+                            self.connection.clone(),
+                            Some(self.confirmation.clone()),
+                            WindowOrigin::Main,
+                            cx,
+                        )
+                    })
+                })
+                .clone();
+        }
         let primary_hosts = TabViewHosts {
             session_id: &active_session_id,
             plan_review: &self.plan_review,
@@ -2053,6 +2122,17 @@ impl MainWindow {
                                 .flex()
                                 .flex_row()
                                 .gap(theme.space(Space::Sm))
+                                .child(
+                                    div()
+                                        .id("project-picker-cancel")
+                                        .cursor_pointer()
+                                        .px(theme.scaled(10.))
+                                        .py(theme.scaled(5.))
+                                        .text_color(theme.ink_muted())
+                                        .text_size(theme.scaled(12.5))
+                                        .child("Cancel")
+                                        .on_click(cx.listener(|this, _, w, cx| this.show_inbox(None, w, cx))),
+                                )
                                 .child(
                                     div()
                                         .id("project-picker-open-btn")
@@ -2253,14 +2333,26 @@ impl MainWindow {
             .overflow_hidden()
             .bg(theme.surface_base());
 
-        if !bottom_open || !bottom_max {
+        if !bottom_open || !bottom_max || self.focus_mode {
+            let inbox = matches!(
+                active_tab.as_ref().map(|tab| &tab.kind),
+                Some(TabKind::FactoryView {
+                    section: FactorySection::Inbox
+                })
+            );
+            let file = matches!(
+                active_tab.as_ref().map(|tab| &tab.kind),
+                Some(TabKind::File { .. })
+            );
             center_col = center_col
-                .child(tab_strip)
-                .child(breadcrumb)
+                .when(!self.focus_mode && (!inbox || split_tab.is_some()), |col| {
+                    col.child(tab_strip)
+                })
+                .when(file || workflow, |col| col.child(breadcrumb))
                 .child(editor_area);
         }
 
-        if bottom_open {
+        if bottom_open && !self.focus_mode {
             if !bottom_max {
                 let start_bottom = bottom_px;
                 let splitter = div()
@@ -2294,152 +2386,6 @@ impl MainWindow {
         }
 
         center_col.into_any_element()
-    }
-
-    fn render_status_bar(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let s = self.store.read(cx);
-        let theme = s.theme;
-        let conn_col = match s.connection_state {
-            crate::workspace::ConnectionState::Connected => theme.tone_success_fg(),
-            crate::workspace::ConnectionState::Preview => theme.tone_accent_fg(),
-            crate::workspace::ConnectionState::Connecting => theme.tone_info_fg(),
-            crate::workspace::ConnectionState::Disconnected(_) => theme.tone_danger_fg(),
-        };
-        let conn_label = match &s.connection_state {
-            crate::workspace::ConnectionState::Connected => {
-                if let Some(ms) = s.latency_ms {
-                    format!("● {} {ms}ms", s.active_daemon.label)
-                } else {
-                    format!("● {}", s.active_daemon.label)
-                }
-            }
-            crate::workspace::ConnectionState::Preview => "● preview".to_string(),
-            crate::workspace::ConnectionState::Connecting => {
-                format!("● {} connecting...", s.active_daemon.label)
-            }
-            crate::workspace::ConnectionState::Disconnected(_) => {
-                format!("● {} disconnected", s.active_daemon.label)
-            }
-        };
-        let branch = s
-            .active_run()
-            .and_then(|r| r.branch.clone())
-            .unwrap_or_else(|| "main".to_string());
-        let pending = s.pending_decision_count();
-        let (ln, col) = s
-            .active_session()
-            .map(|sess| (sess.cursor_line, sess.cursor_col))
-            .unwrap_or((1, 1));
-        let zoom_label = theme.zoom_percent_label();
-        let theme_label = theme.mode.label();
-        let op_badge = s.operational_state.badge_label();
-        let in_maintenance = s.maintenance_reason.is_some();
-        let notice = s.status_notice.clone();
-
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .h(theme.scaled(STATUS_BAR_HEIGHT_PX))
-            .px(theme.space(surco_tokens::Space::Md))
-            .bg(theme.surface_subtle())
-            .border_t_1()
-            .border_color(theme.border_subtle())
-            .font_family(mono_font_family())
-            .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(theme.space(surco_tokens::Space::Md))
-                    .child(
-                        div()
-                            .text_color(conn_col)
-                            .child(SharedString::from(conn_label)),
-                    )
-                    .child(
-                        div()
-                            .text_color(theme.ink_muted())
-                            .child(SharedString::from(format!("⎇ {branch}"))),
-                    )
-                    .when(pending > 0, |row| {
-                        row.child(
-                            div()
-                                .text_color(theme.tone_warning_fg())
-                                .child(SharedString::from(format!("◆ {pending} pending"))),
-                        )
-                    })
-                    .when(in_maintenance, |row| {
-                        row.child(
-                            div()
-                                .text_color(theme.tone_warning_fg())
-                                .child("[Maintenance]"),
-                        )
-                    })
-                    .when_some(op_badge, |row, badge| {
-                        row.child(
-                            div()
-                                .text_color(theme.tone_info_fg())
-                                .child(SharedString::from(format!("[{badge}]"))),
-                        )
-                    })
-                    .when_some(notice, |row, n| {
-                        row.child(
-                            div()
-                                .text_color(if n.is_error {
-                                    theme.tone_danger_fg()
-                                } else {
-                                    theme.ink_body()
-                                })
-                                .child(SharedString::from(n.message)),
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(theme.space(surco_tokens::Space::Md))
-                    .child(
-                        div()
-                            .text_color(theme.ink_muted())
-                            .child(SharedString::from(format!("Ln {ln}, Col {col}"))),
-                    )
-                    .child(
-                        div()
-                            .id("status-theme-cycle")
-                            .cursor_pointer()
-                            .text_color(theme.ink_muted())
-                            .hover(|st| st.text_color(theme.ink_primary()))
-                            .child(SharedString::from(theme_label))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                let app = window.appearance();
-                                this.store.update(cx, |st, cx| {
-                                    st.cycle_theme(app);
-                                    cx.notify();
-                                });
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id("status-zoom-reset")
-                            .cursor_pointer()
-                            .text_color(theme.ink_muted())
-                            .hover(|st| st.text_color(theme.ink_primary()))
-                            .child(SharedString::from(zoom_label))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.store.update(cx, |st, cx| {
-                                    st.theme.reset_zoom();
-                                    st.persist_geometry();
-                                    cx.notify();
-                                });
-                            })),
-                    ),
-            )
-            .into_any_element()
     }
 
     fn render_popovers(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
@@ -2609,8 +2555,28 @@ impl MainWindow {
                         .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(theme.ink_muted())
-                        .child("DAEMON TARGETS"),
-                );
+                        .child("CONNECTION AND ACCESS"),
+                )
+                .child(
+                    div()
+                        .px(theme.scaled(8.))
+                        .py(theme.scaled(6.))
+                        .text_size(theme.scaled(12.))
+                        .child(format!(
+                            "{} · {}",
+                            s.connected_role
+                                .map(crate::workspace::role_label)
+                                .unwrap_or("Checking access"),
+                            if s.is_read_only() {
+                                "Read only"
+                            } else if s.can_answer() {
+                                "Project grants determine who can answer"
+                            } else {
+                                "Decisions need an approver"
+                            }
+                        )),
+                )
+                .child(self.nav_button(FactorySection::Workspaces, Icon::Folder, "Workspaces", cx));
 
             for d in daemons {
                 let is_cur = d.id == active_id;
@@ -2703,102 +2669,6 @@ impl MainWindow {
             );
         }
 
-        if s.pending_popover_open {
-            let pending = s.all_open_decisions();
-            let mut pop = div()
-                .id("pending-decisions-popover")
-                .absolute()
-                .top(theme.scaled(TITLEBAR_HEIGHT_PX + 2.0))
-                .right(theme.scaled(110.0))
-                .w(theme.scaled(320.0))
-                .p(theme.space(Space::Sm))
-                .rounded(theme.radius(RadiusStep::Md))
-                .bg(theme.surface_overlay())
-                .border_1()
-                .border_color(theme.border_default())
-                .shadow(theme.shadow(theme.tokens.shadows.md))
-                .flex()
-                .flex_col()
-                .gap(theme.space(surco_tokens::Space::Xs))
-                .child(
-                    div()
-                        .px(theme.space(surco_tokens::Space::Sm))
-                        .py(theme.space(surco_tokens::Space::Xxs))
-                        .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme.ink_muted())
-                        .child("WAITING FOR YOUR DECISION"),
-                );
-
-            for (run_id, dec) in pending {
-                let rid_c = run_id.clone();
-                let did_c = dec.id.clone();
-                let label = s
-                    .loaded_decisions
-                    .get(&dec.id)
-                    .map(|d| d.question.clone())
-                    .unwrap_or_else(|| format!("Decision at {}", dec.node));
-                pop = pop.child(
-                    div()
-                        .id(SharedString::from(format!("pending-dec-{}", dec.id)))
-                        .cursor_pointer()
-                        .px(theme.space(surco_tokens::Space::Sm))
-                        .py(theme.space(surco_tokens::Space::Sm))
-                        .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
-                        .hover(|st| st.bg(theme.control_highlight()))
-                        .flex()
-                        .flex_col()
-                        .gap(theme.space(surco_tokens::Space::Xxs))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.store.update(cx, |st, cx| {
-                                st.open_decision_tab(&rid_c, &did_c);
-                                cx.notify();
-                            });
-                            this.connection.update(cx, |c, cx| {
-                                c.watch_run(rid_c.clone(), cx);
-                                c.load_decision(rid_c.clone(), did_c.clone(), cx);
-                            });
-                        }))
-                        .child(
-                            div()
-                                .text_size(theme.scaled(12.5))
-                                .text_color(theme.ink_primary())
-                                .child(SharedString::from(label)),
-                        )
-                        .child(
-                            div()
-                                .font_family(mono_font_family())
-                                .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
-                                .text_color(theme.ink_muted())
-                                .child(SharedString::from(format!(
-                                    "r/{} | {}",
-                                    run_id.short_id(),
-                                    dec.node
-                                ))),
-                        ),
-                );
-            }
-            let store_dismiss = self.store.clone();
-            return Some(
-                div()
-                    .id("pending-popover-backdrop")
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .size_full()
-                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                        store_dismiss.update(cx, |st, cx| {
-                            st.pending_popover_open = false;
-                            cx.notify();
-                        });
-                    })
-                    .child(pop.on_mouse_down(MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                    }))
-                    .into_any_element(),
-            );
-        }
-
         None
     }
 }
@@ -2822,20 +2692,62 @@ impl Render for MainWindow {
             });
             (
                 s.theme,
-                s.left_dock_open,
+                s.left_dock_open && !self.focus_mode,
                 s.left_dock_px,
-                s.right_dock_open,
+                s.right_dock_open && !self.focus_mode,
                 s.right_dock_px,
                 maint_info,
             )
         };
         let compact_focus_frame = f32::from(window.bounds().size.width) < FOCUS_FRAME_BREAKPOINT_PX;
         let show_left_inline = left_open && !compact_focus_frame;
-        let show_right_inline = right_open && !compact_focus_frame;
+        let show_right_inline =
+            right_open && !compact_focus_frame && self.store.read(cx).active_run().is_some();
         let show_left_drawer = left_open && compact_focus_frame;
-        let show_right_drawer = right_open && compact_focus_frame;
+        let show_right_drawer =
+            right_open && compact_focus_frame && self.store.read(cx).active_run().is_some();
 
-        let titlebar = self.render_titlebar(cx);
+        let notice = self.store.read(cx).inbox.notice.clone().map(|target| {
+            let kind = match target {
+                crate::inbox::InboxTarget::Decision(..) => "Decision waiting",
+                crate::inbox::InboxTarget::Run(_) => "Run stopped",
+            };
+            div()
+                .id("inbox-new-case")
+                .flex()
+                .items_center()
+                .justify_between()
+                .px(theme.space(Space::Md))
+                .py(theme.space(Space::Xs))
+                .bg(theme.tone_warning_bg())
+                .text_color(theme.tone_warning_fg())
+                .text_size(theme.scaled(12.5))
+                .child(
+                    div()
+                        .id("review-inbox-notice")
+                        .cursor_pointer()
+                        .child(format!(
+                            "{kind} · r/{}    Review options  ›",
+                            target.run().short_id()
+                        ))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.show_inbox(Some(target.clone()), window, cx)
+                        })),
+                )
+                .child(
+                    div()
+                        .id("dismiss-inbox-notice")
+                        .cursor_pointer()
+                        .child("Dismiss")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.store.update(cx, |s, cx| {
+                                s.inbox.notice = None;
+                                cx.notify();
+                            })
+                        })),
+                )
+        });
+        let titlebar = self.render_titlebar(f32::from(window.viewport_size().width), cx);
         let maintenance_banner = maintenance_banner_info.map(|(reason, blocking_count)| {
             let suffix = if blocking_count == 1 {
                 " (1 blocking migration)".to_string()
@@ -2937,6 +2849,24 @@ impl Render for MainWindow {
                 .h_full()
                 .child(self.agent_dock.clone())
         });
+        let mask = (show_left_drawer || show_right_drawer).then(|| {
+            div()
+                .id("drawer-backdrop")
+                .absolute()
+                .top(theme.scaled(TITLEBAR_HEIGHT_PX))
+                .bottom(theme.scaled(STATUS_BAR_HEIGHT_PX))
+                .left_0()
+                .right_0()
+                .bg(theme.surface_scrim())
+                .occlude()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.store.update(cx, |s, cx| {
+                        s.left_dock_open = false;
+                        s.right_dock_open = false;
+                        cx.notify();
+                    })
+                }))
+        });
         let left_drawer = show_left_drawer.then(|| {
             div()
                 .id("compact-left-drawer")
@@ -2986,23 +2916,33 @@ impl Render for MainWindow {
             )
             .on_mouse_move(cx.listener(Self::handle_dock_drag_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_dock_drag_end))
+            .on_key_down(cx.listener(Self::handle_workspace_key_down))
+            .on_action(
+                cx.listener(|this, _: &OpenInbox, window, cx| this.show_inbox(None, window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &ReturnToWork, window, cx| this.return_to_work(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &VerifyReceipt, _, cx| {
+                let s = this.store.read(cx);
+                let target = s.active_run().map(|run| run.id.clone()).or_else(|| {
+                    let targets = s.inbox_targets();
+                    s.inbox
+                        .selection
+                        .as_ref()
+                        .filter(|target| targets.contains(target))
+                        .or(targets.first())
+                        .map(|target| target.run().clone())
+                });
+                if let Some(id) = target {
+                    this.connection.update(cx, |c, cx| c.verify_receipt(id, cx));
+                }
+            }))
             .on_action(cx.listener(|this, _: &OpenPalette, window, cx| {
                 this.toggle_palette(window, cx);
             }))
-            .on_action(cx.listener(|this, _: &ToggleLeftDock, _, cx| {
-                this.store.update(cx, |s, cx| {
-                    s.left_dock_open = !s.left_dock_open;
-                    s.persist_geometry();
-                    cx.notify();
-                });
-            }))
-            .on_action(cx.listener(|this, _: &ToggleRightDock, _, cx| {
-                this.store.update(cx, |s, cx| {
-                    s.right_dock_open = !s.right_dock_open;
-                    s.persist_geometry();
-                    cx.notify();
-                });
-            }))
+            .on_action(cx.listener(|this, _: &ToggleLeftDock, _, cx| this.toggle_sidebar(cx)))
+            .on_action(cx.listener(|this, _: &ToggleRightDock, _, cx| this.toggle_agent(cx)))
             .on_action(cx.listener(|this, _: &ToggleTerminal, window, cx| {
                 this.toggle_terminal(window, cx);
             }))
@@ -3071,6 +3011,8 @@ impl Render for MainWindow {
                     .update(cx, |c, cx| c.hydrate_active_tab_if_missing(cx));
             }))
             .on_action(cx.listener(|this, _: &FocusSessions, window, cx| {
+                this.focus_mode = false;
+                this.explorer = true;
                 this.store.update(cx, |s, cx| {
                     s.left_dock_open = true;
                     s.focused_pane = FocusedPane::Sessions;
@@ -3079,6 +3021,8 @@ impl Render for MainWindow {
                 window.focus(&this.sessions_focus, cx);
             }))
             .on_action(cx.listener(|this, _: &FocusFiles, window, cx| {
+                this.focus_mode = false;
+                this.explorer = true;
                 this.store.update(cx, |s, cx| {
                     s.left_dock_open = true;
                     s.focused_pane = FocusedPane::Files;
@@ -3087,6 +3031,7 @@ impl Render for MainWindow {
                 window.focus(&this.files_focus, cx);
             }))
             .on_action(cx.listener(|this, _: &FocusAgent, window, cx| {
+                this.focus_mode = false;
                 this.store.update(cx, |s, cx| {
                     s.right_dock_open = true;
                     s.focused_pane = FocusedPane::Agent;
@@ -3096,6 +3041,7 @@ impl Render for MainWindow {
                 window.focus(&fh, cx);
             }))
             .on_action(cx.listener(|this, _: &FocusComposer, window, cx| {
+                this.focus_mode = false;
                 this.store.update(cx, |s, cx| {
                     s.right_dock_open = true;
                     cx.notify();
@@ -3208,12 +3154,8 @@ impl Render for MainWindow {
                             s.close_palette();
                         }
                         handled = true;
-                    } else if s.daemon_popover_open
-                        || s.pending_popover_open
-                        || s.context_menu_run.is_some()
-                    {
+                    } else if s.daemon_popover_open || s.context_menu_run.is_some() {
                         s.daemon_popover_open = false;
-                        s.pending_popover_open = false;
                         s.context_menu_run = None;
                         handled = true;
                     } else if s
@@ -3230,6 +3172,16 @@ impl Render for MainWindow {
                     {
                         s.disarm_migration_confirmation();
                         handled = true;
+                    } else if s.needs_project_picker {
+                        s.needs_project_picker = false;
+                        handled = true;
+                    } else if this.was_compact && (s.left_dock_open || s.right_dock_open) {
+                        s.left_dock_open = false;
+                        s.right_dock_open = false;
+                        handled = true;
+                    } else if this.focus_mode {
+                        this.focus_mode = false;
+                        handled = true;
                     }
                     if handled {
                         cx.notify();
@@ -3245,6 +3197,7 @@ impl Render for MainWindow {
             }))
             .child(titlebar)
             .children(maintenance_banner)
+            .children(notice)
             .child(
                 div()
                     .flex_1()
@@ -3258,6 +3211,7 @@ impl Render for MainWindow {
                     .children(right_dock),
             )
             .child(status_bar)
+            .children(mask)
             .children(left_drawer)
             .children(right_drawer)
             .children(popover)

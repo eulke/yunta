@@ -20,7 +20,7 @@ pub(super) fn destination(target: &RunTargetView) -> String {
         None => {
             let raw = target.repository_id.as_str();
             let hex = raw.strip_prefix("sha256:").unwrap_or(raw);
-            let short = &hex[..hex.len().min(12)];
+            let short = hex.chars().take(12).collect::<String>();
             parts.push(format!("local:{short}"));
         }
     }
@@ -28,6 +28,19 @@ pub(super) fn destination(target: &RunTargetView) -> String {
         parts.push(item.clone());
     }
     parts.join("  /  ")
+}
+
+pub(super) fn target_scope(target: &RunTargetView, theme: &DesktopTheme) -> Div {
+    let mut scope = target.writable_paths.clone();
+    if target.dynamic_scope {
+        scope.push("paths selected at runtime".into());
+    }
+    let label = if scope.is_empty() {
+        "read only".into()
+    } else {
+        scope.join(", ")
+    };
+    hint(format!("Write scope: {label}"), theme)
 }
 
 fn hint(text: impl Into<SharedString>, theme: &DesktopTheme) -> Div {
@@ -299,6 +312,11 @@ impl FactoryWorkspaceView {
                 "This workspace is unavailable. Choose a different destination.",
                 theme,
             ));
+        } else if !s.start_target_allows_run() && s.can_open_start_form() {
+            card = card.child(hint(
+                "Choose a workspace and a project to load its workflows.",
+                theme,
+            ));
         }
         if let Some(target) = self
             .store
@@ -307,18 +325,9 @@ impl FactoryWorkspaceView {
             .as_ref()
             .and_then(|p| p.target.as_ref())
         {
-            let mut scope = target.writable_paths.clone();
-            if target.dynamic_scope {
-                scope.push("paths selected at runtime".into());
-            }
-            let label = if scope.is_empty() {
-                "read only".into()
-            } else {
-                scope.join(", ")
-            };
             card = card
                 .child(hint(destination(target), theme))
-                .child(hint(format!("Write scope: {label}"), theme));
+                .child(target_scope(target, theme));
         }
         card
     }

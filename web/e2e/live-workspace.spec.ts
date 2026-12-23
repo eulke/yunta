@@ -1,4 +1,6 @@
 import { execFileSync } from "node:child_process";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
 
 const BASE_URL = process.env.YUNTA_E2E_URL ?? "http://127.0.0.1:8787";
@@ -16,6 +18,7 @@ const YUNTA_E2E_BIN = process.env.YUNTA_E2E_BIN ?? "";
 const YUNTA_E2E_SOCK = process.env.YUNTA_E2E_SOCK ?? "";
 const YUNTA_E2E_HOME = process.env.YUNTA_E2E_HOME ?? "";
 const YUNTA_E2E_REPO = process.env.YUNTA_E2E_REPO ?? "";
+const TEST_PROVIDER = process.env.YUNTA_E2E_TEST_PROVIDER === "1";
 const SCREENSHOT_DIR = process.env.YUNTA_E2E_SCREENSHOT_DIR ?? "";
 
 async function maybeShot(page: Page, projectName: string, slug: string): Promise<void> {
@@ -58,6 +61,13 @@ async function mintFreshWebToken(name = "e2e-person"): Promise<string> {
     purpose: "gate_link",
   });
   return res.token;
+}
+
+async function providerRuns() {
+  const page = await rpcCall<{ items: { id: string; workflow: string }[] }>("run.list", {
+    all: true,
+  });
+  return page.items.filter((run) => run.workflow === "e2e-provider").map((run) => run.id);
 }
 
 test.describe("Live Yunta Web Workspace", () => {
@@ -164,6 +174,15 @@ test.describe("Live Yunta Web Workspace", () => {
         .first()
         .evaluate((el) => Number.parseFloat(getComputedStyle(el).lineHeight));
       expect(pillLineHeight).toBeGreaterThanOrEqual(12);
+      await expect(page.getByLabel("Review sections")).toBeVisible();
+      const actions = page.getByRole("complementary", { name: "Decision", exact: true });
+      await expect(actions).toBeInViewport();
+      if ((page.viewportSize()?.width ?? 0) >= 1024) {
+        const reading = await page.locator('[data-decision-reading="true"]').boundingBox();
+        const panel = await actions.boundingBox();
+        expect(panel?.x).toBeGreaterThanOrEqual((reading?.x ?? 0) + (reading?.width ?? 0) - 1);
+        expect(panel?.height).toBeGreaterThan(300);
+      }
       await maybeShot(page, testInfo.project.name, "decision-desk");
 
       // Reload preserves authorized ?place=&lines= cleanly!
@@ -203,25 +222,44 @@ test.describe("Live Yunta Web Workspace", () => {
       await page.getByRole("button", { name: "Back" }).click();
     }
 
-    // Today
     await page.goto(`${BASE_URL}/today`, { waitUntil: "networkidle" });
+    await expect(page).toHaveURL(/\/inbox/);
     await expect(page.getByRole("heading", { level: 1 })).toBeVisible();
-    await maybeShot(page, testInfo.project.name, "today");
-    const overflowToday = await page.evaluate(
+    await maybeShot(page, testInfo.project.name, "inbox");
+    const overflowInbox = await page.evaluate(
       () => document.documentElement.scrollWidth - window.innerWidth,
     );
-    expect(overflowToday).toBeLessThanOrEqual(1);
+    expect(overflowInbox).toBeLessThanOrEqual(1);
+    if (SEEDED_RUN_ID && SEEDED_DECISION_ID) {
+      const shortcuts = page.getByRole("complementary", { name: "Workspace shortcuts" });
+      await expect(shortcuts.getByRole("button", { name: /Workflow Studio/ })).toHaveCount(0);
+      await expect(shortcuts.getByRole("link", { name: /Workflows/ })).toHaveAttribute(
+        "href",
+        "/editor",
+      );
+    }
 
     // Work
     await page.goto(`${BASE_URL}/work`, { waitUntil: "networkidle" });
-    await expect(page.getByRole("heading", { name: "Work" })).toBeVisible();
-    await expect(page.getByRole("tab", { name: "Merge Queue" })).toBeVisible();
-    await expect(page.getByRole("tab", { name: "Initiatives" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Runs", exact: true })).toBeVisible();
+    await expect(page.getByRole("tab", { name: "Merge Queue" })).toHaveCount(0);
     await maybeShot(page, testInfo.project.name, "work");
     const overflowWork = await page.evaluate(
       () => document.documentElement.scrollWidth - window.innerWidth,
     );
     expect(overflowWork).toBeLessThanOrEqual(1);
+    const filters = page.getByRole("group", { name: "Status filter" });
+    for (const [name, status] of [
+      ["Running", "running"],
+      ["History", "finished"],
+    ] as const) {
+      await filters.getByRole("button", { name, exact: true }).click();
+      await expect(filters.getByRole("button", { name, exact: true })).toHaveAttribute(
+        "aria-pressed",
+        "true",
+      );
+      await expect.poll(() => new URL(page.url()).searchParams.get("status")).toBe(status);
+    }
 
     // Health (lazy ECharts + accessible table toggle + range filter)
     await page.goto(`${BASE_URL}/health?range=30d`, { waitUntil: "networkidle" });
@@ -262,7 +300,9 @@ test.describe("Live Yunta Web Workspace", () => {
     // Command palette on desktop
     if (testInfo.project.name === "chromium-desktop") {
       await page.keyboard.press("Control+k");
-      const paletteInput = page.getByPlaceholder(/jump to view/i);
+      const paletteInput = page
+        .getByRole("dialog", { name: "Command palette" })
+        .getByRole("combobox");
       await expect(paletteInput).toBeVisible();
       await paletteInput.fill("Daemon");
       await page.keyboard.press("Enter");
@@ -271,6 +311,9 @@ test.describe("Live Yunta Web Workspace", () => {
 
     // Settings (3 scopes: Person theme switch, Project CAS YAML diff preview, Organization ceilings)
     await page.goto(`${BASE_URL}/settings/person`, { waitUntil: "networkidle" });
+    await page.getByText("Connection and access", { exact: true }).click();
+    await expect(page.getByRole("link", { name: "Workspace permissions" })).toBeVisible();
+    await page.getByText("Appearance & preferences", { exact: true }).click();
     await page.getByLabel("Theme", { exact: true }).selectOption("dark");
     await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
     if (testInfo.project.name === "chromium-desktop") {
@@ -296,6 +339,81 @@ test.describe("Live Yunta Web Workspace", () => {
     expect(pageErrors).toEqual([]);
     expect(cspViolations).toEqual([]);
     expect(externalRequests).toEqual([]);
+  });
+
+  test("navigation keeps Runs, Delivery and the workflow catalog distinct", async ({
+    page,
+  }, info) => {
+    test.skip(!BEARER_TOKEN || !STUDIO_WORKFLOW, "Requires the seeded workflow catalog");
+    await page.goto(`${BASE_URL}/work?t=${encodeURIComponent(await mintFreshWebToken())}`);
+    await expect(page.getByRole("heading", { name: "Runs", exact: true })).toBeVisible();
+    const compact = (page.viewportSize()?.width ?? 0) < 1024;
+    const nav = page.getByRole("navigation", { name: compact ? "Mobile navigation" : "Primary" });
+    const more = page.getByRole("button", { name: /^More( destinations)?$/ });
+    await expect(more).toHaveCount(1);
+    await expect(nav.getByRole("button", { name: /Studio/ })).toHaveCount(0);
+    await more.click();
+    await expect(page.getByRole("menuitem", { name: "Workspace overview" })).toBeVisible();
+    await expect(page.getByRole("menuitem", { name: /Workflows|Studio/ })).toHaveCount(0);
+    await expect(page.getByRole("menuitem", { name: "Health" })).toHaveCount(compact ? 1 : 0);
+    await maybeShot(page, info.project.name, "menu");
+    await page.keyboard.press("Escape");
+    await expect(more).toBeFocused();
+    await nav.getByRole("link", { name: "Delivery" }).click();
+    await expect(page.getByRole("heading", { name: "Delivery" })).toBeVisible();
+    await expect(page.getByRole("tab", { name: "Merge Queue" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    await page.getByRole("tab", { name: "Work items" }).click();
+    await expect(nav.locator('[aria-current="page"]')).toHaveText("Delivery");
+    await expect(page.getByRole("tab", { name: "Runs" })).toHaveCount(0);
+    await page.getByRole("tab", { name: "Initiatives" }).click();
+    await expect(page).toHaveURL(/tab=initiatives/);
+    await expect(nav.locator('[aria-current="page"]')).toHaveText("Delivery");
+    await nav.getByRole("link", { name: "Workflows" }).click();
+    const filter = page.getByLabel("Find a workflow");
+    await expect(page.getByRole("button", { name: "New run" })).toHaveCount(0);
+    await filter.fill(STUDIO_WORKFLOW);
+    await page.getByRole("link", { name: "Open in Studio", exact: true }).click();
+    await expect(page.getByRole("heading", { name: STUDIO_WORKFLOW, exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Save", exact: true })).toBeVisible();
+    await maybeShot(page, info.project.name, "studio-navigation");
+    if (compact) {
+      await more.click();
+      await expect(page.getByRole("menuitem", { name: "Workflows", exact: true })).toHaveAttribute(
+        "aria-current",
+        "page",
+      );
+      await expect(page.getByRole("menuitem", { name: "Runs", exact: true })).toBeVisible();
+      await expect(page.getByRole("menuitem", { name: "Health" })).toBeVisible();
+      await page.keyboard.press("Escape");
+    } else {
+      await expect(nav.locator('[aria-current="page"]')).toHaveText("Workflows");
+    }
+    await page.getByRole("link", { name: "Back to workflows" }).click();
+    await expect(filter).toHaveValue(STUDIO_WORKFLOW);
+    await expect(
+      page.getByRole("list", { name: "Workflows" }).getByRole("button", { pressed: true }),
+    ).toBeFocused();
+    await page.getByRole("button", { name: "Recent", exact: true }).click();
+    await expect(page.getByRole("link", { name: "Open in Studio", exact: true })).toHaveAttribute(
+      "href",
+      /place=project/,
+    );
+    await expect
+      .poll(() => page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth))
+      .toBeLessThanOrEqual(1);
+    await maybeShot(page, info.project.name, "workflows");
+    await page.keyboard.press("Control+k");
+    const command = page.getByRole("dialog", { name: "Command palette" });
+    await command.getByRole("combobox").fill(STUDIO_WORKFLOW);
+    await command.getByRole("option", { name: new RegExp(`${STUDIO_WORKFLOW}.*Project`) }).click();
+    await expect(page).toHaveURL(/\/editor\/.+place=project/);
+    await page.getByRole("link", { name: "Back to workflows" }).click();
+    await nav.getByRole("link", { name: "Runs", exact: true }).click();
+    await expect(nav.locator('[aria-current="page"]')).toHaveText("Runs");
+    await expect(page.getByRole("tablist", { name: "Delivery" })).toHaveCount(0);
   });
 
   test("Workflow Studio edits canvas preserving YAML comments via domain-wasm and saves with CAS over local yunta open", async ({
@@ -373,13 +491,151 @@ test.describe("Live Yunta Web Workspace", () => {
     expect(pageErrors).toEqual([]);
   });
 
-  test("Settings project CAS save persists edited YAML cleanly across reload", async ({
+  test("preview providers, pause to configure runners and continue the same run without launching it", async ({
     page,
   }, testInfo) => {
-    test.skip(
-      !BEARER_TOKEN || testInfo.project.name !== "chromium-desktop",
-      "Desktop Settings CAS live mutation test",
+    test.skip(!BEARER_TOKEN || !YUNTA_E2E_REPO, "Requires a seeded daemon");
+    const initialRuns = await providerRuns();
+    const token = await mintFreshWebToken();
+    await page.goto(`${BASE_URL}/inbox?t=${encodeURIComponent(token)}`, {
+      waitUntil: "networkidle",
+    });
+    await page.getByRole("button", { name: "New run", exact: true }).first().click();
+    const setup = page.getByRole("dialog", { name: "Start a run" });
+    await setup.getByLabel("Workflow", { exact: true }).selectOption("e2e-provider");
+    const provider = setup.getByLabel("Runner for write");
+    await expect(provider).toHaveValue("");
+    const plan = setup.getByRole("region", { name: "Run providers" });
+    await expect(provider).toHaveAccessibleDescription(
+      "Workflow default · builder · claude · sonnet",
     );
+    await provider.selectOption("alternate");
+    await expect(setup.getByText("Checking workflow readiness…")).toHaveCount(0);
+    await expect(provider).toHaveAccessibleDescription(
+      "This run only · alternate · codex · Automatic",
+    );
+    await setup.getByLabel(/^Request/).fill("Keep my pending request");
+    await plan.getByRole("button", { name: "Configure runners" }).click();
+    await expect(page.getByRole("heading", { name: "Runners", exact: true })).toBeFocused();
+    await expect(page.getByRole("button", { name: "Recheck and continue" })).toBeInViewport();
+    await page.getByRole("button", { name: /builder.*claude/ }).click();
+    await expect(page.getByLabel("Model", { exact: true })).toHaveValue("sonnet");
+    await maybeShot(page, testInfo.project.name, "settings-runners");
+    await page.getByLabel("Model", { exact: true }).fill("opus");
+    await expect(page.getByRole("button", { name: "Recheck and continue" })).toBeDisabled();
+    await expect(page.getByRole("button", { name: "Save", exact: true })).toBeEnabled();
+    await page.getByRole("button", { name: "Discard", exact: true }).click();
+    await page.getByRole("button", { name: "Discard changes", exact: true }).click();
+    await page.getByLabel("Model", { exact: true }).waitFor({ state: "hidden" });
+    await expect(page.getByRole("button", { name: /builder.*claude.*sonnet/ })).toBeVisible();
+    await page.getByRole("button", { name: "Recheck and continue" }).click();
+    await expect(setup.getByLabel(/^Request/)).toHaveValue("Keep my pending request");
+    await expect(provider).toHaveValue("alternate");
+    await expect(plan.getByText("Choose by step")).toHaveCount(0);
+    await expect(setup.getByText("Checking workflow readiness…")).toHaveCount(0);
+    await provider.scrollIntoViewIfNeeded();
+    await maybeShot(page, testInfo.project.name, "provider-selection");
+    const issues = setup.getByRole("alert", { name: "Preflight checks" });
+    if (!TEST_PROVIDER) {
+      await expect(issues).toBeVisible();
+      await expect(setup.getByRole("button", { name: "Start run", exact: true })).toBeDisabled();
+      await setup.getByRole("status").getByRole("button").click();
+      await expect(issues).toBeFocused();
+    }
+    await provider.selectOption("");
+    await expect(provider).toHaveValue("");
+    await expect(setup.getByText("Checking workflow readiness…")).toHaveCount(0);
+    await expect(provider).toHaveAccessibleDescription(
+      "Workflow default · builder · claude · sonnet",
+    );
+    expect(await setup.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+    expect(await providerRuns()).toEqual(initialRuns);
+  });
+
+  test("configure a runner, start with its model and preserve the workflow default", async ({
+    page,
+  }, testInfo) => {
+    test.skip(!TEST_PROVIDER || !BEARER_TOKEN || !YUNTA_E2E_REPO, "Requires --with-test-provider");
+    const initialRuns = await providerRuns();
+    const read = (file: string) => readFileSync(join(YUNTA_E2E_REPO, ".yunta", file), "utf8");
+    const workflow = read("workflows/e2e-provider.yaml");
+    const token = await mintFreshWebToken();
+    await page.goto(`${BASE_URL}/inbox?t=${encodeURIComponent(token)}`, {
+      waitUntil: "networkidle",
+    });
+    await page.getByRole("button", { name: "New run", exact: true }).first().click();
+    const setup = page.getByRole("dialog", { name: "Start a run" });
+    await setup.getByLabel("Workflow", { exact: true }).selectOption("e2e-provider");
+    const choice = setup.getByLabel("Runner for write");
+    const start = setup.getByRole("button", { name: "Start run", exact: true });
+    await expect(choice).toHaveAccessibleDescription(
+      "Workflow default · builder · claude · sonnet",
+    );
+    await expect(setup.getByRole("alert", { name: "Preflight checks" })).toBeVisible();
+    await expect(start).toBeDisabled();
+    const request = "Summarize this project with the backup provider";
+    await setup.getByLabel(/^Request/).fill(request);
+    await setup.getByRole("button", { name: "Configure runners" }).click();
+    const search = page.getByLabel("Search settings", { exact: true });
+    await search.fill("builder");
+    await page.getByRole("button", { name: "Add runner", exact: true }).click();
+    const add = page.getByRole("dialog", { name: "Add runner", exact: true });
+    const runner = `backup-${testInfo.project.name}`;
+    await add.getByLabel("Name", { exact: true }).fill(runner);
+    await add.getByRole("combobox", { name: "Provider", exact: true }).selectOption("codex");
+    await add.getByLabel("Model (optional)").fill("gpt-5.3-codex");
+    await add.getByRole("button", { name: "Add to draft" }).click();
+    await expect(search).toHaveValue("");
+    const created = page.getByRole("button", { name: new RegExp(`^${runner}.*codex`) });
+    await expect(created).toBeFocused();
+    await expect(created).toBeInViewport();
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await expect(page.getByText("Configuration saved.", { exact: true })).toBeVisible();
+    const saved = read("config.yaml");
+    expect(saved).toContain(runner);
+    await expect(page.getByRole("button", { name: "Recheck and continue" })).toBeInViewport();
+    await page.getByRole("button", { name: "Recheck and continue" }).click();
+    await expect(setup.getByLabel(/^Request/)).toHaveValue(request);
+    await expect(choice).toHaveAccessibleDescription(/Workflow default · builder/);
+    await choice.selectOption(runner);
+    await expect(choice.locator("option:checked")).toHaveText(runner);
+    await expect(choice).toHaveAccessibleDescription(
+      `This run only · ${runner} · codex · gpt-5.3-codex`,
+    );
+    await expect(start).toBeEnabled();
+    expect(await providerRuns()).toEqual(initialRuns);
+    await maybeShot(page, testInfo.project.name, "alternate-ready");
+    await start.click();
+    await page.waitForURL(/\/runs\/[a-z0-9]+/i);
+    const run_id = new URL(page.url()).pathname.split("/")[2];
+    await expect
+      .poll(async () => (await rpcCall<{ status: string }>("run.get", { run_id })).status, {
+        timeout: 15_000,
+      })
+      .toBe("finished");
+    expect((await providerRuns()).filter((id) => !initialRuns.includes(id))).toEqual([run_id]);
+    const events = await rpcCall<{
+      items: { body: { kind: string; provider?: string; requested_model?: string } }[];
+    }>("run.events", { run_id });
+    const sessions = events.items
+      .map((event) => event.body)
+      .filter((body) => body.kind === "session_opened");
+    expect(sessions).toMatchObject([{ provider: "codex", requested_model: "gpt-5.3-codex" }]);
+    expect(JSON.stringify(events.items)).toContain("Summary from the configured runner");
+    expect(read("config.yaml")).toBe(saved);
+    expect(read("workflows/e2e-provider.yaml")).toBe(workflow);
+    const preview = await rpcCall<{ execution: { steps: { runners: string[] }[] }; ok: boolean }>(
+      "run.preflight",
+      { workflow: "e2e-provider" },
+    );
+    expect(preview.execution.steps[0]?.runners).toEqual(["builder"]);
+    expect(preview.ok).toBe(false);
+  });
+
+  test("Settings project CAS save persists fields and Advanced YAML together across reload", async ({
+    page,
+  }, testInfo) => {
+    test.skip(!BEARER_TOKEN || !YUNTA_E2E_REPO, "Settings CAS live mutation test");
 
     const consoleErrors: string[] = [];
     const pageErrors: string[] = [];
@@ -393,21 +649,38 @@ test.describe("Live Yunta Web Workspace", () => {
       waitUntil: "networkidle",
     });
 
+    await page.getByRole("button", { name: "Advanced YAML" }).click();
     const editor = page.getByLabel("project configuration YAML");
     await expect(editor).toBeVisible();
     const current = await editor.inputValue();
-    const updated = `${current.trimEnd()}\n# e2e-settings-cas-saved\n`;
+    const marker = `# e2e-settings-cas-saved-${testInfo.project.name}`;
+    const updated = `${current.trimEnd()}\n${marker}\n`;
     await editor.fill(updated);
+    await page.getByRole("button", { name: "Fields", exact: true }).click();
+    await expect(page.getByLabel("Configuration category")).toBeAttached();
+    if (await page.getByLabel("Configuration category").isVisible())
+      await page.getByLabel("Configuration category").selectOption("Workspace");
+    else await page.getByRole("button", { name: "Workspace", exact: true }).click();
+    const template = `yunta/${"$"}{workflow.name}/${"$"}{run.short_id}`;
+    await page.getByLabel("Branch template", { exact: true }).fill(template);
+    await expect(page.getByText("Resolved branch", { exact: true })).toBeVisible();
+    await maybeShot(page, testInfo.project.name, "workspace-naming");
 
     await page.getByRole("button", { name: "Preview diff" }).click();
-    await expect(page.getByText("# e2e-settings-cas-saved").first()).toBeVisible();
-
-    await page.getByRole("button", { name: "Save" }).click();
+    const review = page.getByRole("dialog", { name: "Diff preview before save" });
+    await expect(review.getByText(marker).first()).toBeVisible();
+    await review.getByRole("button", { name: "Save", exact: true }).click();
     await expect(page.getByRole("status").filter({ hasText: /configuration saved/i })).toBeVisible({
       timeout: 10_000,
     });
 
     await page.reload({ waitUntil: "networkidle" });
+    await expect(page.getByLabel("Configuration category")).toBeAttached();
+    if (await page.getByLabel("Configuration category").isVisible())
+      await page.getByLabel("Configuration category").selectOption("Workspace");
+    else await page.getByRole("button", { name: "Workspace", exact: true }).click();
+    await expect(page.getByLabel("Branch template", { exact: true })).toHaveValue(template);
+    await page.getByRole("button", { name: "Advanced YAML" }).click();
     await expect(page.getByLabel("project configuration YAML")).toHaveValue(
       /# e2e-settings-cas-saved/,
     );
@@ -910,4 +1183,132 @@ test.describe("Live Yunta Web Workspace", () => {
     expect(consoleErrors).toEqual([]);
     expect(pageErrors).toEqual([]);
   });
+});
+
+test("recover a failed run without losing the open review", async ({ page }, info) => {
+  test.setTimeout(75000);
+  test.skip(
+    !BEARER_TOKEN || !YUNTA_E2E_REPO || !SEEDED_LINES,
+    "Requires the live workspace fixture",
+  );
+  const workflow = `recover-${info.project.name}`;
+  const check = `.yunta/workflows/${workflow}.yaml`;
+  const proof = `${workflow}.txt`;
+  const record = (name: string, contents: string) => {
+    writeFileSync(join(YUNTA_E2E_REPO, name), contents);
+    const git = (...args: string[]) => execFileSync("git", ["-C", YUNTA_E2E_REPO, ...args]);
+    git("add", "--", name);
+    git("commit", "-qm", `Add ${name}`, "--", name);
+  };
+  record(
+    check,
+    `version: 1
+defaults:
+  on_failure: { "*": { retry: 1 } }
+nodes:
+  check:
+    kind: command
+    script: |
+      test -s ${proof} || { echo 'Missing receipt' >&2; exit 7; }
+`,
+  );
+  const query = new URLSearchParams({
+    t: await mintFreshWebToken(),
+    place: SEEDED_PLACE,
+    lines: SEEDED_LINES,
+  });
+  await page.goto(`${BASE_URL}/runs/${SEEDED_RUN_ID}/decisions/${SEEDED_DECISION_ID}?${query}`, {
+    waitUntil: "networkidle",
+  });
+  const before = page.url();
+  const draft = page.getByLabel(`Add note on L${SEEDED_LINES}`);
+  const text = "Keep the review in progress";
+  await draft.fill(text);
+  await draft.evaluate((el) => (el as HTMLTextAreaElement).setSelectionRange(5, 15, "backward"));
+  const assertDraft = async () => {
+    await expect(draft).toBeFocused();
+    await expect(draft).toHaveValue(text);
+    expect(
+      await draft.evaluate((element) => {
+        const el = element as HTMLTextAreaElement;
+        return [el.selectionStart, el.selectionEnd, el.selectionDirection];
+      }),
+    ).toEqual([5, 15, "backward"]);
+    expect(page.url()).toBe(before);
+  };
+  const failed = await rpcCall<{ id: string; failures: { exit_code: number }[] }>("run.start", {
+    workflow,
+    ask_always: true,
+  });
+  expect(failed.failures.map((f) => f.exit_code)).toEqual([7, 7]);
+  const notice = page.getByRole("button", { name: /Review failures/ });
+  await expect(notice).toBeVisible({ timeout: 10000 });
+  await assertDraft();
+  const dialog = page.getByRole("dialog");
+  for (let i = 0; i < 60 && !(await notice.evaluate((el) => el === document.activeElement)); i++) {
+    await page.keyboard.press("Shift+Tab");
+  }
+  await expect(notice).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(dialog).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+  await assertDraft();
+  await notice.click();
+  await expect(dialog.getByRole("listitem").filter({ hasText: "Exit 7" })).toHaveCount(2);
+  await maybeShot(page, info.project.name, "failure-review");
+  await dialog.getByRole("button", { name: "Stop run…" }).click();
+  await dialog.getByRole("button", { name: "Stop run", exact: true }).click();
+  await expect(dialog.getByRole("heading", { name: "Run stopped" })).toBeVisible();
+  const get = (run_id: string) =>
+    rpcCall<{ status: string; corrects?: string }>("run.get", { run_id });
+  expect((await get(failed.id)).status).toBe("stopped");
+  record(proof, "Receipt\n");
+  await dialog.getByRole("button", { name: "Prepare correction" }).click();
+  const setup = page.getByRole("dialog", { name: "Run a correction" });
+  await setup.getByRole("button", { name: "Start run" }).click();
+  await dialog.getByRole("button", { name: "Verify receipt" }).click();
+  await expect(dialog.getByText("Receipt verified", { exact: true })).toBeVisible();
+  const href = await dialog.getByRole("link", { name: "Open run details" }).getAttribute("href");
+  const corrected = href?.split("/").pop() ?? "";
+  expect(corrected).not.toBe(failed.id);
+  expect((await get(corrected)).corrects).toBe(failed.id);
+  expect((await get(failed.id)).status).toBe("stopped");
+  await maybeShot(page, info.project.name, "verified-correction");
+  if (info.project.name === "chromium-desktop")
+    await page.setViewportSize({ width: 390, height: 844 });
+  await dialog.getByRole("button", { name: "Back to my work" }).click();
+  await assertDraft();
+  await expect(draft).toBeInViewport();
+  await page.goto(`${BASE_URL}/inbox`, { waitUntil: "networkidle" });
+  await page.getByRole("link", { name: "Resume private note" }).click();
+  await assertDraft();
+  await page
+    .getByRole("button", { name: /approve/i })
+    .first()
+    .click();
+  const sign = page.getByRole("button", { name: /sign approve/i });
+  await expect(sign).toBeVisible();
+  await expect(page.getByText(/One private note stays in this tab/)).toBeVisible();
+  const unopened = page.getByRole("checkbox");
+  if (await unopened.count()) await unopened.first().check();
+  await expect(sign).toBeEnabled();
+  await page.context().setOffline(true);
+  try {
+    await expect(sign).toBeDisabled();
+    await expect(page.getByText(/Signing is paused/)).toBeVisible();
+    await rpcCall("decision.note", {
+      run_id: SEEDED_RUN_ID,
+      decision_id: SEEDED_DECISION_ID,
+      part: { kind: "changed_file", path: SEEDED_PLACE.slice(5) },
+      text: "Recheck this diff before approval.",
+    });
+  } finally {
+    await page.context().setOffline(false);
+  }
+  await expect(page.getByText(/Cancel and inspect the updated state/i)).toBeVisible();
+  await expect(sign).toBeDisabled();
+  await page.getByRole("button", { name: "Back", exact: true }).click();
+  await expect(draft).toHaveValue(text);
+  await expect(page.getByText(/your private note is from revision/i)).toBeVisible();
 });

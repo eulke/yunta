@@ -225,6 +225,8 @@ pub struct PlanReviewState {
     pub horizontal_pan: usize,
     pub show_proof: bool,
     pub target_cursor: usize,
+    /// Cursor, vertical offset and pan in the other view of the same task.
+    other_view: (usize, usize, usize),
     pub visual_anchor: Option<usize>,
     pub visual_end: Option<usize>,
     pub note_draft: Option<ActiveNoteDraft>,
@@ -238,6 +240,7 @@ pub struct PlanReviewState {
     pub typing_question: Option<TextEditBuffer>,
     pub prior_question_answer: Option<String>,
     pub confirm: Option<ConfirmState>,
+    feedback: BTreeMap<OptionId, TextEditBuffer>,
     /// The confirmation sent to the daemon and not yet answered: it comes back with what the
     /// person typed when the engine refuses it.
     pub in_flight: Option<ConfirmState>,
@@ -309,6 +312,7 @@ impl PlanReviewState {
             horizontal_pan: 0,
             show_proof: false,
             target_cursor: 0,
+            other_view: (0, 0, 0),
             visual_anchor: None,
             visual_end: None,
             note_draft: None,
@@ -320,6 +324,7 @@ impl PlanReviewState {
             typing_question: None,
             prior_question_answer: None,
             confirm: None,
+            feedback: BTreeMap::new(),
             in_flight: None,
             asked_withheld: None,
             reading: false,
@@ -359,11 +364,16 @@ impl PlanReviewState {
             let has_operation_inputs = !self.decision.operation_inputs.is_empty();
             out.push(PlanPlace {
                 kind: PlanPlaceKind::TheChange,
-                label: if self.decision.plan.is_none() && has_operation_inputs {
-                    "operation inputs".to_string()
+                label: if self.decision.kind == yunta_domain::event::DecisionKind::Failure {
+                    "failed step"
+                } else if self.decision.plan.is_none() && has_operation_inputs {
+                    "operation inputs"
+                } else if self.decision.plan.is_none() {
+                    "decision"
                 } else {
-                    "the change".to_string()
-                },
+                    "the change"
+                }
+                .to_string(),
                 caution: has_major_finding || has_operation_inputs,
                 note_count: plan_notes,
             });
@@ -534,6 +544,7 @@ impl PlanReviewState {
         self.scroll = 0;
         self.horizontal_pan = 0;
         self.show_proof = false;
+        self.other_view = (0, 0, 0);
         self.target_cursor = 0;
         self.clear_visual_selection();
         self.validation_error = None;
@@ -634,10 +645,48 @@ impl PlanReviewState {
     pub fn toggle_proof(&mut self) {
         if matches!(self.active_place_kind(), PlanPlaceKind::Task(_)) {
             self.show_proof = !self.show_proof;
-            self.scroll = 0;
-            self.target_cursor = 0;
+            std::mem::swap(&mut self.other_view.0, &mut self.target_cursor);
+            std::mem::swap(&mut self.other_view.1, &mut self.scroll);
+            std::mem::swap(&mut self.other_view.2, &mut self.horizontal_pan);
             self.clear_visual_selection();
         }
+    }
+
+    /// Move to the first line of the next file, wrapping inside the selected task.
+    pub(crate) fn next_file(&mut self) {
+        let targets = self.note_targets();
+        let mut first = None;
+        for (idx, target) in targets.iter().enumerate() {
+            if target.line != Some(1)
+                || !matches!(target.part, Part::Change { .. } | Part::ProofFile { .. })
+            {
+                continue;
+            }
+            first.get_or_insert(idx);
+            if idx > self.target_cursor {
+                first = Some(idx);
+                break;
+            }
+        }
+        if let Some(idx) = first {
+            self.target_cursor = idx;
+            self.scroll = idx;
+            self.horizontal_pan = 0;
+            self.clear_visual_selection();
+        }
+    }
+
+    /// Named shortcuts only arm an unambiguous option in the engine's menu.
+    pub(crate) fn option_shortcut(&self, key: char) -> Option<usize> {
+        let mut offered = self.decision.menu.iter().enumerate().filter(|(_, entry)| {
+            entry.offered
+                && matches!(
+                    (key, entry.option.as_str()),
+                    ('a', "approve" | "accept") | ('x', "adjust")
+                )
+        });
+        let (index, _) = offered.next()?;
+        offered.next().is_none().then_some(index + 1)
     }
 
     /// Computes addressable note targets for the currently selected place,
@@ -1043,14 +1092,25 @@ impl PlanReviewState {
             || self.decision.menu != fresh.menu
             || self.decision.operation_inputs != fresh.operation_inputs
             || self.decision.config_drift != fresh.config_drift;
+        if self.decision.plan != fresh.plan || self.decision.proof_files != fresh.proof_files {
+            self.other_view = (0, 0, 0);
+            self.target_cursor = 0;
+            self.scroll = 0;
+            self.horizontal_pan = 0;
+            self.clear_visual_selection();
+        }
         self.decision = fresh;
         self.review_rev = new_review_rev;
         self.review_rev_verified = true;
-        if changed {
-            if let Some(refusal) = self.confirm.take().and_then(|confirm| confirm.refusal) {
-                // The engine's words outlive the confirmation the fresh view no longer holds.
-                self.validation_error = Some(refusal);
-            }
+        if changed && self.confirm.is_some() {
+            let reason = self
+                .confirm
+                .as_ref()
+                .and_then(|confirm| confirm.refusal.clone())
+                .unwrap_or_else(|| {
+                    format_plan_review_message(PlanReviewMessage::ReviewChangedDisarmed)
+                });
+            self.disarm_confirm(Some(reason));
         }
         if matches!(
             self.validation_error.as_deref(),
@@ -1235,9 +1295,22 @@ impl PlanReviewState {
         }
     }
 
+    pub(crate) fn has_unsent_work(&self) -> bool {
+        !self.saved_drafts.is_empty()
+            || !self.feedback.is_empty()
+            || !self.question_answers.is_empty()
+            || self.typing_question.is_some()
+            || !self.in_flight_notes.is_empty()
+    }
+
     /// Disarms any active confirmation (for example on disconnect or `Ctrl+Z` suspend).
     pub fn disarm_confirm(&mut self, reason: Option<String>) {
-        self.confirm = None;
+        if let Some(confirm) = self.confirm.take() {
+            if !confirm.answer_text.is_empty() {
+                self.feedback
+                    .insert(confirm.entry.option, confirm.answer_text);
+            }
+        }
         if let Some(msg) = reason {
             self.validation_error = Some(msg);
         }
@@ -1336,7 +1409,7 @@ impl PlanReviewState {
                 .count();
             Some((answered, qdoc.questions.len()))
         });
-        let consequences = format_confirm_consequences_with_answers(
+        let mut consequences = format_confirm_consequences_with_answers(
             ordinal,
             entry,
             &self.decision,
@@ -1351,10 +1424,29 @@ impl PlanReviewState {
                 TextEditBuffer::from_text(grant.amount.clone())
             });
 
+        if !self.saved_drafts.is_empty() {
+            let count = self.saved_drafts.len();
+            let label = if count == 1 {
+                "private draft stays"
+            } else {
+                "private drafts stay"
+            };
+            consequences.push(format!("{count} {label} unsent."));
+        }
+        if let Some(questions) = &self.decision.questions {
+            for question in &questions.questions {
+                if let Some(answer) = self.question_answers.get(question.id.as_str()) {
+                    let assumption = question.assumes.as_deref().filter(|v| *v != answer);
+                    let change =
+                        assumption.map_or_else(String::new, |was| format!(" (assumption: {was})"));
+                    consequences.push(format!("{} = {answer}{change}", question.id));
+                }
+            }
+        }
         let mut confirm = ConfirmState {
             option_index: idx,
             entry: entry.clone(),
-            answer_text,
+            answer_text: self.feedback.remove(&entry.option).unwrap_or(answer_text),
             refusal: None,
             consequences,
             wrapped_lines: Vec::new(),

@@ -23,6 +23,8 @@ mod unix_mcp_stdio_e2e {
     use tempfile::TempDir;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::process::{Child, ChildStdin, ChildStdout, Command as TokioCommand};
+    use yunta::commands::CliTransport;
+    use yunta::SocketRpcTransport;
     use yunta_domain::event::{Actor, Surface};
     use yunta_domain::id::{RunId, Timestamp};
     use yunta_engine::engine::{Clock, Engine};
@@ -59,6 +61,15 @@ nodes:
       - { id: revise, label: Revise, to: plan, max: 2 }
 "#;
 
+    const FAILED_CHECK: &str = r#"version: 1
+defaults:
+  on_failure: { command: { retry: 1 }, "*": ask }
+nodes:
+  check:
+    kind: command
+    script: "exit 7"
+"#;
+
     const OTHER_WF: &str = r#"version: 1
 description: Separate workflow for mismatch testing
 defaults:
@@ -83,6 +94,7 @@ nodes:
         std::fs::write(project.join(".yunta/config.yaml"), CFG_YAML).unwrap();
         std::fs::write(project.join(".yunta/workflows/gated.yaml"), GATED_WF).unwrap();
         std::fs::write(project.join(".yunta/workflows/other.yaml"), OTHER_WF).unwrap();
+        std::fs::write(project.join(".yunta/workflows/check.yaml"), FAILED_CHECK).unwrap();
 
         for args in [
             &["init", "-b", "main"][..],
@@ -179,6 +191,12 @@ nodes:
             let init_resp = self.recv().await;
             assert_eq!(init_resp["id"], "init-1");
             assert_eq!(init_resp["result"]["serverInfo"]["name"], "yunta");
+            let guide = init_resp["result"]["instructions"].as_str().unwrap();
+            assert!(
+                guide.contains("project_init")
+                    && guide.contains("run_preflight")
+                    && guide.contains("explicit approval")
+            );
             self.send(&json!({
                 "jsonrpc": "2.0",
                 "method": "notifications/initialized"
@@ -221,6 +239,117 @@ nodes:
                 let _ = self.child.start_kill();
             }
         }
+    }
+
+    /// A successful read of a failed check does not imply a successful run.
+    /// Reached by: `crates/mcp/src/lib.rs`, `crates/server/src/dispatch.rs`
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stdio_failure_evidence_precedes_explicit_stop_and_replay_refusal() {
+        let tmp = TempDir::new().unwrap();
+        let (daemon, _engine, project) = setup_seeded_daemon(tmp.path()).await;
+        let socket = daemon.socket_path().to_str().unwrap();
+        let mut client = StdioMcpProcess::spawn(&project, &["--socket", socket, "mcp"]).await;
+        let start = client
+            .call_tool(json!(1), "run_start", json!({"workflow":"check"}))
+            .await;
+        let run = &start["result"]["structuredContent"];
+        assert_eq!(run["status"], "waiting", "{start}");
+        let run_id = &run["id"];
+        let decision_id = &run["decisions"][0]["id"];
+        let read = client
+            .call_tool(json!(2), "run_get", json!({"run_id":run_id}))
+            .await;
+        assert_eq!(read["result"]["isError"], false);
+        let handoff = read["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            handoff.contains("decision_get")
+                && handoff.contains(decision_id.as_str().unwrap())
+                && handoff.contains("pause for the user"),
+            "{handoff}"
+        );
+        let attempts = &read["result"]["structuredContent"]["failures"];
+        assert_eq!(attempts.as_array().unwrap().len(), 2);
+        assert_eq!(attempts[1]["exit_code"], 7);
+        let request = |option: &str, token: &Value| {
+            json!({
+                "run_id":run_id, "decision_id":decision_id, "option":option,
+                "confirmation_token":token
+            })
+        };
+        let preview = client
+            .call_tool(
+                json!(3),
+                "decision_resolve",
+                json!({
+                    "run_id":run_id, "decision_id":decision_id, "option":"retry"
+                }),
+            )
+            .await;
+        let data = &preview["error"]["data"];
+        assert_eq!(data["failure"], attempts[1], "{preview}");
+        assert_eq!(data["answers"], json!({}));
+        assert!(preview["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("approval"));
+        let target = &read["result"]["structuredContent"]["target"];
+        assert!(target.is_object(), "{read}");
+        assert_eq!(&data["target"], target, "{preview}");
+        assert!(preview["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(target["project_id"].as_str().unwrap()));
+        assert!(data["consequences"].to_string().contains("same commit"));
+        let change = client
+            .call_tool(
+                json!(4),
+                "decision_resolve",
+                request("stop", &data["confirmation_token"]),
+            )
+            .await;
+        assert_eq!(
+            change["error"]["data"]["code"],
+            "confirmation_token_mismatch"
+        );
+        assert!(change["error"]["data"]["remedy"]
+            .as_str()
+            .unwrap()
+            .contains("preview"));
+        let stop = client
+            .call_tool(
+                json!(5),
+                "decision_resolve",
+                json!({
+                    "run_id":run_id, "decision_id":decision_id, "option":"stop"
+                }),
+            )
+            .await;
+        let payload = request("stop", &stop["error"]["data"]["confirmation_token"]);
+        let accepted = client
+            .call_tool(json!(6), "decision_resolve", payload.clone())
+            .await;
+        assert_eq!(
+            accepted["result"]["structuredContent"]["run"]["status"], "stopped",
+            "{accepted}"
+        );
+        let duplicate = client
+            .call_tool(json!(7), "decision_resolve", payload)
+            .await;
+        assert_eq!(duplicate["error"]["code"], -32002, "{duplicate}");
+        assert!(duplicate["error"]["data"]["remedy"]
+            .as_str()
+            .unwrap()
+            .contains("run_get"));
+        let outcome = client
+            .call_tool(json!(8), "run_get", json!({"run_id":run_id}))
+            .await;
+        assert_eq!(outcome["result"]["structuredContent"]["status"], "stopped");
+        assert_eq!(
+            outcome["result"]["structuredContent"]["failures"],
+            *attempts
+        );
+        client.close().await;
+        daemon.stop().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -316,6 +445,10 @@ nodes:
             resolve_tool["inputSchema"]["properties"]["confirmation_token"]["type"],
             "string"
         );
+        assert!(resolve_tool["description"]
+            .as_str()
+            .unwrap()
+            .contains("preview"));
         let graph_tool = tools
             .iter()
             .find(|t| t["name"] == "workflow_graph")
@@ -590,20 +723,18 @@ nodes:
             "step-1 -32002 payload must disclose consequences"
         );
 
-        // Add a valid note advancing `review_rev`, invalidating `stale_tok`.
-        let valid_note = mcp
-            .call_tool(
-                json!(31),
-                "decision_note",
-                json!({
-                    "run_id": run_id,
-                    "decision_id": dec_id,
-                    "part": { "kind": "plan" },
-                    "text": "Advance review revision"
-                }),
-            )
-            .await;
-        assert_eq!(valid_note["result"]["isError"], Value::Bool(false));
+        let web = SocketRpcTransport::new(daemon.socket_path().to_path_buf(), Surface::Web, false);
+        web.invoke(
+            yunta_protocol::methods::Method::DecisionNote,
+            json!({
+                "run_id": run_id,
+                "decision_id": dec_id,
+                "part": { "kind": "plan" },
+                "text": "Advance review revision"
+            }),
+        )
+        .await
+        .unwrap();
 
         let stale_attempt = mcp
             .call_tool(
@@ -625,6 +756,16 @@ nodes:
         assert_eq!(
             stale_attempt["error"]["data"]["code"],
             "stale_confirmation_token"
+        );
+        assert!(stale_attempt["error"]["data"]["remedy"]
+            .as_str()
+            .unwrap()
+            .contains("decision_get"));
+        let replay = mcp.call_tool(json!("32-replay"), "decision_resolve",
+            json!({"run_id": run_id, "decision_id": dec_id, "option":"approve", "confirmation_token":stale_tok})).await;
+        assert_eq!(
+            replay["error"]["data"]["code"],
+            "invalid_confirmation_token"
         );
         let fresh_tok = stale_attempt["error"]["data"]["confirmation_token"]
             .as_str()
@@ -671,6 +812,14 @@ nodes:
             committed["result"]["isError"],
             Value::Bool(false),
             "step-2 commit with fresh token must succeed: {committed}"
+        );
+
+        let verified = mcp
+            .call_tool(json!("33-verify"), "run_verify", json!({"run_id":run_id}))
+            .await;
+        assert_eq!(
+            verified["result"]["structuredContent"]["ok"], true,
+            "{verified}"
         );
 
         // Re-sending the identical option on an already-resolved decision is idempotent (succeeds).
@@ -763,6 +912,11 @@ nodes:
             Value::Bool(false)
         );
 
+        let waiting = mcp
+            .call_tool(json!("pending"), "run_start", json!({"workflow":"check"}))
+            .await;
+        let waiting = &waiting["result"]["structuredContent"];
+        assert_eq!(waiting["status"], "waiting");
         mcp.close().await;
 
         // 9. RBAC / policy refusal -> exact JSON-RPC -32003 using Viewer token over remote HTTP!
@@ -795,6 +949,31 @@ nodes:
             &["--server", &remote_url, "--token", &viewer_tok, "mcp"],
         )
         .await;
+        let read_only = viewer_mcp
+            .call_tool(
+                json!("viewer-read"),
+                "run_get",
+                json!({"run_id":waiting["id"]}),
+            )
+            .await;
+        let snapshot = &read_only["result"]["structuredContent"];
+        assert_eq!(
+            snapshot["decisions"][0]["can_resolve"], false,
+            "{read_only}"
+        );
+        assert_eq!(snapshot["failures"][1]["exit_code"], 7, "{read_only}");
+        assert!(
+            read_only["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("read only"),
+            "{read_only}"
+        );
+        let refusal = viewer_mcp.call_tool(json!("viewer-preview"), "decision_resolve", json!({
+            "run_id": waiting["id"], "decision_id": waiting["decisions"][0]["id"], "option":"retry"
+        })).await;
+        assert_eq!(refusal["error"]["code"], -32003, "{refusal}");
+        assert!(refusal["error"]["data"].get("confirmation_token").is_none());
         let denied = viewer_mcp
             .call_tool(
                 json!("rbac-1"),

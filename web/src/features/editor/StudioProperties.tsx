@@ -1,0 +1,231 @@
+import { X } from "lucide-react";
+import type { ReactNode } from "react";
+import { Button } from "../../components/ui";
+import type { WasmGraphNode, WorkflowEditOp } from "../../lib/domainWasm";
+
+const labels: Record<string, string> = {
+  run: "Command",
+  mcp: "MCP servers",
+  plan: "Plan source",
+  spec: "Specification",
+  when: "Run when",
+  knowledge_rag: "Knowledge sources",
+  max_weighted_tokens: "Weighted token limit",
+};
+
+const choices: Record<string, string[]> = {
+  permissions: ["read", "edit"],
+  ask: ["always", "when_needed"],
+  loads: ["run", "person"],
+  independence: ["session", "provider", "model"],
+  external: ["pull_request"],
+  if_missing: ["fail", "skip"],
+};
+
+const lists = new Set([
+  "shows",
+  "context",
+  "runners",
+  "skills",
+  "criteria",
+  "secrets",
+  "mcp",
+  "knowledge_rag",
+  "allows_protected_proposal",
+  "approvers",
+]);
+const mappings = new Set(["attributes", "outputs", "inputs", "gates", "defaults"]);
+const flags = new Set(["standby", "invariant", "draft", "repeatable"]);
+const mainFields: Record<string, string[]> = {
+  agent: ["runner", "runners", "prompt"],
+  tasks: ["plan", "concurrency", "prompt"],
+  gate: ["message"],
+  command: ["run", "script"],
+  pull_request: ["title", "base", "draft"],
+  call: ["workflow", "inputs"],
+};
+
+export function propertyName(key: string) {
+  return labels[key] ?? key.charAt(0).toUpperCase() + key.slice(1).replaceAll("_", " ");
+}
+
+export type PropertyDraft = { kind: "property"; key: string; value: string };
+export type ApplyEdit = (edit: WorkflowEditOp, then?: WorkflowEditOp) => boolean;
+
+export function StudioProperties({
+  connections,
+  node,
+  properties,
+  peers,
+  readOnly,
+  draft,
+  setDraft,
+  apply,
+}: {
+  connections: ReactNode;
+  node: WasmGraphNode | null;
+  properties: [string, string | null][];
+  peers: string[];
+  readOnly: boolean;
+  draft: PropertyDraft | null;
+  setDraft: (draft: PropertyDraft | null) => void;
+  apply: ApplyEdit;
+}) {
+  const id = node?.id ?? null;
+  const keys = new Map(properties);
+  const first = mainFields[node?.kind ?? ""] ?? [];
+  const existing = properties.filter(([, value]) => value !== null).map(([key]) => key);
+  const primary = first.filter((key) => existing.includes(key));
+  const remaining = existing.filter((key) => !primary.includes(key));
+  const absent = properties.filter(([, value]) => value === null).map(([key]) => key);
+  const adding = draft && absent.includes(draft.key) ? draft.key : null;
+  const field = (key: string) => {
+    const name = propertyName(key);
+    const saved = keys.get(key) ?? "";
+    const pending = draft?.key === key;
+    const value = pending ? draft.value : saved;
+    const other =
+      node?.kind === "command" && (key === "script" || key === "run")
+        ? key === "run"
+          ? "script"
+          : "run"
+        : null;
+    const replace = other && existing.includes(other) ? other : null;
+    const required = Boolean(other) || key === "plan" || key === "workflow";
+    const format = lists.has(key) ? "YAML list" : mappings.has(key) ? "YAML map" : null;
+    const options =
+      key === "on_expiry"
+        ? node?.options.map((o) => o.id)
+        : key === "recommended_by"
+          ? peers
+          : flags.has(key)
+            ? ["true", "false"]
+            : choices[key];
+    const multiline =
+      format ||
+      ["prompt", "message", "script", "description", "when"].includes(key) ||
+      value.includes("\n");
+    const attrs = {
+      "aria-label": name,
+      value,
+      disabled: readOnly || (!!draft && !pending),
+      onChange: (
+        event: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>,
+      ) => {
+        const text = event.target.value;
+        setDraft(text === saved && key !== adding ? null : { kind: "property", key, value: text });
+      },
+    };
+    return (
+      <form
+        key={key}
+        data-pending={pending}
+        className="space-y-1"
+        onKeyDown={(event) => {
+          if (!pending) return;
+          if (event.key === "Escape") setDraft(null);
+          if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+            event.preventDefault();
+            event.currentTarget.requestSubmit();
+          }
+        }}
+        onSubmit={(event) => {
+          event.preventDefault();
+          if (!pending || !value.trim()) return;
+          if (
+            apply(
+              { op: "set_key", node: id, key, value },
+              replace ? { op: "remove_key", node: id, key: replace } : undefined,
+            )
+          )
+            setDraft(null);
+        }}
+      >
+        <div className="flex items-center justify-between gap-1">
+          <span className="font-medium text-ink-primary">{name}</span>
+          {format && <span className="text-caption text-ink-muted">{format}</span>}
+          {!readOnly && !required && key !== adding && !draft && (
+            <Button
+              size="sm"
+              variant="ghost"
+              aria-label={`Remove ${name}`}
+              onClick={() => apply({ op: "remove_key", node: id, key })}
+            >
+              <X size={15} />
+            </Button>
+          )}
+        </div>
+        {options ? (
+          <select {...attrs}>
+            <option value="">Choose…</option>
+            {options.map((o) => (
+              <option key={o} value={o}>
+                {o}
+              </option>
+            ))}
+          </select>
+        ) : multiline ? (
+          <textarea
+            {...attrs}
+            rows={Math.min(7, Math.max(2, value.split("\n").length, Math.ceil(value.length / 42)))}
+            placeholder={
+              lists.has(key) ? "[item, item]" : mappings.has(key) ? "{key: value}" : name
+            }
+          />
+        ) : (
+          <input
+            {...attrs}
+            type={["attempts", "max_weighted_tokens"].includes(key) ? "number" : "text"}
+            min={0}
+          />
+        )}
+        {replace && (
+          <p className="text-caption text-ink-muted">
+            Applying this value replaces {propertyName(replace)}.
+          </p>
+        )}
+        {pending && (
+          <div className="flex justify-end gap-1">
+            <Button size="sm" variant="ghost" onClick={() => setDraft(null)}>
+              Cancel
+            </Button>
+            <Button type="submit" variant="primary" size="sm" disabled={!value.trim()}>
+              {key === adding ? "Add property" : "Apply"}
+            </Button>
+          </div>
+        )}
+      </form>
+    );
+  };
+
+  return (
+    <>
+      {primary.length > 0 && (
+        <section className="studio-primary space-y-3">{primary.map(field)}</section>
+      )}
+      {connections}
+      <section className="space-y-3">
+        {remaining.map(field)}
+        {!readOnly && absent.length > 0 && (
+          <select
+            aria-label="Add property"
+            disabled={!!draft}
+            value={adding ?? ""}
+            onChange={(event) => {
+              const key = event.target.value;
+              setDraft(key ? { kind: "property", key, value: "" } : null);
+            }}
+          >
+            <option value="">Add property…</option>
+            {absent.map((key) => (
+              <option key={key} value={key}>
+                {propertyName(key)}
+              </option>
+            ))}
+          </select>
+        )}
+        {adding && field(adding)}
+      </section>
+    </>
+  );
+}

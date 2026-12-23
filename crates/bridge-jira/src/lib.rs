@@ -39,11 +39,13 @@ use tokio::net::TcpListener;
 use tokio::sync::{watch, Mutex};
 use tokio::task::JoinHandle;
 use yunta_client::bridge::{
-    build_decision_link, execute_bridge_command, http_status_for_error, parse_bridge_command,
-    primary_decision_anchor, run_event_poller, BridgeCommand, MAX_BRIDGE_WEBHOOK_BODY_BYTES,
+    build_decision_link, build_run_link, execute_bridge_command, http_status_for_error,
+    parse_bridge_command, primary_decision_anchor, run_event_poller, BridgeCommand,
+    MAX_BRIDGE_WEBHOOK_BODY_BYTES,
 };
 use yunta_client::http::HttpClient;
 use yunta_domain::document::Receipt;
+use yunta_domain::event::{DecisionKind, RunStatus, StopReason};
 use yunta_domain::id::{DecisionId, RunId};
 use yunta_domain::ingestion::{
     ContentTrust, WorkItemCallback, WorkItemEnvelope, WorkItemPayload, WorkItemPriority,
@@ -55,6 +57,7 @@ use yunta_protocol::methods::{
     PublicEventRecord, RunIdParams,
 };
 use yunta_protocol::views::{DecisionView, RunView};
+use yunta_render::views::{failure_summary, stop_reason_label};
 
 pub use adf::markdown_to_adf;
 pub use api::{validate_issue_key, JiraApiClient, JiraApiConfig, JIRA_BRIDGE_PROPERTY_KEY};
@@ -223,38 +226,77 @@ pub enum JiraWebhookOutcome {
 /// with concise gate metadata, offered options, and an optional bookmarkable review link.
 #[must_use]
 pub fn format_jira_decision_markdown(decision: &DecisionView, review_link: Option<&str>) -> String {
+    jira_review(decision, None, review_link)
+}
+
+fn jira_review(
+    decision: &DecisionView,
+    run: Option<&RunView>,
+    review_link: Option<&str>,
+) -> String {
+    let failure = decision.kind == DecisionKind::Failure;
+    let title = if failure {
+        "Yunta check failed at"
+    } else {
+        "Yunta gate waiting at"
+    };
     let mut md = format!(
-        "### Yunta gate waiting: {}\n\n- **Run:** `{}`\n- **Gate:** `{}`\n",
+        "### {title} `{}`\n\n- **Run** `{}`\n- **Decision** `{}`\n",
         decision.node,
         decision.run.short_id(),
         decision.id
     );
-    let open_findings = decision.findings.iter().filter(|f| !f.settled).count();
-    if open_findings > 0 {
-        md.push_str(&format!("- **Open findings:** {open_findings}\n"));
+    if let Some(run) = run {
+        md.push_str(&format!("- **Run revision:** r{}\n", run.revision));
     }
-    if !decision.notes.is_empty() {
-        md.push_str(&format!("- **Notes recorded:** {}\n", decision.notes.len()));
+    if failure {
+        if let Some(summary) = run.and_then(|r| failure_summary(r, Some(&decision.node))) {
+            md.push_str(&format!("- {summary}\n"));
+        }
     }
-    if !decision.question.trim().is_empty() {
-        md.push_str(&format!("\n{}\n", decision.question.trim()));
+    let brief = yunta_render::plan::review_brief(decision);
+    md.push_str(&format!(
+        "\n**Review** `{}`\n\n",
+        brief.question.replace('`', "'")
+    ));
+    for line in &brief.attention {
+        md.push_str(&format!("- `{}`\n", line.replace('`', "'")));
     }
-    md.push_str("\n**Options:**\n");
-    for entry in decision.menu.iter().filter(|e| e.offered) {
-        let route = match &entry.to_node {
-            Some(node) => format!(" (routes to `{node}`)"),
-            None => " (advances run)".to_string(),
-        };
-        md.push_str(&format!("- `{}`{route}\n", entry.option));
+    if !brief.choices.is_empty() {
+        md.push_str("\n**What happens next**\n\n");
+        for choice in &brief.choices {
+            md.push_str(&format!("- `{}`\n", choice.replace('`', "'")));
+        }
     }
-    md.push_str("\nReply with `/yunta decide <option>` or `/yunta note <anchor> <text>`.");
-    let footer = review_link
-        .map(|link| format!("\n\n[Review and decide in Yunta]({link})"))
+    if brief.needs_answers || brief.choices.is_empty() {
+        md.push_str("\nA mapped reviewer can check the current choices and answer in Yunta.\n");
+    } else {
+        md.push_str("\nA mapped reviewer can respond on this issue or in Yunta.\n");
+        md.push_str(&format!(
+            "\n`/yunta decide --decision {} <option>`\n",
+            decision.id
+        ));
+    }
+    if decision.open {
+        md.push_str(&format!(
+            "\nAdd a note with `/yunta note --decision {} <anchor> <text>`.",
+            decision.id
+        ));
+    }
+
+    linked_jira_update(&md, "Review and decide in Yunta", review_link)
+}
+
+fn linked_jira_update(md: &str, label: &str, url: Option<&str>) -> String {
+    let footer = url
+        .map(|link| format!("\n\n[{label}]({link})"))
         .unwrap_or_default();
-    let max_body = JIRA_COMMENT_LIMIT.saturating_sub(footer.len());
-    md = truncate_jira_markdown_preserving_fences(&md, max_body);
-    md.push_str(&footer);
-    md
+    let mut body = truncate_jira_markdown_preserving_fences(
+        md,
+        JIRA_COMMENT_LIMIT.saturating_sub(footer.len()),
+    );
+    body.push_str(&footer);
+    body
 }
 
 fn truncate_jira_markdown_preserving_fences(md: &str, max_bytes: usize) -> String {
@@ -1278,101 +1320,88 @@ async fn build_jira_outbound_action(
         "decision_opened" | "run_stopped" | "merge_queue_evicted" => {
             config.transitions.needs_human.clone()
         }
+        "run_resumed" => None,
         _ => return Ok(None),
     };
-
-    let pr_url = if ev.kind == "pull_request_opened" {
-        ev.payload
-            .get("url")
-            .and_then(Value::as_str)
-            .map(ToString::to_string)
-    } else {
-        None
+    let params = RunIdParams {
+        run_id: ev.run_id.clone(),
     };
-
+    let run: RunView = client.call("run.get", &params).await?;
+    let mut pr_url = None;
+    let link = |receipt| {
+        config
+            .public_url
+            .as_deref()
+            .and_then(|url| build_run_link(url, &run.id, receipt).ok())
+    };
     let markdown = match ev.kind.as_str() {
         "decision_opened" => {
-            let dec_id = ev
+            if run.status.is_final() || run.status == RunStatus::Stopped {
+                return Ok(None);
+            }
+            let Some(did) = ev
                 .payload
                 .get("decision")
                 .or_else(|| ev.payload.get("decision_id"))
                 .and_then(Value::as_str)
-                .and_then(|s| DecisionId::parse(s).ok());
-            if let Some(did) = dec_id {
-                let dec: DecisionView = client
-                    .call(
-                        "decision.get",
-                        &DecisionGetParams {
-                            run_id: ev.run_id.clone(),
-                            decision_id: did.clone(),
-                        },
-                    )
-                    .await?;
-                let (anchor_place, anchor_lines) = primary_decision_anchor(&dec);
-                let review_link = match config.public_url.as_deref() {
-                    Some(base) if !base.trim().is_empty() => build_decision_link(
-                        base,
-                        &ev.run_id,
-                        &did,
-                        anchor_place.as_deref(),
-                        anchor_lines.as_deref(),
-                    )
-                    .ok(),
-                    _ => None,
-                };
-                format_jira_decision_markdown(&dec, review_link.as_deref())
-            } else {
-                let run: RunView = client
-                    .call(
-                        "run.get",
-                        &RunIdParams {
-                            run_id: ev.run_id.clone(),
-                        },
-                    )
-                    .await?;
-                let doc = yunta_render::views::render_run_status(&run);
-                surco_markdown::description(&doc, JIRA_COMMENT_LIMIT)
-            }
-        }
-        "run_finished" => match client
-            .call::<_, Receipt>(
-                "run.receipt",
-                &RunIdParams {
-                    run_id: ev.run_id.clone(),
-                },
-            )
-            .await
-        {
-            Ok(receipt) => format_jira_receipt_markdown(&receipt),
-            Err(_) => {
-                let run: RunView = client
-                    .call(
-                        "run.get",
-                        &RunIdParams {
-                            run_id: ev.run_id.clone(),
-                        },
-                    )
-                    .await?;
-                let doc = yunta_render::views::render_run_status(&run);
-                surco_markdown::description(&doc, JIRA_COMMENT_LIMIT)
-            }
-        },
-        _ => {
-            let run: RunView = client
+                .and_then(|s| DecisionId::parse(s).ok())
+            else {
+                return Ok(None);
+            };
+            let decision: DecisionView = client
                 .call(
-                    "run.get",
-                    &RunIdParams {
+                    "decision.get",
+                    &DecisionGetParams {
                         run_id: ev.run_id.clone(),
+                        decision_id: did.clone(),
                     },
                 )
                 .await?;
-            let doc = yunta_render::views::render_run_status(&run);
-            let mut md = surco_markdown::description(&doc, JIRA_COMMENT_LIMIT);
-            if let Some(ref url) = pr_url {
-                md.push_str("\n\nPull Request: ");
-                md.push_str(url);
+            if !decision.open {
+                return Ok(None);
             }
-            md
+            let (place, lines) = primary_decision_anchor(&decision);
+            let review_link = config.public_url.as_deref().and_then(|base| {
+                build_decision_link(base, &run.id, &did, place.as_deref(), lines.as_deref()).ok()
+            });
+            jira_review(&decision, Some(&run), review_link.as_deref())
+        }
+        "run_finished" if run.status == RunStatus::Finished => {
+            let message = match client.call::<_, Receipt>("run.receipt", &params).await {
+                Ok(receipt) => format_jira_receipt_markdown(&receipt),
+                Err(_) => format!(
+                    "Run `{}` finished. The bridge cannot read the receipt.",
+                    run.id.short_id()
+                ),
+            };
+            linked_jira_update(&message, "Open receipt in Yunta", link(true).as_deref())
+        }
+        "pull_request_opened" => {
+            let Some(url) = ev
+                .payload
+                .get("url")
+                .and_then(Value::as_str)
+                .and_then(|url| url::Url::parse(url).ok())
+                .filter(|url| {
+                    matches!(url.scheme(), "http" | "https")
+                        && url.username().is_empty()
+                        && url.password().is_none()
+                })
+            else {
+                return Ok(None);
+            };
+            let message = format!(
+                "Yunta opened a [pull request]({url}) for run `{}`.",
+                run.id.short_id()
+            );
+            pr_url = Some(url.to_string());
+            linked_jira_update(&message, "Inspect run in Yunta", link(false).as_deref())
+        }
+        _ => {
+            let Some(message) = jira_status(&run, &ev.kind) else {
+                return Ok(None);
+            };
+            linked_jira_update(&message, "Inspect run in Yunta", link(false).as_deref())
         }
     };
 
@@ -1388,15 +1417,47 @@ async fn build_jira_outbound_action(
     }))
 }
 
+fn jira_status(run: &RunView, event: &str) -> Option<String> {
+    let id = run.id.short_id();
+    match event {
+        "run_stopped"
+            if run.status == RunStatus::Stopped && !run.decisions.iter().any(|d| d.open) =>
+        {
+            let reason = run.stop_reason.as_ref()?;
+            if matches!(reason, StopReason::Person) {
+                return None;
+            }
+            let mut text = format!(
+                "### Yunta run stopped\n\nRun `{id}` stopped because of {}.",
+                stop_reason_label(reason)
+            );
+            if let Some(detail) = failure_summary(run, None) {
+                text.push_str(&format!("\n\nLast failed step · {detail}"));
+            }
+            text.push_str("\n\nA reviewer with access can inspect this run and check the available recovery actions.");
+            Some(text)
+        }
+        "run_resumed" if run.status == RunStatus::Running => Some(format!(
+            "Yunta run `{id}` resumed. Verification is still in progress."
+        )),
+        "merge_queue_merged" => Some(format!(
+            "The merge queue merged the pull request for run `{id}`."
+        )),
+        "merge_queue_evicted" => Some(format!(
+            "The merge queue removed the pull request for run `{id}`. Review the checks before resubmitting."
+        )),
+        _ => None,
+    }
+}
+
 async fn deliver_jira_action(
     api: &JiraApiClient,
     action: &JiraOutboundAction,
     posted_comments: &Mutex<BTreeSet<(RunId, u64)>>,
 ) -> Result<(), ProtocolError> {
     let comment_key = (action.run_id.clone(), action.event_position);
-    let mut already_posted = posted_comments.lock().await.contains(&comment_key);
-    if !already_posted
-        && api
+    if posted_comments.lock().await.contains(&comment_key)
+        || api
             .has_delivery_comment(
                 &action.issue_key,
                 action.run_id.as_str(),
@@ -1404,28 +1465,19 @@ async fn deliver_jira_action(
             )
             .await?
     {
-        already_posted = true;
-        let mut posted = posted_comments.lock().await;
-        if posted.len() >= MAX_JIRA_CACHE_ENTRIES {
-            if let Some(oldest) = posted.iter().next().cloned() {
-                posted.remove(&oldest);
-            }
-        }
-        posted.insert(comment_key.clone());
+        return Ok(());
     }
-    if !already_posted {
-        api.post_comment(
-            &action.issue_key,
-            &action.adf,
-            action.run_id.as_str(),
-            Some(action.event_position),
-        )
-        .await?;
+    api.post_comment(
+        &action.issue_key,
+        &action.adf,
+        action.run_id.as_str(),
+        Some(action.event_position),
+    )
+    .await?;
+    {
         let mut posted = posted_comments.lock().await;
         if posted.len() >= MAX_JIRA_CACHE_ENTRIES {
-            if let Some(oldest) = posted.iter().next().cloned() {
-                posted.remove(&oldest);
-            }
+            posted.pop_first();
         }
         posted.insert(comment_key);
     }
@@ -1458,7 +1510,7 @@ async fn deliver_jira_action(
                     run_id = %action.run_id,
                     transition_id = %tid,
                     error = %err,
-                    "failed transitioning Jira issue"
+                    "Jira keeps the update. Check the issue transition and permissions, then move the issue manually."
                 );
             }
         }
@@ -2114,18 +2166,10 @@ mod tests {
         assert_eq!(ev.comment_body.as_deref(), Some(""));
     }
 
-    #[test]
-    fn outbound_recovery_preserves_newer_active_issue_mapping_on_historical_replay() {
-        let active_run_id = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FC2").unwrap();
-        let old_run_id = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FC1").unwrap();
-        let mut run_to_issue = BTreeMap::new();
-        let mut issue_to_run = BTreeMap::new();
-        run_to_issue.insert(active_run_id.clone(), "PAY-10".to_string());
-        issue_to_run.insert("PAY-10".to_string(), active_run_id.clone());
-
-        let old_finished_run = RunView {
+    fn test_issue_run(id: &RunId) -> RunView {
+        RunView {
             target: None,
-            id: old_run_id.clone(),
+            id: id.clone(),
             revision: 5,
             workflow: "fix".into(),
             status: yunta_domain::event::RunStatus::Finished,
@@ -2150,10 +2194,144 @@ mod tests {
             delivery: Vec::new(),
             pull_request: None,
             receipt: None,
+            failures: Vec::new(),
+            corrects: None,
             worker_recovery: None,
             work_item_fingerprint: Some("jira:acme:PAY-10".into()),
             project: None,
+        }
+    }
+
+    /// The review shows the outstanding risk, proof boundary and the route each choice takes.
+    /// Reached by: `crates/render/src/plan.rs`, `crates/protocol/src/views.rs`
+    #[test]
+    fn review_card_shows_the_consequences_without_sharing_private_content() {
+        let mut review = yunta_render::stories::sample_plan_review_decision();
+        review.questions = Some(yunta_domain::document::QuestionsDocument::example());
+        review.notes[0].text = "PRIVATE_NOTE".into();
+        let body = markdown_to_adf(&format_jira_decision_markdown(&review, None)).to_string();
+        for line in [
+            "Document fallback when HOME is unset",
+            "implement",
+            "round 2 of 3",
+            "Required answers: 1",
+            "proof",
+        ] {
+            assert!(body.contains(line), "{body}");
+        }
+        assert!(!body.contains("PRIVATE_NOTE"));
+        assert!(!body.contains("/yunta decide"));
+        review
+            .operation_inputs
+            .insert("id".into(), "PRIVATE_INPUT".into());
+        let restricted = markdown_to_adf(&format_jira_decision_markdown(&review, None)).to_string();
+        assert!(!restricted.contains("PRIVATE_INPUT"));
+        assert!(!restricted.contains("Document fallback when HOME is unset"));
+        review.kind = yunta_domain::event::DecisionKind::Failure;
+        review.question = "PRIVATE_ERROR".into();
+        let failure = markdown_to_adf(&format_jira_decision_markdown(&review, None)).to_string();
+        assert!(!failure.contains("PRIVATE_ERROR"));
+    }
+
+    /// A linked failure exposes typed facts only and goes quiet on recovery.
+    /// Reached by: `crates/render/src/views.rs`, `crates/protocol/src/views.rs`
+    #[test]
+    fn failure_review_and_recovery_have_distinct_updates() {
+        let mut run = test_issue_run(&RunId::example());
+        let mut decision = yunta_render::stories::sample_plan_review_decision();
+        decision.run = run.id.clone();
+        decision.kind = DecisionKind::Failure;
+        decision.question = "private command output".into();
+        run.failures.push(
+            serde_json::from_value(json!({
+                "node":decision.node,"kind":"command","visit":2,"exit_code":7,"at":0
+            }))
+            .unwrap(),
+        );
+        let review = markdown_to_adf(&jira_review(
+            &decision,
+            Some(&run),
+            Some("https://review.example/case"),
+        ))
+        .to_string();
+        for required in [
+            "visit 2",
+            "exit 7",
+            "command",
+            "reviewer",
+            "https://review.example/case",
+        ] {
+            assert!(review.contains(required), "{review}");
+        }
+        assert!(!review.contains("private command output"));
+        run.status = RunStatus::Stopped;
+        run.stop_reason = Some(StopReason::EngineFault {
+            fault_id: "f1".into(),
+        });
+        let stopped = jira_status(&run, "run_stopped").unwrap();
+        assert!(stopped.contains("engine fault") && stopped.contains("exit 7"));
+        run.stop_reason = Some(StopReason::Person);
+        assert_eq!(jira_status(&run, "run_stopped"), None);
+        run.status = RunStatus::Running;
+        assert_eq!(jira_status(&run, "run_stopped"), None);
+        let resumed = jira_status(&run, "run_resumed").unwrap();
+        assert!(resumed.contains("resumed") && !resumed.contains("exit 7"));
+    }
+
+    #[tokio::test]
+    async fn replay_after_restart_keeps_the_newer_issue_status() {
+        let run_id = RunId::example();
+        let prior = json!({"properties":[{"key":JIRA_BRIDGE_PROPERTY_KEY,"value":{"origin":"bridge-jira","run_id":run_id,"event_position":12}}]});
+        let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&writes);
+        let app = Router::new()
+            .route(
+                "/rest/api/3/issue/PAY-10/comment",
+                axum::routing::get(|| async move { Json(json!({"comments":[prior],"total":1})) }),
+            )
+            .fallback(move || async move {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                StatusCode::NO_CONTENT
+            });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = JiraApiClient::new(
+            JiraApiConfig {
+                base_url: format!("http://{}", listener.local_addr().unwrap()),
+                email: None,
+                api_token: String::new(),
+            },
+            &yunta_client::http::ClientCaBundle::default(),
+        )
+        .unwrap();
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let update = JiraOutboundAction {
+            run_id,
+            event_position: 12,
+            issue_key: "PAY-10".into(),
+            markdown: "Review".into(),
+            adf: markdown_to_adf("Review"),
+            transition_id: Some("21".into()),
+            pr_url: Some("https://review.example/pull/1".into()),
         };
+        deliver_jira_action(&api, &update, &Mutex::new(BTreeSet::new()))
+            .await
+            .unwrap();
+        assert_eq!(writes.load(std::sync::atomic::Ordering::SeqCst), 0);
+        task.abort();
+    }
+
+    #[test]
+    fn outbound_recovery_preserves_newer_active_issue_mapping_on_historical_replay() {
+        let active_run_id = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FC2").unwrap();
+        let old_run_id = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FC1").unwrap();
+        let mut run_to_issue = BTreeMap::new();
+        let mut issue_to_run = BTreeMap::new();
+        run_to_issue.insert(active_run_id.clone(), "PAY-10".to_string());
+        issue_to_run.insert("PAY-10".to_string(), active_run_id.clone());
+
+        let old_finished_run = test_issue_run(&old_run_id);
 
         let recovered = record_outbound_recovered_mapping(
             &old_finished_run,
@@ -2395,6 +2573,8 @@ mod tests {
                 delivery: Vec::new(),
                 pull_request: None,
                 receipt: None,
+                failures: Vec::new(),
+                corrects: None,
                 worker_recovery: None,
                 work_item_fingerprint: Some("jira:acme:PAY-20".into()),
                 project: None,

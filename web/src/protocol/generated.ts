@@ -327,6 +327,14 @@ export type Config = {
   workspace: WorkspaceConfig;
 };
 
+export type ConfigCatalog = {
+  commands: Array<string>;
+  environments: Array<string>;
+  providers: Array<ConfigProviderChoice>;
+  runners: Array<ConfigRunnerChoice>;
+  secrets: Array<string>;
+};
+
 export type ConfigCheckParams = {
   path?: string | null | undefined;
   project?: string | null | undefined;
@@ -338,6 +346,40 @@ export type ConfigDriftView = {
   heading: string;
   kept?: string | null | undefined;
   runners?: Array<RunnerChangeView> | undefined;
+};
+
+export type ConfigEdit = {
+  op: "set";
+  path: Array<string>;
+  value: unknown;
+} | {
+  op: "unset";
+  path: Array<string>;
+};
+
+export type ConfigEditParams = {
+  edits?: Array<ConfigEdit> | undefined;
+  project?: string | null | undefined;
+  scope: string;
+  source: string;
+};
+
+export type ConfigField = {
+  description: string;
+  effective?: string | null | undefined;
+  kind: string;
+  label: string;
+  options: Array<string>;
+  path: Array<string>;
+  rules?: FieldRules | null | undefined;
+  section: string;
+};
+
+export type ConfigForm = {
+  catalog?: ConfigCatalog | null | undefined;
+  fields: Array<ConfigField>;
+  source: string;
+  values: unknown;
 };
 
 export type ConfigGatewayViolation = {
@@ -353,6 +395,22 @@ export type ConfigGetParams = {
 };
 
 export type ConfigGetResult = ConfigSourceView | Config;
+
+export type ConfigProviderChoice = {
+  cli?: string | null | undefined;
+  efforts: Array<string>;
+  id: string;
+};
+
+export type ConfigQuantity = "duration" | "bytes";
+
+export type ConfigRunnerChoice = {
+  effort?: string | null | undefined;
+  fallback: Array<string>;
+  model?: string | null | undefined;
+  name: string;
+  provider: string;
+};
 
 export type ConfigSaveParams = {
   expected: ExpectedRevision;
@@ -370,6 +428,8 @@ export type ConfigSourceView = {
 };
 
 export type ContentTrust = "internal" | "external_untrusted";
+
+export type CostBasis = "recorded" | "weighted_tokens";
 
 export type CredentialSource = "cli_login" | "login_file" | "secrets" | "run_token";
 
@@ -516,6 +576,7 @@ export type DecisionResolveResult = {
 };
 
 export type DecisionSummaryView = {
+  can_resolve?: boolean | null | undefined;
   expires_at?: Timestamp | null | undefined;
   id: DecisionId;
   kind: DecisionKind;
@@ -621,6 +682,7 @@ export type DurationSpec = number;
 
 export type EconomicsMetrics = {
   avg_weighted_tokens_per_run: number;
+  cost_basis?: CostBasis | null | undefined;
   estimated_cost_cents: number;
   total_cache_read_tokens: number;
   total_weighted_tokens: number;
@@ -688,6 +750,9 @@ export type EventBody = {
   workflow_digest: Digest;
   workflow_pack?: string | null | undefined;
   workflow_pack_digest?: Digest | null | undefined;
+} | {
+  kind: "run_correction_linked";
+  original: RunId;
 } | {
   kind: "run_stopped";
   reason: StopReason;
@@ -1082,6 +1147,28 @@ export type EventsSinceParams = {
 
 export type ExecutionMode = "local" | "remote_only";
 
+export type ExecutionPlan = {
+  choices: Array<ExecutionRunner>;
+  steps: Array<ExecutionStep>;
+  truncated: boolean;
+};
+
+export type ExecutionRunner = {
+  blocked?: string | null | undefined;
+  effort?: string | null | undefined;
+  fallback: Array<string>;
+  model?: string | null | undefined;
+  name: string;
+  provider: string;
+  warning?: string | null | undefined;
+};
+
+export type ExecutionStep = {
+  locked?: string | null | undefined;
+  path: string;
+  runners: Array<string>;
+};
+
 export type ExpectedRevision = {
   kind: "absent";
 } | {
@@ -1156,6 +1243,19 @@ export type Failure = {
 } | {
   issues: Array<LaunchIssue>;
   kind: "launch_refused";
+};
+
+export type FailureKind = "criteria" | "guards" | "scope" | "protected" | "silenced" | "document" | "findings" | "notes" | "command" | "merge" | "forge" | "session" | "contested" | "cap" | "checkout" | "interrupted" | "infra" | "launch_refused";
+
+export type FieldRules = {
+  blocked?: Record<string, string> | undefined;
+  impact?: string | null | undefined;
+  inherited?: string | null | undefined;
+  max?: number | null | undefined;
+  min?: number | null | undefined;
+  origin?: string | null | undefined;
+  quantity?: ConfigQuantity | null | undefined;
+  zero?: string | null | undefined;
 };
 
 export type FinalTiebreaker = "ulid" | "fail";
@@ -1796,6 +1896,7 @@ export type MetricsFlakyResult = {
 export type MetricsSummaryParams = {
   project?: string | null | undefined;
   since_ms?: number | null | undefined;
+  until_ms?: number | null | undefined;
 };
 
 export type MetricsSummaryView = {
@@ -1803,6 +1904,12 @@ export type MetricsSummaryView = {
   flow?: FlowMetrics | null | undefined;
   harness_health?: HarnessHealthMetrics | null | undefined;
   quality_rework?: QualityReworkMetrics | null | undefined;
+  window?: MetricsWindow | null | undefined;
+};
+
+export type MetricsWindow = {
+  since_ms?: number | null | undefined;
+  until_ms?: number | null | undefined;
 };
 
 export type MigrationApplyParams = {
@@ -1872,6 +1979,15 @@ export type NetworkCeilingIssue = {
   kind: "open_network";
 } | {
   kind: "extra_hosts";
+};
+
+export type NodeFailureView = {
+  at: Timestamp;
+  exit_code?: number | null | undefined;
+  kind: FailureKind;
+  node: NodePath;
+  retry_at?: Timestamp | null | undefined;
+  visit: number;
 };
 
 export type NodePath = string;
@@ -2210,6 +2326,7 @@ export type PreflightMode = "launch" | "readiness";
 
 export type PreflightReport = {
   base_sha: string;
+  execution?: ExecutionPlan | undefined;
   inputs?: Array<WorkflowInputView> | undefined;
   issues: Array<PreflightIssue>;
   mode: PreflightMode;
@@ -2766,6 +2883,7 @@ export type RunResumeParams = {
 export type RunStartParams = {
   ask_always?: boolean | undefined;
   base?: string | null | undefined;
+  corrects?: RunId | null | undefined;
   gates?: Record<string, OptionId> | undefined;
   idempotency_key?: string | null | undefined;
   inputs?: Record<string, string> | undefined;
@@ -2806,8 +2924,10 @@ export type RunTarget = {
 export type RunView = {
   base_sha: string;
   branch?: string | null | undefined;
+  corrects?: RunId | null | undefined;
   decisions: Array<DecisionSummaryView>;
   delivery: Array<DeliveryView>;
+  failures?: Array<NodeFailureView> | undefined;
   findings: Array<FindingView>;
   head_commit: string;
   id: RunId;
@@ -3235,6 +3355,16 @@ export type TokenView = {
   role: Role;
 };
 
+export type ToolCallView = {
+  arguments?: string | null | undefined;
+  command?: string | null | undefined;
+  duration_ms?: number | null | undefined;
+  exit_code?: number | null | undefined;
+  id: number;
+  name: string;
+  result?: string | null | undefined;
+};
+
 export type TreeView = {
   holder: string;
   mode: string;
@@ -3305,6 +3435,7 @@ export type VoiceMessage = {
   seq: number;
   session_id: SessionId;
   text: string;
+  tool_call?: ToolCallView | null | undefined;
   turn?: number | null | undefined;
 };
 
@@ -3855,6 +3986,7 @@ export const PROTOCOL_METHODS = [
   "provider.status",
   "provider.probe",
   "config.get",
+  "config.edit",
   "config.check",
   "config.save",
   "daemon.status",
@@ -4271,6 +4403,12 @@ export interface MethodMap {
   "config.get": {
     params: ConfigGetParams;
     result: ConfigGetResult;
+    minRole: "viewer";
+    errors: ProtocolErrorCode;
+  };
+  "config.edit": {
+    params: ConfigEditParams;
+    result: ConfigForm;
     minRole: "viewer";
     errors: ProtocolErrorCode;
   };

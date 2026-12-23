@@ -196,7 +196,8 @@ pub enum NodeCriterion {
 }
 
 /// Action declared in `on_failure`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
 pub enum FailureRoute {
     Retry { max: u32 },
     To { target: NodeId, max: u32 },
@@ -441,20 +442,13 @@ pub struct PullRequestNode {
 
 /// Parses a workflow YAML file into a typed [`Workflow`] AST.
 pub fn parse_workflow(src: &str) -> Result<Workflow, YamlError> {
-    let root = parse_yaml(src)?;
+    parse_workflow_node(&parse_yaml(src)?)
+}
+
+/// Converts parsed YAML to a workflow without reparsing the source for inspection.
+pub fn parse_workflow_node(root: &YamlNode) -> Result<Workflow, YamlError> {
     let map = root.as_mapping("workflow")?;
-    reject_unknown_keys(
-        map,
-        &[
-            "version",
-            "description",
-            "inputs",
-            "outputs",
-            "defaults",
-            "nodes",
-        ],
-        "workflow",
-    )?;
+    reject_unknown_keys(map, node_keys("workflow"), "workflow")?;
 
     let ver_node = map.get("version").ok_or_else(|| {
         YamlError::at(
@@ -681,6 +675,192 @@ fn parse_on_failure(
     Ok(out)
 }
 
+/// Keys accepted by the parser and available to workflow editors.
+#[must_use]
+pub fn node_keys(kind: &str) -> &'static [&'static str] {
+    match kind {
+        "workflow" => &[
+            "version",
+            "description",
+            "inputs",
+            "outputs",
+            "defaults",
+            "nodes",
+        ],
+        "agent" => &[
+            "kind",
+            "when",
+            "after",
+            "standby",
+            "on_failure",
+            "timeout",
+            "repeatable",
+            "description",
+            "runner",
+            "runners",
+            "independence",
+            "prompt",
+            "skills",
+            "context",
+            "outputs",
+            "permissions",
+            "scope",
+            "criteria",
+            "attempts",
+            "ask",
+            "loads",
+            "network",
+            "secrets",
+            "mcp",
+            "environment",
+            "attributes",
+            "knowledge_rag",
+            "max_weighted_tokens",
+            "allows_protected_proposal",
+        ],
+        "command" => &[
+            "kind",
+            "when",
+            "after",
+            "standby",
+            "on_failure",
+            "timeout",
+            "repeatable",
+            "description",
+            "run",
+            "script",
+            "if_missing",
+            "context",
+            "outputs",
+            "invariant",
+            "permissions",
+            "scope",
+            "network",
+            "secrets",
+            "environment",
+            "attributes",
+        ],
+        "tasks" => &[
+            "kind",
+            "when",
+            "after",
+            "standby",
+            "on_failure",
+            "timeout",
+            "repeatable",
+            "description",
+            "plan",
+            "spec",
+            "runner",
+            "prompt",
+            "skills",
+            "context",
+            "loads",
+            "network",
+            "secrets",
+            "mcp",
+            "attempts",
+            "concurrency",
+            "environment",
+            "attributes",
+            "knowledge_rag",
+            "max_weighted_tokens",
+        ],
+        "gate" => &[
+            "kind",
+            "when",
+            "after",
+            "standby",
+            "on_failure",
+            "timeout",
+            "repeatable",
+            "description",
+            "message",
+            "options",
+            "shows",
+            "recommended_by",
+            "ask",
+            "external",
+            "expires",
+            "on_expiry",
+            "approvers",
+        ],
+        "call" => &[
+            "kind",
+            "when",
+            "after",
+            "standby",
+            "on_failure",
+            "timeout",
+            "repeatable",
+            "description",
+            "workflow",
+            "inputs",
+            "gates",
+        ],
+        "pull_request" => &[
+            "kind",
+            "when",
+            "after",
+            "standby",
+            "on_failure",
+            "timeout",
+            "repeatable",
+            "description",
+            "title",
+            "draft",
+            "base",
+        ],
+        _ => &[],
+    }
+}
+
+fn flow_value(node: &YamlNode) -> String {
+    let quote = |text: &str| serde_json::to_string(text).unwrap_or_default();
+    match &node.value {
+        YamlValue::Null => "null".into(),
+        YamlValue::Bool(b) => b.to_string(),
+        YamlValue::Int(n) => n.to_string(),
+        YamlValue::String(text) => quote(text),
+        YamlValue::Sequence(items) => format!(
+            "[{}]",
+            items.iter().map(flow_value).collect::<Vec<_>>().join(", ")
+        ),
+        YamlValue::Mapping(map) => format!(
+            "{{{}}}",
+            map.iter()
+                .map(|(k, (_, val))| format!("{}: {}", quote(k), flow_value(val)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+/// Returns explicitly set values in the form accepted by the structural key editor.
+/// Missing keys remain distinct from defaults and empty strings.
+#[must_use]
+pub fn node_properties(kind: &str, node: &YamlNode) -> Vec<(String, Option<String>)> {
+    let YamlValue::Mapping(map) = &node.value else {
+        return Vec::new();
+    };
+    node_keys(kind)
+        .iter()
+        .filter(|&&key| {
+            !matches!(
+                key,
+                "kind" | "after" | "options" | "on_failure" | "version" | "nodes"
+            )
+        })
+        .map(|&key| {
+            let value = map.get(key).map(|(_, n)| match &n.value {
+                YamlValue::String(s) => s.clone(),
+                _ => flow_value(n),
+            });
+            (key.to_string(), value)
+        })
+        .collect()
+}
+
 fn parse_node(id: NodeId, node: &YamlNode) -> Result<Node, YamlError> {
     let map = node.as_mapping(&format!("node `{id}`"))?;
     let kind_node = map.get("kind").ok_or_else(|| {
@@ -768,41 +948,7 @@ fn parse_agent_node(
     map: &IndexMap<String, (SourceSpan, YamlNode)>,
     span: SourceSpan,
 ) -> Result<AgentNode, YamlError> {
-    reject_unknown_keys(
-        map,
-        &[
-            "kind",
-            "when",
-            "after",
-            "standby",
-            "on_failure",
-            "timeout",
-            "repeatable",
-            "description",
-            "runner",
-            "runners",
-            "independence",
-            "prompt",
-            "skills",
-            "context",
-            "outputs",
-            "permissions",
-            "scope",
-            "criteria",
-            "attempts",
-            "ask",
-            "loads",
-            "network",
-            "secrets",
-            "mcp",
-            "environment",
-            "attributes",
-            "knowledge_rag",
-            "max_weighted_tokens",
-            "allows_protected_proposal",
-        ],
-        &format!("agent node `{id}`"),
-    )?;
+    reject_unknown_keys(map, node_keys("agent"), &format!("agent node `{id}`"))?;
     let runner = match map.get("runner") {
         Some((_, r)) => Some(
             RunnerName::parse(r.as_str("runner")?)
@@ -964,32 +1110,7 @@ fn parse_command_node(
     map: &IndexMap<String, (SourceSpan, YamlNode)>,
     span: SourceSpan,
 ) -> Result<CommandNode, YamlError> {
-    reject_unknown_keys(
-        map,
-        &[
-            "kind",
-            "when",
-            "after",
-            "standby",
-            "on_failure",
-            "timeout",
-            "repeatable",
-            "description",
-            "run",
-            "script",
-            "if_missing",
-            "context",
-            "outputs",
-            "invariant",
-            "permissions",
-            "scope",
-            "network",
-            "secrets",
-            "environment",
-            "attributes",
-        ],
-        &format!("command node `{id}`"),
-    )?;
+    reject_unknown_keys(map, node_keys("command"), &format!("command node `{id}`"))?;
     let run = match map.get("run") {
         Some((_, r)) => Some((
             r.span,
@@ -1081,36 +1202,7 @@ fn parse_tasks_node(
     map: &IndexMap<String, (SourceSpan, YamlNode)>,
     span: SourceSpan,
 ) -> Result<TasksNode, YamlError> {
-    reject_unknown_keys(
-        map,
-        &[
-            "kind",
-            "when",
-            "after",
-            "standby",
-            "on_failure",
-            "timeout",
-            "repeatable",
-            "description",
-            "plan",
-            "spec",
-            "runner",
-            "prompt",
-            "skills",
-            "context",
-            "loads",
-            "network",
-            "secrets",
-            "mcp",
-            "attempts",
-            "concurrency",
-            "environment",
-            "attributes",
-            "knowledge_rag",
-            "max_weighted_tokens",
-        ],
-        &format!("tasks node `{id}`"),
-    )?;
+    reject_unknown_keys(map, node_keys("tasks"), &format!("tasks node `{id}`"))?;
     let plan_node = map.get("plan").ok_or_else(|| {
         YamlError::at(
             "missing-key",
@@ -1237,29 +1329,7 @@ fn parse_gate_node(
     map: &IndexMap<String, (SourceSpan, YamlNode)>,
     span: SourceSpan,
 ) -> Result<GateNode, YamlError> {
-    reject_unknown_keys(
-        map,
-        &[
-            "kind",
-            "when",
-            "after",
-            "standby",
-            "on_failure",
-            "timeout",
-            "repeatable",
-            "description",
-            "message",
-            "options",
-            "shows",
-            "recommended_by",
-            "ask",
-            "external",
-            "expires",
-            "on_expiry",
-            "approvers",
-        ],
-        &format!("gate node `{id}`"),
-    )?;
+    reject_unknown_keys(map, node_keys("gate"), &format!("gate node `{id}`"))?;
     let message = match map.get("message") {
         Some((_, m)) => Some(m.as_str("gate.message")?.to_string()),
         None => None,
@@ -1403,23 +1473,7 @@ fn parse_call_node(
     map: &IndexMap<String, (SourceSpan, YamlNode)>,
     span: SourceSpan,
 ) -> Result<CallNode, YamlError> {
-    reject_unknown_keys(
-        map,
-        &[
-            "kind",
-            "when",
-            "after",
-            "standby",
-            "on_failure",
-            "timeout",
-            "repeatable",
-            "description",
-            "workflow",
-            "inputs",
-            "gates",
-        ],
-        &format!("call node `{id}`"),
-    )?;
+    reject_unknown_keys(map, node_keys("call"), &format!("call node `{id}`"))?;
     let wf_node = map.get("workflow").ok_or_else(|| {
         YamlError::at(
             "missing-key",
@@ -1459,19 +1513,7 @@ fn parse_pr_node(
 ) -> Result<PullRequestNode, YamlError> {
     reject_unknown_keys(
         map,
-        &[
-            "kind",
-            "when",
-            "after",
-            "standby",
-            "on_failure",
-            "timeout",
-            "repeatable",
-            "description",
-            "title",
-            "draft",
-            "base",
-        ],
+        node_keys("pull_request"),
         &format!("pull_request node `{id}`"),
     )?;
     let title = match map.get("title") {

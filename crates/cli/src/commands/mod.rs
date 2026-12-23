@@ -4,9 +4,14 @@
 //! [`crate::cli`] so CLI and MCP share the exact same daemon protocol and event
 //! semantics.
 
+mod config;
 mod ops;
 mod organizations;
 mod platform;
+#[cfg(unix)]
+pub(crate) mod practice;
+#[cfg(unix)]
+pub use self::practice::prepare_practice;
 mod routing;
 mod runs;
 #[cfg(test)]
@@ -140,6 +145,11 @@ impl StreamContext {
 
 /// Async transport used by CLI commands to invoke daemon RPC methods.
 pub trait CliTransport: Send + Sync {
+    /// Role of the active connection, if the handshake advertises one.
+    fn connected_role(&self) -> Option<yunta_protocol::methods::Role> {
+        None
+    }
+
     fn invoke<'a>(
         &'a self,
         method: Method,
@@ -198,6 +208,10 @@ pub(crate) struct CommandCtx<'a> {
 }
 
 impl<'a> CommandCtx<'a> {
+    pub(crate) fn human_terminal(&self) -> bool {
+        self.stream.stdout_tty && !self.flags.json && !self.flags.tsv
+    }
+
     pub(crate) fn is_remote_target(&self) -> bool {
         self.flags
             .server
@@ -278,7 +292,16 @@ impl<'a> CommandCtx<'a> {
         val: &Value,
         graph_format: Option<&str>,
     ) -> CliOutput {
-        format_method_output(method, val, self.flags, self.stream, graph_format)
+        if self.human_terminal() {
+            if let Some(summary) = runs::terminal_summary(self, method, val) {
+                return CliOutput::ok(summary);
+            }
+        }
+        let mut out = format_method_output(method, val, self.flags, self.stream, graph_format);
+        if !self.flags.json && !self.flags.tsv && out.exit_code == 0 {
+            runs::append_next_command(self, method, val, &mut out.stdout);
+        }
+        out
     }
 
     pub(crate) fn render_error(&self, err: &ProtocolError) -> CliOutput {
@@ -311,8 +334,8 @@ impl<'a> CommandCtx<'a> {
 pub enum AutoOpenTarget {
     /// Stay strictly non-interactive and execute as a CLI command.
     None,
-    /// Open the interactive TUI on the default Runs screen (`yunta`).
-    Runs,
+    /// Open the interactive Inbox.
+    Inbox,
     /// Open the interactive TUI directly on the target run's map (`yunta status <run>`).
     Run(String),
     /// Open the interactive TUI directly on the target run's waiting decision (`yunta decide <run>`).
@@ -353,7 +376,7 @@ pub fn determine_auto_open_tui(
     }
 
     match &cli.command {
-        None => AutoOpenTarget::Runs,
+        None => AutoOpenTarget::Inbox,
         Some(Command::Status {
             run,
             follow: false,
@@ -439,6 +462,7 @@ pub const fn cli_command_for_method(method: Method) -> Option<&'static str> {
         Method::ProviderStatus => Some("provider status"),
         Method::ProviderProbe => Some("provider probe"),
         Method::ConfigGet => Some("config show"),
+        Method::ConfigEdit => Some("config set --dry-run"),
         Method::ConfigCheck => Some("check --config"),
         Method::ConfigSave => Some("config save"),
         Method::DaemonStatus => Some("daemon status"),
@@ -915,6 +939,12 @@ pub async fn execute_parsed(
             2,
         ),
         #[cfg(unix)]
+        Command::Practice(_) => ctx.render_usage_error(
+            "local_practice_only",
+            "Practice needs a local daemon. Omit --server and unset YUNTA_SERVER.\n",
+            2,
+        ),
+        #[cfg(unix)]
         Command::Restore { .. }
         | Command::Bridge { .. }
         | Command::SessionBridge
@@ -1105,21 +1135,7 @@ fn format_tsv_output(method: Method, val: &Value) -> Option<String> {
         | Method::RunClose
         | Method::RunSync
         | Method::DecisionResolve => {
-            let run = match method {
-                Method::RunGrant => {
-                    serde_json::from_value::<yunta_protocol::methods::RunGrantResult>(val.clone())
-                        .ok()?
-                        .run
-                }
-                Method::DecisionResolve => {
-                    serde_json::from_value::<yunta_protocol::methods::DecisionResolveResult>(
-                        val.clone(),
-                    )
-                    .ok()?
-                    .run
-                }
-                _ => serde_json::from_value::<yunta_protocol::views::RunView>(val.clone()).ok()?,
-            };
+            let run = runs::run_from_result(method, val)?;
             let status = yunta_render::views::run_status_label(run.status).to_string();
             let req = run.request.as_deref().unwrap_or("");
             Some(tsv_line(&[

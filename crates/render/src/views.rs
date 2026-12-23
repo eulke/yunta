@@ -17,7 +17,7 @@ use yunta_domain::event::{
     CriterionPhase, CriterionVerdict, DecisionKind, Event, EventBody, RunOutcome, RunStatus,
     StopReason,
 };
-use yunta_domain::id::{Digest, RunId};
+use yunta_domain::id::{Digest, NodePath, RunId};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::views::{
     DaemonNoticeTone, DaemonStatusView, MigrationApplyResult, MigrationDomain, MigrationPlanView,
@@ -39,6 +39,32 @@ pub use crate::method_views::{
 
 /// Maximum node columns per horizontal band before wrapping wide workflow graphs.
 const WORKFLOW_GRAPH_MAX_COLUMNS: usize = 5;
+
+/// Last failed attempt for the selected step, or for the entire run when no step is selected.
+#[must_use]
+pub fn failure_summary(run: &RunView, node: Option<&NodePath>) -> Option<String> {
+    let failure = run
+        .failures
+        .iter()
+        .rev()
+        .find(|f| node.is_none_or(|path| &f.node == path))?;
+    let mut parts = vec![
+        failure.node.to_string(),
+        failure.kind.as_str().replace('_', " "),
+        format!("visit {}", failure.visit),
+    ];
+    if let Some(code) = failure.exit_code {
+        parts.push(format!("exit {code}"));
+    }
+    if let Some(next) = failure.retry_at {
+        let delay = next
+            .as_millis()
+            .saturating_sub(failure.at.as_millis())
+            .max(0);
+        parts.push(format!("retry scheduled after {delay} ms"));
+    }
+    Some(parts.join(" · "))
+}
 
 fn short_repository_id(id: &yunta_domain::id::ProjectId) -> &str {
     let raw = id.as_str();
@@ -246,6 +272,12 @@ pub fn render_run_status(run: &RunView) -> Document {
     if let Some(branch) = &run.branch {
         facts.push(kv_code("branch", branch));
     }
+    if let Some(original) = &run.corrects {
+        facts.push(kv_code("corrects", original.as_str()));
+    }
+    if let Some(detail) = failure_summary(run, None) {
+        facts.push(kv("last failure", detail));
+    }
     if let Some(reason) = &run.stop_reason {
         facts.push(kv("stopped", stop_reason_label(reason)));
     }
@@ -342,11 +374,16 @@ pub fn render_run_status(run: &RunView) -> Document {
             .into_iter()
             .map(|d| {
                 note(format!(
-                    "{} ({} on {}, {} notes)",
+                    "{} ({} on {}, {} notes){}",
                     d.id.as_str(),
                     decision_kind_label(d.kind),
                     d.node.as_str(),
-                    d.note_count
+                    d.note_count,
+                    if d.can_resolve == Some(false) {
+                        " · read only"
+                    } else {
+                        ""
+                    }
                 ))
             })
             .collect();
@@ -369,6 +406,13 @@ pub fn render_run_status(run: &RunView) -> Document {
     }
 
     doc
+}
+
+/// An open decision with unknown permissions keeps the original waiting state.
+#[must_use]
+pub fn decisions_read_only(run: &RunView) -> bool {
+    let mut open = run.decisions.iter().filter(|d| d.open).peekable();
+    open.peek().is_some() && open.all(|d| d.can_resolve == Some(false))
 }
 
 /// Returns `runs` in the canonical visual grouping order (`needs you`, `running`, `stopped`, `finished / closed`).
@@ -480,6 +524,7 @@ pub fn render_run_list_with_all_ids(runs: &[RunView], all_ids: &[RunId]) -> Docu
     universe.dedup();
 
     let mut needs_you = Vec::new();
+    let mut read_only = Vec::new();
     let mut active = Vec::new();
     let mut stopped = Vec::new();
     let mut finalized = Vec::new();
@@ -533,6 +578,7 @@ pub fn render_run_list_with_all_ids(runs: &[RunView], all_ids: &[RunId]) -> Docu
         ]);
         let row = TableRow::new(cells);
         match run.status {
+            RunStatus::Waiting if decisions_read_only(run) => read_only.push(row),
             RunStatus::Waiting => needs_you.push(row),
             RunStatus::Running => active.push(row),
             RunStatus::Stopped => stopped.push(row),
@@ -543,6 +589,7 @@ pub fn render_run_list_with_all_ids(runs: &[RunView], all_ids: &[RunId]) -> Docu
     let mut doc = titled_doc("Runs");
     for (label, tone, rows) in [
         ("needs you", Tone::Warning, needs_you),
+        ("read only", Tone::Muted, read_only),
         ("running", Tone::Info, active),
         ("stopped", Tone::Warning, stopped),
         ("finished / closed", Tone::Muted, finalized),
@@ -988,6 +1035,77 @@ fn preflight_header(report: &PreflightReport) -> Document {
     titled_doc(format!("Preflight: {}", report.workflow)).with(kv_block(rows))
 }
 
+/// Attach the resolved run plan. A launch summary only lists selected runners
+/// while a deliberate preview also shows other configured choices.
+fn with_execution(mut doc: Document, report: &PreflightReport, preview: bool) -> Document {
+    let plan = &report.execution;
+    if plan.steps.is_empty() && !plan.truncated {
+        return doc;
+    }
+    let mut selected = BTreeSet::new();
+    let steps: Vec<_> = plan
+        .steps
+        .iter()
+        .map(|step| {
+            selected.extend(&step.runners);
+            let mut line = if step.runners.is_empty() {
+                "unresolved".to_owned()
+            } else {
+                step.runners.join(" + ")
+            };
+            if let Some(reason) = &step.locked {
+                line.push_str(&format!(" · fixed ({reason})"));
+            }
+            kv(&step.path, line)
+        })
+        .collect();
+    if !steps.is_empty() {
+        doc = doc.with(section("Runners for this run", vec![kv_block(steps)]));
+    }
+    let choices: Vec<_> = plan
+        .choices
+        .iter()
+        .filter(|r| preview || selected.contains(&r.name))
+        .map(|r| {
+            let mut line = format!(
+                "{} · {}",
+                r.provider,
+                r.model.as_deref().unwrap_or("Automatic")
+            );
+            if let Some(effort) = &r.effort {
+                line.push_str(&format!(" · effort {effort}"));
+            }
+            if !r.fallback.is_empty() {
+                line.push_str(&format!(" · fallback {}", r.fallback.join(" → ")));
+            }
+            if let Some(reason) = &r.blocked {
+                line.push_str(&format!(" · blocked: {reason}"));
+            }
+            if let Some(warning) = &r.warning {
+                line.push_str(&format!(" · recent warning: {warning}"));
+            }
+            kv(&r.name, line)
+        })
+        .collect();
+    if !choices.is_empty() {
+        doc = doc.with(section("Providers and models", vec![kv_block(choices)]));
+    }
+    if plan.truncated {
+        doc = doc.with(note(
+            "Only part of the workflow is visible. Review the remaining steps before launch.",
+        ));
+    }
+    doc.with(note(
+        "Available credits are unknown. Check the provider account before launch.",
+    ))
+}
+
+/// Summarize the current launch in an interactive terminal.
+#[must_use]
+pub fn render_launch_plan(report: &PreflightReport) -> Document {
+    with_execution(render_preflight_warnings(report), report, false)
+}
+
 /// Renders a preflight report.
 #[must_use]
 pub fn render_preflight(report: &PreflightReport) -> Document {
@@ -1006,7 +1124,7 @@ pub fn render_preflight(report: &PreflightReport) -> Document {
             .collect();
         doc = doc.with(section("Inputs", vec![list_block(false, items)]));
     }
-    doc
+    with_execution(doc, report, true)
 }
 
 /// Renders only preflight status and warnings for advisory stderr output when preflight passes.
@@ -2036,6 +2154,8 @@ mod tests {
             delivery: Vec::new(),
             pull_request: None,
             receipt: None,
+            failures: Vec::new(),
+            corrects: None,
             worker_recovery: None,
             work_item_fingerprint: None,
         };

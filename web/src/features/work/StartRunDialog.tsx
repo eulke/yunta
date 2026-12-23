@@ -1,6 +1,17 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
-import { AlertTriangle, Check, ChevronRight, Lock, Wrench } from "lucide-react";
+import {
+  AlertTriangle,
+  Bot,
+  Check,
+  ChevronRight,
+  Diamond,
+  Lock,
+  RefreshCw,
+  Terminal,
+  Workflow,
+  Wrench,
+} from "lucide-react";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { RunTarget } from "../../components/RunTarget";
 import { ErrorBanner, LoadingSkeleton } from "../../components/StateNotice";
@@ -14,6 +25,7 @@ import {
   type PreflightIssue,
   type PreflightReport,
   type ProjectInitView,
+  type RunView,
   type WorkflowInputView,
 } from "../../protocol/generated";
 import {
@@ -24,9 +36,12 @@ import {
   useProjectInitPreview,
   useRunMutations,
   useRunPreflight,
+  useWorkflowGraph,
   useWorkflows,
   useWorkspaceAccess,
 } from "../../protocol/queries";
+import { ExecutionPlan, staleSelections } from "./ExecutionPlan";
+import { type SetupDraft, setupKey } from "./SetupReturn";
 import {
   afterStart,
   draftScopeKey,
@@ -34,6 +49,7 @@ import {
   needsValue,
   REQUEST_FIELD,
   requestFor,
+  type StartDraft,
   shownInput,
   startFormFields,
   useStartDraft,
@@ -44,6 +60,14 @@ import {
 
 const REQUEST_FIELD_ID = "start-request";
 const WITHHELD_ID = "start-run-withheld";
+const ISSUES_ID = "start-run-issues";
+const BLOCKED = "Review the issues before starting.";
+
+function blockerTitle({ kind }: PreflightIssue) {
+  if (kind.code === "provider")
+    return `${kind.provider} · ${kind.issue.replace(/^provider_/, "").replaceAll("_", " ")}`;
+  return `View issue · ${kind.code.replaceAll("_", " ")}`;
+}
 
 function isConfigSourceView(val: unknown): val is ConfigSourceView {
   return typeof val === "object" && val !== null && "source" in val && "scope" in val;
@@ -120,27 +144,35 @@ function startWithheld(state: {
   if (state.checkFailed) return "The readiness check failed; retry it above.";
   if (!state.report) return "Checking workflow readiness…";
   if (state.mismatchedTarget)
-    return "The preview does not match the selected workspace and project.";
-  if (!state.report.ok) return "Resolve what the report above names to start.";
+    return "The preview does not match the selected workspace, project or repository.";
+  if (!state.report.ok) return BLOCKED;
   return null;
 }
 
 export function StartRunDialog({
   open,
   onOpenChange,
+  correction,
+  onStarted,
+  resume,
 }: {
+  resume?: SetupDraft;
+  correction?: RunView;
+  onStarted?: (run: RunView) => void;
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }) {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
-  const { activeProject, activeWorkspace } = useActiveProject();
+  const { activeProject: selectedProject, activeWorkspace: selectedWorkspace } = useActiveProject();
+  const [requestKey] = useState(() => (correction ? crypto.randomUUID() : undefined));
   const { initQuery, maintenanceReason } = useMaintenanceState(open);
   const role = initQuery.data?.role;
   const actorId = initQuery.data?.actor_id;
   const isReadOnly = isReadOnlyRole(role) || !hasMinimumRole(role, "runner");
   const isAdmin = hasMinimumRole(role, "admin");
-  const access = useWorkspaceAccess(open && !maintenanceReason);
+  const access = useWorkspaceAccess(open && !maintenanceReason, { run: correction });
+  const { activeWorkspace, activeProject } = access;
   const checkingAccess =
     open &&
     !maintenanceReason &&
@@ -154,15 +186,34 @@ export function StartRunDialog({
   const { startRun } = useRunMutations();
   const initProjectMutation = useProjectInitMutation();
   const draftScope = draftScopeKey(activeProject, activeWorkspace);
-  const { draft, update } = useStartDraft(activeProject, activeWorkspace, actorId);
+  const projectDraft = useStartDraft(activeProject, activeWorkspace, actorId);
+  const [separateDraft, updateSeparate] = useState<StartDraft>(
+    () =>
+      resume?.draft ?? {
+        workflow: correction?.workflow ?? null,
+        request: correction?.request ?? "",
+        inputs: {},
+      },
+  );
+  const { draft, update } =
+    correction || resume ? { draft: separateDraft, update: updateSeparate } : projectDraft;
 
   const workflows = dialogActive ? (workflowsQuery.data?.items ?? []) : [];
   const workflow =
-    (workflows.find((summary) => summary.name === draft.workflow) ?? workflows[0])?.name ?? "";
-  const run = requestFor(draft, workflow, activeProject, activeWorkspace);
+    correction?.workflow ??
+    (workflows.find((summary) => summary.name === draft.workflow) ?? workflows[0])?.name ??
+    "";
+  const executionKey = JSON.stringify([actorId, draftScope, workflow]);
+  const [selection, selectRunners] = useState(() => ({
+    key: JSON.stringify([actorId, draftScope, resume?.workflow]),
+    runners: resume?.runners ?? {},
+  }));
+  const runners = selection.key === executionKey ? selection.runners : {};
+  const run = requestFor(draft, workflow, activeProject, activeWorkspace, runners);
   const starting = useStartInFlight(activeProject, activeWorkspace);
   const preflightQuery = useRunPreflight(run, dialogActive && workflow.length > 0, !starting);
-  const [askAlways, setAskAlways] = useState(false);
+  const graph = useWorkflowGraph(workflow, null, dialogActive && !!workflow, activeProject);
+  const [askAlways, setAskAlways] = useState(resume?.askAlways ?? false);
   const [initSuccessNotice, setInitSuccessNotice] = useState<string | null>(null);
   const [editing, setEditing] = useState<{
     scope: string;
@@ -170,7 +221,7 @@ export function StartRunDialog({
     field: string;
     text: string;
   } | null>(null);
-  const [optionalOpen, setOptionalOpen] = useState<Record<string, boolean>>({});
+  const [optionalOpen, setOptionalOpen] = useState<Record<string, boolean>>(resume?.optional ?? {});
   const [focusField, setFocusField] = useState<string | null>(null);
   const lastPreflightScopeRef = useRef(draftScope);
   if (dialogActive && !preflightQuery.isPlaceholderData && preflightQuery.data !== undefined) {
@@ -207,9 +258,14 @@ export function StartRunDialog({
       ? undefined
       : latest;
   const mismatchedTarget = Boolean(
-    activeWorkspace &&
-      report?.ok &&
-      (report.target?.workspace !== activeWorkspace || report.target.project_id !== activeProject),
+    report?.ok &&
+      ((activeWorkspace &&
+        (report.target?.workspace !== activeWorkspace ||
+          report.target.project_id !== activeProject)) ||
+        (correction &&
+          ((report.target?.workspace ?? null) !== activeWorkspace ||
+            (correction.target?.repository_id &&
+              report.target?.repository_id !== correction.target.repository_id)))),
   );
   const displayedTarget =
     report?.target ?? (!preflightQuery.isError && !mismatchedTarget ? latest?.target : null);
@@ -237,6 +293,7 @@ export function StartRunDialog({
       resetInitProject();
       setInitSuccessNotice(null);
       setEditing(null);
+      selectRunners({ key: "", runners: {} });
     }
   }, [open, resetStartRun, resetInitProject]);
 
@@ -298,23 +355,44 @@ export function StartRunDialog({
     if (activeEditing) {
       commit(activeEditing.field, activeEditing.text);
     }
-    onOpenChange(false);
+    if (resume) pauseSetup();
+    else onOpenChange(false);
   };
 
-  const withheld = startWithheld({
-    maintenance: Boolean(maintenanceReason),
-    checkingAccess,
-    accessDenied,
-    readOnly: readOnlyDenied,
-    mismatchedTarget,
-    workflow,
-    starting,
-    initializing: initProjectMutation.isPending,
-    editPending,
-    checkFailed: preflightQuery.isError,
-    report,
-  });
+  const [confirmedBase, setConfirmedBase] = useState<string>();
+  const sameBase = correction && report?.ok && correction.base_sha === report.base_sha;
+  const baseKey = correction && report ? `${correction.id}:${report.base_sha}` : undefined;
+  const plan = latest?.workflow === workflow ? latest.execution : undefined;
+  const stale = Boolean(report && staleSelections(report.execution, runners));
+  const withheld = stale
+    ? "The provider choices changed. Reset or update this run’s choices."
+    : sameBase && confirmedBase !== baseKey
+      ? "Confirm that you want to repeat the same commit."
+      : startWithheld({
+          maintenance: Boolean(maintenanceReason),
+          checkingAccess,
+          accessDenied,
+          readOnly: readOnlyDenied,
+          mismatchedTarget,
+          workflow,
+          starting,
+          initializing: initProjectMutation.isPending,
+          editPending,
+          checkFailed: preflightQuery.isError,
+          report,
+        });
 
+  const firstIssue = withheld === BLOCKED ? issues[0] : undefined;
+  const showIssue = () => {
+    if (!firstIssue) return;
+    const field = issueField(firstIssue, declared);
+    if (field) setFocusField(field);
+    else {
+      const checks = document.getElementById(ISSUES_ID);
+      checks?.focus();
+      checks?.scrollIntoView?.({ block: "start" });
+    }
+  };
   const optionalKey = `${draftScope}::${workflow}`;
   const optionalHeld = layout.optional.some(
     (input) => draft.inputs[workflow]?.[input.name] !== undefined,
@@ -322,27 +400,50 @@ export function StartRunDialog({
   const optionalNamed = layout.optional.some((input) => issueAt(input.name) !== null);
   const optionalExpanded = (optionalOpen[optionalKey] ?? optionalHeld) || optionalNamed;
 
-  const closeAndOpenSettings = (scope: "project" | "person") => {
+  const key = setupKey(initQuery.data?.actor_id, selectedProject, selectedWorkspace);
+  const pauseSetup = () => {
+    if (initQuery.data?.actor_id) {
+      const input = activeEditing ? inputNamed(activeEditing.field) : undefined;
+      const pending = !activeEditing
+        ? draft
+        : activeEditing.field === REQUEST_FIELD
+          ? withRequest(draft, activeEditing.text)
+          : input
+            ? withInput(draft, workflow, input, activeEditing.text)
+            : draft;
+      queryClient.setQueryData<SetupDraft>(key, {
+        draft: { ...pending, workflow },
+        runners,
+        workflow,
+        askAlways,
+        correction,
+        optional: optionalOpen,
+      });
+    }
+    onOpenChange(false);
+  };
+
+  const closeAndOpenSettings = (scope: "project" | "person", hash = "") => {
     if (mutationBusy) return;
-    close();
-    void navigate({ to: "/settings/$scope", params: { scope } });
+    pauseSetup();
+    void navigate({ to: "/settings/$scope", params: { scope }, hash });
   };
 
   const closeAndOpenDaemon = () => {
     if (mutationBusy) return;
-    close();
+    pauseSetup();
     void navigate({ to: "/daemon" });
   };
 
   const closeAndOpenProviders = () => {
     if (mutationBusy) return;
-    close();
+    pauseSetup();
     void navigate({ to: "/providers" });
   };
 
   const closeAndOpenWorkflow = (workflowName: string, exists: boolean) => {
     if (mutationBusy) return;
-    close();
+    pauseSetup();
     if (exists) {
       if (workflowName.includes("/")) {
         if (activeProject && activeProject !== "default") {
@@ -379,7 +480,7 @@ export function StartRunDialog({
 
   const closeAndOpenPacks = () => {
     if (mutationBusy) return;
-    close();
+    pauseSetup();
     void navigate({ to: "/packs" });
   };
 
@@ -409,13 +510,19 @@ export function StartRunDialog({
     // the scope holds still until it lands; what it does to this dialog runs while it is open.
     void startRun
       .mutateAsync(
-        { ...asked, ask_always: askAlways },
+        {
+          ...asked,
+          ask_always: askAlways,
+          ...(correction ? { corrects: correction.id, idempotency_key: requestKey } : {}),
+        },
         {
           onSuccess: (started) => {
             setAskAlways(false);
             setInitSuccessNotice(null);
+            if (resume) queryClient.setQueryData(key, null);
             onOpenChange(false);
-            void navigate({ to: "/runs/$runId", params: { runId: started.id } });
+            if (onStarted) onStarted(started);
+            else void navigate({ to: "/runs/$runId", params: { runId: started.id } });
           },
           onError: (error) => {
             const refused = refusedReport(error);
@@ -494,17 +601,32 @@ export function StartRunDialog({
       open={open}
       onOpenChange={(next) => (next ? onOpenChange(true) : close())}
       dismissDisabled={mutationBusy}
-      title="Start a run"
-      description="Launch a workflow on the current repository."
-      maxWidthClass="max-w-[38rem]"
+      title={correction ? "Run a correction" : "Start a run"}
+      description={
+        correction
+          ? `Check ${correction.workflow} on the latest base in ${[activeWorkspace, activeProject].filter(Boolean).join(" / ") || "the default project"}. Commit the correction before starting. The original run stays stopped. Review the inputs for this new run.`
+          : "Choose a workflow and check the destination before starting."
+      }
+      maxWidthClass="max-w-[52rem]"
       footer={
         <>
           {/* A live region that stays mounted, so a reason that changes is announced. */}
           <p id={WITHHELD_ID} role="status" className="mr-auto min-w-0 text-caption text-ink-muted">
-            {withheld}
+            {firstIssue ? (
+              <button
+                type="button"
+                className="cursor-pointer text-left font-medium text-tone-warning-fg underline underline-offset-2 [overflow-wrap:anywhere]"
+                onClick={showIssue}
+                title={firstIssue.message}
+              >
+                {blockerTitle(firstIssue)}
+              </button>
+            ) : (
+              withheld
+            )}
           </p>
           <Button variant="secondary" disabled={mutationBusy} onClick={close}>
-            Cancel
+            {resume ? "Keep for later" : "Cancel"}
           </Button>
           <Button
             variant="primary"
@@ -518,6 +640,38 @@ export function StartRunDialog({
       }
     >
       <form onSubmit={(e) => e.preventDefault()} className="space-y-4">
+        {correction && report && !mismatchedTarget ? (
+          <section className="space-y-2 rounded-md bg-surface-subtle p-3 text-label [overflow-wrap:anywhere]">
+            <h3 className="font-semibold">Correction base</h3>
+            <p>Previous commit · {correction.base_sha}</p>
+            <p>Selected commit · {report.base_sha}</p>
+            {sameBase ? (
+              <>
+                <p className="text-tone-warning-fg" role="alert">
+                  The commit has not changed. Commit your fix first or explicitly repeat this
+                  commit.
+                </p>
+                <label className="flex items-center gap-2 min-h-11">
+                  <input
+                    type="checkbox"
+                    checked={confirmedBase === baseKey}
+                    onChange={(e) => setConfirmedBase(e.target.checked ? baseKey : undefined)}
+                  />
+                  Repeat on the same commit
+                </label>
+              </>
+            ) : null}
+            <Button
+              disabled={mutationBusy}
+              onClick={() => {
+                setConfirmedBase(undefined);
+                void preflightQuery.refetch();
+              }}
+            >
+              Check commit again
+            </Button>
+          </section>
+        ) : null}
         {maintenanceReason ? (
           <div
             role="alert"
@@ -564,17 +718,10 @@ export function StartRunDialog({
         ) : null}
         {mismatchedTarget ? (
           <p role="alert" className="text-body text-tone-danger-fg">
-            The preview does not match the selected workspace and project. Choose the target again.
+            The preview does not match the selected workspace, project or repository. Choose the
+            target again.
           </p>
         ) : null}
-        {displayedTarget ? (
-          <RunTarget target={displayedTarget} />
-        ) : (
-          <p className="text-label text-ink-muted">
-            {activeWorkspace ? `${activeWorkspace} / ` : ""}Project {activeProject ?? "default"}
-          </p>
-        )}
-
         {initProjectMutation.isError ? <ErrorBanner error={initProjectMutation.error} /> : null}
 
         {dialogActive ? (
@@ -586,12 +733,13 @@ export function StartRunDialog({
               <select
                 id="start-workflow"
                 value={workflow}
-                disabled={workflowsQuery.isLoading || mutationBusy}
+                disabled={!!correction || workflowsQuery.isLoading || mutationBusy}
                 onChange={(e) => {
                   if (mutationBusy) return;
                   const next = e.target.value;
                   setEditing(null);
                   update((held) => ({ ...held, workflow: next }));
+                  selectRunners({ key: "", runners: {} });
                   startRun.reset();
                   setInitSuccessNotice(null);
                 }}
@@ -611,6 +759,96 @@ export function StartRunDialog({
               </select>
             </div>
 
+            {workflow && graph.isError && (
+              <p className="text-label text-ink-muted">
+                Step preview unavailable.{" "}
+                <button
+                  type="button"
+                  className="text-tone-accent-fg underline"
+                  onClick={() => void graph.refetch()}
+                  disabled={graph.isFetching}
+                >
+                  Try again
+                </button>
+              </p>
+            )}
+            {!graph.isError && graph.data?.workflow === workflow && graph.data.nodes.length > 0 && (
+              <section aria-label="Workflow steps">
+                <ol className="divide-y divide-border-subtle rounded-lg border border-border-subtle overflow-auto max-h-44">
+                  {graph.data.nodes.map((step) => {
+                    const Icon =
+                      step.kind === "gate"
+                        ? Diamond
+                        : step.kind === "command"
+                          ? Terminal
+                          : step.kind === "agent"
+                            ? Bot
+                            : Workflow;
+                    return (
+                      <li key={step.id} className="flex items-center gap-3 px-4 py-3 text-label">
+                        <Icon className="size-4 shrink-0 text-ink-muted" />
+                        <span className="font-medium text-ink-primary [overflow-wrap:anywhere]">
+                          {step.id}
+                        </span>
+                        <span className="ml-auto text-caption text-ink-muted">
+                          {step.kind}
+                          {step.standby ? " · Standby" : ""}
+                        </span>
+                      </li>
+                    );
+                  })}
+                </ol>
+              </section>
+            )}
+            <section
+              aria-label="Run destination"
+              className="rounded-lg border border-border-subtle bg-surface-canvas p-3.5 space-y-2"
+            >
+              <div className="flex flex-wrap gap-2 items-center justify-between">
+                <h3 className="text-label font-semibold text-ink-primary">Run destination</h3>
+                {workflow && (
+                  <Button
+                    size="sm"
+                    onClick={() => void preflightQuery.refetch()}
+                    disabled={mutationBusy || preflightQuery.isFetching}
+                  >
+                    <RefreshCw className="size-3.5" />
+                    Check readiness
+                  </Button>
+                )}
+              </div>
+              {displayedTarget ? (
+                <RunTarget target={displayedTarget} />
+              ) : (
+                <p className="text-label text-ink-muted">
+                  {activeWorkspace ? `${activeWorkspace} / ` : ""}Project{" "}
+                  {activeProject ?? "default"}
+                </p>
+              )}
+            </section>
+            {workflow && (plan?.steps.length || run.runners) ? (
+              <ExecutionPlan
+                key={executionKey}
+                plan={plan}
+                runners={runners}
+                project={activeProject}
+                stale={stale}
+                disabled={mutationBusy}
+                onChange={(next) => {
+                  selectRunners({ key: executionKey, runners: next });
+                  startRun.reset();
+                }}
+                onConfigure={
+                  isAdmin &&
+                  selectedProject === activeProject &&
+                  selectedWorkspace === activeWorkspace
+                    ? () => closeAndOpenSettings("project", "runners")
+                    : undefined
+                }
+                canProbe={isAdmin && !issues.some((issue) => issue.kind.code === "policy_denied")}
+                onProviders={closeAndOpenProviders}
+              />
+            ) : null}
             {workflowsQuery.isError ? (
               <ErrorBanner
                 error={workflowsQuery.error}
@@ -852,6 +1090,8 @@ function PreflightNotice({
   return (
     <div
       role="alert"
+      id={ISSUES_ID}
+      tabIndex={-1}
       aria-label="Preflight checks"
       className="space-y-3 rounded-md border border-tone-warning-border bg-tone-warning-bg/50 p-3.5 text-body text-ink-primary"
     >
@@ -987,8 +1227,15 @@ function ProjectSetupCard({
                 </div>
                 <div className="min-w-0">
                   <dt className="text-ink-muted">Test command</dt>
-                  <dd className="font-mono text-ink-primary break-words">
-                    {initPreview.test_command}
+                  <dd className="text-ink-primary break-words">
+                    {initPreview.test_command === "true" ? (
+                      <span>
+                        No tests detected. The placeholder <code>true</code> always passes. Replace
+                        it in Settings → Commands before relying on this check.
+                      </span>
+                    ) : (
+                      <code>{initPreview.test_command}</code>
+                    )}
                   </dd>
                 </div>
               </dl>

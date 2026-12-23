@@ -111,8 +111,21 @@ pub(crate) fn render_run_map(
     let mode = if app.steering { "STEER" } else { "NORMAL" };
     let hints = if app.steering {
         "Enter send steering  Esc cancel"
+    } else if run.status == yunta_domain::event::RunStatus::Stopped
+        && app.can(yunta_protocol::methods::Method::RunStart)
+    {
+        "C correct in a new run  u resume  Esc back"
+    } else if app.run_detail_tab == RunDetailTab::Receipt
+        && run.receipt.is_some()
+        && app.can(yunta_protocol::methods::Method::RunVerify)
+    {
+        "v verify receipt  j/k scroll  Esc back"
+    } else if run.decisions.iter().any(|d| d.open) {
+        "d review  4 events  Esc back  i Inbox"
+    } else if run.receipt.is_some() {
+        "3 receipt  4 events  Esc back  i Inbox"
     } else {
-        "1 DAG 2 Voice 3 Receipt 4 Events  j/k scroll  d decide  v live  m steer  ! interrupt  Esc back"
+        "v live  4 events  ? keys  Esc back  i Inbox"
     };
     render_status_bar(frame, status_area, mode, "RunMap", hints, theme);
 }
@@ -152,8 +165,22 @@ pub(crate) fn render_live_session(
     let mode = if app.steering { "STEER" } else { "VOICE" };
     let hints = if app.steering {
         "Enter send  Esc cancel"
+    } else if app.session_control(yunta_protocol::methods::Method::SessionSteer)
+        && app
+            .active_run
+            .as_ref()
+            .is_some_and(|run| app.run_row(run).has_session())
+    {
+        "m steer  ! interrupt  x stop  Esc back"
+    } else if app
+        .active_run
+        .as_ref()
+        .is_some_and(|run| run.status == yunta_domain::event::RunStatus::Stopped)
+        && app.session_control(yunta_protocol::methods::Method::RunResume)
+    {
+        "u resume  Esc back  i Inbox"
     } else {
-        "j/k scroll  End tail  m steer  ! interrupt  Esc back"
+        "j/k scroll  End tail  Esc back  i Inbox"
     };
     render_status_bar(frame, status_area, mode, "LiveSession", hints, theme);
 }
@@ -177,16 +204,29 @@ fn render_run_header(
         ])
         .split(area);
 
-    let title_str = format!(
-        "Run {} {} {} {} {} {} rev {}",
-        run.id.as_str(),
-        theme.sep(),
-        run.workflow,
-        theme.sep(),
-        run_status_label(run.status),
-        theme.sep(),
-        run.revision
-    );
+    let title_str = if w < 85 {
+        format!(
+            "{}  {}  {}  {}",
+            run_status_label(run.status),
+            run.route
+                .nodes
+                .get(app.selected_node)
+                .map_or("Run", |n| n.path.as_str()),
+            run.id.short_id(),
+            run.workflow
+        )
+    } else {
+        format!(
+            "Run {} {} {} {} {} {} rev {}",
+            run.id.as_str(),
+            theme.sep(),
+            run.workflow,
+            theme.sep(),
+            run_status_label(run.status),
+            theme.sep(),
+            run.revision
+        )
+    };
     let tab_span = |key: &str, label: &str, active: bool| {
         let s = format!("[{key}] {label}  ");
         if active {
@@ -308,6 +348,39 @@ fn render_dag_tab(
 
     let dag_inner_w = usize::from(dag_area.width.saturating_sub(2)).max(1);
     let mut dag_lines: Vec<Line<'static>> = Vec::new();
+    if let Some(original) = &run.corrects {
+        dag_lines.push(Line::from(Span::styled(
+            format!("Corrects {original}"),
+            theme.muted(),
+        )));
+    }
+    if let Some(reason) = &run.stop_reason {
+        dag_lines.push(Line::from(Span::styled(
+            format!(
+                "Stopped by {}",
+                yunta_render::views::stop_reason_label(reason)
+            ),
+            theme.tone(Tone::Warning),
+        )));
+    }
+    if let Some(failure) = run.failures.last() {
+        let detail = if dag_inner_w < 65 {
+            format!(
+                "Failed{}  {}  attempt {}",
+                failure
+                    .exit_code
+                    .map_or_else(String::new, |c| format!("  Exit {c}")),
+                failure.node,
+                failure.visit
+            )
+        } else {
+            format!("Last failure  {}", crate::inbox::failure_summary(failure))
+        };
+        dag_lines.push(Line::from(Span::styled(
+            truncate_to_width(&detail, dag_inner_w, theme.ellipsis()),
+            theme.tone(Tone::Warning),
+        )));
+    }
     if let Some(graph) = app
         .run_graphs
         .get(&run.id)
@@ -371,11 +444,22 @@ fn render_dag_tab(
             selected_node_line = Some(node_lines.len());
         }
         let cursor = if selected { theme.cursor_glyph() } else { " " };
+        let state = if n.status != "failed"
+            && (n.parked_by.is_some() || run.decisions.iter().any(|d| d.open && d.node == n.path))
+        {
+            "review"
+        } else {
+            n.status.as_str()
+        };
         let row = format!(
             "{cursor} {} {}  {} (v{})",
             theme.node_glyph(&n.status),
-            n.path.as_str(),
-            n.status,
+            truncate_to_width(
+                n.path.as_str(),
+                node_inner_w.saturating_sub(state.len() + 13),
+                theme.ellipsis()
+            ),
+            state,
             n.visits
         );
         let style = if selected {
@@ -436,7 +520,7 @@ fn render_voice_pane(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, theme:
     if app.voice.is_empty() {
         app.voice_scroll = 0;
         lines.push(Line::from(Span::styled(
-            "No live voice messages yet. Press m to steer or ! to interrupt.",
+            "No live voice messages yet.",
             theme.muted(),
         )));
     } else {
@@ -465,6 +549,18 @@ fn render_voice_pane(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, theme:
     } else {
         format!(" Voice {} paused ", theme.sep())
     };
+    let title = if app.voice.iter().any(|m| m.tool_call.is_some()) {
+        format!(
+            "{title}t {} tools ",
+            if app.voice_tools_open {
+                "fold"
+            } else {
+                "expand"
+            }
+        )
+    } else {
+        title
+    };
     let block = Block::default()
         .title(truncate_to_width(
             &title,
@@ -482,7 +578,10 @@ fn render_voice_pane(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, theme:
         let (before, after) = app.steer_input.split_at_cursor();
         let prompt = format!("Steer > {before}|{after}");
         let s_block = Block::default()
-            .title(" Steer Live Session ")
+            .title(app.draft_agent().map_or_else(
+                || " Visit ended  draft kept ".to_string(),
+                |a| format!(" To {}  visit {} ", a.node, a.visit),
+            ))
             .borders(Borders::ALL)
             .border_set(theme.border_set())
             .border_style(theme.border(true))
@@ -506,6 +605,19 @@ fn render_receipt_tab(
     let inner_w = usize::from(area.width.saturating_sub(2)).max(1);
     let inner_h = usize::from(area.height.saturating_sub(2)).max(1);
     let mut lines: Vec<Line<'static>> = Vec::new();
+    if let Some(report) = app.verification(run) {
+        let (text, tone) = if report.ok {
+            ("Receipt verified".to_string(), Tone::Success)
+        } else {
+            (
+                format!("Verification failed. {}", report.reasons.join(" ")),
+                Tone::Danger,
+            )
+        };
+        for chunk in hard_wrap_tokens(&text, inner_w) {
+            lines.push(Line::from(Span::styled(chunk, theme.tone(tone))));
+        }
+    }
     if let Some(target) = &run.target {
         lines.extend(super::target_lines(target, inner_w, theme));
         let delivered = run.outcome == Some(yunta_domain::event::RunOutcome::Delivered)
@@ -554,18 +666,17 @@ fn render_receipt_tab(
                 ),
                 theme.primary(),
             )));
-            lines.push(Line::from(Span::styled(
-                truncate_to_width(
-                    &format!(
-                        "Delivered: {}   Digest: {}",
-                        receipt.delivered_commit.as_deref().unwrap_or("none"),
-                        receipt.log_digest.as_str()
-                    ),
-                    inner_w,
-                    theme.ellipsis(),
+            for fact in [
+                format!(
+                    "Delivered: {}",
+                    receipt.delivered_commit.as_deref().unwrap_or("none")
                 ),
-                theme.body(),
-            )));
+                format!("Log digest: {}", receipt.log_digest.as_str()),
+            ] {
+                for chunk in hard_wrap_tokens(&fact, inner_w) {
+                    lines.push(Line::styled(chunk, theme.body()));
+                }
+            }
             lines.push(Line::from(Span::styled(
                 truncate_to_width(
                     &format!(
@@ -599,7 +710,11 @@ fn render_receipt_tab(
         }
         _ => {
             lines.push(Line::from(Span::styled(
-                "No receipt sealed yet for this run.",
+                if run.receipt.is_some() {
+                    "Loading receipt..."
+                } else {
+                    "No receipt sealed yet for this run."
+                },
                 theme.muted(),
             )));
         }

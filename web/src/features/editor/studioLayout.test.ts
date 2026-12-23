@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 import type { WasmWorkflowGraph } from "../../lib/domainWasm";
-import { buildStudioFlowElements, STANDBY_GROUP_ID } from "./studioLayout";
+import {
+  buildStudioFlowElements,
+  dependencyCycle,
+  focusConnections,
+  STANDBY_GROUP_ID,
+} from "./studioLayout";
 
 describe("buildStudioFlowElements", () => {
   const sampleGraph: WasmWorkflowGraph = {
@@ -141,5 +146,37 @@ describe("buildStudioFlowElements", () => {
     const styles = new Set(edges.map((e) => e.data?.edge.style));
     expect(styles).toEqual(new Set(["arrow", "open", "thick", "dotted"]));
     expect(edges.find((e) => e.data?.edge.role === "loop_back")?.sourceHandle).toBe("opt:adjust");
+  });
+
+  it("limits focus to incident edges and keeps every position and original edge", () => {
+    const original = buildStudioFlowElements({
+      graph: sampleGraph,
+      diagnostics: [],
+      selectedNodeId: "plan",
+    });
+    const focused = focusConnections(original, "plan");
+    expect(focused.edges.map((e) => e.data?.edge.kind)).toEqual(["read", "after", "gate"]);
+    expect(focused.nodes.map((n) => n.position)).toEqual(original.nodes.map((n) => n.position));
+    expect(focused.nodes.find((n) => n.id === "implement")?.style?.opacity).toBeLessThan(1);
+    expect(focused.nodes.find((n) => n.id === "review")?.style?.opacity ?? 1).toBe(1);
+    expect(focusConnections(original, null).edges).toHaveLength(5);
+  });
+
+  it("reports the path through reads and dependencies and ignores bounded routes", () => {
+    const after = sampleGraph.edges.find((edge) => edge.kind === "after");
+    if (!after) throw new Error("Missing dependency");
+    const edges = [
+      ...sampleGraph.edges.filter((e) => e.kind !== "after"),
+      { ...after, from: "review", to: "implement" },
+    ];
+    expect(dependencyCycle(edges, "implement", "plan")).toEqual([
+      "implement",
+      "plan",
+      "review",
+      "implement",
+    ]);
+    expect(dependencyCycle(edges, "review", "plan")).toEqual(["review", "plan", "review"]);
+    expect(dependencyCycle(edges, "plan", "review")).toBeNull();
+    expect(dependencyCycle(edges, "repair", "implement")).toBeNull();
   });
 });

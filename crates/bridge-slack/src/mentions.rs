@@ -15,7 +15,7 @@ use yunta_domain::routing::{
 use yunta_domain::workspaces::{SlackOrigin, WorkItem, WorkListParams, WorkSubmitParams};
 use yunta_protocol::views::Page;
 
-use super::workspaces::{clamp_private_text, receipt_text, unavailable_text};
+use super::workspaces::{action_error_text, clamp_private_text, receipt_text, unavailable_text};
 use super::{check_allowed_slack_user, SlackInnerEvent, SlackServerState};
 
 /// Formats the caller's authorized workspace workflow catalog as plain private text.
@@ -238,7 +238,7 @@ async fn evaluate_mention_request(
             // when no automation rule matched, while unauthorized users still fail closed.
             diagnose_private(state, origin, trimmed).await
         }
-        Err(_) => unavailable_text().to_string(),
+        Err(err) => action_error_text(&err).to_string(),
     }
 }
 

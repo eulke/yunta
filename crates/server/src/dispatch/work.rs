@@ -694,8 +694,9 @@ impl Dispatcher {
         &self,
         catalog: &Catalog,
         actor: &str,
-        req: &mut RunRequest,
+        params: &mut RunStartParams,
     ) -> Result<Option<RunId>, ProtocolError> {
+        let req = &mut params.run;
         let Some(workspace) = req.workspace.clone() else {
             return Ok(None);
         };
@@ -710,7 +711,14 @@ impl Dispatcher {
         )
         .hex()
         .to_string();
-        let signature = Digest::of_bytes(&serde_json::to_vec(req).map_err(storage_error)?);
+        // Ordinary retries must match persisted signatures. A correction also binds its
+        // source. When to return the response has no bearing on either request.
+        let signed = match &params.corrects {
+            Some(source) => serde_json::to_vec(&(&*req, source)),
+            None => serde_json::to_vec(req),
+        }
+        .map_err(storage_error)?;
+        let signature = Digest::of_bytes(&signed);
         if req
             .idempotency_key
             .as_deref()

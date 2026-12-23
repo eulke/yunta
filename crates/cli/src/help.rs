@@ -63,7 +63,17 @@ const HELP_GAP: &str = "  ";
 /// Visible subcommands grouped in the order a person meets them.
 /// Every visible subcommand belongs to exactly one group.
 pub(crate) const GROUPS: [(&str, &[&str]); 6] = [
-    ("Start", &["init", "doctor", "login", "logout"]),
+    (
+        "Start",
+        &[
+            #[cfg(unix)]
+            "practice",
+            "init",
+            "doctor",
+            "login",
+            "logout",
+        ],
+    ),
     ("Workflows", &["new", "show", "check", "graph", "schema"]),
     (
         "Runs and decisions",
@@ -120,14 +130,26 @@ pub(crate) const GROUPS: [(&str, &[&str]); 6] = [
 ];
 
 /// Representative first-step examples printed at the bottom of `yunta --help`.
-pub(crate) const EXAMPLES: [(&str, &str); 4] = [
+pub(crate) const EXAMPLES: &[(&str, &str)] = &[
+    #[cfg(unix)]
+    (
+        "yunta practice --dry-run",
+        "preview a local example without a provider",
+    ),
+    ("yunta init --dry-run", "inspect setup before writing files"),
     ("yunta init", "prepare the repository for yunta"),
     ("yunta list", "show discoverable workflows"),
+    (
+        "yunta run yunta/fix \"Fix flaky test\" --preflight",
+        "check launch without starting",
+    ),
     (
         "yunta run yunta/fix \"Fix flaky test\"",
         "start a verified run",
     ),
     ("yunta list --runs", "show this repository's runs"),
+    ("yunta tui", "review decisions and verify receipts"),
+    ("yunta mcp", "connect an assistant via stdio"),
 ];
 
 /// Builds the root `clap::Command` styled in `style` with grouped subcommand help.

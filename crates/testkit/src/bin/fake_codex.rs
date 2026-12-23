@@ -383,6 +383,13 @@ fn main() -> ExitCode {
                             command,
                             disable_sandbox,
                         } => {
+                            emit(
+                                &mut stdout,
+                                &json!({
+                                    "jsonrpc":"2.0","method":"item/started",
+                                    "params":{"item":{"id":call_id,"type":"commandExecution","command":command}}
+                                }),
+                            );
                             let aid = server_req_id;
                             server_req_id += 1;
                             let mut req_map = serde_json::Map::new();
@@ -419,6 +426,7 @@ fn main() -> ExitCode {
                                         "item": {
                                             "id": call_id,
                                             "type": "commandExecution",
+                                            "aggregatedOutput": if accepted { "ran" } else { "denied" },
                                             "status": if accepted { "completed" } else { "declined" }
                                         }
                                     }

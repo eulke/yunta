@@ -10,7 +10,7 @@ use yunta_domain::{
     event::{
         Actor, CriterionJudgment, CriterionPhase, CriterionVerdict, EventBody, RunOutcome, Surface,
     },
-    id::{Digest, RunId, StepId, Timestamp},
+    id::{Digest, NodePath, RunId, StepId, Timestamp},
     merge_queue::TrackedPrRecord,
 };
 use yunta_engine::engine::Engine;
@@ -199,6 +199,92 @@ nodes:
     (tmp, d, checkout, bank)
 }
 
+fn recorded_commit(sha: &str) -> EventBody {
+    EventBody::CommitRecorded {
+        sha: sha.into(),
+        node: NodePath::parse("approve").unwrap(),
+        task: None,
+        step: StepId::example(),
+    }
+}
+
+/// A green check covers its commit only. A later failure, a skipped check or a
+/// different commit changes the verdict while earlier judgments stay in history.
+/// Reached by: `crates/server/src/dispatch/initiative_ops.rs`, `crates/engine/src/projection.rs`.
+#[tokio::test]
+async fn work_verification_follows_the_last_check_on_the_current_commit() {
+    let (_tmp, d, _, _) = fixture().await;
+    let alice = user("alice", Role::Runner);
+    let run = rpc(
+        &d,
+        &alice,
+        "run.start",
+        json!({
+            "workspace":"checkout", "project":"shop", "workflow":"investigate"
+        }),
+    )
+    .await
+    .unwrap();
+    let id = RunId::parse(run["id"].as_str().unwrap()).unwrap();
+    let head = run["head_commit"].as_str().unwrap();
+    assert!(!head.is_empty());
+    let check = |verdict| EventBody::DeliveryJudged {
+        step: StepId::example(),
+        commit: head.into(),
+        delivery_point: "delivery".into(),
+        results: vec![CriterionJudgment {
+            name: "tests".into(),
+            verdict,
+            output: None,
+            duration_ms: 10,
+            reused: false,
+            phase: CriterionPhase::Delivered,
+            red_on_base: false,
+        }],
+        includes_enclosing_invariants: true,
+    };
+    for (event, expected) in [
+        (check(CriterionVerdict::Green), json!(true)),
+        (check(CriterionVerdict::Red { exit_code: 2 }), json!(false)),
+        (
+            check(CriterionVerdict::Skipped {
+                reason: "No changes".into(),
+            }),
+            Value::Null,
+        ),
+        (check(CriterionVerdict::Green), json!(true)),
+        (recorded_commit("different"), Value::Null),
+    ] {
+        d.engine()
+            .store_arc()
+            .append_next_batch(
+                &id,
+                Timestamp::from_millis(TEST_CLOCK_MS + 10),
+                vec![(Actor::engine(), event)],
+            )
+            .unwrap();
+        let page = rpc(&d, &alice, "work.list", json!({"target":run["id"]}))
+            .await
+            .unwrap();
+        let item = &page["items"][0];
+        assert_eq!(item["runs"][0]["verified"], expected);
+    }
+    let page = rpc(&d, &alice, "work.list", json!({"target":run["id"]}))
+        .await
+        .unwrap();
+    let history = page["items"][0]["history"].as_array().unwrap();
+    let judgments = history
+        .iter()
+        .filter(|event| event["kind"] == "delivery_verified")
+        .collect::<Vec<_>>();
+    assert_eq!(judgments.len(), 4);
+    assert!(judgments[0]["summary"].as_str().unwrap().contains(head));
+    assert!(judgments[2]["summary"]
+        .as_str()
+        .unwrap()
+        .contains("No checks"));
+}
+
 #[tokio::test]
 async fn work_detail_history_runs_continuity_and_deliveries_survive_restart() {
     let (tmp, d, _, _) = fixture().await;
@@ -273,6 +359,7 @@ async fn work_detail_history_runs_continuity_and_deliveries_survive_restart() {
             &rid,
             Timestamp::from_millis(TEST_CLOCK_MS + 10),
             vec![
+                (Actor::engine(), recorded_commit("abc123")),
                 (
                     Actor::engine(),
                     EventBody::DeliveryJudged {

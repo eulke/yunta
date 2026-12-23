@@ -40,7 +40,7 @@ The editing agent returns “Done” in all three scenarios below. The invariant
 
 ## 3. Inspect the event trail and verify the receipt
 
-Open the run in **Work → Events** or inspect it from the CLI:
+Open the run in **Runs** and choose **Events** or inspect it from the CLI:
 
 ```sh
 yunta open <run-id>

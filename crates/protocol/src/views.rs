@@ -11,7 +11,7 @@ use yunta_domain::document::{
     FindingSeverity, PackManifest, Part, Passage, QuestionsDocument, Receipt, TasksDocument,
     TokenTotals,
 };
-use yunta_domain::event::{DecisionKind, RunOutcome, RunStatus, StopReason};
+use yunta_domain::event::{DecisionKind, FailureKind, RunOutcome, RunStatus, StopReason};
 use yunta_domain::id::{DecisionId, Digest, NodePath, OptionId, RunId, SessionId, Timestamp};
 
 use crate::error::{ErrorCode, ProtocolError};
@@ -25,6 +25,19 @@ pub struct Page<T> {
     pub items: Vec<T>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
+}
+
+/// One recorded attempt. Only the command status is public, never its log or rule.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct NodeFailureView {
+    pub node: NodePath,
+    pub visit: u32,
+    pub at: Timestamp,
+    pub kind: FailureKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_at: Option<Timestamp>,
 }
 
 /// Complete folded snapshot of one run returned by `run.get` and `run:<id>` attach.
@@ -49,6 +62,12 @@ pub struct RunView {
     pub route: RouteView,
     pub tasks: Vec<TaskView>,
     pub decisions: Vec<DecisionSummaryView>,
+    /// Attempts in event order, including steps that recover on retry.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failures: Vec<NodeFailureView>,
+    /// A stopped run explicitly selected when starting this correction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corrects: Option<RunId>,
     pub findings: Vec<FindingView>,
     pub sessions: Vec<SessionView>,
     pub usage: UsageView,
@@ -68,6 +87,13 @@ pub struct RunView {
 }
 
 impl RunView {
+    /// The last delivery judgment only applies to the commit it checks.
+    pub fn current_delivery(&self) -> Option<&DeliveryView> {
+        self.delivery
+            .last()
+            .filter(|d| !self.head_commit.is_empty() && d.commit == self.head_commit)
+    }
+
     /// Usage already reported on open turns and the unspent part of their reservations.
     pub fn pending_tokens(&self) -> (u64, u64) {
         self.sessions
@@ -152,6 +178,9 @@ pub struct TaskView {
 /// Lightweight decision metadata embedded in [`RunView`] (full documents load via `decision.get`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct DecisionSummaryView {
+    /// The caller may resolve this decision. Shared notifications omit caller permissions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub can_resolve: Option<bool>,
     pub id: DecisionId,
     pub kind: DecisionKind,
     pub node: NodePath,
@@ -543,6 +572,26 @@ pub struct RunChange {
     pub snapshot: RunView,
 }
 
+/// A self-contained update for one tool in a live turn. A late subscriber can
+/// receive the outcome after the start falls out of the ephemeral buffer.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ToolCallView {
+    /// First observed voice sequence in this session. Provider identifiers stay private.
+    pub id: u64,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arguments: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// Reported by the provider or measured between start and outcome by the engine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+}
+
 /// Ephemeral voice or tool-activity frame emitted on `run:<id>/voice`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct VoiceMessage {
@@ -552,6 +601,9 @@ pub struct VoiceMessage {
     /// Session-local turn boundary for contiguous assistant text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn: Option<u32>,
+    /// Present on correlated activity frames. The kind carries the current state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call: Option<Box<ToolCallView>>,
     pub kind: String,
     pub text: String,
 }
@@ -564,6 +616,7 @@ pub struct VoiceCursor {
     turn: Option<u32>,
     seq: u64,
     prose: bool,
+    tool: Option<u64>,
 }
 
 impl VoiceMessage {
@@ -576,6 +629,7 @@ impl VoiceMessage {
             turn: self.turn,
             seq: self.seq,
             prose: self.kind == "voice",
+            tool: self.tool_call.as_ref().map(|v| v.id),
         }
     }
 }
@@ -585,10 +639,36 @@ impl VoiceCursor {
         self.run_id == other.run_id && self.session_id == other.session_id
     }
 
+    /// Two structured previews belong to the same call only within one agent turn.
+    #[must_use]
+    pub fn same_call(&self, other: &Self) -> bool {
+        self.groups_with(other) && self.tool == other.tool
+    }
+
+    /// Only consecutive tool rows in the same turn share a disclosure.
+    #[must_use]
+    pub fn groups_with(&self, other: &Self) -> bool {
+        self.tool.is_some()
+            && other.tool.is_some()
+            && self.same_stream(other)
+            && self.turn == other.turn
+    }
+
+    /// A stale snapshot must not replace the most recent preview.
+    #[must_use]
+    pub fn sequence(&self) -> u64 {
+        self.seq
+    }
+
     /// A subscription snapshot can repeat a frame inside a displayed row.
     #[must_use]
     pub fn covers(&self, first_seq: u64, frame: &Self) -> bool {
-        self.same_stream(frame) && (first_seq..=self.seq).contains(&frame.seq)
+        self.same_stream(frame)
+            && if self.tool.is_some() {
+                self.seq == frame.seq
+            } else {
+                (first_seq..=self.seq).contains(&frame.seq)
+            }
     }
 
     /// Tools, missing frames and turn boundaries interrupt consecutive prose.
@@ -1311,11 +1391,50 @@ impl WorkflowInputView {
     }
 }
 
+/// Roles reachable with this request. Paths distinguish calls to the same workflow.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ExecutionPlan {
+    pub steps: Vec<ExecutionStep>,
+    pub choices: Vec<ExecutionRunner>,
+    pub truncated: bool,
+}
+
+impl ExecutionPlan {
+    fn is_empty(&self) -> bool {
+        self.steps.is_empty() && !self.truncated
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ExecutionStep {
+    pub path: String,
+    pub runners: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locked: Option<String>,
+}
+
+/// One configured binding. An omitted model leaves selection to the provider.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ExecutionRunner {
+    pub name: String,
+    pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    pub fallback: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
 /// Whether a run request can start, as `run.preflight` answers it and as `run.start` is
 /// refused by it: every blocker is one issue, and the report is `ok` when it has none.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(into = "PreflightReportJson", from = "PreflightReportJson")]
 pub struct PreflightReport {
+    pub execution: ExecutionPlan,
     pub mode: PreflightMode,
     pub target: Option<RunTargetView>,
     pub workflow: String,
@@ -1331,6 +1450,8 @@ pub struct PreflightReport {
 /// issues decide. Its schema is the report's, under the report's name and description.
 #[derive(Serialize, Deserialize, JsonSchema)]
 struct PreflightReportJson {
+    #[serde(default, skip_serializing_if = "ExecutionPlan::is_empty")]
+    execution: ExecutionPlan,
     /// The question this report answers: whether the request can launch, or whether a person
     /// can start filling it in.
     mode: PreflightMode,
@@ -1351,6 +1472,7 @@ impl From<PreflightReport> for PreflightReportJson {
     fn from(report: PreflightReport) -> Self {
         Self {
             ok: report.ok(),
+            execution: report.execution,
             mode: report.mode,
             target: report.target,
             workflow: report.workflow,
@@ -1366,6 +1488,7 @@ impl From<PreflightReport> for PreflightReportJson {
 impl From<PreflightReportJson> for PreflightReport {
     fn from(json: PreflightReportJson) -> Self {
         Self {
+            execution: json.execution,
             mode: json.mode,
             target: json.target,
             workflow: json.workflow,
@@ -1497,6 +1620,7 @@ mod tests {
                 run_id: RunId::example(),
                 session_id: SessionId::example(),
                 seq: 1,
+                tool_call: None,
                 turn: None,
                 kind: "voice".to_string(),
                 text: "hello".to_string(),
@@ -1535,6 +1659,7 @@ mod tests {
             })
             .collect();
         PreflightReport {
+            execution: Default::default(),
             mode,
             target: None,
             workflow: "fix".into(),

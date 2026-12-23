@@ -1,132 +1,215 @@
+import { useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
-import { ArrowRight, FileCode2, Plus } from "lucide-react";
-import { useState } from "react";
+import "./studio.css";
+import { ArrowUpRight, Plus, Search, Workflow } from "lucide-react";
+import { lazy, Suspense, useRef, useState } from "react";
 import {
   EmptyState,
   ErrorBanner,
   LoadingSkeleton,
   MaintenanceNotice,
 } from "../../components/StateNotice";
-import { Button, ModalDialog, TonePill } from "../../components/ui";
-import { useActiveProject } from "../../lib/project";
+import { Button, ModalDialog } from "../../components/ui";
 import { hasMinimumRole } from "../../protocol/client";
-import type { WorkflowPlace } from "../../protocol/generated";
-import { useMaintenanceState, useWorkflows } from "../../protocol/queries";
+import { useWorkflowCatalog } from "./workflowCatalog";
 
-function formatPlace(place: WorkflowPlace): string {
-  if (place.kind === "other_project") return `project:${place.project}`;
-  return place.kind;
-}
+const StudioOutline = lazy(() =>
+  import("./StudioOutline").then((m) => ({ default: m.StudioOutline })),
+);
 
-function encodePlaceParam(place: WorkflowPlace): string {
-  if (place.kind === "other_project") return `other:${place.project}`;
-  return place.kind;
-}
+type View = { query: string; filter: string; current: string };
 
 export function WorkflowsListPage() {
+  const catalog = useWorkflowCatalog();
+  return <Catalog key={JSON.stringify(catalog.scope)} catalog={catalog} />;
+}
+
+function Catalog({ catalog }: { catalog: ReturnType<typeof useWorkflowCatalog> }) {
   const navigate = useNavigate();
-  const { activeProject: project } = useActiveProject();
-  const activeProject = project === "default" ? null : project;
-  const { initQuery, maintenanceReason, workspaceReady } = useMaintenanceState();
-  const workflowsQuery = useWorkflows(workspaceReady, project);
-  const workflows = workflowsQuery.data?.items ?? [];
-  const canCreate = hasMinimumRole(initQuery.data?.role, "runner") && !maintenanceReason;
+  const client = useQueryClient();
+  const {
+    activeProject,
+    initQuery,
+    maintenanceReason,
+    workflowsQuery,
+    access,
+    unavailable,
+    items,
+    recentItems,
+    scope,
+  } = catalog;
+  const viewKey = ["workflowCatalogView", ...scope];
+  const [previous] = useState(() => client.getQueryData<View>(viewKey));
+  const returnTo = useRef(previous?.current);
+  const canCreate =
+    workflowsQuery.isSuccess &&
+    !unavailable &&
+    access.canStart &&
+    hasMinimumRole(initQuery.data?.role, "runner") &&
+    !maintenanceReason;
 
   const [createOpen, setCreateOpen] = useState(false);
   const [newName, setNewName] = useState("");
 
+  const [query, setQuery] = useState(previous?.query ?? "");
+  const [filter, setFilter] = useState(previous?.filter ?? "All");
+  const [current, setCurrent] = useState(previous?.current ?? "");
+  const groups = [
+    "All",
+    ...(recentItems.length ? ["Recent"] : []),
+    ...new Set(items.map((wf) => wf.group)),
+  ];
+  const source = groups.includes(filter) ? filter : "All";
+  const shown = (source === "Recent" ? recentItems : items).filter(
+    (wf) =>
+      (source === "All" || source === "Recent" || wf.group === source) &&
+      `${wf.name} ${wf.description}`.toLowerCase().includes(query.trim().toLowerCase()),
+  );
+  const remember = (id: string) => {
+    client.setQueryData<View>(viewKey, { query, filter: source, current: id });
+  };
+  const selected =
+    shown.find((wf) => wf.id === current && !wf.unavailable) ?? shown.find((wf) => !wf.unavailable);
+  const cleaned = newName.trim();
+  const error = !newName
+    ? null
+    : !/^[a-z][a-z0-9-]{0,47}$/.test(cleaned)
+      ? "Use up to 48 lowercase letters, digits or hyphens, starting with a letter."
+      : items.some((wf) => wf.group === "Project" && wf.name === cleaned)
+        ? "A workflow with this name already exists in this project."
+        : null;
   return (
-    <main className="mx-auto w-full max-w-5xl px-4 py-7 md:px-9 md:py-9 space-y-5">
-      <div className="flex flex-wrap items-end justify-between gap-4">
-        <div>
-          <p className="text-caption font-medium uppercase tracking-wider text-ink-muted">
-            Workflow Studio
-          </p>
-          <h1 className="mt-1 text-title1 text-ink-primary">Workflows</h1>
-        </div>
-
-        {canCreate ? (
+    <main className="studio-catalog">
+      <div className="studio-catalog-row">
+        <h1>Workflows</h1>
+        {canCreate && (
           <Button variant="primary" size="sm" onClick={() => setCreateOpen(true)}>
-            <Plus className="h-3.5 w-3.5" />
-            <span>New workflow</span>
+            <Plus size={14} />
+            New workflow
           </Button>
-        ) : null}
+        )}
       </div>
-
       {maintenanceReason ? (
         <MaintenanceNotice reason={maintenanceReason} />
       ) : workflowsQuery.isError ? (
         <ErrorBanner error={workflowsQuery.error} onRetry={() => void workflowsQuery.refetch()} />
-      ) : workflowsQuery.isLoading ? (
+      ) : access.isLoading || workflowsQuery.isLoading ? (
         <LoadingSkeleton rows={3} label="Loading workflows" />
-      ) : workflows.length === 0 ? (
+      ) : unavailable ? (
+        <EmptyState
+          title="Workflow catalog unavailable"
+          description="Choose a workspace and project you can access."
+        />
+      ) : !items.length ? (
         <EmptyState
           title="No workflows found"
-          description="Create a workflow here or install a workflow pack."
+          description={
+            canCreate
+              ? "Create a workflow here or install a workflow pack."
+              : "No workflows are available for this project."
+          }
         />
       ) : (
-        <ul className="divide-y divide-border-subtle border-y border-border-subtle">
-          {workflows.map((wf) => {
-            const isPackWorkflow = wf.name.includes("/");
-            const secondaryPackUnsupported = isPackWorkflow && Boolean(activeProject);
-            const linkPlace = isPackWorkflow
-              ? undefined
-              : wf.place.kind === "project" && activeProject
-                ? `other:${activeProject}`
-                : encodePlaceParam(wf.place);
-            return (
-              <li key={`${wf.name}:${JSON.stringify(wf.place)}`}>
-                {secondaryPackUnsupported ? (
-                  <div
-                    aria-disabled="true"
-                    className="flex items-center justify-between gap-4 py-3.5 px-2 -mx-2 rounded-sm opacity-70"
+        <>
+          <div className="studio-catalog-row">
+            <fieldset aria-label="Filter workflows by source">
+              {groups.map((group) => (
+                <button
+                  key={group}
+                  type="button"
+                  aria-pressed={source === group}
+                  onClick={() => setFilter(group)}
+                >
+                  {group}
+                </button>
+              ))}
+            </fieldset>
+            <label className="studio-search">
+              <Search size={15} />
+              <input
+                type="search"
+                aria-label="Find a workflow"
+                placeholder="Find a workflow"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+              />
+            </label>
+          </div>
+          <div className="studio-library">
+            <ul aria-label="Workflows">
+              {shown.map((wf) => (
+                <li key={wf.id} data-current={selected?.id === wf.id}>
+                  <button
+                    type="button"
+                    aria-pressed={selected?.id === wf.id}
+                    disabled={wf.unavailable}
+                    ref={(row) => {
+                      if (row && !row.disabled && returnTo.current === wf.id) {
+                        returnTo.current = undefined;
+                        row.focus({ preventScroll: true });
+                        row.scrollIntoView?.({ block: "nearest" });
+                      }
+                    }}
+                    onClick={() => setCurrent(wf.id)}
                   >
-                    <div className="min-w-0 space-y-0.5">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <FileCode2 className="h-4 w-4 text-ink-muted shrink-0" />
-                        <span className="font-mono text-code font-medium text-ink-primary">
-                          {wf.name}
-                        </span>
-                        <TonePill tone="neutral">{wf.node_count} nodes</TonePill>
-                        <TonePill tone="info">{formatPlace(wf.place)}</TonePill>
-                      </div>
-                      <p className="text-caption text-ink-muted">
-                        Switch Active project to Default project to inspect pack-provided workflows
-                        in Studio.
-                      </p>
-                    </div>
-                  </div>
-                ) : (
-                  <Link
-                    to="/editor/$workflow"
-                    params={{ workflow: wf.name }}
-                    search={linkPlace ? { place: linkPlace } : {}}
-                    className="flex items-center justify-between gap-4 py-3.5 hover:bg-ctrl-highlight px-2 -mx-2 rounded-sm transition-colors"
-                  >
-                    <div className="min-w-0 space-y-0.5">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <FileCode2 className="h-4 w-4 text-ink-muted shrink-0" />
-                        <span className="font-mono text-code font-medium text-ink-primary">
-                          {wf.name}
-                        </span>
-                        <TonePill tone="neutral">{wf.node_count} nodes</TonePill>
-                        <TonePill tone="info">{formatPlace(wf.place)}</TonePill>
-                      </div>
-                      {wf.description ? (
-                        <p className="text-body text-ink-muted truncate">{wf.description}</p>
-                      ) : null}
-                    </div>
-                    <ArrowRight className="h-4 w-4 text-ink-muted shrink-0" />
-                  </Link>
-                )}
-              </li>
-            );
-          })}
-        </ul>
+                    <span>
+                      <Workflow size={15} />
+                      <strong>{wf.name}</strong>
+                    </span>
+                    <small>
+                      {wf.group}
+                      {wf.place?.kind === "other_project" && ` · ${wf.place.project}`} ·{" "}
+                      {wf.node_count} {wf.node_count === 1 ? "node" : "nodes"}
+                    </small>
+                    <span>
+                      {wf.unavailable
+                        ? "Switch to the default project to inspect this pack."
+                        : wf.description}
+                    </span>
+                  </button>
+                  {!wf.unavailable && (
+                    <Link
+                      aria-label={`Open ${wf.name} in Studio · ${wf.group}`}
+                      to="/editor/$workflow"
+                      params={{ workflow: wf.name }}
+                      search={wf.search}
+                      onClick={() => remember(wf.id)}
+                    >
+                      <ArrowUpRight size={16} />
+                    </Link>
+                  )}
+                </li>
+              ))}
+            </ul>
+            {selected && (
+              <Suspense fallback={<LoadingSkeleton rows={4} label="Loading preview" />}>
+                <StudioOutline
+                  key={selected.id}
+                  name={selected.name}
+                  place={selected.place}
+                  search={selected.search}
+                  onOpen={() => remember(selected.id)}
+                />
+              </Suspense>
+            )}
+          </div>
+          {!shown.length && (
+            <div className="studio-catalog-row">
+              <p role="status">No workflows match these filters.</p>
+              <Button
+                onClick={() => {
+                  setQuery("");
+                  setFilter("All");
+                }}
+              >
+                Clear filters
+              </Button>
+            </div>
+          )}
+        </>
       )}
-
       <ModalDialog
-        open={createOpen}
+        open={createOpen && canCreate}
         onOpenChange={setCreateOpen}
         title="New workflow"
         description="Choose a short lowercase identifier (letters, digits, hyphens)."
@@ -135,8 +218,8 @@ export function WorkflowsListPage() {
           className="space-y-4"
           onSubmit={(e) => {
             e.preventDefault();
-            const cleaned = newName.trim().replace(/[^a-zA-Z0-9_-]/g, "-");
-            if (!cleaned) return;
+            if (!cleaned || error || !canCreate) return;
+            remember(selected?.id ?? "");
             setCreateOpen(false);
             setNewName("");
             void navigate({
@@ -154,11 +237,16 @@ export function WorkflowsListPage() {
             aria-label="Workflow name"
             className="w-full rounded-sm border border-border-default bg-surface-base px-3 py-2 font-mono text-code text-ink-primary focus:border-border-focus focus:outline-none"
           />
+          {error && (
+            <p role="alert" className="text-tone-danger-fg">
+              {error}
+            </p>
+          )}
           <div className="flex justify-end gap-2">
             <Button variant="secondary" size="sm" onClick={() => setCreateOpen(false)}>
               Cancel
             </Button>
-            <Button type="submit" variant="primary" size="sm" disabled={!newName.trim()}>
+            <Button type="submit" variant="primary" size="sm" disabled={!cleaned || !!error}>
               Open in Studio
             </Button>
           </div>

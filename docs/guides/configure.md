@@ -37,7 +37,14 @@ Initialization creates `.yunta/config.yaml` and installs the starter pack (`yunt
 
 ## Connect a provider and a real test
 
-Install and authenticate a [supported provider CLI](../compatibility.md#provider-cli-version-matrix) on the execution host. Open `.yunta/config.yaml` (or **Settings → Project** in the browser) and merge your runner roles and test command:
+Install and authenticate a [supported provider CLI](../compatibility.md#provider-cli-version-matrix) on the execution host. In the browser, open **Settings** and choose **Project** for the repository. Choose **Personal** for your own machine when you connect locally.
+
+1. In **Runners**, add `builder` and `reviewer`. Choose a provider for each one. Leave the model empty for automatic selection.
+2. In **Commands**, add `test` and enter the command that tests your repository.
+3. Check the effective values before you save. An organization limit can still cap a value you enter. Reset a field to remove the override in this layer.
+4. Review the changes and save. If someone else saves first, compare your draft with the current file before you replace their changes.
+
+**Advanced YAML** opens the same draft. Use it to repair a file that fails validation. For example, a project that uses Codex and a shell test can use this configuration.
 
 ```yaml config=project
 version: 1
@@ -48,7 +55,19 @@ commands:
   test: { cmd: "sh tests/retry.sh" }
 ```
 
-A **runner** names a logical role (`builder`, `reviewer`) so workflows stay portable across models. Omitting `model` tracks the provider's automatic default; see [runner configuration](../reference/language.md#runner-configuration-model-and-effort) for explicit pins, `effort: adaptive`, and fallback chains.
+A **runner** names a role that the workflow uses. See [runner configuration](../reference/language.md#runner-configuration-model-and-effort) for model pins, reasoning effort, and fallbacks.
+
+Check the effective value before you save. If your personal settings limit parallel runs to two, requesting eight in the project still allows two. Reset the field to follow the parent. The adoption ceiling also respects organization policy. Raising it leaves each pack at its current adoption level.
+
+Enter the whole command, including any line breaks. To remove a command, delete its entry. An empty program fails validation. A valid file can still refer to a provider or environment that this machine lacks. Check readiness for the workflow before you run it.
+
+### Choose a provider for one run
+
+Open **New run** and select a workflow. Under **Providers & models**, check the selected providers, models, and fallbacks. If a provider is unavailable, choose another configured runner for the editable steps or change individual steps. Steps that require several reviewers keep all their seats. If you need another runner, open **Configure runners**, save it, and return to your draft.
+
+Check readiness again before you start. Your choices apply to this run only. Reset the choices to use the workflow defaults.
+
+A setup check can find an installed CLI even when it cannot complete a turn. It cannot confirm provider access or remaining credits. A quota warning means a turn in this project exhausted that provider's quota within the past hour. It clears after a successful turn on that provider, after an hour, or when the daemon restarts. A test turn can cost money. Send one only if you want to test access to the provider. The provider can choose a different model for that test.
 
 ### Corporate TLS root CAs and upstream proxies
 

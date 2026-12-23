@@ -1,6 +1,13 @@
 import { describe, expect, it } from "vitest";
 import type { RunView } from "../../protocol/generated";
-import { buildHealthData, computeCleanDeliveryPct, decodeUlidTimestampMs } from "./healthData";
+import {
+  buildHealthData,
+  comparePeriods,
+  computeCleanDeliveryPct,
+  decodeUlidTimestampMs,
+} from "./healthData";
+
+import { contributes, DAY_MS, delta, intervals, totals } from "./healthHistory";
 
 const CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
@@ -106,6 +113,7 @@ describe("buildHealthData arithmetic invariants", () => {
       expect(data.outcomes.delivered).toBeLessThanOrEqual(data.outcomes.total);
       expect(
         data.outcomes.delivered +
+          data.outcomes.noChanges +
           data.outcomes.waiting +
           data.outcomes.running +
           data.outcomes.stopped +
@@ -275,5 +283,135 @@ describe("buildHealthData arithmetic invariants", () => {
     expect(data.outcomes.finished).toBe(2);
     expect(data.outcomes.delivered).toBe(2);
     expect(computeCleanDeliveryPct(data)).toBe(100);
+  });
+});
+
+describe("Health periods", () => {
+  const sample = (start: number, ms: number, cents: number) => ({
+    window: { since_ms: start, until_ms: start + 100 },
+    flow: {
+      total_runs: 8,
+      finished_runs: 4,
+      delivered_runs: 3,
+      running_runs: 2,
+      waiting_runs: 2,
+      median_duration_ms: ms,
+    },
+    economics: {
+      estimated_cost_cents: cents,
+      total_weighted_tokens: 400,
+      total_cache_read_tokens: 100,
+      avg_weighted_tokens_per_run: 50,
+      cost_basis: "weighted_tokens" as const,
+    },
+  });
+  it("separates duration, completion rate and cost per run across adjacent periods", () => {
+    const result = comparePeriods(sample(100, 4000, 2400), sample(0, 8000, 1600), 0, 100);
+    expect(result?.find((row) => row.name === "Median duration")).toMatchObject({
+      change: "−50%",
+      direction: "better",
+    });
+    expect(result?.find((row) => row.name === "Cost per run")).toMatchObject({
+      change: "+50%",
+      direction: "worse",
+      current: "$3.00",
+    });
+    expect(result?.find((row) => row.name === "Delivery rate")?.current).toContain("3/4");
+  });
+  it("does not compare overlapping, shortened or unknown windows, hidden costs or missing finishes", () => {
+    const current = sample(100, 4000, 2400);
+    for (const prev of [
+      sample(50, 4000, 2000),
+      { ...sample(0, 4000, 2000), window: { since_ms: 23, until_ms: 100 } },
+      {},
+    ]) {
+      expect(comparePeriods(current, prev, 0, 100)).toBeNull();
+    }
+    const sparse = {
+      ...current,
+      flow: { ...current.flow, finished_runs: 0, delivered_runs: 0 },
+      economics: null,
+    };
+    expect(comparePeriods(sparse, sample(0, 4000, 1600), 0, 100)?.map((row) => row.name)).toEqual([
+      "Runs",
+    ]);
+  });
+});
+
+describe("Run history", () => {
+  it("keeps the leading partial week and assigns boundary starts to exactly one interval", () => {
+    const end = Date.UTC(2026, 0, 1, 15, 30);
+    const starts = [-31, -30, -28, -7, -1, 0];
+    const runs = starts.map((day) =>
+      makeRun({
+        id: ulidFromMs(end + day * DAY_MS, "A"),
+        status: "running",
+      }),
+    );
+    const weeks = intervals(runs, end, 30, 7, "total", new Set(), null);
+    expect(weeks.map((row) => row.value)).toEqual([1, 1, 0, 0, 2]);
+    expect(weeks.flatMap((week) => week.runs)).toEqual(runs.slice(1, -1));
+    expect(weeks[0]?.start).toBe(end - 30 * DAY_MS);
+    expect(weeks[0]?.end).toBe(weeks[1]?.start);
+    expect(weeks.at(-1)?.end).toBe(end);
+  });
+
+  it("uses finished outcomes for delivery, all starts for spend and one run for multiple repeats", () => {
+    const delivered = makeRun({ id: "done", status: "closed", outcome: "delivered" });
+    const waiting = makeRun({
+      id: "gate",
+      status: "waiting",
+      route: {
+        nodes: [{ path: "review", kind: "gate", status: "waiting", in_walk: true, visits: 4 }],
+      },
+    });
+    const rows = [
+      delivered,
+      waiting,
+      makeRun({ id: "empty", status: "finished", outcome: "no_changes" }),
+    ];
+    const stats = totals(rows, new Set());
+    expect(stats).toMatchObject({
+      finished: 2,
+      delivered: 1,
+      rate: 50,
+      tokens: 5100,
+      repeated: 1,
+      extra: 3,
+      waiting: 1,
+    });
+    expect(stats.unit).toBeCloseTo(1.53);
+    expect(rows.filter((r) => contributes("rate", r)).map((r) => r.id)).toEqual(["done", "empty"]);
+    expect(rows.filter((r) => contributes("extra", r))).toEqual([waiting]);
+    expect(totals(rows, new Set(["quality_rework", "economics"]))).toMatchObject({
+      repeat: null,
+      extra: null,
+      open: null,
+      unit: null,
+      cost: null,
+      tokens: null,
+      avg: null,
+      cache: null,
+    });
+    expect(totals([waiting], new Set())).toMatchObject({ rate: null, unit: null, median: null });
+    expect(delta("rate", 75, 50)).toEqual({ label: "↑ 25.0 pp", direction: 25 });
+    expect(delta("cost", 2, 0).direction).toBe(0);
+  });
+
+  it("keeps successful no-change outcomes separate from failures and respects hidden groups", () => {
+    const nowMs = 1_750_000_000_000;
+    const data = buildHealthData({
+      summary: undefined,
+      denied: ["economics", "quality_rework"],
+      runs: [
+        makeRun({ id: ulidFromMs(nowMs - 1, "A"), status: "finished", outcome: "no_changes" }),
+      ],
+      flakyTests: [],
+      range: "7d",
+      repo: null,
+      nowMs,
+    });
+    expect(data.outcomes).toMatchObject({ total: 1, finished: 1, noChanges: 1, failed: 0 });
+    expect(data.byRepo[0]?.weightedTokens).toBe(0);
   });
 });

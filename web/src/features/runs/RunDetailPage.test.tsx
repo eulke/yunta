@@ -186,12 +186,17 @@ describe("RunDetailPage", () => {
 
     // Triggering a failing Stop surfaces ErrorBanner cleanly instead of swallowing the error.
     fireEvent.click(screen.getByRole("button", { name: /^stop$/i }));
+    const stop = screen.getByRole("button", { name: "Stop run" }) as HTMLButtonElement;
+    expect(stop.disabled).toBe(true);
+    await waitFor(() => expect(stop.disabled).toBe(false));
+    fireEvent.click(stop);
     await waitFor(() => {
       expect(screen.getByText("Cannot stop run while finalizing.")).toBeTruthy();
     });
 
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     // Clicking the loop-back DAG node navigates to active DEC-ROUND-2 (not closed DEC-ROUND-1).
-    const dagNodeBtn = screen.getByRole("button", { name: /review/i });
+    const dagNodeBtn = screen.getByRole("link", { name: /review changes/i });
     await act(async () => {
       fireEvent.click(dagNodeBtn);
     });

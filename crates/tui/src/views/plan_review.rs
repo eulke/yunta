@@ -1,6 +1,6 @@
 //! Native Ratatui Plan Review Desk renderer.
 //!
-//! Renders responsive side-rail (`>= 102` cols) or horizontal places strip
+//! For multiple places, renders a responsive side-rail (`>= 102` cols) or horizontal places strip
 //! (`< 102` cols), numbered task changes and folded proof files with `h`/`l`
 //! horizontal panning, hard-wrapped inline notes preserving unbroken tokens,
 //! structured questions, and the pinned `NOTE` / reflow-safe `CONFIRM` footer.
@@ -42,7 +42,7 @@ use crate::views::render_status_bar;
 const RAIL_WIDTH_PERCENT: u16 = 28;
 
 /// Fixed minimum rows reserved for the pinned decision bar footer.
-const DECISION_BAR_MIN_ROWS: u16 = 3;
+const DECISION_BAR_MIN_ROWS: u16 = 4;
 
 /// Fixed rows reserved for the inline note composer footer.
 const NOTE_COMPOSER_ROWS: u16 = 4;
@@ -72,8 +72,10 @@ pub(crate) fn render_plan_review(
         return;
     };
 
-    let wide = area.width >= PLAN_RAIL_MIN_COLS;
-    let header_h = if wide {
+    let places = pr.places();
+    let wide = places.len() > 1 && area.width >= PLAN_RAIL_MIN_COLS;
+    let strip = places.len() > 1 && !wide;
+    let header_h = if !strip {
         HEADER_ROWS_WIDE
     } else {
         HEADER_ROWS_NARROW
@@ -103,8 +105,7 @@ pub(crate) fn render_plan_review(
         return;
     };
 
-    let places = pr.places();
-    render_header(frame, header_area, app, pr, &places, !wide, theme);
+    render_header(frame, header_area, app, pr, &places, strip, theme);
 
     if wide {
         let rail_w = ((u32::from(body_area.width) * u32::from(RAIL_WIDTH_PERCENT)) / 100).clamp(
@@ -120,10 +121,10 @@ pub(crate) fn render_plan_review(
             render_places_rail(frame, rail_area, pr, &places, theme);
         }
         if let Some(&reading_area) = split.get(1) {
-            render_reading_pane(frame, reading_area, pr, theme);
+            render_reading_pane(frame, reading_area, app, pr, theme);
         }
     } else {
-        render_reading_pane(frame, body_area, pr, theme);
+        render_reading_pane(frame, body_area, app, pr, theme);
     }
 
     render_pinned_footer(frame, footer_area, app, pr, theme);
@@ -136,27 +137,31 @@ pub(crate) fn render_plan_review(
         "CONFIRM"
     } else if pr.visual_anchor.is_some() {
         "VISUAL"
-    } else {
+    } else if pr.decision.plan.is_some() {
         "PLAN"
-    };
-    let scope = format!(
-        "Plan review {} rev {}",
-        short_decision_id(&pr.decision.id),
-        pr.review_rev
-    );
-    let hints = if pr.note_draft.is_some() {
-        "Enter save | Esc keep draft | Up/Down target | Tab span".to_string()
-    } else if let Some(confirm) = &pr.confirm {
-        format!(
-            "{} scroll | Enter confirm | Esc back",
-            confirm.scroll_keys()
-        )
-    } else if pr.active_place_kind() == PlanPlaceKind::Questions {
-        "j/k question | y/n/a/1-9 answer | [/] place | q back".to_string()
     } else {
-        "[/] place | j/k line | h/l pan | p proof | v range | n note | 1-9 decide".to_string()
+        "REVIEW"
     };
-    render_status_bar(frame, status_area, mode, &scope, &hints, theme);
+    let hints = if pr.note_draft.is_some() {
+        "Enter send  Esc keep draft  Ctrl+E editor".to_string()
+    } else if pr.typing_question.is_some() {
+        "Enter save answer  Esc undo".into()
+    } else if let Some(confirm) = &pr.confirm {
+        format!("{} scroll  Enter confirm  Esc back", confirm.scroll_keys())
+    } else if pr.active_place_kind() == PlanPlaceKind::Questions {
+        "j/k move  y/n/a/1-9 answer  d menu  Esc back".into()
+    } else if !app.can_answer(&pr.decision) || !pr.decision.open {
+        "Read only  j/k scroll  ? keys  Esc back".into()
+    } else if pr.decision.plan.is_some() {
+        if area.width < 90 {
+            "1-9 choose  w file  p proof  n note  ?  Esc back".into()
+        } else {
+            "1-9 choose  Tab place  w file  p proof  v range  n note  ? keys  Esc back".into()
+        }
+    } else {
+        "1-9 choose  j/k scroll  ? keys  Esc back".into()
+    };
+    render_status_bar(frame, status_area, mode, "", &hints, theme);
 }
 
 fn compute_footer_height(pr: &PlanReviewState, total_width: u16, total_height: u16) -> u16 {
@@ -181,6 +186,16 @@ fn compute_footer_height(pr: &PlanReviewState, total_width: u16, total_height: u
         .min(max_footer)
 }
 
+fn review_title(pr: &PlanReviewState) -> &'static str {
+    if pr.decision.kind == yunta_domain::event::DecisionKind::Failure {
+        "Failure review"
+    } else if pr.decision.plan.is_some() || pr.decision.questions.is_some() {
+        "Plan review"
+    } else {
+        "Decision"
+    }
+}
+
 fn render_header(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -193,7 +208,8 @@ fn render_header(
     let w = usize::from(area.width);
     let state_tag = if pr.decision.open { "open" } else { "resolved" };
     let title = format!(
-        "Plan review {} {} ({state_tag}) {} node {}",
+        "{} {} {} ({state_tag}) {} node {}",
+        review_title(pr),
         theme.sep(),
         short_decision_id(&pr.decision.id),
         theme.sep(),
@@ -226,6 +242,8 @@ fn render_header(
 
     let pan_badge = if pr.horizontal_pan > 0 {
         format!("pan +{} (0 reset)", pr.horizontal_pan)
+    } else if pr.decision.plan.is_none() {
+        format!("{} notes", pr.decision.notes.len())
     } else {
         format!(
             "{} notes {} {}",
@@ -238,7 +256,32 @@ fn render_header(
             }
         )
     };
-    let r1_text = format!("{} {} {pan_badge}", pr.decision.question, theme.sep());
+    let r1_text = if let Some(run) = app
+        .active_run
+        .as_ref()
+        .filter(|run| run.id == pr.decision.run)
+    {
+        let target = if let Some(target) = &run.target {
+            let mut label = super::compact_target(target);
+            if let Some(item) = &target.work_item {
+                let item = truncate_to_width(item, 12, theme.ellipsis());
+                label.push_str(&format!(" [{item}]"));
+            }
+            label
+        } else {
+            run.project.clone().unwrap_or_else(|| "local".into())
+        };
+        format!(
+            "{target} {} {} {} {} {} {pan_badge}",
+            theme.sep(),
+            run.workflow,
+            theme.sep(),
+            run.id.short_id(),
+            theme.sep()
+        )
+    } else {
+        format!("{} {} {pan_badge}", pr.decision.question, theme.sep())
+    };
     let r1 = Line::from(Span::styled(
         truncate_to_width(&r1_text, w, theme.ellipsis()),
         theme.muted(),
@@ -360,11 +403,45 @@ fn render_places_rail(
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
-fn render_reading_pane(frame: &mut Frame<'_>, area: Rect, pr: &PlanReviewState, theme: &TuiTheme) {
-    let place_title = pr
-        .places()
-        .get(pr.selected_place)
-        .map_or_else(|| "Review".to_string(), |p| p.label.clone());
+/// Keep a passage identifiable after its file heading scrolls out of view.
+fn selected_file_title(pr: &PlanReviewState) -> Option<String> {
+    if !matches!(pr.active_place_kind(), PlanPlaceKind::Task(_)) || pr.target_cursor == 0 {
+        return None;
+    }
+    let targets = pr.note_targets();
+    let target = targets.get(pr.target_cursor)?;
+    let path = match &target.part {
+        Part::Change { path, .. } | Part::ProofFile { path, .. } => path,
+        _ => return None,
+    };
+    let line = target.line?;
+    if let Some(other) = pr
+        .visual_anchor
+        .and_then(|idx| targets.get(idx))
+        .filter(|a| a.part == target.part)
+        .and_then(|a| a.line)
+    {
+        return Some(format!(
+            "Lines {}-{}  {path}",
+            line.min(other),
+            line.max(other)
+        ));
+    }
+    Some(format!("Line {line}  {path}"))
+}
+
+fn render_reading_pane(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    app: &TuiApp,
+    pr: &PlanReviewState,
+    theme: &TuiTheme,
+) {
+    let place_title = selected_file_title(pr).unwrap_or_else(|| {
+        pr.places()
+            .get(pr.selected_place)
+            .map_or_else(|| "Review".to_string(), |p| p.label.clone())
+    });
     let block = Block::default()
         .title(format!(" {place_title} "))
         .borders(Borders::ALL)
@@ -376,9 +453,9 @@ fn render_reading_pane(frame: &mut Frame<'_>, area: Rect, pr: &PlanReviewState, 
     let inner_h = usize::from(inner.height).max(1);
 
     let (all_lines, focus_span) = match pr.active_place_kind() {
-        PlanPlaceKind::TheChange => (build_the_change_lines(pr, inner_w, theme), None),
+        PlanPlaceKind::TheChange => (build_the_change_lines(app, pr, inner_w, theme), None),
         PlanPlaceKind::Questions => build_questions_lines(pr, inner_w, theme),
-        PlanPlaceKind::Task(idx) => (build_task_lines(pr, idx, inner_w, theme), None),
+        PlanPlaceKind::Task(idx) => build_task_lines(pr, idx, inner_w, theme),
         PlanPlaceKind::DecidedForYou => (build_choices_lines(pr, inner_w, theme), None),
         PlanPlaceKind::OutOfScope => (
             build_numbered_list_lines(
@@ -448,6 +525,7 @@ fn push_wrapped(
 }
 
 fn build_the_change_lines(
+    app: &TuiApp,
     pr: &PlanReviewState,
     width: usize,
     theme: &TuiTheme,
@@ -455,6 +533,69 @@ fn build_the_change_lines(
     let mut lines = Vec::new();
     let dec = &pr.decision;
 
+    if dec.kind == yunta_domain::event::DecisionKind::Failure {
+        if let Some(run) = app
+            .active_run
+            .as_ref()
+            .filter(|run| run.id == dec.run)
+            .or_else(|| app.runs.iter().find(|run| run.id == dec.run))
+        {
+            for failure in run
+                .failures
+                .iter()
+                .filter(|attempt| attempt.node == dec.node)
+                .rev()
+            {
+                push_wrapped(
+                    &mut lines,
+                    &crate::inbox::failure_summary(failure),
+                    width,
+                    theme.tone(Tone::Danger),
+                );
+            }
+            let personal = run.project.as_deref().is_none_or(|p| p == "default")
+                && app.workflows.iter().any(|workflow| {
+                    workflow.name == run.workflow
+                        && matches!(workflow.place, yunta_protocol::views::WorkflowPlace::Person)
+                });
+            let scope = if personal {
+                "Personal"
+            } else {
+                run.project.as_deref().unwrap_or("Project")
+            };
+            push_wrapped(
+                &mut lines,
+                &format!(
+                    "Inspect {} in {scope} · .yunta/workflows/{}.yaml",
+                    dec.node, run.workflow
+                ),
+                width,
+                theme.body(),
+            );
+            push_wrapped(
+                &mut lines,
+                &format!("Base {}", run.base_sha),
+                width,
+                theme.muted(),
+            );
+        }
+        push_wrapped(
+            &mut lines,
+            "Command output unavailable. Compare the step with the base before retrying.",
+            width,
+            theme.body(),
+        );
+        if app.can_answer(&pr.decision) && dec.open {
+            for entry in dec.menu.iter().filter(|item| item.offered) {
+                match entry.option.as_str() {
+                    "retry" => push_wrapped(&mut lines, "Retry repeats this step on the same commit. Commit any fix and start a new run to use it.", width, theme.body()),
+                    "stop" => push_wrapped(&mut lines, "Stop ends this attempt and keeps its history.", width, theme.body()),
+                    _ => {}
+                }
+            }
+        }
+        lines.push(Line::default());
+    }
     if let Some(rec) = &dec.recommendation {
         push_wrapped(
             &mut lines,
@@ -764,11 +905,12 @@ fn build_task_lines(
     idx: usize,
     width: usize,
     theme: &TuiTheme,
-) -> Vec<Line<'static>> {
+) -> (Vec<Line<'static>>, Option<(usize, usize)>) {
+    let mut focus = None;
     let mut lines = Vec::new();
     let Some(task) = pr.decision.plan.as_ref().and_then(|p| p.tasks.get(idx)) else {
         lines.push(Line::from(Span::styled("Task not found.", theme.muted())));
-        return lines;
+        return (lines, None);
     };
 
     lines.push(Line::from(Span::styled(
@@ -850,6 +992,7 @@ fn build_task_lines(
             &targets,
             pr.target_cursor,
             selected_range,
+            &mut focus,
             width,
             theme,
         );
@@ -863,12 +1006,13 @@ fn build_task_lines(
             &targets,
             pr.target_cursor,
             selected_range,
+            &mut focus,
             width,
             theme,
         );
     }
 
-    lines
+    (lines, focus)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -881,6 +1025,7 @@ fn render_task_changes_section(
     targets: &[crate::plan_review_state::NoteTarget],
     target_cursor: usize,
     visual_range: Option<(usize, usize)>,
+    focus: &mut Option<(usize, usize)>,
     width: usize,
     theme: &TuiTheme,
 ) {
@@ -894,6 +1039,12 @@ fn render_task_changes_section(
             path: change.at.clone(),
         };
         lines.push(Line::default());
+        if targets
+            .get(target_cursor)
+            .is_some_and(|t| t.part == part && t.line.is_none())
+        {
+            *focus = Some((lines.len(), lines.len() + 1));
+        }
         push_wrapped(
             lines,
             &format!("File: {}", change.at),
@@ -930,6 +1081,7 @@ fn render_task_changes_section(
                 targets,
                 target_cursor,
                 visual_range,
+                focus,
                 width,
                 theme,
             );
@@ -947,6 +1099,7 @@ fn render_task_proof_section(
     targets: &[crate::plan_review_state::NoteTarget],
     target_cursor: usize,
     visual_range: Option<(usize, usize)>,
+    focus: &mut Option<(usize, usize)>,
     width: usize,
     theme: &TuiTheme,
 ) {
@@ -979,6 +1132,9 @@ fn render_task_proof_section(
         let is_cur = targets
             .get(target_cursor)
             .is_some_and(|t| t.part == proof_part && t.line == Some(num));
+        if is_cur {
+            *focus = Some((lines.len(), lines.len() + 1));
+        }
         let cursor = if is_cur { theme.cursor_glyph() } else { " " };
         push_wrapped(
             lines,
@@ -1040,6 +1196,7 @@ fn render_task_proof_section(
                 targets,
                 target_cursor,
                 visual_range,
+                focus,
                 width,
                 theme,
             );
@@ -1056,6 +1213,7 @@ fn render_numbered_code_lines(
     targets: &[crate::plan_review_state::NoteTarget],
     target_cursor: usize,
     visual_range: Option<(usize, usize)>,
+    focus: &mut Option<(usize, usize)>,
     width: usize,
     theme: &TuiTheme,
 ) {
@@ -1082,6 +1240,9 @@ fn render_numbered_code_lines(
                     .iter()
                     .position(|t| &t.part == part && t.line == Some(ln_u32));
                 let is_cur = target_idx == Some(target_cursor);
+                if is_cur {
+                    *focus = Some((lines.len(), lines.len() + 1));
+                }
                 let in_visual = target_idx
                     .is_some_and(|ti| visual_range.is_some_and(|(lo, hi)| ti >= lo && ti <= hi));
                 let cursor = if is_cur {
@@ -1330,6 +1491,16 @@ fn render_pinned_footer(
         )));
     }
 
+    if !app.can_answer(&pr.decision) || !pr.decision.open {
+        let message = if pr.decision.open {
+            "Read only. An approver can answer this decision."
+        } else {
+            "Decision closed. Press Esc to inspect the run."
+        };
+        lines.push(Line::from(Span::styled(message, theme.muted())));
+        frame.render_widget(Paragraph::new(lines).block(block), area);
+        return;
+    }
     let menu_text = pr
         .decision
         .menu
@@ -1338,8 +1509,42 @@ fn render_pinned_footer(
         .map(|(i, e)| format_menu_entry(i + 1, e, &pr.decision, ChosenBy::Digit))
         .collect::<Vec<_>>()
         .join(" | ");
-    for chunk in hard_wrap_tokens(&menu_text, inner_w) {
+    let mut chunks = hard_wrap_tokens(&menu_text, inner_w);
+    if chunks.len() + lines.len() > usize::from(inner.height) {
+        let options = pr
+            .decision
+            .menu
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.offered)
+            .map(|(i, e)| format!("{}. {}", i + 1, e.option))
+            .collect::<Vec<_>>()
+            .join(" | ");
+        chunks = hard_wrap_tokens(&options, inner_w);
+    }
+    for chunk in chunks {
         lines.push(Line::from(Span::styled(chunk, theme.body())));
+    }
+    if lines.len() < usize::from(inner.height) && pr.active_place_kind() != PlanPlaceKind::Questions
+    {
+        let shortcuts = ['a', 'x']
+            .into_iter()
+            .filter_map(|key| {
+                let idx = pr.option_shortcut(key)?;
+                let entry = pr.decision.menu.get(idx - 1)?;
+                Some(format!("{key} {}", entry.option))
+            })
+            .collect::<Vec<_>>();
+        if !shortcuts.is_empty() {
+            lines.push(Line::styled(
+                format!(
+                    "{}  {}  Enter confirms after review",
+                    shortcuts.join("  "),
+                    theme.sep()
+                ),
+                theme.muted(),
+            ));
+        }
     }
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
@@ -1489,8 +1694,8 @@ fn render_confirm_footer(
 fn active_highlight(
     pr: &PlanReviewState,
 ) -> Option<(Part, Option<yunta_domain::document::Passage>)> {
-    let targets = pr.note_targets();
     let draft = pr.note_draft.as_ref()?;
+    let targets = pr.note_targets();
     PlanReviewState::draft_anchor(&targets, draft)
 }
 
@@ -1499,7 +1704,7 @@ fn visual_target_range(pr: &PlanReviewState) -> Option<(usize, usize)> {
     Some((a.min(b), a.max(b)))
 }
 
-fn short_decision_id(id: &yunta_domain::id::DecisionId) -> &str {
+pub(super) fn short_decision_id(id: &yunta_domain::id::DecisionId) -> &str {
     let raw = id.as_str();
     let keep = 6usize;
     raw.get(raw.len().saturating_sub(keep)..).unwrap_or(raw)

@@ -19,7 +19,7 @@ For a private dependency, publish an operation from the owning [workspace](works
 Publishing an operation rejects missing required workflow inputs and any undeclared or unsupported non-scalar `inputs` or `outputs`.
 
 1. In Checkout, run `yunta work submit checkout "Check order 42" --operation reconcile --input order-id=42 --project shop --workflow review --key order-42`. The request text and declared scalar inputs go to Payments as untrusted external input. Leave out the project and workflow for a standalone request.
-2. In Payments, inspect the quoted operation inputs in **Work → Work items** or with `yunta work show <work-id>`. A different person with approval access accepts or declines the request (`yunta work respond <work-id> accept` or `decline`).
+2. In Payments, inspect the quoted operation inputs in **Delivery → Work items** or with `yunta work show <work-id>`. A different person with approval access accepts or declines the request (`yunta work respond <work-id> accept` or `decline`).
 3. Payments reviews those quoted inputs on `yunta decide <run-id>` (or in the TUI) before approving the untrusted input gate to run its own workflow. The server re-checks that the operation is still published on approval; if Payments unpublishes it while the gate is open, the approver can still close the run. Checkout sees only the safe status and declared `outputs`. The private project, workflow, run ID, PR, and artifacts stay with Payments.
 4. When the owner run finishes, confirm the Checkout run with `yunta work respond <work-id> start`. A stopped, closed, revoked, or declined request cannot release the dependent run.
 

@@ -6,17 +6,20 @@
 //!   with single `BSU`/`ESU` synchronized updates.
 //! - [`geometry`]: exact `unicode-width` cell measurement, terminal sanitization,
 //!   unbroken-token hard wrap, and horizontal diff panning.
+//! - `inbox` groups decisions, runs and pending receipts by the caller's permissions
+//!   and keeps focus on the same case when deadlines or filters change.
 //! - [`theme`]: [`TuiTheme`] adapting `surco-tokens` + `surco-term` palettes, `NO_COLOR`,
 //!   and ASCII/Unicode glyph fallback into Ratatui `Style` values.
 //! - [`intent`]: protocol-only [`Effect`] enum, daemon [`News`], live `SubscriptionEvent`
 //!   decoding via `ClientCore`, grapheme-safe text buffer, and `nucleo-matcher` fuzzy ranking.
 //! - [`plan_review_state`]: pure Plan Review Desk state machine with passage-keyed unsent
 //!   note drafts, per-criterion proof targets, and reflow-safe 2-step `CONFIRM` gating.
+//! - [`settings`]: CLI and TUI choices and readable field values.
 //! - [`state`]: deterministic [`TuiApp`] state machine testable headlessly against
 //!   `ratatui::backend::TestBackend`.
 //! - [`editor`]: foreground `$VISUAL`/`$EDITOR` controller with span-accurate YAML diagnostics.
 //! - [`secondary_state`]: state models for Health, Knowledge, Migrations, command palette, and editor recovery.
-//! - [`views`]: Ratatui screen renderers (`Today`, `Work`, `RunMap`, `LiveSession`,
+//! - [`views`]: Ratatui screen renderers (`Inbox`, `Work`, `RunMap`, `LiveSession`,
 //!   `PlanReview`, `StartForm`, `Health`, `Knowledge`, `Packs`, `Providers`, `Daemon`,
 //!   `Migrations`, `Settings`, `EditorDiagnostics`, plus `:` palette and `?` keymap overlays).
 //! - [`runtime`]: live terminal host (`run_tui`, `run_tui_with_initial_view`) and
@@ -25,10 +28,12 @@
 pub mod backend;
 pub mod editor;
 pub mod geometry;
+mod inbox;
 pub mod intent;
 pub mod plan_review_state;
 pub mod runtime;
 pub mod secondary_state;
+pub mod settings;
 pub mod state;
 pub mod theme;
 pub mod views;
@@ -62,6 +67,313 @@ mod tests {
     use crate::geometry::display_width;
     use crate::views::{buffer_to_plain_lines, render_app_to_buffer, render_app_to_text};
 
+    fn press_code(app: &mut TuiApp, code: KeyCode) -> Vec<Effect> {
+        app.handle_key(KeyEvent::plain(code), false).effects
+    }
+
+    fn typed(app: &mut TuiApp, value: &str) {
+        for c in value.chars() {
+            assert!(press_code(app, KeyCode::Char(c)).is_empty());
+        }
+    }
+
+    /// The keyboard edits only one layer while the effective preview may
+    /// arrive out of order. The write follows the same checked save as YAML.
+    /// Reached by: `crates/domain/src/settings.rs`, `crates/tui/src/state.rs`
+    #[test]
+    fn settings_field_drafts_survive_scope_changes_and_stale_effective_previews() {
+        use yunta_domain::config::{Config, ConfigScope};
+        use yunta_domain::settings::form;
+        use yunta_protocol::methods::Role;
+        let mut app = seeded_app();
+        app.connected_role = Some(Role::Admin);
+        app.screen = ScreenId::Settings;
+        app.settings_scope = SettingsScope::Project;
+        let src = "# private\nversion: 1\nmetrics:\n  enabled: true\n";
+        let effects = app.apply_news(News::ConfigLoaded {
+            scope: Some(SettingsScope::Project),
+            source: src.into(),
+            revision: Some("rev".into()),
+            req_id: 0,
+        });
+        let effect = effects
+            .iter()
+            .find(|e| matches!(e, Effect::PreviewSettings { .. }))
+            .unwrap();
+        let initial = form(src, ConfigScope::Project, &[], Some(&Config::default())).unwrap();
+        let preview = effect.decode_response(serde_json::json!(initial));
+        for width in [60, 80, 120] {
+            let screen =
+                assert_exact_grid_geometry(&mut app, width, 24, &TuiTheme::plain_unicode());
+            for word in ["Base branch", "Inherited", "Collect metrics", "Enter edit"] {
+                assert!(screen.contains(word), "{word}\n{screen}");
+            }
+            assert!(!screen.contains("# private"));
+        }
+        press_code(&mut app, KeyCode::Enter);
+        typed(&mut app, "trunk");
+        let effects = press_code(&mut app, KeyCode::Enter);
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::PreviewSettings {
+                scope: SettingsScope::Project,
+                ..
+            }]
+        ));
+        app.apply_news(preview);
+        let local = |a: &TuiApp| a.project_config.fields.form.clone().unwrap().values;
+        assert_eq!(local(&app)["project"]["base"], "trunk");
+        assert!(app
+            .project_config
+            .fields
+            .selected()
+            .unwrap()
+            .effective
+            .is_none());
+        press_code(&mut app, KeyCode::Down);
+        press_code(&mut app, KeyCode::Enter);
+        press_code(&mut app, KeyCode::Right);
+        press_code(&mut app, KeyCode::Enter);
+        assert_eq!(local(&app)["defaults"]["ask"], "always");
+        press_code(&mut app, KeyCode::Char('x'));
+        assert!(local(&app).get("defaults").is_none());
+        typed(&mut app, "/metrics.enabled");
+        press_code(&mut app, KeyCode::Enter);
+        press_code(&mut app, KeyCode::Char(' '));
+        assert_eq!(local(&app)["metrics"]["enabled"], false);
+        typed(&mut app, "/limits.visits");
+        press_code(&mut app, KeyCode::Enter);
+        press_code(&mut app, KeyCode::Enter);
+        typed(&mut app, "bad");
+        assert!(press_code(&mut app, KeyCode::Enter).is_empty());
+        assert!(app.editing_settings);
+        assert!(app.project_config.fields.error.is_some());
+        assert!(local(&app).get("limits").is_none());
+        press_code(&mut app, KeyCode::Esc);
+        press_code(&mut app, KeyCode::Char('y'));
+        assert!(
+            assert_exact_grid_geometry(&mut app, 60, 24, &TuiTheme::plain_unicode())
+                .contains("# private")
+        );
+        press_code(&mut app, KeyCode::Char('y'));
+        press_code(&mut app, KeyCode::Tab);
+        assert_eq!(app.settings_scope, SettingsScope::Organization);
+        assert!(press_code(&mut app, KeyCode::Enter).is_empty());
+        assert!(!app.editing_settings);
+        press_code(&mut app, KeyCode::Tab);
+        assert_eq!(app.settings_scope, SettingsScope::Person);
+        assert!(!app.person_config.dirty);
+        press_code(&mut app, KeyCode::Tab);
+        let effects = press_code(&mut app, KeyCode::Char('w'));
+        let [Effect::CheckConfig {
+            scope,
+            source,
+            expected_revision,
+        }] = &effects[..]
+        else {
+            panic!("{effects:?}")
+        };
+        assert_eq!(*scope, SettingsScope::Project);
+        assert_eq!(expected_revision.as_deref(), Some("rev"));
+        assert!(source.contains("# private") && source.contains("trunk"));
+    }
+
+    #[test]
+    fn settings_create_runner_command_and_extend_command_shorthand() {
+        let mut app = seeded_app();
+        app.connected_role = Some(yunta_protocol::methods::Role::Admin);
+        app.screen = ScreenId::Settings;
+        app.settings_scope = SettingsScope::Project;
+        app.apply_news(News::ConfigLoaded {
+            scope: Some(SettingsScope::Project),
+            source: "version: 1\ncommands:\n  test: cargo test\n".into(),
+            revision: Some("rev".into()),
+            req_id: 0,
+        });
+        for (shortcut, name, value) in [('+', "writer", "codex"), ('c', "lint", "cargo clippy")] {
+            press_code(&mut app, KeyCode::Char(shortcut));
+            typed(&mut app, name);
+            press_code(&mut app, KeyCode::Enter);
+            typed(&mut app, value);
+            let effects = press_code(&mut app, KeyCode::Enter);
+            assert!(
+                matches!(effects.as_slice(), [Effect::PreviewSettings { .. }]),
+                "{:?}",
+                app.project_config.fields.error
+            );
+        }
+        press_code(&mut app, KeyCode::Home);
+        let named = assert_exact_grid_geometry(&mut app, 60, 24, &TuiTheme::plain_unicode());
+        assert!(
+            named
+                .lines()
+                .any(|line| line.contains("Model") && line.contains("Automatic")),
+            "{named}"
+        );
+        let path = ["commands", "test", "repeatable"];
+        for _ in 0..30 {
+            if app.project_config.fields.selected().unwrap().path == path {
+                break;
+            }
+            press_code(&mut app, KeyCode::Down);
+        }
+        assert_eq!(app.project_config.fields.selected().unwrap().path, path);
+        press_code(&mut app, KeyCode::Enter);
+        press_code(&mut app, KeyCode::Right);
+        press_code(&mut app, KeyCode::Enter);
+        let values = &app.project_config.fields.form.as_ref().unwrap().values;
+        assert_eq!(values["runners"]["writer"]["provider"], "codex");
+        assert_eq!(values["commands"]["lint"]["cmd"], "cargo clippy");
+        assert_eq!(values["commands"]["test"]["cmd"], "cargo test");
+        assert_eq!(values["commands"]["test"]["repeatable"], true);
+        let draft = app.project_config.source.clone();
+        app.connected_role = Some(yunta_protocol::methods::Role::Viewer);
+        for c in ['+', 'a', 'c', 'x', 'w'] {
+            assert!(press_code(&mut app, KeyCode::Char(c)).is_empty());
+        }
+        assert_eq!(app.project_config.source, draft);
+        assert!(!app.editing_settings);
+    }
+
+    /// Bulk and per-step choices bind exact editable paths. The launch cannot
+    /// race the new check and preserves the other request fields.
+    /// Reached by: `crates/tui/src/state.rs`, `crates/tui/src/intent.rs`
+    #[test]
+    fn one_run_picker_maps_eligible_paths_only_and_rechecks_before_launch() {
+        use yunta_protocol::methods::{PreflightMode, Role};
+        use yunta_protocol::views::{
+            ExecutionPlan, ExecutionRunner, ExecutionStep, PreflightReport, WorkflowPlace,
+            WorkflowSummaryView,
+        };
+        let mut app = seeded_app();
+        app.connected_role = Some(Role::Admin);
+        app.workflows = ["ticket", "other"]
+            .into_iter()
+            .map(|name| WorkflowSummaryView {
+                name: name.into(),
+                description: String::new(),
+                place: WorkflowPlace::Project,
+                node_count: 3,
+            })
+            .collect();
+        app.start_form.request = "fix this".into();
+        press_code(&mut app, KeyCode::Char('s'));
+        let mut report = PreflightReport {
+            workflow: "ticket".into(),
+            mode: PreflightMode::Readiness,
+            base_sha: "abcd".into(),
+            target: None,
+            warnings: vec![],
+            issues: vec![],
+            inputs: vec![],
+            project_initialized: true,
+            execution: ExecutionPlan {
+                steps: ["fix/work", "fix/test", "review"]
+                    .into_iter()
+                    .map(|p| ExecutionStep {
+                        path: p.into(),
+                        runners: vec!["writer".into()],
+                        locked: (p == "review").then(|| "Fixed reviewers".into()),
+                    })
+                    .collect(),
+                choices: ["spare", "denied", "writer"]
+                    .into_iter()
+                    .map(|name| ExecutionRunner {
+                        name: name.into(),
+                        provider: "codex".into(),
+                        model: Some("fast".into()),
+                        effort: None,
+                        fallback: vec!["other".into()],
+                        blocked: (name == "denied").then(|| "Policy restriction".into()),
+                        warning: None,
+                    })
+                    .collect(),
+                truncated: true,
+            },
+        };
+        let load = |a: &mut TuiApp, r: PreflightReport| {
+            a.apply_news(News::PreflightLoaded {
+                request_id: a.start_form.preflight_seq,
+                report: r,
+            });
+        };
+        load(&mut app, report.clone());
+        let screen = assert_exact_grid_geometry(&mut app, 60, 24, &TuiTheme::plain_unicode());
+        assert!(screen.contains("[p] Runners"), "{screen}");
+        press_code(&mut app, KeyCode::Char('p'));
+        press_code(&mut app, KeyCode::Right);
+        for width in [60, 80, 120] {
+            let screen =
+                assert_exact_grid_geometry(&mut app, width, 24, &TuiTheme::plain_unicode());
+            for needle in [
+                "Partial plan",
+                "Credits unknown",
+                "spare",
+                "fast",
+                "fallback",
+                "fixed",
+            ] {
+                assert!(screen.contains(needle), "{needle}\n{screen}");
+            }
+        }
+        assert!(press_code(&mut app, KeyCode::Enter).is_empty());
+        press_code(&mut app, KeyCode::Down);
+        press_code(&mut app, KeyCode::Right);
+        assert!(press_code(&mut app, KeyCode::Enter).is_empty());
+        press_code(&mut app, KeyCode::End);
+        press_code(&mut app, KeyCode::Left);
+        assert!(press_code(&mut app, KeyCode::Enter).is_empty());
+        assert!(app.start_form.runners.is_empty());
+        press_code(&mut app, KeyCode::Esc);
+        report.execution.truncated = false;
+        load(&mut app, report.clone());
+        press_code(&mut app, KeyCode::Char('p'));
+        press_code(&mut app, KeyCode::Right);
+        let effects = press_code(&mut app, KeyCode::Enter);
+        let [Effect::RunPreflight { run, .. }] = &effects[..] else {
+            panic!("{effects:?}")
+        };
+        assert_eq!(
+            serde_json::json!(run.runners),
+            serde_json::json!({"fix/work":"spare","fix/test":"spare"})
+        );
+        assert!(!app.start_offered());
+        assert!(press_code(&mut app, KeyCode::Enter)
+            .iter()
+            .all(|e| !matches!(e, Effect::StartRun { .. })));
+        load(&mut app, report.clone());
+        press_code(&mut app, KeyCode::Char('p'));
+        press_code(&mut app, KeyCode::Down);
+        let effects = press_code(&mut app, KeyCode::Enter);
+        let [Effect::RunPreflight { run, .. }] = &effects[..] else {
+            panic!("{effects:?}")
+        };
+        assert_eq!(
+            serde_json::json!(run.runners),
+            serde_json::json!({"fix/test":"spare"})
+        );
+        assert_eq!(run.request.as_deref(), Some("fix this"));
+        load(&mut app, report.clone());
+        for key in ['C', 'P'] {
+            press_code(&mut app, KeyCode::Char(key));
+            let returned = press_code(&mut app, KeyCode::Esc);
+            assert_eq!(app.screen, ScreenId::StartForm);
+            assert!(returned
+                .iter()
+                .any(|e| matches!(e,Effect::RunPreflight{run:checked,..} if checked==run)));
+            assert!(!app.start_offered());
+            load(&mut app, report.clone());
+        }
+        let mut other = app.clone();
+        press_code(&mut other, KeyCode::Down);
+        assert!(other.start_form.runners.is_empty());
+        let start = press_code(&mut app, KeyCode::Enter);
+        assert!(
+            matches!(&start[..],[Effect::StartRun{run:submitted,..}] if submitted==run),
+            "{start:?}"
+        );
+    }
+
     fn assert_exact_grid_geometry(
         app: &mut TuiApp,
         cols: u16,
@@ -85,10 +397,190 @@ mod tests {
         lines.join("\n")
     }
 
+    /// An urgent arrival cannot change the target under the keyboard cursor.
+    /// Reached by: `crates/tui/src/state.rs`, `crates/tui/src/views/runs.rs`
     #[test]
-    fn run_target_is_searchable_and_shows_scope_and_audited_paths_at_small_sizes() {
+    fn inbox_tracks_a_decision_across_reorder_filter_and_role_changes() {
+        use yunta_domain::id::{DecisionId, NodePath, Timestamp};
+        use yunta_protocol::methods::Role;
+        let theme = TuiTheme::plain_unicode();
+        let mut app = TuiApp::new();
+        app.apply_news(News::ConnectedRole(Some(Role::Admin)));
+        let mut runs = seeded_app().runs;
+        let mut second = runs[0].decisions[0].clone();
+        second.id = DecisionId::from_parts(1_800_000_000_000, 42);
+        second.node = NodePath::parse("publish").unwrap();
+        runs[0].decisions.push(second.clone());
+        runs[0].request = Some("修復 🎉".repeat(50));
+        app.apply_news(News::RunsLoaded(runs.clone()));
+        let initial = assert_exact_grid_geometry(&mut app, 60, 24, &theme);
+        assert!(
+            initial.contains("Inbox") && initial.contains("Needs you: 2"),
+            "{initial}"
+        );
+        assert!(initial.contains("Paused or stopped"));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('j')), false);
+        runs[0].decisions[1].expires_at = Some(Timestamp::from_millis(100));
+        runs[0].revision += 1;
+        app.apply_news(News::RunsLoaded(runs));
+        let selected = app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
+        assert!(
+            matches!(selected.effects.as_slice(), [Effect::GetDecision { decision_id, .. }] if decision_id == &second.id)
+        );
+        app.handle_key(KeyEvent::plain(KeyCode::Char('/')), false);
+        app.handle_paste("publish");
+        app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
+        let filtered = assert_exact_grid_geometry(&mut app, 60, 24, &theme);
+        assert!(
+            filtered.contains("publish") && !filtered.contains("approve-plan"),
+            "{filtered}"
+        );
+        app.apply_news(News::ConnectedRole(Some(Role::Viewer)));
+        let view = assert_exact_grid_geometry(&mut app, 60, 24, &theme);
+        assert!(
+            view.contains("Read only") && view.contains("Nothing needs your action"),
+            "{view}"
+        );
+    }
+
+    /// Selecting a file follows its actual line, including when an earlier file fills the pane.
+    /// Reached by: `crates/tui/src/state.rs`, `crates/tui/src/views/plan_review.rs`, `crates/tui/src/plan_review_state.rs`
+    #[test]
+    fn review_files_proof_and_confirmation_keep_the_queue_context() {
         let mut app = seeded_app();
-        let target = yunta_protocol::views::RunTargetView {
+        app.screen = ScreenId::Inbox;
+        let mut review = app.plan_review.take().unwrap();
+        let task = &mut review.decision.plan.as_mut().unwrap().tasks[0];
+        let mut second = task.changes[0].clone();
+        task.changes[0].code = Some("line of code\n".repeat(70));
+        second.at = "src/other.rs".into();
+        second.code = Some("fn selected_file() {}".into());
+        task.changes = vec![task.changes[0].clone(), second];
+        let key = |c| KeyEvent::plain(KeyCode::Char(c));
+        let esc = KeyEvent::plain(KeyCode::Esc);
+        let enter = KeyEvent::plain(KeyCode::Enter);
+        app.handle_key(key('/'), false);
+        app.handle_paste("fragua");
+        app.handle_key(enter, false);
+        app.handle_key(enter, false);
+        app.apply_news(News::DecisionLoaded {
+            decision: review.decision,
+            revision: Some(4),
+        });
+        assert_eq!(app.screen, ScreenId::PlanReview);
+        for c in ['w', 'w'] {
+            app.handle_key(key(c), false);
+        }
+        for (width, height) in [(60, 24), (120, 35)] {
+            let text =
+                assert_exact_grid_geometry(&mut app, width, height, &TuiTheme::plain_unicode());
+            assert!(
+                text.contains("fn selected_file") && text.contains("Line 1  src/other.rs"),
+                "{text}"
+            );
+        }
+        let old_cursor = app.plan_review.as_ref().unwrap().target_cursor;
+        app.handle_key(key('p'), false);
+        app.handle_key(key('w'), false);
+        let pr = app.plan_review.as_ref().unwrap();
+        assert!(
+            pr.show_proof
+                && matches!(
+                    pr.note_targets()[pr.target_cursor].part,
+                    Part::ProofFile { .. }
+                )
+        );
+        app.handle_key(key('p'), false);
+        assert_eq!(app.plan_review.as_ref().unwrap().target_cursor, old_cursor);
+        let action = app.handle_key(key('a'), false);
+        assert!(action.effects.is_empty());
+        assert!(app.plan_review.as_ref().unwrap().confirm.is_some());
+        app.handle_key(esc, false);
+        app.handle_key(esc, false);
+        assert_eq!(app.screen, ScreenId::Inbox);
+        assert_eq!(app.run_filter.as_str(), "fragua");
+        assert_eq!(app.inbox().rows.len(), 1);
+    }
+
+    /// A practice preview has no effects until a focused local operator confirms.
+    /// Reached by: `crates/tui/src/runtime.rs`, `crates/tui/src/state.rs`, `crates/cli/src/lib.rs`
+    #[test]
+    fn local_first_run_rechecks_focus_role_connection_and_repeat() {
+        use yunta_protocol::methods::Role;
+        let mut app = seeded_app();
+        app.screen = ScreenId::Inbox;
+        app.practice = Some("/tmp/preview".into());
+        let g = KeyEvent::plain(KeyCode::Char('g'));
+        let enter = KeyEvent::plain(KeyCode::Enter);
+        assert!(app.handle_key(g, false).foreground.is_none());
+        assert!(app.practice_prompt);
+        let text = assert_exact_grid_geometry(&mut app, 60, 24, &TuiTheme::plain_unicode());
+        assert!(text.contains("/tmp/preview") && text.contains("Create and run"));
+        assert!(app.handle_key(enter, true).foreground.is_none());
+        app.terminal_focused = false;
+        assert!(app.handle_key(enter, false).foreground.is_none());
+        app.terminal_focused = true;
+        app.connected_role = Some(Role::Viewer);
+        assert!(app.handle_key(enter, false).foreground.is_none());
+        app.connected_role = Some(Role::Admin);
+        app.connection.resyncing = true;
+        assert!(app.handle_key(enter, false).foreground.is_none());
+        app.connection.resyncing = false;
+        assert!(matches!(
+            app.handle_key(enter, false).foreground,
+            Some(state::Foreground::StartPractice)
+        ));
+        app.handle_key(KeyEvent::plain(KeyCode::Esc), false);
+        app.target_label = "remote".into();
+        app.handle_key(g, false);
+        assert!(!app.practice_prompt);
+    }
+
+    /// Editing a search and cancelling it restores focus. Delayed reads stay in the background.
+    /// Reached by: `crates/tui/src/inbox.rs`, `crates/tui/src/state.rs`
+    #[test]
+    fn inbox_undo_restores_the_case_and_ignores_a_late_review() {
+        let mut app = seeded_app();
+        app.screen = ScreenId::Inbox;
+        let decision = app.plan_review.take().unwrap().decision;
+        app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
+        app.handle_key(KeyEvent::plain(KeyCode::Char('j')), false);
+        let selected = app.inbox_selection.clone();
+        app.apply_news(News::DecisionLoaded {
+            decision,
+            revision: Some(4),
+        });
+        assert_eq!(app.screen, ScreenId::Inbox);
+        app.handle_key(KeyEvent::plain(KeyCode::Char('/')), false);
+        app.handle_paste("no-such-workflow");
+        assert!(app.inbox().rows.is_empty());
+        app.handle_key(KeyEvent::plain(KeyCode::Esc), false);
+        assert_eq!(app.inbox_selection, selected);
+    }
+
+    /// A filter can combine fields, but one term cannot span unrelated values.
+    /// Reached by: `crates/tui/src/intent.rs`, `crates/tui/src/inbox.rs`, `crates/tui/src/state.rs`
+    #[test]
+    fn inbox_and_work_filter_each_word_within_a_field() {
+        let mut app = seeded_app();
+        app.runs[0].workflow = "gated".into();
+        app.runs[0].target = Some(billing_target());
+        app.runs[1].workflow = "deploy".into();
+        app.runs[1].request = Some("Investigate".into());
+        app.runs[1].project = Some("default".into());
+        for query in ["gated", "gated billing", "!deploy billing"] {
+            app.run_filter.set(query);
+            let inbox = app.inbox();
+            assert_eq!(inbox.rows.len(), 1, "{query}");
+            assert_eq!(inbox.rows[0].run.workflow, "gated");
+            let work = app.visible_runs();
+            assert_eq!(work.len(), 1, "{query}");
+            assert_eq!(work[0].workflow, "gated");
+        }
+    }
+
+    fn billing_target() -> yunta_protocol::views::RunTargetView {
+        yunta_protocol::views::RunTargetView {
             project_id: "api".into(),
             repository_id: yunta_domain::id::ProjectId::example(),
             repository: Some("acme/api".into()),
@@ -103,12 +595,33 @@ mod tests {
             delivery_conditions: vec!["guard:check".into(), "gate:review (always)".into()],
             changed_paths: vec!["src/invoice.rs".into()],
             rejected_paths: vec!["secrets/key.pem".into()],
-        };
+        }
+    }
+
+    #[test]
+    fn run_target_is_searchable_and_shows_scope_and_audited_paths_at_small_sizes() {
+        let mut app = seeded_app();
+        let target = billing_target();
         let run = app.runs.first_mut().unwrap();
         run.target = Some(target);
         app.active_run = Some(run.clone());
-        app.run_filter.set("PAY-42");
-        assert_eq!(app.visible_runs().len(), 1);
+        app.screen = ScreenId::Inbox;
+        for query in ["billing", "acme/api", "PAY-42"] {
+            app.run_filter.set(query);
+            assert_eq!(app.visible_runs().len(), 1);
+            assert_eq!(app.inbox().rows.len(), 1);
+            let text = assert_exact_grid_geometry(&mut app, 60, 24, &TuiTheme::plain_ascii());
+            assert!(
+                text.contains("billing/api") && text.contains("approve-plan"),
+                "{text}"
+            );
+        }
+        app.screen = ScreenId::PlanReview;
+        let review = assert_exact_grid_geometry(&mut app, 60, 24, &TuiTheme::plain_unicode());
+        assert!(
+            review.contains("billing/api") && review.contains("PAY-42"),
+            "{review}"
+        );
         app.screen = ScreenId::RunMap;
         app.run_detail_tab = RunDetailTab::Receipt;
         for theme in [TuiTheme::plain_ascii(), TuiTheme::plain_unicode()] {
@@ -151,10 +664,10 @@ mod tests {
             }
             app.handle_key(KeyEvent::plain(KeyCode::Char('1')), false);
 
-            // Today
+            // Inbox
             app.handle_key(KeyEvent::plain(KeyCode::Char('t')), false);
-            let today_txt = assert_exact_grid_geometry(&mut app, cols, rows, &theme);
-            assert!(today_txt.contains("Needs you"));
+            let inbox_txt = assert_exact_grid_geometry(&mut app, cols, rows, &theme);
+            assert!(inbox_txt.contains("Needs you"));
 
             // Settings (Project & Organization scopes)
             app.handle_key(KeyEvent::plain(KeyCode::Char('S')), false);
@@ -195,7 +708,7 @@ mod tests {
 
         for screen in [
             ScreenId::Runs,
-            ScreenId::Today,
+            ScreenId::Inbox,
             ScreenId::StartForm,
             ScreenId::RunMap,
             ScreenId::LiveSession,
@@ -262,6 +775,285 @@ mod tests {
         app.handle_key(KeyEvent::plain(KeyCode::Char('0')), false);
         let reset = render_app_to_text(&mut app, 80, 24, &theme);
         assert!(!reset.contains("pan +8"));
+    }
+
+    #[test]
+    fn inbox_permission_loss_disarms_a_review_even_at_the_same_revision() {
+        let mut app = seeded_app();
+        app.screen = ScreenId::PlanReview;
+        app.handle_key(KeyEvent::plain(KeyCode::Char('1')), false);
+        assert!(app.plan_review.as_ref().unwrap().confirm.is_some());
+        let mut snapshot = app.runs.clone();
+        snapshot[0].decisions[0].can_resolve = Some(false);
+        app.apply_news(News::RunsLoaded(snapshot));
+        assert!(app.plan_review.as_ref().unwrap().confirm.is_none());
+        let view = render_app_to_text(&mut app, 60, 24, &TuiTheme::plain_unicode());
+        assert!(view.contains("Read only"), "{view}");
+        app.handle_key(KeyEvent::plain(KeyCode::Char('1')), false);
+        assert!(app
+            .handle_key(KeyEvent::plain(KeyCode::Enter), false)
+            .effects
+            .is_empty());
+        app.screen = ScreenId::Inbox;
+        let inbox = render_app_to_text(&mut app, 60, 24, &TuiTheme::plain_unicode());
+        assert!(inbox.contains("Nothing needs your action"), "{inbox}");
+        app.screen = ScreenId::Runs;
+        let work = render_app_to_text(&mut app, 60, 24, &TuiTheme::plain_unicode());
+        assert!(
+            work.contains("Read only") && !work.contains("Needs you"),
+            "{work}"
+        );
+    }
+
+    #[test]
+    fn failure_inbox_distinguishes_an_automatic_retry_a_decision_and_a_deliberate_stop() {
+        use yunta_domain::event::{DecisionKind, FailureKind, RunStatus, StopReason};
+        use yunta_domain::id::Timestamp;
+        use yunta_protocol::views::NodeFailureView;
+        let theme = TuiTheme::plain_unicode();
+        let mut app = seeded_app();
+        app.screen = ScreenId::Inbox;
+        let mut run = app.runs[0].clone();
+        let mut decision = run.decisions.remove(0);
+        decision.kind = DecisionKind::Failure;
+        run.status = RunStatus::Running;
+        run.failures.push(NodeFailureView {
+            node: decision.node.clone(),
+            visit: 1,
+            at: Timestamp::from_millis(0),
+            retry_at: Some(Timestamp::from_millis(1234)),
+            kind: FailureKind::Command,
+            exit_code: Some(7),
+        });
+        app.apply_news(News::RunsLoaded(vec![run.clone()]));
+        let text = assert_exact_grid_geometry(&mut app, 60, 24, &theme);
+        assert!(
+            text.contains("In progress") && text.contains("Nothing needs your action"),
+            "{text}"
+        );
+        assert!(text.contains("Retry scheduled after 1234 ms"), "{text}");
+        run.status = RunStatus::Waiting;
+        run.revision += 1;
+        let mut last = run.failures[0].clone();
+        last.visit = 2;
+        last.retry_at = None;
+        run.failures.push(last);
+        run.decisions.push(decision);
+        app.apply_news(News::RunsLoaded(vec![run.clone(), run.clone()]));
+        let text = assert_exact_grid_geometry(&mut app, 60, 24, &theme);
+        assert!(
+            text.contains("Needs you: 1") && text.contains("Attempt 2 failed  Exit 7"),
+            "{text}"
+        );
+        app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
+        let mut review = app.plan_review.as_ref().unwrap().decision.clone();
+        review.kind = DecisionKind::Failure;
+        app.apply_news(News::DecisionLoaded {
+            decision: review,
+            revision: Some(run.revision),
+        });
+        let text = assert_exact_grid_geometry(&mut app, 60, 24, &theme);
+        assert!(
+            text.contains("Failure review")
+                && text.contains("Attempt 1 failed")
+                && text.contains("Attempt 2 failed"),
+            "{text}"
+        );
+        let detail = assert_exact_grid_geometry(&mut app, 110, 44, &theme);
+        assert!(
+            detail.contains(&format!(".yunta/workflows/{}.yaml", run.workflow)),
+            "{detail}"
+        );
+        run.revision += 1;
+        run.status = RunStatus::Stopped;
+        run.stop_reason = Some(StopReason::Person);
+        run.decisions[0].open = false;
+        app.screen = ScreenId::Inbox;
+        app.apply_news(News::RunsLoaded(vec![run.clone()]));
+        let text = assert_exact_grid_geometry(&mut app, 60, 24, &theme);
+        assert!(
+            text.contains("Nothing needs your action") && text.contains("1 stopped"),
+            "{text}"
+        );
+        run.revision += 1;
+        run.stop_reason = Some(StopReason::EngineFault {
+            fault_id: "f1".into(),
+        });
+        app.apply_news(News::RunUpdated(run));
+        assert_eq!(app.inbox().needs_you, 1);
+    }
+
+    #[test]
+    fn correction_previews_the_stopped_workflow_and_does_not_reuse_an_unrelated_start_draft() {
+        use yunta_domain::event::{RunStatus, StopReason};
+        use yunta_protocol::views::PreflightReport;
+        let mut app = seeded_app();
+        app.on_focus(true);
+        app.screen = ScreenId::RunMap;
+        app.start_form.request = "Another task".into();
+        let stop = app.handle_key(KeyEvent::plain(KeyCode::Char('x')), false);
+        assert!(stop.effects.is_empty());
+        assert!(app.lifecycle_confirm.is_some());
+        app.handle_key(KeyEvent::plain(KeyCode::Esc), false);
+        assert!(app.lifecycle_confirm.is_none());
+        let mut stopped = app.active_run.as_ref().unwrap().clone();
+        stopped.status = RunStatus::Stopped;
+        stopped.stop_reason = Some(StopReason::Person);
+        stopped.project = Some("api".into());
+        stopped.target = Some(billing_target());
+        stopped.decisions.clear();
+        stopped.revision += 1;
+        app.apply_news(News::RunUpdated(stopped.clone()));
+        for cancel in [true, false] {
+            let preview = app.handle_key(KeyEvent::plain(KeyCode::Char('C')), false);
+            assert_eq!(app.screen, ScreenId::StartForm);
+            assert_ne!(app.start_form.request.as_str(), "Another task");
+            let request_id = preview
+                .effects
+                .iter()
+                .find_map(|e| match e {
+                    Effect::RunPreflight {
+                        request_id, run, ..
+                    } if run.workflow == stopped.workflow => {
+                        assert_eq!(run.project.as_deref(), Some("api"));
+                        assert_eq!(run.workspace.as_deref(), Some("billing"));
+                        assert!(run.work_item.is_none());
+                        Some(*request_id)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            let mut target = billing_target();
+            target.work_item = None;
+            app.apply_news(News::PreflightLoaded {
+                request_id,
+                report: PreflightReport {
+                    execution: Default::default(),
+                    mode: yunta_protocol::methods::PreflightMode::Readiness,
+                    target: Some(target),
+                    workflow: stopped.workflow.clone(),
+                    base_sha: "abc123".into(),
+                    warnings: vec![],
+                    issues: vec![],
+                    project_initialized: true,
+                    inputs: vec![],
+                },
+            });
+            let text = render_app_to_text(&mut app, 60, 24, &TuiTheme::plain_unicode());
+            assert!(
+                text.contains("Correct") && text.contains(stopped.id.as_str()),
+                "{text}"
+            );
+            if cancel {
+                app.handle_key(KeyEvent::plain(KeyCode::Esc), false);
+                assert_eq!(app.screen, ScreenId::RunMap);
+                assert_eq!(app.start_form.request.as_str(), "Another task");
+            } else {
+                let start = app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
+                assert_eq!(start.effects.len(), 1);
+                let params = start.effects[0].to_rpc_params();
+                assert_eq!(params["corrects"], stopped.id.as_str());
+                assert_eq!(params["project"], "api");
+                assert_eq!(params["workspace"], "billing");
+                assert!(params.get("work_item").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn moving_between_open_decisions_keeps_private_notes_at_the_original_passage() {
+        let mut app = seeded_app();
+        app.screen = ScreenId::PlanReview;
+        let first = app.plan_review.as_ref().unwrap().decision.clone();
+        let mut second = first.clone();
+        second.id = yunta_domain::id::DecisionId::from_parts(1_800_000_000_000, 42);
+        let mut other = app.runs[0].decisions[0].clone();
+        other.id = second.id.clone();
+        app.runs[0].decisions.push(other);
+        app.handle_key(KeyEvent::plain(KeyCode::Char('n')), false);
+        app.handle_paste("Private first draft");
+        app.handle_key(KeyEvent::plain(KeyCode::Esc), false);
+        for (decision, expected) in [(second, ""), (first, "Private first draft")] {
+            app.pending_open_decision = Some(decision.id.clone());
+            app.apply_news(News::DecisionLoaded {
+                decision,
+                revision: Some(4),
+            });
+            app.handle_key(KeyEvent::plain(KeyCode::Char('n')), false);
+            let note = app
+                .plan_review
+                .as_ref()
+                .unwrap()
+                .note_draft
+                .as_ref()
+                .unwrap();
+            assert_eq!(note.buffer.as_str(), expected);
+            app.handle_key(KeyEvent::plain(KeyCode::Esc), false);
+        }
+    }
+
+    /// Loading an open review records its first place only for someone who can answer.
+    /// Reached by: `crates/tui/src/state.rs`, `crates/tui/src/inbox.rs`
+    #[test]
+    fn opening_a_review_marks_the_first_place_only_for_an_eligible_reviewer() {
+        use yunta_protocol::methods::Role;
+
+        for (role, open, expected) in [
+            (Role::Approver, true, 1),
+            (Role::Viewer, true, 0),
+            (Role::Approver, false, 0),
+        ] {
+            let mut app = seeded_app();
+            app.apply_news(News::ConnectedRole(Some(role)));
+            let mut review = app.plan_review.take().unwrap();
+            review.decision.open = open;
+            app.screen = ScreenId::PlanReview;
+            let effects = app.apply_news(News::DecisionLoaded {
+                decision: review.decision,
+                revision: Some(review.review_rev),
+            });
+            let marks = effects
+                .iter()
+                .filter(|effect| matches!(effect, Effect::MarkDecisionOpened { .. }))
+                .count();
+            assert_eq!(marks, expected, "{role:?}, open={open}");
+        }
+    }
+
+    #[test]
+    fn review_retains_feedback_per_option_and_disarms_on_permission_loss() {
+        let mut app = seeded_app();
+        app.screen = ScreenId::PlanReview;
+        app.handle_key(KeyEvent::plain(KeyCode::Char('2')), false);
+        app.handle_paste("Please test the limit");
+        app.apply_news(News::ConnectedRole(Some(
+            yunta_protocol::methods::Role::Viewer,
+        )));
+        assert!(app.plan_review.as_ref().unwrap().confirm.is_none());
+        app.handle_key(KeyEvent::plain(KeyCode::Char('1')), false);
+        assert!(app
+            .handle_key(KeyEvent::plain(KeyCode::Enter), false)
+            .effects
+            .is_empty());
+        let text = render_app_to_text(&mut app, 60, 24, &TuiTheme::plain_unicode());
+        assert!(text.contains("Read only"), "{text}");
+        app.apply_news(News::ConnectedRole(Some(
+            yunta_protocol::methods::Role::Approver,
+        )));
+        let review = app.plan_review.as_ref().unwrap();
+        app.apply_news(News::DecisionLoaded {
+            decision: review.decision.clone(),
+            revision: Some(review.review_rev + 1),
+        });
+        app.handle_key(KeyEvent::plain(KeyCode::Char('1')), false);
+        assert!(
+            !render_app_to_text(&mut app, 80, 24, &TuiTheme::plain_unicode())
+                .contains("Please test")
+        );
+        app.handle_key(KeyEvent::plain(KeyCode::Esc), false);
+        app.handle_key(KeyEvent::plain(KeyCode::Char('2')), false);
+        let text = render_app_to_text(&mut app, 80, 24, &TuiTheme::plain_unicode());
+        assert!(text.contains("Please test the limit"), "{text}");
     }
 
     #[test]
@@ -641,6 +1433,7 @@ mod tests {
         app.handle_key(KeyEvent::plain(KeyCode::Char('4')), false);
         assert_eq!(app.screen, ScreenId::Health);
         let _ = app.apply_news(News::MetricsSummaryLoaded(Box::new(MetricsSummaryView {
+            window: None,
             flow: Some(FlowMetrics {
                 total_runs: 12,
                 running_runs: 2,
@@ -662,6 +1455,7 @@ mod tests {
                 engine_faults: 0,
             }),
             economics: Some(EconomicsMetrics {
+                cost_basis: None,
                 total_weighted_tokens: 180_000,
                 total_cache_read_tokens: 112_000,
                 avg_weighted_tokens_per_run: 15_000,
@@ -826,7 +1620,7 @@ nodes:
             let mut app = seeded_app();
             for screen in [
                 ScreenId::Runs,
-                ScreenId::Today,
+                ScreenId::Inbox,
                 ScreenId::StartForm,
                 ScreenId::RunMap,
                 ScreenId::PlanReview,
@@ -1107,6 +1901,7 @@ nodes:
             .expect("refusals & faults row");
         assert_eq!(fault_row_q.buckets[0], Some(0.0));
         app.health.summary = Some(yunta_domain::metrics::MetricsSummaryView {
+            window: None,
             flow: None,
             quality_rework: None,
             harness_health: Some(yunta_domain::metrics::HarnessHealthMetrics {
@@ -1646,6 +2441,7 @@ nodes:
             let pre_follow = app.apply_news(News::PreflightLoaded {
                 request_id: open_req_id,
                 report: PreflightReport {
+                    execution: Default::default(),
                     target: None,
                     workflow: "fragua".into(),
                     base_sha: "abc1234".into(),
@@ -1744,6 +2540,7 @@ nodes:
             let _ = app.apply_news(News::PreflightLoaded {
                 request_id: asked_again,
                 report: PreflightReport {
+                    execution: Default::default(),
                     target: None,
                     workflow: "fragua".into(),
                     base_sha: "abc1234".into(),
@@ -1799,6 +2596,7 @@ nodes:
             let _ = app.apply_news(News::PreflightLoaded {
                 request_id: open_req_id,
                 report: PreflightReport {
+                    execution: Default::default(),
                     target: None,
                     workflow: "fragua".into(),
                     base_sha: "abc1234".into(),
@@ -1818,6 +2616,7 @@ nodes:
             let _ = app.apply_news(News::PreflightLoaded {
                 request_id: post_init_req_id,
                 report: PreflightReport {
+                    execution: Default::default(),
                     target: None,
                     workflow: "fragua".into(),
                     base_sha: "abc1234".into(),
@@ -1833,11 +2632,16 @@ nodes:
                 ready_txt.contains("Status: ready for inputs"),
                 "post-init green preflight must show ready status at {cols}x{rows}:\n{ready_txt}"
             );
+            let keys = ready_txt.lines().last().unwrap();
+            assert!(
+                keys.contains("Enter start") && keys.contains("Esc back"),
+                "{keys}"
+            );
             let start_out = app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
             assert!(start_out
                 .effects
                 .iter()
-                .any(|e| matches!(e, Effect::StartRun { run } if run.workflow == "fragua")));
+                .any(|e| matches!(e, Effect::StartRun { run, .. } if run.workflow == "fragua")));
         }
     }
 
@@ -1873,6 +2677,7 @@ nodes:
             let follow = app.apply_news(News::PreflightLoaded {
                 request_id: req_id,
                 report: PreflightReport {
+                    execution: Default::default(),
                     target: None,
                     workflow: "fragua".into(),
                     base_sha: "abc".into(),
@@ -2032,6 +2837,7 @@ nodes:
         let _ = admin_app.apply_news(News::PreflightLoaded {
             request_id: seq_redacted,
             report: PreflightReport {
+                execution: Default::default(),
                 target: None,
                 workflow: "fragua".into(),
                 base_sha: "abc".into(),
@@ -2086,6 +2892,7 @@ nodes:
         let _ = admin_app.apply_news(News::PreflightLoaded {
             request_id: seq_person,
             report: PreflightReport {
+                execution: Default::default(),
                 target: None,
                 workflow: "fragua".into(),
                 base_sha: "abc".into(),
@@ -2821,6 +3628,7 @@ nodes:
         let _ = app.apply_news(News::PreflightLoaded {
             request_id: seq,
             report: PreflightReport {
+                execution: Default::default(),
                 target: None,
                 workflow: "fragua".into(),
                 base_sha: String::new(),
@@ -3043,6 +3851,7 @@ nodes:
             is_request: name == "request",
         };
         let ready = |workflow: &str, inputs: Vec<WorkflowInputView>| PreflightReport {
+            execution: Default::default(),
             target: None,
             workflow: workflow.into(),
             base_sha: "abc1234".into(),
@@ -3167,6 +3976,7 @@ nodes:
         let _ = app.apply_news(News::PreflightLoaded {
             request_id: app.start_form.preflight_seq,
             report: PreflightReport {
+                execution: Default::default(),
                 issues: vec![PreflightIssue {
                     kind: PreflightIssueKind::InputInvalid {
                         input: "proof".into(),
@@ -3239,6 +4049,7 @@ nodes:
         let _ = gw_app.apply_news(News::PreflightLoaded {
             request_id: gw_app.start_form.preflight_seq,
             report: PreflightReport {
+                execution: Default::default(),
                 target: None,
                 workflow: "ship".into(),
                 base_sha: "abc1234".into(),

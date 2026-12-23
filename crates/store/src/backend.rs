@@ -594,9 +594,19 @@ impl ControlStore {
         project_id: Option<&str>,
         since_ms: Option<i64>,
     ) -> Result<MetricsSummaryView, StoreError> {
+        self.compute_metrics_summary_for_project_window(project_id, since_ms, None)
+    }
+
+    /// Includes the start of the period and excludes its end.
+    pub fn compute_metrics_summary_for_project_window(
+        &self,
+        project_id: Option<&str>,
+        since_ms: Option<i64>,
+        until_ms: Option<i64>,
+    ) -> Result<MetricsSummaryView, StoreError> {
         dispatch_store!(
             self,
-            compute_metrics_summary_for_project_since(project_id, since_ms)
+            compute_metrics_summary_for_project_window(project_id, since_ms, until_ms)
         )
     }
 

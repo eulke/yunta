@@ -22,7 +22,10 @@ import langToml from "@shikijs/langs/toml";
 import langTypescript from "@shikijs/langs/typescript";
 import langYaml from "@shikijs/langs/yaml";
 import { JSDOM } from "jsdom";
+import { CirclePlay, FileCheck, FileDiff, FolderGit2, Receipt, RotateCcw } from "lucide-react";
 import { marked } from "marked";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { parseDocument } from "yaml";
 
 process.chdir(fileURLToPath(new URL("../../", import.meta.url)));
@@ -388,6 +391,7 @@ function readPage(file) {
     if (!id || ids.has(id)) throw new Error(`${file}: ambiguous heading #${id}`);
     ids.add(id);
     heading.id = id;
+    heading.tabIndex = -1;
     if (heading.matches("h2, h3")) {
       const anchor = document.createElement("a");
       anchor.className = "heading-anchor";
@@ -551,10 +555,52 @@ for (const [file, { main }] of pages) {
   }
 }
 
+const searchBox = `<div class="search-box" role="search">
+      <svg class="search-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+      <input type="search" placeholder="Search manual…" aria-label="Search the manual" aria-controls="results" autocomplete="off">
+      <kbd class="search-kbd" aria-hidden="true">/</kbd>
+      <div id="results" aria-live="polite" hidden></div>
+    </div>`;
+
+// Use the same actions and validated destinations in Markdown and in the offline manual.
+const firstSteps = index.querySelector(":scope > h1 + p + ol");
+const icons = [CirclePlay, FolderGit2, FileDiff, RotateCcw, FileCheck, Receipt];
+if (firstSteps?.children.length !== icons.length) throw new Error("Check the manual task list");
+const actions = [...firstSteps.children].map((entry, n) => {
+  const link = entry.querySelector("a");
+  const detail = entry.textContent.slice(link.textContent.length).replace(/^[ —]+/, "");
+  const icon = renderToStaticMarkup(createElement(icons[n], { size: 17, "aria-hidden": true }));
+  return `<a href="${escapeHtml(link.getAttribute("href"))}">${icon}<span><strong>${escapeHtml(link.textContent)}</strong>${escapeHtml(detail)}</span></a>`;
+});
+firstSteps.outerHTML = `${searchBox}<nav class="task-list" aria-label="Start here">${actions.join("")}</nav>
+<a class="guide-jump" href="#start-here">All guides ↓</a>`;
+
 const orderedPages = [
   { file: home, label: "Overview", desc: "Start here: mental model, live proof, and navigation." },
   ...groups.flatMap((group) => group.links),
 ];
+
+const practiceTasks = [
+  {
+    id: "practice-in-a-new-folder",
+    label: "Practice locally",
+    aliases: ["practice", "first run", "setup", "getting started"],
+  },
+  {
+    id: "recover-from-a-failed-command",
+    label: "Recover a failed check",
+    aliases: ["retry", "recovery", "failed run", "exit 7"],
+  },
+  {
+    id: "verify-the-receipt",
+    label: "Verify a receipt",
+    aliases: ["receipt", "verify receipt", "verification"],
+  },
+];
+const practicePage = files.find((file) =>
+  practiceTasks.every(({ id }) => pages.get(file).ids.has(id)),
+);
+if (!practicePage) throw new Error("Missing practice, recovery or verification heading");
 
 function sidebar(current, prefix) {
   function item({ file, label }) {
@@ -563,6 +609,9 @@ function sidebar(current, prefix) {
   }
   return [
     `<p class="nav-group">Start</p>${item({ file: home, label: "Overview" })}`,
+    ...practiceTasks.map(
+      ({ id, label }) => `<a href="${prefix}${route(practicePage)}#${id}">${escapeHtml(label)}</a>`,
+    ),
     ...groups.map(
       (group) =>
         `<p class="nav-group">${escapeHtml(group.heading)}</p>${group.links.map(item).join("")}`,
@@ -607,13 +656,17 @@ for (const file of files) {
         .join("")
         .trim();
       section = { title, group, heading: cleanHeading, link: `${url}#${el.id}`, text: "" };
+      if (file === practicePage) {
+        const task = practiceTasks.find(({ id }) => id === el.id);
+        if (task) section.aliases = [task.label.toLowerCase(), ...task.aliases];
+      }
       sections.push(section);
       if (el.matches("h2")) {
         toc.push(`<a class="toc-h2" href="#${el.id}">${escapeHtml(cleanHeading)}</a>`);
       } else if (el.matches("h3")) {
         toc.push(`<a class="toc-h3" href="#${el.id}">${escapeHtml(cleanHeading)}</a>`);
       }
-    } else if (section) {
+    } else if (section && !el.matches('[role="search"]')) {
       section.text += ` ${el.textContent.replace(/\s+/g, " ")}`;
     }
   }
@@ -662,12 +715,7 @@ for (const file of files) {
       <img src="${root}assets/yunta.svg" data-themed-svg="${root}assets/yunta.svg" alt="Yunta" width="98" height="26">
       <span>Manual</span>
     </a>
-    <div class="search-box" role="search">
-      <svg class="search-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
-      <input type="search" placeholder="Search manual…" aria-label="Search the manual" aria-controls="results" autocomplete="off">
-      <kbd class="search-kbd" aria-hidden="true">/</kbd>
-      <div id="results" hidden></div>
-    </div>
+    ${file === home ? `<a class="practice" href="${root}${route(practicePage)}#${practiceTasks[0].id}">Try an example</a>` : searchBox}
     <div class="header-actions">
       <button id="theme-toggle" type="button" aria-label="Switch color theme" title="Theme: auto">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>
@@ -679,6 +727,7 @@ for (const file of files) {
   <div class="layout">
     <nav id="topics" aria-label="Manual">${sidebar(file, root)}</nav>
     <main id="content" tabindex="-1">
+      ${file === home ? main.innerHTML : ""}
       <div class="article-meta">
         ${crumbHtml}
         <div class="article-tools">
@@ -689,8 +738,7 @@ for (const file of files) {
           <a class="raw-md" href="${root}${rawMdUrl}" title="Open raw Markdown">.md</a>
         </div>
       </div>
-      ${mobileToc}
-      ${main.innerHTML}
+      ${file === home ? "" : mobileToc + main.innerHTML}
       ${pagerHtml(file, root)}
       <footer class="page-footer">
         <div class="footer-left">

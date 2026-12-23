@@ -6,6 +6,7 @@ import {
   MaintenanceNotice,
 } from "../../components/StateNotice";
 import { Button, type SemanticTone, TonePill } from "../../components/ui";
+import { hasMinimumRole } from "../../protocol/client";
 import type {
   GatewayStatusState,
   LaunchIssueView,
@@ -79,7 +80,7 @@ const STEP_META: Record<ProbeStepState, { glyph: string; className: string }> = 
 };
 
 /** One probe answer as the daemon typed it: the CLI, the machine, the plan, the proof, the verdict. */
-function ProbeResultView({ result }: { result: ProviderProbeResult }) {
+export function ProbeResultView({ result }: { result: ProviderProbeResult }) {
   const cli = [result.cli.name, result.cli.version, result.cli.path].filter(Boolean).join("  ");
   return (
     <div className="space-y-2 font-mono text-caption min-w-0">
@@ -244,7 +245,7 @@ function ProviderModelCatalogBlock({ catalog }: { catalog: ProviderModelCatalogV
 }
 
 export function ProvidersPage() {
-  const { maintenanceReason, workspaceReady } = useMaintenanceState();
+  const { maintenanceReason, workspaceReady, initQuery } = useMaintenanceState();
   const providersQuery = useProviders(workspaceReady);
   const modelsQuery = useProviderModels(workspaceReady);
 
@@ -326,7 +327,9 @@ export function ProvidersPage() {
                     {provider.issues && provider.issues.length > 0 ? (
                       <ProviderIssuesBlock issues={provider.issues} />
                     ) : null}
-                    <ProviderProbeBlock providerId={provider.id} />
+                    {hasMinimumRole(initQuery.data?.role, "admin") ? (
+                      <ProviderProbeBlock providerId={provider.id} />
+                    ) : null}
 
                     {catalog ? <ProviderModelCatalogBlock catalog={catalog} /> : null}
                   </section>

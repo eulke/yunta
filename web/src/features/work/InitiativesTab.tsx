@@ -475,7 +475,7 @@ function CreateInitiativeDialog({
   const { activeProject } = useActiveProject();
   const mutations = useInitiativeMutations();
   const workflowsQuery = useWorkspaceWorkflows(activeWorkspace, Boolean(activeWorkspace));
-  const workspaceAccess = useWorkspaceAccess(true, workflowsQuery.data?.items);
+  const workspaceAccess = useWorkspaceAccess(true, { workflows: workflowsQuery.data?.items });
   const projectsQuery = useProjects(activeWorkspace === null);
 
   const workspace = workspaceAccess.workspace;

@@ -118,11 +118,6 @@ function WorkItemsContent({
   const items = useWorkItems(activeWorkspace);
   const [creating, setCreating] = useState(false);
   const [diagnosing, setDiagnosing] = useState(false);
-  const [inspectingItemId, setInspectingItemId] = useState<string | null>(null);
-  const inspectingItem = inspectingItemId
-    ? (items.data?.items.find((candidate) => candidate.id === inspectingItemId) ?? null)
-    : null;
-
   const isViewer = role === "viewer";
   const hasRunnerRole = hasMinimumRole(role, "runner");
   const canSubmitWork = canRun && hasRunnerRole;
@@ -181,16 +176,11 @@ function WorkItemsContent({
           description="Requests from Slack, automations, and other teams appear here."
         />
       ) : null}
-      <ul className="divide-y divide-border-subtle border-y border-border-subtle">
-        {items.data?.items.map((item) => (
-          <WorkItemRow
-            key={item.id}
-            item={item}
-            canRespond={canSubmitWork && item.can_respond}
-            onInspect={() => setInspectingItemId(item.id)}
-          />
-        ))}
-      </ul>
+      <WorkItemList
+        items={items.data?.items ?? []}
+        canSubmitWork={canSubmitWork}
+        activeWorkspace={activeWorkspace}
+      />
       {creating && canSubmitWork && workspace && !catalog.isError && runnableProjects.length > 0 ? (
         <NewWorkItem
           workspace={{ ...workspace, projects: runnableProjects }}
@@ -208,15 +198,6 @@ function WorkItemsContent({
           runnableProjects={hasRunnerRole ? runnableProjects : []}
           activeProject={activeProject}
           onClose={() => setDiagnosing(false)}
-        />
-      ) : null}
-      {inspectingItem ? (
-        <WorkItemDetailDrawer
-          key={inspectingItem.id}
-          item={inspectingItem}
-          activeWorkspace={activeWorkspace}
-          canRun={canSubmitWork}
-          onClose={() => setInspectingItemId(null)}
         />
       ) : null}
     </section>
@@ -770,7 +751,13 @@ function WorkItemDetailDrawer({
                           {run.outcome.replaceAll("_", " ")}
                         </TonePill>
                       ) : null}
-                      {run.verified ? <TonePill tone="success">verified</TonePill> : null}
+                      {run.verified === true ? (
+                        <TonePill tone="success">Verified</TonePill>
+                      ) : run.verified === false ? (
+                        <TonePill tone="warning">Verification failed</TonePill>
+                      ) : (
+                        <TonePill tone="neutral">No verification result</TonePill>
+                      )}
                       <span className="font-mono text-caption text-ink-muted">{run.project}</span>
                       <span className="font-mono text-caption text-ink-muted">{run.workflow}</span>
                       {run.stage_id ? (
@@ -1176,11 +1163,55 @@ function NewWorkItem({
   );
 }
 
+export function WorkItemList({
+  items,
+  canSubmitWork,
+  activeWorkspace,
+  onRespond,
+}: {
+  onRespond?: ((item: WorkItem) => void) | undefined;
+  items: readonly WorkItem[];
+  canSubmitWork: boolean;
+  activeWorkspace: string | null;
+}) {
+  const [inspectingItemId, setInspectingItemId] = useState<string | null>(null);
+  const inspectingItem = inspectingItemId
+    ? (items.find((candidate) => candidate.id === inspectingItemId) ?? null)
+    : null;
+
+  return (
+    <>
+      <ul className="divide-y divide-border-subtle border-y border-border-subtle">
+        {items.map((item) => (
+          <WorkItemRow
+            key={item.id}
+            item={item}
+            canRespond={canSubmitWork && item.can_respond}
+            onInspect={() => setInspectingItemId(item.id)}
+            onRespond={onRespond}
+          />
+        ))}
+      </ul>
+      {inspectingItem ? (
+        <WorkItemDetailDrawer
+          key={inspectingItem.id}
+          item={inspectingItem}
+          activeWorkspace={activeWorkspace}
+          canRun={canSubmitWork}
+          onClose={() => setInspectingItemId(null)}
+        />
+      ) : null}
+    </>
+  );
+}
+
 function WorkItemRow({
   item,
   canRespond,
   onInspect,
+  onRespond,
 }: {
+  onRespond?: ((item: WorkItem) => void) | undefined;
   item: WorkItem;
   canRespond: boolean;
   onInspect: () => void;
@@ -1206,6 +1237,7 @@ function WorkItemRow({
     mutationFn: (params: WorkRespondParams) => yuntaClient.call("work.respond", params),
     onSuccess: async (result) => {
       setReviewing(false);
+      onRespond?.(result);
       if (result.run_id) void qc.invalidateQueries({ queryKey: ["runs"] });
       await qc.invalidateQueries({ queryKey: queryKeys.workItems });
       void qc.invalidateQueries({ queryKey: ["workItemDetail"] });

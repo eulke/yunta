@@ -1,12 +1,10 @@
-//! On-demand control-plane workstation views (`Start Run`, `Work`, `Health`,
-//! `Knowledge`, `Settings`, `Migrations`, `Packs`, and `Providers`) reachable
-//! via `Cmd+K`, `Cmd+N`, or `Cmd+,`.
-//!
-//! Every view honors all seven [`OperationalState`] modes (including calm
-//! `PolicyOff` notices and `ReadOnly` / non-Admin mutation locks) and renders
-//! Health telemetry with GPU `PathBuilder` charts paired with a tabular toggle.
+//! The sidebar and command palette open the same control-plane tabs. Runs owns
+//! execution filters. Delivery groups work items, the merge queue and initiatives.
+//! Each view uses the connected actor’s permissions and operational state.
 
+mod execution;
 mod initiatives;
+mod settings;
 mod work_items;
 mod workspace_admin;
 mod workspaces;
@@ -41,13 +39,10 @@ use crate::theme::{mono_font_family, DesktopTheme};
 use crate::views::confirmation::ConfirmationSheet;
 use crate::views::text_input::{TextInput, TextInputEvent};
 use crate::workspace::{
-    format_migration_domain, format_migration_risk, format_run_status, run_status_glyph,
-    ConfigScope, DesktopStore, FactorySection, OperationalState, ProviderProbe, StartField,
-    WindowOrigin, WorkSubtab, CONFIRMATION_ARM_LOCK_MS,
+    format_migration_domain, format_migration_risk, format_run_status, ConfigScope, DesktopStore,
+    FactorySection, OperationalState, ProviderProbe, StartField, WindowOrigin, WorkSubtab,
+    CONFIRMATION_ARM_LOCK_MS,
 };
-
-/// Top header strip height inside factory control-plane views (`36px`).
-const FACTORY_HEADER_PX: f32 = 36.0;
 
 /// GPU bar-chart height in logical pixels inside Health quadrant cards (`64px`).
 const HEALTH_CHART_HEIGHT_PX: f32 = 64.0;
@@ -81,13 +76,14 @@ pub enum PendingDestructiveAction {
     DeclineWorkItem(String),
 }
 
-/// Stateful GPUI entity rendering all eight on-demand factory control-plane views.
+/// Stateful GPUI entity rendering the on-demand factory control-plane views.
 pub struct FactoryWorkspaceView {
     store: Entity<DesktopStore>,
     connection: Entity<DaemonConnection>,
     confirmation: Option<Entity<ConfirmationSheet>>,
     origin: WindowOrigin,
     active_section: FactorySection,
+    pub(crate) inbox_scroll: super::inbox::InboxScroll,
     focus: FocusHandle,
     workspace_name_input: Entity<TextInput>,
     start_workflow_input: Entity<TextInput>,
@@ -102,8 +98,15 @@ pub struct FactoryWorkspaceView {
     last_start_inputs: BTreeMap<(String, String), String>,
     /// The count of the last focus move the store asked for that this view made.
     applied_start_focus: u64,
+    catalog_search: Entity<TextInput>,
+    workflow_name: Entity<TextInput>,
+    naming_workflow: bool,
     knowledge_search_input: Entity<TextInput>,
     settings_input: Entity<TextInput>,
+    settings: settings::Panel,
+    last_settings_project: Option<String>,
+    execution: execution::LaunchOptions,
+    launch_scroll: gpui::ScrollHandle,
     work_workflow_input: Entity<TextInput>,
     work_request_input: Entity<TextInput>,
     work_op_inputs: BTreeMap<String, Entity<TextInput>>,
@@ -116,6 +119,13 @@ pub struct FactoryWorkspaceView {
     last_daemon_id: String,
     pending_destructive: Option<(PendingDestructiveAction, Instant)>,
     _destructive_unlock_task: Option<gpui::Task<()>>,
+}
+
+pub(crate) fn run_destination(run: &yunta_protocol::views::RunView) -> Option<String> {
+    run.target
+        .as_ref()
+        .map(workspaces::destination)
+        .or_else(|| run.project.clone())
 }
 
 impl Focusable for FactoryWorkspaceView {
@@ -172,6 +182,24 @@ impl FactoryWorkspaceView {
             .with_submit_on_enter(false)
             .with_leave_on_outside_press()
         });
+        let catalog_search = cx.new(|cx| TextInput::new("Find a workflow", false, theme, cx));
+        let workflow_name = cx.new(|cx| TextInput::new("Workflow name", false, theme, cx));
+        cx.subscribe(&catalog_search, |this, _, event, cx| {
+            if matches!(event, TextInputEvent::Cancelled) {
+                this.catalog_search.update(cx, |i, cx| i.clear(cx));
+            }
+            cx.notify();
+        })
+        .detach();
+        cx.subscribe(&workflow_name, |this, _, event, cx| {
+            match event {
+                TextInputEvent::Submitted(_) => this.begin_workflow(cx),
+                TextInputEvent::Cancelled => this.naming_workflow = false,
+                _ => {}
+            }
+            cx.notify();
+        })
+        .detach();
         let knowledge_search_input = cx.new(|cx| {
             TextInput::new(
                 "Search authorized knowledge sources (Enter to search)...",
@@ -273,6 +301,12 @@ impl FactoryWorkspaceView {
                 if !can_edit {
                     return;
                 }
+                if this.last_settings_scope != scope
+                    || this.last_settings_project != store_s.read(cx).config_target(scope)
+                {
+                    return;
+                }
+                this.disarm_destructive();
                 this.last_settings_yaml = text.clone();
                 store_s.update(cx, |s, cx| {
                     if s.edit_config_draft(scope, text.clone()) {
@@ -325,11 +359,16 @@ impl FactoryWorkspaceView {
                 this.start_choice_focus.clear();
                 this.last_start_inputs.clear();
                 this.last_settings_yaml.clear();
+                this.settings = settings::Panel::new(theme, cx);
+                this.last_settings_project = None;
                 this.last_work_workflow.clear();
                 this.last_work_request.clear();
                 this.work_op_inputs.clear();
                 this.init_inputs.clear();
                 this.ws_admin_inputs.clear();
+                this.catalog_search.update(cx, |i, cx| i.clear(cx));
+                this.workflow_name.update(cx, |i, cx| i.clear(cx));
+                this.naming_workflow = false;
                 this.knowledge_search_input.update(cx, |i, cx| i.clear(cx));
                 this.start_workflow_input.update(cx, |i, cx| i.clear(cx));
                 this.start_request_input.update(cx, |i, cx| i.clear(cx));
@@ -353,11 +392,14 @@ impl FactoryWorkspaceView {
                 .update(cx, |i, _| i.set_theme(theme));
             this.start_request_input
                 .update(cx, |i, _| i.set_theme(theme));
+            this.catalog_search.update(cx, |i, _| i.set_theme(theme));
+            this.workflow_name.update(cx, |i, _| i.set_theme(theme));
             this.knowledge_search_input
                 .update(cx, |i, _| i.set_theme(theme));
             this.settings_input.update(cx, |i, _| i.set_theme(theme));
             this.sync_settings_input(cx);
             this.sync_start_run_inputs(cx);
+            this.execution.sync(store.read(cx));
             this.sync_workspace_admin_inputs(cx);
             this.sync_work_inbox_inputs(cx);
             this.sync_initiative_inputs(cx);
@@ -377,7 +419,8 @@ impl FactoryWorkspaceView {
             connection,
             confirmation: None,
             origin: WindowOrigin::Main,
-            active_section: FactorySection::Work,
+            active_section: FactorySection::Runs,
+            inbox_scroll: Default::default(),
             focus: cx.focus_handle(),
             workspace_name_input,
             start_workflow_input,
@@ -388,8 +431,15 @@ impl FactoryWorkspaceView {
             last_start_request: String::new(),
             last_start_inputs: BTreeMap::new(),
             applied_start_focus,
+            catalog_search,
+            workflow_name,
+            naming_workflow: false,
             knowledge_search_input,
             settings_input,
+            settings: settings::Panel::new(theme, cx),
+            last_settings_project: None,
+            execution: execution::LaunchOptions::default(),
+            launch_scroll: gpui::ScrollHandle::new(),
             work_workflow_input,
             work_request_input,
             work_op_inputs: BTreeMap::new(),
@@ -422,6 +472,7 @@ impl FactoryWorkspaceView {
     pub fn bind_section(&mut self, section: FactorySection, cx: &mut Context<Self>) {
         if self.active_section != section {
             self.disarm_destructive();
+            self.execution = execution::LaunchOptions::default();
         }
         self.active_section = section;
         if section == FactorySection::Settings {
@@ -430,7 +481,7 @@ impl FactoryWorkspaceView {
             self.sync_start_run_inputs(cx);
         } else if section == FactorySection::Workspaces {
             self.sync_workspace_admin_inputs(cx);
-        } else if section == FactorySection::Work {
+        } else if section == FactorySection::Delivery {
             self.sync_work_inbox_inputs(cx);
             self.sync_initiative_inputs(cx);
         }
@@ -616,15 +667,15 @@ impl FactoryWorkspaceView {
         }
         match action {
             PendingDestructiveAction::StopRun(rid) => {
-                self.active_section == FactorySection::Work
-                    && s.work_subtab == WorkSubtab::Runs
+                self.active_section == FactorySection::Runs
+                    && s.can_control_run(rid)
                     && s.runs.iter().any(|r| {
                         &r.id == rid && matches!(r.status, RunStatus::Running | RunStatus::Waiting)
                     })
             }
             PendingDestructiveAction::DeleteRun(rid) => {
-                self.active_section == FactorySection::Work
-                    && s.work_subtab == WorkSubtab::Runs
+                self.active_section == FactorySection::Runs
+                    && s.can_delete_run(rid)
                     && s.runs.iter().any(|r| {
                         &r.id == rid
                             && matches!(
@@ -634,14 +685,14 @@ impl FactoryWorkspaceView {
                     })
             }
             PendingDestructiveAction::EvictQueueItem(item_id) => {
-                self.active_section == FactorySection::Work
+                self.active_section == FactorySection::Delivery
                     && s.work_subtab == WorkSubtab::MergeQueue
                     && s.merge_queue
                         .as_ref()
                         .is_some_and(|mq| mq.items.iter().any(|it| &it.item_id == item_id))
             }
             PendingDestructiveAction::AbortInitiative(init_id) => {
-                self.active_section == FactorySection::Work
+                self.active_section == FactorySection::Delivery
                     && s.work_subtab == WorkSubtab::Initiatives
                     && s.initiatives.iter().any(|it| &it.id == init_id)
             }
@@ -649,6 +700,7 @@ impl FactoryWorkspaceView {
                 self.active_section == FactorySection::Settings
                     && s.active_settings_scope == *scope
                     && s.can_edit_config(*scope)
+                    && !self.settings.editing(s)
                     && s.config_editors
                         .get(scope)
                         .is_some_and(|e| !e.read_only && e.conflict_notice.is_some())
@@ -696,7 +748,7 @@ impl FactoryWorkspaceView {
                     })
             }
             PendingDestructiveAction::DeclineWorkItem(item_id) => {
-                self.active_section == FactorySection::Work
+                self.active_section == FactorySection::Delivery
                     && s.work_subtab == WorkSubtab::WorkItems
                     && crate::workspaces_model::WorkInboxState::role_can_mutate(
                         s.connected_role,
@@ -832,7 +884,19 @@ impl FactoryWorkspaceView {
         } else {
             "YAML configuration..."
         };
-        let scope_changed = scope != self.last_settings_scope;
+        let project = self.store.read(cx).config_target(scope);
+        let scope_changed =
+            scope != self.last_settings_scope || project != self.last_settings_project;
+        if scope_changed {
+            self.last_settings_project = project;
+            self.disarm_destructive();
+        }
+        self.settings.sync(
+            (scope, self.last_settings_project.clone()),
+            self.store.read(cx).theme,
+            disabled,
+            cx,
+        );
         if scope_changed || text != self.last_settings_yaml {
             self.last_settings_scope = scope;
             self.last_settings_yaml = text.clone();
@@ -1057,6 +1121,7 @@ impl FactoryWorkspaceView {
 
         let mut col = div()
             .id("factory-start-run-scroll")
+            .track_scroll(&self.launch_scroll)
             .flex_1()
             .overflow_y_scroll()
             .p(theme.space(Space::Lg))
@@ -1070,10 +1135,14 @@ impl FactoryWorkspaceView {
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .child(section_label("START WORKFLOW RUN", theme))
+                .child(super::components::heading("Check readiness", 15., theme))
                 .child(small_btn(
                     "start-run-recheck-btn",
-                    "Recheck Preflight",
+                    if report_ok.is_some() || start_err.is_some() {
+                        "Check again"
+                    } else {
+                        "Check readiness"
+                    },
                     takes_edits && !preflight_loading,
                     theme,
                     cx.listener(move |this, _, _, cx| {
@@ -1131,9 +1200,35 @@ impl FactoryWorkspaceView {
             }
         }
 
-        col = col.child(self.workspace_picker(theme, cx));
-        if creating_workspace {
-            return col.into_any_element();
+        let correcting = self.store.read(cx).start_correction.is_some();
+        if let Some(original) = &self.store.read(cx).start_correction {
+            let s = self.store.read(cx);
+            let target = s
+                .correction_source()
+                .and_then(run_destination)
+                .unwrap_or_else(|| "Destination unavailable".into());
+            let scope = s
+                .start_settled_report()
+                .and_then(|report| report.target.as_ref())
+                .map(|target| workspaces::target_scope(target, theme));
+            col = col.child(
+                div().flex().flex_col().gap(theme.space(Space::Sm))
+                    .child(format!("Correction for r/{} · {target}", original.short_id()))
+                    .children(scope)
+                    .child(div().text_color(theme.ink_muted()).child(
+                        "Commit your fix first. This starts a new run on the current base. The original stays stopped."
+                    ))
+                    .child(small_btn("start-leave-correction", "Back to new run",
+                        !s.start_in_flight() && !s.init_submitting, theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.connection.update(cx, |c, cx| c.prepare_correction(None, cx));
+                        }))),
+            );
+        } else {
+            col = col.child(self.workspace_picker(theme, cx));
+            if creating_workspace {
+                return col.into_any_element();
+            }
         }
 
         // Workflow selector pills + custom workflow input
@@ -1146,9 +1241,9 @@ impl FactoryWorkspaceView {
             .flex()
             .flex_col()
             .gap(theme.space(Space::Sm))
-            .child(section_label("WORKFLOW", theme));
+            .child(super::components::heading("Workflow", 15., theme));
 
-        if !workflows.is_empty() {
+        if workflows.len() > 1 || workflows.first().is_some_and(|wf| wf.name != active_wf) {
             wf_card = wf_card.child(
                 div()
                     .flex()
@@ -1163,8 +1258,8 @@ impl FactoryWorkspaceView {
                             .id(SharedString::from(chip_id.clone()))
                             .debug_selector(|| chip_id)
                             .px(theme.space(Space::Sm))
-                            .py(theme.space(Space::Xxs))
-                            .rounded(theme.radius(RadiusStep::Xs))
+                            .py(theme.scaled(5.))
+                            .rounded(theme.scaled(6.))
                             .bg(if selected {
                                 theme.control_selected()
                             } else {
@@ -1194,13 +1289,16 @@ impl FactoryWorkspaceView {
         }
 
         let request_heading = if request_required {
-            "REQUEST *"
+            "Request *"
         } else {
-            "REQUEST (OPTIONAL)"
+            "Request (optional)"
         };
         wf_card = wf_card
-            .child(self.start_workflow_input.clone())
-            .child(section_label(request_heading, theme));
+            .when(correcting, |card| card.child(active_wf.clone()))
+            .when(!correcting, |card| {
+                card.child(self.start_workflow_input.clone())
+            })
+            .child(super::components::heading(request_heading, 13., theme));
         if let Some(desc) = request_desc {
             wf_card = wf_card.child(
                 div()
@@ -1272,6 +1370,9 @@ impl FactoryWorkspaceView {
             wf_card = wf_card.child(opt_section);
         }
 
+        if let Some(options) = self.render_execution(theme, cx) {
+            wf_card = wf_card.child(options);
+        }
         let caption = lines
             .iter()
             .find(|line| line.kind == StartLineKind::Caption)
@@ -1284,32 +1385,57 @@ impl FactoryWorkspaceView {
                 _ => None,
             })
             .unwrap_or_default();
-        wf_card = wf_card.child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .pt(theme.space(Space::Xs))
-                .child(
-                    div()
-                        .text_size(theme.type_px(TypeRole::Caption))
-                        .text_color(theme.ink_muted())
-                        .child(SharedString::from(caption)),
-                )
-                .child(
-                    primary_btn(
-                        "start-run-submit-btn",
-                        &start_label,
-                        offered,
+        let issues_anchor = gpui::ScrollAnchor::for_handle(self.launch_scroll.clone());
+        let issue_link = issues_anchor.clone();
+        let submit = div()
+            .flex()
+            .flex_none()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(theme.space(Space::Sm))
+            .border_t_1()
+            .border_color(theme.border_subtle())
+            .px(theme.space(Space::Lg))
+            .py(theme.space(Space::Sm))
+            .child(
+                div()
+                    .min_w_0()
+                    .text_size(theme.type_px(TypeRole::Caption))
+                    .text_color(theme.ink_muted())
+                    .child(SharedString::from(caption)),
+            )
+            .when(
+                lines
+                    .iter()
+                    .any(|line| line.kind == StartLineKind::BlockerHeading),
+                |row| {
+                    row.child(small_btn(
+                        "start-issues",
+                        "Show blockers",
+                        true,
                         theme,
-                        cx.listener(move |this, _, _, cx| {
-                            this.trigger_start_run(cx);
-                        }),
-                    )
-                    .debug_selector(|| "start-run-submit-btn".to_string()),
-                ),
-        );
+                        cx.listener(move |_, _, window, cx| issue_link.scroll_to(window, cx)),
+                    ))
+                },
+            )
+            .child(
+                primary_btn(
+                    "start-run-submit-btn",
+                    &start_label,
+                    offered,
+                    theme,
+                    cx.listener(move |this, _, _, cx| {
+                        this.trigger_start_run(cx);
+                    }),
+                )
+                .px(theme.scaled(15.))
+                .py(theme.scaled(7.))
+                .rounded(theme.scaled(6.))
+                .text_size(theme.scaled(13.))
+                .flex_none()
+                .debug_selector(|| "start-run-submit-btn".to_string()),
+            );
         col = col.child(wf_card);
 
         if let Some(err) = start_err {
@@ -1338,6 +1464,8 @@ impl FactoryWorkspaceView {
         }
         if !cards.is_empty() {
             let mut issues_col = div()
+                .id("start-issues-list")
+                .anchor_scroll(Some(issues_anchor))
                 .flex()
                 .flex_col()
                 .gap(theme.space(Space::Sm))
@@ -1360,7 +1488,15 @@ impl FactoryWorkspaceView {
             col = col.child(issues_col);
         }
 
-        col.into_any_element()
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(col.min_h_0())
+            .child(submit)
+            .into_any_element()
     }
 
     fn render_start_custom_input(
@@ -1900,11 +2036,17 @@ impl FactoryWorkspaceView {
         let (in_maintenance, should_load_scope) = {
             let s = self.store.read(cx);
             let maint = s.maintenance_reason.is_some();
-            let load = !maint && s.config_editors.get(&scope).is_none_or(|ed| !ed.is_dirty());
+            let load = !maint
+                && s.config_editors
+                    .get(&scope)
+                    .is_none_or(|ed| !ed.is_dirty() && ed.conflict_notice.is_none() && !ed.saving);
             (maint, load)
         };
         self.store.update(cx, |s, cx| {
             s.active_settings_scope = scope;
+            if let Some(editor) = s.config_editors.get_mut(&scope) {
+                editor.show_diff_preview = false;
+            }
             s.open_factory_tab(FactorySection::Settings);
             cx.notify();
         });
@@ -1928,100 +2070,677 @@ impl FactoryWorkspaceView {
     }
 
     fn render_header(&self, theme: &DesktopTheme, cx: &mut Context<Self>) -> gpui::AnyElement {
+        use super::components::heading;
         let cur = self.active_section;
+        let state = self.store.read(cx);
+        let system = [
+            FactorySection::Providers,
+            FactorySection::Packs,
+            FactorySection::Migrations,
+        ];
+        let title = match cur {
+            FactorySection::StartRun if state.start_correction.is_some() => "Continue correction",
+            _ if system.contains(&cur) => "System",
+            _ => cur.label(),
+        };
         div()
+            .flex()
+            .flex_shrink_0()
+            .flex_wrap()
+            .items_center()
+            .gap(theme.scaled(10.))
+            .px(theme.scaled(20.))
+            .py(theme.scaled(14.))
+            .border_b_1()
+            .border_color(theme.border_subtle())
+            .child(heading(title, 22., theme))
+            .when(system.contains(&cur), |row| {
+                row.children(system.into_iter().map(|section| {
+                    let active = section == cur;
+                    div()
+                        .id(SharedString::from(format!("system-{}", section.label())))
+                        .cursor_pointer()
+                        .px(theme.scaled(10.))
+                        .py(theme.scaled(5.))
+                        .rounded(theme.scaled(6.))
+                        .text_size(theme.scaled(13.))
+                        .text_color(theme.ink_body())
+                        .when(active, |tab| {
+                            tab.bg(theme.control_selected())
+                                .text_color(theme.tone_accent_fg())
+                        })
+                        .hover(|st| st.bg(theme.control_highlight()))
+                        .child(section.label())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.jump_to_factory_section(section, cx)
+                        }))
+                }))
+            })
+            .child(div().flex_1())
+            .when(!state.active_daemon.is_preview, |bar| {
+                bar.child(small_btn(
+                    "factory-refresh-btn",
+                    "Refresh",
+                    true,
+                    theme,
+                    cx.listener(move |this, _, _, cx| {
+                        this.connection.update(cx, |c, cx| {
+                            if matches!(cur, FactorySection::Workflows | FactorySection::Runs) {
+                                c.refresh_all(cx)
+                            } else {
+                                c.hydrate_factory_section(cur, cx)
+                            }
+                        });
+                    }),
+                ))
+            })
+            .into_any_element()
+    }
+
+    fn begin_workflow(&mut self, cx: &mut Context<Self>) {
+        if !self.naming_workflow || self.active_section != FactorySection::Workflows {
+            return;
+        }
+        let name = self.workflow_name.read(cx).text().trim().to_owned();
+        let opened = self.store.update(cx, |s, cx| {
+            let opened = s.create_workflow_draft(&name);
+            cx.notify();
+            opened
+        });
+        if opened {
+            self.naming_workflow = false;
+            self.workflow_name.update(cx, |i, cx| i.clear(cx));
+            self.catalog_search.update(cx, |i, cx| i.clear(cx));
+        }
+    }
+
+    fn catalog_controls(&self, t: &DesktopTheme, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let state = self.store.read(cx);
+        let row = div()
+            .flex()
+            .items_center()
+            .gap(t.scaled(8.))
+            .flex_shrink_0()
+            .flex_wrap();
+        if self.naming_workflow && state.can_create_workflow() {
+            let name = self.workflow_name.read(cx).text().trim();
+            let error = state.workflow_name_error(name);
+            return div()
+                .flex()
+                .flex_col()
+                .gap(t.scaled(6.))
+                .flex_shrink_0()
+                .child(
+                    row.child(
+                        div()
+                            .flex_1()
+                            .min_w(t.scaled(140.))
+                            .child(self.workflow_name.clone()),
+                    )
+                    .child(small_btn(
+                        "cancel-workflow",
+                        "Cancel",
+                        true,
+                        t,
+                        cx.listener(|this, _, _, cx| {
+                            this.naming_workflow = false;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(
+                        primary_btn(
+                            "create-workflow",
+                            "Open in Studio",
+                            error.is_none(),
+                            t,
+                            cx.listener(|this, _, _, cx| this.begin_workflow(cx)),
+                        )
+                        .debug_selector(|| "create-workflow".into()),
+                    ),
+                )
+                .child(
+                    div()
+                        .text_size(t.scaled(12.))
+                        .text_color(if !name.is_empty() && error.is_some() {
+                            t.tone_danger_fg()
+                        } else {
+                            t.ink_muted()
+                        })
+                        .child(if name.is_empty() {
+                            "Start a project draft. Review the destination in Studio before saving."
+                        } else {
+                            error.unwrap_or(
+                                "Project draft · Unsaved until you choose Save in Studio.",
+                            )
+                        }),
+                )
+                .into_any_element();
+        }
+        row.child(
+            div()
+                .flex_1()
+                .min_w(t.scaled(140.))
+                .debug_selector(|| "workflow-search".into())
+                .child(self.catalog_search.clone()),
+        )
+        .when(state.can_create_workflow(), |r| {
+            r.child(
+                primary_btn(
+                    "new-workflow",
+                    "New workflow",
+                    true,
+                    t,
+                    cx.listener(|this, _, window, cx| {
+                        this.naming_workflow = true;
+                        window.focus(&this.workflow_name.read(cx).focus_handle(cx), cx);
+                        cx.notify();
+                    }),
+                )
+                .role(gpui::Role::Button)
+                .aria_label("New workflow")
+                .min_h(t.scaled(32.))
+                .debug_selector(|| "new-workflow".into()),
+            )
+        })
+        .into_any_element()
+    }
+
+    fn render_workflows(&self, t: &DesktopTheme, cx: &mut Context<Self>) -> gpui::AnyElement {
+        use super::components::{heading, Icon};
+        let controls = self.catalog_controls(t, cx);
+        let state = self.store.read(cx);
+        let mut body = div()
+            .id("workflow-catalog")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(t.scaled(12.))
+            .p(t.scaled(20.))
+            .text_size(t.scaled(13.))
+            .text_color(t.ink_body())
+            .child(controls);
+        let catalog = state.workflow_catalog();
+        if catalog.is_empty() {
+            body = body
+                .child(heading("No workflows available", 16., t))
+                .child("Choose a project with workflows or inspect the installed packs.")
+                .child(
+                    div()
+                        .flex()
+                        .gap(t.scaled(8.))
+                        .child(small_btn(
+                            "workflow-packs",
+                            "Packs",
+                            true,
+                            t,
+                            cx.listener(|this, _, _, cx| {
+                                this.jump_to_factory_section(FactorySection::Packs, cx)
+                            }),
+                        ))
+                        .child(small_btn(
+                            "workflow-workspaces",
+                            "Workspaces",
+                            true,
+                            t,
+                            cx.listener(|this, _, _, cx| {
+                                this.jump_to_factory_section(FactorySection::Workspaces, cx)
+                            }),
+                        )),
+                );
+        }
+        let search = self.catalog_search.read(cx).text().trim().to_lowercase();
+        let mut previous_group = None;
+        for workflow in catalog.iter().filter(|wf| {
+            wf.name.to_lowercase().contains(&search)
+                || wf.description.to_lowercase().contains(&search)
+        }) {
+            let name = workflow.name.clone();
+            let group = if state.recent_workflows.contains(&name) {
+                "Recent"
+            } else {
+                "Workflows"
+            };
+            if previous_group != Some(group) {
+                if group == "Recent" || previous_group.is_some() {
+                    body = body.child(heading(group, 14., t));
+                }
+                previous_group = Some(group);
+            }
+            let count = state.runs.iter().filter(|r| r.workflow == name).count();
+            let scope = match &workflow.place {
+                yunta_protocol::views::WorkflowPlace::Person => "Personal",
+                yunta_protocol::views::WorkflowPlace::Project => "Project",
+                yunta_protocol::views::WorkflowPlace::OtherProject { project } => project.as_str(),
+            };
+            body = body.child(
+                div()
+                    .id(SharedString::from(format!("workflow-catalog-{name}")))
+                    .role(gpui::Role::Button)
+                    .aria_label(SharedString::from(format!("Open {name} in Studio")))
+                    .debug_selector(|| format!("workflow-catalog-{name}"))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(t.scaled(14.))
+                    .p(t.scaled(16.))
+                    .flex_shrink_0()
+                    .rounded(t.scaled(9.))
+                    .border_1()
+                    .border_color(t.border_subtle())
+                    .hover(|st| st.bg(t.control_highlight()))
+                    .child(Icon::Workflow.draw(t, 18., t.tone_accent_fg()))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(t.scaled(4.))
+                            .child(heading(name.clone(), 15., t))
+                            .child(workflow.description.clone())
+                            .child(
+                                div()
+                                    .text_color(t.ink_muted())
+                                    .text_size(t.scaled(12.))
+                                    .child(format!(
+                                        "{scope} · {} · {}",
+                                        super::components::plural(workflow.node_count, "node"),
+                                        super::components::plural(count, "run")
+                                    )),
+                            ),
+                    )
+                    .child(Icon::Next.draw(t, 16., t.ink_body()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.store.update(cx, |s, cx| {
+                            s.open_workflow_tab(name.clone());
+                            cx.notify();
+                        });
+                        this.connection
+                            .update(cx, |c, cx| c.sync_active_session_data(cx));
+                    })),
+            );
+        }
+        if !catalog.is_empty() && previous_group.is_none() {
+            body = body
+                .child("No workflows match your search.")
+                .child(small_btn(
+                    "clear-workflow-search",
+                    "Clear search",
+                    true,
+                    t,
+                    cx.listener(|this, _, _, cx| {
+                        this.catalog_search.update(cx, |i, cx| i.clear(cx));
+                        cx.notify();
+                    }),
+                ));
+        }
+        body.into_any_element()
+    }
+
+    fn render_runs(&self, theme: &DesktopTheme, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let s = self.store.read(cx);
+        let status_filter = s.work_status_filter;
+        let runs = &s.runs;
+        let filters: [(Option<RunStatus>, &str); 6] = [
+            (None, "All"),
+            (Some(RunStatus::Waiting), "Waiting"),
+            (Some(RunStatus::Running), "Running"),
+            (Some(RunStatus::Stopped), "Stopped"),
+            (Some(RunStatus::Finished), "Finished"),
+            (Some(RunStatus::Closed), "Closed"),
+        ];
+        let filter_bar = div()
+            .flex_wrap()
             .flex()
             .flex_row()
             .items_center()
             .justify_between()
-            .h(theme.scaled(FACTORY_HEADER_PX))
-            .px(theme.space(surco_tokens::Space::Md))
-            .bg(theme.surface_subtle())
-            .border_b_1()
-            .border_color(theme.border_subtle())
+            .gap(theme.space(surco_tokens::Space::Sm))
+            .pb(theme.space(surco_tokens::Space::Sm))
             .child(
                 div()
                     .flex()
                     .flex_row()
-                    .items_center()
-                    .gap(theme.space(surco_tokens::Space::Xs))
-                    .children(FactorySection::ALL.into_iter().map(|sec| {
-                        let active = sec == cur;
-                        let slug = sec.label().to_ascii_lowercase().replace(' ', "-");
+                    .gap(theme.space(surco_tokens::Space::Sm))
+                    .flex_wrap()
+                    .children(filters.into_iter().map(|(st_opt, lbl)| {
+                        let active = status_filter == st_opt;
                         div()
-                            .id(SharedString::from(format!("factory-nav-{slug}")))
+                            .id(SharedString::from(format!("work-filter-{lbl}")))
                             .cursor_pointer()
                             .px(theme.space(surco_tokens::Space::Sm))
-                            .py(theme.space(surco_tokens::Space::Xs))
+                            .py(theme.space(surco_tokens::Space::Xxs))
                             .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
                             .bg(if active {
                                 theme.control_selected()
                             } else {
-                                gpui::transparent_black()
+                                theme.surface_subtle()
                             })
-                            .hover(|st| st.bg(theme.control_highlight()))
-                            .text_size(theme.scaled(12.0))
-                            .font_weight(if active {
-                                gpui::FontWeight::SEMIBOLD
-                            } else {
-                                gpui::FontWeight::NORMAL
-                            })
+                            .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                             .text_color(if active {
                                 theme.ink_primary()
                             } else {
                                 theme.ink_muted()
                             })
-                            .child(SharedString::from(format!(
-                                "{} {}",
-                                sec.glyph(),
-                                sec.label()
-                            )))
+                            .child(lbl)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.store.update(cx, |s, cx| {
-                                    s.open_factory_tab(sec);
+                                    s.work_status_filter = st_opt;
                                     cx.notify();
                                 });
-                                this.connection
-                                    .update(cx, |c, cx| c.hydrate_factory_section(sec, cx));
                             }))
                     })),
             )
-            .child(small_btn(
-                "factory-refresh-btn",
-                "Refresh",
-                true,
-                theme,
-                cx.listener(move |this, _, _, cx| {
-                    this.connection
-                        .update(cx, |c, cx| c.hydrate_factory_section(cur, cx));
-                }),
-            ))
+            .when(
+                matches!(self.origin, WindowOrigin::TearOff(_)) && s.can_open_start_form(),
+                |bar| {
+                    bar.child(
+                        primary_btn(
+                            "work-open-start-run-btn",
+                            "+ New run",
+                            true,
+                            theme,
+                            cx.listener(|this, _, _, cx| {
+                                this.jump_to_factory_section(FactorySection::StartRun, cx);
+                            }),
+                        )
+                        .debug_selector(|| "work-open-start-run-btn".into()),
+                    )
+                },
+            );
+
+        let filtered: Vec<_> = runs
+            .iter()
+            .filter(|r| status_filter.is_none_or(|f| r.status == f))
+            .collect();
+
+        let mut rows = div()
+            .flex()
+            .flex_col()
+            .gap(theme.space(surco_tokens::Space::Sm))
+            .child(filter_bar);
+        if filtered.is_empty() {
+            rows = rows.child(
+                div()
+                    .py(theme.space(surco_tokens::Space::Lg))
+                    .text_size(theme.scaled(12.5))
+                    .text_color(theme.ink_muted())
+                    .child("No runs match the active status filter."),
+            );
+        } else {
+            for run in filtered {
+                let rid_open = run.id.as_str().to_string();
+                let rid_stop = run.id.clone();
+                let can_control = self.store.read(cx).can_control_run(&run.id);
+                let can_delete = self.store.read(cx).can_delete_run(&run.id);
+                let store = self.store.clone();
+                let conn = self.connection.clone();
+                let decision = run.decisions.iter().find(|d| d.open);
+                let failure = run.failures.iter().rev().find(|f| {
+                    decision.map_or(run.status == RunStatus::Stopped, |d| {
+                        d.kind == yunta_domain::event::DecisionKind::Failure && f.node == d.node
+                    })
+                });
+                let detail = failure
+                    .map(crate::inbox::attempt_summary)
+                    .or_else(|| decision.map(|d| format!("Awaiting review · {}", d.node)))
+                    .unwrap_or_else(|| crate::workspace::format_run_progress(run));
+                let label = decision.map_or("Open", |d| {
+                    if self.store.read(cx).can_answer_decision(&d.id)
+                        && self.store.read(cx).online()
+                    {
+                        "Review"
+                    } else {
+                        "View"
+                    }
+                });
+                let target = decision
+                    .map(|d| crate::inbox::InboxTarget::Decision(run.id.clone(), d.id.clone()));
+                let open_id = run.id.to_string();
+                let rid_delete = run.id.clone();
+                use super::components::{
+                    badge, heading, plural, run_identity, run_status, stage_name,
+                };
+                let (icon, fg, bg) = run_status(run.status, theme);
+                let (key, title) = run_identity(run);
+                let mut meta = Vec::new();
+                meta.extend(run_destination(run));
+                meta.push(format!("r/{}", run.id.short_id()));
+                meta.push(run.workflow.clone());
+                if let Some(target) = &run.target {
+                    meta.push(plural(target.changed_paths.len(), "audited path"));
+                }
+                if let Some(step) = run
+                    .route
+                    .nodes
+                    .iter()
+                    .find(|n| matches!(n.status.as_str(), "running" | "waiting"))
+                {
+                    meta.push(stage_name(&step.path));
+                }
+                if let Some(branch) = &run.branch {
+                    meta.push(format!("Branch {branch}"));
+                }
+                let title = if key.starts_with("r/") {
+                    title
+                } else {
+                    format!("{key} · {title}")
+                };
+                let is_running_or_waiting =
+                    matches!(run.status, RunStatus::Running | RunStatus::Waiting);
+                let is_stopped = run.status == RunStatus::Stopped;
+                let is_deletable = matches!(
+                    run.status,
+                    RunStatus::Stopped | RunStatus::Finished | RunStatus::Closed
+                );
+
+                rows = rows.child(
+                    div()
+                        .id(SharedString::from(format!("work-run-{}", run.id)))
+                        .role(gpui::Role::Button)
+                        .cursor_pointer()
+                        .p(theme.scaled(15.))
+                        .rounded(theme.scaled(9.))
+                        .border_1()
+                        .border_color(theme.border_subtle())
+                        .hover(|st| st.bg(theme.control_highlight()))
+                        .flex()
+                        .items_center()
+                        .gap(theme.scaled(12.))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.store.update(cx, |s, cx| {
+                                s.show_run(&rid_open);
+                                cx.notify();
+                            });
+                            this.connection
+                                .update(cx, |c, cx| c.sync_active_session_data(cx));
+                        }))
+                        .child(icon.draw(theme, 17., fg))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(theme.scaled(4.))
+                                .child(heading(title, 14., theme))
+                                .child(
+                                    div()
+                                        .text_size(theme.scaled(12.))
+                                        .text_color(theme.ink_muted())
+                                        .child(meta.join(" · ")),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(theme.scaled(12.))
+                                        .text_color(if failure.is_some() {
+                                            theme.tone_danger_fg()
+                                        } else {
+                                            theme.ink_body()
+                                        })
+                                        .child(detail),
+                                ),
+                        )
+                        .child(badge(
+                            if failure.is_some() && decision.is_some() {
+                                "Failed step"
+                            } else {
+                                format_run_status(run.status)
+                            },
+                            fg,
+                            bg,
+                            theme,
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap(theme.space(surco_tokens::Space::Xs))
+                                .when(!is_stopped || decision.is_some(), |r| {
+                                    r.child(primary_btn(
+                                        &format!("open-run-{}", run.id),
+                                        label,
+                                        true,
+                                        theme,
+                                        move |_, _, cx| {
+                                            cx.stop_propagation();
+                                            store.update(cx, |s, cx| {
+                                                if let Some(case) = &target {
+                                                    s.open_case(case);
+                                                } else {
+                                                    s.show_run(&open_id);
+                                                }
+                                                cx.notify();
+                                            });
+                                            conn.update(cx, |c, cx| c.sync_active_session_data(cx));
+                                        },
+                                    ))
+                                })
+                                .when(is_running_or_waiting && can_control, |r| {
+                                    let action =
+                                        PendingDestructiveAction::StopRun(rid_stop.clone());
+                                    if let Some(unlocked) = self.armed_state_for(&action) {
+                                        let action_confirm = action.clone();
+                                        r.child(small_btn(
+                                            &format!("work-stop-cancel-{}", run.id),
+                                            "Cancel",
+                                            true,
+                                            theme,
+                                            cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.disarm_destructive();
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(small_btn(
+                                            &format!("work-stop-confirm-{}", run.id),
+                                            if unlocked {
+                                                "Confirm Stop"
+                                            } else {
+                                                "Wait 0.4s..."
+                                            },
+                                            can_control && unlocked,
+                                            theme,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.try_confirm_destructive(
+                                                    &action_confirm,
+                                                    Instant::now(),
+                                                    cx,
+                                                );
+                                            }),
+                                        ))
+                                    } else {
+                                        let action_arm = action;
+                                        r.child(small_btn(
+                                            &format!("work-stop-{}", run.id),
+                                            "Stop",
+                                            can_control,
+                                            theme,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.arm_destructive(action_arm.clone(), cx);
+                                            }),
+                                        ))
+                                    }
+                                })
+                                .when(is_stopped && can_control, |r| {
+                                    r.child(resume_controls(run, &self.store, &self.connection, cx))
+                                })
+                                .when(is_deletable, |r| {
+                                    let action =
+                                        PendingDestructiveAction::DeleteRun(rid_delete.clone());
+                                    if let Some(unlocked) = self.armed_state_for(&action) {
+                                        let action_confirm = action.clone();
+                                        r.child(small_btn(
+                                            &format!("work-delete-cancel-{}", run.id),
+                                            "Cancel",
+                                            true,
+                                            theme,
+                                            cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.disarm_destructive();
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(small_btn(
+                                            &format!("work-delete-confirm-{}", run.id),
+                                            if unlocked {
+                                                "Confirm Delete"
+                                            } else {
+                                                "Wait 0.4s..."
+                                            },
+                                            can_delete && unlocked,
+                                            theme,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.try_confirm_destructive(
+                                                    &action_confirm,
+                                                    Instant::now(),
+                                                    cx,
+                                                );
+                                            }),
+                                        ))
+                                    } else {
+                                        let action_arm = action;
+                                        r.child(small_btn(
+                                            &format!("work-delete-{}", run.id),
+                                            "Delete",
+                                            can_delete,
+                                            theme,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.arm_destructive(action_arm.clone(), cx);
+                                            }),
+                                        ))
+                                    }
+                                }),
+                        ),
+                );
+            }
+        }
+        div()
+            .id("factory-runs-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p(theme.space(surco_tokens::Space::Lg))
+            .child(rows)
             .into_any_element()
     }
 
-    fn render_work(&self, theme: &DesktopTheme, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let (
-            subtab,
-            status_filter,
-            work_items_count,
-            runs,
-            merge_queue,
-            initiatives_count,
-            is_readonly,
-        ) = {
-            let s = self.store.read(cx);
-            (
-                s.work_subtab,
-                s.work_status_filter,
-                s.work_inbox.items.len(),
-                s.runs.clone(),
-                s.merge_queue.clone(),
-                s.initiatives.len(),
-                s.is_read_only(),
-            )
-        };
-
+    fn render_delivery(&self, theme: &DesktopTheme, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let s = self.store.read(cx);
+        let subtab = s.work_subtab;
+        let work_items_count = s.work_inbox.items.len();
+        let merge_queue = s.merge_queue.clone();
+        let initiatives_count = s.initiatives.len();
+        let is_readonly = s.is_read_only();
         let subtab_bar = div()
+            .flex_wrap()
+            .flex_shrink_0()
             .flex()
             .flex_row()
             .items_center()
@@ -2033,18 +2752,17 @@ impl FactoryWorkspaceView {
             .children(
                 [
                     (
-                        WorkSubtab::WorkItems,
-                        "work-items",
-                        format!("Work Items ({work_items_count})"),
-                    ),
-                    (WorkSubtab::Runs, "runs", format!("Runs ({})", runs.len())),
-                    (
                         WorkSubtab::MergeQueue,
                         "merge-queue",
                         format!(
                             "Merge Queue ({})",
                             merge_queue.as_ref().map_or(0, |m| m.items.len())
                         ),
+                    ),
+                    (
+                        WorkSubtab::WorkItems,
+                        "work-items",
+                        format!("Work items ({work_items_count})"),
                     ),
                     (
                         WorkSubtab::Initiatives,
@@ -2057,23 +2775,22 @@ impl FactoryWorkspaceView {
                     let active = tab == subtab;
                     div()
                         .id(SharedString::from(format!("work-subtab-{slug}")))
+                        .role(gpui::Role::Button)
+                        .aria_label(SharedString::from(label.clone()))
+                        .debug_selector(|| format!("work-subtab-{slug}"))
                         .cursor_pointer()
                         .px(theme.space(surco_tokens::Space::Sm))
                         .py(theme.space(surco_tokens::Space::Xs))
-                        .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
-                        .bg(if active {
-                            theme.control_selected()
+                        .rounded(theme.scaled(5.))
+                        .hover(|st| st.bg(theme.control_highlight()))
+                        .when(active, |t| t.bg(theme.control_selected()))
+                        .text_size(theme.scaled(13.))
+                        .text_color(if active {
+                            theme.tone_accent_fg()
                         } else {
-                            theme.surface_subtle()
+                            theme.ink_muted()
                         })
-                        .border_1()
-                        .border_color(if active {
-                            theme.control_selected_border()
-                        } else {
-                            theme.border_subtle()
-                        })
-                        .text_size(theme.scaled(12.0))
-                        .text_color(theme.ink_primary())
+                        .font_weight(gpui::FontWeight::MEDIUM)
                         .child(SharedString::from(label))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.disarm_destructive();
@@ -2091,329 +2808,6 @@ impl FactoryWorkspaceView {
 
         let content: gpui::AnyElement = match subtab {
             WorkSubtab::WorkItems => self.render_work_items(theme, cx),
-            WorkSubtab::Runs => {
-                let filters: [(Option<RunStatus>, &str); 5] = [
-                    (None, "All"),
-                    (Some(RunStatus::Waiting), "Waiting"),
-                    (Some(RunStatus::Running), "Running"),
-                    (Some(RunStatus::Stopped), "Stopped"),
-                    (Some(RunStatus::Finished), "Finished"),
-                ];
-                let filter_bar = div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(theme.space(surco_tokens::Space::Sm))
-                    .pb(theme.space(surco_tokens::Space::Sm))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap(theme.space(surco_tokens::Space::Sm))
-                            .children(filters.into_iter().map(|(st_opt, lbl)| {
-                                let active = status_filter == st_opt;
-                                div()
-                                    .id(SharedString::from(format!("work-filter-{lbl}")))
-                                    .cursor_pointer()
-                                    .px(theme.space(surco_tokens::Space::Sm))
-                                    .py(theme.space(surco_tokens::Space::Xxs))
-                                    .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
-                                    .bg(if active {
-                                        theme.control_selected()
-                                    } else {
-                                        theme.surface_subtle()
-                                    })
-                                    .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
-                                    .text_color(if active {
-                                        theme.ink_primary()
-                                    } else {
-                                        theme.ink_muted()
-                                    })
-                                    .child(lbl)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.store.update(cx, |s, cx| {
-                                            s.work_status_filter = st_opt;
-                                            cx.notify();
-                                        });
-                                    }))
-                            })),
-                    )
-                    .child(primary_btn(
-                        "work-open-start-run-btn",
-                        "Start Run",
-                        !is_readonly,
-                        theme,
-                        cx.listener(|this, _, _, cx| {
-                            this.jump_to_factory_section(FactorySection::StartRun, cx);
-                        }),
-                    ));
-
-                let filtered: Vec<_> = runs
-                    .into_iter()
-                    .filter(|r| status_filter.is_none_or(|f| r.status == f))
-                    .collect();
-
-                let mut rows = div()
-                    .flex()
-                    .flex_col()
-                    .gap(theme.space(surco_tokens::Space::Sm))
-                    .child(filter_bar);
-                if filtered.is_empty() {
-                    rows = rows.child(
-                        div()
-                            .py(theme.space(surco_tokens::Space::Lg))
-                            .text_size(theme.scaled(12.5))
-                            .text_color(theme.ink_muted())
-                            .child("No runs match the active status filter."),
-                    );
-                } else {
-                    for run in filtered {
-                        let rid_open = run.id.as_str().to_string();
-                        let rid_stop = run.id.clone();
-                        let rid_resume = run.id.clone();
-                        let rid_delete = run.id.clone();
-                        let status_col = match run.status {
-                            RunStatus::Waiting => theme.tone_warning_fg(),
-                            RunStatus::Running => theme.tone_info_fg(),
-                            RunStatus::Finished => theme.tone_success_fg(),
-                            _ => theme.ink_muted(),
-                        };
-                        let title = run
-                            .request
-                            .clone()
-                            .unwrap_or_else(|| format!("{} run", run.workflow));
-                        let branch = run.branch.clone().unwrap_or_else(|| "detached".to_string());
-                        let target = run
-                            .target
-                            .as_ref()
-                            .map(|target| {
-                                format!(
-                                    "{} | {} audited paths | ",
-                                    workspaces::destination(target),
-                                    target.changed_paths.len()
-                                )
-                            })
-                            .unwrap_or_default();
-                        let is_running_or_waiting =
-                            matches!(run.status, RunStatus::Running | RunStatus::Waiting);
-                        let is_stopped = run.status == RunStatus::Stopped;
-                        let is_deletable = matches!(
-                            run.status,
-                            RunStatus::Stopped | RunStatus::Finished | RunStatus::Closed
-                        );
-
-                        rows = rows.child(
-                            div()
-                                .id(SharedString::from(format!("work-run-{}", run.id)))
-                                .cursor_pointer()
-                                .p(theme.space(surco_tokens::Space::Md))
-                                .rounded(theme.radius(surco_tokens::RadiusStep::Sm))
-                                .bg(theme.surface_raised())
-                                .border_1()
-                                .border_color(theme.border_subtle())
-                                .hover(|st| st.bg(theme.control_highlight()))
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap(theme.space(surco_tokens::Space::Md))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.store.update(cx, |s, cx| {
-                                        s.switch_session(&rid_open);
-                                        cx.notify();
-                                    });
-                                    this.connection
-                                        .update(cx, |c, cx| c.sync_active_session_data(cx));
-                                }))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(theme.space(surco_tokens::Space::Xxs))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_row()
-                                                .items_center()
-                                                .gap(theme.space(surco_tokens::Space::Sm))
-                                                .child(
-                                                    div()
-                                                        .text_color(status_col)
-                                                        .text_size(theme.type_px(
-                                                            surco_tokens::TypeRole::Caption,
-                                                        ))
-                                                        .child(run_status_glyph(run.status)),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .font_family(mono_font_family())
-                                                        .text_size(theme.type_px(
-                                                            surco_tokens::TypeRole::Caption,
-                                                        ))
-                                                        .text_color(theme.ink_muted())
-                                                        .child(SharedString::from(format!(
-                                                            "r/{} | {}",
-                                                            run.id.short_id(),
-                                                            run.workflow
-                                                        ))),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_size(theme.scaled(12.5))
-                                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                                        .text_color(theme.ink_primary())
-                                                        .child(SharedString::from(title)),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .font_family(mono_font_family())
-                                                .text_size(
-                                                    theme.type_px(surco_tokens::TypeRole::Caption),
-                                                )
-                                                .text_color(theme.ink_muted())
-                                                .child(SharedString::from(format!(
-                                                    "{target}{} | branch {} | {}",
-                                                    format_run_status(run.status),
-                                                    branch,
-                                                    crate::workspace::format_run_progress(&run)
-                                                ))),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .gap(theme.space(surco_tokens::Space::Xs))
-                                        .when(is_running_or_waiting, |r| {
-                                            let action =
-                                                PendingDestructiveAction::StopRun(rid_stop.clone());
-                                            if let Some(unlocked) = self.armed_state_for(&action) {
-                                                let action_confirm = action.clone();
-                                                r.child(small_btn(
-                                                    &format!("work-stop-cancel-{}", run.id),
-                                                    "Cancel",
-                                                    true,
-                                                    theme,
-                                                    cx.listener(|this, _, _, cx| {
-                                                        cx.stop_propagation();
-                                                        this.disarm_destructive();
-                                                        cx.notify();
-                                                    }),
-                                                ))
-                                                .child(small_btn(
-                                                    &format!("work-stop-confirm-{}", run.id),
-                                                    if unlocked {
-                                                        "Confirm Stop"
-                                                    } else {
-                                                        "Wait 0.4s..."
-                                                    },
-                                                    !is_readonly && unlocked,
-                                                    theme,
-                                                    cx.listener(move |this, _, _, cx| {
-                                                        cx.stop_propagation();
-                                                        this.try_confirm_destructive(
-                                                            &action_confirm,
-                                                            Instant::now(),
-                                                            cx,
-                                                        );
-                                                    }),
-                                                ))
-                                            } else {
-                                                let action_arm = action;
-                                                r.child(small_btn(
-                                                    &format!("work-stop-{}", run.id),
-                                                    "Stop",
-                                                    !is_readonly,
-                                                    theme,
-                                                    cx.listener(move |this, _, _, cx| {
-                                                        cx.stop_propagation();
-                                                        this.arm_destructive(
-                                                            action_arm.clone(),
-                                                            cx,
-                                                        );
-                                                    }),
-                                                ))
-                                            }
-                                        })
-                                        .when(is_stopped, |r| {
-                                            r.child(small_btn(
-                                                &format!("work-resume-{}", run.id),
-                                                "Resume",
-                                                !is_readonly,
-                                                theme,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.connection.update(cx, |c, cx| {
-                                                        c.run_lifecycle_action(
-                                                            Method::RunResume,
-                                                            rid_resume.clone(),
-                                                            cx,
-                                                        )
-                                                    });
-                                                }),
-                                            ))
-                                        })
-                                        .when(is_deletable, |r| {
-                                            let action = PendingDestructiveAction::DeleteRun(
-                                                rid_delete.clone(),
-                                            );
-                                            if let Some(unlocked) = self.armed_state_for(&action) {
-                                                let action_confirm = action.clone();
-                                                r.child(small_btn(
-                                                    &format!("work-delete-cancel-{}", run.id),
-                                                    "Cancel",
-                                                    true,
-                                                    theme,
-                                                    cx.listener(|this, _, _, cx| {
-                                                        cx.stop_propagation();
-                                                        this.disarm_destructive();
-                                                        cx.notify();
-                                                    }),
-                                                ))
-                                                .child(small_btn(
-                                                    &format!("work-delete-confirm-{}", run.id),
-                                                    if unlocked {
-                                                        "Confirm Delete"
-                                                    } else {
-                                                        "Wait 0.4s..."
-                                                    },
-                                                    !is_readonly && unlocked,
-                                                    theme,
-                                                    cx.listener(move |this, _, _, cx| {
-                                                        cx.stop_propagation();
-                                                        this.try_confirm_destructive(
-                                                            &action_confirm,
-                                                            Instant::now(),
-                                                            cx,
-                                                        );
-                                                    }),
-                                                ))
-                                            } else {
-                                                let action_arm = action;
-                                                r.child(small_btn(
-                                                    &format!("work-delete-{}", run.id),
-                                                    "Delete",
-                                                    !is_readonly,
-                                                    theme,
-                                                    cx.listener(move |this, _, _, cx| {
-                                                        cx.stop_propagation();
-                                                        this.arm_destructive(
-                                                            action_arm.clone(),
-                                                            cx,
-                                                        );
-                                                    }),
-                                                ))
-                                            }
-                                        }),
-                                ),
-                        );
-                    }
-                }
-                rows.into_any_element()
-            }
             WorkSubtab::MergeQueue => {
                 let mut mq_col = div()
                     .flex()
@@ -2715,12 +3109,12 @@ impl FactoryWorkspaceView {
                     ))
                     .child(small_btn(
                         "health-drill-work",
-                        "Drill Down -> Work",
+                        "View runs",
                         true,
                         theme,
                         cx.listener(|this, _, _, cx| {
                             this.store.update(cx, |s, cx| {
-                                s.open_factory_tab(FactorySection::Work);
+                                s.open_factory_tab(FactorySection::Runs);
                                 cx.notify();
                             });
                         }),
@@ -3066,6 +3460,34 @@ impl FactoryWorkspaceView {
             .into_any_element()
     }
 
+    fn select_settings_scope(&mut self, sc: ConfigScope, cx: &mut Context<Self>) {
+        self.disarm_destructive();
+        self.settings.switch_scope(cx);
+        let needs_load = !self.store.read(cx).config_editors.contains_key(&sc);
+        self.store.update(cx, |s, cx| {
+            s.active_settings_scope = sc;
+            cx.notify();
+        });
+        if needs_load {
+            self.connection
+                .update(cx, |c, cx| c.load_config_scope(sc, cx));
+        } else if sc == ConfigScope::Project {
+            let should_preview = {
+                let s = self.store.read(cx);
+                s.is_admin()
+                    && s.init_preview.is_none()
+                    && s.maintenance_reason.is_none()
+                    && s.config_editors
+                        .get(&ConfigScope::Project)
+                        .is_some_and(|e| e.revision.is_none())
+            };
+            if should_preview {
+                self.connection
+                    .update(cx, |c, cx| c.preview_project_init(cx));
+            }
+        }
+    }
+
     fn render_settings(&self, theme: &DesktopTheme, cx: &mut Context<Self>) -> gpui::AnyElement {
         let (
             scope,
@@ -3099,8 +3521,13 @@ impl FactoryWorkspaceView {
             )
         };
 
+        let editing = self.settings.editing(self.store.read(cx));
+        let target = self.store.read(cx).config_target(scope);
         let scope_bar = div()
             .flex()
+            .flex_none()
+            .flex_wrap()
+            .gap(theme.space(Space::Sm))
             .flex_row()
             .items_center()
             .justify_between()
@@ -3112,11 +3539,40 @@ impl FactoryWorkspaceView {
                 div()
                     .flex()
                     .flex_row()
+                    .flex_wrap()
                     .gap(theme.space(surco_tokens::Space::Sm))
+                    .id("settings-scopes")
+                    .role(gpui::Role::TabList)
+                    .aria_label("Settings scope")
+                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                        let all = ConfigScope::ALL;
+                        let Some(index) = all.iter().position(|sc| *sc == scope) else {
+                            return;
+                        };
+                        let next = match event.keystroke.key.as_str() {
+                            "left" => (index + all.len() - 1) % all.len(),
+                            "right" => (index + 1) % all.len(),
+                            "home" => 0,
+                            "end" => all.len() - 1,
+                            _ => return,
+                        };
+                        if let Some(&sc) = all.get(next) {
+                            this.select_settings_scope(sc, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
                     .children(ConfigScope::ALL.into_iter().map(|sc| {
                         let active = sc == scope;
                         let suffix = if sc == ConfigScope::Organization {
-                            " (Read-only ceiling)"
+                            " · read only"
+                        } else if self
+                            .store
+                            .read(cx)
+                            .config_editors
+                            .get(&sc)
+                            .is_some_and(|ed| ed.is_dirty())
+                        {
+                            " •"
                         } else {
                             ""
                         };
@@ -3125,6 +3581,14 @@ impl FactoryWorkspaceView {
                                 "settings-scope-{}",
                                 sc.api_scope()
                             )))
+                            .debug_selector(move || format!("settings-scope-{}", sc.api_scope()))
+                            .role(gpui::Role::Tab)
+                            .aria_label(sc.label())
+                            .aria_selected(active)
+                            .when(active, |b| {
+                                b.track_focus(&self.settings.scope_focus)
+                                    .focus_visible(|style| style.border_color(theme.border_focus()))
+                            })
                             .cursor_pointer()
                             .px(theme.space(surco_tokens::Space::Sm))
                             .py(theme.space(surco_tokens::Space::Xs))
@@ -3143,38 +3607,27 @@ impl FactoryWorkspaceView {
                             .text_size(theme.scaled(12.0))
                             .text_color(theme.ink_primary())
                             .child(SharedString::from(format!("{}{suffix}", sc.label())))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.disarm_destructive();
-                                let needs_load =
-                                    !this.store.read(cx).config_editors.contains_key(&sc);
-                                this.store.update(cx, |s, cx| {
-                                    s.active_settings_scope = sc;
-                                    cx.notify();
-                                });
-                                if needs_load {
-                                    this.connection
-                                        .update(cx, |c, cx| c.load_config_scope(sc, cx));
-                                } else if sc == ConfigScope::Project {
-                                    let should_preview = {
-                                        let s = this.store.read(cx);
-                                        s.is_admin()
-                                            && s.init_preview.is_none()
-                                            && s.maintenance_reason.is_none()
-                                            && s.config_editors
-                                                .get(&ConfigScope::Project)
-                                                .is_some_and(|e| e.revision.is_none())
-                                    };
-                                    if should_preview {
-                                        this.connection
-                                            .update(cx, |c, cx| c.preview_project_init(cx));
-                                    }
-                                }
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.settings.scope_focus.focus(window, cx);
+                                this.select_settings_scope(sc, cx);
                             }))
                     })),
             )
             .when(maintenance_reason.is_none(), |row| {
                 row.when_some(ed_opt.as_ref(), |row, ed| {
-                    let can_save = !ed.read_only && can_edit && ed.is_dirty();
+                    if editing {
+                        return row.child(self.settings_edit_actions(
+                            can_edit && !ed.saving && !ed.read_only,
+                            theme,
+                            cx,
+                        ));
+                    }
+                    let can_save = !ed.read_only
+                        && can_edit
+                        && ed.is_dirty()
+                        && ed.fields.is_ok()
+                        && !ed.saving
+                        && ed.conflict_notice.is_none();
                     let show_diff = ed.show_diff_preview;
                     let draft_for_save = ed.draft_source.clone();
                     let rev_for_save = ed.revision.clone();
@@ -3183,14 +3636,18 @@ impl FactoryWorkspaceView {
                             .flex()
                             .flex_row()
                             .gap(theme.space(surco_tokens::Space::Sm))
+                            .flex_wrap()
+                            .when(!show_diff, |bar| {
+                                bar.child(self.settings_mode_button(scope, theme, cx))
+                            })
                             .child(small_btn(
                                 "settings-diff-toggle",
                                 if show_diff {
-                                    "Hide Diff"
+                                    "Back to draft"
                                 } else {
-                                    "Preview Diff"
+                                    "Review changes"
                                 },
-                                true,
+                                !editing && (ed.is_dirty() || show_diff),
                                 theme,
                                 cx.listener(move |this, _, _, cx| {
                                     this.store.update(cx, |s, cx| {
@@ -3202,26 +3659,32 @@ impl FactoryWorkspaceView {
                                 }),
                             ))
                             .when(can_edit, |actions| {
-                                actions.child(small_btn(
-                                    "settings-save-btn",
-                                    "Save",
-                                    can_save,
-                                    theme,
-                                    cx.listener(move |this, _, _, cx| {
-                                        let expected = match rev_for_save.clone() {
-                                            Some(r) => ExpectedRevision::Revision { sha256: r },
-                                            None => ExpectedRevision::Absent,
-                                        };
-                                        this.connection.update(cx, |c, cx| {
-                                            c.save_config_scope(
-                                                scope,
-                                                draft_for_save.clone(),
-                                                expected,
-                                                cx,
-                                            )
-                                        });
-                                    }),
-                                ))
+                                actions.child(
+                                    primary_btn(
+                                        "settings-save-btn",
+                                        if ed.saving { "Saving…" } else { "Save" },
+                                        can_save,
+                                        theme,
+                                        cx.listener(move |this, _, _, cx| {
+                                            if target != this.store.read(cx).config_target(scope) {
+                                                return;
+                                            }
+                                            let expected = match rev_for_save.clone() {
+                                                Some(r) => ExpectedRevision::Revision { sha256: r },
+                                                None => ExpectedRevision::Absent,
+                                            };
+                                            this.connection.update(cx, |c, cx| {
+                                                c.save_config_scope(
+                                                    scope,
+                                                    draft_for_save.clone(),
+                                                    expected,
+                                                    cx,
+                                                )
+                                            });
+                                        }),
+                                    )
+                                    .debug_selector(|| "settings-save-btn".into()),
+                                )
                             }),
                     )
                 })
@@ -3295,10 +3758,27 @@ impl FactoryWorkspaceView {
                         .justify_center()
                         .text_size(theme.scaled(12.5))
                         .text_color(theme.ink_muted())
-                        .child(SharedString::from(format!(
-                            "Loading {} configuration...",
-                            scope.label()
-                        ))),
+                        .flex_col()
+                        .gap(theme.space(Space::Sm))
+                        .child(
+                            if scope == ConfigScope::Project
+                                && !self.store.read(cx).config_project_available()
+                            {
+                                "Choose a project in New run to view its settings.".to_owned()
+                            } else {
+                                format!("Waiting for {} settings", scope.label())
+                            },
+                        )
+                        .child(small_btn(
+                            "settings-reload",
+                            "Reload",
+                            true,
+                            theme,
+                            cx.listener(move |this, _, _, cx| {
+                                this.connection
+                                    .update(cx, |c, cx| c.load_config_scope(scope, cx));
+                            }),
+                        )),
                 )
                 .into_any_element();
         };
@@ -3338,7 +3818,7 @@ impl FactoryWorkspaceView {
                             .text_color(theme.ink_primary())
                             .child("Project configuration (.yunta/config.yaml) is not initialized"),
                     );
-                if is_admin {
+                if is_admin && !ed.is_dirty() && !editing {
                     callout = callout.child(self.render_inline_init_preview_box(
                         "settings-init",
                         "Initialize Starter Config",
@@ -3349,7 +3829,7 @@ impl FactoryWorkspaceView {
                         theme,
                         cx,
                     ));
-                } else {
+                } else if !is_admin {
                     callout = callout.child(
                         div()
                             .text_size(theme.type_px(TypeRole::Caption))
@@ -3446,7 +3926,12 @@ impl FactoryWorkspaceView {
         });
 
         let conflict_banner = ed.conflict_notice.as_ref().map(|msg| {
-            let can_overwrite = !ed.read_only && can_edit;
+            let can_overwrite = !ed.read_only
+                && can_edit
+                && !editing
+                && !ed.saving
+                && ed.conflict_found_revision.is_some()
+                && ed.fields.is_ok();
             let overwrite_action = PendingDestructiveAction::OverwriteConfig(scope);
             let overwrite_armed = self.armed_state_for(&overwrite_action);
             div()
@@ -3473,8 +3958,8 @@ impl FactoryWorkspaceView {
                         .gap(theme.space(Space::Xs))
                         .child(small_btn(
                             "settings-conflict-reload",
-                            "Reload",
-                            true,
+                            "Discard draft and reload",
+                            !editing && !ed.saving,
                             theme,
                             cx.listener(move |this, _, _, cx| {
                                 this.disarm_destructive();
@@ -3527,6 +4012,26 @@ impl FactoryWorkspaceView {
                 )
         });
 
+        let shell = div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .overflow_hidden()
+            .child(scope_bar);
+        let notices = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .children(role_readonly_banner)
+            .children(empty_project_banner)
+            .children(advisory_migration_banner)
+            .children(conflict_banner);
+        if !ed.show_diff_preview && !self.settings.advanced {
+            return shell
+                .child(self.render_settings_fields(&ed, notices, theme, cx))
+                .into_any_element();
+        }
         let looks_json = ed.draft_source.trim_start().starts_with('{');
         let right_preview: gpui::AnyElement = if ed.show_diff_preview {
             let diff_name = if looks_json {
@@ -3614,31 +4119,37 @@ impl FactoryWorkspaceView {
             prev_col.into_any_element()
         };
 
-        div()
+        let raw = div()
+            .id("settings-raw-editor")
             .flex_1()
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            .child(scope_bar)
-            .children(role_readonly_banner)
-            .children(empty_project_banner)
-            .children(advisory_migration_banner)
-            .children(conflict_banner)
+            .min_w_0()
+            .h_full()
+            .overflow_scroll()
+            .p(theme.space(Space::Md))
+            .child(self.settings_input.clone());
+        shell
+            .child(
+                div()
+                    .id("settings-advanced-notices")
+                    .max_h(theme.scaled(165.))
+                    .overflow_y_scroll()
+                    .child(notices)
+                    .when_some(ed.fields.as_ref().err(), |el, error| {
+                        el.child(
+                            div()
+                                .px(theme.space(Space::Md))
+                                .text_color(theme.tone_danger_fg())
+                                .child(error.clone()),
+                        )
+                    }),
+            )
             .child(
                 div()
                     .flex_1()
+                    .min_h_0()
                     .flex()
-                    .flex_row()
                     .overflow_hidden()
-                    .child(
-                        div()
-                            .id("settings-raw-editor")
-                            .flex_1()
-                            .h_full()
-                            .overflow_y_scroll()
-                            .p(theme.space(surco_tokens::Space::Md))
-                            .child(self.settings_input.clone()),
-                    )
+                    .when(!ed.show_diff_preview, |row| row.child(raw))
                     .child(right_preview),
             )
             .into_any_element()
@@ -4612,10 +5123,11 @@ pub fn start_form_lines(s: &DesktopStore) -> Vec<StartLine> {
             "Open Migrations",
         ));
     } else if !role_can_start {
-        if !creating_workspace && s.workspace_picker.allows_run() {
+        if !creating_workspace && (s.start_correction.is_some() || s.workspace_picker.allows_run())
+        {
             lines.push(StartLine::new(Kind::Notice, start_role_notice(s)));
         }
-    } else if !s.workspace_picker.allows_run() || s.workspace_picker.draft.is_some() {
+    } else if !s.start_target_allows_run() || s.workspace_picker.draft.is_some() {
         // The workspace picker card shows destination guidance or the creation draft.
     } else {
         let status = if s.start_run_preflight_loading {
@@ -4705,6 +5217,8 @@ pub fn start_form_lines(s: &DesktopStore) -> Vec<StartLine> {
         },
         if s.start_in_flight() {
             "Starting Run..."
+        } else if s.start_correction.is_some() {
+            "Start correction"
         } else {
             "Start Run"
         },
@@ -4736,8 +5250,12 @@ fn start_caption(s: &DesktopStore, workflow: &str) -> String {
     if s.workspace_picker.draft.is_some() {
         return "Finish creating the workspace or cancel to start a run.".to_string();
     }
-    if !s.workspace_picker.allows_run() {
-        return "Select a runnable workspace project before starting.".to_string();
+    if !s.start_target_allows_run() {
+        return if s.start_correction.is_some() {
+            "Check that the original is still stopped and you can run in its workspace.".to_string()
+        } else {
+            "Select a runnable workspace project before starting.".to_string()
+        };
     }
     if s.start_in_flight() {
         return "Starting the run; the form holds still until the run exists or the daemon refuses it."
@@ -4751,19 +5269,25 @@ fn start_caption(s: &DesktopStore, workflow: &str) -> String {
     }
     let Some(report) = s.start_settled_report() else {
         return if s.start_run_error.is_some() {
-            "Preflight failed; click Recheck Preflight to try again.".to_string()
+            "Readiness check failed. Choose Check again to retry.".to_string()
         } else {
-            "Click Recheck Preflight to check this workflow.".to_string()
+            "Check readiness before launching this workflow.".to_string()
         };
     };
     if s.start_run_asked.as_ref() != Some(&s.start_run_request_for(workflow)) {
         return "Leave the field you changed to check its new value.".to_string();
     }
-    if !report.ok() {
-        return "Resolve the issues shown before starting.".to_string();
+    if let Some(issue) = report.issues.first() {
+        return issue_heading(&issue.kind);
     }
-    "Start Run sends what the form holds; the engine checks it again before the run starts."
-        .to_string()
+    if !s.start_target_matches(report) {
+        return "The repository or target differs. Check its registration and run preflight again."
+            .into();
+    }
+    if s.start_correction.is_some() {
+        return "Start a linked run on the current base.".into();
+    }
+    "The engine checks these settings again before the run starts.".to_string()
 }
 
 /// The values a choice input offers side by side: `true` and `false` for a `bool`, the values
@@ -4866,7 +5390,19 @@ impl Render for FactoryWorkspaceView {
         let header = self.render_header(&theme, cx);
         let body = match self.active_section {
             FactorySection::StartRun => self.render_start_run(&theme, cx),
-            FactorySection::Work => self.render_work(&theme, cx),
+            FactorySection::Inbox => {
+                let width = super::components::pane_width(self.store.read(cx), self.origin, window);
+                super::inbox::render(
+                    &self.store,
+                    &self.connection,
+                    &mut self.inbox_scroll,
+                    width,
+                    cx,
+                )
+            }
+            FactorySection::Workflows => self.render_workflows(&theme, cx),
+            FactorySection::Runs => self.render_runs(&theme, cx),
+            FactorySection::Delivery => self.render_delivery(&theme, cx),
             FactorySection::Workspaces => self.render_workspaces_admin(&theme, cx),
             FactorySection::Health => self.render_health(&theme, cx),
             FactorySection::Knowledge => self.render_knowledge(&theme, cx),
@@ -4879,12 +5415,38 @@ impl Render for FactoryWorkspaceView {
         div()
             .id("factory-workspace-view-root")
             .track_focus(&self.focus)
+            .when(
+                matches!(
+                    self.active_section,
+                    FactorySection::Settings | FactorySection::StartRun
+                ),
+                |root| {
+                    root.tab_group()
+                        .on_key_down(|event: &KeyDownEvent, window, cx| {
+                            let stroke = &event.keystroke;
+                            if stroke.key == "tab"
+                                && !stroke.modifiers.platform
+                                && !stroke.modifiers.control
+                                && !stroke.modifiers.alt
+                            {
+                                if stroke.modifiers.shift {
+                                    window.focus_prev(cx);
+                                } else {
+                                    window.focus_next(cx);
+                                }
+                                cx.stop_propagation();
+                            }
+                        })
+                },
+            )
             .flex_1()
             .flex()
             .flex_col()
             .overflow_hidden()
             .bg(theme.surface_base())
-            .child(header)
+            .when(self.active_section != FactorySection::Inbox, |root| {
+                root.child(header)
+            })
             .child(body)
     }
 }
@@ -5292,7 +5854,94 @@ fn section_label(text: &str, theme: &DesktopTheme) -> gpui::Div {
         .child(SharedString::from(text.to_string()))
 }
 
-fn small_btn(
+pub(crate) fn resume_controls(
+    run: &yunta_protocol::views::RunView,
+    store: &Entity<DesktopStore>,
+    connection: &Entity<DaemonConnection>,
+    cx: &App,
+) -> gpui::Div {
+    let s = store.read(cx);
+    let enabled = s.can_control_run(&run.id) && s.online();
+    let theme = &s.theme;
+    let review = s.resume_review.as_ref().is_some_and(|(id, rev, at)| {
+        id == &run.id && *rev == run.revision && at.elapsed().as_secs() < 30
+    });
+    let id = run.id.clone();
+    let revision = run.revision;
+    let cancel = store.clone();
+    let st = store.clone();
+    let conn = connection.clone();
+    let mut row = div()
+        .flex()
+        .items_center()
+        .flex_wrap()
+        .gap(theme.scaled(6.));
+    if review {
+        row = row
+            .child(
+                div()
+                    .text_size(theme.scaled(12.))
+                    .child(format!("Keep this base · r{} · may spend tokens", revision)),
+            )
+            .child(small_btn(
+                &format!("cancel-resume-{id}"),
+                "Cancel",
+                true,
+                theme,
+                move |_, _, cx| {
+                    cx.stop_propagation();
+                    cancel.update(cx, |s, cx| {
+                        s.resume_review = None;
+                        cx.notify();
+                    });
+                },
+            ));
+    }
+    row.child(small_btn(
+        &format!("resume-{id}"),
+        if review {
+            "Confirm resume"
+        } else {
+            "Resume…"
+        },
+        enabled,
+        theme,
+        move |_, _, cx| {
+            cx.stop_propagation();
+            let send = st.update(cx, |s, cx| {
+                cx.notify();
+                if !s.online()
+                    || !s.can_control_run(&id)
+                    || !s.runs.iter().any(|r| {
+                        r.id == id && r.revision == revision && r.status == RunStatus::Stopped
+                    })
+                {
+                    s.resume_review = None;
+                    return false;
+                }
+                if review
+                    && s.resume_review.take().is_some_and(|(rid, rev, at)| {
+                        rid == id
+                            && rev == revision
+                            && at.elapsed().as_millis() >= 400
+                            && at.elapsed().as_secs() < 30
+                    })
+                {
+                    return true;
+                }
+                s.resume_review = Some((id.clone(), revision, Instant::now()));
+                false
+            });
+            if send {
+                conn.update(cx, |c, cx| {
+                    c.run_lifecycle_action(Method::RunResume, id.clone(), cx)
+                });
+            }
+        },
+    ))
+}
+
+pub(crate) fn small_btn(
     id: &str,
     label: &str,
     enabled: bool,
@@ -5313,9 +5962,13 @@ fn small_btn(
         } else {
             theme.ink_disabled()
         })
+        .role(gpui::Role::Button)
+        .aria_label(label.to_string())
         .child(SharedString::from(label.to_string()));
     if enabled {
         btn = btn
+            .tab_index(0)
+            .focus_visible(|b| b.border_1().border_color(theme.border_focus()))
             .cursor_pointer()
             .hover(|st| st.bg(theme.control_highlight()))
             .on_click(on_click);
@@ -5323,7 +5976,7 @@ fn small_btn(
     btn
 }
 
-fn primary_btn(
+pub(super) fn primary_btn(
     id: &str,
     label: &str,
     enabled: bool,
@@ -5347,9 +6000,13 @@ fn primary_btn(
         } else {
             theme.ink_disabled()
         })
+        .role(gpui::Role::Button)
+        .aria_label(label.to_string())
         .child(SharedString::from(label.to_string()));
     if enabled {
         btn = btn
+            .tab_index(0)
+            .focus_visible(|b| b.border_1().border_color(theme.border_focus()))
             .cursor_pointer()
             .hover(|st| st.bg(theme.control_primary_highlight()))
             .on_click(on_click);

@@ -1,6 +1,6 @@
 import { X } from "lucide-react";
 import { Dialog as RadixDialog } from "radix-ui";
-import type { ButtonHTMLAttributes, ReactNode } from "react";
+import { type ButtonHTMLAttributes, type ReactNode, useRef } from "react";
 
 export type ButtonVariant = "primary" | "secondary" | "ghost" | "danger";
 export type ButtonSize = "sm" | "md";
@@ -17,8 +17,8 @@ const BUTTON_VARIANTS: Record<ButtonVariant, string> = {
 };
 
 const BUTTON_SIZES: Record<ButtonSize, string> = {
-  sm: "h-7 px-2.5 text-label gap-1.5 rounded-sm",
-  md: "h-8 px-3 text-label gap-2 rounded-sm",
+  sm: "min-h-11 sm:min-h-8 px-2.5 text-label gap-1.5 rounded-sm",
+  md: "min-h-11 sm:min-h-10 px-3 text-label gap-2 rounded-sm",
 };
 
 export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
@@ -88,6 +88,7 @@ export function ModalDialog({
   children,
   footer,
   dismissDisabled = false,
+  onCloseAutoFocus,
   maxWidthClass = "max-w-[32rem]",
 }: {
   open: boolean;
@@ -97,8 +98,10 @@ export function ModalDialog({
   children: ReactNode;
   footer?: ReactNode;
   dismissDisabled?: boolean;
+  onCloseAutoFocus?: (event: Event) => void;
   maxWidthClass?: string;
 }) {
+  const previous = useRef<HTMLElement | null>(null);
   const handleOpenChange = (next: boolean) => {
     if (!next && dismissDisabled) {
       return;
@@ -110,6 +113,21 @@ export function ModalDialog({
       <RadixDialog.Portal>
         <RadixDialog.Overlay className="fixed inset-0 z-50 bg-surface-scrim" />
         <RadixDialog.Content
+          onOpenAutoFocus={() => {
+            if (document.activeElement instanceof HTMLElement)
+              previous.current = document.activeElement;
+          }}
+          onCloseAutoFocus={(event) => {
+            onCloseAutoFocus?.(event);
+            if (
+              !event.defaultPrevented &&
+              previous.current?.isConnected &&
+              previous.current !== document.body
+            ) {
+              event.preventDefault();
+              previous.current.focus({ preventScroll: true });
+            }
+          }}
           {...(description ? {} : { "aria-describedby": undefined })}
           onEscapeKeyDown={(e) => {
             if (dismissDisabled) {
@@ -124,7 +142,7 @@ export function ModalDialog({
           className={`fixed left-1/2 top-1/2 z-50 w-[min(94vw,100%)] ${maxWidthClass} -translate-x-1/2 -translate-y-1/2 rounded-md border border-border-default bg-surface-overlay p-5 shadow-lg focus:outline-none max-h-[88dvh] flex flex-col`}
         >
           <div className="flex items-start justify-between gap-3">
-            <div>
+            <div className="min-w-0 [overflow-wrap:anywhere]">
               <RadixDialog.Title className="text-title3 text-ink-primary">
                 {title}
               </RadixDialog.Title>
@@ -139,7 +157,7 @@ export function ModalDialog({
                 type="button"
                 aria-label="Close dialog"
                 disabled={dismissDisabled}
-                className="rounded-sm p-1 text-ink-muted hover:bg-ctrl-highlight hover:text-ink-primary focus-visible:outline-2 focus-visible:outline-border-focus cursor-pointer disabled:cursor-not-allowed disabled:opacity-40"
+                className="grid size-11 -m-2.5 sm:size-8 sm:-m-1 pointer-coarse:size-11 pointer-coarse:-m-2.5 shrink-0 place-items-center rounded-sm text-ink-muted hover:bg-ctrl-highlight hover:text-ink-primary focus-visible:outline-2 focus-visible:outline-border-focus cursor-pointer disabled:cursor-not-allowed disabled:opacity-40"
               >
                 <X className="h-4 w-4" />
               </button>
