@@ -197,7 +197,7 @@ test("edits a gate option and a failure rule without replacing other entries", a
   studio,
 }) => {
   await page.goto(studio.url);
-  await choose(page, "review");
+  await expect(page.getByLabel("Select node", { exact: true })).toHaveValue("review");
   await button(page, "Edit option revise").click();
   const id = page.getByLabel("Option ID", { exact: true });
   await id.fill("release");
@@ -335,6 +335,46 @@ test("reroutes a gate from its canvas port and preserves the limit", async ({ pa
   await expect(page.getByText(/Saved delivery/)).toBeVisible();
   expect(fs.readFileSync(studio.file, "utf8")).toContain("to: check, max: 2");
   studio.check();
+});
+
+test("keeps the first node choice as soon as the graph is available", async ({ page, studio }) => {
+  // Select on the first DOM update with options, before a later frame can hide a selection race.
+  await page.addInitScript(() => {
+    const observer = new MutationObserver(() => {
+      const menu = document.querySelector<HTMLSelectElement>('select[aria-label="Select node"]');
+      if (!menu?.querySelector('option[value="unit"]')) return;
+      observer.disconnect();
+      menu.value = "unit";
+      menu.dispatchEvent(new Event("input", { bubbles: true }));
+      menu.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    observer.observe(document, { childList: true, subtree: true });
+  });
+  await page.goto(studio.url);
+  await expect(page.getByText("Valid", { exact: true })).toBeVisible();
+  await expect(page.getByLabel("Select node", { exact: true })).toHaveValue("unit");
+  await expect(page.getByLabel("Script", { exact: true })).toHaveValue("echo current");
+});
+
+test("keeps the workflow overview when a delayed lookup finds no matching run", async ({
+  page,
+  studio,
+}) => {
+  const runs = Promise.withResolvers<void>();
+  await page.route("**/rpc", async (route) => {
+    if (route.request().postDataJSON().method === "run.list") await runs.promise;
+    await route.continue();
+  });
+  try {
+    await page.goto(`${studio.url}?run=missing`);
+    await tab(page, "Trace").click();
+    await expect(page.getByLabel("Loading runs")).toBeVisible();
+    await page.locator(".react-flow__pane").click({ position: { x: 8, y: 8 } });
+  } finally {
+    runs.resolve();
+  }
+  await expect(page.getByText(/This run is unavailable/)).toBeVisible();
+  await expect(page.getByLabel("Select node", { exact: true })).toHaveValue("");
 });
 
 test("recovers an edited script after another writer saves", async ({ page, studio }) => {

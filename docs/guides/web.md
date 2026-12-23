@@ -137,7 +137,7 @@ To raise a stopped run's cap without a decision, choose **Grant cap…** on its 
 
 ## Edit a workflow in Studio
 
-Open the workflow from a run to inspect its trace. Studio selects the step that needs attention when the current definition contains it. Subsequent updates leave your selection in place.
+Open the workflow from a run to inspect its trace. Studio selects the step that needs attention when the current definition contains it. If you choose a step or the workflow overview while the trace loads, Studio keeps your choice. Subsequent updates leave your selection in place.
 
 In **Workflows**, search by name or description and filter by source. Select a workflow to preview its map or YAML, then choose **Open in Studio**. Choose **← Workflows** to return to the catalog with your search and selection. **Recent** shows up to eight definitions you open in the current workspace and project while they remain in the local cache. Press **Cmd+K** or **Ctrl+K** and search for a workflow name to open it directly. Check the source beside the name when a personal and a project copy coexist.
 

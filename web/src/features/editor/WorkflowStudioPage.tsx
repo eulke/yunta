@@ -16,7 +16,7 @@ import {
   Undo2,
 } from "lucide-react";
 import { Popover, Tabs } from "radix-ui";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ConfirmModal } from "../../components/ConfirmModal";
 import { ErrorBanner, LoadingSkeleton, MaintenanceNotice } from "../../components/StateNotice";
 import { Button } from "../../components/ui";
@@ -673,7 +673,7 @@ export function WorkflowStudioPage({
   const editingLocked = !canEdit || reloadingConflict;
   const graph = checkResult?.graph;
   const links = connectionsFor(graph?.edges ?? [], selectedNode?.id ?? "");
-  const opened = useRef(false);
+  const initialSelectionDone = useRef(false);
   const trace = traceVisible ? overlayRunQuery.data : undefined;
   const traceStep = trace
     ? focusStep(
@@ -684,14 +684,15 @@ export function WorkflowStudioPage({
   const tracePending = Boolean(
     search.run && (runsQuery.isLoading || (traceVisible && overlayRunQuery.isLoading)),
   );
-  useEffect(() => {
-    if (opened.current || !graph?.nodes.length) return;
+  // Resolve the default before the node menu becomes interactive.
+  useLayoutEffect(() => {
+    if (initialSelectionDone.current || !graph?.nodes.length) return;
     if (selectedNodeId || pending) {
-      opened.current = true;
+      initialSelectionDone.current = true;
       return;
     }
     if (tracePending) return;
-    opened.current = true;
+    initialSelectionDone.current = true;
     const match = graph.nodes.find((n) => n.id === traceStep);
     const node =
       match ??
@@ -728,6 +729,8 @@ export function WorkflowStudioPage({
   };
   const selectNode = (id: string | null, focus = true) => {
     if (pending && id !== selectedNodeId) return blocked();
+    // An explicit choice, including the workflow overview, takes precedence over a late trace.
+    initialSelectionDone.current = true;
     setSelectedNodeId(id);
     if (id !== selectedNodeId) {
       setExpanded(false);
